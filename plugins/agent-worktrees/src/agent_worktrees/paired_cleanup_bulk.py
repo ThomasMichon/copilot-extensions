@@ -1,0 +1,145 @@
+"""Bulk joint cleanup orchestration for finalized paired checkouts (#16130)."""
+
+from __future__ import annotations
+
+import argparse
+from typing import Any
+
+from . import config as cfg
+from . import output, paired_cleanup, tracking
+
+
+def selected_worktree_ids(args: argparse.Namespace) -> list[str]:
+    """Normalize ``args.worktree_id`` (string, list, or None) to ordered unique IDs.
+
+    Raises ``ValueError`` if any supplied selector is blank.
+    """
+    raw = getattr(args, "worktree_id", None)
+    if raw is None:
+        return []
+    values: list[object] = [raw] if isinstance(raw, str) else list(raw)
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for item in values:
+        token = str(item).strip() if item is not None else ""
+        if not token:
+            raise ValueError("--worktree-id cannot be blank")
+        if token not in seen:
+            seen.add(token)
+            ordered.append(token)
+    return ordered
+
+
+def _candidate_pair_ids() -> list[str]:
+    """Ordered harness worktree IDs eligible to attempt joint cleanup in this project."""
+    records = tracking.list_records(cfg.tracking_dir())
+    eligible = [
+        rec for rec in records
+        if rec.is_paired
+        and rec.pair_role == "harness"
+        and rec.pair_kind == "worktree"
+        and rec.kind not in tracking.MANAGED_KINDS
+        and rec.status != "archived"
+        and rec.dispatch_attempt is None
+    ]
+    eligible.sort(key=lambda rec: (rec.started_at or "", rec.worktree_id))
+    return [rec.worktree_id for rec in eligible]
+
+
+def handle_paired_cleanup(args: argparse.Namespace, worktree_ids: list[str]) -> int:
+    """Validate flags and run single or bulk joint paired cleanup."""
+    if getattr(args, "automatic", False):
+        return output._json_error("--paired forbids --automatic", 2)
+    if getattr(args, "force", False):
+        return output._json_error("joint cleanup does not accept --force", 2)
+    if getattr(args, "reconcile_prs", False):
+        return output._json_error(
+            "joint cleanup does not accept --reconcile-prs; refresh both members' PR state before retrying",
+            2,
+        )
+    clean_all = bool(getattr(args, "clean", False))
+    if clean_all and worktree_ids:
+        return output._json_error("--paired accepts either --clean or --worktree-id, not both", 2)
+    if not clean_all and not worktree_ids:
+        return output._json_error("--paired requires --clean or --worktree-id", 2)
+
+    include_unused = bool(getattr(args, "include_unused", False))
+    include_conversations = bool(getattr(args, "include_conversations", False))
+    json_out = bool(getattr(args, "json", False))
+
+    # Preserve the exact single-item envelope for one explicit --worktree-id.
+    if len(worktree_ids) == 1 and not clean_all:
+        wid = worktree_ids[0]
+        payload = paired_cleanup.reap_pair(
+            wid,
+            include_unused=include_unused,
+            include_conversations=include_conversations,
+        )
+        if json_out:
+            output._json_output(payload)
+        else:
+            print(payload["reason"] or f"{wid}: pair removed")
+        return 0 if payload["ok"] else 1
+
+    candidates = worktree_ids if worktree_ids else _candidate_pair_ids()
+    removed: list[dict[str, Any]] = []
+    already_retired: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+
+    for wid in candidates:
+        outcome = paired_cleanup.reap_pair(
+            wid,
+            include_unused=include_unused,
+            include_conversations=include_conversations,
+        )
+        if outcome.get("ok") and outcome.get("removed"):
+            removed.append({
+                "worktree_id": wid,
+                "reason": outcome.get("reason") or "pair removed",
+            })
+        elif outcome.get("ok") and outcome.get("already_retired"):
+            already_retired.append({
+                "worktree_id": wid,
+                "reason": outcome.get("reason") or "pair already retired",
+            })
+        else:
+            entry: dict[str, Any] = {
+                "worktree_id": wid,
+                "reason": outcome.get("reason") or "pair not admitted for joint cleanup",
+            }
+            warnings = list(outcome.get("warnings") or [])
+            if warnings:
+                entry["warnings"] = warnings
+            skipped.append(entry)
+
+    # Project-wide --clean --paired expects busy/unfinalized pairs to be skipped;
+    # explicit multi-ID selection reports ok=False (exit 1) if any requested ID was skipped.
+    ok = True if clean_all else (len(skipped) == 0)
+    result: dict[str, Any] = {
+        "ok": ok,
+        "mode": "bulk-paired",
+        "removed": removed,
+        "already_retired": already_retired,
+        "skipped": skipped,
+        "removed_count": len(removed),
+        "already_retired_count": len(already_retired),
+        "skipped_count": len(skipped),
+    }
+    if json_out:
+        output._json_output(result)
+        return 0 if ok else 1
+
+    if not candidates:
+        print("No paired worktrees to clean.")
+        return 0
+    for item in removed:
+        print(f"  removed {item['worktree_id']}: {item['reason']}")
+    for item in already_retired:
+        print(f"  already retired {item['worktree_id']}: {item['reason']}")
+    for item in skipped:
+        print(f"  skipped {item['worktree_id']}: {item['reason']}")
+    print(
+        f"Paired cleanup: {len(removed)} removed, "
+        f"{len(already_retired)} already retired, {len(skipped)} skipped."
+    )
+    return 0 if ok else 1
