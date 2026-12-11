@@ -160,7 +160,7 @@ def test_e17_prepare_applications_uses_short_non_extended_windows_cwd_and_native
         config.RuntimeSource("dev", allow_dev=True), tmp_path / "checkout",
         "a" * 40, "b" * 40, "c" * 40, "d" * 40,
     )
-    output = tmp_path / "prepared"
+    output = tmp_path / "deep-out" / ("dir_" + "x" * 60) / ("dir_" + "y" * 60) / "applications" / "prepared"
     deadline = time.monotonic() + 30
     captured_command: list[str] = []
     captured_cwd: list[Path] = []

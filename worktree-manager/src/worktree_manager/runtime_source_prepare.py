@@ -22,12 +22,15 @@ from . import promoted_footprint
 from .runtime_application_inputs import prepare_application_inputs as prepare_application_inputs
 
 
-def _ensure_private_parent(directory: Path) -> None:
+def _ensure_private_parent(
+    directory: Path, *, native: Callable[[Path], str] | None = None,
+) -> None:
     """Validate existing ancestors and create missing private parent directories."""
     if ".." in directory.parts:
         raise ValueError("Preparation output parent must not contain parent traversal")
+    target = Path(native(directory)) if native is not None else directory
     missing: list[Path] = []
-    current = directory
+    current = target
     while not current.exists() and not current.is_symlink():
         missing.append(current)
         if current.parent == current:
@@ -40,6 +43,7 @@ def _ensure_private_parent(directory: Path) -> None:
     permissions.check_ancestors(current)
     for path in reversed(missing):
         owner.mkdir_private(path, exist_ok=True)
+        permissions.check(path, private=True)
 
 
 _SAFE_ERROR_CATEGORIES = (
@@ -153,7 +157,7 @@ def prepare_footprint(
 
     if install_footprint() == "new":
         command.append("--published-applications")
-    _ensure_private_parent(output.parent)
+    _ensure_private_parent(output.parent, native=native)
     result = engine.run_owned(
         command, cwd=_windows_safe_cwd(provider),
         env=_engine_environment(environment),
@@ -223,7 +227,7 @@ def prepare_local_footprint(
         command.extend(["--component", name])
     if applications and install_footprint() == "new":
         command.append("--published-applications")
-    _ensure_private_parent(output.parent)
+    _ensure_private_parent(output.parent, native=native)
     result = engine.run_owned(
         command, cwd=_windows_safe_cwd(provider),
         env=_engine_environment(environment),
@@ -344,7 +348,7 @@ def prepare_applications(
         command.extend(["--project", name])
     if extras is not None:
         command.extend(["--application-extras", json.dumps(extras, sort_keys=True)])
-    _ensure_private_parent(output.parent)
+    _ensure_private_parent(output.parent, native=native)
     try:
         result = installer.engine.run_owned(
             command, cwd=_windows_safe_cwd(provider), env=_engine_environment(environment),

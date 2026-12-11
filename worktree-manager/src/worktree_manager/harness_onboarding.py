@@ -42,7 +42,12 @@ def register_companion(root: Path, name: str, remote: str, checkout: Path) -> No
     runtime_source_repository._ordinary(path)
     platform_key = harness_state._platform_key()
     with config_write_lock(path):
-        state = harness_state.repos_registry(strict=True, input_roots=harness_state.ProfileInputRoots(path.parent, {}))
+        if path.exists():
+            state = harness_state.repos_registry(
+                strict=True, input_roots=harness_state.ProfileInputRoots(path.parent, {}),
+            )
+        else:
+            state = {"repos": {}}
         existing = state["repos"].get(name)
         if existing is not None:
             if (existing.get("class") not in {"knowledge", "worktree"} or existing.get("remote") != remote

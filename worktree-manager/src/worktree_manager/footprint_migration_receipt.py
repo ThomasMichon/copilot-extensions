@@ -69,10 +69,15 @@ def _select_default_project(
         if isinstance(explicit, str) and explicit in projects:
             return explicit, []
     names = sorted(str(name) for name in projects)
-    for name in names:
-        entry = projects.get(name)
-        if isinstance(entry, dict) and (entry.get("default") is True or entry.get("primary") is True):
-            return name, []
+    marked = [
+        name for name in names
+        if isinstance(projects.get(name), dict)
+        and (projects[name].get("default") is True or projects[name].get("primary") is True)
+    ]
+    if len(marked) == 1:
+        return marked[0], []
+    if len(marked) > 1:
+        return None, marked
     non_knowledge = [
         name for name in names
         if not isinstance(repos.get(name), dict)
@@ -115,25 +120,34 @@ def _validated_paths(home: Path, suite: Path, folder: Path) -> tuple[Path, Path]
 
 
 def _reconcile_prior_unreverted(
-    home: Path, suite: Path, prior_journals: list[dict[str, Any]], folder_for: Callable[[str], Path],
+    home: Path,
+    suite: Path,
+    prior_journals: list[dict[str, Any]],
+    folder_for: Callable[[str], Path],
+    current_journal: dict[str, Any],
 ) -> None:
-    """Undo a leftover receipt from an earlier failed apply or failed rollback cleanup."""
+    """Undo a leftover receipt from an earlier failed apply or interrupted/errored rollback."""
     by_id = {
         str(item["migrationId"]): item
         for item in prior_journals
         if isinstance(item.get("migrationId"), str) and item.get("migrationId")
     }
+    errors: list[str] = []
+
+    def _try_restore(mid: str, source: dict[str, Any]) -> None:
+        try:
+            restore_suite_footprint_receipt(home, suite, folder_for(mid), source)
+        except (OSError, ValueError, RuntimeError) as error:
+            errors.append(f"{mid}: {type(error).__name__}: {error}")
+
     for prior in reversed(prior_journals):
         direction = prior.get("direction")
         state = prior.get("state")
-        if direction == "new-to-legacy" and state == "rolled-back":
+        if direction == "new-to-legacy" and state in ("copied", "switched", "rolled-back"):
             reverted_id = prior.get("revertsMigrationId")
-            if (
-                prior.get("suiteFootprintReceiptError")
-                and isinstance(reverted_id, str)
-                and reverted_id in by_id
-            ):
-                restore_suite_footprint_receipt(home, suite, folder_for(reverted_id), by_id[reverted_id])
+            if isinstance(reverted_id, str) and reverted_id in by_id:
+                if state != "rolled-back" or prior.get("suiteFootprintReceiptError"):
+                    _try_restore(reverted_id, by_id[reverted_id])
             break
         if direction != "legacy-to-new":
             continue
@@ -141,7 +155,9 @@ def _reconcile_prior_unreverted(
             break
         mid = prior.get("migrationId")
         if isinstance(mid, str) and mid and isinstance(prior.get("suiteFootprintReceipt"), dict):
-            restore_suite_footprint_receipt(home, suite, folder_for(mid), prior)
+            _try_restore(mid, prior)
+    if errors:
+        current_journal["priorReceiptCleanupErrors"] = errors
 
 
 def ensure_suite_footprint_receipt(
@@ -156,7 +172,7 @@ def ensure_suite_footprint_receipt(
 ) -> dict[str, Any] | None:
     """Ensure ``<suite>/registry/footprint.json`` exists after a forward migration copy."""
     if prior_journals and folder_for is not None:
-        _reconcile_prior_unreverted(home, suite, list(prior_journals), folder_for)
+        _reconcile_prior_unreverted(home, suite, list(prior_journals), folder_for, journal)
     receipt_path, displaced_path = _validated_paths(home, suite, folder)
     registry = suite / "registry"
     projects_doc = _read_yaml(registry / "projects.yaml")

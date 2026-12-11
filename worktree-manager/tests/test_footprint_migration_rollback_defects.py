@@ -900,8 +900,9 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
     assert "companion" in repos_after["repos"]
     assert (empty_reg / "footprint.json").is_file()
 
-    # 5b. Legacy projects.yaml-only registry (no repos.yaml) works in registrations() and refresh_registrations().
-    from worktree_manager import registered_suite
+    # 5b. Legacy projects.yaml-only registry (no repos.yaml) works in registrations(),
+    #     refresh_registrations(), and harness_onboarding.register_companion().
+    from worktree_manager import harness_onboarding, registered_suite
 
     proj_only_suite = tmp_path / "proj-only-suite"
     proj_only_reg = proj_only_suite / "registry"
@@ -916,6 +917,21 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
     default_only, anchors_only = registered_suite.registrations(proj_only_suite)
     assert default_only == "new-harness" and anchors_only["new-harness"] == checkout
     assert bootstrap_harness.refresh_registrations(proj_only_suite, tmp_path / "src", None) == checkout
+    companion_dir = tmp_path / "src" / "dotfiles"
+    companion_dir.mkdir(parents=True)
+    harness_onboarding.register_companion(
+        proj_only_suite, "dotfiles", "https://github.com/example/dotfiles", companion_dir,
+    )
+    assert "dotfiles" in json.loads((proj_only_reg / "repos.yaml").read_text(encoding="utf-8"))["repos"]
+
+    # 5c. Contended empty repos.lock times out cleanly without writing a sentinel byte.
+    lock_file = empty_reg / "repos.lock"
+    lock_file.write_bytes(b"")
+    with bootstrap_harness._sidecar_lock(lock_file, timeout=0.2):
+        assert lock_file.stat().st_size == 0
+        with pytest.raises(TimeoutError):
+            with bootstrap_harness._sidecar_lock(lock_file, timeout=0.05):
+                pass
 
     # 6. Ambiguous multi-harness registry without footprint.json accepts an explicit --repo choice.
     ambig_suite = tmp_path / "ambig-suite"

@@ -97,9 +97,9 @@ def registrations(root: Path) -> tuple[str, dict[str, Path]]:
     anchors = {}
     for name in sorted(projects):
         selected = harness_state.project_anchor_selection(name, input_roots=inputs, reader=docs.__getitem__)
-        if not selected.anchor or not Path(selected.anchor).is_absolute() or not Path(selected.anchor).is_dir():
+        anchor = Path(os.path.expanduser(selected.anchor)) if selected.anchor else None
+        if anchor is None or not anchor.is_absolute() or not anchor.is_dir():
             raise ValueError(f"Registered harness {name} has no available anchor")
-        anchor = Path(selected.anchor)
         if (anchor / "HEAD").is_file() and (anchor / "objects").is_dir():
             raise ValueError(f"Registered harness {name} requires a materialized worktree, not a Git directory")
         anchors[name] = anchor

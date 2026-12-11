@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
+from typing import cast
 from urllib.parse import unquote, urlsplit
 
 from . import harness_state, registered_suite, runtime_source_repository, source_config
@@ -123,6 +125,13 @@ def _load_existing_yaml(path: Path) -> dict[str, object]:
     return dict(loaded)
 
 
+def _expand_anchor(raw: str | None) -> Path | None:
+    if not raw:
+        return None
+    expanded = Path(os.path.expanduser(raw))
+    return expanded if expanded.is_absolute() and expanded.is_dir() else None
+
+
 def _validate_prospective_anchors(
     registry: Path, projects_doc: dict[str, object], repos_doc: dict[str, object],
 ) -> None:
@@ -135,39 +144,84 @@ def _validate_prospective_anchors(
         selected = harness_state.project_anchor_selection(
             str(project), input_roots=inputs, reader=docs.__getitem__,
         )
-        if not selected.anchor or not Path(selected.anchor).is_absolute() or not Path(selected.anchor).is_dir():
+        anchor = _expand_anchor(selected.anchor)
+        if anchor is None:
             raise ValueError(f"Registered harness {project} has no available anchor")
-        anchor = Path(selected.anchor)
         if (anchor / "HEAD").is_file() and (anchor / "objects").is_dir():
             raise ValueError(
                 f"Registered harness {project} requires a materialized worktree, not a Git directory"
             )
 
 
-@contextmanager
-def _registry_publication_lock(registry: Path, *, timeout: float = 10.0) -> Iterator[None]:
-    """Short exclusive lock on ``<registry>/repos.lock``, compatible with Worktrees' writer."""
-    from . import mux_file_lock
+def _try_byte0_lock(fd: int) -> bool:
+    """Non-blocking byte-0 lock matching agent-worktrees' sidecar protocol (no sentinel write)."""
+    if sys.platform == "win32":
+        import msvcrt
 
-    lock_path = registry / "repos.lock"
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            locking = cast(Callable[[int, int, int], None], getattr(msvcrt, "locking"))
+            locking(fd, cast(int, getattr(msvcrt, "LK_NBLCK")), 1)
+            return True
+        except OSError:
+            return False
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock_byte0(fd: int) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        locking = cast(Callable[[int, int, int], None], getattr(msvcrt, "locking"))
+        locking(fd, cast(int, getattr(msvcrt, "LK_UNLCK")), 1)
+        return
+    import fcntl
+
+    fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextmanager
+def _sidecar_lock(lock_path: Path, *, timeout: float = 10.0) -> Iterator[None]:
     runtime_source_repository._ordinary(lock_path)
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     fd = os.open(lock_path, flags, 0o600)
     deadline = time.monotonic() + timeout
     acquired = False
-    with os.fdopen(fd, "r+b") as handle:
+    try:
+        while True:
+            if _try_byte0_lock(fd):
+                acquired = True
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Could not acquire registry publication lock: {lock_path}")
+            time.sleep(0.05)
+        yield
+    finally:
         try:
-            while True:
-                if mux_file_lock._try_lock_file_once(handle):
-                    acquired = True
-                    break
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Could not acquire registry publication lock: {lock_path}")
-                time.sleep(0.05)
-            yield
-        finally:
             if acquired:
-                mux_file_lock._unlock_file(handle)
+                _unlock_byte0(fd)
+        finally:
+            os.close(fd)
+
+
+@contextmanager
+def _registry_publication_lock(root: Path, registry: Path, *, timeout: float = 10.0) -> Iterator[None]:
+    """Acquire Worktrees' lock order: PR-authority lock (when app root exists), then repos.lock."""
+    with ExitStack() as stack:
+        aw_root = root / "apps" / "agent-worktrees"
+        if aw_root.is_dir() and not aw_root.is_symlink():
+            stack.enter_context(
+                _sidecar_lock(aw_root / "pr-rewrite-authority.lock", timeout=timeout)
+            )
+        stack.enter_context(_sidecar_lock(registry / "repos.lock", timeout=timeout))
+        yield
 
 
 def _read_migrated_state(
@@ -195,25 +249,35 @@ def _check_migrated_target(
     platform_key: str,
     existing_projects: dict[str, object],
     existing_repos: dict[str, object],
-) -> Path:
+) -> tuple[str, Path]:
     inputs = harness_state.ProfileInputRoots(registry, {})
     if existing_projects:
-        if name not in existing_projects:
+        target_name = name
+        if target_name not in existing_projects and remote is None:
+            matches: list[tuple[str, Path]] = []
+            for candidate in sorted(existing_projects):
+                sel = harness_state.project_anchor_selection(str(candidate), input_roots=inputs)
+                anchor = _expand_anchor(sel.anchor)
+                if anchor is not None and anchor.samefile(checkout):
+                    matches.append((str(candidate), anchor))
+            if len(matches) == 1:
+                return matches[0]
+        if target_name not in existing_projects:
             raise ValueError("Existing registry requires an explicit registration update")
-        selected = harness_state.project_anchor_selection(name, input_roots=inputs)
-        if not selected.anchor or not Path(selected.anchor).is_absolute() or not Path(selected.anchor).is_dir():
-            raise ValueError(f"Registered harness {name} has no available anchor")
-        registered = Path(selected.anchor)
+        selected = harness_state.project_anchor_selection(target_name, input_roots=inputs)
+        registered = _expand_anchor(selected.anchor)
+        if registered is None:
+            raise ValueError(f"Registered harness {target_name} has no available anchor")
         if remote is None and not registered.samefile(checkout):
             raise ValueError("Existing harness name refers to another checkout")
-        return registered
+        return target_name, registered
     if name in existing_repos:
         prior_entry = existing_repos[name]
         if not isinstance(prior_entry, dict):
             raise ValueError("Existing repository catalog entry conflicts; explicit registration update required")
         prior_path = prior_entry.get(platform_key)
         if isinstance(prior_path, str) and prior_path:
-            if Path(prior_path).expanduser().absolute() != checkout.absolute():
+            if Path(os.path.expanduser(prior_path)).absolute() != checkout.absolute():
                 raise ValueError(
                     "Existing repository catalog entry refers to another checkout; "
                     "explicit registration update required"
@@ -225,7 +289,7 @@ def _check_migrated_target(
                     "Existing repository catalog entry refers to another remote; "
                     "explicit registration update required"
                 )
-    return checkout
+    return name, checkout
 
 
 def first_registration(root: Path, srcroot: Path, repository: str) -> Path:
@@ -263,11 +327,12 @@ def first_registration(root: Path, srcroot: Path, repository: str) -> Path:
         if not registry.is_dir():
             raise ValueError("Existing registry path must be a directory")
         _pdoc, existing_projects, _rdoc, existing_repos = _read_migrated_state(registry)
-        checkout = _check_migrated_target(
+        name, checkout = _check_migrated_target(
             registry, name, checkout, remote, platform_key, existing_projects, existing_repos,
         )
     if remote:
         acquire_checkout(srcroot, checkout, remote)
+    refreshed_checkout = checkout
     if not existing:
         root.mkdir(parents=True, exist_ok=True)
         entry = {platform_key: str(checkout)}
@@ -286,21 +351,23 @@ def first_registration(root: Path, srcroot: Path, repository: str) -> Path:
                 write_private(staging / filename, (json.dumps(document) + "\n").encode("utf-8"))
             staging.rename(registry)
     elif not has_receipt:
-        # Serialize migrated-registry publication under repos.lock (checkout
-        # acquisition stays outside the lock), re-reading inputs and writing
-        # owner-only files with footprint.json last so interrupted runs retry cleanly.
-        with _registry_publication_lock(registry):
+        # Serialize migrated-registry publication under Worktrees' lock order
+        # (checkout acquisition stays outside the locks), re-reading inputs and
+        # writing owner-only files with footprint.json last so retries resume cleanly.
+        with _registry_publication_lock(root, registry):
             if (registry / "footprint.json").exists() or (registry / "footprint.json").is_symlink():
                 default, anchors = registered_suite.registrations(root)
                 if name != default or name not in anchors:
                     raise ValueError("Existing registry requires an explicit registration update")
-                if remote is None and not anchors[name].samefile(checkout):
-                    raise ValueError("Existing harness name refers to another checkout")
+                if not anchors[name].samefile(refreshed_checkout):
+                    raise ValueError("Registered harness anchor changed during refresh; retry bootstrap")
                 return anchors[name]
             projects_doc, existing_projects, repos_doc, existing_repos = _read_migrated_state(registry)
-            checkout = _check_migrated_target(
+            name, checkout = _check_migrated_target(
                 registry, name, checkout, remote, platform_key, existing_projects, existing_repos,
             )
+            if not checkout.samefile(refreshed_checkout):
+                raise ValueError("Registered harness anchor changed during refresh; retry bootstrap")
             receipt_doc: dict[str, object] = {
                 "schema": "copilot-extensions.suite-footprint", "version": 1,
                 "root": str(root), "default_project": name, "srcroot": str(srcroot),
