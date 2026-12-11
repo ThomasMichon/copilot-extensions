@@ -8,7 +8,9 @@ obligation / unmerged-work checks remain solely with ``agent-worktrees``.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
+import urllib.parse
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -68,40 +70,58 @@ def _extract_last_json_object(text: str) -> dict[str, Any] | None:
 KeyedLookup = Callable[[str, str], str | None]
 
 
+_BRACKETED_IPV6_RE = re.compile(
+    r"^(?:[^/@]*@)?\[([^\]]+)\](?::\d+)?([:/])(.+)$"
+)
+
+
 def _normalize_remote_host_and_slug(remote: str) -> tuple[str | None, str | None]:
-    """Extract normalized ``(host, owner/repo)`` from a git remote URL or host-prefixed slug."""
+    """Extract normalized ``(host, full/repo/path)`` from a remote URL or host-qualified slug."""
     raw = remote.strip().rstrip("/")
     if not raw:
         return None, None
     if raw.endswith(".git"):
         raw = raw[:-4]
     if "://" in raw:
-        rest = raw.split("://", 1)[1]
-        authority, _, path_part = rest.partition("/")
-        host_port = authority.rsplit("@", 1)[-1]
-        host = host_port.split(":", 1)[0].strip().lower() or None
-        parts = [p for p in path_part.split("/") if p]
+        try:
+            parsed = urllib.parse.urlsplit(raw)
+        except ValueError:
+            return None, None
+        host = parsed.hostname.lower() if parsed.hostname else None
+        parts = [p for p in parsed.path.split("/") if p]
         if len(parts) >= 2:
-            return host, f"{parts[-2]}/{parts[-1]}".lower()
+            return host, "/".join(parts).lower()
         return host, None
-    if ":" in raw and "/" in raw.split(":", 1)[1]:
-        host_part, path_part = raw.split(":", 1)
-        host = host_part.rsplit("@", 1)[-1].strip().lower() or None
+    ipv6_match = _BRACKETED_IPV6_RE.match(raw)
+    if ipv6_match is not None:
+        host = ipv6_match.group(1).strip().lower() or None
+        parts = [p for p in ipv6_match.group(3).strip("/").split("/") if p]
+        if len(parts) >= 2:
+            return host, "/".join(parts).lower()
+        return host, None
+    first_seg, sep, rest_slash = raw.partition("/")
+    if ":" in first_seg and first_seg.count(":") == 1:
+        host_raw, after_colon = first_seg.split(":", 1)
+        host = host_raw.rsplit("@", 1)[-1].strip().lower() or None
+        if after_colon.isdigit() and sep:
+            path_part = rest_slash
+        else:
+            path_part = f"{after_colon}/{rest_slash}" if sep else after_colon
         parts = [p for p in path_part.strip("/").split("/") if p]
         if len(parts) >= 2:
-            return host, f"{parts[-2]}/{parts[-1]}".lower()
+            return host, "/".join(parts).lower()
         return host, None
     parts = [p for p in raw.strip("/").split("/") if p]
     if len(parts) == 2:
         return None, f"{parts[0]}/{parts[1]}".lower()
-    if len(parts) >= 3 and ("." in parts[0] or parts[0].lower() == "localhost"):
-        host = parts[0].split(":", 1)[0].strip().lower() or None
-        return host, f"{parts[-2]}/{parts[-1]}".lower()
+    if len(parts) >= 3:
+        host = parts[0].rsplit("@", 1)[-1].strip().lower() or None
+        return host, "/".join(parts[1:]).lower()
     return None, None
 
 
 def _normalize_remote_slug(remote: str) -> str | None:
-    """Extract normalized ``owner/repo`` from a git remote URL, or ``None``."""
+    """Extract normalized repository path from a git remote URL, or ``None``."""
     return _normalize_remote_host_and_slug(remote)[1]
 
 

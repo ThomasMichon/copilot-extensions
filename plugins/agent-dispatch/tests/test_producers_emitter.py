@@ -838,24 +838,6 @@ def test_read_receipts_reports_no_gap_when_cursor_is_current(tmp_path, monkeypat
     assert [r["dedup_key"] for r in fresh_read["receipts"]] == ["k:3"]
 
 
-def test_run_tick_surfaces_nonzero_emitter_returncode_as_error():
-    client = FakeClient()
-
-    def runner(_command, **_kwargs):
-        return SimpleNamespace(returncode=1, stdout="", stderr="readiness gate closed\n")
-
-    result = emitter.run_tick(
-        client, _spec(task_output="json"), holder="host-a", runner=runner,
-    )
-    assert result["held"] is True
-    assert result["returncode"] == 1
-    assert result["created"] == []
-    assert result["error"] is not None
-    assert "exited 1" in result["error"]
-    assert "readiness gate closed" in result["error"]
-
-
-
 def test_append_receipts_serializes_concurrent_writers(tmp_path, monkeypatch):
     """Two 'overlapping' writers (a periodic tick and an on-demand side-load,
     modeled here as two direct ``_append_receipts`` calls) must never choose

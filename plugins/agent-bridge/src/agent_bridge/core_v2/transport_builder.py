@@ -210,17 +210,54 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
     request_copilot_args = (
         tuple(str(item) for item in raw_extra) if isinstance(raw_extra, list) else ()
     )
-    prepare_target = (
-        target
-        if (
-            target.type == "local"
-            and target.local_plugin_preparation
-            and not target.spawn_command
-            and not target.codespace
-            and not target.container
+    prepare_target: SpawnTarget | None = None
+    if (
+        target.type == "local"
+        and target.local_plugin_preparation
+        and not target.spawn_command
+        and not target.codespace
+        and not target.container
+    ):
+        from dataclasses import replace
+
+        from agent_bridge.caller_session import normalize_caller_session_id
+        from agent_bridge.spawn_target import REQUEST_OVERRIDES_KEY
+        from agent_bridge.venue_plugins import with_controller_origin
+
+        bound = target
+        existing_venue = bound.venue if isinstance(bound.venue, dict) else {}
+        existing_overrides = existing_venue.get(REQUEST_OVERRIDES_KEY)
+        controller_origin = (
+            existing_overrides if isinstance(existing_overrides, dict) else {}
+        ).get(
+            "controller_worktree_origin",
+            "explicit" if bound.caller_worktree is not None else "affinity",
         )
-        else None
-    )
+        raw_caller_id = metadata.get("caller_id")
+        caller_id = (
+            str(raw_caller_id) if isinstance(raw_caller_id, str) and raw_caller_id else None
+        )
+        raw_caller_owner_ref = metadata.get("caller_owner_ref")
+        caller_owner_ref = (
+            str(raw_caller_owner_ref)
+            if isinstance(raw_caller_owner_ref, str) and raw_caller_owner_ref
+            else None
+        )
+        raw_caller_session_id = metadata.get("caller_session_id")
+        caller_session_id = (
+            str(raw_caller_session_id)
+            if isinstance(raw_caller_session_id, str) and raw_caller_session_id
+            else None
+        )
+        if caller_id and bound.caller_worktree is None and controller_origin != "explicit":
+            bound = replace(bound, caller_worktree=caller_id)
+        if caller_owner_ref is not None and bound.caller_owner_ref is None:
+            bound = replace(bound, caller_owner_ref=caller_owner_ref)
+        prepare_target = with_controller_origin(
+            bound,
+            str(controller_origin),
+            caller_session_id=normalize_caller_session_id(caller_session_id),
+        )
     return LocalDriverVenueTransport(
         child_argv=_local_child_argv(target, metadata),
         venue_id="local",

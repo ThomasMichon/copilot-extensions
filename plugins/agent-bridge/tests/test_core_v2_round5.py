@@ -486,10 +486,20 @@ async def test_round5_workspace_conflict_hosting_policy_cold_drain_and_cutover_s
                 "target": json.loads(prep_target.to_json()),
                 "cwd": str(ws),
                 "copilot_args": ["--model", "model-a"],
+                "caller_id": "wt-caller-1",
+                "caller_owner_ref": "host/proj/wt-caller-1#sess-qual-1",
+                "caller_session_id": "sess-qual-1",
             },
         )
         assert isinstance(prep_tr, LocalDriverVenueTransport)
         assert prep_tr._prepare_target is not None
+        assert prep_tr._prepare_target.caller_worktree == "wt-caller-1"
+        assert prep_tr._prepare_target.caller_owner_ref == "host/proj/wt-caller-1#sess-qual-1"
+        from agent_bridge.spawn_target import REQUEST_OVERRIDES_KEY
+
+        prov = (prep_tr._prepare_target.venue or {}).get(REQUEST_OVERRIDES_KEY, {})
+        assert prov.get("controller_worktree_origin") == "affinity"
+        assert prov.get("controller_session_id") == "sess-qual-1"
         seen_prep_args: list[str] = []
 
         async def _fake_prepare(target_arg: Any, work_dir: str, env_arg: dict[str, str], *, prepared_context: dict[str, Any]) -> list[str]:
@@ -498,11 +508,16 @@ async def test_round5_workspace_conflict_hosting_policy_cold_drain_and_cutover_s
             prepared_context["applicable"] = True
             return ["--plugin-dir", "/prepared-new"]
 
+        custom_copilot = ws / "custom-copilot"
+        custom_copilot.write_text("#!/bin/sh\n", encoding="utf-8")
+        custom_copilot.chmod(0o755)
         monkeypatch.setattr("agent_bridge.venue_plugins.prepare_local_plugins", _fake_prepare)
-        resolved_argv, resolved_env = await prep_tr._resolve_launch_inputs(None)
+        resolved_argv, resolved_env = await prep_tr._resolve_launch_inputs(
+            {"COPILOT_PATH": str(custom_copilot)}
+        )
         assert seen_prep_args == [str(ws)]
         assert resolved_argv == (
-            "copilot",
+            str(custom_copilot),
             "--acp",
             "--allow-all",
             "--plugin-dir",

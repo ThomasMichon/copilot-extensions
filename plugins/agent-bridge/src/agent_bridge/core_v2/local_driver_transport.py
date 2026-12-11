@@ -355,7 +355,7 @@ class LocalDriverVenueTransport:
             return self._child_argv, (dict(env) if env is not None else None)
         from agent_bridge.hosting_policy import require_path_hosting
         from agent_bridge.local_launch_env import apply_local_launch_env_defaults
-        from agent_bridge.transport import _prepared_plugin_args
+        from agent_bridge.transport import _find_copilot, _prepared_plugin_args
         from agent_bridge.venue_plugins import prepare_local_plugins
 
         target = replace(self._prepare_target, prepared_plugins=None)
@@ -374,8 +374,8 @@ class LocalDriverVenueTransport:
         )
         full_args = [*native_args, *self._request_copilot_args]
         apply_local_launch_env_defaults(launch_env, work_dir, plugin_args=full_args)
-        base_cmd = [str(target.copilot_path), "--acp"] if target.copilot_path else ["copilot", "--acp"]
-        resolved_argv = tuple([*base_cmd, *full_args])
+        copilot_cmd = _find_copilot(launch_env, cwd=work_dir, explicit_path=target.copilot_path)
+        resolved_argv = tuple([copilot_cmd, "--acp", *full_args])
         env_overrides = dict(env) if env is not None else {}
         for key, value in launch_env.items():
             if base_env.get(key) != value:

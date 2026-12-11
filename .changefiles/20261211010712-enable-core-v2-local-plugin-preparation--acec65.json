@@ -1,0 +1,13 @@
+{
+  "comment": "Enable core_v2 local plugin preparation in agent-bridge, host-qualified full-path repo matching in WorktreesWorkspaceAuthority, and non-zero emitter exit error surfacing.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
