@@ -280,9 +280,20 @@ Maintainer rights. Contributor PRs retain their separate human-acceptance gate.
 The `maintainer-approval` check states that policy for the current head: it
 passes for a Contributor PR only after a Maintainer approves the exact current
 head, and for a Maintainer's PR once Copilot has reviewed the current head.
-It re-evaluates itself after Copilot's review, normally within minutes plus
-Actions queue time; re-run it by hand only if it is still stale after about
-an hour. Once it is a required check (see [docs/pipelines.md § Author-aware
+Because GitHub holds Copilot's own `pull_request_review` triggers for Actions
+approval, `maintainer-approval` catches up unread reviews automatically on
+every `Pull request signal` and `CI` workflow completion (and on an optional
+`repository_dispatch` webhook event or its scheduled backstop). If Copilot has
+**already** posted a review on the exact current `HEAD` and
+`maintainer-approval` still reports *"waiting for a Copilot review"* after a
+couple of minutes during a quiet period, dispatch it **once** from `main`
+(never `--ref dev`, and never in a polling/retry loop):
+
+```bash
+gh workflow run maintainer-approval.yml --ref main -f pull_request_number=<PR>
+```
+
+Once it is a required check (see [docs/pipelines.md § Author-aware
 `maintainer-approval` check](docs/pipelines.md#author-aware-maintainer-approval-check)),
 read it rather than `reviewDecision`/`REVIEW_REQUIRED`.
 

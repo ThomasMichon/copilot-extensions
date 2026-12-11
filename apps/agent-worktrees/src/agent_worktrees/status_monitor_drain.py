@@ -15,6 +15,7 @@ from zdd import lifecycle
 BUSY_REASONS = (
     "sweep", "hook", "classify", "tracking-write", "worktrees-feed", "worktrees-read",
     "repos-map-read", "repos-map-producer", "agenda-read", "agenda-publish", "agenda-feed",
+    "fleet-mirror-read", "fleet-mirror-apply", "fleet-mirror-feed",
     "configuration-owner-read",
 )
 COUNT_FIELDS = (*BUSY_REASONS, "tracking-write-compute", "lifecycle")

@@ -11,6 +11,8 @@
 // base branch, never the PR head. Nothing from the PR head is executed.
 const CONTEXT = "maintainer-approval";
 const BASE = "dev";
+const CI_PATH = ".github/workflows/ci.yml";
+const REVIEW_DISPATCH_EVENT = "maintainer-approval-review-submitted";
 const COPILOT_LOGINS = new Set(["copilot", "copilot-pull-request-reviewer[bot]"]);
 const DECISIVE = new Set(["APPROVED", "CHANGES_REQUESTED", "DISMISSED"]);
 const SHA = /^[0-9a-f]{40}$/;
@@ -294,12 +296,12 @@ async function staleHeads({ github, context, now = Date.now() }) {
 
 // Resolves the heads to (re-)evaluate. A push to the base branch can only be
 // a reviewed CODEOWNERS (roster) change and a scoped rollout dispatch can
-// affect every open base PR, and a scheduled run catches up reviews whose own
-// signal was held. Other events use the shared PR-signal selection. GitHub
-// delays scheduled runs by up to hours under load, or drops them, so every
-// signal run also catches up stale heads, concurrently with its own
-// selection. That part is best-effort: the signal's own heads are still
-// evaluated if it fails.
+// affect every open base PR, and scheduled / completed-CI / webhook-dispatch
+// runs catch up reviews whose own signal was held. Other events use the shared
+// PR-signal selection. GitHub delays scheduled runs by up to hours under load,
+// or drops them, so every signal run and every completed CI run also catches
+// up stale heads (on signal runs, concurrently with the signal's own
+// selection, best-effort so the signal's heads are still evaluated if it fails).
 async function resolveHeads({ github, context, core }) {
   const inputs = context.payload.inputs;
   const allOpen = context.eventName === "workflow_dispatch" &&
@@ -308,6 +310,30 @@ async function resolveHeads({ github, context, core }) {
     throw new Error("An all-open refresh requires main and cannot select a PR number.");
   }
   if (context.eventName === "schedule") return staleHeads({ github, context });
+  if (context.eventName === "workflow_run" && context.payload?.workflow_run?.path === CI_PATH) {
+    return staleHeads({ github, context });
+  }
+  if (context.eventName === "repository_dispatch") {
+    const action = String(context.payload?.action || "");
+    if (action !== REVIEW_DISPATCH_EVENT) {
+      throw new Error(`Unexpected repository_dispatch action: ${action}`);
+    }
+    const rawNumber = String(context.payload?.client_payload?.pull_request_number ?? "").trim();
+    if (!rawNumber) return staleHeads({ github, context });
+    if (!/^[1-9][0-9]*$/.test(rawNumber)) {
+      throw new Error(`Invalid pull request number: ${rawNumber}`);
+    }
+    const stale = staleHeads({ github, context }).catch((error) => {
+      core?.warning?.(`Could not catch up heads with unread reviews: ${error.message}`);
+      return [];
+    });
+    const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: Number(rawNumber) });
+    const heads = new Set(
+      pr.state === "open" && pr.base.ref === BASE && SHA.test(String(pr.head?.sha || "")) ? [pr.head.sha] : [],
+    );
+    for (const head of await stale) heads.add(head);
+    return [...heads].sort();
+  }
   const stale = context.eventName !== "workflow_run" ? [] : staleHeads({ github, context }).catch((error) => {
     core?.warning?.(`Could not catch up heads with unread reviews: ${error.message}`);
     return [];
@@ -326,4 +352,7 @@ async function resolveHeads({ github, context, core }) {
   return [...heads].sort();
 }
 
-module.exports = { CONTEXT, parseRoster, decide, publishHead, resolveHeads, staleHeads };
+module.exports = {
+  CONTEXT, CI_PATH, REVIEW_DISPATCH_EVENT,
+  parseRoster, decide, publishHead, resolveHeads, staleHeads,
+};
