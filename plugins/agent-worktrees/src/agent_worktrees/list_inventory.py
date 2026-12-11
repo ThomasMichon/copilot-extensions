@@ -31,6 +31,8 @@ def validate_inventory_args(args: argparse.Namespace) -> str | None:
         getattr(args, "all_projects", False) or has_inventory_transforms(args)
     ):
         return "--follow cannot be combined with --all-projects or inventory filter/sort flags"
+    if getattr(args, "glance", False) and has_inventory_transforms(args):
+        return "--glance cannot be combined with inventory filter/sort flags"
     if getattr(args, "all_projects", False):
         for flag, attr in (
             ("--stream", "stream"),
@@ -74,6 +76,12 @@ def _row_closure_labels(row: dict[str, Any]) -> tuple[str, str, bool]:
 
 
 def _is_active_row(row: dict[str, Any]) -> bool:
+    if (
+        row.get("session_lock_live") is True
+        or row.get("session_bound_live") is True
+        or row.get("session_bridge_live") is True
+    ):
+        return True
     label, display_label, _fresh_final = _row_closure_labels(row)
     state = str(row.get("state") or "").upper()
     return "ACTIVE" in (label, display_label, state)
@@ -82,6 +90,48 @@ def _is_active_row(row: dict[str, Any]) -> bool:
 def _is_final_row(row: dict[str, Any]) -> bool:
     label, display_label, fresh_final = _row_closure_labels(row)
     return fresh_final or label == "FINAL" or display_label == "FINAL"
+
+
+def attach_local_closure(row: dict[str, Any], rec: tracking.WorktreeRecord) -> None:
+    """Attach a bounded cached closure descriptor to ``row`` when absent."""
+    if isinstance(row.get("closure"), dict):
+        return
+    from . import closure_descriptor, finalized_checkout, git_ops, prune, session_lease
+
+    raw_state = str(row.get("state") or rec.git_state or "").strip().lower()
+    state_map = {member.value: member for member in git_ops.WorktreeState}
+    git_state = state_map.get(raw_state)
+    if git_state is None:
+        git_state = (
+            git_ops.WorktreeState.COMPLETED
+            if rec.status == "finalized"
+            else git_ops.WorktreeState.UNKNOWN
+        )
+    dirty_val = row.get("dirty")
+    dirty = dirty_val if isinstance(dirty_val, int) else (1 if git_state == git_ops.WorktreeState.DIRTY else 0)
+    if git_state == git_ops.WorktreeState.DIRTY and dirty == 0:
+        dirty = 1
+    info = git_ops.WorktreeStateInfo(state=git_state, dirty=dirty)
+    turns_val = row.get("turn_count")
+    turns = turns_val if isinstance(turns_val, int) else (rec.session_turns or 0)
+    disp = prune.cleanup_disposition(rec, info, turn_count=turns)
+    desc = closure_descriptor.assemble_closure_descriptor(
+        rec,
+        info,
+        disp,
+        held_claims=session_lease.effective_held_claim_count(rec),
+        open_follow_ups=tracking.effective_open_follow_up_count(rec),
+        evidence_mode="cached",
+        turn_count=turns,
+        cross_machine_claims=prune.cross_machine_claim_count(rec),
+        finalized_checkout_current=(
+            dirty == 0
+            and git_state in (git_ops.WorktreeState.COMPLETED, git_ops.WorktreeState.ACTIVE)
+            and finalized_checkout.matches(rec)
+        ),
+        settled_sessions=session_lease.effective_settled_session_count(rec),
+    )
+    row["closure"] = desc.to_dict()
 
 
 def _started_at_instant(raw: object) -> tuple[int, datetime]:
@@ -179,10 +229,20 @@ def filter_and_sort_records(
             continue
         if not_active:
             norm = sessions._normalize_path(rec.worktree_path) if rec.worktree_path else ""
-            if (active_paths and norm in active_paths) or (rec.git_state or "").lower() == "active":
+            if (
+                (active_paths and norm in active_paths)
+                or (rec.git_state or "").lower() == "active"
+                or rec.bound_live is True
+            ):
                 continue
-        if not_final and rec.status == "finalized" and not rec.live_resources and not tracking.effective_open_follow_up_count(rec):
-            continue
+        if not_final:
+            probe_row: dict[str, Any] = {
+                "state": rec.git_state or "",
+                "turn_count": rec.session_turns or 0,
+            }
+            attach_local_closure(probe_row, rec)
+            if _is_final_row(probe_row):
+                continue
         selected.append(rec)
 
     sort_mode = getattr(args, "sort", "default") or "default"
@@ -249,6 +309,7 @@ def _rows_from_tracking_fallback(
             if rec.session_summary and not (raw.get("title") and raw["title"] != "null"):
                 raw["title"] = rec.session_summary
             _overlay_cached_state(raw, rec)
+            attach_local_closure(raw, rec)
             if not raw.get("repo"):
                 raw["repo"] = project
             rows.append(raw)
@@ -337,6 +398,12 @@ def cmd_list_all_projects(args: argparse.Namespace) -> int:
         })
         return 0
 
+    failed_projects = [p for p in project_summaries if p["status"] == "error"]
+    for failed in failed_projects:
+        output.warn(f"Project '{failed['project']}' failed: {failed.get('error', 'unknown error')}")
+    if projects and len(failed_projects) == len(projects):
+        output.err("All project reads failed; no inventory available.")
+        return 1
     if not final_rows:
         print("No matching tracked worktrees across registered projects.")
         return 0
