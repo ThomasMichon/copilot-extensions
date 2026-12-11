@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 from collections.abc import Callable, Generator
 from pathlib import Path
@@ -13,6 +14,7 @@ from .fleet_mirror import (
     FleetMirrorStore,
     validate_origin_env_id,
     validate_project,
+    validate_stage_id,
 )
 from .handoff_prompt_receipt_control import unique_object
 
@@ -32,7 +34,16 @@ FRAME_BYTES = 256 * 1024
 
 _READ_FIELDS = frozenset({"contract_version", "project", "origin_env_id"})
 _FEED_FIELDS = frozenset({"contract_version", "project", "origin_env_id", "after_seq"})
-_APPLY_OPS = frozenset({"snapshot", "delta", "feed_transaction", "connection_state", "remove_peer"})
+_APPLY_OPS = frozenset({
+    "snapshot",
+    "snapshot_begin",
+    "snapshot_chunk",
+    "snapshot_commit",
+    "delta",
+    "feed_transaction",
+    "connection_state",
+    "remove_peer",
+})
 
 
 def error_envelope(code: str, message: str) -> dict[str, Any]:
@@ -78,6 +89,30 @@ def encode_result(result: dict[str, Any]) -> bytes:
     return encode_frame({"version": 1, "result": result})
 
 
+def _require_str(payload: dict[str, Any], key: str) -> str:
+    value = payload.get(key)
+    if not isinstance(value, str):
+        raise FleetMirrorError(f"missing or invalid string field: {key}")
+    return value
+
+
+def _require_int(payload: dict[str, Any], key: str) -> int:
+    value = payload.get(key)
+    if type(value) is not int:
+        raise FleetMirrorError(f"missing or invalid integer field: {key}")
+    return value
+
+
+def _require_float(payload: dict[str, Any], key: str) -> float:
+    value = payload.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise FleetMirrorError(f"missing or invalid numeric field: {key}")
+    result = float(value)
+    if not math.isfinite(result):
+        raise FleetMirrorError(f"non-finite numeric field: {key}")
+    return result
+
+
 def _parse_filter(payload: dict[str, Any], *, allowed: frozenset[str]) -> tuple[str | None, str | None]:
     if set(payload) - allowed:
         raise FleetMirrorError("unexpected fleet-mirror request fields")
@@ -94,17 +129,30 @@ def _parse_filter(payload: dict[str, Any], *, allowed: frozenset[str]) -> tuple[
 class FleetMirrorRuntime:
     """Resident fleet-mirror store + condition-variable push-feed lifecycle owner."""
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(
+        self,
+        db_path: Path | str,
+        *,
+        read_elected: Callable[[], bool] | None = None,
+    ) -> None:
         self._condition = threading.Condition()
         self._subscribers: dict[object, dict[str, Any]] = {}
         self._closed: str | None = "unready"
+        self._read_elected = read_elected
         self.store = FleetMirrorStore(db_path, on_change=self._on_store_change)
 
     def _on_store_change(self, _seq: int) -> None:
         with self._condition:
             self._condition.notify_all()
 
-    def activate(self) -> None:
+    def activate(
+        self,
+        *,
+        generation: str | None = None,
+        authority_check: Callable[[], bool] | None = None,
+    ) -> None:
+        if generation is not None:
+            self.store.activate(generation=generation, authority_check=authority_check)
         with self._condition:
             self._closed = None
             self._condition.notify_all()
@@ -136,6 +184,8 @@ class FleetMirrorRuntime:
 
     def handle(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Dispatch one point request (``fleet-mirror-read`` or ``fleet-mirror-apply``)."""
+        if self._read_elected is not None and not self._read_elected():
+            self.close("superseded")
         with self._condition:
             closed = self._closed
         if closed is not None:
@@ -161,41 +211,79 @@ class FleetMirrorRuntime:
         }
 
     def apply(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Apply one peer snapshot, delta, feed transaction, connection state, or removal."""
+        """Apply one peer snapshot, chunked snapshot stage, delta, feed transaction, or state change."""
         cv = payload.get("contract_version", CONTRACT_VERSION)
         if type(cv) is not int or cv != CONTRACT_VERSION:
             raise FleetMirrorError("unsupported fleet-mirror contract_version")
         op = payload.get("op")
         if not isinstance(op, str) or op not in _APPLY_OPS:
             raise FleetMirrorError(f"invalid fleet-mirror op: {op!r}")
-        origin_env_id = payload.get("origin_env_id")
-        project = payload.get("project")
+
+        if op == "snapshot_begin":
+            stage_id = validate_stage_id(_require_str(payload, "stage_id"))
+            self.store.stage_snapshot_begin(
+                stage_id,
+                _require_str(payload, "origin_env_id"),
+                _require_str(payload, "project"),
+                generation=_require_str(payload, "generation"),
+                revision=_require_int(payload, "revision"),
+                observed_at=_require_float(payload, "observed_at"),
+                expected_count=_require_int(payload, "expected_count"),
+            )
+            return {"ok": True, "contract_version": CONTRACT_VERSION, "stage_id": stage_id}
+
+        if op == "snapshot_chunk":
+            stage_id = validate_stage_id(_require_str(payload, "stage_id"))
+            rows = payload.get("rows")
+            if not isinstance(rows, list):
+                raise FleetMirrorError("snapshot_chunk op requires a list of rows")
+            staged_count = self.store.stage_snapshot_chunk(stage_id, rows)
+            return {
+                "ok": True,
+                "contract_version": CONTRACT_VERSION,
+                "stage_id": stage_id,
+                "staged_count": staged_count,
+            }
+
+        if op == "snapshot_commit":
+            stage_id = validate_stage_id(_require_str(payload, "stage_id"))
+            seq = self.store.stage_snapshot_commit(stage_id)
+            return {"ok": True, "contract_version": CONTRACT_VERSION, "mirror_seq": seq}
+
+        origin_env_id = _require_str(payload, "origin_env_id")
+        project = _require_str(payload, "project")
         if op == "snapshot":
             rows = payload.get("rows")
             if not isinstance(rows, list):
                 raise FleetMirrorError("snapshot op requires a list of rows")
+            raw_expected = payload.get("expected_count")
+            expected_count = None if raw_expected is None else _require_int(payload, "expected_count")
             seq = self.store.apply_snapshot(
                 origin_env_id,
                 project,
-                generation=payload.get("generation"),
-                revision=payload.get("revision"),
-                observed_at=payload.get("observed_at"),
+                generation=_require_str(payload, "generation"),
+                revision=_require_int(payload, "revision"),
+                observed_at=_require_float(payload, "observed_at"),
                 rows=rows,
+                expected_count=expected_count,
             )
         elif op == "delta":
             upserts = payload.get("upserts", [])
             deletes = payload.get("deletes", [])
             if not isinstance(upserts, list) or not isinstance(deletes, list):
                 raise FleetMirrorError("delta op requires list upserts/deletes")
+            raw_expected = payload.get("expected_count")
+            expected_count = None if raw_expected is None else _require_int(payload, "expected_count")
             seq = self.store.apply_delta(
                 origin_env_id,
                 project,
-                generation=payload.get("generation"),
-                base_revision=payload.get("base_revision"),
-                revision=payload.get("revision"),
-                observed_at=payload.get("observed_at"),
+                generation=_require_str(payload, "generation"),
+                base_revision=_require_int(payload, "base_revision"),
+                revision=_require_int(payload, "revision"),
+                observed_at=_require_float(payload, "observed_at"),
                 upserts=upserts,
                 deletes=deletes,
+                expected_count=expected_count,
             )
         elif op == "feed_transaction":
             frames = payload.get("frames")
@@ -203,11 +291,14 @@ class FleetMirrorRuntime:
                 raise FleetMirrorError("feed_transaction op requires a list of frames")
             seq = self.store.apply_feed_transaction(origin_env_id, project, frames)
         elif op == "connection_state":
+            raw_err = payload.get("error")
+            if raw_err is not None and not isinstance(raw_err, str):
+                raise FleetMirrorError("invalid error field")
             seq = self.store.set_connection_state(
                 origin_env_id,
                 project,
-                payload.get("conn_state"),
-                error=payload.get("error"),
+                _require_str(payload, "conn_state"),
+                error=raw_err,
             )
         else:
             seq = self.store.remove_peer(origin_env_id, project)
@@ -232,6 +323,9 @@ class FleetMirrorRuntime:
             yield {"type": "error", **error_envelope(exc.code, str(exc))}
             return
 
+        if self._read_elected is not None and not self._read_elected():
+            self.close("superseded")
+
         key = object()
         with self._condition:
             reason = self._closed
@@ -249,6 +343,8 @@ class FleetMirrorRuntime:
             while True:
                 if disconnected():
                     return
+                if self._read_elected is not None and not self._read_elected():
+                    self.close("superseded")
                 with self._condition:
                     closed = subscriber["closed"] or self._closed
                 if closed is not None:

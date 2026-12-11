@@ -165,7 +165,10 @@ class WorktreesRuntime:
         from .worktrees_refresh import RefreshRequests
 
         self.agendas = AgendaRuntime(self)
-        self.fleet_mirror = FleetMirrorRuntime(self.store.db_path.parent / "worktrees-fleet-mirror.sqlite3")
+        self.fleet_mirror = FleetMirrorRuntime(
+            self.store.db_path.parent / "worktrees-fleet-mirror.sqlite3",
+            read_elected=lambda: True if self._read_elected is None else self._read_elected(),
+        )
         self.observations = OwnerObservationAdapter(self)
         self.native_observations = NativeIntake(self)
         self.refreshes = RefreshRequests()
@@ -224,7 +227,7 @@ class WorktreesRuntime:
                 self.incremental.clear()
             self.feed.activate()
             self.agendas.activate()
-            self.fleet_mirror.activate()
+            self.fleet_mirror.activate(generation=self.store.generation, authority_check=self._elected)
             self.observations.activate()
             self.native_observations.activate()
             if self.hook_facts is not None:

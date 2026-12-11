@@ -113,7 +113,7 @@ def handle_control_request(
         payload = request.get("payload")
         if not isinstance(payload, dict):
             payload = {}
-        owner = cast("ControlServer", server.owner)
+        owner = server.owner
         if action in {"worktrees-read", "repos-map-read", "picker-bootstrap", "configuration-owner-read",
                       "agenda-read", "agenda-publish"} | observations.POINT_ACTIONS | fleet_mirror_tx.POINT_ACTIONS:
             current_read = "worktrees-read" if action == "picker-bootstrap" else action
