@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -330,15 +330,16 @@ async def test_cold_outages_recovery_admission_recognizes_facade_and_legacy(
     db = Database(tmp_path / "cold.db")
     db.create_session("sess-1", "sess-1", None, str(tmp_path), "local", "stopped", time.time())
     legacy = SessionManager(db, defer_rehydrate=True)
+    reg = SessionRegistryStore(tmp_path / "reg.db")
     facade = CoreV2SessionFacade(
         legacy_manager=legacy,
-        engine=SessionEngine(tmp_path / "ops.db", driver_factory=lambda _c: None),
-        registry=SessionRegistryStore(tmp_path / "reg.db"),
+        engine=SessionEngine(tmp_path / "ops.db", driver_factory=lambda c: _FakeDriver(c, reg)),
+        registry=reg,
         transport_factory=lambda _sid, _meta: _FakeTransport(),
         enabled=True,
     )
     try:
-        with cold_outages.recovery_admission(facade, "sess-1"):
+        with cold_outages.recovery_admission(cast(SessionManager, facade), "sess-1"):
             # Re-entering through facade._legacy inside the same task must not raise.
             with cold_outages.recovery_admission(legacy, "sess-1"):
                 assert cold_outages._same_manager(facade, legacy) is True

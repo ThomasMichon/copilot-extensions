@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -152,8 +152,8 @@ async def submit(
     owns_v2 = getattr(manager, "owns_core_v2_session", None)
     if callable(owns_v2) and owns_v2(session_id):
         if read_only:
-            return manager.read_native_bound_receipt_v2(session_id, request)
-        return await manager.submit_native_bound_prompt_v2(session_id, request)
+            return cast("dict[str, Any] | None", manager.read_native_bound_receipt_v2(session_id, request))
+        return cast("dict[str, Any] | None", await manager.submit_native_bound_prompt_v2(session_id, request))
 
     session = manager.get_session(session_id)
     if session is None or session.session_id != session_id:

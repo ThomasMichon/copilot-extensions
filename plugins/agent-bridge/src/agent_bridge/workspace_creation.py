@@ -20,9 +20,11 @@ from .creation_worktree_writer import bind_target, creation_writer
 from .acquisition_executor import executor
 from .acquisition_store import AcquisitionStore
 from .creation_custody import legacy_creation
-from .models import SessionStatus, StartSessionRequest, StartSessionResponse
+from .models import StartSessionResponse
 from .preference_models import PreferenceSource
 from .routes.worktrees import _fresh_start_locks
+from .session_start_models import StartSessionRequest
+from .session_status import SessionStatus
 from .worktree_head import parse_head_payload
 from .db import Database
 from .transport import SpawnTarget
@@ -43,7 +45,7 @@ def creation_fact_options(options: dict[str, Any]) -> dict[str, Any]:
     return facts
 
 
-def creation_facts(target: SpawnTarget, prompt: str | None, options: dict[str, Any]) -> dict:
+def creation_facts(target: SpawnTarget, prompt: str | None, options: dict[str, Any]) -> dict[str, Any]:
     return {
         "target": json.loads(target.to_json()), "prompt": prompt,
         "options": creation_fact_options(options),
@@ -59,8 +61,10 @@ async def allocate_workspace(
             "--interface", "acp", "--origin", "delegate", "--json"]
     if owner_ref:
         args += ["--owner-ref", owner_ref]
-    allocation = await worktree_command(
-        args, target.project, **({"before_spawn": before_spawn} if before_spawn is not None else {}),
+    allocation = (
+        await worktree_command(args, target.project, before_spawn=before_spawn)
+        if before_spawn is not None
+        else await worktree_command(args, target.project)
     )
     creation = allocation.get("creation")
     saved = allocation.get("worktree")
@@ -317,6 +321,7 @@ async def start(
                     async def before_launch() -> None:
                         try:
                             await require_target_hosting(target, operation="keyed creation")
+                            assert target.project is not None
                             current, current_head = await _workspace(
                                 target.project, worktree_id, expected=saved,
                             )
@@ -435,6 +440,7 @@ async def start(
                         ):
                             raise AcquisitionRefused("native_identity_changed", "strict creation recovery changed native identity")
                     async with session._turn_start_lock:
+                        assert target.project is not None
                         _, current_head = await _workspace(target.project, worktree_id, expected=saved)
                         if current_head != native:
                             raise AcquisitionRefused("head_changed", "native head changed before first-turn admission")
