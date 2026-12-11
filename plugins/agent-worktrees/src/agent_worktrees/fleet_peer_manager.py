@@ -32,6 +32,7 @@ MAX_TX_FRAMES = (2 * MAX_ROWS_PER_PEER) + 32
 @dataclass
 class _PeerState:
     spec: PeerSpec
+    incarnation: int
     stop_event: threading.Event
     thread: threading.Thread | None = None
     state: str = "starting"
@@ -44,6 +45,8 @@ class _PeerState:
 
 def _availability_status(value: object) -> tuple[str | None, str | None]:
     """Extract ``(status, reason)`` from an availability frame or header field."""
+    if value is None:
+        return "current", None
     if isinstance(value, Mapping):
         raw_status = value.get("status")
         raw_reason = value.get("reason")
@@ -64,24 +67,42 @@ class PeerSubscriptionManager:
         initial_backoff_s: float = DEFAULT_INITIAL_BACKOFF_S,
         max_backoff_s: float = DEFAULT_MAX_BACKOFF_S,
         cutover_delay_s: float = DEFAULT_CUTOVER_DELAY_S,
+        join_timeout_s: float = 3.0,
     ) -> None:
         self._store = store
         self._adapter = adapter
         self._initial_backoff_s = max(0.01, float(initial_backoff_s))
         self._max_backoff_s = max(self._initial_backoff_s, float(max_backoff_s))
         self._cutover_delay_s = max(0.0, float(cutover_delay_s))
+        self._join_timeout_s = max(0.05, float(join_timeout_s))
+        self._lifecycle_lock = threading.RLock()
+        self._write_lock = threading.Lock()
         self._lock = threading.Lock()
         self._global_stop = threading.Event()
         self._started = False
+        self._next_incarnation = 0
         self._peers: dict[tuple[str, str], _PeerState] = {}
+
+    def _allocate_state(self, spec: PeerSpec) -> _PeerState:
+        self._next_incarnation += 1
+        return _PeerState(spec=spec, incarnation=self._next_incarnation, stop_event=threading.Event())
+
+    def _is_active_incarnation(self, st: _PeerState) -> bool:
+        if self._is_stopped(st):
+            return False
+        key = (st.spec.origin_env_id, st.spec.project)
+        with self._lock:
+            current = self._peers.get(key)
+            return current is st and current.incarnation == st.incarnation
 
     def start(self, peers: Iterable[PeerSpec] | None = None) -> None:
         """Start supervising ``peers`` (or previously reconciled peers when ``None``)."""
-        with self._lock:
-            self._global_stop.clear()
-            self._started = True
-            target_peers = [st.spec for st in self._peers.values()] if peers is None else list(peers)
-        self.reconcile_peers(target_peers)
+        with self._lifecycle_lock:
+            with self._lock:
+                self._global_stop.clear()
+                self._started = True
+                target_peers = [st.spec for st in self._peers.values()] if peers is None else list(peers)
+            self.reconcile_peers(target_peers)
 
     def reconcile_peers(
         self,
@@ -97,82 +118,88 @@ class PeerSubscriptionManager:
                 raise FleetMirrorError("peer subscription count exceeds MAX_PEERS", code="capacity-exceeded")
             desired[key] = spec
 
-        to_stop: list[tuple[tuple[str, str], _PeerState, bool]] = []
-        to_start: list[tuple[tuple[str, str], _PeerState]] = []
-        with self._lock:
-            running = self._started and not self._global_stop.is_set()
-            for key in list(self._peers):
-                current = self._peers[key]
-                target = desired.get(key)
-                inactive = (
-                    running
-                    and (
-                        current.thread is None
-                        or not current.thread.is_alive()
-                        or current.stop_event.is_set()
-                    )
-                )
-                if target is None or target != current.spec or inactive:
-                    replaced = target is not None
-                    to_stop.append((key, self._peers.pop(key), replaced))
-                    current.stop_event.set()
-            for key, spec in desired.items():
-                if key not in self._peers:
-                    st = _PeerState(spec=spec, stop_event=threading.Event())
-                    self._peers[key] = st
-                    if running:
-                        to_start.append((key, st))
-
-        # Join stopped workers BEFORE launching replacements or updating teardown state so an
-        # exiting worker can never race and overwrite a replacement's or teardown's state.
-        for (origin_env_id, project), st, replaced in to_stop:
-            if st.thread is not None:
-                st.thread.join(timeout=3.0)
-            if not replaced:
-                if prune_removed:
-                    try:
-                        self._store.remove_peer(origin_env_id, project)
-                    except MirrorOwnershipSuperseded:
-                        pass
-                else:
-                    try:
-                        self._store.set_connection_state(
-                            origin_env_id,
-                            project,
-                            "disconnected",
-                            error="peer subscription removed",
+        with self._lifecycle_lock:
+            to_stop: list[tuple[tuple[str, str], _PeerState, bool]] = []
+            to_start: list[tuple[tuple[str, str], _PeerState]] = []
+            with self._lock:
+                running = self._started and not self._global_stop.is_set()
+                for key in list(self._peers):
+                    current = self._peers[key]
+                    target = desired.get(key)
+                    inactive = (
+                        running
+                        and (
+                            current.thread is None
+                            or not current.thread.is_alive()
+                            or current.stop_event.is_set()
                         )
-                    except (MirrorOwnershipSuperseded, FleetMirrorError):
-                        pass
+                    )
+                    if target is None or target != current.spec or inactive:
+                        replaced = target is not None
+                        to_stop.append((key, self._peers.pop(key), replaced))
+                        current.stop_event.set()
+                for key, spec in desired.items():
+                    if key not in self._peers:
+                        st = self._allocate_state(spec)
+                        self._peers[key] = st
+                        if running:
+                            to_start.append((key, st))
 
-        for _key, st in to_start:
-            self._launch_worker(st)
+            for (origin_env_id, project), st, replaced in to_stop:
+                if st.thread is not None:
+                    st.thread.join(timeout=self._join_timeout_s)
+                if not replaced:
+                    with self._write_lock:
+                        with self._lock:
+                            if (origin_env_id, project) in self._peers:
+                                continue
+                        if prune_removed:
+                            try:
+                                self._store.remove_peer(origin_env_id, project)
+                            except MirrorOwnershipSuperseded:
+                                pass
+                        else:
+                            try:
+                                if self._store.cursor(origin_env_id, project) is not None:
+                                    self._store.set_connection_state(
+                                        origin_env_id,
+                                        project,
+                                        "disconnected",
+                                        error="peer subscription removed",
+                                    )
+                            except (MirrorOwnershipSuperseded, FleetMirrorError):
+                                pass
+
+            for _key, st in to_start:
+                self._launch_worker(st)
 
     def stop(self, *, timeout: float = 5.0) -> None:
         """Stop all peer subscriber threads cleanly and mark retained peers disconnected."""
-        with self._lock:
-            self._global_stop.set()
-            self._started = False
-            items = list(self._peers.items())
-            for _key, st in items:
-                st.stop_event.set()
-        deadline = time.monotonic() + max(0.1, float(timeout))
-        for (origin_env_id, project), st in items:
-            if st.thread is not None:
-                remaining = max(0.0, deadline - time.monotonic())
-                st.thread.join(timeout=remaining)
+        with self._lifecycle_lock:
             with self._lock:
-                st.state = "stopped"
-            try:
-                if self._store.cursor(origin_env_id, project) is not None:
-                    self._store.set_connection_state(
-                        origin_env_id,
-                        project,
-                        "disconnected",
-                        error="peer subscription manager stopped",
-                    )
-            except (MirrorOwnershipSuperseded, FleetMirrorError):
-                pass
+                self._global_stop.set()
+                self._started = False
+                items = list(self._peers.items())
+                for _key, st in items:
+                    st.stop_event.set()
+            deadline = time.monotonic() + max(0.1, float(timeout))
+            for (origin_env_id, project), st in items:
+                if st.thread is not None:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    st.thread.join(timeout=remaining)
+                with self._lock:
+                    st.state = "stopped"
+                with self._write_lock:
+                    try:
+                        if self._store.cursor(origin_env_id, project) is not None:
+                            self._store.set_connection_state(
+                                origin_env_id,
+                                project,
+                                "disconnected",
+                                error="peer subscription manager stopped",
+                            )
+                    except (MirrorOwnershipSuperseded, FleetMirrorError):
+                        pass
 
     def status(self) -> list[dict[str, Any]]:
         """Return bounded diagnostics for every supervised peer."""
@@ -223,26 +250,41 @@ class PeerSubscriptionManager:
         *,
         error: str | None,
     ) -> bool:
-        """Update mirror conn_state; return False if resident ownership was superseded."""
-        try:
-            self._store.set_connection_state(
+        """Update mirror conn_state fenced by incarnation; return False if stopped or superseded."""
+        with self._write_lock:
+            if not self._is_active_incarnation(st):
+                return False
+            try:
+                self._store.set_connection_state(
+                    st.spec.origin_env_id,
+                    st.spec.project,
+                    conn_state,
+                    error=error,
+                )
+                return True
+            except MirrorOwnershipSuperseded:
+                with self._lock:
+                    st.state = "superseded"
+                    st.last_error = "fleet mirror ownership superseded"
+                st.stop_event.set()
+                return False
+            except FleetMirrorError:
+                return True
+
+    def _safe_apply_transaction(self, st: _PeerState, tx_frames: list[dict[str, Any]]) -> bool:
+        """Commit one feed transaction fenced by incarnation; return False if retired."""
+        with self._write_lock:
+            if not self._is_active_incarnation(st):
+                return False
+            self._store.apply_feed_transaction(
                 st.spec.origin_env_id,
                 st.spec.project,
-                conn_state,
-                error=error,
+                tx_frames,
             )
-            return True
-        except MirrorOwnershipSuperseded:
-            with self._lock:
-                st.state = "superseded"
-                st.last_error = "fleet mirror ownership superseded"
-            st.stop_event.set()
-            return False
-        except FleetMirrorError:
             return True
 
     def _apply_availability(self, st: _PeerState, availability: object) -> bool:
-        """Propagate remote availability degradation/recovery into mirror and diagnostics."""
+        """Propagate remote availability degradation/recovery (including ``None`` recovery)."""
         avail_status, avail_reason = _availability_status(availability)
         if avail_status is None:
             return True
@@ -264,23 +306,28 @@ class PeerSubscriptionManager:
         first_attempt = True
         force_snapshot = False
         consecutive_soft_retries = 0
-        while not self._is_stopped(st):
+        while self._is_active_incarnation(st):
+            was_first = first_attempt
             if not first_attempt:
                 with self._lock:
                     st.reconnects += 1
             first_attempt = False
 
+            cursor = self._store.cursor(st.spec.origin_env_id, st.spec.project)
+            if was_first and cursor is not None and cursor["conn_state"] == "live":
+                # Retained peer state from an unclean previous shutdown is stale until usable data arrives.
+                if not self._safe_set_state(st, "stale", error="reconnecting to peer"):
+                    return
+
             if force_snapshot:
                 after_gen: str | None = None
                 after_rev: int | None = None
+            elif cursor is not None and cursor["origin_generation"]:
+                after_gen = str(cursor["origin_generation"])
+                after_rev = int(cursor["origin_revision"])
             else:
-                cursor = self._store.cursor(st.spec.origin_env_id, st.spec.project)
-                if cursor is not None and cursor["origin_generation"]:
-                    after_gen = str(cursor["origin_generation"])
-                    after_rev = int(cursor["origin_revision"])
-                else:
-                    after_gen = None
-                    after_rev = None
+                after_gen = None
+                after_rev = None
 
             with self._lock:
                 st.state = "connecting"
@@ -299,7 +346,7 @@ class PeerSubscriptionManager:
                 tx_frames: list[dict[str, Any]] | None = None
                 expected_end: str | None = None
                 for frame in stream:
-                    if self._is_stopped(st):
+                    if not self._is_active_incarnation(st):
                         return
                     kind = frame.get("type")
                     if kind in {"heartbeat", "pending"}:
@@ -334,11 +381,8 @@ class PeerSubscriptionManager:
                         raise PeerTransportError("feed transaction exceeded frame bound")
                     if kind == expected_end:
                         tx_head = tx_frames[0]
-                        self._store.apply_feed_transaction(
-                            st.spec.origin_env_id,
-                            st.spec.project,
-                            tx_frames,
-                        )
+                        if not self._safe_apply_transaction(st, tx_frames):
+                            return
                         if tx_head.get("type") == "begin":
                             force_snapshot = False
                         tx_frames = None
@@ -354,9 +398,9 @@ class PeerSubscriptionManager:
                         if "availability" in tx_head:
                             if not self._apply_availability(st, tx_head.get("availability")):
                                 return
-                if tx_frames is not None and not self._is_stopped(st):
+                if tx_frames is not None and self._is_active_incarnation(st):
                     raise PeerTransportError("peer stream closed mid-transaction")
-                if not cutover_reconnect and not self._is_stopped(st):
+                if not cutover_reconnect and self._is_active_incarnation(st):
                     failure_reason = "peer stream ended"
             except MirrorOwnershipSuperseded:
                 with self._lock:

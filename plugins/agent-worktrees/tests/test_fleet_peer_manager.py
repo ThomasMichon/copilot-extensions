@@ -141,6 +141,7 @@ def test_ssh_argv_builders_wrap_posix_shell_omit_cache_only_and_validate() -> No
     assert "--" in follow_argv
     assert follow_argv[-2] == "peer-a"
     assert follow_argv[-1].startswith("zsh -lc ")
+    assert "agent-worktrees --project demo list" in follow_argv[-1]
     assert "--follow" in follow_argv[-1] and "--current" in follow_argv[-1]
     assert "--cache-only" not in follow_argv[-1]
 
@@ -149,6 +150,7 @@ def test_ssh_argv_builders_wrap_posix_shell_omit_cache_only_and_validate() -> No
         origin_env_id="peer-w:windows", project="demo", ssh_alias="peer-w", platform="windows", shell="pwsh"
     )
     win_cmd = build_remote_follow_command(win_peer)
+    assert win_cmd.startswith("agent-worktrees --project demo list ")
     assert not win_cmd.startswith("bash ") and not win_cmd.startswith("zsh ")
     assert "--cache-only" not in win_cmd
 
@@ -196,9 +198,10 @@ def test_peer_manager_live_push_availability_disconnect_and_cutover(tmp_path: Pa
         yield {"type": "heartbeat"}
         yield from publication_frames(pub2, previous=pub1)
         allow_stale.wait(timeout=3.0)
-        yield {"type": "availability", "status": "stale", "reason": "git refresh timed out"}
+        yield {"type": "availability", "availability": {"status": "stale", "reason": "git refresh timed out"}}
         allow_recover.wait(timeout=3.0)
-        yield {"type": "availability", "status": "current"}
+        # Wire format for healthy availability recovery is explicit null (None).
+        yield {"type": "availability", "availability": None}
         allow_drop.wait(timeout=3.0)
         if not stop_event.is_set():
             raise PeerTransportError("ssh connection reset")
@@ -488,3 +491,121 @@ def test_ssh_follow_adapter_drains_heavy_stderr_without_deadlock_and_terminates(
     assert spawned_argv[0][0] == "ssh"
     assert frames[0]["type"] == "begin"
     assert frames[-1]["type"] == "done"
+
+
+def test_retired_worker_delayed_commit_cannot_overwrite_replacement(tmp_path: Path) -> None:
+    store = FleetMirrorStore(tmp_path / "mirror.sqlite3")
+    peer_v1 = PeerSpec(origin_env_id="peer-race:linux", project="demo", ssh_alias="peer-v1")
+    peer_v2 = PeerSpec(origin_env_id="peer-race:linux", project="demo", ssh_alias="peer-v2")
+    pub_old = {
+        "contract_version": 1,
+        "projection": {"schema_version": 1, "generation": "gen-old", "revision": 1, "observed_at": 100.0},
+        "worktrees": [_sample_row("wt-old", summary="stale-worker")],
+    }
+    pub_new = {
+        "contract_version": 1,
+        "projection": {"schema_version": 1, "generation": "gen-new", "revision": 1, "observed_at": 200.0},
+        "worktrees": [_sample_row("wt-new", summary="replacement")],
+    }
+
+    old_entered = threading.Event()
+    release_old = threading.Event()
+
+    def old_attempt(
+        _peer: PeerSpec, _gen: str | None, _rev: int | None, _stop: threading.Event
+    ) -> Iterator[dict[str, Any]]:
+        frames = list(publication_frames(pub_old, previous=None))
+        yield from frames[:-1]
+        old_entered.set()
+        release_old.wait(timeout=3.0)
+        yield frames[-1]
+
+    def new_attempt(
+        _peer: PeerSpec, _gen: str | None, _rev: int | None, stop_event: threading.Event
+    ) -> Iterator[dict[str, Any]]:
+        yield from publication_frames(pub_new, previous=None)
+        stop_event.wait(timeout=3.0)
+
+    adapter = _ScriptedAdapter([old_attempt, new_attempt])
+    manager = PeerSubscriptionManager(store, adapter, initial_backoff_s=0.02, join_timeout_s=0.05)
+    manager.start([peer_v1])
+    try:
+        assert old_entered.wait(timeout=3.0)
+        # Replace peer while old worker is blocked mid-transaction; short join returns before old finishes.
+        manager.reconcile_peers([peer_v2])
+        _wait_until(
+            lambda: (cur := store.cursor("peer-race:linux", "demo")) is not None
+            and cur["origin_generation"] == "gen-new"
+        )
+        # Now release old worker's final frame; incarnation fencing must prevent overwriting gen-new.
+        release_old.set()
+        time.sleep(0.1)
+        cur = store.cursor("peer-race:linux", "demo")
+        assert cur is not None and cur["origin_generation"] == "gen-new"
+        assert [w["wt"]["id"] for w in store.read_fleet()["worktrees"]] == ["wt-new"]
+    finally:
+        manager.stop()
+
+
+def test_retained_live_rows_marked_stale_while_reconnecting_after_unclean_shutdown(
+    tmp_path: Path,
+) -> None:
+    store = FleetMirrorStore(tmp_path / "mirror.sqlite3")
+    # Simulate retained DB rows still marked live after a previous unclean resident exit.
+    store.apply_snapshot(
+        "peer-boot:linux",
+        "demo",
+        generation="g-prev",
+        revision=3,
+        observed_at=50.0,
+        rows=[_sample_row("wt-retained")],
+    )
+    initial_cur = store.cursor("peer-boot:linux", "demo")
+    assert initial_cur is not None and initial_cur["conn_state"] == "live"
+
+    allow_publish = threading.Event()
+    saw_connecting = threading.Event()
+    pub_fresh = {
+        "contract_version": 1,
+        "projection": {"schema_version": 1, "generation": "g-prev", "revision": 4, "observed_at": 90.0},
+        "worktrees": [_sample_row("wt-fresh")],
+    }
+
+    def attempt(
+        _peer: PeerSpec, _gen: str | None, _rev: int | None, stop_event: threading.Event
+    ) -> Iterator[dict[str, Any]]:
+        saw_connecting.set()
+        allow_publish.wait(timeout=3.0)
+        yield from publication_frames(pub_fresh, previous=None)
+        stop_event.wait(timeout=3.0)
+
+    adapter = _ScriptedAdapter([attempt])
+    manager = PeerSubscriptionManager(store, adapter, initial_backoff_s=0.02)
+    manager.start([PeerSpec(origin_env_id="peer-boot:linux", project="demo", ssh_alias="peer-boot")])
+    try:
+        assert saw_connecting.wait(timeout=3.0)
+        cur_wait = store.cursor("peer-boot:linux", "demo")
+        assert cur_wait is not None and cur_wait["conn_state"] == "stale"
+
+        allow_publish.set()
+        _wait_until(
+            lambda: (cur := store.cursor("peer-boot:linux", "demo")) is not None
+            and cur["conn_state"] == "live"
+            and cur["origin_revision"] == 4
+        )
+    finally:
+        manager.stop()
+
+
+def test_ssh_stdout_close_without_process_exit_raises_transport_error() -> None:
+    # Subprocess closes stdout immediately but sleeps >2s so proc.wait(2.0) times out.
+    script = "import sys, time\nsys.stdout.close()\ntime.sleep(5)\n"
+
+    def fake_popen(argv: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        return subprocess.Popen([sys.executable, "-c", script], **kwargs)
+
+    adapter = SshFollowTransportAdapter(popen=fake_popen)
+    peer = PeerSpec(origin_env_id="peer-hang:linux", project="demo", ssh_alias="peer-hang")
+    with pytest.raises(PeerTransportError, match="without exiting"):
+        list(adapter.open_stream(peer, after_generation=None, after_revision=None, stop_event=threading.Event()))
+

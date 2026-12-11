@@ -139,6 +139,8 @@ def build_remote_follow_command(peer: PeerSpec) -> str:
         raw = " ".join(shlex.quote(part) for part in peer.remote_command)
     else:
         parts = [
+            "agent-worktrees",
+            "--project",
             peer.project,
             "list",
             "--json",
@@ -326,7 +328,12 @@ class SshFollowTransportAdapter:
                     raise PeerTransportError(f"non-object frame from {peer.origin_env_id}")
                 yield frame
             if not stop_event.is_set():
-                rc = proc.wait(timeout=2.0)
+                try:
+                    rc = proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired as exc:
+                    raise PeerTransportError(
+                        f"ssh closed stdout without exiting for {peer.origin_env_id}"
+                    ) from exc
                 stderr_thread.join(timeout=1.0)
                 with stderr_lock:
                     stderr_text = stderr_buf[:512].decode("utf-8", errors="replace").strip()
