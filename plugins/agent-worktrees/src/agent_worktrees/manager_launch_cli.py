@@ -324,16 +324,24 @@ def _worktree_manager_root() -> Path:
     except ValueError:
         app = None
     if app is not None:
-        manifest, _ = _control_plane_provider_selection()
-        if (
-            manifest is not None
-            and manifest.provider == _WORKTREE_MANAGER_BIN
-            and manifest.provider_root
-        ):
-            candidate = Path(manifest.provider_root)
-            if candidate.is_absolute() and candidate != Path(candidate.anchor):
-                return candidate
-        return app.suite / "apps" / _WORKTREE_MANAGER_BIN
+        providers_dir_fn = _core_helper(
+            "_control_plane_providers_dir", _control_plane_providers_dir,
+        )
+        discover = _core_helper(
+            "_discover_control_plane_provider_manifests",
+            _discover_control_plane_provider_manifests,
+        )
+        return _cpp._cached_app_provider_root(
+            _WORKTREE_MANAGER_BIN,
+            app.suite / "apps" / _WORKTREE_MANAGER_BIN,
+            selected_env=os.environ.get(_CONTROL_PLANE_PROVIDER_ENV, "").strip(),
+            select=lambda directory: _control_plane_provider_selection(directory=directory),
+            providers_dir=providers_dir_fn(),
+            cacheable=(
+                providers_dir_fn is _control_plane_providers_dir
+                and discover is _discover_control_plane_provider_manifests
+            ),
+        )
     return Path.home() / ".worktree-manager"
 
 

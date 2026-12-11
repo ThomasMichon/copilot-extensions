@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -234,3 +236,55 @@ def _discover_control_plane_provider_manifests(
             continue
         manifests.setdefault(manifest.provider, manifest)
     return manifests
+
+
+_PROVIDER_ROOT_CACHE_LOCK = threading.Lock()
+_PROVIDER_ROOT_CACHE: tuple[
+    tuple[str, str, str, str],
+    tuple[int, int, int, int] | None,
+    tuple[str, tuple[int, int, int, int] | None] | None,
+    Path,
+] | None = None
+
+
+def _path_stat_sig(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+
+
+def _cached_app_provider_root(
+    provider: str,
+    fallback: Path,
+    *,
+    selected_env: str,
+    select: Callable[[Path], tuple[_ControlPlaneProviderManifest | None, str]],
+    providers_dir: Path,
+    cacheable: bool,
+) -> Path:
+    """Resolve ``provider``'s manifest root with stat-validated reuse across repeated sweeps."""
+    global _PROVIDER_ROOT_CACHE
+    key = (provider, str(providers_dir), selected_env, str(fallback))
+    dir_sig = _path_stat_sig(providers_dir)
+    if cacheable:
+        with _PROVIDER_ROOT_CACHE_LOCK:
+            cached = _PROVIDER_ROOT_CACHE
+        if cached is not None and cached[0] == key and cached[1] == dir_sig:
+            file_entry = cached[2]
+            if file_entry is None or _path_stat_sig(Path(file_entry[0])) == file_entry[1]:
+                return cached[3]
+    manifest, _ = select(providers_dir)
+    resolved = fallback
+    file_entry = None
+    if manifest is not None and manifest.provider == provider and manifest.provider_root:
+        candidate = Path(manifest.provider_root)
+        if candidate.is_absolute() and candidate != Path(candidate.anchor):
+            resolved = candidate
+            if manifest.source_path:
+                file_entry = (manifest.source_path, _path_stat_sig(Path(manifest.source_path)))
+    if cacheable:
+        with _PROVIDER_ROOT_CACHE_LOCK:
+            _PROVIDER_ROOT_CACHE = (key, dir_sig, file_entry, resolved)
+    return resolved

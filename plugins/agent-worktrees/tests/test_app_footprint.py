@@ -287,7 +287,34 @@ def test_e18_app_footprint_discovers_machine_control_plane_provider_and_manager_
     assert manifest is not None
     assert manifest.provider == "worktree-manager"
     assert manifest.command == (manager_cmd,)
-    assert manager_launch_cli._worktree_manager_root() == manager_root
+
+    # Repeated _worktree_manager_root() lookups (e.g. per-session mux orphan sweeps)
+    # reuse the stat-validated cache instead of re-parsing manifests on every call.
+    parse_calls = 0
+    real_parse = control_plane_providers._parse_control_plane_provider_manifest
+
+    def counting_parse(payload: object, *, source_path: str) -> control_plane_providers._ControlPlaneProviderManifest:
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_parse(payload, source_path=source_path)
+
+    monkeypatch.setattr(control_plane_providers, "_parse_control_plane_provider_manifest", counting_parse)
+    monkeypatch.setattr(control_plane_providers, "_PROVIDER_ROOT_CACHE", None)
+    for _ in range(20):
+        assert manager_launch_cli._worktree_manager_root() == manager_root
+    assert parse_calls == 1
+
+    # Editing the manifest invalidates the cached root immediately.
+    alt_root = suite / "apps" / "worktree-manager-alt"
+    (machine_dir / "worktree-manager.json").write_text(json.dumps({
+        "schema_version": 1,
+        "provider": "worktree-manager",
+        "command": [manager_cmd],
+        "minimum_version": "0.1.0",
+        "provider_root": str(alt_root),
+    }), encoding="utf-8")
+    assert manager_launch_cli._worktree_manager_root() == alt_root
+    assert parse_calls == 2
 
     # Without a manifest, app-footprint _worktree_manager_root still resolves to suite/apps/worktree-manager.
     (machine_dir / "worktree-manager.json").unlink()
