@@ -104,18 +104,6 @@ def connect_dual_stack(
                 if source_address is not None:
                     single_sock.bind(source_address)
                 single_sock.connect(sa)
-                if deadline is not None and clock() >= deadline:
-                    single_sock.close()
-                    raise TimeoutError("timed out")
-                _restore_timeout(single_sock, resolved_timeout)
-                return single_sock
-            except TimeoutError:
-                if single_sock is not None:
-                    try:
-                        single_sock.close()
-                    except OSError:
-                        pass
-                raise
             except OSError as exc:
                 last_err = exc
                 if single_sock is not None:
@@ -123,6 +111,12 @@ def connect_dual_stack(
                         single_sock.close()
                     except OSError:
                         pass
+                continue
+            if deadline is not None and clock() >= deadline:
+                single_sock.close()
+                raise TimeoutError("timed out")
+            _restore_timeout(single_sock, resolved_timeout)
+            return single_sock
         if last_err is not None:
             raise last_err
         raise OSError("unable to connect")

@@ -7,7 +7,7 @@ import select as stdlib_select
 import socket
 import threading
 import time as stdlib_time
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -270,6 +270,51 @@ def test_connect_dual_stack_rejects_late_writable_socket_after_deadline(
     with pytest.raises(TimeoutError):
         dual_stack.connect_dual_stack(("dev.azure.com", 443), timeout=5.0, clock=fake_clock)
     assert closed == [True]
+
+
+def test_connect_dual_stack_single_family_falls_back_after_early_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [100.0]
+    attempted: list[object] = []
+
+    class _MockSock:
+        def __init__(self) -> None:
+            self.timeout: float | None = None
+            self.closed = False
+
+        def settimeout(self, value: float | None) -> None:
+            self.timeout = value
+
+        def setblocking(self, _flag: bool) -> None:
+            pass
+
+        def connect(self, sa: object) -> None:
+            attempted.append(sa)
+            if len(attempted) == 1:
+                now[0] += 1.0
+                raise TimeoutError("early kernel ETIMEDOUT")
+
+        def close(self) -> None:
+            self.closed = True
+
+    def fake_clock() -> float:
+        return now[0]
+
+    def fake_getaddrinfo(
+        _host: str, _port: int, _af: int, _st: int,
+    ) -> list[tuple[Any, ...]]:
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.2", 443)),
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(socket, "socket", lambda *_a, **_k: _MockSock())
+
+    sock = dual_stack.connect_dual_stack(("example.test", 443), timeout=5.0, clock=fake_clock)
+    assert attempted == [("192.0.2.1", 443), ("192.0.2.2", 443)]
+    assert cast(_MockSock, sock).timeout == 5.0
 
 
 def test_deadline_https_connection_rejects_expired_budget_before_dial() -> None:
