@@ -22,6 +22,25 @@ from . import promoted_footprint
 from .runtime_application_inputs import prepare_application_inputs as prepare_application_inputs
 
 
+def _ensure_private_parent(directory: Path) -> None:
+    """Create missing private parent directories before invoking the preparer."""
+    if ".." in directory.parts:
+        raise ValueError("Preparation output parent must not contain parent traversal")
+    missing: list[Path] = []
+    current = directory
+    while not current.exists() and not current.is_symlink():
+        missing.append(current)
+        if current.parent == current:
+            break
+        current = current.parent
+    if current.is_symlink() or not current.is_dir():
+        raise ValueError(f"Preparation output ancestor is not an ordinary directory: {current}")
+    from agent_procutil import _daemon_instance_owner as owner
+
+    for path in reversed(missing):
+        owner.mkdir_private(path, exist_ok=True)
+
+
 def _windows_safe_cwd(
     path: PurePath, *, posix_cwd: Path | None = None, platform_name: str | None = None,
 ) -> Path:
@@ -111,6 +130,7 @@ def prepare_footprint(
 
     if install_footprint() == "new":
         command.append("--published-applications")
+    _ensure_private_parent(output.parent)
     result = engine.run_owned(
         command, cwd=_windows_safe_cwd(provider),
         env=_engine_environment(environment),
@@ -180,6 +200,7 @@ def prepare_local_footprint(
         command.extend(["--component", name])
     if applications and install_footprint() == "new":
         command.append("--published-applications")
+    _ensure_private_parent(output.parent)
     result = engine.run_owned(
         command, cwd=_windows_safe_cwd(provider),
         env=_engine_environment(environment),
@@ -300,12 +321,23 @@ def prepare_applications(
         command.extend(["--project", name])
     if extras is not None:
         command.extend(["--application-extras", json.dumps(extras, sort_keys=True)])
+    _ensure_private_parent(output.parent)
     try:
         result = installer.engine.run_owned(
             command, cwd=_windows_safe_cwd(provider), env=_engine_environment(environment),
             timeout=deadline - time.monotonic(), deadline=deadline,
             procutil=agent_procutil, construction_fd=None,
         )
+    except subprocess.CalledProcessError as error:
+        raw_detail: object = error.stderr or error.stdout or ""
+        if isinstance(raw_detail, bytes):
+            detail = raw_detail.decode("utf-8", errors="replace").strip()
+        elif isinstance(raw_detail, str):
+            detail = raw_detail.strip()
+        else:
+            detail = ""
+        suffix = f": {detail[-4096:]}" if detail else ""
+        raise ValueError(f"Complete-application preparation failed: {error}{suffix}") from error
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         raise ValueError(f"Complete-application preparation failed: {error}") from error
     if (

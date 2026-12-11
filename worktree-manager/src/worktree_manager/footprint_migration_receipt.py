@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 import json
 import os
 from pathlib import Path
 from typing import Any
 
-from .footprint_migration_copy import first_indirect, move_aside, write_json_private, write_private
+from .footprint_migration_copy import (
+    first_indirect, move_aside, sha256, write_json_private, write_private,
+)
 
 SUITE_FOOTPRINT_RECEIPT = "footprint.json"
 SUITE_FOOTPRINT_SCHEMA = "copilot-extensions.suite-footprint"
+_DISPLACED_NAME = "registry-footprint.json"
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -51,24 +55,33 @@ def _valid_existing_receipt(path: Path, suite: Path, projects: dict[str, Any]) -
 
 
 def _select_default_project(
-    projects_doc: dict[str, Any], projects: dict[str, Any], repos: dict[str, Any],
-) -> str:
+    projects_doc: dict[str, Any],
+    projects: dict[str, Any],
+    repos: dict[str, Any],
+    config_doc: dict[str, Any],
+) -> tuple[str | None, list[str]]:
+    configured = config_doc.get("repo_name")
+    if isinstance(configured, str) and configured in projects:
+        return configured, []
     for key in ("default_project", "default"):
         explicit = projects_doc.get(key)
         if isinstance(explicit, str) and explicit in projects:
-            return explicit
+            return explicit, []
     names = sorted(str(name) for name in projects)
     for name in names:
         entry = projects.get(name)
         if isinstance(entry, dict) and (entry.get("default") is True or entry.get("primary") is True):
-            return name
-    for name in names:
-        repo_entry = repos.get(name)
-        if not isinstance(repo_entry, dict):
-            return name
-        if repo_entry.get("class") != "knowledge" and repo_entry.get("role") != "knowledge":
-            return name
-    return names[0]
+            return name, []
+    non_knowledge = [
+        name for name in names
+        if not isinstance(repos.get(name), dict)
+        or (repos[name].get("class") != "knowledge" and repos[name].get("role") != "knowledge")
+    ]
+    if len(non_knowledge) == 1:
+        return non_knowledge[0], []
+    if len(names) == 1:
+        return names[0], []
+    return None, non_knowledge or names
 
 
 def _select_srcroot(
@@ -88,15 +101,47 @@ def _select_srcroot(
     return str(home / "src")
 
 
-def ensure_suite_footprint_receipt(
-    home: Path, suite: Path, folder: Path, journal: dict[str, Any],
-) -> dict[str, Any] | None:
-    """Ensure ``<suite>/registry/footprint.json`` exists after a forward migration copy."""
-    registry = suite / "registry"
-    receipt_path = registry / SUITE_FOOTPRINT_RECEIPT
-    link = first_indirect(suite, receipt_path)
+def _validated_paths(suite: Path, folder: Path) -> tuple[Path, Path]:
+    target = suite / "registry" / SUITE_FOOTPRINT_RECEIPT
+    link = first_indirect(suite, target)
     if link is not None:
         raise RuntimeError(f"destination passes through a symlink or junction: {link}")
+    displaced = folder / "displaced" / _DISPLACED_NAME
+    backup_link = first_indirect(folder, displaced)
+    if backup_link is not None:
+        raise RuntimeError(f"displaced backup passes through a symlink or junction: {backup_link}")
+    return target, displaced
+
+
+def _reconcile_prior_unreverted(
+    suite: Path, prior_journals: list[dict[str, Any]], folder_for: Callable[[str], Path],
+) -> None:
+    """Undo a leftover receipt from an earlier failed forward apply before retrying."""
+    for prior in reversed(prior_journals):
+        if prior.get("direction") != "legacy-to-new":
+            continue
+        if prior.get("state") in ("switched", "applied"):
+            break
+        mid = prior.get("migrationId")
+        if isinstance(mid, str) and mid and isinstance(prior.get("suiteFootprintReceipt"), dict):
+            restore_suite_footprint_receipt(suite, folder_for(mid), prior)
+
+
+def ensure_suite_footprint_receipt(
+    home: Path,
+    suite: Path,
+    folder: Path,
+    journal: dict[str, Any],
+    *,
+    persist: Callable[[], object],
+    prior_journals: Sequence[dict[str, Any]] = (),
+    folder_for: Callable[[str], Path] | None = None,
+) -> dict[str, Any] | None:
+    """Ensure ``<suite>/registry/footprint.json`` exists after a forward migration copy."""
+    if prior_journals and folder_for is not None:
+        _reconcile_prior_unreverted(suite, list(prior_journals), folder_for)
+    receipt_path, displaced_path = _validated_paths(suite, folder)
+    registry = suite / "registry"
     projects_doc = _read_yaml(registry / "projects.yaml")
     projects = projects_doc.get("projects")
     if not isinstance(projects, dict) or not projects:
@@ -104,7 +149,7 @@ def ensure_suite_footprint_receipt(
     existing_default = _valid_existing_receipt(receipt_path, suite, projects)
     if existing_default is not None:
         record: dict[str, Any] = {
-            "path": str(receipt_path), "created": False, "preserved": True,
+            "state": "preserved", "created": False, "preserved": True,
             "defaultProject": existing_default,
         }
         journal["suiteFootprintReceipt"] = record
@@ -113,14 +158,28 @@ def ensure_suite_footprint_receipt(
     raw_repos = repos_doc.get("repos")
     repos: dict[str, Any] = raw_repos if isinstance(raw_repos, dict) else {}
     config_doc = _read_yaml(registry / "config.yaml")
-    default_project = _select_default_project(projects_doc, projects, repos)
+    default_project, ambiguous = _select_default_project(projects_doc, projects, repos, config_doc)
+    if default_project is None:
+        record = {
+            "state": "skipped", "created": False,
+            "reason": "ambiguous-default-project", "candidates": ambiguous,
+        }
+        journal["suiteFootprintReceipt"] = record
+        return record
     srcroot = _select_srcroot(home, config_doc, repos, default_project)
     had_prior = os.path.lexists(receipt_path)
-    displaced_to: str | None = None
+    # Persist undo intent before moving or writing so an interrupted copy can reconcile it.
+    record = {
+        "state": "pending",
+        "created": not had_prior,
+        "displaced": had_prior,
+        "defaultProject": default_project,
+        "srcroot": srcroot,
+    }
+    journal["suiteFootprintReceipt"] = record
+    persist()
     if had_prior:
-        dest = folder / "displaced" / "registry-footprint.json"
-        move_aside(receipt_path, dest)
-        displaced_to = str(dest)
+        move_aside(receipt_path, displaced_path)
     write_json_private(receipt_path, {
         "schema": SUITE_FOOTPRINT_SCHEMA,
         "version": 1,
@@ -128,33 +187,47 @@ def ensure_suite_footprint_receipt(
         "default_project": default_project,
         "srcroot": srcroot,
     })
-    record = {
-        "path": str(receipt_path),
-        "created": not had_prior,
-        "defaultProject": default_project,
-        "srcroot": srcroot,
-        **({"displacedTo": displaced_to} if displaced_to is not None else {}),
-    }
-    journal["suiteFootprintReceipt"] = record
+    record["state"] = "written"
+    record["sha256After"] = sha256(receipt_path)
+    from . import registered_suite
+
+    try:
+        registered_suite.registrations(suite)
+    except ValueError as warning:
+        record["compatibilityWarning"] = str(warning)
     return record
 
 
-def restore_suite_footprint_receipt(journal: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Undo a migration-synthesized ``registry/footprint.json`` on rollback or failed apply."""
+def restore_suite_footprint_receipt(
+    suite: Path, folder: Path, journal: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Undo an unchanged migration-owned ``registry/footprint.json`` on rollback or revert."""
     if not isinstance(journal, dict):
         return None
     record = journal.get("suiteFootprintReceipt")
-    if not isinstance(record, dict) or record.get("preserved") is True:
+    if not isinstance(record, dict) or record.get("preserved") is True or record.get("state") == "skipped":
         return None
-    raw_path = record.get("path")
-    if not isinstance(raw_path, str) or not raw_path:
-        return None
-    target = Path(raw_path)
-    displaced = record.get("displacedTo")
-    if isinstance(displaced, str) and displaced and Path(displaced).is_file():
-        write_private(target, Path(displaced).read_bytes())
-        return {"path": raw_path, "restoredFrom": displaced}
-    if record.get("created") is True:
+    target, displaced = _validated_paths(suite, folder)
+    expected_hash = record.get("sha256After")
+    if target.is_file() and isinstance(expected_hash, str) and sha256(target) != expected_hash:
+        return {"path": str(target), "preservedEdited": True}
+    if record.get("displaced") is True and displaced.is_file():
+        write_private(target, displaced.read_bytes())
+        return {"path": str(target), "restoredFrom": str(displaced)}
+    if record.get("created") is True and os.path.lexists(target):
         target.unlink(missing_ok=True)
-        return {"path": raw_path, "removed": True}
+        return {"path": str(target), "removed": True}
     return None
+
+
+def safe_restore_suite_footprint_receipt(
+    suite: Path,
+    folder: Path,
+    source_journal: dict[str, Any] | None,
+    target_journal: dict[str, Any],
+) -> None:
+    """Best-effort receipt cleanup that never masks primary rollback or compensation."""
+    try:
+        restore_suite_footprint_receipt(suite, folder, source_journal)
+    except (OSError, ValueError, RuntimeError) as error:
+        target_journal["suiteFootprintReceiptError"] = f"{type(error).__name__}: {error}"

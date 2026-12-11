@@ -201,6 +201,57 @@ def test_e17_prepare_applications_uses_short_non_extended_windows_cwd_and_native
         assert cwd == provider.parent
 
 
+def test_e21_prepare_applications_creates_missing_output_parent_and_surfaces_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E21: prepare_applications creates missing output.parent privately and surfaces stderr on failure."""
+    directory = tmp_path / "trusted" / "tools"
+    directory.mkdir(parents=True)
+    provider = directory / "local_install_source.py"
+    provider.write_text("# provider\n", encoding="utf-8")
+    tool = directory / "prepare_runtime_source.py"
+    resolved = ResolvedSource(
+        config.RuntimeSource("dev", allow_dev=True), tmp_path / "checkout",
+        "a" * 40, "b" * 40, "c" * 40, "d" * 40,
+    )
+    output = tmp_path / "fresh-manager-root" / "runtime-sources" / "applications" / "run-001"
+    assert not output.parent.exists()
+    deadline = time.monotonic() + 30
+    parent_existed_before_child = [False]
+    output_existed_before_child = [True]
+
+    def run_ok(command: list[str], **options: Any) -> SimpleNamespace:
+        parent_existed_before_child[0] = output.parent.is_dir()
+        output_existed_before_child[0] = output.exists()
+        return SimpleNamespace(stdout=json.dumps({
+            "agent-worktrees": str(output / "profiles" / "agent-worktrees" / "snapshot"),
+        }))
+
+    monkeypatch.setattr("worktree_manager.runtime_source_prepare.shutil.which", lambda name: "located-uv" if name == "uv" else None)
+    monkeypatch.setattr(preparation, "_runtime_installer", lambda: SimpleNamespace(engine=SimpleNamespace(
+        _select_uv_executable=lambda value: "selected-uv",
+        _native_retained_path=lambda path: str(path), run_owned=run_ok,
+    )))
+    snapshots = preparation.prepare_applications(
+        tool, resolved, ("agent-worktrees",), output, deadline=deadline,
+    )
+    assert parent_existed_before_child[0] is True
+    assert output_existed_before_child[0] is False
+    assert snapshots == {"agent-worktrees": output / "profiles" / "agent-worktrees" / "snapshot"}
+
+    def run_fail(command: list[str], **options: Any) -> SimpleNamespace:
+        raise subprocess.CalledProcessError(1, command, output="", stderr="diagnostic failure detail")
+
+    monkeypatch.setattr(preparation, "_runtime_installer", lambda: SimpleNamespace(engine=SimpleNamespace(
+        _select_uv_executable=lambda value: "selected-uv",
+        _native_retained_path=lambda path: str(path), run_owned=run_fail,
+    )))
+    with pytest.raises(ValueError, match="diagnostic failure detail"):
+        preparation.prepare_applications(
+            tool, resolved, ("agent-worktrees",), output.with_name("run-002"), deadline=deadline,
+        )
+
+
 @pytest.mark.parametrize("case", ["deadline", "names", "main", "assets", "uv", "extras"])
 def test_complete_application_handoff_refuses_before_launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,

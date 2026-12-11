@@ -126,7 +126,16 @@ def first_registration(root: Path, srcroot: Path, repository: str) -> Path:
         checkout = srcroot / name
 
     existing = registry.exists() or registry.is_symlink()
-    if existing:
+    unregistered_existing = (
+        existing
+        and not registry.is_symlink()
+        and registry.is_dir()
+        and not any(
+            (registry / item).exists() or (registry / item).is_symlink()
+            for item in ("footprint.json", "projects.yaml", "repos.yaml")
+        )
+    )
+    if existing and not unregistered_existing:
         default, anchors = registered_suite.registrations(root)
         if name != default or name not in anchors:
             raise ValueError("Existing registry requires an explicit registration update")
@@ -136,22 +145,31 @@ def first_registration(root: Path, srcroot: Path, repository: str) -> Path:
         checkout = registered
     if remote:
         acquire_checkout(srcroot, checkout, remote)
-    if not existing:
+    if not existing or unregistered_existing:
         root.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=root) as temporary:
-            staging = Path(temporary) / "registry"
-            staging.mkdir()
-            entry = {harness_state._platform_key(): str(checkout)}
-            if remote:
-                entry["remote"] = remote
-            for filename, document in (
-                ("repos.yaml", {"repos": {name: entry}}),
-                ("projects.yaml", {"projects": {name: {}}}),
-                ("footprint.json", {"schema": "copilot-extensions.suite-footprint", "version": 1,
-                                    "root": str(root), "default_project": name, "srcroot": str(srcroot)}),
-            ):
-                (staging / filename).write_text(json.dumps(document) + "\n", encoding="utf-8")
-            staging.rename(registry)
+        entry = {harness_state._platform_key(): str(checkout)}
+        if remote:
+            entry["remote"] = remote
+        documents: tuple[tuple[str, dict[str, object]], ...] = (
+            ("repos.yaml", {"repos": {name: entry}}),
+            ("projects.yaml", {"projects": {name: {}}}),
+            ("footprint.json", {"schema": "copilot-extensions.suite-footprint", "version": 1,
+                                "root": str(root), "default_project": name, "srcroot": str(srcroot)}),
+        )
+        if unregistered_existing:
+            runtime_source_repository._ordinary(registry)
+            with tempfile.TemporaryDirectory(dir=registry) as temporary:
+                for filename, document in documents:
+                    staged = Path(temporary) / filename
+                    staged.write_text(json.dumps(document) + "\n", encoding="utf-8")
+                    os.replace(staged, registry / filename)
+        else:
+            with tempfile.TemporaryDirectory(dir=root) as temporary:
+                staging = Path(temporary) / "registry"
+                staging.mkdir()
+                for filename, document in documents:
+                    (staging / filename).write_text(json.dumps(document) + "\n", encoding="utf-8")
+                staging.rename(registry)
     return registered_suite.registrations(root)[1][name]
 
 

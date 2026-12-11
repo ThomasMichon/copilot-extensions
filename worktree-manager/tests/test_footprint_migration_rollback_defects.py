@@ -797,6 +797,87 @@ def test_e20_apply_writes_suite_footprint_receipt_for_registered_suite_and_rollb
     assert not (home / ".agent-worktrees" / "footprint.json").exists()
 
 
+def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_registry(
+    home: Path, tmp_path: Path,
+) -> None:
+    """E20 review edges: repo_name default, ambiguity, bare-anchor warning, post-apply edit, empty registry."""
+    import json
+    from worktree_manager import bootstrap_harness, footprint_migration_receipt as receipts, harness_state
+
+    suite = states.suite_root(home)
+    registry = suite / "registry"
+    folder = states.migration_dir(home, "20261210T200000Z-e20edge1")
+    platform_key = harness_state._platform_key()
+
+    # 1. Multiple non-knowledge harnesses without an explicit default skip guessing instead of picking wrong.
+    anchor_a = tmp_path / "src" / "alpha"
+    anchor_b = tmp_path / "src" / "beta"
+    anchor_a.mkdir(parents=True)
+    anchor_b.mkdir(parents=True)
+    write(registry / "projects.yaml", "projects:\n  alpha: {}\n  beta: {}\n")
+    write(
+        registry / "repos.yaml",
+        f"repos:\n"
+        f"  alpha:\n    {platform_key}: {json.dumps(str(anchor_a))}\n"
+        f"  beta:\n    {platform_key}: {json.dumps(str(anchor_b))}\n",
+    )
+    journal: dict[str, object] = {"migrationId": "20261210T200000Z-e20edge1"}
+    skipped = receipts.ensure_suite_footprint_receipt(
+        home, suite, folder, journal, persist=lambda: None,
+    )
+    assert skipped is not None and skipped["reason"] == "ambiguous-default-project"
+    assert not (registry / "footprint.json").exists()
+
+    # 2. Legacy config.yaml repo_name selects the intended harness among multiple candidates.
+    write(registry / "config.yaml", "repo_name: beta\n")
+    persisted: list[str] = []
+    written = receipts.ensure_suite_footprint_receipt(
+        home, suite, folder, journal,
+        persist=lambda: persisted.append(str(journal.get("suiteFootprintReceipt"))),
+    )
+    assert written is not None and written["defaultProject"] == "beta"
+    assert persisted and "'state': 'pending'" in persisted[0]
+
+    # 3. Post-apply edits to footprint.json are preserved on rollback rather than overwritten or deleted.
+    receipt_path = registry / "footprint.json"
+    edited = json.loads(receipt_path.read_text(encoding="utf-8"))
+    edited["default_project"] = "alpha"
+    receipt_path.write_text(json.dumps(edited) + "\n", encoding="utf-8")
+    preserved = receipts.restore_suite_footprint_receipt(suite, folder, journal)
+    assert preserved is not None and preserved.get("preservedEdited") is True
+    assert json.loads(receipt_path.read_text(encoding="utf-8"))["default_project"] == "alpha"
+    receipt_path.unlink()
+
+    # 4. Bare Git anchor records compatibilityWarning without mutating the registered anchor.
+    bare_anchor = tmp_path / "src" / "bare-repo.git"
+    (bare_anchor / "objects").mkdir(parents=True)
+    (bare_anchor / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    write(registry / "projects.yaml", "projects:\n  bare-repo: {}\n")
+    write(
+        registry / "repos.yaml",
+        f"repos:\n  bare-repo:\n    {platform_key}: {json.dumps(str(bare_anchor))}\n",
+    )
+    bare_journal: dict[str, object] = {"migrationId": "20261210T200001Z-e20bare1"}
+    bare_rec = receipts.ensure_suite_footprint_receipt(
+        home, suite, states.migration_dir(home, "20261210T200001Z-e20bare1"),
+        bare_journal, persist=lambda: None,
+    )
+    assert bare_rec is not None and "materialized worktree" in str(bare_rec.get("compatibilityWarning", ""))
+
+    # 5. Migrated config-only registry (no registered projects yet) lets first_registration complete
+    #    without losing copied config.yaml.
+    empty_suite = tmp_path / "empty-suite"
+    empty_reg = empty_suite / "registry"
+    write(empty_reg / "config.yaml", "machine: migrated-box\n")
+    checkout = tmp_path / "src" / "new-harness"
+    checkout.mkdir(parents=True)
+    subprocess.run(["git", "init", "--quiet", str(checkout)], check=True)
+    registered = bootstrap_harness.first_registration(empty_suite, tmp_path / "src", str(checkout))
+    assert registered.samefile(checkout)
+    assert (empty_reg / "config.yaml").read_text(encoding="utf-8") == "machine: migrated-box\n"
+    assert (empty_reg / "footprint.json").is_file()
+
+
 
 
 

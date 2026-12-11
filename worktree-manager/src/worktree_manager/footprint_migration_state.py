@@ -30,7 +30,7 @@ from .footprint_migration_copy import (
 from .footprint_migration_receipt import (
     SUITE_FOOTPRINT_RECEIPT,
     ensure_suite_footprint_receipt,
-    restore_suite_footprint_receipt as restore_suite_footprint_receipt,
+    safe_restore_suite_footprint_receipt as safe_restore_suite_footprint_receipt,
 )
 
 SUITE_NAME = ".copilot-extensions"
@@ -659,10 +659,26 @@ def copy_forward(
             aside=folder / "displaced" / str(index),
         ))
         _record_copied(folder, index, entry)
-    ensure_suite_footprint_receipt(home, suite_root(home), folder, journal)
+    prior = [item for item in read_journals(home) if item.get("migrationId") != journal.get("migrationId")]
+    ensure_suite_footprint_receipt(
+        home, suite_root(home), folder, journal,
+        persist=lambda: write_journal(home, journal),
+        prior_journals=prior, folder_for=lambda mid: migration_dir(home, mid),
+    )
     journal["state"] = "copied"
     write_journal(home, journal)
     return journal
+
+
+def restore_receipt_for(
+    home: Path, source_journal: dict[str, Any], target_journal: dict[str, Any],
+) -> None:
+    """Best-effort receipt cleanup using current validated suite and journal paths."""
+    mid = source_journal.get("migrationId")
+    if isinstance(mid, str) and mid:
+        safe_restore_suite_footprint_receipt(
+            suite_root(home), migration_dir(home, mid), source_journal, target_journal,
+        )
 
 
 def latest_applied(home: Path) -> dict[str, Any] | None:
