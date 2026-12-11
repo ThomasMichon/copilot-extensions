@@ -323,12 +323,16 @@ def reap_pair(
                         result.update(ok=True, removed=True)
                         return 0, []
                     finally:
-                        if not result["ok"] and not result["removed"] and any(
-                            _absent(subject.worktree_path) for subject in members
-                        ):
-                            result["partial_removal"] = True
-                        _admitted.reset(token)
-                        _retained.reset(retained_token)
+                        try:
+                            if not result["ok"] and not result["removed"]:
+                                try:
+                                    if any(_absent(subject.worktree_path) for subject in members):
+                                        result["partial_removal"] = True
+                                except OSError:
+                                    result["partial_removal"] = True
+                        finally:
+                            _admitted.reset(token)
+                            _retained.reset(retained_token)
 
                 child_result = cleanup_gc_cli._revalidate_cleanup_safety(
                     sibling.worktree_id, repo=configs[1].default_repo,
