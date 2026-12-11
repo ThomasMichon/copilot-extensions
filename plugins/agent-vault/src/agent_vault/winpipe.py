@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import sys
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
     import asyncio
 
 IS_WINDOWS = sys.platform == "win32"
+log = logging.getLogger("agent-vault.winpipe")
 
 # Win32 constants
 _GENERIC_READ = 0x80000000
@@ -35,6 +37,10 @@ _GENERIC_WRITE = 0x40000000
 _OPEN_EXISTING = 3
 _ERROR_PIPE_BUSY = 231
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_SE_KERNEL_OBJECT = 6
+_LABEL_SECURITY_INFORMATION = 0x00000010
+_SDDL_REVISION_1 = 1
+_MEDIUM_INTEGRITY_SACL_SDDL = "S:(ML;;NW;;;ME)"
 
 
 def _kernel32() -> Any:
@@ -128,6 +134,80 @@ def pipe_send(
             k32.CloseHandle(handle)
 
 
+def _apply_medium_integrity_label(pipe_handle: int) -> bool:
+    """Lower a Windows named pipe's Mandatory Integrity Label to Medium.
+
+    When the daemon starts under an elevated (High-integrity) token such as an
+    administrative SSH shell, Windows stamps newly created named pipes with a
+    High Mandatory Integrity Label (``NO_WRITE_UP``), causing same-user
+    Medium-integrity clients to fail with ``ERROR_ACCESS_DENIED`` (Error 5).
+    Updating only ``LABEL_SECURITY_INFORMATION`` preserves the owner-only DACL
+    (other local users remain denied) while admitting same-user Medium callers.
+    """
+    if not IS_WINDOWS or pipe_handle <= 0:
+        return False
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return False
+    advapi32: Any = windll.advapi32
+    kernel32: Any = windll.kernel32
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = ctypes.c_int
+    advapi32.GetSecurityDescriptorSacl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    advapi32.GetSecurityDescriptorSacl.restype = ctypes.c_int
+    advapi32.SetSecurityInfo.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetSecurityInfo.restype = ctypes.c_uint32
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    sd = ctypes.c_void_p()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        _MEDIUM_INTEGRITY_SACL_SDDL,
+        _SDDL_REVISION_1,
+        ctypes.byref(sd),
+        None,
+    ):
+        return False
+    try:
+        present = ctypes.c_int(0)
+        sacl = ctypes.c_void_p()
+        defaulted = ctypes.c_int(0)
+        if not advapi32.GetSecurityDescriptorSacl(
+            sd, ctypes.byref(present), ctypes.byref(sacl), ctypes.byref(defaulted),
+        ) or not present.value:
+            return False
+        rc = advapi32.SetSecurityInfo(
+            ctypes.c_void_p(pipe_handle),
+            _SE_KERNEL_OBJECT,
+            _LABEL_SECURITY_INFORMATION,
+            None,
+            None,
+            None,
+            sacl,
+        )
+        return bool(rc == 0)
+    finally:
+        kernel32.LocalFree(sd)
+
+
 async def start_pipe_server(
     pipe_path: str,
     connected_cb: Callable[[asyncio.StreamReader, asyncio.StreamWriter], object],
@@ -164,4 +244,14 @@ async def start_pipe_server(
 
         return asyncio.StreamReaderProtocol(reader, _on_connect)
 
-    return cast(list[Any], await serve(factory, pipe_path))
+    servers = cast(list[Any], await serve(factory, pipe_path))
+    for srv in servers:
+        pipe_obj = getattr(srv, "_pipe", None)
+        handle = getattr(pipe_obj, "handle", None)
+        if isinstance(handle, int) and handle > 0:
+            try:
+                if not _apply_medium_integrity_label(handle):
+                    log.debug("Could not apply Medium integrity label to %s", pipe_path)
+            except Exception as exc:
+                log.debug("Applying Medium integrity label to %s failed: %s", pipe_path, exc)
+    return servers
