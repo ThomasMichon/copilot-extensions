@@ -615,9 +615,12 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
             record = await self._register_prepared_session(sid, meta, effective_cwd)
             if permission_callback is not None:
                 self._permission_callbacks[sid] = permission_callback
-                self._sync_transport_permission_posture(sid)
+                if not record.metadata.get("requires_manual_permission"):
+                    self._registry.merge_metadata(sid, {"requires_manual_permission": True})
+                    record = self._require_record(sid)
 
             actor = await self._ensure_actor_for_record(record)
+            self._sync_transport_permission_posture(sid)
             await actor.ensure(dedup_key=effective_key)
             acp_sid = await self._connect_driver_if_supported(actor, adopt=False)
             self._sync_record(
@@ -730,8 +733,9 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
             if permission_callback is not None:
                 self._permission_callbacks[sid] = permission_callback
                 self._registry.merge_metadata(sid, {"requires_manual_permission": True})
-            self._sync_transport_permission_posture(sid)
+                record = self._require_record(sid)
             actor = await self._ensure_actor_for_record(record)
+            self._sync_transport_permission_posture(sid)
             was_connected = actor.driver is not None
             await actor.ensure()
             newly_reattached = (not was_connected) and actor.reattached_host

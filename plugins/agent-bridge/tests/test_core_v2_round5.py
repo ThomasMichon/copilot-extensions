@@ -697,8 +697,63 @@ async def test_round5_workspace_conflict_hosting_policy_cold_drain_and_cutover_s
             await race_facade.resume_session("s-race", permission_callback=lambda *_a: True)
             assert len(launched_argvs) >= 2
             assert "--allow-all" not in launched_argvs[-1]
+
+            # Persisted automatic session resumed or reused on a FRESH facade (empty _transports)
+            # with a permission_callback persists requires_manual_permission and omits --allow-all.
+            await race_facade.stop_session("s-race", reap_host=True)
+            race_reg.merge_metadata("s-race", {"requires_manual_permission": False})
         finally:
             await race_facade.shutdown_core_v2()
+
+        race_reg2 = SessionRegistryStore(tmp_path / "race_reg.db")
+        fresh_facade = CoreV2SessionFacade(
+            legacy_manager=legacy,
+            engine=SessionEngine(
+                tmp_path / "race_ops2.db",
+                reconciler=facade.engine._reconciler,
+                driver_factory=_drv_factory,
+            ),
+            registry=race_reg2,
+            transport_factory=_tracking_factory,
+            enabled=True,
+        )
+        try:
+            call_no = 0
+            await fresh_facade.resume_session("s-race", permission_callback=lambda *_a: True)
+            assert "--allow-all" not in launched_argvs[-1]
+            rec_after_resume = race_reg2.get("s-race")
+            assert rec_after_resume is not None
+            assert rec_after_resume.metadata.get("requires_manual_permission") is True
+            await fresh_facade.stop_session("s-race", reap_host=True)
+            race_reg2.merge_metadata("s-race", {"requires_manual_permission": False})
+        finally:
+            await fresh_facade.shutdown_core_v2()
+
+        race_reg3 = SessionRegistryStore(tmp_path / "race_reg.db")
+        fresh_start_facade = CoreV2SessionFacade(
+            legacy_manager=legacy,
+            engine=SessionEngine(
+                tmp_path / "race_ops3.db",
+                reconciler=facade.engine._reconciler,
+                driver_factory=_drv_factory,
+            ),
+            registry=race_reg3,
+            transport_factory=_tracking_factory,
+            enabled=True,
+        )
+        try:
+            call_no = 0
+            await fresh_start_facade.start_session(
+                unapproved_target,
+                session_id="s-race",
+                permission_callback=lambda *_a: True,
+            )
+            assert "--allow-all" not in launched_argvs[-1]
+            persisted_after_start = race_reg3.get("s-race")
+            assert persisted_after_start is not None
+            assert persisted_after_start.metadata.get("requires_manual_permission") is True
+        finally:
+            await fresh_start_facade.shutdown_core_v2()
         assert supports_core_v2_target(
             SpawnTarget(
                 type="ssh",
