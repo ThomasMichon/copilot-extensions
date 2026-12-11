@@ -480,7 +480,7 @@ def _repair_application_engine(
     apps_root = home / ".copilot-extensions" / "apps"
     staging_parent = default_root().absolute() / "runtime-sources" / "prepared"
     staging_parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + 300.0
+    deadline = time.monotonic() + 1800.0
     with tempfile.TemporaryDirectory(prefix="engine-repair-", dir=staging_parent) as staging:
         footprint = prepare_footprint(
             preparer(), runtime_source, Path(staging),

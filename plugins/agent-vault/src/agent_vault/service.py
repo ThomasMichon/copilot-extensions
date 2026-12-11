@@ -1167,11 +1167,12 @@ def send_command(request: dict[str, Any]) -> dict[str, Any] | None:
             result = pipe_send(ep.address, request)
             if result is not None:
                 return result
-        elif ep.transport == "unix" and not IS_WINDOWS:
+            ep = ep.usable(lambda t: t == "tcp")
+        if ep is not None and ep.transport == "unix" and not IS_WINDOWS:
             result = _dial_unix(request, ep.address)
             if result is not None:
                 return result
-        elif ep.transport == "tcp":
+        elif ep is not None and ep.transport == "tcp":
             try:
                 d_host, d_port = ep.tcp_host_port
             except ValueError:

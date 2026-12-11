@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from http.client import HTTPException, HTTPResponse, HTTPSConnection
 from io import BufferedReader, RawIOBase
+from typing import Any, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from .base import ProviderError
+from .dual_stack import connect_dual_stack
 from .observation_credentials import (
-    CredentialSource, ObservationCredentialError, ObservationCredentials,
+    CredentialSource,
+    ObservationCredentialError,
+    ObservationCredentials,
 )
 
 
@@ -22,7 +27,9 @@ MAX_RECORDS = 20_000
 
 
 class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(
+        self, req: Any, fp: Any, code: Any, msg: Any, headers: Any, newurl: Any,
+    ) -> None:
         return None
 
 
@@ -31,26 +38,26 @@ class _ReadDeadlineExpired(TimeoutError):
 
 
 class _DeadlineRaw(RawIOBase):
-    def __init__(self, raw, sock, deadline, clock):
+    def __init__(self, raw: Any, sock: Any, deadline: float, clock: Callable[[], float]) -> None:
         self.raw, self.sock = raw, sock
         self.deadline, self.clock = deadline, clock
 
-    def readable(self):
+    def readable(self) -> bool:
         return True
 
-    def readinto(self, buffer):
+    def readinto(self, buffer: Any) -> int:
         remaining = self.deadline - self.clock()
         if remaining <= 0:
             raise _ReadDeadlineExpired("ADO observation read budget exhausted")
         self.sock.settimeout(min(20, remaining))
         try:
-            return self.raw.readinto(buffer)
+            return cast(int, self.raw.readinto(buffer))
         except TimeoutError as exc:
             if remaining <= 20:
                 raise _ReadDeadlineExpired("ADO observation read budget exhausted") from exc
             raise
 
-    def close(self):
+    def close(self) -> None:
         try:
             self.raw.close()
         finally:
@@ -58,45 +65,68 @@ class _DeadlineRaw(RawIOBase):
 
 
 class _DeadlineSocket:
-    def __init__(self, sock, deadline, clock):
+    def __init__(self, sock: Any, deadline: float, clock: Callable[[], float]) -> None:
         self.sock, self.deadline, self.clock = sock, deadline, clock
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Any:
         return getattr(self.sock, name)
 
-    def makefile(self, mode):
+    def makefile(self, mode: str) -> BufferedReader:
         raw = self.sock.makefile(mode, buffering=0)
         return BufferedReader(_DeadlineRaw(raw, self.sock, self.deadline, self.clock))
 
 
 class _DeadlineHTTPSConnection(HTTPSConnection):
-    def __init__(self, host, *, deadline, clock, **kwargs):
+    def __init__(
+        self, host: str, *, deadline: float, clock: Callable[[], float], **kwargs: Any,
+    ) -> None:
         super().__init__(host, **kwargs)
 
-        def response(sock, *args, **options):
-            # Wrap below HTTP buffering, including chunk framing and proxy headers.
-            return HTTPResponse(_DeadlineSocket(sock, deadline, clock), *args, **options)
+        def dial(
+            address: tuple[str, int],
+            timeout: Any = None,
+            source_address: tuple[str, int] | None = None,
+        ) -> Any:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise _ReadDeadlineExpired("ADO observation read budget exhausted")
+            effective = (
+                min(float(timeout), remaining)
+                if isinstance(timeout, (int, float))
+                else remaining
+            )
+            return connect_dual_stack(
+                address, timeout=effective, source_address=source_address, clock=clock,
+            )
 
-        self.response_class = response
+        self._create_connection = dial
+
+        def response(sock: Any, *args: Any, **options: Any) -> HTTPResponse:
+            # Wrap below HTTP buffering, including chunk framing and proxy headers.
+            return HTTPResponse(
+                cast(Any, _DeadlineSocket(sock, deadline, clock)), *args, **options,
+            )
+
+        self.response_class = cast(type[HTTPResponse], response)
 
 
 class _DeadlineHTTPSHandler(HTTPSHandler):
-    def __init__(self, deadline, clock):
+    def __init__(self, deadline: float, clock: Callable[[], float]) -> None:
         super().__init__()
         self.deadline, self.clock = deadline, clock
 
-    def https_open(self, request):
-        def connection(host, **kwargs):
+    def https_open(self, req: Request) -> Any:
+        def connection(host: str, **kwargs: Any) -> _DeadlineHTTPSConnection:
             return _DeadlineHTTPSConnection(
                 host, deadline=self.deadline, clock=self.clock, **kwargs,
             )
 
-        return self.do_open(connection, request, context=self._context)
+        return self.do_open(connection, req, context=getattr(self, "_context", None))
 
 
 @dataclass(frozen=True)
 class Collection:
-    records: tuple[dict, ...] = ()
+    records: tuple[dict[str, Any], ...] = ()
     error: str = ""
     count_verified: bool = False
 
@@ -106,8 +136,19 @@ class Collection:
 
 
 class AdoReader:
-    def __init__(self, provider, repo, number, api_base, token, *, opener=None,
-                 clock=time.monotonic, budget=120, credential_source: CredentialSource | None = None):
+    def __init__(
+        self,
+        provider: Any,
+        repo: str,
+        number: int,
+        api_base: str,
+        token: str | None,
+        *,
+        opener: Any = None,
+        clock: Callable[[], float] = time.monotonic,
+        budget: float = 120,
+        credential_source: CredentialSource | None = None,
+    ) -> None:
         try:
             parsed = urlsplit(api_base)
             invalid = (
@@ -145,7 +186,9 @@ class AdoReader:
         self.deadline = clock() + budget
         self.opener = opener or build_opener(NoRedirect(), _DeadlineHTTPSHandler(self.deadline, clock))
 
-    def json(self, url, *, query=None) -> tuple[dict, str]:
+    def json(
+        self, url: str, *, query: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], str]:
         remaining = self.deadline - self.clock()
         if remaining <= 0:
             raise ProviderError("ADO observation read budget exhausted", transient=True)
@@ -189,16 +232,24 @@ class AdoReader:
             raise ProviderError("ADO observation returned an unexpected JSON shape")
         return result, continuation
 
-    def collection(self, url, *, skip_paging=False, continuation_paging=False,
-                   require_count=False) -> Collection:
-        records = []
-        seen_pages = set()
-        seen_tokens = set()
+    def collection(
+        self,
+        url: str,
+        *,
+        skip_paging: bool = False,
+        continuation_paging: bool = False,
+        require_count: bool = False,
+    ) -> Collection:
+        records: list[dict[str, Any]] = []
+        seen_pages: set[str] = set()
+        seen_tokens: set[str] = set()
         token = ""
         count_verified = True
         try:
             for page in range(201):
-                query = {"$top": 100, "$skip": page * 100} if skip_paging else None
+                query: dict[str, Any] | None = (
+                    {"$top": 100, "$skip": page * 100} if skip_paging else None
+                )
                 if continuation_paging:
                     query = {"$top": 100, **({"continuationToken": token} if token else {})}
                 body, continuation = self.json(url, query=query)
@@ -234,13 +285,13 @@ class AdoReader:
         except ProviderError as exc:
             return Collection(tuple(records), str(exc))
 
-    def pr(self) -> dict:
+    def pr(self) -> dict[str, Any]:
         body, continuation = self.json(self.base + "?api-version=7.1")
         if continuation:
             raise ProviderError("ADO PR metadata unexpectedly requires continuation")
         return body
 
-    def identity(self) -> dict:
+    def identity(self) -> dict[str, Any]:
         body, continuation = self.json(
             self.api_base + "/_apis/connectionData?api-version=7.1-preview.1",
         )
@@ -299,23 +350,23 @@ class AdoReader:
         except ProviderError as exc:
             return Collection(tuple(records[:MAX_RECORDS]), str(exc))
 
-    def iterations(self, *, require_count=False) -> Collection:
+    def iterations(self, *, require_count: bool = False) -> Collection:
         return self.collection(self.base + "/iterations?api-version=7.1", require_count=require_count)
 
-    def threads(self, *, require_count=False) -> Collection:
+    def threads(self, *, require_count: bool = False) -> Collection:
         return self.collection(self.base + "/threads?api-version=7.1", require_count=require_count)
 
     def statuses(self) -> Collection:
         return self.collection(self.base + "/statuses?api-version=7.1")
 
-    def evaluations(self, project_id, number) -> Collection:
+    def evaluations(self, project_id: str, number: int) -> Collection:
         artifact = f"vstfs:///CodeReview/CodeReviewId/{project_id}/{number}"
         url = self.project_base + "/policy/evaluations?" + urlencode({
             "artifactId": artifact, "includeNotApplicable": "true", "api-version": "7.1-preview.1",
         })
         return self.collection(url, skip_paging=True)
 
-    def configurations(self, repository_id, ref_name) -> Collection:
+    def configurations(self, repository_id: str, ref_name: str) -> Collection:
         if not repository_id or not ref_name:
             return Collection(error="Target branch policy scope is unavailable")
         url = self.project_base + "/git/policy/configurations?" + urlencode({
@@ -323,13 +374,13 @@ class AdoReader:
         })
         return self.collection(url, continuation_paging=True)
 
-    def build(self, number) -> dict:
+    def build(self, number: int) -> dict[str, Any]:
         body, continuation = self.json(self.project_base + f"/build/builds/{number}?api-version=7.1")
         if continuation:
             raise ProviderError("ADO build metadata unexpectedly requires continuation")
         return body
 
-    def failed_tasks(self, number) -> tuple[dict, ...]:
+    def failed_tasks(self, number: int) -> tuple[dict[str, Any], ...]:
         body, continuation = self.json(self.project_base + f"/build/builds/{number}/timeline?api-version=7.1")
         if continuation or not isinstance(body.get("records"), list):
             raise ProviderError("ADO build timeline evidence is incomplete")

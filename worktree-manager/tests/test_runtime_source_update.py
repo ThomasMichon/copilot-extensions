@@ -691,3 +691,115 @@ def test_json_and_passthrough_share_exact_scoped_command_and_environment(
     assert ec.run_json(None, ["update", "--inventory", "--json"], environment=environment) == {"contract": 1}
     assert ec.run_engine_passthrough(None, ["update", "--no-manager"], environment=environment, engine_command=command) == 0
     assert len(calls) == 2
+
+
+def test_e22_prepare_suite_scales_preparation_budget_for_new_footprint_portfolio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E22: prepare_suite scales deadline with portfolio size instead of timing out at 600s."""
+    assert update._preparation_budget_seconds(1) == 1800.0
+    assert update._preparation_budget_seconds(6) == 1800.0
+    assert update._preparation_budget_seconds(12) == 3600.0
+    assert update._preparation_budget_seconds(25) == 5400.0
+
+    # Simulate selector=new with 12 updatable apps + 2 protected SSH carriers.
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr("worktree_manager.application_footprints.install_footprint", lambda *_a, **_kw: "new")
+    monkeypatch.setattr(ec, "engine_base_command", lambda: ["selected-engine"])
+    monkeypatch.setattr(update, "default_root", lambda: tmp_path / "manager")
+    monkeypatch.setattr(update, "_preparer", lambda: tmp_path / "trusted-preparer")
+    monkeypatch.setattr("worktree_manager.runtime_source_update.time.monotonic", lambda: 1000.0)
+
+    non_ssh = (
+        "agent-bridge", "agent-codespaces", "agent-containers", "agent-dispatch",
+        "agent-index", "agent-logger", "agent-machines", "agent-mcp",
+        "agent-pull-requests", "agent-vault", "agent-worktrees", "budget-guidance",
+    )
+    entries = [
+        {"id": name, "title": name, "kind": "universal", "enabled": "yes", "installed": True,
+         "payload": "1.0.0", "selected": "1.0.0", "running": "", "source": "main",
+         "updatable": True, "limitation": ""}
+        for name in (*non_ssh, "agent-ssh", "agent-ssh-service")
+    ]
+    containers_profile = {
+        "schema": "copilot-extensions.runtime-application-profile", "version": 1,
+        "plugin": "agent-containers", "runtime_root": str(tmp_path / "apps" / "agent-containers"),
+        "profile": "default", "extras": [],
+    }
+    doc = {
+        "contract": 1,
+        "entries": entries,
+        "runtime_sources": {
+            "schema": update.SCHEMA,
+            "version": update.CONTRACT,
+            "application_footprint_targeting": 1,
+            "application_profiles": {"agent-containers": {"selection": containers_profile}},
+        },
+    }
+    monkeypatch.setattr(ec, "run_json", lambda *_a, **_kw: doc)
+
+    seen_deadlines: list[tuple[str, float]] = []
+    seen_names: list[tuple[str, ...]] = []
+
+    @contextmanager
+    def fake_acquire(selection: config.RuntimeSource, **kwargs: Any) -> Iterator[ResolvedSource]:
+        assert selection.channel == "main"
+        seen_deadlines.append(("acquire", kwargs["deadline"]))
+        yield ResolvedSource(selection, tmp_path / "src", "a" * 40, "b" * 40, "a" * 40, "a" * 40)
+
+    def fake_prepare(
+        _tool: Path, _resolved: ResolvedSource, names: tuple[str, ...], output: Path, **kwargs: Any,
+    ) -> dict[str, Path]:
+        seen_names.append(names)
+        seen_deadlines.append(("prepare", kwargs["deadline"]))
+        return {name: output / "profiles" / name / "snapshot" for name in names}
+
+    monkeypatch.setattr(update, "acquire", fake_acquire)
+    monkeypatch.setattr(update, "prepare_applications", fake_prepare)
+
+    prepared = update.prepare_suite(None, [])
+    assert seen_names == [tuple(sorted(non_ssh))]
+    assert seen_deadlines == [("acquire", 4600.0), ("prepare", 4600.0)]
+    packet = json.loads(prepared.arguments[prepared.arguments.index("--runtime-sources") + 1])
+    assert set(packet["sources"]) == set(non_ssh)
+    assert "agent-ssh" not in packet["sources"] and "agent-ssh-service" not in packet["sources"]
+
+
+def test_e22_repair_application_engine_uses_1800s_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E22: _repair_application_engine gives prepare_footprint + install an 1800s budget (not 300s)."""
+    from worktree_manager import (
+        application_footprints, footprint_migration_shims, runtime_source_prepare, update_bootstrap,
+    )
+
+    home = tmp_path / "home"
+    app_root = home / ".copilot-extensions" / "apps" / "agent-worktrees"
+    app_root.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(self_install, "default_root", lambda: tmp_path / "manager")
+    monkeypatch.setattr(runtime_source_prepare, "preparer", lambda: tmp_path / "preparer")
+    monkeypatch.setattr("time.monotonic", lambda: 2000.0)
+
+    captured: dict[str, float] = {}
+
+    def fake_prepare(_tool: Any, _rs: Any, _out: Path, **kwargs: Any) -> Path:
+        captured["prepare"] = kwargs["deadline"]
+        return tmp_path / "footprint"
+
+    planned = SimpleNamespace(name="agent-worktrees", version="1.0.0", root=app_root)
+    monkeypatch.setattr(runtime_source_prepare, "prepare_footprint", fake_prepare)
+    monkeypatch.setattr(application_footprints, "plan", lambda *_a, **_kw: (planned,))
+    monkeypatch.setattr(application_footprints, "select_generation", lambda app, _prev, **kw: app)
+
+    def fake_install(_apps: Any, *, stage: bool, deadline: float) -> None:
+        assert stage is False
+        captured["install"] = deadline
+        (app_root / "current-version").write_text("1.0.0\n", encoding="utf-8")
+
+    monkeypatch.setattr(application_footprints, "install", fake_install)
+    monkeypatch.setattr(footprint_migration_shims, "install", lambda _h: {"status": "installed"})
+
+    res = update_bootstrap._repair_application_engine(SimpleNamespace(), {})  # type: ignore[arg-type]
+    assert res.exit_code == 0
+    assert captured == {"prepare": 3800.0, "install": 3800.0}

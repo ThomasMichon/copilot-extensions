@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import sys
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
@@ -28,13 +29,19 @@ if TYPE_CHECKING:
     import asyncio
 
 IS_WINDOWS = sys.platform == "win32"
+log = logging.getLogger("agent-vault.winpipe")
 
 # Win32 constants
 _GENERIC_READ = 0x80000000
 _GENERIC_WRITE = 0x40000000
+_WRITE_OWNER = 0x00080000
 _OPEN_EXISTING = 3
 _ERROR_PIPE_BUSY = 231
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_SE_KERNEL_OBJECT = 6
+_LABEL_SECURITY_INFORMATION = 0x00000010
+_SDDL_REVISION_1 = 1
+_MEDIUM_INTEGRITY_SACL_SDDL = "S:(ML;;NW;;;ME)"
 
 
 def _kernel32() -> Any:
@@ -128,6 +135,89 @@ def pipe_send(
             k32.CloseHandle(handle)
 
 
+def _apply_medium_integrity_label(pipe_path: str) -> bool:
+    """Lower a Windows named pipe's Mandatory Integrity Label to Medium.
+
+    When the daemon starts under an elevated (High-integrity) token such as an
+    administrative SSH shell, Windows stamps newly created named pipes with a
+    High Mandatory Integrity Label (``NO_WRITE_UP``), causing same-user
+    Medium-integrity clients to fail with ``ERROR_ACCESS_DENIED`` (Error 5).
+    Opens the pipe explicitly with ``WRITE_OWNER`` (required by Windows for
+    ``LABEL_SECURITY_INFORMATION``) and updates only the mandatory integrity
+    label, leaving the existing DACL unchanged.
+    """
+    if not IS_WINDOWS or not pipe_path:
+        return False
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return False
+    k32 = _kernel32()
+    advapi32: Any = windll.advapi32
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = ctypes.c_int
+    advapi32.GetSecurityDescriptorSacl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    advapi32.GetSecurityDescriptorSacl.restype = ctypes.c_int
+    advapi32.SetSecurityInfo.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetSecurityInfo.restype = ctypes.c_uint32
+    k32.LocalFree.argtypes = [ctypes.c_void_p]
+    k32.LocalFree.restype = ctypes.c_void_p
+
+    handle = k32.CreateFileW(
+        pipe_path, _WRITE_OWNER, 0, None, _OPEN_EXISTING, 0, None,
+    )
+    if not handle or handle == _INVALID_HANDLE_VALUE:
+        return False
+    sd = ctypes.c_void_p()
+    try:
+        if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            _MEDIUM_INTEGRITY_SACL_SDDL,
+            _SDDL_REVISION_1,
+            ctypes.byref(sd),
+            None,
+        ):
+            return False
+        try:
+            present = ctypes.c_int(0)
+            sacl = ctypes.c_void_p()
+            defaulted = ctypes.c_int(0)
+            if not advapi32.GetSecurityDescriptorSacl(
+                sd, ctypes.byref(present), ctypes.byref(sacl), ctypes.byref(defaulted),
+            ) or not present.value:
+                return False
+            rc = advapi32.SetSecurityInfo(
+                ctypes.c_void_p(handle),
+                _SE_KERNEL_OBJECT,
+                _LABEL_SECURITY_INFORMATION,
+                None,
+                None,
+                None,
+                sacl,
+            )
+            return bool(rc == 0)
+        finally:
+            k32.LocalFree(sd)
+    finally:
+        k32.CloseHandle(handle)
+
+
 async def start_pipe_server(
     pipe_path: str,
     connected_cb: Callable[[asyncio.StreamReader, asyncio.StreamWriter], object],
@@ -164,4 +254,10 @@ async def start_pipe_server(
 
         return asyncio.StreamReaderProtocol(reader, _on_connect)
 
-    return cast(list[Any], await serve(factory, pipe_path))
+    servers = cast(list[Any], await serve(factory, pipe_path))
+    try:
+        if not _apply_medium_integrity_label(pipe_path):
+            log.debug("Could not apply Medium integrity label to %s", pipe_path)
+    except Exception as exc:
+        log.debug("Applying Medium integrity label to %s failed: %s", pipe_path, exc)
+    return servers
