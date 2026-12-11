@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 from types import SimpleNamespace
 from typing import Any
 
@@ -111,27 +112,120 @@ def test_windows_strict_endpoint_without_alt_tcp_does_not_dial_legacy_port() -> 
 def test_start_pipe_server_applies_medium_integrity_label_fail_open(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    applied: list[int] = []
+    applied: list[str] = []
 
     class FakeLoop:
         async def start_serving_pipe(self, _factory: Any, _path: str) -> list[Any]:
-            return [
-                SimpleNamespace(_pipe=SimpleNamespace(handle=400)),
-                SimpleNamespace(_pipe=SimpleNamespace(handle=404)),
-            ]
+            return [SimpleNamespace(close=lambda: None)]
 
     monkeypatch.setattr(winpipe, "IS_WINDOWS", True)
     monkeypatch.setattr(asyncio, "get_event_loop", lambda: FakeLoop())
 
-    def fake_label(handle: int) -> bool:
-        applied.append(handle)
-        if handle == 404:
-            raise OSError("simulated label failure")
-        return True
+    def fake_label(pipe_path: str) -> bool:
+        applied.append(pipe_path)
+        raise OSError("simulated label failure")
 
     monkeypatch.setattr(winpipe, "_apply_medium_integrity_label", fake_label)
     servers = asyncio.run(
         winpipe.start_pipe_server(r"\\.\pipe\agent-vault-test", lambda r, w: None),
     )
-    assert len(servers) == 2
-    assert applied == [400, 404]
+    assert len(servers) == 1
+    assert applied == [r"\\.\pipe\agent-vault-test"]
+
+
+@pytest.mark.parametrize(
+    ("create_handle", "convert_ok", "sacl_ok", "sacl_present", "set_rc", "expected"),
+    [
+        (788, 1, 1, 1, 0, True),
+        (winpipe._INVALID_HANDLE_VALUE, 1, 1, 1, 0, False),
+        (788, 0, 1, 1, 0, False),
+        (788, 1, 0, 1, 0, False),
+        (788, 1, 1, 0, 0, False),
+        (788, 1, 1, 1, 5, False),
+    ],
+)
+def test_apply_medium_integrity_label_helper_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    create_handle: Any,
+    convert_ok: int,
+    sacl_ok: int,
+    sacl_present: int,
+    set_rc: int,
+    expected: bool,
+) -> None:
+    calls: dict[str, Any] = {"freed": 0, "closed": 0}
+
+    class FakeFn:
+        def __init__(self, impl: Any) -> None:
+            self._impl = impl
+            self.argtypes: Any = None
+            self.restype: Any = None
+
+        def __call__(self, *args: Any) -> Any:
+            return self._impl(*args)
+
+    def _create_file(path: str, access: int, *_rest: Any) -> Any:
+        calls["create"] = (path, access)
+        return create_handle
+
+    def _convert(sddl: str, rev: int, sd_ptr: Any, _size: Any) -> int:
+        calls["sddl"] = (sddl, rev)
+        if convert_ok:
+            sd_ptr._obj.value = 0x1234
+        return convert_ok
+
+    def _get_sacl(_sd: Any, present_ptr: Any, sacl_ptr: Any, _def_ptr: Any) -> int:
+        if sacl_ok:
+            present_ptr._obj.value = sacl_present
+            sacl_ptr._obj.value = 0x5678
+        return sacl_ok
+
+    def _set_info(
+        handle: Any, obj_type: int, sec_info: int,
+        owner: Any, group: Any, dacl: Any, sacl: Any,
+    ) -> int:
+        calls["set_info"] = (handle.value, obj_type, sec_info, owner, group, dacl, sacl.value)
+        return set_rc
+
+    def _local_free(_sd: Any) -> None:
+        calls["freed"] += 1
+
+    def _close_handle(_h: Any) -> int:
+        calls["closed"] += 1
+        return 1
+
+    fake_k32 = SimpleNamespace(
+        CreateFileW=FakeFn(_create_file),
+        CloseHandle=FakeFn(_close_handle),
+        LocalFree=FakeFn(_local_free),
+    )
+    fake_advapi32 = SimpleNamespace(
+        ConvertStringSecurityDescriptorToSecurityDescriptorW=FakeFn(_convert),
+        GetSecurityDescriptorSacl=FakeFn(_get_sacl),
+        SetSecurityInfo=FakeFn(_set_info),
+    )
+    fake_windll = SimpleNamespace(advapi32=fake_advapi32, kernel32=fake_k32)
+
+    monkeypatch.setattr(winpipe, "IS_WINDOWS", True)
+    monkeypatch.setattr(winpipe, "_kernel32", lambda: fake_k32)
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+
+    assert winpipe._apply_medium_integrity_label(r"\\.\pipe\agent-vault-test") is expected
+    assert calls["create"] == (r"\\.\pipe\agent-vault-test", winpipe._WRITE_OWNER)
+    if create_handle != winpipe._INVALID_HANDLE_VALUE:
+        assert calls["closed"] == 1
+        assert calls["freed"] == (1 if convert_ok else 0)
+    else:
+        assert calls["closed"] == 0
+        assert calls["freed"] == 0
+    if expected:
+        assert calls["sddl"] == ("S:(ML;;NW;;;ME)", 1)
+        assert calls["set_info"] == (
+            788,
+            winpipe._SE_KERNEL_OBJECT,
+            winpipe._LABEL_SECURITY_INFORMATION,
+            None,
+            None,
+            None,
+            0x5678,
+        )
