@@ -569,6 +569,8 @@ def test_worktrees_workspace_authority_project_mapping_finalize_contract_and_key
                     {"name": "single-host", "remote": "ssh://git@forge/org/repo.git"},
                     {"name": "scp-num", "remote": "git@forge:123/team/repo.git"},
                     {"name": "ipv6-scp-num", "remote": "git@[2001:db8::1]:123/team/repo.git"},
+                    {"name": "ported-https", "remote": "https://forge.example.test:8443/org/repo.git"},
+                    {"name": "ipv6-ported", "remote": "https://[2001:db8::1]:8443/org/repo.git"},
                 ],
             }),
             "",
@@ -580,13 +582,19 @@ def test_worktrees_workspace_authority_project_mapping_finalize_contract_and_key
     assert multi_auth.resolve_project("gitea.example.test/org/repo") == "gt-repo"
     assert multi_auth.resolve_project("github.com/org/repo") == "gh-repo"
     assert multi_auth.resolve_project("https://[2001:db8::1]/org/repo") == "ipv6-one"
-    assert multi_auth.resolve_project("[2001:db8::1]/org/repo") == "ipv6-one"
+    assert multi_auth.resolve_project("https://forge.example.test:8443/org/repo") == "ported-https"
+    assert multi_auth.resolve_project("https://[2001:db8::1]:8443/org/repo") == "ipv6-ported"
     assert multi_auth.resolve_project("forge/org/repo") == "single-host"
     assert multi_auth.resolve_project("forge.example.test/team-b/common/repo") == "nested-b"
     assert multi_auth.resolve_project("forge/123/team/repo") == "scp-num"
     assert multi_auth.resolve_project("[2001:db8::1]/123/team/repo") == "ipv6-scp-num"
     with pytest.raises(WorkspaceAdapterError, match="did not resolve uniquely"):
         multi_auth.resolve_project("org/repo")
+    # Explicit mismatched ports (both hostname and bracketed IPv6) must be rejected.
+    with pytest.raises(WorkspaceAdapterError, match="did not resolve uniquely"):
+        multi_auth.resolve_project("https://forge.example.test:9443/org/repo")
+    with pytest.raises(WorkspaceAdapterError, match="did not resolve uniquely"):
+        multi_auth.resolve_project("https://[2001:db8::1]:9443/org/repo")
     # Shortened selectors dropping numeric SCP namespaces must be rejected.
     with pytest.raises(WorkspaceAdapterError, match="did not resolve uniquely"):
         multi_auth.resolve_project("forge/team/repo")

@@ -612,8 +612,6 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
                 reserved_sid = sid
 
             await self._check_hosting_policy(effective_target, operation="launch")
-            if permission_callback is not None:
-                self._permission_callbacks[sid] = permission_callback
 
             record = self._registry.get(sid)
             if record is None:
@@ -622,6 +620,9 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
                 if self._legacy.get_session(sid) is not None:
                     raise ValueError(f"session_id {sid!r} is already owned by legacy manager")
                 transport = self._transport_factory(sid, meta)
+                prepare_fn = getattr(transport, "prepare_launch", None)
+                if callable(prepare_fn):
+                    await prepare_fn()
                 self._transports[sid] = transport
                 record = self._registry.upsert(
                     session_id=sid,
@@ -632,6 +633,8 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
                     metadata=meta,
                     background_recovery_enabled=True,
                 )
+            if permission_callback is not None:
+                self._permission_callbacks[sid] = permission_callback
 
             actor = await self._ensure_actor_for_record(record)
             await actor.ensure(dedup_key=effective_key)

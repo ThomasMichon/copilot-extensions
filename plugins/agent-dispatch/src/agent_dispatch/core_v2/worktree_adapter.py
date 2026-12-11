@@ -75,36 +75,50 @@ _BRACKETED_IPV6_RE = re.compile(
 )
 
 
-def _normalize_remote_host_and_slug(remote: str) -> tuple[str | None, str | None]:
-    """Extract normalized ``(host, full/repo/path)`` from a remote URL or host-qualified slug.
+_DEFAULT_SCHEME_PORTS: dict[str, int] = {
+    "http": 80,
+    "https": 443,
+    "ssh": 22,
+    "git": 9418,
+}
 
-    Ports are parsed only for scheme-qualified URIs (via ``urlsplit``); in
+
+def _normalize_remote_authority_and_slug(
+    remote: str,
+) -> tuple[str | None, int | None, str | None]:
+    """Extract normalized ``(host, port, full/repo/path)`` from a remote URL or host-qualified slug.
+
+    Explicit ports (and scheme default ports) are preserved on scheme-qualified
+    URIs so distinct Git endpoints on different ports never collide. In
     scheme-less SCP syntax (``git@host:123/team/repo`` or
     ``git@[2001:db8::1]:123/team/repo``), everything after ``:`` is the
     repository path so numeric namespaces are never mistaken for ports.
     """
     raw = remote.strip().rstrip("/")
     if not raw:
-        return None, None
+        return None, None, None
     if raw.endswith(".git"):
         raw = raw[:-4]
     if "://" in raw:
         try:
             parsed = urllib.parse.urlsplit(raw)
+            port = parsed.port
         except ValueError:
-            return None, None
+            return None, None, None
         host = parsed.hostname.lower() if parsed.hostname else None
+        if port is None:
+            port = _DEFAULT_SCHEME_PORTS.get((parsed.scheme or "").lower())
         parts = [p for p in parsed.path.split("/") if p]
         if len(parts) >= 2:
-            return host, "/".join(parts).lower()
-        return host, None
+            return host, port, "/".join(parts).lower()
+        return host, port, None
     ipv6_match = _BRACKETED_IPV6_RE.match(raw)
     if ipv6_match is not None:
         host = ipv6_match.group(1).strip().lower() or None
         parts = [p for p in ipv6_match.group(3).strip("/").split("/") if p]
         if len(parts) >= 2:
-            return host, "/".join(parts).lower()
-        return host, None
+            return host, None, "/".join(parts).lower()
+        return host, None, None
     first_seg, sep, rest_slash = raw.partition("/")
     if ":" in first_seg and first_seg.count(":") == 1:
         host_raw, after_colon = first_seg.split(":", 1)
@@ -112,20 +126,20 @@ def _normalize_remote_host_and_slug(remote: str) -> tuple[str | None, str | None
         path_part = f"{after_colon}/{rest_slash}" if sep else after_colon
         parts = [p for p in path_part.strip("/").split("/") if p]
         if len(parts) >= 2:
-            return host, "/".join(parts).lower()
-        return host, None
+            return host, None, "/".join(parts).lower()
+        return host, None, None
     parts = [p for p in raw.strip("/").split("/") if p]
     if len(parts) == 2:
-        return None, f"{parts[0]}/{parts[1]}".lower()
+        return None, None, f"{parts[0]}/{parts[1]}".lower()
     if len(parts) >= 3:
         host = parts[0].rsplit("@", 1)[-1].strip().lower() or None
-        return host, "/".join(parts[1:]).lower()
-    return None, None
+        return host, None, "/".join(parts[1:]).lower()
+    return None, None, None
 
 
 def _normalize_remote_slug(remote: str) -> str | None:
     """Extract normalized repository path from a git remote URL, or ``None``."""
-    return _normalize_remote_host_and_slug(remote)[1]
+    return _normalize_remote_authority_and_slug(remote)[2]
 
 
 class WorktreesWorkspaceAuthority:
@@ -185,7 +199,7 @@ class WorktreesWorkspaceAuthority:
             raise WorkspaceAdapterError(
                 f"agent-worktrees repos list returned no repos array while resolving {key!r}"
             )
-        target_host, parsed_slug = _normalize_remote_host_and_slug(key)
+        target_host, target_port, parsed_slug = _normalize_remote_authority_and_slug(key)
         target_slug = parsed_slug or key.lower()
         key_lower = key.lower()
         matches: list[str] = []
@@ -200,9 +214,11 @@ class WorktreesWorkspaceAuthority:
                 continue
             remote = entry.get("remote")
             if isinstance(remote, str):
-                rem_host, rem_slug = _normalize_remote_host_and_slug(remote)
-                if rem_slug == target_slug and (
-                    target_host is None or rem_host == target_host
+                rem_host, rem_port, rem_slug = _normalize_remote_authority_and_slug(remote)
+                if (
+                    rem_slug == target_slug
+                    and (target_host is None or rem_host == target_host)
+                    and (target_port is None or rem_port == target_port)
                 ):
                     matches.append(name)
         unique = list(dict.fromkeys(matches))

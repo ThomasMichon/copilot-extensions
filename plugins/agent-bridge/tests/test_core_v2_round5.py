@@ -556,6 +556,30 @@ async def test_round5_workspace_conflict_hosting_policy_cold_drain_and_cutover_s
             {"COPILOT_PATH": str(custom_copilot)}
         )
         assert "--allow-all" not in manual_argv
+
+        # Preparation failure on start_session raises LocalLaunchPreparationError with zero retained session row.
+        from agent_bridge.local_launch_preparation import LocalLaunchPreparationError
+
+        async def _failing_prepare(*_a: Any, **_kw: Any) -> list[str]:
+            raise RuntimeError("plugin prepare boom")
+
+        monkeypatch.setattr("agent_bridge.venue_plugins.prepare_local_plugins", _failing_prepare)
+        prep_reg = SessionRegistryStore(tmp_path / "prep_fail_reg.db")
+        prep_facade = CoreV2SessionFacade(
+            legacy_manager=legacy,
+            engine=SessionEngine(tmp_path / "prep_fail_ops.db", driver_factory=_drv_factory),
+            registry=prep_reg,
+            transport_factory=build_venue_transport,
+            enabled=True,
+        )
+        try:
+            with pytest.raises(LocalLaunchPreparationError, match="plugin prepare boom"):
+                await prep_facade.start_session(unapproved_target, session_id="s-prep-fail")
+            assert prep_facade.get_session("s-prep-fail") is None
+            assert prep_reg.get("s-prep-fail") is None
+            assert prep_facade.live_host_count == 0
+        finally:
+            await prep_facade.shutdown_core_v2()
         assert supports_core_v2_target(
             SpawnTarget(
                 type="ssh",

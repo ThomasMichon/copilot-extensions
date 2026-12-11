@@ -214,6 +214,7 @@ class LocalDriverVenueTransport:
         self._terminate_timeout_s = terminate_timeout_s
         self._local_stop_wait_s = local_stop_wait_s
         self._prepare_target = prepare_target
+        self._prepared_once: tuple[tuple[str, ...], dict[str, str] | None] | None = None
         self._bundle_lock = asyncio.Lock()
         self._secrets: dict[tuple[str, str], str] = {}
 
@@ -379,6 +380,25 @@ class LocalDriverVenueTransport:
                 env_overrides[key] = value
         return resolved_argv, (env_overrides or None)
 
+    async def prepare_launch(self) -> None:
+        """Validate and prepare local plugin launch inputs before session registration."""
+        if self._prepare_target is None:
+            return
+        from repository_policy import AgentHostingError
+
+        from agent_bridge.local_launch_preparation import LocalLaunchPreparationError
+
+        try:
+            self._prepared_once = await self._resolve_launch_inputs(None)
+        except (AgentHostingError, LocalLaunchPreparationError):
+            self._prepared_once = None
+            raise
+        except Exception as exc:
+            self._prepared_once = None
+            raise LocalLaunchPreparationError(
+                f"Local launch preparation failed: {exc}"
+            ) from exc
+
     async def launch(
         self,
         *,
@@ -393,7 +413,12 @@ class LocalDriverVenueTransport:
         except far_side_v2.FarSideError as exc:
             raise ValueError(f"invalid launch arguments: {exc.code}") from None
         _validate_env_overrides(env)
-        child_argv, launch_env = await self._resolve_launch_inputs(env)
+        cached = self._prepared_once
+        self._prepared_once = None
+        if cached is not None and env is None:
+            child_argv, launch_env = cached
+        else:
+            child_argv, launch_env = await self._resolve_launch_inputs(env)
         _validate_env_overrides(launch_env)
 
         rc, out, _err = await self._run_bundle(
