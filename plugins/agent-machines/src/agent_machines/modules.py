@@ -35,7 +35,7 @@ import os
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -154,7 +154,20 @@ def _active_plugins(project_root: Path | None = None) -> dict[str, Any]:
         repo_settings = read_repo_settings(project_root)
         for source, enabled in repo_settings.enabled.items():
             if enabled is not False and source in scoped.active:
-                active[source] = scoped.active[source]
+                plugin = scoped.active[source]
+                scoped_root = (
+                    plugin.root_for_scope("project:current")
+                    if hasattr(plugin, "root_for_scope")
+                    else plugin.root
+                )
+                if scoped_root is not None:
+                    active[source] = (
+                        replace(plugin, root=scoped_root)
+                        if scoped_root != plugin.root
+                        else plugin
+                    )
+                else:
+                    blocked.add(source)
             else:
                 blocked.add(source)
     for source, plugin in resolve_active_plugins().active.items():

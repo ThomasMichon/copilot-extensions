@@ -487,6 +487,54 @@ def test_payload_provider_undeclared_global_plugin_preserves_registered_project_
     assert captured["kwargs"]["env"]["COPILOT_PLUGIN_ROOT"] == str(project_root.resolve())
 
 
+def test_payload_provider_repository_installed_payload_overrides_global_directory_marketplace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pkg = _provider_package(tmp_path)
+    installed_root, captured = _payload_plugin_home(
+        tmp_path, monkeypatch, global_enabled=None, repo_enabled=True,
+    )
+    # Global settings point copilot-extensions at a local directory marketplace,
+    # while the package repository enables the installed payload.
+    global_market = tmp_path / "global-marketplace"
+    global_plugin = global_market / "plugins" / "agent-ssh"
+    (global_market / ".claude-plugin").mkdir(parents=True)
+    (global_market / ".claude-plugin" / "marketplace.json").write_text(
+        json.dumps(
+            {
+                "name": "copilot-extensions",
+                "plugins": [{"name": "agent-ssh", "source": "./plugins/agent-ssh"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (global_plugin / "bin").mkdir(parents=True)
+    (global_plugin / "plugin.json").write_text('{"name": "agent-ssh"}', encoding="utf-8")
+    (global_plugin / "bin" / "agent-ssh.ps1").write_text("", encoding="utf-8")
+    (global_plugin / "payload-invocation.json").write_text(
+        '{"version": 1, "command": "agent-ssh"}', encoding="utf-8",
+    )
+    (tmp_path / "home" / ".copilot" / "settings.json").write_text(
+        json.dumps(
+            {
+                "extraKnownMarketplaces": {
+                    "copilot-extensions": {
+                        "source": {"source": "directory", "path": str(global_market)},
+                    }
+                },
+                "enabledPlugins": {"agent-ssh@copilot-extensions": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = modules.run_module(pkg, pkg.modules[0], "windows", dry_run=True)
+
+    assert result.ok, result.stderr_tail
+    assert captured["kwargs"]["env"]["COPILOT_PLUGIN_ROOT"] == str(installed_root)
+    assert str(installed_root / "bin" / "agent-ssh.ps1") in captured["command"]
+
+
 def test_invalid_payload_provider_invocation_rejected(tmp_path: Path) -> None:
     data = {
         "schema_version": 3,
