@@ -1,0 +1,9 @@
+{
+  "comment": "Add 3-tier active/background/passive roster sweep cadence and claims-graph blast-radius invalidation to status-monitor",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
