@@ -444,14 +444,196 @@ def test_e13_side_environment_populates_payload_root_from_launcher_or_installed_
     )
     assert env_bridge["AGENT_BRIDGE_PAYLOAD_ROOT"] == str(installed_payload)
 
-    # 4. payload-dir with snapshot-provenance.json wins over launcher and installed-plugins.
-    snapshot_payload = home / ".agent-dispatch" / "snapshots" / "0.5.3"
-    write(snapshot_payload / "snapshot-provenance.json", "{}\n")
-    write(home / ".agent-dispatch" / "payload-dir", f"{snapshot_payload}\n")
-    env_snap = services.side_environment(
+    # 4. E26: stale payload-dir must NOT override live launcher, current-version snapshot, or installed-plugins.
+    stale_snapshot = home / ".agent-dispatch" / "snapshots" / "0.1.2-dev205"
+    write(stale_snapshot / "snapshot-provenance.json", "{}\n")
+    write(home / ".agent-dispatch" / "payload-dir", f"{stale_snapshot}\n")
+    env_dispatch_with_stale = services.side_environment(
         services.scrubbed_environment({}), home, "agent-dispatch", "legacy", pin_root=True,
     )
-    assert env_snap["AGENT_DISPATCH_PAYLOAD_ROOT"] == str(snapshot_payload)
+    assert env_dispatch_with_stale["AGENT_DISPATCH_PAYLOAD_ROOT"] == str(launcher_payload)
+
+    # 5. Active current-version snapshot wins over installed-plugins and stale payload-dir when launcher unset.
+    active_snap = home / ".agent-index" / "snapshots" / "0.9.0-dev1"
+    stale_index_snap = home / ".agent-index" / "snapshots" / "0.1.0-dev100"
+    write(active_snap / "plugin.json", '{"name":"agent-index"}\n')
+    write(stale_index_snap / "snapshot-provenance.json", "{}\n")
+    write(home / ".agent-index" / "current-version", "0.9.0-dev1\n")
+    write(home / ".agent-index" / "payload-dir", f"{stale_index_snap}\n")
+    installed_index = home / ".copilot" / "installed-plugins" / "copilot-extensions" / "agent-index"
+    write(installed_index / "plugin.json", '{"name":"agent-index"}\n')
+    env_index = services.side_environment(
+        services.scrubbed_environment({}), home, "agent-index", "legacy", pin_root=True,
+    )
+    assert env_index["AGENT_INDEX_PAYLOAD_ROOT"] == str(active_snap)
+
+    # 6. installed-plugins wins over stale payload-dir when neither launcher nor current-version snapshot exists.
+    stale_bridge_snap = home / ".agent-bridge" / "snapshots" / "0.1.0-dev100"
+    write(stale_bridge_snap / "snapshot-provenance.json", "{}\n")
+    write(home / ".agent-bridge" / "payload-dir", f"{stale_bridge_snap}\n")
+    env_bridge_with_stale = services.side_environment(
+        services.scrubbed_environment({}), home, "agent-bridge", "legacy", pin_root=True,
+    )
+    assert env_bridge_with_stale["AGENT_BRIDGE_PAYLOAD_ROOT"] == str(installed_payload)
+
+    # 7. payload-dir is used only as last fallback when launcher, current-version snapshot, and installed-plugins are absent.
+    fallback_payload = home / ".agent-logger" / "snapshots" / "0.2.0"
+    write(fallback_payload / "snapshot-provenance.json", "{}\n")
+    write(home / ".agent-logger" / "payload-dir", f"{fallback_payload}\n")
+    env_logger = services.side_environment(
+        services.scrubbed_environment({}), home, "agent-logger", "legacy", pin_root=True,
+    )
+    assert env_logger["AGENT_LOGGER_PAYLOAD_ROOT"] == str(fallback_payload)
+
+
+def test_e26_installed_gaps_ignores_stale_payload_dir_when_live_source_is_current(
+    home: Path,
+) -> None:
+    """E26: stale ~/.<app>/payload-dir pointing to an ancient snapshot does not trigger false installed_gaps."""
+    from worktree_manager import footprint_migration_lifecycle as lifecycle
+
+    marked = lifecycle.ADMISSION_MARKER.decode("utf-8") + "\n"
+    unmarked = "# ancient pre-admission resolver\n"
+
+    # Case A: launcher PAYLOAD_ROOT is current (marked), payload-dir points to ancient unmarked snapshot.
+    stale_dispatch = home / ".agent-dispatch" / "snapshots" / "0.1.2-dev205"
+    current_dispatch = home / ".copilot" / "installed-plugins" / "copilot-extensions" / "agent-dispatch"
+    write(stale_dispatch / "scripts" / "installation-context" / "_installation_context_maintenance.py", unmarked)
+    write(current_dispatch / "scripts" / "installation-context" / "_installation_context_maintenance.py", marked)
+    write(home / ".agent-dispatch" / "payload-dir", f"{stale_dispatch}\n")
+    write(
+        home / ".local" / "bin" / "agent-dispatch.ps1",
+        f"$env:AGENT_DISPATCH_PAYLOAD_ROOT = '{current_dispatch}'\n",
+    )
+
+    # Case B: current-version snapshot is current (marked), payload-dir points to ancient unmarked snapshot.
+    stale_vault = home / ".agent-vault" / "snapshots" / "0.1.0-dev100"
+    current_vault = home / ".agent-vault" / "snapshots" / "0.4.2-dev1"
+    write(stale_vault / "scripts" / "installation-context" / "_installation_context_maintenance.py", unmarked)
+    write(current_vault / "scripts" / "installation-context" / "_installation_context_maintenance.py", marked)
+    write(home / ".agent-vault" / "current-version", "0.4.2-dev1\n")
+    write(home / ".agent-vault" / "payload-dir", f"{stale_vault}\n")
+
+    # Case C: installed-plugins is current (marked), payload-dir points to ancient unmarked snapshot.
+    stale_aw = home / ".agent-worktrees" / "snapshots" / "1.5.5-dev60"
+    current_aw = home / ".copilot" / "installed-plugins" / "copilot-extensions" / "agent-worktrees"
+    write(current_aw / "plugin.json", '{"name":"agent-worktrees"}\n')
+    write(stale_aw / "scripts" / "installation-context" / "_installation_context_maintenance.py", unmarked)
+    write(current_aw / "scripts" / "installation-context" / "_installation_context_maintenance.py", marked)
+    write(home / ".agent-worktrees" / "payload-dir", f"{stale_aw}\n")
+
+    assert lifecycle.installed_gaps(home, ("agent-dispatch", "agent-vault", "agent-worktrees")) == {}
+
+    # Case D: provenance-backed snapshot confirmed by current-version takes precedence over a
+    # global launcher naming a different publisher whose resolver lacks maintenance admission.
+    confirmed_snap = home / ".agent-mcp" / "snapshots" / "0.8.0-dev1"
+    other_publisher = home / "other-publisher" / "agent-mcp"
+    write(confirmed_snap / "snapshot-provenance.json", "{}\n")
+    write(confirmed_snap / "scripts" / "installation-context" / "_installation_context_maintenance.py", marked)
+    write(other_publisher / "plugin.json", '{"name":"agent-mcp"}\n')
+    write(other_publisher / "scripts" / "installation-context" / "_installation_context_maintenance.py", unmarked)
+    write(home / ".agent-mcp" / "current-version", "0.8.0-dev1\n")
+    write(home / ".agent-mcp" / "payload-dir", f"{confirmed_snap}\n")
+    write(
+        home / ".local" / "bin" / "agent-mcp.ps1",
+        f"$env:AGENT_MCP_PAYLOAD_ROOT = '{other_publisher}'\n",
+    )
+    assert services.resolve_payload_root(home, "agent-mcp", "legacy") == confirmed_snap
+    assert lifecycle.installed_gaps(home, ("agent-mcp",)) == {}
+
+    # If the actual live payload lacks the admission marker, installed_gaps still flags it!
+    write(current_dispatch / "scripts" / "installation-context" / "_installation_context_maintenance.py", unmarked)
+    gaps = lifecycle.installed_gaps(home, ("agent-dispatch", "agent-vault", "agent-worktrees"))
+    assert list(gaps) == ["agent-dispatch"]
+    assert str(current_dispatch) in gaps["agent-dispatch"][0]
+
+    # Actual gate selection: when legacy bin/runtime-gate.* coexists with a stale payload-dir
+    # containing snapshot-provenance.json, side_launcher selects <live_payload>/scripts/runtime-gate.*
+    # so the invoked gate uses the live payload (never the stale payload-dir snapshot), and
+    # installed_gaps checks only the selected payload gate's helper tree (not unused bin/ helpers).
+    gate_name = "runtime-gate.ps1" if os.name == "nt" else "runtime-gate.sh"
+    write(stale_dispatch / "snapshot-provenance.json", "{}\n")
+    write(home / ".agent-dispatch" / "bin" / gate_name, "# legacy bin gate\n")
+    write(
+        home / ".agent-dispatch" / "bin" / "installation-context" / "_installation_context_maintenance.py",
+        unmarked,
+    )
+    write(
+        current_dispatch / "scripts" / "installation-context" / "_installation_context_maintenance.py",
+        marked,
+    )
+    live_gate = write(current_dispatch / "scripts" / gate_name, "# live payload gate\n")
+    selected_gate, pin = services.side_launcher(home, "agent-dispatch", "legacy")
+    assert selected_gate == live_gate and pin is True
+    assert lifecycle.installed_gaps(home, ("agent-dispatch",)) == {}
+    env = services.side_environment(
+        services.scrubbed_environment({}), home, "agent-dispatch", "legacy", pin_root=pin,
+    )
+    assert env["AGENT_DISPATCH_PAYLOAD_ROOT"] == str(current_dispatch)
+    assert env["AGENT_DISPATCH_INSTALL_DIR"] == str(home / ".agent-dispatch")
+    if os.name == "nt":
+        # Execute the real agent-dispatch runtime-gate.ps1 from <live_payload>/scripts/ and
+        # confirm it rejects stale payload-dir and binds strictly to AGENT_DISPATCH_PAYLOAD_ROOT.
+        import shutil
+
+        real_gate = (
+            Path(__file__).resolve().parents[2]
+            / "plugins" / "agent-dispatch" / "scripts" / "runtime-gate.ps1"
+        )
+        if real_gate.is_file():
+            shutil.copyfile(real_gate, live_gate)
+            pwsh = shutil.which("pwsh") or shutil.which("powershell.exe")
+            assert pwsh is not None
+            # Put a marker-lacking resolver ONLY in stale_dispatch and a valid marker ONLY in current_dispatch.
+            write(stale_dispatch / "scripts" / "resolve-runtime.ps1", "# ancient stale resolver\n")
+            write(
+                current_dispatch / "scripts" / "resolve-runtime.ps1",
+                "# Trace contract: normal/read-only/ready-v1\n",
+            )
+            write(
+                current_dispatch / "scripts" / "installation-context" / "installation-context.ps1",
+                'Write-Output \'{"status":"blocked","reason":"live-payload-gate-reached"}\'\nexit 0\n',
+            )
+            completed = subprocess.run(
+                [pwsh, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(live_gate), "_stop-coordinator"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env={**os.environ, **env}, timeout=30, check=False,
+            )
+            assert "live-payload-gate-reached" in (completed.stdout + completed.stderr), (
+                completed.stdout + completed.stderr
+            )
+    else:
+        import shutil
+
+        real_gate = (
+            Path(__file__).resolve().parents[2]
+            / "plugins" / "agent-dispatch" / "scripts" / "runtime-gate.sh"
+        )
+        bash = shutil.which("bash")
+        if real_gate.is_file() and bash is not None:
+            shutil.copyfile(real_gate, live_gate)
+            write(stale_dispatch / "scripts" / "resolve-runtime.sh", "# ancient stale resolver\n")
+            write(
+                current_dispatch / "scripts" / "resolve-runtime.sh",
+                "# Trace contract: normal/read-only/ready-v1\n",
+            )
+            write(
+                current_dispatch / "scripts" / "installation-context" / "json-query.awk",
+                'BEGIN { print "live-payload-gate-reached" }\n',
+            )
+            helper = write(
+                current_dispatch / "scripts" / "installation-context" / "installation-context.sh",
+                "#!/bin/sh\necho 'live-payload-gate-reached' >&2\nexit 1\n",
+            )
+            helper.chmod(0o755)
+            completed = subprocess.run(
+                [bash, str(live_gate), "_stop-coordinator"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env={**os.environ, **env}, timeout=30, check=False,
+            )
+            assert "live-payload-gate-reached" in (completed.stdout + completed.stderr), (
+                completed.stdout + completed.stderr
+            )
 
 
 def test_e13_dispatch_runtime_gate_ps1_handles_empty_payload_root(tmp_path: Path) -> None:
@@ -491,7 +673,10 @@ exit 0
     )
     write(
         bin_dir / "_bootstrap_python" / "bootstrap-uv.ps1",
-        """function Resolve-UvRuntimePython {
+        """function Get-UvRuntimeAdmissionBudget {
+    return [pscustomobject]@{ TimeoutMilliseconds = 30000; CleanupMilliseconds = 1000 }
+}
+function Resolve-UvRuntimePython {
     param([string]$ExpectedPython, [scriptblock]$InvokeCaptured)
     return [pscustomobject]@{ Status = 'selected'; Python = $ExpectedPython }
 }

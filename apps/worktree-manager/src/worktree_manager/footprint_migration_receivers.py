@@ -418,12 +418,8 @@ class ReceiverSteps:
             refusals.append({"step": "switch", "reason": "manager-launcher-missing",
                              "detail": "the Manager daemon hand-off runs 'worktree-manager "
                              "mux-daemon ensure' through the global launcher"})
-        registration_info = self._registrations(home).describe()
-        if "registrationScanError" in registration_info:
-            refusals.append({
-                "step": "quiesce", "reason": "registration-scan-failed",
-                "detail": registration_info["registrationScanError"],
-            })
+        _outgoing, incoming = self._sides(context)
+        refusals += self._registrations(home).preflight_refusals(incoming)
         return refusals
 
     @staticmethod

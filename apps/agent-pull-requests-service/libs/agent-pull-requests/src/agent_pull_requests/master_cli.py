@@ -1,0 +1,269 @@
+"""CLI subcommands and helpers for upstream-master federation."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from .master_federation import (
+    MasterClient,
+    MasterConfig,
+    MasterUnavailableError,
+    discover_master_config,
+    federated_fetch,
+)
+from .watch_contract import PRSnapshot
+
+
+def resolve_client(
+    *, explicit: str | Path | None = None, state_root: Path | None = None,
+) -> MasterClient | None:
+    config = discover_master_config(explicit=explicit, state_root=state_root)
+    return None if config is None else MasterClient(config)
+
+
+def resolve_client_for_args(
+    args: argparse.Namespace, *, state_root: Path | None = None,
+) -> MasterClient | None:
+    from .watch_storage import state_dir
+
+    explicit = getattr(args, "master_config", None)
+    root = None if explicit is not None else (
+        state_root if state_root is not None else state_dir()
+    )
+    return resolve_client(explicit=explicit, state_root=root)
+
+
+def status_from_master(
+    repo: str,
+    number: int,
+    *,
+    explicit: str | Path | None = None,
+    state_root: Path | None = None,
+    client: MasterClient | None = None,
+    expected_provider: str | None = "github",
+) -> dict[str, Any] | None:
+    """Return master-backed status if configured and covering repo; raise on master failure."""
+    active = client if client is not None else resolve_client(
+        explicit=explicit, state_root=state_root,
+    )
+    if active is None:
+        return None
+    if not active.covers(repo):
+        return None
+    _, status = active.fetch_pr(repo, number, expected_provider=expected_provider)
+    return status
+
+
+def installation_state_root(invocation: Any) -> Path | None:
+    fresh = getattr(invocation, "fresh_installation", None)
+    return None if fresh is None else cast_path(fresh().state_root)
+
+
+def cast_path(value: Any) -> Path | None:
+    return value if isinstance(value, Path) else None
+
+
+def status_from_args(
+    args: argparse.Namespace,
+    *,
+    state_root: Path | None = None,
+    client: MasterClient | None = None,
+) -> dict[str, Any] | None:
+    active = client if client is not None else resolve_client_for_args(args, state_root=state_root)
+    if active is None:
+        return None
+    return status_from_master(
+        args.repo, args.number, client=active, expected_provider="github",
+    )
+
+
+def effective_master_config_path(
+    *, explicit: str | Path | None = None, state_root: Path | None = None,
+) -> str | None:
+    from .master_federation import load_master_config, resolve_master_config_path
+
+    path = resolve_master_config_path(explicit=explicit, state_root=state_root)
+    if path is None:
+        return None
+    load_master_config(path)
+    return str(path.resolve())
+
+
+def serve_governed(
+    invocation: Any,
+    args: argparse.Namespace,
+    *,
+    fetch: Callable[[str, int], PRSnapshot],
+    native_fetch: Callable[[str, int, str], PRSnapshot],
+) -> int:
+    from .watch_entry import ensure, serve_passive
+
+    if getattr(args, "passive_instance", None):
+        state_root = installation_state_root(invocation)
+        effective = effective_master_config_path(state_root=state_root)
+        wrapped = wrap_daemon_fetch(fetch, state_root=state_root)
+        return serve_passive(
+            invocation, args, fetch=wrapped, native_fetch=native_fetch, master_config=effective,
+        )
+    ensure(invocation, poll_interval=args.poll_interval)
+    return 0
+
+
+def wrap_daemon_fetch(
+    fallback_fetch: Callable[[str, int], PRSnapshot],
+    *,
+    explicit: str | Path | None = None,
+    state_root: Path | None = None,
+) -> Callable[[str, int], PRSnapshot]:
+    client = resolve_client(explicit=explicit, state_root=state_root)
+    if client is None:
+        return fallback_fetch
+    return federated_fetch(client, fallback_fetch)
+
+
+def _require_client(
+    args: argparse.Namespace, *, state_root: Path | None = None,
+) -> MasterClient:
+    from .watch_storage import state_dir
+
+    explicit = getattr(args, "master_config", None)
+    root = None if explicit is not None else (
+        state_root if state_root is not None else state_dir()
+    )
+    config: MasterConfig | None = discover_master_config(explicit=explicit, state_root=root)
+    if config is None:
+        raise MasterUnavailableError(
+            "master_not_configured",
+            "pass --master-config PATH, set AGENT_PULL_REQUESTS_MASTER_CONFIG, "
+            "or place master.json in state dir",
+        )
+    return MasterClient(config)
+
+
+def _emit(args: argparse.Namespace, payload: dict[str, Any], *, code: int = 0) -> int:
+    if getattr(args, "json", False) or code == 0:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        detail = payload.get("error", "unavailable")
+        print(f"agent-pull-requests master: {detail}", file=sys.stderr)
+    return code
+
+
+def run_master_command(
+    args: argparse.Namespace, *, state_root: Path | None = None,
+) -> int:
+    try:
+        client = _require_client(args, state_root=state_root)
+        sub = args.master_command
+        if sub == "health":
+            return _emit(args, client.health())
+        if sub == "query":
+            req: dict[str, Any] = {}
+            if args.number is not None:
+                req["number"] = args.number
+            else:
+                if args.after is not None:
+                    req["after"] = args.after
+                if args.limit is not None:
+                    req["limit"] = args.limit
+            return _emit(args, client.query(args.target, req))
+        if sub == "worklists":
+            req = {"role": args.role, "max_age_seconds": args.max_age_seconds}
+            if args.reviewer:
+                req["reviewer"] = args.reviewer
+            if args.after is not None:
+                req["after"] = args.after
+            if args.limit is not None:
+                req["limit"] = args.limit
+            if args.cursor:
+                req["cursor"] = args.cursor
+            return _emit(args, client.worklists(args.target, req))
+        if sub == "next-actions":
+            req = {"reviewer": args.reviewer, "max_age_seconds": args.max_age_seconds}
+            if args.after is not None:
+                req["after"] = args.after
+            if args.limit is not None:
+                req["limit"] = args.limit
+            if args.cursor:
+                req["cursor"] = args.cursor
+            return _emit(args, client.next_actions(args.target, req))
+        if sub == "audit":
+            req = {"number": args.number, "max_age_seconds": args.max_age_seconds}
+            if args.reviewer:
+                req["reviewer"] = args.reviewer
+            return _emit(args, client.audit(args.target, req))
+        raise MasterUnavailableError("master_unknown_command", str(sub))
+    except (MasterUnavailableError, ValueError, OSError) as exc:
+        return _emit(args, {"error": str(exc)}, code=2)
+
+
+def _cmd_master(args: argparse.Namespace) -> int:
+    return run_master_command(args)
+
+
+def add_parser(subparsers: Any) -> None:
+    master = subparsers.add_parser(
+        "master",
+        help="read cached PR state, worklists, and next-actions from an upstream master",
+    )
+    master_sub = master.add_subparsers(dest="master_command", required=True)
+    cfg_help = "absolute path to master federation JSON config"
+
+    health = master_sub.add_parser(
+        "health", help="inspect upstream master health and monitored repositories",
+    )
+    health.add_argument("--master-config", default=None, help=cfg_help)
+    health.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    health.set_defaults(handler=_cmd_master)
+
+    query = master_sub.add_parser("query", help="query cached PR state from the upstream master")
+    query.add_argument("--target", required=True, help="configured master target slug")
+    query.add_argument("--number", type=int, default=None, help="single PR number")
+    query.add_argument("--after", type=int, default=None, help="pagination cursor PR number")
+    query.add_argument("--limit", type=int, default=None, help="maximum PR entries per page")
+    query.add_argument("--master-config", default=None, help=cfg_help)
+    query.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    query.set_defaults(handler=_cmd_master)
+
+    worklists = master_sub.add_parser(
+        "worklists", help="read reviewer or author worklists from the upstream master",
+    )
+    worklists.add_argument("--target", required=True, help="configured master target slug")
+    worklists.add_argument("--role", choices=("reviewer", "author"), default="reviewer")
+    worklists.add_argument("--reviewer", default=None, help="reviewer actor login")
+    worklists.add_argument("--after", type=int, default=None, help="pagination offset")
+    worklists.add_argument("--limit", type=int, default=None, help="maximum items per page")
+    worklists.add_argument("--cursor", default=None, help="projection cursor for pagination")
+    worklists.add_argument("--max-age-seconds", type=int, default=1800)
+    worklists.add_argument("--master-config", default=None, help=cfg_help)
+    worklists.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    worklists.set_defaults(handler=_cmd_master)
+
+    next_actions = master_sub.add_parser(
+        "next-actions", help="read reviewer next-actions from the upstream master",
+    )
+    next_actions.add_argument("--target", required=True, help="configured master target slug")
+    next_actions.add_argument("--reviewer", required=True, help="reviewer actor login")
+    next_actions.add_argument("--after", type=int, default=None, help="pagination offset")
+    next_actions.add_argument("--limit", type=int, default=None, help="maximum actions per page")
+    next_actions.add_argument("--cursor", default=None, help="projection cursor for pagination")
+    next_actions.add_argument("--max-age-seconds", type=int, default=1800)
+    next_actions.add_argument("--master-config", default=None, help=cfg_help)
+    next_actions.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    next_actions.set_defaults(handler=_cmd_master)
+
+    audit = master_sub.add_parser(
+        "audit", help="read single-PR audit evidence from the upstream master",
+    )
+    audit.add_argument("--target", required=True, help="configured master target slug")
+    audit.add_argument("--number", type=int, required=True, help="PR number")
+    audit.add_argument("--reviewer", default=None, help="reviewer actor login")
+    audit.add_argument("--max-age-seconds", type=int, default=1800)
+    audit.add_argument("--master-config", default=None, help=cfg_help)
+    audit.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    audit.set_defaults(handler=_cmd_master)

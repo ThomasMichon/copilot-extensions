@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -144,6 +144,7 @@ class WorktreesRuntime:
         self._project_resolver: Callable[[str], str | None] | None = None
         self._config_cache_for_project: Callable[[str], Any] | None = None
         self._active_claimed: dict[str, set[tuple[str, str]]] = {}
+        self._project_claim_edges: dict[str, set[tuple[str, str, str]]] = {}
         self._dependent_projects: dict[str, set[str]] = {}
         self._project_dependencies: dict[str, set[str]] = {}
         self._refresh_scope: ContextVar[_RefreshScope | None] = ContextVar(
@@ -222,7 +223,7 @@ class WorktreesRuntime:
                 self._unready_demand.clear(); self._unready_tokens.clear(); self._attempted_unready.clear()
                 self._refreshed.clear(); self._last_publish_incremental.clear()
                 self._changed_pending.clear(); self._changed_projects.clear(); self._targeted_projects.clear()
-                self._active_claimed.clear(); self._dependent_projects.clear(); self._project_dependencies.clear()
+                self._active_claimed.clear(); self._project_claim_edges.clear(); self._dependent_projects.clear(); self._project_dependencies.clear()
                 self.refreshes.clear()
                 self.incremental.clear()
             self.feed.activate()
@@ -243,7 +244,7 @@ class WorktreesRuntime:
             self._reason = reason
             self._unready_tokens.clear(); self._attempted_unready.clear(); self._last_publish_incremental.clear()
             self._changed_pending.clear(); self._changed_projects.clear(); self._targeted_projects.clear()
-            self._active_claimed.clear(); self._dependent_projects.clear(); self._project_dependencies.clear()
+            self._active_claimed.clear(); self._project_claim_edges.clear(); self._dependent_projects.clear(); self._project_dependencies.clear()
             self.refreshes.clear()
             self.incremental.clear()
         self.feed.close(reason)
@@ -340,6 +341,7 @@ class WorktreesRuntime:
 
     def _bump_epochs_locked(
         self, project: str | None, *, targeted: bool = False,
+        targeted_parents: Mapping[str, tuple[str, ...]] | None = None,
     ) -> set[str]:
         """Bump the project's (and dependents') epochs, or the global epoch when unknown."""
         if project is None:
@@ -347,6 +349,11 @@ class WorktreesRuntime:
             return set()
         affected = self._affected_projects_locked(project)
         for name in affected:
+            if name != project and targeted and targeted_parents is not None and name in targeted_parents:
+                if not targeted_parents[name]:
+                    continue
+                self._project_epochs[name] = self._project_epochs.get(name, 0) + 1
+                continue
             next_ep = self._project_epochs.get(name, 0) + 1
             self._project_epochs[name] = next_ep
             if not targeted or name != project:
@@ -663,34 +670,10 @@ class WorktreesRuntime:
     def invalidate_targets(
         self, targets: Iterable[str] | None, *, fallback_cwd: str | None = None,
     ) -> None:
-        """Invalidate every project touched by a hook mutation, or globally when unknown."""
-        root_index = self.incremental.root_index
-        if targets is None:
-            self.invalidate_publication()
-            if fallback_cwd:
-                for wt_path in root_index.match((fallback_cwd,))[0]:
-                    self.note_changed(wt_path)
-            return
-        paths = [str(p) for p in targets if p]
-        matched, all_matched = root_index.match(paths, fallback_cwd=fallback_cwd)
-        for wt_path in matched:
-            self.note_changed(wt_path)
-        if all_matched:
-            return
-        if fallback_cwd:
-            paths.append(str(fallback_cwd))
-        if not paths or self._project_resolver is None:
-            self.invalidate_publication()
-            return
-        projects: set[str] = set()
-        for path in paths:
-            resolved = self._resolve_project(path)
-            if resolved is None:
-                self.invalidate_publication()
-                return
-            projects.add(resolved)
-        for project in projects:
-            self.invalidate_publication(project=project)
+        """Invalidate worktrees touched by a hook mutation and their claims-graph blast radius."""
+        from . import worktrees_sweep_tiers
+
+        worktrees_sweep_tiers.invalidate_targets(self, targets, fallback_cwd=fallback_cwd)
 
     @contextmanager
     def refreshing_record(
@@ -732,35 +715,31 @@ class WorktreesRuntime:
 
     def _epoch_changed_locked(
         self, epoch: tuple[Any, ...], *, project: str | None = None,
-        dependency_epochs: dict[str, int] | None = None,
+        dependency_epochs: dict[str, int] | None = None, new_dependencies: Iterable[str] | None = None,
     ) -> bool:
         return epoch_changed(
             epoch, generation=self.store.generation, publication_epoch=self._publication_epoch,
             activation_epoch=self._activation_epoch, publication_writers=self._publication_writers,
-            project_writers=self._project_writers, project_epochs=self._project_epochs,
-            project=project, dependency_epochs=dependency_epochs,
+            project_writers=self._project_writers, project_epochs=self._project_epochs, project=project,
+            dependency_epochs=dependency_epochs, project_untargeted_epochs=self._project_untargeted_epochs,
+            new_dependencies=new_dependencies,
         )
 
-    def _activation_changed_locked(
-        self, epoch: tuple[Any, ...], *, project: str | None = None,
-    ) -> bool:
+    def _activation_changed_locked(self, epoch: tuple[Any, ...], *, project: str | None = None) -> bool:
         if not self._admitting or epoch[0] != self.store.generation:
             return True
-        expected_len = 4 if project is not None else 3
-        return len(epoch) == expected_len and epoch[-1] != self._activation_epoch
+        return len(epoch) == (4 if project is not None else 3) and epoch[-1] != self._activation_epoch
 
     @contextmanager
     def publication_current(
         self, epoch: tuple[Any, ...], *, project: str | None = None,
-        dependency_epochs: dict[str, int] | None = None,
+        dependency_epochs: dict[str, int] | None = None, new_dependencies: Iterable[str] | None = None,
     ) -> Iterator[bool]:
         """Fence closed/reactivated owners; report mid-sweep changes instead of aborting."""
         with self._lock:
             if self._activation_changed_locked(epoch, project=project):
                 raise ProjectionUnavailable("current-roster observation changed before publication")
-            yield self._epoch_changed_locked(
-                epoch, project=project, dependency_epochs=dependency_epochs,
-            )
+            yield self._epoch_changed_locked(epoch, project=project, dependency_epochs=dependency_epochs, new_dependencies=new_dependencies)
 
     def _set_claim_dependencies_locked(self, project: str, claim_dependencies: Iterable[str]) -> None:
         set_claim_dependencies(
@@ -776,6 +755,8 @@ class WorktreesRuntime:
         expected_epoch: tuple[str, int] | tuple[str, int, int] | tuple[str, int, int, int] | None = None,
         active_claimed: Iterable[tuple[str, str]] | None = None,
         claim_dependencies: Iterable[str] | None = None,
+        claim_edges: Iterable[tuple[str, str, str]] | None = None,
+        claim_edges_replaced_owners: Iterable[str] | None = None,
         dependency_epochs: dict[str, int] | None = None,
         incremental: tuple[Iterable[str], int] | None = None,
     ) -> None:
@@ -800,6 +781,17 @@ class WorktreesRuntime:
         prepared = worktrees_incremental.prepare_for_publish(
             store, project, rows, observed_at=observed_at, incremental=incremental,
         )
+        with self._lock:
+            prior_deps = set(self._project_dependencies.get(project, ()))
+            prior_edges = set(self._project_claim_edges.get(project, ()))
+        new_deps = ({d for d in claim_dependencies if d and d != project} - prior_deps) if claim_dependencies is not None else set()
+        cur_edges = (
+            None if claim_edges is None
+            else ({e for e in prior_edges if e[0] not in set(claim_edges_replaced_owners)} | set(claim_edges))
+            if claim_edges_replaced_owners is not None else set(claim_edges)
+        )
+        if cur_edges is not None:
+            new_deps |= {tp for _w, tp, _tw in (cur_edges - prior_edges) if tp and tp != project}
         mid_sweep_changed = False
         with ExitStack() as publication:
             try:
@@ -808,15 +800,15 @@ class WorktreesRuntime:
                 with publication_guard() if publication_guard is not None else nullcontext():
                     publication.enter_context(self._activation_lock)
                     publication.enter_context(self.observations.publication(project))
-                    with self.publication_current(
-                        epoch, project=project, dependency_epochs=dependency_epochs,
-                    ) as changed_during_sweep:
+                    with self.publication_current(epoch, project=project, dependency_epochs=dependency_epochs, new_dependencies=new_deps) as changed_during_sweep:
                         mid_sweep_changed = changed_during_sweep
                         if self.store is not store:
                             raise ProjectionUnavailable("current-roster publisher changed")
                         store.publish_prepared(prepared, authority_check=self._elected)
                         if claim_dependencies is not None:
                             self._set_claim_dependencies_locked(project, claim_dependencies)
+                        if cur_edges is not None:
+                            self._project_claim_edges[project] = cur_edges
                         if active_claimed is not None:
                             self._active_claimed[project] = set(active_claimed)
                 self.native_observations.accepted(project)
@@ -848,13 +840,9 @@ class WorktreesRuntime:
                 self._refreshed[project] = started
                 self._last_publish_incremental[project] = incremental is not None
                 if (
-                    mid_sweep_changed
-                    or (
-                        self._admitting
-                        and epoch[0] == self.store.generation
-                        and self._epoch_changed_locked(
-                            epoch, project=project, dependency_epochs=dependency_epochs,
-                        )
+                    mid_sweep_changed or (
+                        self._admitting and epoch[0] == self.store.generation
+                        and self._epoch_changed_locked(epoch, project=project, dependency_epochs=dependency_epochs, new_dependencies=new_deps)
                     )
                 ):
                     mid_sweep_changed = True
@@ -864,11 +852,9 @@ class WorktreesRuntime:
                     if (
                         untargeted_mid_sweep_changed(
                             epoch, project=project, publication_epoch=self._publication_epoch,
-                            publication_writers=self._publication_writers,
-                            project_writers=self._project_writers,
-                            project_epochs=self._project_epochs,
-                            project_untargeted_epochs=self._project_untargeted_epochs,
-                            dependency_epochs=dependency_epochs,
+                            publication_writers=self._publication_writers, project_writers=self._project_writers,
+                            project_epochs=self._project_epochs, project_untargeted_epochs=self._project_untargeted_epochs,
+                            dependency_epochs=dependency_epochs, new_dependencies=new_deps,
                         )
                         or project not in self._targeted_projects
                     ):
@@ -901,6 +887,11 @@ class WorktreesRuntime:
         """
         key = None if path is None else str(path)
         resolved_project = self._resolve_project(key)
+        from . import worktrees_sweep_tiers
+
+        parent_targets = worktrees_sweep_tiers.claiming_parent_paths_for_target(
+            self.incremental, resolved_project, key,
+        ) if key is not None and resolved_project is not None else {}
         with self._lock:
             if not self._admitting:
                 return
@@ -927,8 +918,18 @@ class WorktreesRuntime:
                 scope.own_save = False
                 scope.changed = True
             else:
-                affected = self._bump_epochs_locked(resolved_project, targeted=is_targeted)
-                self._changed_projects.update(affected - {resolved_project})
+                affected = self._bump_epochs_locked(resolved_project, targeted=is_targeted, targeted_parents=parent_targets if is_targeted else None)
+                for target_proj in affected:
+                    if target_proj == resolved_project and not (is_targeted and target_proj in parent_targets):
+                        continue
+                    if not (is_targeted and target_proj in parent_targets):
+                        self._changed_projects.add(target_proj)
+                        continue
+                    for parent_wt in parent_targets[target_proj]:
+                        if not self._changed_all and (parent_wt in self._changed_paths or len(self._changed_paths) < _CHANGED_PATH_LIMIT):
+                            self._changed_paths.add(parent_wt); self._targeted_projects.add(target_proj)
+                        else:
+                            self._changed_projects.add(target_proj)
         if self._wake is not None:
             self._wake.set()
 

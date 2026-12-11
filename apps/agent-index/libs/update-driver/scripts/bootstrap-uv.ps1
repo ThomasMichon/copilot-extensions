@@ -31,6 +31,43 @@ function Invoke-UvBootstrapCapturedProcess {
         -CaptureEncoding ([Text.UTF8Encoding]::new($false))
 }
 
+function Get-UvRuntimeAdmissionBudget {
+    [CmdletBinding()]
+    param(
+        [ValidateRange(2000, 7200000)][int]$DefaultTimeoutMilliseconds = 30000,
+        [ValidateRange(250, 2147483647)][int]$DefaultCleanupMilliseconds = 3000
+    )
+    $timeout = $DefaultTimeoutMilliseconds
+    $rawTimeout = [Environment]::GetEnvironmentVariable('COPILOT_EXTENSIONS_BOOTSTRAP_CAPTURE_TIMEOUT_MS', 'Process')
+    $explicitTimeout = -not [string]::IsNullOrWhiteSpace($rawTimeout)
+    if ($explicitTimeout) {
+        $parsed = 0
+        if (-not [int]::TryParse($rawTimeout.Trim(), [Globalization.NumberStyles]::None,
+                [Globalization.CultureInfo]::InvariantCulture, [ref]$parsed) -or
+            $parsed -lt 2000 -or $parsed -gt 7200000) {
+            throw 'COPILOT_EXTENSIONS_BOOTSTRAP_CAPTURE_TIMEOUT_MS must be an integer between 2000 and 7200000.'
+        }
+        $timeout = $parsed
+    }
+    $cleanup = $DefaultCleanupMilliseconds
+    $rawCleanup = [Environment]::GetEnvironmentVariable('COPILOT_EXTENSIONS_BOOTSTRAP_CAPTURE_CLEANUP_MS', 'Process')
+    if (-not [string]::IsNullOrWhiteSpace($rawCleanup)) {
+        $parsedCleanup = 0
+        if (-not [int]::TryParse($rawCleanup.Trim(), [Globalization.NumberStyles]::None,
+                [Globalization.CultureInfo]::InvariantCulture, [ref]$parsedCleanup) -or
+            $parsedCleanup -lt 250 -or $parsedCleanup -ge $timeout) {
+            throw "COPILOT_EXTENSIONS_BOOTSTRAP_CAPTURE_CLEANUP_MS must be an integer between 250 and $($timeout - 1)."
+        }
+        $cleanup = $parsedCleanup
+    } elseif ($explicitTimeout -and $cleanup -ge $timeout) {
+        $cleanup = [Math]::Max(250, [Math]::Min($DefaultCleanupMilliseconds, [int]($timeout / 10)))
+    }
+    return [pscustomobject]@{
+        TimeoutMilliseconds = $timeout
+        CleanupMilliseconds = $cleanup
+    }
+}
+
 function Get-UvBootstrapEnvironment {
     return @{
         UV_PYTHON = $null; UV_PYTHON_PREFERENCE = $null
