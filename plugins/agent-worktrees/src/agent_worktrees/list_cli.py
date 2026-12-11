@@ -462,6 +462,13 @@ def cmd_list(args: argparse.Namespace) -> int:
                     and all(isinstance(row, dict) and row.get("status") != "archived"
                             for row in cached["worktrees"])
                 )
+            ) and (
+                not getattr(args, "not_final", False)
+                or (
+                    isinstance(cached["worktrees"], list)
+                    and all(isinstance(row, dict) and isinstance(row.get("closure"), dict)
+                            for row in cached["worktrees"])
+                )
             ):
                 emitted = dict(cached)
                 emitted["worktrees"] = list_inventory.apply_filters_and_sort(
@@ -540,7 +547,7 @@ def cmd_list(args: argparse.Namespace) -> int:
                         raw["title"] = rec.session_summary
                     _overlay_cached_state(raw, rec)
                     if getattr(args, "not_final", False):
-                        list_inventory.attach_local_closure(raw, rec)
+                        list_inventory.attach_local_closure(raw, rec, allow_git_probe=False)
                     worktrees.append(raw)
             delegate_cli.annotate_delegate_graph(worktrees)
             worktrees = list_inventory.apply_filters_and_sort(worktrees, args)
