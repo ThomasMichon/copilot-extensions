@@ -593,3 +593,127 @@ def test_peer_arriving_immediately_after_marker_publication_waits_for_creator(
     assert creator_results == [True]
     assert peer_results == [True]
     assert preflight_watch_state(tmp_path) == "active"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink topology check")
+def test_symlinked_watch_state_refused_before_cleaning_staging_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from agent_pull_requests import watch_transition_fresh as fresh
+
+    root = tmp_path / "root"
+    root.mkdir()
+    paths = watch_state_paths(root)
+    real_write_isolated = fresh._write_isolated_candidate
+
+    def fail_before_isolated(*_args: Any, **_kwargs: Any) -> bytes:
+        raise OSError("interrupted after marker before watch-state")
+
+    monkeypatch.setattr(fresh, "_write_isolated_candidate", fail_before_isolated)
+    with pytest.raises(OSError, match="interrupted after marker"):
+        bootstrap_fresh_isolated_root(root)
+    monkeypatch.setattr(fresh, "_write_isolated_candidate", real_write_isolated)
+
+    foreign_dir = tmp_path / "foreign-target"
+    foreign_dir.mkdir(mode=0o700)
+    foreign_tmp = foreign_dir / ".subscriptions.json.victim.tmp"
+    foreign_tmp.write_bytes(b"untouched")
+    os.symlink(foreign_dir, paths.isolated_subscriptions.parent)
+
+    with pytest.raises(PermissionError, match="plain directory"):
+        bootstrap_fresh_isolated_root(root)
+    assert foreign_tmp.read_bytes() == b"untouched"
+
+
+def test_marker_publication_failure_rolls_back_creator_barrier_for_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import watch_transition_fresh as fresh
+
+    paths = watch_state_paths(tmp_path)
+    real_write_private = fresh.write_private
+
+    def fail_on_marker(path: Path, data: Any, **kwargs: Any) -> None:
+        if path == paths.historical_lock / "fresh-bootstrap.json":
+            raise OSError("simulated marker publication failure")
+        real_write_private(path, data, **kwargs)
+
+    monkeypatch.setattr(fresh, "write_private", fail_on_marker)
+    with pytest.raises(OSError, match="simulated marker publication failure"):
+        bootstrap_fresh_isolated_root(tmp_path)
+    assert not paths.historical_lock.exists()
+
+    monkeypatch.setattr(fresh, "write_private", real_write_private)
+    assert bootstrap_fresh_isolated_root(tmp_path) is True
+    assert preflight_watch_state(tmp_path) == "active"
+
+
+def test_peer_racing_between_absence_checks_and_phase_read_converges_to_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import watch_transition_fresh as fresh
+
+    paths = watch_state_paths(tmp_path)
+    real_read_phase = fresh.read_transition_phase
+    real_write_private = fresh.write_private
+    caller_paused = threading.Event()
+    peer_created_barrier = threading.Event()
+    release_peer = threading.Event()
+    injected = False
+
+    def race_at_phase_read(root: Path | None = None, **kwargs: Any) -> Any:
+        nonlocal injected
+        if not injected and root == tmp_path.resolve():
+            injected = True
+            caller_paused.set()
+            assert peer_created_barrier.wait(timeout=5.0)
+        return real_read_phase(root, **kwargs)
+
+    def pause_peer_before_journal(path: Path, data: Any, **kwargs: Any) -> None:
+        if path == paths.journal:
+            peer_created_barrier.set()
+            assert release_peer.wait(timeout=5.0)
+        real_write_private(path, data, **kwargs)
+
+    monkeypatch.setattr(fresh, "read_transition_phase", race_at_phase_read)
+    caller_results: list[bool] = []
+    caller_errors: list[BaseException] = []
+
+    def run_caller() -> None:
+        try:
+            caller_results.append(bootstrap_fresh_isolated_root(tmp_path))
+        except BaseException as exc:  # pragma: no cover
+            caller_errors.append(exc)
+
+    caller = threading.Thread(target=run_caller, daemon=True)
+    caller.start()
+    assert caller_paused.wait(timeout=5.0)
+
+    # Peer creates barrier + marker and pauses BEFORE journal, forcing caller's
+    # read_transition_phase to observe the transient missing-journal state.
+    monkeypatch.setattr(fresh, "read_transition_phase", real_read_phase)
+    monkeypatch.setattr(fresh, "write_private", pause_peer_before_journal)
+    peer_results: list[bool] = []
+    peer_errors: list[BaseException] = []
+
+    def run_peer() -> None:
+        try:
+            peer_results.append(bootstrap_fresh_isolated_root(tmp_path))
+        except BaseException as exc:  # pragma: no cover
+            peer_errors.append(exc)
+
+    peer = threading.Thread(target=run_peer, daemon=True)
+    peer.start()
+    assert peer_created_barrier.wait(timeout=5.0)
+    time.sleep(0.1)
+    assert caller.is_alive()
+
+    release_peer.set()
+    peer.join(timeout=5.0)
+    caller.join(timeout=5.0)
+    assert not peer_errors and not caller_errors
+    assert peer_results == [True]
+    assert caller_results == [True]
+    assert preflight_watch_state(tmp_path) == "active"

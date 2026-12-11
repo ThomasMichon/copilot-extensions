@@ -45,8 +45,10 @@ from .watch_storage import (
     _reject_constant,
     _subscription_entries,
     _unique_object,
-    read_transition_phase,
     watch_state_paths,
+)
+from .watch_storage import (
+    read_transition_phase as read_transition_phase,
 )
 from .watch_transition import _SCHEMA, _validate_binding
 from .watch_transition_import import (
@@ -420,6 +422,11 @@ def _finish_bootstrap_under_lease(
         raise PermissionError("watch fresh barrier changed during bootstrap")
 
     _cleanup_marker_staging(paths)
+    # Validate isolated directory topology (rejecting symlinks/junctions or wrong
+    # ownership) BEFORE deleting any abandoned staging files inside it.
+    _inspect_isolated_dir(
+        paths, require_present=False, allow_staging_tmp=True, allow_unprotected_empty=True,
+    )
     _cleanup_abandoned_staging(paths)
     existing_isolated = _inspect_isolated_dir(
         paths, require_present=False, allow_staging_tmp=False, allow_unprotected_empty=True,
@@ -592,7 +599,23 @@ def bootstrap_fresh_isolated_root(
 
     if os.path.lexists(paths.isolated_subscriptions.parent):
         return False
-    if read_transition_phase(canonical) != "absent":
+    try:
+        phase = read_transition_phase(canonical)
+    except ValueError as phase_error:
+        try:
+            info = paths.historical_lock.lstat()
+        except FileNotFoundError:
+            raise phase_error from None
+        if stat.S_ISDIR(info.st_mode) and not (
+            getattr(info, "st_file_attributes", 0) & _REPARSE_POINT
+        ):
+            return _wait_or_recover_existing_barrier(
+                canonical, paths, installation=installation, guard=guard,
+            )
+        raise
+    if phase == "active":
+        return True
+    if phase != "absent":
         return False
 
     try:
@@ -615,6 +638,7 @@ def bootstrap_fresh_isolated_root(
         binding.update(kind="installation", installation=installation.evidence())
 
     lease: SingleInstance | None = None
+    marker_published = False
     try:
         if sys.platform == "win32":
             _windows_private(paths.historical_lock, protect=True)
@@ -646,14 +670,21 @@ def bootstrap_fresh_isolated_root(
             _bootstrap_marker_path(paths), marker_doc, replace=False, create_parent=False,
         )
         confirm_private(_bootstrap_marker_path(paths))
+        marker_published = True
         return _finish_bootstrap_under_lease(canonical, paths, binding, barrier)
     except BaseException:
         if (
-            lease is None
+            not marker_published
             and not os.path.lexists(paths.journal)
             and not os.path.lexists(paths.isolated_subscriptions.parent)
-            and not os.path.lexists(_bootstrap_marker_path(paths))
         ):
+            if lease is not None:
+                try:
+                    _cleanup_marker_staging(paths)
+                    _unlink_marker(paths)
+                finally:
+                    lease.release()
+                    lease = None
             try:
                 paths.writer_lock.unlink(missing_ok=True)
                 paths.historical_lock.rmdir()
