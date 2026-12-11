@@ -2005,11 +2005,15 @@ callback an implicit credential store.
     `acknowledged_notifications/v1`, surviving `agent-pull-requests restart`,
     and executing relative callback scripts in their exact caller directories
     before clean `stop`.
-  - **Arbitrary-CWD native front door (L6):** verified `status`,
-    `author-capabilities`, `associations --live`, `close` pre-dispatch refusal,
-    candidate-fenced `comment` (stale-head refusal + confirmed post + replay +
-    conflict), and `merge --consent` / `--dry-run` from outside a repository
-    checkout with `--claimant-dir` across GitHub and Gitea.
+  - **Arbitrary-CWD native front door (L6) & live feedback (L4/L5):** verified
+    `status`, `author-capabilities`, `associations --live`, `close` pre-dispatch
+    `--confirm` refusal, candidate-fenced `comment` (stale-head refusal,
+    confirmed readback, zero-duplicate replay, and payload conflict refusal on
+    both Gitea and GitHub #16122), candidate-fenced `review --event COMMENTED`
+    (stale-head refusal, confirmed readback, and zero-duplicate replay on
+    GitHub #16122), and `merge --consent` / `--dry-run` from outside a
+    repository checkout with `--claimant-dir` across GitHub and Gitea (live
+    Gitea `review` and live ADO workspace review remain open).
 - Merged #16120 flipping `watch subscribe --notify-context` default to `caller`
   while preserving `legacy` for unmigrated `--continuous` native callers.
 - **Remaining open boundaries:** historical POSIX-root boot-boundary migration,
