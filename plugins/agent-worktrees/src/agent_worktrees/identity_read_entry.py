@@ -85,24 +85,14 @@ def select_identity_read(argv: list[str]) -> Callable[[], int] | None:
     return lambda: _run_get(key, project, session_id)
 
 
-def _fast_install_dir() -> object:
-    import os
-    from pathlib import Path
-
-    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
-        from . import config as cfg
-
-        return cfg.install_dir()
-    override = os.environ.get("AGENT_WORKTREES_INSTALL_DIR")
-    if override:
-        return Path(override)
-    return Path.home() / ".agent-worktrees"
+_SESSION_BIND_PROJECT = "AGENT_WORKTREES_BIND_PROJECT"
+_SESSION_BIND_WORKTREE = "AGENT_WORKTREES_BIND_WORKTREE_ID"
+_SESSION_BIND_SESSION = "AGENT_WORKTREES_BIND_SESSION_ID"
 
 
 def _run_version() -> int:
     import json
-    from pathlib import Path
-    from . import output
+    from . import install_root, output
 
     output.ensure_utf8_stdio()
     try:
@@ -114,8 +104,7 @@ def _run_version() -> int:
     ts = BUILD_INFO.get("build_timestamp", "unknown")
     br = BUILD_INFO.get("branch", "unknown")
     print(f"agent-worktrees {v}  commit {c}  branch {br}  built {ts}")
-    install_dir = _fast_install_dir()
-    manifest_path = Path(str(install_dir)) / "deploy-manifest.json"
+    manifest_path = install_root.install_dir() / "deploy-manifest.json"
     if manifest_path.exists():
         try:
             m = json.loads(manifest_path.read_text())
@@ -160,6 +149,47 @@ def _cwd_inside_project(anchor: Path) -> bool:
 
     checker = cast(Callable[[Path], bool], context._cwd_is_inside_project)
     return checker(anchor)
+
+
+def _activate_session_binding_lightweight(session_id: str | None) -> str | None:
+    """Activate a scoped bare-resume worktree binding without importing ``__main__``."""
+    import os
+    from . import config as cfg
+
+    if not session_id or os.environ.get(_SESSION_BIND_SESSION) != session_id:
+        return None
+    worktree_id = os.environ.get(_SESSION_BIND_WORKTREE)
+    project = os.environ.get(_SESSION_BIND_PROJECT)
+    if not worktree_id or not project:
+        return None
+    try:
+        resolved, _anchor = _resolve_project_lightweight(project)
+        if not resolved:
+            return None
+        cfg.set_active_project(resolved)
+    except Exception:
+        return None
+    return worktree_id
+
+
+def _activate_project_for_path_lightweight(path: str | None) -> None:
+    """Resolve and activate the project owning ``path`` without importing ``__main__``."""
+    from pathlib import Path
+    from . import config as cfg, invocation_project as context
+    from .front_door_cli import _reverse_lookup_project
+
+    if cfg.active_project():
+        return
+    git_toplevel = cast(Callable[[Path | None], Path | None], context._git_toplevel)
+    name: str | None = None
+    try:
+        anchor = git_toplevel(Path(path) if path else Path.cwd())
+        if anchor is not None:
+            name = _reverse_lookup_project(anchor)
+    except Exception:
+        name = None
+    if name:
+        cfg.set_active_project(name)
 
 
 def _run_get(key: str, explicit_project: str | None, session_id: str | None) -> int:
@@ -207,19 +237,19 @@ def _run_get(key: str, explicit_project: str | None, session_id: str | None) -> 
     session_wt_id: str | None = None
     session_cwd: Path | None = None
     if session_id:
-        from . import session_binding_cli, sessions, status_updater_cli
+        from . import sessions
 
-        session_wt_id = session_binding_cli._activate_session_binding(session_id)
+        session_wt_id = _activate_session_binding_lightweight(session_id)
         if not session_wt_id:
             try:
                 session_cwd = sessions.session_cwd(session_id)
             except Exception:
                 session_cwd = None
             if session_cwd is not None:
-                status_updater_cli._activate_project_for_path(str(session_cwd))
+                _activate_project_for_path_lightweight(str(session_cwd))
         if not cfg.active_project():
             session_cwd = None
-            status_updater_cli._activate_project_for_path(None)
+            _activate_project_for_path_lightweight(None)
 
     from . import context_capabilities
 

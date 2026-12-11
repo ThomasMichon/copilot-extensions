@@ -175,3 +175,163 @@ def test_get_keys_and_capabilities_emit_expected_output(
     assert selected_cap is not None and selected_cap() == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["schema"] == "agent-worktrees.finalize-retention"
+
+
+def test_version_honors_agent_home_and_standalone_app_footprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import app_footprint, install_root
+
+    sandbox = tmp_path / "sandbox-home"
+    legacy_root = sandbox / ".agent-worktrees"
+    legacy_root.mkdir(parents=True)
+    (legacy_root / "deploy-manifest.json").write_text(
+        json.dumps({"deployed_at": "2026-12-10T01:02:03Z", "plugin_source": "agent-home"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENT_HOME", str(sandbox))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(app_footprint, "current", lambda: None)
+
+    assert install_root.install_dir() == legacy_root.resolve()
+    fn = entry.select_identity_read(["--version"])
+    assert fn is not None and fn() == 0
+    out = capsys.readouterr().out
+    assert "deployed 2026-12-10T01:02:03Z  source agent-home" in out
+
+    app_root = tmp_path / "app-footprint"
+    app_root.mkdir(parents=True)
+    (app_root / "deploy-manifest.json").write_text(
+        json.dumps({"deployed_at": "2026-12-11T04:05:06Z", "plugin_source": "standalone-app"}),
+        encoding="utf-8",
+    )
+
+    class _FakeApp:
+        root = app_root
+
+    monkeypatch.setattr(app_footprint, "current", lambda: _FakeApp())
+    assert install_root.install_dir() == app_root
+    fn2 = entry.select_identity_read(["--version"])
+    assert fn2 is not None and fn2() == 0
+    out2 = capsys.readouterr().out
+    assert "deployed 2026-12-11T04:05:06Z  source standalone-app" in out2
+
+
+def test_session_qualified_get_skips_main_dispatcher_in_fresh_process(tmp_path: Path) -> None:
+    src = Path(__file__).resolve().parents[1] / "src"
+    libs = Path(__file__).resolve().parents[3] / "libs"
+    py_path = [str(src)]
+    for lib in sorted(libs.iterdir()):
+        candidate = lib / "src" if (lib / "src").is_dir() else lib
+        if candidate.is_dir():
+            py_path.append(str(candidate))
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(py_path),
+        "AGENT_HOME": str(tmp_path / "home"),
+    }
+    env.pop("AGENT_WORKTREES_BIND_SESSION_ID", None)
+    code = (
+        "import sys; "
+        "from agent_worktrees.identity_read_entry import select_identity_read; "
+        "fn = select_identity_read(['get', 'worktree-dir', '--session-id', 'no-such-session']); "
+        "assert fn is not None; "
+        "fn(); "
+        "forbidden = ('agent_worktrees.__main__', 'agent_worktrees.session_binding_cli', "
+        "'agent_worktrees.status_updater_cli', 'agent_worktrees.worktree_creation'); "
+        "loaded = [m for m in forbidden if m in sys.modules]; "
+        "assert not loaded, f'loaded heavy modules: {loaded}'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=20,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_get_worktree_anchor_and_session_resolution_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import sessions, tracking, worktree_identity
+
+    anchor = tmp_path / "anchor"
+    anchor.mkdir()
+    (anchor / ".git").mkdir()
+    wt_root = tmp_path / "sample.worktrees"
+    wt_path = wt_root / "wt-1234"
+    wt_path.mkdir(parents=True)
+    neutral_home = tmp_path / "neutral-home"
+    neutral_home.mkdir()
+    local = tmp_path / "state"
+    local.mkdir()
+    (local / "config.yaml").write_text(yaml.safe_dump({
+        "repo_name": "sample",
+        "machine": "test-host",
+        "repos": {"sample": {"anchor": str(anchor), "worktree_root": str(wt_root)}},
+    }), encoding="utf-8")
+    registry = repos.ReposRegistry(repos={
+        "sample": repos.RepoEntry(
+            name="sample",
+            remote="https://example.test/owner/sample.git",
+            paths={p: str(anchor) for p in ("windows", "linux", "wsl")},
+        ),
+    })
+    monkeypatch.setattr(repos, "read_registry", lambda **kwargs: registry)
+    monkeypatch.setattr(cfg, "project_dir", lambda project=None: local)
+    monkeypatch.setattr(cfg, "global_config_path", lambda: tmp_path / "missing.yaml")
+    monkeypatch.setattr(cfg, "_load_inrepo_config", lambda *a, **k: {})
+    monkeypatch.setattr(cfg, "_ACTIVE_PROJECT", None)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+
+    # 1. Linked worktree resolution
+    monkeypatch.chdir(wt_path)
+    monkeypatch.setattr(entry, "_resolve_project_lightweight", lambda exp: ("sample", anchor))
+    monkeypatch.setattr(worktree_identity, "_infer_worktree_id_from_cwd", lambda config: "wt-1234")
+    monkeypatch.setattr(
+        worktree_identity, "_worktree_path_for_id", lambda config, wid, cwd: str(wt_path) if wid == "wt-1234" else "",
+    )
+    for key, expected in (
+        ("worktree-id", "wt-1234"),
+        ("worktree-dir", str(wt_path)),
+        ("session-scope-id", "wt-1234"),
+        ("worktree-state-dir", str(local / "worktrees" / "wt-1234")),
+    ):
+        fn = entry.select_identity_read(["get", key])
+        assert fn is not None and fn() == 0
+        assert capsys.readouterr().out.strip() == expected
+    assert (local / "worktrees" / "wt-1234").is_dir()
+
+    # 2. Anchor checkout resolution
+    monkeypatch.chdir(anchor)
+    monkeypatch.setattr(worktree_identity, "_infer_worktree_id_from_cwd", lambda config: None)
+    monkeypatch.setattr(entry, "_cwd_inside_project", lambda a: True)
+    fn_anchor_scope = entry.select_identity_read(["get", "session-scope-id"])
+    assert fn_anchor_scope is not None and fn_anchor_scope() == 0
+    assert capsys.readouterr().out.strip() == "anchor-sample"
+    fn_anchor_state = entry.select_identity_read(["get", "worktree-state-dir"])
+    assert fn_anchor_state is not None and fn_anchor_state() == 0
+    assert capsys.readouterr().out.strip() == str(local / "worktrees" / tracking.ANCHOR_ID)
+    assert (local / "worktrees" / tracking.ANCHOR_ID).is_dir()
+
+    # 3. Session-based resolution from neutral HOME cwd via scoped binding env
+    monkeypatch.chdir(neutral_home)
+    monkeypatch.setattr(cfg, "_ACTIVE_PROJECT", None)
+    monkeypatch.setattr(entry, "_cwd_inside_project", lambda a: False)
+    monkeypatch.setenv("AGENT_WORKTREES_BIND_SESSION_ID", "sess-bound")
+    monkeypatch.setenv("AGENT_WORKTREES_BIND_WORKTREE_ID", "wt-1234")
+    monkeypatch.setenv("AGENT_WORKTREES_BIND_PROJECT", "sample")
+    fn_bound = entry.select_identity_read(["get", "worktree-dir", "--session-id", "sess-bound"])
+    assert fn_bound is not None and fn_bound() == 0
+    assert capsys.readouterr().out.strip() == str(wt_path)
+
+    # 4. Unresolved session from neutral HOME cwd fails worktree-state-dir with exit 1
+    monkeypatch.delenv("AGENT_WORKTREES_BIND_SESSION_ID", raising=False)
+    monkeypatch.delenv("AGENT_WORKTREES_BIND_WORKTREE_ID", raising=False)
+    monkeypatch.delenv("AGENT_WORKTREES_BIND_PROJECT", raising=False)
+    monkeypatch.setattr(cfg, "_ACTIVE_PROJECT", None)
+    monkeypatch.setattr(sessions, "session_cwd", lambda sid: None)
+    monkeypatch.setattr(tracking, "find_worktree_id_by_session", lambda sid: None)
+    monkeypatch.setattr(entry, "_activate_project_for_path_lightweight", lambda p: cfg.set_active_project("sample"))
+    fn_unresolved = entry.select_identity_read(["get", "worktree-state-dir", "--session-id", "sess-missing"])
+    assert fn_unresolved is not None and fn_unresolved() == 1
+    assert "Cannot resolve state directory for session" in capsys.readouterr().out
