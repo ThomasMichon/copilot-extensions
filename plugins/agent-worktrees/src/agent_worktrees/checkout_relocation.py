@@ -21,7 +21,7 @@ import time
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 
-from . import checkout_permission_relocation as permission_paths
+from . import app_footprint, checkout_permission_relocation as permission_paths
 from . import checkout_relocation_state as state, checkout_transfer as transfer
 from . import checkout_legacy_identity as legacy_identity
 from . import checkout_durability as durability, permissions
@@ -311,7 +311,7 @@ def _references(path: Path, queries: list[tuple[Any, ...]]) -> bool:
         for suffix in ("-wal", "-shm")
     ):
         raise ValueError("read-only WAL inventory requires existing owner-managed sidecars")
-    connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3)
+    connection = sqlite3.connect(app_footprint.sqlite_file_uri(path, "mode=ro"), uri=True, timeout=3)
     deadline = time.monotonic() + 3
     from .checkout_reference_paths import ReferenceSnapshot
 

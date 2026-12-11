@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
+from typing import Any, cast
 from urllib.parse import urlparse
 
 from agent_procutil import spawn_daemon, windowless_python, windowless_python_env
@@ -67,12 +68,12 @@ class _ControlServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = False
     daemon_threads = True
 
-    def __init__(self, address, handler, *, owner, token: str):
+    def __init__(self, address: tuple[str, int], handler: type[socketserver.BaseRequestHandler], *, owner: ControlServer, token: str) -> None:
         self.owner = owner
         self.token = token
         super().__init__(address, handler)
 
-    def process_request(self, request, client_address) -> None:
+    def process_request(self, request: Any, client_address: Any) -> None:
         self.owner._on_request_accepted()
         try:
             super().process_request(request, client_address)
@@ -80,7 +81,7 @@ class _ControlServer(socketserver.ThreadingTCPServer):
             self.owner._on_request_finished()
             raise
 
-    def process_request_thread(self, request, client_address) -> None:
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
         try:
             super().process_request_thread(request, client_address)
         finally:
@@ -100,11 +101,11 @@ class ControlServer:
 
     def __init__(
         self,
-        handle: Callable[[str, dict], dict],
+        handle: Callable[[str, dict[str, Any]], dict[str, Any]],
         *,
         port: int | None = None,
         token: str | None = None,
-        stream_handle: Callable | None = None,
+        stream_handle: Callable[..., Any] | None = None,
     ):
         self._handle = handle
         self.stream_handle = stream_handle
@@ -132,7 +133,7 @@ class ControlServer:
         self.server.server_close()
         self.thread.join(timeout=1)
 
-    def handle(self, action: str, payload: dict) -> dict:
+    def handle(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
         return self._handle(action, payload)
 
     def _on_request_accepted(self) -> None:
@@ -186,10 +187,10 @@ class ControlClient:
         self.guarded_predecessor = guarded_predecessor
 
     def _request(
-        self, action: str, payload: dict | None = None, *,
+        self, action: str, payload: dict[str, Any] | None = None, *,
         max_response_bytes: int | None = None, total_timeout: float | None = None,
         read_timeout: float | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         envelope = {"version": 1, "token": self.token, "action": action, "payload": payload or {}}
         if action in {"agenda-read", "agenda-publish"}:
             from .agenda_contract import encode
@@ -199,7 +200,7 @@ class ControlClient:
             body = json.dumps(envelope, separators=(",", ":")).encode("utf-8") + b"\n"
         deadline = None if total_timeout is None else time.monotonic() + total_timeout
 
-        def remaining(cap):
+        def remaining(cap: float) -> float:
             budget = cap if deadline is None else min(cap, deadline - time.monotonic())
             if budget <= 0:
                 raise TimeoutError("status-monitor request deadline exceeded")
@@ -237,10 +238,10 @@ class ControlClient:
             raise ValueError("status-monitor control response missing result")
         return result
 
-    def health(self) -> dict:
+    def health(self) -> dict[str, Any]:
         return self._request("health")
 
-    def worktrees_read(self, payload: dict) -> dict:
+    def worktrees_read(self, payload: dict[str, Any]) -> dict[str, Any]:
         from .worktrees_runtime import READ_ACTION
         from .worktrees_projection import MAX_ROW_BYTES
 
@@ -251,7 +252,7 @@ class ControlClient:
             total_timeout=self.timeout,
         )
 
-    def repositories_read(self, payload: dict) -> dict:
+    def repositories_read(self, payload: dict[str, Any]) -> dict[str, Any]:
         from .repository_map import MAX_RESPONSE_BYTES, READ_ACTION
 
         return self._request(
@@ -259,15 +260,16 @@ class ControlClient:
             total_timeout=self.timeout,
         )
 
-    def drain(self, *, timeout: float, poll: float, force: bool) -> dict:
+    def drain(self, *, timeout: float, poll: float, force: bool) -> dict[str, Any]:
         with ExitStack() as local_custody:
             return self._drain(timeout, poll, force, self.transition_custody or local_custody)
 
-    def _drain(self, timeout: float, poll: float, force: bool, custody: ExitStack) -> dict:
+    def _drain(self, timeout: float, poll: float, force: bool, custody: ExitStack) -> dict[str, Any]:
         trace = DrainTrace(
             self.config_dir or routing_dir(), role="client", port=self.port,
             timeout=timeout, poll=poll, rpc_timeout=self.timeout, force=force,
         )
+        active: routing.Endpoint | None
         with trace.stage("select-successor"):
             if self.guarded_predecessor is not None:
                 if self.config_dir is None:
@@ -289,10 +291,13 @@ class ControlClient:
                     config_dir=self.config_dir, timeout=self.timeout,
                 ).promote()
                 if not promoted.get("adopted"):
-                    raise ValueError("status-monitor successor refused promotion")
+                    detail = promoted.get("error")
+                    suffix = f": {detail}" if detail else ""
+                    raise ValueError(f"status-monitor successor refused promotion{suffix}")
                 from .runtime_monitor_demand import retain_transition_demand
 
-                custody.enter_context(retain_transition_demand(self.config_dir.parent, active.pid))
+                if self.config_dir is not None and active.pid is not None:
+                    custody.enter_context(retain_transition_demand(self.config_dir.parent, active.pid))
         with trace.stage("request-predecessor"):
             result = self._request(
                 "drain", {"timeout": timeout, "poll": poll, "force": force},
@@ -304,12 +309,12 @@ class ControlClient:
         )
         return result
 
-    def undrain(self) -> dict:
+    def undrain(self) -> dict[str, Any]:
         if self.guarded_predecessor is not None:
             return self.guarded_predecessor.undrain(self)
         return self._request("undrain")
 
-    def shutdown(self) -> dict:
+    def shutdown(self) -> dict[str, Any]:
         if self.guarded_predecessor is None:
             return self._request("shutdown")
         from zdd import process_exit
@@ -330,10 +335,10 @@ class ControlClient:
                 raise guarded_recovery.RecoveryUnavailable("retirement-exit-unconfirmed")
         return {**result, "retired": True}
 
-    def adopt_relay(self) -> dict:
+    def adopt_relay(self) -> dict[str, Any]:
         return self.promote()
 
-    def promote(self) -> dict:
+    def promote(self) -> dict[str, Any]:
         return self._request("promote")
 
 
@@ -354,13 +359,13 @@ def monitor_log_path(cwd: str) -> Path:
     return Path(os.path.abspath(cwd)) / "logs" / MONITOR_LOG_NAME
 
 
-def spawn_monitor(argv: list[str], env: dict[str, str], *, console_children: bool):
+def spawn_monitor(argv: list[str], env: dict[str, str], *, console_children: bool) -> Any:
     """Use ``spawn_daemon`` from the install root (``_daemon_cwd``).
     Escape the caller's kill-on-close Job and append stdout/stderr to
     :func:`monitor_log_path`. If breakaway is forbidden, refuse rather than
     starting a monitor that would die with its caller.
     """
-    from . import status_monitor_runtime as smr
+    from . import config as cfg, status_monitor_runtime as smr
 
     cwd = smr._daemon_cwd()
     command = argv
@@ -369,7 +374,7 @@ def spawn_monitor(argv: list[str], env: dict[str, str], *, console_children: boo
 
         python_cache_args = getattr(agent_procutil, "python_cache_policy_args", lambda *a, **k: ["-B"])
         command = [argv[0], *python_cache_args(
-            os.path.abspath(smr.cfg.install_dir()),
+            os.path.abspath(cfg.install_dir()),
             runtime=env.get("__PYVENV_LAUNCHER__", argv[0]),
         ), *argv[1:]]
     return spawn_daemon(
@@ -383,9 +388,10 @@ def spawn_monitor(argv: list[str], env: dict[str, str], *, console_children: boo
     )
 
 
-def spawn_passive(runtime_python: str, *, port: int):
-    from . import status_monitor_runtime as smr
+def spawn_passive(runtime_python: str, *, port: int) -> Any:
+    from . import app_footprint, status_monitor_runtime as smr
 
+    runtime_python = app_footprint.normalize_short_windows_path(runtime_python)
     child_env = smr._daemon_environment()
     child_env["AGENT_WORKTREES_STATUS_MONITOR_ROUTING_DIR"] = str(routing_dir())
     argv = [
@@ -398,7 +404,7 @@ def spawn_passive(runtime_python: str, *, port: int):
         str(port),
     ]
     from .runtime_monitor_launch import preparation_environment, retained_monitor_argv
-    preparation_environment(routing_dir(), child_env)
+    preparation_environment(routing_dir(), child_env)  # type: ignore[no-untyped-call]
     argv = retained_monitor_argv(argv)
     if os.name == "nt":
         argv[0], extra_env = direct_monitor_python(runtime_python)
@@ -414,7 +420,7 @@ def _monitor_control_url_from_route() -> str | None:
     endpoint = routing.read_active_endpoint(routing_dir())
     if endpoint is None:
         return None
-    return endpoint.base_url
+    return str(endpoint.base_url)
 
 
 def _monitor_lock_is_live() -> bool:
@@ -461,6 +467,7 @@ def start_application(*, health_timeout: float = _DEFAULT_HEALTH_TIMEOUT_S) -> i
                     and current.get("pid") == previous.pid
                     and current.get("runtime_slot") == slot.name
                     and current.get("runtime_generation") == PROCESS_GENERATION
+                    and previous.pid is not None
                     and previous.process_start_time is not None
                     and diagnostics.process_start_time(previous.pid) == previous.process_start_time
                     and routing.read_table(directory, strict=True) == table
@@ -496,8 +503,11 @@ def start_application(*, health_timeout: float = _DEFAULT_HEALTH_TIMEOUT_S) -> i
             process_start_time=birth, demote_existing=True, expected_active=previous,
             lock_deadline=deadline,
         )
-        if not client.promote().get("adopted"):
-            raise RuntimeError("New application monitor refused publication")
+        promoted = client.promote()
+        if not promoted.get("adopted"):
+            detail = promoted.get("error")
+            suffix = f": {detail}" if detail else ""
+            raise RuntimeError(f"New application monitor refused publication{suffix}")
         health = client.health()
         if (
             health.get("status") != "ready" or health.get("published") is not True
@@ -573,7 +583,7 @@ def _iter_status_monitor_pids() -> set[int]:
     return hits
 
 
-def _reap_abandoned_passive(record: dict | None) -> dict:
+def _reap_abandoned_passive(record: dict[str, Any] | None) -> dict[str, Any]:
     from .runtime_monitor_abort import reap_legacy_passive
 
     return reap_legacy_passive(routing_dir(), record, census=_iter_status_monitor_pids)
@@ -586,12 +596,12 @@ def activate_after_update(
     drain_timeout: float = _DEFAULT_DRAIN_TIMEOUT_S,
     monitor_was_live: bool | None = None,
     cutover_guard: SingleInstance | None = None,
-    spawned_handles: list[subprocess.Popen] | None = None,
+    spawned_handles: list[subprocess.Popen[Any]] | None = None,
     transition_custody: ExitStack | None = None,
     asynchronous_retirement: bool = False,
-    retirement_predecessor: dict | None = None,
+    retirement_predecessor: dict[str, Any] | None = None,
     retired_predecessor: tuple[int, str] | None = None,
-) -> dict[str, object]:
+) -> dict[str, Any]:
     """Installer seam: cut over a live monitor after activating a new slot."""
     from . import status_monitor_reap_stale
     from . import status_monitor_runtime as smr
@@ -607,7 +617,7 @@ def activate_after_update(
         ):
             raise ValueError("Installer cutover requires the held guard for this runtime root")
 
-    summary: dict[str, object] = {
+    summary: dict[str, Any] = {
         "enabled": smr._status_monitor_enabled(),
         "action": "noop",
     }
@@ -621,7 +631,7 @@ def activate_after_update(
         summary.update(action="refused", reason=refusal, result={"ok": False, "error": refusal})
         return summary
     guarded = not asynchronous_retirement and guarded_recovery.enabled()
-    restart_arguments = {}
+    restart_arguments: dict[str, Any] = {}
     if runtime_python is not None:
         restart_arguments["runtime_python"] = runtime_python
     if spawned_handles is not None:
@@ -751,17 +761,18 @@ def activate_after_update(
                     guarded_predecessor=predecessor,
                 )
 
-            published_successor = None
+            published_successor: routing.Endpoint | None = None
 
-            def health_check(host, port):
+            def guarded_health_check(host: str, port: int) -> bool:
                 return guarded_recovery.successor_healthy(
                     host, port, make_client, expected=published_successor,
                 )
 
-            def activate_successor(endpoint):
+            def guarded_activate_successor(endpoint: routing.Endpoint) -> None:
                 nonlocal published_successor
                 if (
-                    guarded_recovery.active_endpoint(routing_dir()) != endpoint
+                    endpoint.pid is None
+                    or guarded_recovery.active_endpoint(routing_dir()) != endpoint
                     or locks.process_start_time(endpoint.pid) != endpoint.process_start_time
                 ):
                     raise guarded_recovery.RecoveryUnavailable("successor-publication-changed")
@@ -774,7 +785,7 @@ def activate_after_update(
                 if not isinstance(promoted, dict) or promoted.get("adopted") is not True:
                     raise guarded_recovery.RecoveryUnavailable("successor-promotion-refused")
                 if (
-                    not health_check(endpoint.client_host, endpoint.port)
+                    not guarded_health_check(endpoint.client_host, endpoint.port)
                     or guarded_recovery.active_endpoint(routing_dir()) != endpoint
                 ):
                     raise guarded_recovery.RecoveryUnavailable("successor-serving-unconfirmed")
@@ -784,11 +795,12 @@ def activate_after_update(
                     retain_transition_demand(routing_dir().parent, endpoint.pid),
                 )
 
+            health_check = cast(Any, guarded_health_check)
             predecessor_health_check = lambda host, port: predecessor.predecessor_healthy(host, port, make_client)
             options = {
                 "expected_old": predecessor.route, "refuse_old": lambda current: None,
                 "refuse_restoration": predecessor.refuse_restoration,
-                "drain_before_publish": True, "on_published": activate_successor,
+                "drain_before_publish": True, "on_published": guarded_activate_successor,
                 "drain_predecessor": bool(predecessor.receiver.runtime_generation),
                 "retire_failed_predecessor": lambda endpoint: guarded_recovery.retire_failed_predecessor(
                     routing_dir(), predecessor, published_successor,
@@ -822,7 +834,7 @@ def activate_after_update(
         prepared_health = None
         successor_capabilities: set[str] = set()
 
-        def spawn(port: int):
+        def spawn(port: int) -> Any:
             nonlocal prepared_health
             handle = spawn_passive(py, port=port)
             if spawned_handles is not None:
@@ -842,7 +854,7 @@ def activate_after_update(
             options["retire_failed_predecessor"] = retirement_callback(options["retire_failed_predecessor"], successor_capabilities, lambda: published_successor)
         def activate_successor(endpoint: routing.Endpoint) -> None:
             nonlocal retirement_complete, published_successor
-            if reserved:
+            if reserved and retirement_predecessor is not None:
                 retirement_complete = not retirements.commit(
                     smr._aw_runtime_home(), retirement_predecessor,
                 )
@@ -872,13 +884,11 @@ def activate_after_update(
         )
         if spawned_handles is not None:
             print("Monitor transition: entering native cutover", flush=True)
+        run_kwargs: dict[str, Any] = {"held_lock": publication_guard} if asynchronous_retirement else {}
         result = orch.run(
-            health_timeout=health_timeout,
-            drain_timeout=drain_timeout,
-            force=False,
-            **({"held_lock": publication_guard} if asynchronous_retirement else {}),
+            health_timeout=health_timeout, drain_timeout=drain_timeout, force=False, **run_kwargs,
         )
-        if reserved:
+        if reserved and retirement_predecessor is not None:
             if not result.committed and not result.publication_uncertain:
                 retirements.cancel(smr._aw_runtime_home(), retirement_predecessor)
         if asynchronous_retirement:
@@ -929,7 +939,8 @@ def installer_after_update() -> int:
                 return 0
         print("no routed live monitor; restart attempt did not spawn a monitor")
         return 1
-    result = summary.get("result") if isinstance(summary.get("result"), dict) else {}
+    raw_result = summary.get("result")
+    result: dict[str, Any] = raw_result if isinstance(raw_result, dict) else {}
     if action == "cutover" and result.get("ok") is True:
         print(f"cut over live monitor to port {result.get('new_port')}")
         return 0
@@ -964,7 +975,7 @@ def live_endpoint() -> routing.Endpoint | None:
 
 
 def clear_route_if_owner(pid: int) -> bool:
-    return routing.clear_if_owner(routing_dir(), pid=pid)
+    return bool(routing.clear_if_owner(routing_dir(), pid=pid))
 
 
 def publish_route(port: int, *, pid: int, version: str | None) -> routing.Endpoint:

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+from ._windows_paths import sqlite_file_uri
 from .private_state import protect, reject_links
 
 
@@ -491,7 +492,7 @@ class RecoveryJournal:
             self._protect()
             before = self._snapshot_signature()
             mode = "rw" if recover_existing else "ro"
-            uri = self.path.absolute().as_uri() + f"?mode={mode}"
+            uri = sqlite_file_uri(self.path, f"mode={mode}")
             with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
                 conn.execute("BEGIN")
                 self._schema(conn, create=False)

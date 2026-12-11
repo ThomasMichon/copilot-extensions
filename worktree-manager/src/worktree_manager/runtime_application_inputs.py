@@ -9,6 +9,8 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from types import ModuleType
+from typing import Any
 
 import agent_procutil
 
@@ -40,7 +42,7 @@ def provider_root() -> Path:
     return root
 
 
-def _load(path: Path, namespace: str):
+def _load(path: Path, namespace: str) -> ModuleType:
     spec = importlib.util.spec_from_file_location(namespace, _ordinary(path))
     if spec is None or spec.loader is None:
         raise ValueError("Manager input provider process resources are unavailable")
@@ -55,9 +57,9 @@ def _load(path: Path, namespace: str):
 
 
 def prepare_application_inputs(
-    snapshot: Path, output: Path, *, identity: dict, python: Path,
+    snapshot: Path, output: Path, *, identity: dict[str, Any], python: Path,
     tooling_python: Path, uv: Path, deadline: float,
-) -> dict:
+) -> dict[str, Any]:
     """Complete an independently admitted snapshot under caller-owned source authority.
 
     The caller supplies its explicitly prepared tooling interpreter and retains
@@ -91,9 +93,17 @@ def prepare_application_inputs(
         "--identity", json.dumps(identity, sort_keys=True),
         "--python", str(python), "--uv", str(uv), "--deadline", str(deadline),
     ]
+    from ._windows_paths import strip_extended_prefix
+
+    child_cwd = root
+    if os.name == "nt":
+        anchor = str(strip_extended_prefix(root).anchor)
+        child_cwd = Path(anchor) if anchor and not anchor.startswith("\\\\?\\") else Path(
+            os.environ.get("SystemDrive", "C:") + "\\"
+        )
     try:
         result = process.run_owned(
-            command, cwd=root, env={
+            command, cwd=child_cwd, env={
                 key: value for key, value in os.environ.items()
                 if key.upper() not in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"}
             }, timeout=min(180, deadline - time.monotonic()), deadline=deadline,

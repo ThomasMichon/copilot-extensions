@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import agenda_contract as contract
-from . import tracking
+from . import app_footprint, tracking
 from .worktrees_projection_index import ProjectionUnavailable
 
 _SCHEMA = """
@@ -166,7 +166,7 @@ class AgendaRuntime:
             return
         with closing(
             sqlite3.connect(
-                self.owner.store.db_path.resolve().as_uri() + "?mode=ro",
+                app_footprint.sqlite_file_uri(self.owner.store.db_path, "mode=ro"),
                 uri=True,
                 timeout=0.2,
             )
@@ -222,7 +222,7 @@ class AgendaRuntime:
             stale_wids: list[str] = []
             with closing(
                 sqlite3.connect(
-                    self.owner.store.db_path.resolve().as_uri() + "?mode=ro",
+                    app_footprint.sqlite_file_uri(self.owner.store.db_path, "mode=ro"),
                     uri=True,
                     timeout=0.2,
                 )

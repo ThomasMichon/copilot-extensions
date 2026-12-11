@@ -11,7 +11,7 @@ import sqlite3
 import stat
 from typing import Any
 
-from . import config as cfg, creation_allocation, creation_replay, dispatch_cohort, tracking
+from . import app_footprint, config as cfg, creation_allocation, creation_replay, dispatch_cohort, tracking
 
 SCHEMA_VERSION = 1
 RECEIVING_IDENTITY_INDEX = "creations_receiving_identity"
@@ -98,7 +98,9 @@ def inspect_journal(path: Path, key: str) -> dict[str, Any] | None:
     if not path.exists():
         return None
     digest = hashlib.sha256(key.encode()).hexdigest()
-    connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
+    connection = sqlite3.connect(
+        app_footprint.sqlite_file_uri(path, "mode=ro", resolve=False), uri=True, timeout=5,
+    )
     try:
         row = connection.execute(
             "SELECT version, facts, status, worktree FROM creations WHERE key_digest=?", (digest,),
