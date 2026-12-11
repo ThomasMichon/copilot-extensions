@@ -426,6 +426,20 @@ def sync_checkout_overlay(
             }
 
         desired = resolved_override.marketplace_definition()
+        from repository_policy import AgentHostingError
+        from . import agent_policy
+
+        try:
+            agent_policy.require(checkout)
+        except AgentHostingError:
+            return {
+                "action": "hosting_denied",
+                "checkout": str(checkout),
+                "settings_local": str(settings_path),
+                "changed": False,
+                "trusted": False,
+            }
+
         existing = overlay._load_json_object(settings_path)
         marketplaces = overlay._dict_setting(existing, "extraKnownMarketplaces", settings_path)
         current = marketplaces.get(PROMOTED_MARKETPLACE_NAME)
@@ -587,13 +601,34 @@ def _collect_managed_checkouts(
     if worktrees:
         for project_name in project_entries:
             try:
-                config = cfg.load_config(project=project_name)
+                project_config = cfg.load_config(
+                    cfg.project_dir(project_name) / "config.yaml", project=project_name,
+                )
                 records = tracking.list_records(cfg.tracking_dir(project_name), copy_records=False)
             except Exception:
                 continue
             for record in records:
-                if _is_local_admitted_record(record, config):
-                    _add(record.worktree_path)
+                if not _is_local_admitted_record(record, project_config):
+                    continue
+                _add(record.worktree_path)
+                # Follow paired companion worktree refs (e.g. knowledge repos not in projects.yaml).
+                if record.pair_kind == "worktree" and record.pair_ref:
+                    claim = tracking.parse_claim_ref(record.pair_ref)
+                    if claim is None or not claim.project:
+                        continue
+                    pair_repo, pair_wt_id = claim.project, claim.worktree_id
+                    try:
+                        pair_record_path = cfg.tracking_dir(pair_repo) / f"{pair_wt_id}.yaml"
+                        if not pair_record_path.is_file():
+                            continue
+                        pair_record = tracking.load_record(pair_record_path)
+                        pair_config = cfg.load_config(
+                            cfg.project_dir(pair_repo) / "config.yaml", project=pair_repo,
+                        )
+                        if _is_local_admitted_record(pair_record, pair_config):
+                            _add(pair_record.worktree_path)
+                    except Exception:
+                        continue
 
     stale_keys: list[str] = []
     ledger_file = ledger_path(suite_root)
@@ -627,6 +662,21 @@ def refresh_managed_overlays(
 ) -> dict[str, Any]:
     """Refresh (or retire) promoted-footprint overlays across managed anchors and worktrees."""
     resolved_override = resolve_promoted_marketplace_override(root=suite_root, env=env)
+    # Fast-path exit: when neither override nor ledger exists, skip all project/worktree discovery.
+    if resolved_override is None and checkouts is None:
+        try:
+            ledger_path(suite_root).lstat()
+        except FileNotFoundError:
+            return {
+                "override_active": False,
+                "marketplace_dir": None,
+                "processed": 0,
+                "changed": 0,
+                "pruned_stale_entries": 0,
+                "results": [],
+                "errors": [],
+            }
+
     stale_keys: list[str] = []
     if checkouts is not None:
         targets = [Path(path).resolve() for path in checkouts]
@@ -686,7 +736,7 @@ def refresh_managed_overlays(
     }
 
 
-def add_parser(sub: Any) -> None:
+def add_parsers(sub: Any) -> None:
     """Register the ``refresh-promoted-overlays`` subcommand on ``sub``."""
     sp = sub.add_parser(
         "refresh-promoted-overlays",
@@ -701,6 +751,9 @@ def add_parser(sub: Any) -> None:
     sp.add_argument("--no-worktrees", action="store_true", help="Skip active worktrees")
     sp.add_argument("--no-trust", action="store_true", help="Do not update Copilot trustedFolders")
     sp.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+
+
+add_parser = add_parsers
 
 
 def cmd_refresh_promoted_overlays(args: argparse.Namespace) -> int:

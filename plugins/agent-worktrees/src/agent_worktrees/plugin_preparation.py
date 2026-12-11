@@ -364,7 +364,7 @@ def add_parsers(sub: Any) -> None:
     parser.add_argument("--include-tool-profile", action="store_true")
     from . import promoted_footprint_overlay
 
-    promoted_footprint_overlay.add_parser(sub)
+    promoted_footprint_overlay.add_parsers(sub)
 
 
 def command(args: Any) -> int:

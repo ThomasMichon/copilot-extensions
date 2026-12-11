@@ -5560,7 +5560,7 @@ _LAZY_DISPATCH_TABLE: dict[str, tuple[str, str]] = {
     'pr-nudge': ('pr_state_cli', 'cmd_pr_nudge'),
     'pr-ready': ('pr_state_cli', 'cmd_pr_ready'),
     'pr-status': ('pr_state_cli', 'cmd_pr_status'),
-    'pre-launch': ('update_cli', 'cmd_pre_launch'), 'prepare-plugin-payloads': ('plugin_preparation', 'command'),
+    'pre-launch': ('update_cli', 'cmd_pre_launch'), 'prepare-plugin-payloads': ('plugin_preparation', 'command'), 'refresh-promoted-overlays': ('promoted_footprint_overlay', 'cmd_refresh_promoted_overlays'),
     'launch-update': ('update_launch_cli', 'cmd_launch_update'),
     'push-changes': ('finalize_cli', 'cmd_push_changes'),
     'reap-sessions': ('reap_cli', 'cmd_reap_sessions'),

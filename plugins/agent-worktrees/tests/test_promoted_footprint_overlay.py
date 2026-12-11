@@ -555,8 +555,8 @@ def test_discovery_excludes_inventory_repos_foreign_records_and_honors_filters(
         title="",
         completed_at="2026-12-10T01:00:00Z",
     )
-    monkeypatch.setattr(cfg, "load_config", lambda project=None: cfg.Config(
-        machine="local-host", platform=cfg.detect_platform(), srcroot=str(tmp_path), repo_name="demo",
+    monkeypatch.setattr(cfg, "load_config", lambda _path=None, *, project=None: cfg.Config(
+        machine="local-host", platform=cfg.detect_platform(), srcroot=str(tmp_path), repo_name=project or "demo",
     ))
     monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: tmp_path / "tracking")
     monkeypatch.setattr(
@@ -618,3 +618,207 @@ def test_folder_trust_error_caught_per_checkout_in_json_cli(
     assert len(payload["errors"]) == 1
     assert "simulated config.lock timeout" in payload["errors"][0]["error"]
     assert (second / ".github" / "copilot" / "settings.local.json").is_file()
+
+
+def test_cli_argv_dispatch_reaches_refresh_promoted_overlays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import __main__ as aw_main
+
+    suite_root = tmp_path / "suite-state"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    footprint = tmp_path / "local-promoted"
+    gen1_market = _make_promoted_footprint(footprint, gen_id="gen-1", commit="1" * 40)
+    monkeypatch.setenv(OVERRIDE_ENV, str(footprint))
+
+    checkout = tmp_path / "cli-target"
+    checkout.mkdir()
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["agent-worktrees", "refresh-promoted-overlays", "--checkout", str(checkout), "--no-trust", "--json"],
+    )
+    rc = aw_main.main()
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["marketplace_dir"] == str(gen1_market)
+    assert payload["changed"] == 1
+    assert (checkout / ".github" / "copilot" / "settings.local.json").is_file()
+
+
+def test_hosting_denied_blocks_active_stamp_and_trust_but_retains_retirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    copilot_home = tmp_path / "copilot-home"
+    copilot_home.mkdir()
+    monkeypatch.setenv("COPILOT_HOME", str(copilot_home))
+
+    suite_root = tmp_path / "suite-state"
+    footprint = tmp_path / "local-promoted"
+    _make_promoted_footprint(footprint, gen_id="gen-1", commit="1" * 40)
+    override_file = _write_override_config(suite_root, footprint)
+
+    checkout = tmp_path / "denied-repo"
+    checkout.mkdir()
+    # First stamp while hosting is allowed so ledger owns the entry.
+    stamped = pfo.sync_checkout_overlay(checkout, suite_root=suite_root, env={}, ensure_trust=False)
+    assert stamped["action"] == "stamped"
+    settings_path = checkout / ".github" / "copilot" / "settings.local.json"
+    assert settings_path.is_file()
+
+    # Now project sets expose_agent: false -> active refresh must skip mutation & trust.
+    policy_dir = checkout / ".copilot-extensions" / "agent-worktrees"
+    policy_dir.mkdir(parents=True)
+    (policy_dir / "config.yaml").write_text("expose_agent: false\n", encoding="utf-8")
+
+    _make_promoted_footprint(footprint, gen_id="gen-2", commit="2" * 40)
+    denied = pfo.sync_checkout_overlay(checkout, suite_root=suite_root, env={}, ensure_trust=True)
+    assert denied["action"] == "hosting_denied"
+    assert denied["changed"] is False
+    assert denied["trusted"] is False
+    assert not (copilot_home / "config.json").exists()
+
+    # Ownership-based retirement still succeeds cleanly when the machine override is removed.
+    override_file.unlink()
+    retired = pfo.sync_checkout_overlay(checkout, suite_root=suite_root, env={}, ensure_trust=True)
+    assert retired["action"] == "retired"
+    assert retired["changed"] is True
+    assert not settings_path.exists()
+
+
+def test_discovery_uses_project_scoped_config_and_follows_paired_knowledge_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    suite_root = tmp_path / "suite-state"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+
+    proj_a_wt = tmp_path / "proj-a-wt"
+    proj_a_wt.mkdir()
+    proj_b_wt = tmp_path / "proj-b-wt"
+    proj_b_wt.mkdir()
+    paired_k_wt = tmp_path / "paired-knowledge-wt"
+    paired_k_wt.mkdir()
+
+    # Knowledge repo is intentionally ABSENT from projects.yaml.
+    monkeypatch.setattr(
+        installer,
+        "read_projects_registry",
+        lambda strict=False: {"projects": {"proj-a": {}, "proj-b": {}}},
+    )
+
+    seen_config_paths: list[tuple[Path | None, str | None]] = []
+    machine_by_project = {"proj-a": "machine-a", "proj-b": "machine-b", "knowledge-only": "machine-a"}
+
+    def scoped_load(path: Path | None = None, *, project: str | None = None) -> cfg.Config:
+        seen_config_paths.append((path, project))
+        name = project or "proj-a"
+        return cfg.Config(
+            machine=machine_by_project[name],
+            platform=cfg.detect_platform(),
+            srcroot=str(tmp_path),
+            repo_name=name,
+        )
+
+    monkeypatch.setattr(cfg, "load_config", scoped_load)
+    monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_path / "projects" / (name or "default"))
+
+    tracking_root = tmp_path / "tracking"
+    (tracking_root / "knowledge-only").mkdir(parents=True)
+    pair_yaml = tracking_root / "knowledge-only" / "wt-k1.yaml"
+    pair_yaml.write_text("placeholder\n", encoding="utf-8")
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: tracking_root / (name or "default"))
+
+    rec_a = tracking.WorktreeRecord(
+        worktree_id="wt-a1",
+        branch="worktree/wt-a1",
+        worktree_path=str(proj_a_wt),
+        repo="proj-a",
+        machine="machine-a",
+        platform=cfg.detect_platform(),
+        status="active",
+        started_at="2026-12-10T00:00:00Z",
+        last_resumed_at="",
+        resume_count=0,
+        title="",
+        completed_at=None,
+        pair_ref=tracking.format_claim_ref("machine-a", "knowledge-only", "wt-k1"),
+        pair_kind="worktree",
+    )
+    rec_b = tracking.WorktreeRecord(
+        worktree_id="wt-b1",
+        branch="worktree/wt-b1",
+        worktree_path=str(proj_b_wt),
+        repo="proj-b",
+        machine="machine-b",
+        platform=cfg.detect_platform(),
+        status="active",
+        started_at="2026-12-10T00:00:00Z",
+        last_resumed_at="",
+        resume_count=0,
+        title="",
+        completed_at=None,
+    )
+    rec_k = tracking.WorktreeRecord(
+        worktree_id="wt-k1",
+        branch="worktree/wt-k1",
+        worktree_path=str(paired_k_wt),
+        repo="knowledge-only",
+        machine="machine-a",
+        platform=cfg.detect_platform(),
+        status="active",
+        started_at="2026-12-10T00:00:00Z",
+        last_resumed_at="",
+        resume_count=0,
+        title="",
+        completed_at=None,
+    )
+
+    records_by_dir = {
+        tracking_root / "proj-a": [rec_a],
+        tracking_root / "proj-b": [rec_b],
+    }
+    monkeypatch.setattr(
+        tracking,
+        "list_records",
+        lambda path, copy_records=False: records_by_dir.get(path, []),
+    )
+    monkeypatch.setattr(
+        tracking,
+        "load_record",
+        lambda path: rec_k if path == pair_yaml else rec_a,
+    )
+
+    targets, _stale = pfo._collect_managed_checkouts(
+        anchors=False, worktrees=True, retiring=False, suite_root=suite_root,
+    )
+    assert set(targets) == {proj_a_wt.resolve(), proj_b_wt.resolve(), paired_k_wt.resolve()}
+    assert (tmp_path / "projects" / "proj-a" / "config.yaml", "proj-a") in seen_config_paths
+    assert (tmp_path / "projects" / "proj-b" / "config.yaml", "proj-b") in seen_config_paths
+    assert (tmp_path / "projects" / "knowledge-only" / "config.yaml", "knowledge-only") in seen_config_paths
+
+
+def test_refresh_managed_overlays_skips_discovery_when_inactive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    suite_root = tmp_path / "empty-suite"
+    discovery_calls = 0
+
+    def forbid_discovery(**_kwargs: Any) -> tuple[list[Path], list[str]]:
+        nonlocal discovery_calls
+        discovery_calls += 1
+        raise AssertionError("discovery must not run when neither override nor ledger exists")
+
+    monkeypatch.setattr(pfo, "_collect_managed_checkouts", forbid_discovery)
+    report = pfo.refresh_managed_overlays(suite_root=suite_root, env={}, ensure_trust=False)
+    assert report == {
+        "override_active": False,
+        "marketplace_dir": None,
+        "processed": 0,
+        "changed": 0,
+        "pruned_stale_entries": 0,
+        "results": [],
+        "errors": [],
+    }
+    assert discovery_calls == 0
