@@ -1014,9 +1014,11 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
     write(displace_reg / "projects.yaml", "projects:\n  alpha: {}\n")
     write(displace_reg / "repos.yaml", f"repos:\n  alpha:\n    {platform_key}: {json.dumps(str(anchor_a))}\n")
     write(displace_reg / "footprint.json", json.dumps({"schema": "wrong", "version": 0}) + "\n")
+    from worktree_manager import footprint_migration_copy as copy_mod
+
     crash_mid = "20261210T200005Z-crash002"
     crash_journal: dict[str, object] = {"migrationId": crash_mid, "direction": "legacy-to-new", "state": "copying"}
-    real_move_aside = receipts.move_aside
+    real_move_aside = copy_mod.move_aside
     monkeypatch.setattr(receipts, "move_aside", lambda *_a, **_k: (_ for _ in ()).throw(OSError("crash before move")))
     with pytest.raises(OSError, match="crash before move"):
         receipts.ensure_suite_footprint_receipt(

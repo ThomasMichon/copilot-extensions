@@ -264,14 +264,13 @@ def ensure_suite_footprint_receipt(
         expected_hash = unresolved[1].get("sha256After")
         prior_hash = unresolved[1].get("sha256Before")
         if isinstance(expected_hash, str) and current_digest != expected_hash:
-            is_unstarted_displacement = (
-                unresolved[1].get("state") == "pending"
-                and unresolved[1].get("displaced") is True
+            is_prior_receipt = (
+                unresolved[1].get("displaced") is True
                 and isinstance(prior_hash, str)
                 and current_digest == prior_hash
             )
             unresolved = None
-            if not is_unstarted_displacement:
+            if not is_prior_receipt:
                 preserved_edited = True
     registry = suite / "registry"
     projects_doc = _read_yaml(registry / "projects.yaml")
@@ -411,9 +410,9 @@ def restore_suite_footprint_receipt(
     if target.is_file() and isinstance(expected_hash, str):
         actual_hash = sha256(target)
         if actual_hash != expected_hash:
-            if (record.get("state") == "pending" and record.get("displaced") is True
+            if (record.get("displaced") is True
                     and isinstance(prior_hash, str) and actual_hash == prior_hash):
-                return {"path": str(target), "unstartedDisplacement": True}
+                return {"path": str(target), "alreadyAtPrior": True}
             return {"path": str(target), "preservedEdited": True, "sha256": actual_hash}
     if record.get("displaced") is True and displaced.is_file():
         write_private(target, displaced.read_bytes())
