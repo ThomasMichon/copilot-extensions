@@ -473,6 +473,121 @@ try {
 
 
 @pytest.mark.parametrize("shell", ["pwsh", "powershell"])
+def test_retained_job_recovery_preserves_custody_on_failure_and_waits_for_helper_exit(
+    tmp_path: Path, shell: str,
+) -> None:
+    host = shutil.which(shell)
+    if host is None:
+        pytest.skip(f"{shell} is unavailable")
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    for name in ("bootstrap-capture.ps1", "bootstrap-capture.exe"):
+        shutil.copyfile(REPO / "libs/installer-engine" / name, capture / name)
+    script = tmp_path / "fence-job-recheck.ps1"
+    script.write_text(
+        """
+$ErrorActionPreference='Stop'
+. $env:BOOTSTRAP_CAPTURE_SCRIPT
+$fenceKey='CopilotExtensions.BootstrapCapture.Unconfirmed'
+$asset=Join-Path (Split-Path $env:BOOTSTRAP_CAPTURE_SCRIPT) 'bootstrap-capture.exe'
+$retirement=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes($asset)).GetType(
+    'CopilotExtensions.BootstrapCapture.JobRetirement', $true
+).GetMethod('TerminateAndWait')
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class FenceTestKernel {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CreateJobObjectW(IntPtr attr, string name);
+}
+"@
+$badJob=[Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr]1, $false)
+$failedEntry=@{Job=$badJob; Process=$null; Retirement=$retirement; Failure=$null}
+[AppDomain]::CurrentDomain.SetData($fenceKey, $failedEntry)
+$failedRefusal=''
+try {
+    $null=Invoke-BootstrapOwnedCapture -FilePath $env:BOOTSTRAP_TARGET `
+        -ArgList @('-NoLogo','-NoProfile','-NonInteractive','-Command',"[Console]::Write('no')") `
+        -TimeoutMilliseconds 5000 -CleanupMilliseconds 250
+    throw 'Failed Job retirement unexpectedly permitted replay.'
+} catch {
+    $failedRefusal=$_.Exception.Message
+}
+$retainedAfterFailure=[AppDomain]::CurrentDomain.GetData($fenceKey)
+$sameOnFailure=[object]::ReferenceEquals($retainedAfterFailure, $failedEntry)
+$badJobStillOpen=(-not $badJob.IsClosed)
+[AppDomain]::CurrentDomain.SetData($fenceKey, $null)
+
+$rawJob=[FenceTestKernel]::CreateJobObjectW([IntPtr]::Zero, $null)
+if ($rawJob -eq [IntPtr]::Zero) { throw 'CreateJobObjectW failed.' }
+$realJob=[Microsoft.Win32.SafeHandles.SafeFileHandle]::new($rawJob, $true)
+$helperStart=New-Object Diagnostics.ProcessStartInfo
+$helperStart.FileName=$env:BOOTSTRAP_TARGET
+$helperStart.Arguments='-NoLogo -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 30"'
+$helperStart.UseShellExecute=$false
+$helperStart.CreateNoWindow=$true
+$liveHelper=[Diagnostics.Process]::Start($helperStart)
+try {
+    $liveEntry=@{Job=$realJob; Process=$liveHelper; Retirement=$retirement; Failure=$null}
+    [AppDomain]::CurrentDomain.SetData($fenceKey, $liveEntry)
+    $liveRefusal=''
+    try {
+        $null=Invoke-BootstrapOwnedCapture -FilePath $env:BOOTSTRAP_TARGET `
+            -ArgList @('-NoLogo','-NoProfile','-NonInteractive','-Command',"[Console]::Write('no')") `
+            -TimeoutMilliseconds 5000 -CleanupMilliseconds 250
+        throw 'Live helper after Job retirement unexpectedly permitted replay.'
+    } catch {
+        $liveRefusal=$_.Exception.Message
+    }
+    $jobClosedAfterRetire=$realJob.IsClosed
+    $stillFencedWhileHelperLive=($null -ne [AppDomain]::CurrentDomain.GetData($fenceKey))
+    $liveHelper.Kill()
+    [void]$liveHelper.WaitForExit(5000)
+    $recovered=Invoke-BootstrapOwnedCapture -FilePath $env:BOOTSTRAP_TARGET `
+        -ArgList @('-NoLogo','-NoProfile','-NonInteractive','-Command',"[Console]::Write('job-ok')") `
+        -TimeoutMilliseconds 30000 -CleanupMilliseconds 3000
+    @{
+        failed_refusal=$failedRefusal
+        same_on_failure=$sameOnFailure
+        bad_job_still_open=$badJobStillOpen
+        live_refusal=$liveRefusal
+        job_closed_after_retire=$jobClosedAfterRetire
+        still_fenced_while_helper_live=$stillFencedWhileHelperLive
+        fence_after_recovery=($null -ne [AppDomain]::CurrentDomain.GetData($fenceKey))
+        exit_code=$recovered.ExitCode
+        stdout=$recovered.Stdout
+    } | ConvertTo-Json -Compress
+} finally {
+    if (-not $liveHelper.HasExited) { try { $liveHelper.Kill() } catch { } }
+    try { $liveHelper.Dispose() } catch { }
+    if (-not $realJob.IsClosed) { try { $realJob.Dispose() } catch { } }
+}
+""",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env.update(
+        BOOTSTRAP_CAPTURE_SCRIPT=str(capture / "bootstrap-capture.ps1"),
+        BOOTSTRAP_TARGET=host,
+    )
+    result = subprocess.run(
+        [host, "-NoProfile", "-NonInteractive", "-File", str(script)],
+        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=45, **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    observed = json.loads(result.stdout)
+    assert "Bootstrap capture retains unconfirmed cleanup; replay is refused." in observed["failed_refusal"]
+    assert observed["same_on_failure"] is True
+    assert observed["bad_job_still_open"] is True
+    assert "Bootstrap capture retains unconfirmed cleanup; replay is refused." in observed["live_refusal"]
+    assert observed["job_closed_after_retire"] is True
+    assert observed["still_fenced_while_helper_live"] is True
+    assert observed["fence_after_recovery"] is False
+    assert observed["exit_code"] == 0
+    assert observed["stdout"] == "job-ok"
+
+
+@pytest.mark.parametrize("shell", ["pwsh", "powershell"])
 def test_runtime_admission_budget_defaults_and_env_overrides(
     tmp_path: Path, shell: str,
 ) -> None:
