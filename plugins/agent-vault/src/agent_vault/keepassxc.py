@@ -229,6 +229,8 @@ class KeePassXCBackend:
         watch_paths: set[str] | None = None
         if target_clean:
             tparts = target_clean.split("/")
+            if any(part != part.strip() for part in tparts):
+                raise IdentityKeyError("ambiguous_entry", "Malformed or duplicate vault paths; no entry was created.")
             watch_paths = {"/".join(tparts[:i]) for i in range(1, len(tparts) + 1)}
         paths: set[str] = set()
         raw_lines = result.stdout.splitlines()
@@ -440,7 +442,11 @@ class KeePassXCBackend:
         """Import an attachment into an entry. Returns (success, message)."""
         import tempfile
 
-        master = self.get_password(kpdb)
+        master = (
+            self.get_password(kpdb)
+            if hasattr(self, "get_password")
+            else (self._master_pass.get(kpdb) if self.has_password(kpdb) else None)
+        )
         if not self._cli_path or master is None:
             return False, "CLI not available or vault locked"
         tmp_path = None

@@ -151,3 +151,28 @@ def test_service_alias_lock_expiry_and_reunlock_stay_consistent(
     assert (str(real_db), "Identity/PR-attribution", "password") not in svc.cache
     svc.cli.clear_password(str(link_db))
     assert svc.cli.has_password(str(real_db)) is False
+
+    # 4. Entry-level mutation invalidation (rotation/removal) clears symlink cache aliases
+    from agent_vault import service_cache
+
+    svc.cache[(str(link_db), "Identity/PR-attribution", "password")] = "old-secret"
+    svc.cache[(str(real_db), "Identity/PR-attribution", "password")] = "old-secret"
+    removed = service_cache.clear_memory(svc, str(real_db), "Identity/PR-attribution")
+    assert removed == 2
+    assert (str(link_db), "Identity/PR-attribution", "password") not in svc.cache
+    assert (str(real_db), "Identity/PR-attribution", "password") not in svc.cache
+
+
+def test_whitespace_padded_target_segment_is_rejected_as_ambiguous(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = keepassxc.KeePassXCBackend()
+    backend._cli_path = "fixture-cli"
+    backend.set_password("/vault/shared.kdbx", "master")
+    monkeypatch.setattr(
+        backend, "_identity_run",
+        lambda kpdb, args, deadline: subprocess.CompletedProcess(args, 0, "Identity/\nIdentity/ key\n", ""),
+    )
+    with pytest.raises(identity_key.IdentityKeyError) as exc_info:
+        backend.read_identity_key("/vault/shared.kdbx", "Identity/ key", time.monotonic() + 10)
+    assert exc_info.value.code == "ambiguous_entry"

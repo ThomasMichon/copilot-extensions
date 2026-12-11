@@ -194,13 +194,17 @@ def update_password_cache(
 
 
 def clear_memory(service: VaultService, kpdb: str, *entries: str) -> int:
+    from .keepassxc import canonical_kpdb
+
     targets = {config.normalize_entry(entry, "") for entry in entries}
+    target_db = canonical_kpdb(kpdb)
     keys = [
-        key for key in service.cache
-        if key[0] == kpdb and config.normalize_entry(key[1], "") in targets
+        key for key in tuple(service.cache)
+        if (key[0] == kpdb or canonical_kpdb(key[0]) == target_db)
+        and config.normalize_entry(key[1], "") in targets
     ]
     for key in keys:
-        del service.cache[key]
+        service.cache.pop(key, None)
         service._credential_generations.pop(key, None)
     return len(keys)
 
