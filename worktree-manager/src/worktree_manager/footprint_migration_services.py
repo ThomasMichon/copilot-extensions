@@ -438,6 +438,13 @@ def side_launcher(home: Path, app: str, side: str) -> tuple[Path | None, bool]:
         if candidate.is_file():
             return candidate, True
     gate = "runtime-gate.ps1" if os.name == "nt" else "runtime-gate.sh"
+    # Prefer the resolved active payload's scripts/runtime-gate.* over root/bin/runtime-gate.*
+    # so a stale root/payload-dir snapshot never overrides the migration-selected payload.
+    payload = resolve_payload_root(home, app, side)
+    if payload is not None:
+        payload_gate = payload / "scripts" / gate
+        if payload_gate.is_file():
+            return payload_gate, True
     candidate = root / "bin" / gate
     if candidate.is_file():
         return candidate, True
@@ -578,38 +585,68 @@ def _launcher_payload_root(home: Path, app: str, prefix: str) -> Path | None:
     return None
 
 
-def _side_payload_root(home: Path, app: str, side: str) -> Path | None:
-    """Resolve ``<PREFIX>_PAYLOAD_ROOT`` for ``app``'s side-local ``runtime-gate`` door."""
+def _active_snapshot_dir(root: Path) -> Path | None:
+    """Return ``root/snapshots/<current-version>`` when ``current-version`` names an existing dir."""
+    current = root / "current-version"
+    if not current.is_file():
+        return None
+    try:
+        version = current.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not version or Path(version).name != version or version in (".", ".."):
+        return None
+    snapshot = root / "snapshots" / version
+    return snapshot if snapshot.is_dir() else None
+
+
+def resolve_payload_root(home: Path, app: str, side: str) -> Path | None:
+    """Resolve the active payload root for ``app`` on ``side`` without letting stale ``payload-dir`` win.
+
+    Priority on the ``legacy`` side matches what the live runtime actually uses:
+    1. Provenance-backed snapshot confirmed by ``~/.<app>/current-version``
+       (``snapshots/<current-version>`` carrying ``snapshot-provenance.json``).
+    2. Explicit ``<PREFIX>_PAYLOAD_ROOT`` from the installed global launcher.
+    3. Active snapshot matching ``~/.<app>/current-version`` (``snapshots/<ver>``).
+    4. Installed plugin payload under ``~/.copilot/installed-plugins/``.
+    5. ``~/.<app>/payload-dir`` only as a last fallback when none of 1–4 exist.
+    """
     root = install_root(home, app, side)
     prefix = app.upper().replace("-", "_")
-    pointer_dir: Path | None = None
+    active_snapshot = _active_snapshot_dir(root)
+    if active_snapshot is not None and (active_snapshot / "snapshot-provenance.json").is_file():
+        return active_snapshot
+    if side == "legacy":
+        from_launcher = _launcher_payload_root(home, app, prefix)
+        if from_launcher is not None:
+            return from_launcher
+    if active_snapshot is not None:
+        return active_snapshot
+    if side == "legacy":
+        installed_base = home / ".copilot" / "installed-plugins"
+        preferred = installed_base / "copilot-extensions" / app
+        if (preferred / "plugin.json").is_file():
+            return preferred
+        if installed_base.is_dir():
+            try:
+                for marketplace in sorted(installed_base.iterdir()):
+                    candidate = marketplace / app
+                    if (candidate / "plugin.json").is_file():
+                        return candidate
+            except OSError:
+                pass
     pointer = root / "payload-dir"
     if pointer.is_file():
         try:
-            pointer_dir = _existing_dir(pointer.read_text(encoding="utf-8", errors="replace"))
+            return _existing_dir(pointer.read_text(encoding="utf-8", errors="replace"))
         except OSError:
-            pointer_dir = None
-        if pointer_dir is not None and (
-            (pointer_dir / "snapshot-provenance.json").is_file()
-            or (pointer_dir / "plugin.json").is_file()
-        ):
-            return pointer_dir
-    from_launcher = _launcher_payload_root(home, app, prefix)
-    if from_launcher is not None:
-        return from_launcher
-    installed_base = home / ".copilot" / "installed-plugins"
-    preferred = installed_base / "copilot-extensions" / app
-    if (preferred / "plugin.json").is_file():
-        return preferred
-    if installed_base.is_dir():
-        try:
-            for marketplace in sorted(installed_base.iterdir()):
-                candidate = marketplace / app
-                if (candidate / "plugin.json").is_file():
-                    return candidate
-        except OSError:
-            pass
-    return pointer_dir
+            return None
+    return None
+
+
+def _side_payload_root(home: Path, app: str, side: str) -> Path | None:
+    """Resolve ``<PREFIX>_PAYLOAD_ROOT`` for ``app``'s side-local ``runtime-gate`` door."""
+    return resolve_payload_root(home, app, side)
 
 
 def side_environment(

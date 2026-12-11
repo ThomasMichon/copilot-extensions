@@ -1,0 +1,9 @@
+{
+  "comment": "Include validated provider_roots in PreparedApplication selection and report mismatched key names on validation failure",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

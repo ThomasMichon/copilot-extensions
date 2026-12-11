@@ -1,0 +1,9 @@
+{
+  "comment": "Preflight Windows scheduled-task modify permissions in footprint migrate --plan and emit exact elevated schtasks disable commands upfront",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
