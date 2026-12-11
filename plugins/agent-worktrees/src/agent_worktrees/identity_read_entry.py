@@ -10,10 +10,8 @@ by the requested field rather than the full lifecycle command dispatcher
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, cast
-
-if TYPE_CHECKING:
-    from pathlib import Path
+from pathlib import Path
+from typing import cast
 
 
 def _parse_get_argv(argv: list[str]) -> tuple[str, str | None, str | None] | None:
@@ -43,7 +41,12 @@ def _parse_get_argv(argv: list[str]) -> tuple[str, str | None, str | None] | Non
             index += 1
             continue
         if arg == "--session-id":
-            if session_id is not None or index + 1 >= len(argv):
+            if (
+                not positionals
+                or positionals[0] != "get"
+                or session_id is not None
+                or index + 1 >= len(argv)
+            ):
                 return None
             value = argv[index + 1]
             if not value or value.startswith("-"):
@@ -52,7 +55,7 @@ def _parse_get_argv(argv: list[str]) -> tuple[str, str | None, str | None] | Non
             index += 2
             continue
         if arg.startswith("--session-id="):
-            if session_id is not None:
+            if not positionals or positionals[0] != "get" or session_id is not None:
                 return None
             value = arg.split("=", 1)[1]
             if not value or value.startswith("-"):
@@ -174,7 +177,6 @@ def _activate_session_binding_lightweight(session_id: str | None) -> str | None:
 
 def _activate_project_for_path_lightweight(path: str | None) -> None:
     """Resolve and activate the project owning ``path`` without importing ``__main__``."""
-    from pathlib import Path
     from . import config as cfg, invocation_project as context
     from .front_door_cli import _reverse_lookup_project
 
@@ -194,7 +196,6 @@ def _activate_project_for_path_lightweight(path: str | None) -> None:
 
 def _run_get(key: str, explicit_project: str | None, session_id: str | None) -> int:
     import os
-    from pathlib import Path
     from . import config as cfg, output
     from .context_get_keys import GET_KEYS, PR_GRAFT_DEPENDENT_KEYS
 

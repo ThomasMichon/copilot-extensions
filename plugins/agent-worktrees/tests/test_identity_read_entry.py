@@ -32,6 +32,8 @@ from agent_worktrees import repos
     ["--project", "a", "--project", "b", "get", "machine"],
     ["get", "machine", "--session-id"],
     ["get", "machine", "--session-id", "a", "--session-id", "b"],
+    ["--session-id", "abc-123", "get", "machine"],
+    ["--session-id=abc-123", "get", "machine"],
     ["list", "--json"],
 ])
 def test_unselected_forms_decline_without_imports_or_cwd(
@@ -58,6 +60,7 @@ def test_unselected_forms_decline_without_imports_or_cwd(
     ["--project=sample", "get", "worktree-id"],
     ["get", "worktree-dir", "--session-id", "abc-123"],
     ["get", "worktree-dir", "--session-id=abc-123"],
+    ["get", "--session-id", "abc-123", "worktree-dir"],
     ["agent-worktrees", "get", "keys"],
 ])
 def test_supported_forms_select_without_eager_effects(
@@ -335,3 +338,95 @@ def test_get_worktree_anchor_and_session_resolution_parity(
     fn_unresolved = entry.select_identity_read(["get", "worktree-state-dir", "--session-id", "sess-missing"])
     assert fn_unresolved is not None and fn_unresolved() == 1
     assert "Cannot resolve state directory for session" in capsys.readouterr().out
+
+
+def test_real_project_resolution_and_cli_worktree_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Exercise un-monkeypatched _resolve_project_lightweight / _cwd_inside_project
+    and real git worktree resolution, asserting output parity with context_cli.cmd_get
+    across worktree, anchor, explicit --project, and discovery-fallback branches."""
+    import argparse
+    from agent_worktrees import __main__ as main_mod
+    from agent_worktrees import context_cli, invocation_project, record_config
+
+    anchor = tmp_path / "anchor"
+    anchor.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=anchor, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.test"], cwd=anchor, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=anchor, check=True, capture_output=True)
+    (anchor / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=anchor, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=anchor, check=True, capture_output=True)
+    wt_root = tmp_path / "sample.worktrees"
+    wt_root.mkdir()
+    wt_path = wt_root / "wt-9999"
+    subprocess.run(
+        ["git", "worktree", "add", "-b", "worktree/wt-9999", str(wt_path)],
+        cwd=anchor, check=True, capture_output=True,
+    )
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    local = tmp_path / "state"
+    local.mkdir()
+    (local / "config.yaml").write_text(yaml.safe_dump({
+        "repo_name": "sample",
+        "machine": "parity-host",
+        "repos": {"sample": {"anchor": str(anchor), "worktree_root": str(wt_root)}},
+    }), encoding="utf-8")
+    registry = repos.ReposRegistry(repos={
+        "sample": repos.RepoEntry(
+            name="sample",
+            remote="https://example.test/owner/sample.git",
+            paths={p: str(anchor) for p in ("windows", "linux", "wsl")},
+        ),
+    })
+    monkeypatch.setattr(repos, "read_registry", lambda **kwargs: registry)
+    monkeypatch.setattr(cfg, "project_dir", lambda project=None: local)
+    monkeypatch.setattr(cfg, "global_config_path", lambda: tmp_path / "missing.yaml")
+    monkeypatch.setattr(cfg, "_load_inrepo_config", lambda *a, **k: {})
+    monkeypatch.setattr(cfg, "_ACTIVE_PROJECT", None)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(invocation_project, "_anchor_for_project", lambda name: anchor if name == "sample" else None)
+    monkeypatch.setattr(invocation_project, "_resolve_active_project", lambda explicit: ("sample", anchor))
+    monkeypatch.setattr(record_config, "metadata_project", lambda cwd=None: None)
+    monkeypatch.setattr(main_mod, "_cwd_is_inside_project", invocation_project._cwd_is_inside_project)
+
+    # 1. Explicit --project from outside cwd exercises _resolve_project_lightweight + _cwd_inside_project
+    monkeypatch.chdir(outside)
+    fn_explicit = entry.select_identity_read(["--project", "sample", "get", "machine"])
+    assert fn_explicit is not None and fn_explicit() == 0
+    assert capsys.readouterr().out.strip() == "parity-host"
+    assert Path.cwd().resolve() == anchor.resolve()
+
+    # 2. Anchor checkout + discovery fallback (metadata_project -> None)
+    monkeypatch.chdir(anchor)
+    for key in ("project", "machine", "worktree-id", "worktree-dir", "session-scope-id", "worktree-state-dir"):
+        monkeypatch.setattr(cfg, "_ACTIVE_PROJECT", None)
+        fn = entry.select_identity_read(["get", key])
+        assert fn is not None
+        fast_rc = fn()
+        fast_out = capsys.readouterr().out
+        cfg.set_active_project("sample")
+        full_rc = context_cli.cmd_get(argparse.Namespace(key=key, session_id=None))
+        full_out = capsys.readouterr().out
+        assert (fast_rc, fast_out) == (full_rc, full_out), f"anchor mismatch for {key}"
+
+    # 3. Linked git worktree CLI parity against context_cli.cmd_get
+    monkeypatch.chdir(wt_path)
+    for key in ("project", "machine", "worktree-id", "worktree-dir", "session-scope-id", "worktree-state-dir"):
+        monkeypatch.setattr(cfg, "_ACTIVE_PROJECT", None)
+        fn = entry.select_identity_read(["get", key])
+        assert fn is not None
+        fast_rc = fn()
+        fast_out = capsys.readouterr().out
+        cfg.set_active_project("sample")
+        full_rc = context_cli.cmd_get(argparse.Namespace(key=key, session_id=None))
+        full_out = capsys.readouterr().out
+        assert (fast_rc, fast_out) == (full_rc, full_out), f"worktree mismatch for {key}"
+    # Confirm linked worktree actually resolved wt-9999 (not empty)
+    monkeypatch.setattr(cfg, "_ACTIVE_PROJECT", None)
+    fn_wid = entry.select_identity_read(["get", "worktree-id"])
+    assert fn_wid is not None and fn_wid() == 0
+    assert capsys.readouterr().out.strip() == "wt-9999"
+
