@@ -1,0 +1,9 @@
+{
+  "comment": "Add sunsettable doctor check to report and clean retired static instruction-projection artifacts across registered anchors and managed worktrees",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
