@@ -51,8 +51,10 @@ DISPOSITIONS = (
 PLUGIN_ACTIVATION_GROUP = "copilot.settings.plugin-activation"
 PAYLOAD_COMMAND_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
-#: The stack-critical plugins/marketplaces the bootstrap-floor assertion protects
-#: (a package may add to, but never remove from, the union of these).
+#: The stack-critical plugins/marketplaces the bootstrap-floor assertion checks.
+#: Packages may not drop the critical marketplace from a managed union. Turning
+#: a critical plugin off in user-global settings is only advisory, because
+#: repositories enable plugins per project and removal never uninstalls them.
 BOOTSTRAP_CRITICAL_PLUGINS = ("agent-worktrees", "agent-machines")
 BOOTSTRAP_CRITICAL_MARKETPLACES = ("copilot-extensions",)
 

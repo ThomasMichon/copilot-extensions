@@ -60,6 +60,11 @@ from .watch_storage import (
     watch_state_paths,
 )
 from .watch_transition import _FIELDS, _confirm_pin, _validate_binding, _validate_record
+from .watch_transition_fresh import (
+    acquire_fresh_barrier_lease,
+    is_fresh_barrier_document,
+    validate_fresh_barrier,
+)
 from .watch_transition_import import (
     _cleanup_abandoned_staging,
     _is_staging_tmp,
@@ -354,7 +359,6 @@ def _validate_active_root(
     allow_staging_tmp: bool = False,
     retry_concurrent_replace: bool = False,
 ) -> tuple[Document, bytes, bytes]:
-    _require_windows_active()
     if not root.is_absolute() or root.resolve(strict=True) != root:
         raise PermissionError("watch active authority requires its canonical state root")
     paths = watch_state_paths(root)
@@ -376,42 +380,55 @@ def _validate_active_root(
         or document.get("phase") != "active"
     ):
         raise PermissionError("watch active authority requires a committed v2 active journal")
-    if set(document) != _FIELDS | {"origin", "controller", "seal", "import"}:
-        raise PermissionError("watch active transition journal fields are invalid")
-    origin = document.get("origin")
-    if not isinstance(origin, dict):
-        raise PermissionError("watch active transition origin is invalid")
-    if any(
-        json.dumps(document[field], sort_keys=True)
-        != json.dumps(origin.get(field), sort_keys=True)
-        for field in ("schema", "binding", "lease")
-    ) or (
-        "seal" in origin
-        and json.dumps(document["seal"], sort_keys=True)
-        != json.dumps(origin["seal"], sort_keys=True)
-    ):
-        raise PermissionError("watch active authority changed immutable origin evidence")
-    origin_phase = origin.get("phase")
-    if origin_phase not in ("prepared", "sealed-legacy"):
-        raise PermissionError("watch active origin phase is invalid")
-    if origin_phase == "sealed-legacy" and "seal" not in origin:
-        raise PermissionError("watch active sealed origin is missing its seal evidence")
-    if check_scope:
-        _validate_active_scope(
-            root, document["controller"], installation, guard, verify_authority,
-            allow_preflight_scope=allow_preflight_scope,
+    if is_fresh_barrier_document(document):
+        validate_fresh_barrier(root, document)
+        if check_scope:
+            _validate_active_scope(
+                root, document["controller"], installation, guard, verify_authority,
+                allow_preflight_scope=allow_preflight_scope,
+            )
+            _validate_active_scope(
+                root, document["binding"], installation, guard, verify_authority,
+                allow_preflight_scope=allow_preflight_scope,
+            )
+    else:
+        _require_windows_active()
+        if set(document) != _FIELDS | {"origin", "controller", "seal", "import"}:
+            raise PermissionError("watch active transition journal fields are invalid")
+        origin = document.get("origin")
+        if not isinstance(origin, dict):
+            raise PermissionError("watch active transition origin is invalid")
+        if any(
+            json.dumps(document[field], sort_keys=True)
+            != json.dumps(origin.get(field), sort_keys=True)
+            for field in ("schema", "binding", "lease")
+        ) or (
+            "seal" in origin
+            and json.dumps(document["seal"], sort_keys=True)
+            != json.dumps(origin["seal"], sort_keys=True)
+        ):
+            raise PermissionError("watch active authority changed immutable origin evidence")
+        origin_phase = origin.get("phase")
+        if origin_phase not in ("prepared", "sealed-legacy"):
+            raise PermissionError("watch active origin phase is invalid")
+        if origin_phase == "sealed-legacy" and "seal" not in origin:
+            raise PermissionError("watch active sealed origin is missing its seal evidence")
+        if check_scope:
+            _validate_active_scope(
+                root, document["controller"], installation, guard, verify_authority,
+                allow_preflight_scope=allow_preflight_scope,
+            )
+            _validate_active_scope(
+                root, origin.get("binding"), installation, guard, verify_authority,
+                allow_preflight_scope=allow_preflight_scope,
+            )
+        _validate_record(
+            {key: value for key, value in origin.items() if key != "seal"},
+            origin["binding"],
+            phase=origin_phase,
         )
-        _validate_active_scope(
-            root, origin.get("binding"), installation, guard, verify_authority,
-            allow_preflight_scope=allow_preflight_scope,
-        )
-    _validate_record(
-        {key: value for key, value in origin.items() if key != "seal"},
-        origin["binding"],
-        phase=origin_phase,
-    )
-    _validate_windows_barrier(root, document)
-    _validate_import_metadata(document["import"])
+        _validate_windows_barrier(root, document)
+        _validate_import_metadata(document["import"])
     isolated_raw = _inspect_active_isolated_dir(
         paths, allow_staging_tmp=allow_staging_tmp,
         retry_concurrent_replace=retry_concurrent_replace,
@@ -474,12 +491,17 @@ def adopt_active(
     )
     validate()
     check_deadline()
-    _acquire_barrier_lease(root, prior, lease)
     paths = watch_state_paths(root)
-    lease_identity = _identity(paths.writer_lock)
-    _require_writer_custody(root, lease, lease_identity)
-    validate()
-    _confirm_pin(root, _record_identity(prior["lease"]))
+    if is_fresh_barrier_document(prior):
+        lease_identity = acquire_fresh_barrier_lease(root, prior, lease)
+        _require_writer_custody(root, lease, lease_identity)
+        validate()
+    else:
+        _acquire_barrier_lease(root, prior, lease)
+        lease_identity = _identity(paths.writer_lock)
+        _require_writer_custody(root, lease, lease_identity)
+        validate()
+        _confirm_pin(root, _record_identity(prior["lease"]))
     confirm_private(paths.journal)
     _cleanup_abandoned_staging(paths)
     post_doc, post_bytes, isolated_raw = _validate_active_root(

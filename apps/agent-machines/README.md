@@ -977,6 +977,13 @@ The resolver requires the exact source-qualified active plugin, validates its
 `COPILOT_PLUGIN_ROOT`, and fails the module when that attributable provider is
 unavailable.
 
+A plugin is active for this check when the package's own repository enables it
+in `.github/copilot/settings.json` or `settings.local.json`, the same way
+Copilot CLI turns plugins on per repository. It does not need a `true` value in
+user-global `~/.copilot/settings.json`. When the package's repository does not
+mention the plugin, user-global settings and registered projects still apply;
+an explicit repository `false` keeps it inactive.
+
 ## Requirement packages
 
 Requirement packages use a repo-owned namespace:
@@ -1156,8 +1163,10 @@ still require platform `dry_run_args` or invocation `dry_run_arguments`.
 Within an `ensure-present` `enabledPlugins` map, `true` remains an additive
 floor and preserves an existing operator `false`. A declared `false` is a
 per-plugin tombstone: it authoritatively disables that one identity while
-preserving every undeclared operator plugin. Tombstones cannot disable
-bootstrap-critical plugins. Packages that rely on tombstones must declare
+preserving every undeclared operator plugin. A tombstone for a built-in
+bootstrap-critical plugin (`agent-worktrees`, `agent-machines`) is reported as
+an advisory, not an error: it changes only user-global activation, and those
+plugins can stay enabled per repository. Packages that rely on tombstones must declare
 `schema_version: 2`; older exact-v1 runtimes reject them before restore. Current
 runtimes continue to read legacy v1 packages that do not use tombstones.
 
@@ -1174,7 +1183,7 @@ copilot.settings.plugin-tombstones:
       retired-plugin@example-marketplace: false
 ```
 
-This group may contain only non-bootstrap plugin identities set to `false`.
+This group may contain only plugin identities set to `false`.
 Undeclared operator plugins remain untouched.
 
 Schema v3 adds precise desired absence for user-global plugin activation. A
@@ -1196,9 +1205,11 @@ manage:
 Restore previews exact `enabledPlugins` removals by default; `--apply` backs up
 `settings.json` before deleting only the listed keys. Duplicate removal requests
 compose across packages, while any true/false value declaration for the same
-identity is a validation conflict. `agent-worktrees`, `agent-machines`, and
-plugins named by any package's `bootstrap-floor.plugins` are protected from
-removal. This is intentionally distinct from `exclude` (a capture secret guard)
+identity is a validation conflict. Plugins named by any package's
+`bootstrap-floor.plugins` are protected from removal. Removing the user-global
+enablement of `agent-worktrees` or `agent-machines` is an advisory only: it
+never uninstalls them, and repositories enable them through their committed
+`.github/copilot/settings.json`. This is intentionally distinct from `exclude` (a capture secret guard)
 and `prune` (out-of-reconcile garbage collection).
 
 Recognized dispositions are `enforce`, `ensure-present`, `ensure-absent`,

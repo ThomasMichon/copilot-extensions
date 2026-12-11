@@ -48,7 +48,7 @@ from .config import within_group as _within_group
 from .extensions import ActionContext, UnlockContext, get_registry as get_registry
 from .extensions import StartupContext as StartupContext
 from .gcm import git_credential_action
-from .keepassxc import KeePassXCBackend, PasswordMutationAmbiguous
+from .keepassxc import KeePassXCBackend, PasswordMutationAmbiguous, canonical_kpdb
 from .federated_relay import RelayRuntime
 from .prompt import prompt_password
 from .rendezvous import (
@@ -336,8 +336,8 @@ class VaultService:
         expire_passwords(self)
 
     def initialize(self) -> None:
-        kpdb = resolve_kpdb(required=False)
-        self._default_kpdb = kpdb
+        kpdb = canonical_kpdb(resolve_kpdb(required=False) or "")
+        self._default_kpdb = kpdb or None
         log.info("Initializing - KPDB=%s, CLI=%s", kpdb or "<unset>", self.cli._cli_path)
         if not kpdb:
             log.error("KeePass database path is not configured; set KPDB to your .kdbx path")
@@ -349,8 +349,9 @@ class VaultService:
             self.cache.clear()
             self._credential_generations.clear()
         else:
-            for key in [key for key in self.cache if key[0] == kpdb]:
-                del self.cache[key]
+            targets = (kpdb, canonical_kpdb(kpdb))
+            for key in [k for k in tuple(self.cache) if k[0] in targets]:
+                self.cache.pop(key, None)
                 self._credential_generations.pop(key, None)
         if persistent:
             self._blocked_service_cache.add(
@@ -388,6 +389,7 @@ class VaultService:
         """
         if allow_prompt is None:
             allow_prompt = getattr(self._request_ctx, "allow_prompt", False)
+        kpdb = canonical_kpdb(kpdb) if kpdb else kpdb
         if not reason:
             reason = getattr(self._request_ctx, "reason", "")
         if not vault_name:
@@ -632,9 +634,8 @@ class VaultService:
             return {**import_result, "key_attachment_import_owner": self._attachment_import_owner}
         self._check_password_ttl()
         client = request.get("_client", "")
-        kpdb: Any = request.get("kpdb")
-        if not kpdb:
-            kpdb = self._default_kpdb if action == "ping" else resolve_kpdb(required=False)
+        kpdb: Any = request.get("kpdb") or (self._default_kpdb if action == "ping" else resolve_kpdb(required=False))
+        kpdb = canonical_kpdb(kpdb) if isinstance(kpdb, str) and kpdb else kpdb
         group = request.get("group")
         vault_name = request.get("vault", "") or ""
 
@@ -743,16 +744,14 @@ class VaultService:
             return {"ok": True, "exists": result}
 
         if action == "lock":
-            lock_kpdb = request.get("kpdb")
+            lock_kpdb = canonical_kpdb(request.get("kpdb") or "") or None
             if lock_kpdb:
                 was_unlocked = self.cli.has_password(lock_kpdb)
                 self.cli.clear_password(lock_kpdb)
                 self.invalidate_cache(lock_kpdb)
-                self._password_set_at.pop(lock_kpdb, None)
-                self._password_handoff_deadlines.pop(lock_kpdb, None)
-                self._unlock_failed_at.pop(lock_kpdb, None)
+                for _m in (self._password_set_at, self._password_handoff_deadlines, self._unlock_failed_at, self._last_dismiss):
+                    _m.pop(lock_kpdb, None)
                 self._record_unlock_error(lock_kpdb, None)
-                self._last_dismiss.pop(lock_kpdb, None)
             else:
                 was_unlocked = bool(self.cli.unlocked_vaults())
                 self.cli.clear_password()
