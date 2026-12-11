@@ -297,11 +297,15 @@ def test_setup_auto_discovers_installed_vault_peer_without_vault_argv(
     expected_bin = bin_dir / ("agent-vault.cmd" if os.name == "nt" else "agent-vault")
     expected_bin.write_text("#!/bin/sh\n", encoding="utf-8")
 
+    legacy_root = tmp_path / "legacy-vault-home"
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setattr(reconcile, "core_installed_payload_dir", lambda name: payload if name == "agent-vault" else None)
     monkeypatch.setattr(
         reconcile, "resolve_runtime_installation",
-        lambda name, p: SimpleNamespace(actual_mode="legacy", desired_mode="legacy", status="ready", context=None),
+        lambda name, p: SimpleNamespace(
+            actual_mode="legacy", desired_mode="legacy", status="ready", context=None,
+            runtime_root=legacy_root,
+        ),
     )
 
     seen_calls: list[tuple[list[str], list[str], dict[str, str] | None]] = []
@@ -326,6 +330,22 @@ def test_setup_auto_discovers_installed_vault_peer_without_vault_argv(
     saved = settings.load_settings()
     assert saved is not None and saved["argv"] == [str(expected_bin.resolve())]
     assert seen_calls[0][0] == [str(expected_bin.resolve())]
+    assert (seen_calls[0][2] or {}).get("AGENT_VAULT_HOME") == str(legacy_root)
+
+    # 1b. Application-footprint (`install-footprint=new`, no explicit receipt) discovery
+    #     preserves the application runtime/state root in AGENT_VAULT_HOME.
+    app_root = tmp_path / "app-vault-home"
+    settings.settings_path().unlink(missing_ok=True)
+    monkeypatch.setattr(
+        reconcile, "resolve_runtime_installation",
+        lambda name, p: SimpleNamespace(
+            actual_mode="application", desired_mode="application", status="ready", context=None,
+            runtime_root=app_root,
+        ),
+    )
+    assert cli.cmd_identity_vault(_vault_args("setup", vault_argv=None, require_encrypted=True)) == 0
+    capsys.readouterr()
+    assert (seen_calls[-2][2] or {}).get("AGENT_VAULT_HOME") == str(app_root)
 
     # 2. Managed COPILOT_EXTENSIONS_CONTEXT discovery passes the peer's installReceipt
     managed_payload = tmp_path / "managed-agent-vault"
@@ -345,7 +365,7 @@ def test_setup_auto_discovers_installed_vault_peer_without_vault_argv(
         lambda *a, **k: ({"payloadRoot": str(managed_payload), "installReceipt": peer_receipt}, {}, None),
     )
     discovered = cli._discover_installed_vault()
-    assert discovered == ([str(managed_bin.resolve())], peer_receipt)
+    assert discovered == ([str(managed_bin.resolve())], peer_receipt, None)
 
     # 3. Missing installed peer gives actionable error when --vault-argv is omitted
     settings.settings_path().unlink(missing_ok=True)

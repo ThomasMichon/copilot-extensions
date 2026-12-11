@@ -21,11 +21,11 @@ drives these commands using the exact worktrees/vault session-catalog argv:
 When `--vault-argv` is omitted, `identity-vault setup` automatically discovers
 the installed `agent-vault` peer from the current installation cell (via its
 validated `COPILOT_EXTENSIONS_CONTEXT` receipt in managed mode, or the
-canonical installed plugin payload in legacy mode — never via `PATH` lookup
-or implicit activation) and selects the OS-appropriate launcher (`agent-vault`
-on POSIX, `agent-vault.cmd` on Windows). Pass `--vault-argv '<vault argv JSON>'`
-(and optional `--vault-context <receipt>`) only when explicitly overriding the
-vault runtime.
+canonical installed plugin payload in legacy or application-footprint mode —
+never via `PATH` lookup or implicit activation) and selects the OS-appropriate
+launcher (`agent-vault` on POSIX, `agent-vault.cmd` on Windows). Pass
+`--vault-argv '<vault argv JSON>'` (and optional `--vault-context <receipt>`)
+only when explicitly overriding the vault runtime.
 
 The vault entry may store either a single base64-encoded 32-byte key (the
 original format) or a multi-key version-1 keyring JSON document

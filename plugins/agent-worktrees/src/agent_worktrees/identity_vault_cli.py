@@ -82,7 +82,7 @@ def _vault_json(
     return result
 
 
-def _discover_installed_vault() -> tuple[list[str], str | None] | None:
+def _discover_installed_vault() -> tuple[list[str], str | None, str | None] | None:
     """Resolve the installed agent-vault peer launcher without PATH lookup or activation."""
     from pathlib import Path
     from . import _peer_launch, peer_launch_adapter, reconcile
@@ -99,22 +99,25 @@ def _discover_installed_vault() -> tuple[list[str], str | None] | None:
             )
             payload_root = Path(peer["payloadRoot"])
             vault_context = str(peer.get("installReceipt") or "") or None
+            runtime_root: str | None = None
         else:
             payload_root_opt = reconcile.core_installed_payload_dir("agent-vault")
             if payload_root_opt is None:
                 return None
             installation = reconcile.resolve_runtime_installation("agent-vault", payload_root_opt)
             if (
-                installation.actual_mode != "legacy" or installation.desired_mode != "legacy"
+                installation.actual_mode not in {"legacy", "application"}
+                or installation.desired_mode != installation.actual_mode
                 or installation.status != "ready" or installation.context is not None
             ):
                 return None
             payload_root = payload_root_opt
             vault_context = None
+            runtime_root = str(installation.runtime_root) if installation.runtime_root else None
         launcher = (payload_root / "bin" / bin_name).resolve()
         if not launcher.is_file():
             return None
-        return [str(launcher)], vault_context
+        return [str(launcher)], vault_context, runtime_root
     except (OSError, ValueError, RuntimeError, ImportError):
         return None
 
@@ -136,12 +139,15 @@ def _candidate(args: argparse.Namespace) -> dict[str, Any] | None:
         discovered = _discover_installed_vault()
         if discovered is None:
             return None
-        argv, discovered_context = discovered
+        argv, discovered_context, runtime_root = discovered
         argv = settings.validate_argv(argv)
         entry = settings.validate_entry(args.entry or identity_vault.DEFAULT_ENTRY)
+        discover_env = settings.discovery_environment(discovered_context)
+        if runtime_root:
+            discover_env["AGENT_VAULT_HOME"] = runtime_root
         context = _vault_json(
             argv, ["identity-key", "context", "--json"],
-            env=settings.discovery_environment(discovered_context),
+            env=discover_env,
         )
         return settings.validate_settings({
             "version": 1, "argv": argv, "entry": entry, "env": context.get("env"),
