@@ -1,0 +1,9 @@
+{
+  "comment": "Auto-discover installed agent-vault peer in identity-vault setup when --vault-argv is omitted",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "minor"
+    }
+  ]
+}

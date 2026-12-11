@@ -38,6 +38,10 @@ def validate_argv(value: object) -> list[str]:
         or not os.path.isabs(value[0])
     ):
         raise ValueError("vault argv must be an absolute session-catalog JSON argv array")
+    if os.name == "nt" and value[0].lower().endswith(".ps1"):
+        raise ValueError(
+            "Windows vault argv cannot execute .ps1 directly; omit --vault-argv to auto-discover or use agent-vault.cmd"
+        )
     return value
 
 
