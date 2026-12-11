@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 from typing import Any
 
 from .footprint_migration_copy import (
@@ -116,6 +117,9 @@ def _validated_paths(home: Path, suite: Path, folder: Path) -> tuple[Path, Path]
     backup_link = first_indirect(home, displaced)
     if backup_link is not None:
         raise RuntimeError(f"displaced backup passes through a symlink or junction: {backup_link}")
+    for label, candidate in (("destination receipt", target), ("displaced backup", displaced)):
+        if os.path.lexists(candidate) and not stat.S_ISREG(os.lstat(candidate).st_mode):
+            raise RuntimeError(f"{label} is not a regular file: {candidate}")
     return target, displaced
 
 

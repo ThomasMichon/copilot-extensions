@@ -1100,6 +1100,24 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
     with pytest.raises(ValueError, match="refers to another checkout"):
         bootstrap_harness.first_registration(fb_suite, tmp_path / "src", str(checkout))
 
+    # 7h. Non-regular existing receipt (directory/FIFO) is rejected without touching it on apply or rollback.
+    nonreg_home = tmp_path / "nonreg-home"
+    nonreg_suite = states.suite_root(nonreg_home)
+    (nonreg_suite / "registry" / "footprint.json").mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="not a regular file"):
+        receipts.ensure_suite_footprint_receipt(
+            nonreg_home, nonreg_suite, states.migration_dir(nonreg_home, "20261210T200011Z-nonreg1"),
+            {"migrationId": "20261210T200011Z-nonreg1"}, persist=lambda: None,
+        )
+    nonreg_rb: dict[str, object] = {"migrationId": "20261210T200012Z-nonreg2"}
+    states.restore_receipt_for(
+        nonreg_home,
+        {"migrationId": "20261210T200011Z-nonreg1", "suiteFootprintReceipt": {"state": "written", "created": True}},
+        nonreg_rb,
+    )
+    assert "not a regular file" in str(nonreg_rb.get("suiteFootprintReceiptError", ""))
+    assert (nonreg_suite / "registry" / "footprint.json").is_dir()
+
     # 8. Retrying local --repo whose basename differs from its custom registry key succeeds after receipt creation.
     alias_suite = tmp_path / "alias-suite"
     alias_reg = alias_suite / "registry"
