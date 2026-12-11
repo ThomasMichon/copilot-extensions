@@ -66,6 +66,7 @@ _messages_cache: collections.OrderedDict[
     str, tuple[tuple[_FileId | None, _FileId | None, _FileId | None], tuple[int, str | None]]
 ] = collections.OrderedDict()
 _empty_lock_dirs: collections.OrderedDict[str, _FileId] = collections.OrderedDict()
+_empty_bridge_lock_dirs: collections.OrderedDict[str, _FileId] = collections.OrderedDict()
 _context_cache: collections.OrderedDict[str, tuple[_FileId, int | None]] = (
     collections.OrderedDict()
 )
@@ -83,6 +84,7 @@ def clear() -> None:
         _workspace_cache.clear()
         _messages_cache.clear()
         _empty_lock_dirs.clear()
+        _empty_bridge_lock_dirs.clear()
         _context_cache.clear()
         _substatus_cache.clear()
         _rest_cache.clear()
@@ -339,6 +341,8 @@ def read_messages_cached(
 def read_lock_pids_cached_checked(
     entry: Path,
     loader: Callable[[Path], tuple[list[int], bool]],
+    *,
+    dir_stat: os.stat_result | None = None,
 ) -> tuple[list[int], bool]:
     """Read lock PIDs via ``loader`` and report whether the directory scan succeeded.
 
@@ -348,7 +352,7 @@ def read_lock_pids_cached_checked(
     unchanged. Directories that hold any lock file or fail to scan are never cached.
     """
     cache_key = os.path.normcase(str(entry))
-    st = _stat_or_none(entry)
+    st = dir_stat if dir_stat is not None else _stat_or_none(entry)
     if st is None:
         with _lock:
             _empty_lock_dirs.pop(cache_key, None)
@@ -373,6 +377,55 @@ def read_lock_pids_cached_checked(
         with _lock:
             _empty_lock_dirs.pop(cache_key, None)
     return pids, ok
+
+
+def read_bridge_lock_cached(
+    entry: Path,
+    reader: Callable[[Path], dict[str, Any] | None],
+    *,
+    dir_stat: os.stat_result | None = None,
+) -> dict[str, Any] | None:
+    """Read ``entry / 'bridge.lock'`` via ``reader``, caching settled dirs with no file.
+
+    Uses direct ``os.stat(entry)`` (never parent ``DirEntry.stat()``) for the
+    same NTFS timestamp reason as :func:`read_lock_pids_cached_checked`. Any
+    directory where ``bridge.lock`` exists (or fails to stat with a non-ENOENT
+    error) is never cached as absent.
+    """
+    cache_key = os.path.normcase(str(entry))
+    st = dir_stat if dir_stat is not None else _stat_or_none(entry)
+    if st is None:
+        with _lock:
+            _empty_bridge_lock_dirs.pop(cache_key, None)
+        return None
+    identity = _file_id(st)
+    assert identity is not None
+    if _is_settled(st, time.time_ns()):
+        with _lock:
+            if _empty_bridge_lock_dirs.get(cache_key) == identity:
+                _empty_bridge_lock_dirs.move_to_end(cache_key)
+                return None
+    lock_path = entry / "bridge.lock"
+    try:
+        os.stat(lock_path)
+    except (FileNotFoundError, NotADirectoryError):
+        after = _stat_or_none(entry)
+        after_id = _file_id(after)
+        if after_id == identity and _is_settled(after, time.time_ns()):
+            with _lock:
+                _empty_bridge_lock_dirs[cache_key] = identity
+                _empty_bridge_lock_dirs.move_to_end(cache_key)
+                while len(_empty_bridge_lock_dirs) > MAX_EMPTY_LOCK_DIRS:
+                    _empty_bridge_lock_dirs.popitem(last=False)
+        else:
+            with _lock:
+                _empty_bridge_lock_dirs.pop(cache_key, None)
+        return None
+    except OSError:
+        pass
+    with _lock:
+        _empty_bridge_lock_dirs.pop(cache_key, None)
+    return reader(lock_path)
 
 
 def read_lock_pids_cached(

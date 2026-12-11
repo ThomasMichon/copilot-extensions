@@ -26,6 +26,7 @@ class _SweepLivenessCache:
     locked_session_ids: tuple[str, ...] | None = None
     locked_scan_valid: bool = False
     bridge_live: tuple[set[str], dict[str, frozenset[Path]], int | None, frozenset[str]] | None = None
+    session_dir_scan: tuple[bool, int | None, tuple[tuple[str, Path, os.stat_result | None], ...]] | None = None
 
 
 _SWEEP_LIVENESS: contextvars.ContextVar[_SweepLivenessCache | None] = contextvars.ContextVar(
@@ -47,6 +48,45 @@ def sweep_liveness_scope() -> Iterator[None]:
         _SWEEP_LIVENESS.reset(token)
 
 
+def _scan_session_state_dirs(
+    cache: _SweepLivenessCache | None,
+) -> tuple[bool, int | None, tuple[tuple[str, Path, os.stat_result | None], ...]] | None:
+    """Scan ``<session-state>`` once per sweep with direct ``os.stat`` per subdir.
+
+    Returns ``(exists, state_dir_mtime_ns, ((name, path, stat_or_none), ...))``
+    or ``None`` when ``state_dir`` cannot be scanned.
+    """
+    if cache is not None and cache.session_dir_scan is not None:
+        return cache.session_dir_scan
+
+    from . import session_dir_cache, sessions
+
+    state_dir = sessions._session_state_dir()
+    try:
+        if not state_dir.exists():
+            empty: tuple[bool, int | None, tuple[tuple[str, Path, os.stat_result | None], ...]] = (
+                False, None, (),
+            )
+            if cache is not None:
+                cache.session_dir_scan = empty
+            return empty
+        mtime_ns = state_dir.stat().st_mtime_ns
+        subdirs: list[tuple[str, Path, os.stat_result | None]] = []
+        with os.scandir(state_dir) as entries:
+            for entry in entries:
+                if not entry.is_dir():
+                    continue
+                sdir = Path(entry.path)
+                # Direct os.stat(sdir) (never parent DirEntry.stat()) for NTFS accuracy.
+                subdirs.append((entry.name, sdir, session_dir_cache._stat_or_none(sdir)))
+    except OSError:
+        return None
+    scanned = (True, mtime_ns, tuple(subdirs))
+    if cache is not None:
+        cache.session_dir_scan = scanned
+    return scanned
+
+
 def collect_bridge_live_observations() -> tuple[
     set[str], dict[str, frozenset[Path]], int | None, frozenset[str],
 ]:
@@ -56,39 +96,39 @@ def collect_bridge_live_observations() -> tuple[
         c_wts, c_locks, c_mtime_ns, c_known_dirs = cache.bridge_live
         return set(c_wts), dict(c_locks), c_mtime_ns, c_known_dirs
 
-    from . import locks, sessions
+    from . import locks, session_dir_cache
 
     live_wts: set[str] = set()
     found: dict[str, set[Path]] = {}
     mtime_ns: int | None = None
     known_dirs: set[str] = set()
     scan_ok = False
-    try:
-        state_dir = sessions._session_state_dir()
-        if not state_dir.exists():
+    scanned = _scan_session_state_dirs(cache)
+    if scanned is not None:
+        exists, mtime_ns, subdirs = scanned
+        if not exists:
             result: tuple[set[str], dict[str, frozenset[Path]], int | None, frozenset[str]] = (
                 set(), {}, None, frozenset(),
             )
             if cache is not None:
                 cache.bridge_live = result
             return set(), {}, None, frozenset()
-        mtime_ns = state_dir.stat().st_mtime_ns
-        with os.scandir(state_dir) as entries:
-            for entry in entries:
-                if not entry.is_dir():
-                    continue
-                known_dirs.add(entry.name)
-                lock_path = Path(entry.path) / "bridge.lock"
-                data = locks.read_lock(lock_path)
-                if data and locks.lock_is_live(data):
-                    wt = data.get("worktree_id")
-                    if wt:
-                        wt_str = str(wt)
-                        live_wts.add(wt_str)
-                        found.setdefault(wt_str, set()).add(lock_path)
+        use_cached_bridge = locks.read_lock is _DEFAULT_READ_LOCK
+        for name, sdir, dir_stat in subdirs:
+            known_dirs.add(name)
+            lock_path = sdir / "bridge.lock"
+            data = (
+                session_dir_cache.read_bridge_lock_cached(sdir, locks.read_lock, dir_stat=dir_stat)
+                if use_cached_bridge
+                else locks.read_lock(lock_path)
+            )
+            if data and locks.lock_is_live(data):
+                wt = data.get("worktree_id")
+                if wt:
+                    wt_str = str(wt)
+                    live_wts.add(wt_str)
+                    found.setdefault(wt_str, set()).add(lock_path)
         scan_ok = True
-    except OSError:
-        pass
     frozen_locks = {wid: frozenset(paths) for wid, paths in found.items()}
     frozen_dirs = frozenset(known_dirs)
     if scan_ok and cache is not None:
@@ -136,34 +176,34 @@ def _scan_locked_session_ids(cache: _SweepLivenessCache) -> tuple[str, ...] | No
     if cache.locked_scan_valid:
         return cache.locked_session_ids
 
-    from . import reclaim, session_dir_cache, sessions
+    from . import reclaim, session_dir_cache
     from .session_projection import _valid_session_id
 
-    state_dir = sessions._session_state_dir()
-    if not state_dir.exists():
+    scanned = _scan_session_state_dirs(cache)
+    if scanned is None:
+        return None
+    exists, _mtime_ns, subdirs = scanned
+    if not exists:
         cache.locked_session_ids = ()
         cache.locked_scan_valid = True
         return ()
     locked: list[str] = []
+    use_cached_pids = reclaim._lock_pids is reclaim._read_lock_pids
     try:
-        with os.scandir(state_dir) as entries:
-            for entry in entries:
-                if not entry.is_dir():
-                    continue
-                sdir = Path(entry.path)
-                if reclaim._lock_pids is reclaim._read_lock_pids:
-                    pids, ok = session_dir_cache.read_lock_pids_cached_checked(
-                        sdir, reclaim._lock_pids_checked,
-                    )
-                    if not ok:
-                        return None
-                else:
-                    pids = reclaim._lock_pids(sdir)
-                if not pids:
-                    continue
-                if not _valid_session_id(entry.name):
+        for name, sdir, dir_stat in subdirs:
+            if use_cached_pids:
+                pids, ok = session_dir_cache.read_lock_pids_cached_checked(
+                    sdir, reclaim._lock_pids_checked, dir_stat=dir_stat,
+                )
+                if not ok:
                     return None
-                locked.append(entry.name)
+            else:
+                pids = reclaim._lock_pids(sdir)
+            if not pids:
+                continue
+            if not _valid_session_id(name):
+                return None
+            locked.append(name)
     except OSError:
         return None
     result = tuple(sorted(locked, key=os.path.normcase))
@@ -172,7 +212,10 @@ def _scan_locked_session_ids(cache: _SweepLivenessCache) -> tuple[str, ...] | No
     return result
 
 
-def collect_bare_orphan_observations() -> tuple[set[str], dict[str, frozenset[str]]]:
+def collect_bare_orphan_observations(
+    *,
+    records: Iterable[tracking.WorktreeRecord] | None = None,
+) -> tuple[set[str], dict[str, frozenset[str]]]:
     """Run bare-orphan discovery per active project, sharing raw lock scans per sweep."""
     from . import config as cfg, process_table_cache, push_timeout, reclaim, reclaim_binding
 
@@ -197,7 +240,7 @@ def collect_bare_orphan_observations() -> tuple[set[str], dict[str, frozenset[st
                 me = os.getpid()
                 try:
                     resolved = reclaim_binding.resolve_bound_copilots(
-                        session_ids=locked_sids, table=table,
+                        session_ids=locked_sids, table=table, records=records,
                     )
                 except push_timeout.ObservationUnavailable:
                     findings = None
@@ -229,9 +272,10 @@ def collect_bare_orphan_observations() -> tuple[set[str], dict[str, frozenset[st
     return wts, frozen_by_wt
 
 
-from . import reclaim as _reclaim_mod
+from . import locks as _locks_mod, reclaim as _reclaim_mod
 
 _DEFAULT_FIND_BARE_ORPHANS = _reclaim_mod.find_bare_orphans
+_DEFAULT_READ_LOCK = _locks_mod.read_lock
 
 
 def targeted_bridge_live_worktrees(

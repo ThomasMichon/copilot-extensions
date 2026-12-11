@@ -131,33 +131,36 @@ def materialize(
             for record in records
             if hasattr(record, "machine") and hasattr(record, "repo")
         }
-    for record in records:
-        wid = record.worktree_id
-        row = serialize(
-            record, current_only=True, state_info=state_map.get(wid),
-            mux_info=mux_map.get(wid), session_ctx=session_ctx,
-            bare_orphan_wts=bare_orphan_wts, bridge_live_wts=bridge_live_wts,
-            claim_records=claim_records,
-        )
-        row.update(selection_row(record))
-        row["fact_provenance"] = {
-            "record": {"quality": "current", "observed_at": observed_at},
-            "git": {
-                "quality": "current" if wid in state_map else "unavailable",
-                "observed_at": observed_at if wid in state_map else None,
-            },
-            "mux": {
-                "quality": "current" if wid in mux_map else "unavailable",
-                "observed_at": observed_at if wid in mux_map else None,
-            },
-            "session": {
-                "quality": "current" if session_ctx is not None else "unavailable",
-                "observed_at": observed_at if session_ctx is not None else None,
-            },
-        }
-        if wid not in mux_map and getattr(record, "mux_live", None) is not None:
-            row["mux_last_known"] = {
-                "present": record.mux_live, "observed_at": record.mux_live_at,
+    from . import controller_lineage
+
+    with controller_lineage.record_lookup_scope(claim_records):
+        for record in records:
+            wid = record.worktree_id
+            row = serialize(
+                record, current_only=True, state_info=state_map.get(wid),
+                mux_info=mux_map.get(wid), session_ctx=session_ctx,
+                bare_orphan_wts=bare_orphan_wts, bridge_live_wts=bridge_live_wts,
+                claim_records=claim_records,
+            )
+            row.update(selection_row(record))
+            row["fact_provenance"] = {
+                "record": {"quality": "current", "observed_at": observed_at},
+                "git": {
+                    "quality": "current" if wid in state_map else "unavailable",
+                    "observed_at": observed_at if wid in state_map else None,
+                },
+                "mux": {
+                    "quality": "current" if wid in mux_map else "unavailable",
+                    "observed_at": observed_at if wid in mux_map else None,
+                },
+                "session": {
+                    "quality": "current" if session_ctx is not None else "unavailable",
+                    "observed_at": observed_at if session_ctx is not None else None,
+                },
             }
-        rows.append(row)
+            if wid not in mux_map and getattr(record, "mux_live", None) is not None:
+                row["mux_last_known"] = {
+                    "present": record.mux_live, "observed_at": record.mux_live_at,
+                }
+            rows.append(row)
     return rows

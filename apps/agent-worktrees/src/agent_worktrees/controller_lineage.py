@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+from collections.abc import Iterator
 from typing import Any, Callable
 
 from . import config as cfg
@@ -16,6 +19,29 @@ TargetResolver = Callable[
 ]
 SessionIndex = dict[str, tracking.SessionEntry]
 SuccessorIndex = dict[str, set[str]]
+
+_RECORD_LOOKUP_SCOPE: contextvars.ContextVar[
+    tuple[
+        dict[tuple[str, str, str], tracking.WorktreeRecord],
+        dict[tuple[str, str], tracking.WorktreeRecord | None],
+        dict[tuple[str, str], tuple[SessionIndex, SuccessorIndex]],
+    ] | None
+] = contextvars.ContextVar("controller_lineage_record_lookup_scope", default=None)
+
+
+@contextlib.contextmanager
+def record_lookup_scope(
+    claim_records: dict[tuple[str, str, str], tracking.WorktreeRecord] | None,
+) -> Iterator[None]:
+    """Reuse already-loaded local records across controller findings in one batch."""
+    if claim_records is None or _RECORD_LOOKUP_SCOPE.get() is not None:
+        yield
+        return
+    token = _RECORD_LOOKUP_SCOPE.set((claim_records, {}, {}))
+    try:
+        yield
+    finally:
+        _RECORD_LOOKUP_SCOPE.reset(token)
 
 
 def _safe_identity_token(value: str) -> bool:
@@ -45,6 +71,9 @@ def _default_record_loader(
         return tracking.load_record(path, copy_result=False)
     except Exception:
         return None
+
+
+_ORIGINAL_DEFAULT_RECORD_LOADER = _default_record_loader
 
 
 def _controller_target(
@@ -208,7 +237,7 @@ def resolve_terminal_session(
 def controller_findings(
     child: tracking.WorktreeRecord,
     *,
-    record_loader: RecordLoader = _default_record_loader,
+    record_loader: RecordLoader | None = None,
     projection_reader: ProjectionReader = session_projection.read,
     local_machine: str | None = None,
     max_lineage_steps: int | None = None,
@@ -224,12 +253,30 @@ def controller_findings(
             local_machine = child.execution_machine
 
     findings: list[dict[str, object]] = []
-    record_cache: dict[
-        tuple[str, str], tracking.WorktreeRecord | None
-    ] = {}
-    lineage_cache: dict[
-        tuple[str, str], tuple[SessionIndex, SuccessorIndex]
-    ] = {}
+    scope = (
+        _RECORD_LOOKUP_SCOPE.get()
+        if (
+            record_loader is None
+            and _default_record_loader is _ORIGINAL_DEFAULT_RECORD_LOADER
+        )
+        else None
+    )
+    if scope is not None:
+        seeded_records, record_cache, lineage_cache = scope
+        effective_machine = local_machine
+
+        def _scoped_loader(project: str, worktree_id: str) -> tracking.WorktreeRecord | None:
+            if effective_machine:
+                hit = seeded_records.get((effective_machine, project, worktree_id))
+                if hit is not None:
+                    return hit
+            return _default_record_loader(project, worktree_id)
+
+        resolved_loader: RecordLoader = _scoped_loader
+    else:
+        resolved_loader = _default_record_loader if record_loader is None else record_loader
+        record_cache = {}
+        lineage_cache = {}
     for relation in child.controllers:
         finding: dict[str, object] = {
             "relation_revision": relation.relation_revision,
@@ -249,7 +296,7 @@ def controller_findings(
                 else _controller_target(
                     child,
                     relation,
-                    record_loader=record_loader,
+                    record_loader=resolved_loader,
                     projection_reader=projection_reader,
                     local_machine=local_machine,
                 )
@@ -280,7 +327,7 @@ def controller_findings(
 
             cache_key = (project, worktree_id)
             if cache_key not in record_cache:
-                record_cache[cache_key] = record_loader(project, worktree_id)
+                record_cache[cache_key] = resolved_loader(project, worktree_id)
             controller = record_cache[cache_key]
             if controller is None:
                 finding["status"] = "missing-record"
