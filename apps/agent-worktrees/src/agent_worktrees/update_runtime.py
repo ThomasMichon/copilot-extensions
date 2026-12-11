@@ -629,6 +629,25 @@ def _execute_runtime_step(step: update_runtime_plan.RuntimeUpdateStep) -> str:
         return f"SSH driver dependency maintenance failed: {error}"
 
 
+def _is_application_footprint_step(step: update_runtime_plan.RuntimeUpdateStep) -> bool:
+    """True when ``step`` updates an app-footprint runtime under ``~/.copilot-extensions/apps``."""
+    from . import reconcile
+    from .reconcile_application_footprint import is_application_footprint_managed
+
+    if step.source is None or step.source.application is None or step.runtime_root is None:
+        return False
+    if step.environment.get("COPILOT_EXTENSIONS_CONTEXT") is not None:
+        return False
+    home = reconcile._home()
+    if not is_application_footprint_managed(step.name, home):
+        return False
+    expected_root = reconcile.application_runtime_dir(step.name, home)
+    try:
+        return reconcile._same_path(step.runtime_root, expected_root)
+    except OSError:
+        return False
+
+
 def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep) -> str:
     from . import reconcile
 
@@ -660,16 +679,26 @@ def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep)
                 step.source.validate(step.name, step.payload, step.environment)
                 if step.source.application is not None:
                     step.source.application.validate(step.payload, step.runtime_root, step.environment)
-                elif step.source.install_source is None:
-                    from .update_runtime_target import check_target
+                    if _is_application_footprint_step(step):
+                        step.source.application.verify_global_commands(
+                            step.runtime_root, step.environment,
+                        )
+                        command = list(argv)
+                    else:
+                        command = step.source.lifecycle_argv(
+                            step.payload, step.name, step.runtime_root, step.project_root, argv,
+                        )
+                else:
+                    if step.source.install_source is None:
+                        from .update_runtime_target import check_target
 
-                    check_target(
-                        step.source_target, step.source, step.name, step.payload,
-                        step.runtime_root, step.environment,
+                        check_target(
+                            step.source_target, step.source, step.name, step.payload,
+                            step.runtime_root, step.environment,
+                        )
+                    command = step.source.lifecycle_argv(
+                        step.payload, step.name, step.runtime_root, step.project_root, argv,
                     )
-                command = step.source.lifecycle_argv(
-                    step.payload, step.name, step.runtime_root, step.project_root, argv,
-                )
         except (OSError, ValueError, SyntaxError, subprocess.SubprocessError) as error:
             return f"prepared source execution refused: {error}"
         try:
