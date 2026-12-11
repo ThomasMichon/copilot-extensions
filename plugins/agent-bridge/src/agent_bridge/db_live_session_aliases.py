@@ -217,6 +217,7 @@ def register_live_session_atomic(
     )
     foreign_hosts = frozenset(getattr(db, "_foreign_machine_keys", frozenset()))
     from .placement_locality import is_explicitly_foreign_machine
+    from .placement_resume import find_descendant_active_managed_overlaps
 
     def _resolve_canon_outside_lock(raw_cwd: str | None) -> str | None:
         if not raw_cwd:
@@ -262,6 +263,12 @@ def register_live_session_atomic(
         elif eff_raw_cwd:
             canonical_cwd = _resolve_canon_outside_lock(str(eff_raw_cwd))
             resolved_for_cwd = str(eff_raw_cwd)
+    descendant_managed_overlaps = (
+        find_descendant_active_managed_overlaps(db, canonical_cwd)
+        if pre_is_local and canonical_cwd
+        else []
+    )
+    overlaps_for_canon = canonical_cwd if pre_is_local and canonical_cwd else None
 
     conn = db._get_conn()
     requested = session_id
@@ -311,9 +318,22 @@ def register_live_session_atomic(
                         retry_cwd = eff_cwd_str
                     else:
                         persisted_canon = lexical_path_key(eff_cwd_str)
+                if retry_cwd is None and is_local_eff and persisted_canon and overlaps_for_canon != persisted_canon and _attempt < 2:
+                    conn.rollback()
+                    retry_cwd = eff_cwd_str
                 if retry_cwd is not None:
                     pass
                 else:
+                    if is_local_eff and persisted_canon and descendant_managed_overlaps:
+                        for msid, expected_dir in descendant_managed_overlaps:
+                            still_active = conn.execute(
+                                "SELECT 1 FROM sessions WHERE id=? AND target_type='local' "
+                                "AND target_dir=? AND status IN ('created', 'starting', 'running', 'idle')",
+                                (msid, expected_dir),
+                            ).fetchone()
+                            if still_active is not None:
+                                conn.rollback()
+                                return "reserved"
                     from .dispatch_cli_origin import first_save
 
                     origin = first_save(
@@ -411,6 +431,8 @@ def register_live_session_atomic(
         if retry_cwd is not None:
             canonical_cwd = _resolve_canon_outside_lock(retry_cwd)
             resolved_for_cwd = retry_cwd
+            descendant_managed_overlaps = find_descendant_active_managed_overlaps(db, canonical_cwd)
+            overlaps_for_canon = canonical_cwd
     return "reserved"
 
 

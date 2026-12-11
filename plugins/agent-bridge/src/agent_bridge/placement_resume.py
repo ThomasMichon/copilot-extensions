@@ -757,5 +757,51 @@ def v2_resume_placement_guard(facade: Any, record: Any, *, actor: Any | None = N
     return _ResumePlacementGuard(legacy, adapter, v2_actor=actor)
 
 
+def find_descendant_active_managed_overlaps(
+    db: Any, canonical_dir: str | None,
+) -> list[tuple[str, str]]:
+    """Return ``[(session_id, target_dir), ...]`` for active local managed sessions
+    whose persisted placement lies strictly beneath ``canonical_dir`` and now
+    resolves to ``canonical_dir`` after a Git checkout-topology change.
+
+    Runs OUTSIDE DB write locks; callers validate liveness and ``target_dir``
+    inside their write transaction.
+    """
+    from .placement_admission import _dir_keys, lexical_path_key
+
+    if db is None or not canonical_dir:
+        return []
+    canon_key = lexical_path_key(canonical_dir)
+    if not canon_key:
+        return []
+    target_keys = frozenset({canon_key})
+    try:
+        rows = db.execute_read(
+            "SELECT id, target_dir, "
+            "CASE WHEN json_valid(config_json) = 1 "
+            "THEN json_extract(config_json, '$.placement_dir') ELSE NULL END AS pdir "
+            "FROM sessions "
+            "WHERE target_type = 'local' AND target_dir IS NOT NULL "
+            "AND status IN ('created', 'starting', 'running', 'idle')",
+        )
+    except Exception:
+        return []
+    matches: list[tuple[str, str]] = []
+    for row in rows:
+        sid = row["id"]
+        raw_dir = row["target_dir"]
+        if not sid or not raw_dir:
+            continue
+        pdir = row["pdir"]
+        if (
+            _is_descendant_of_any(lexical_path_key(raw_dir), target_keys)
+            or _is_descendant_of_any(lexical_path_key(pdir), target_keys)
+        ):
+            if canon_key in _dir_keys(raw_dir):
+                matches.append((str(sid), str(raw_dir)))
+    return matches
+
+
+
 
 

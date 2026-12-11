@@ -500,3 +500,41 @@ def test_core_v2_repeated_prelaunch_hosting_refusal_cleans_up_shadow_session(
         client.__exit__(None, None, None)
 
 
+def test_post_start_git_init_blocks_directory_only_cli_registration_at_root_and_subdir(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """After a managed bridge starts in /project/src and git init /project runs, CLI at /project or /project/src is reserved."""
+    now = time.time()
+    host = local_machine_key()
+    proj = tmp_path / "proj-cli-after-git-init"
+    src = proj / "src"
+    src.mkdir(parents=True)
+
+    # Managed bridge starts in proj/src BEFORE git init proj (reservation recorded as dir:.../proj/src).
+    tmp_db.create_session(
+        "mgr-pre-git", "mgr-pre-git", None, str(src), "local", "idle", now,
+        target_json=SpawnTarget(type="local", cwd=str(src), explicit_cwd=True).to_json(),
+        placement_explicit_dir=norm_path(str(src)),
+    )
+    subprocess.run(["git", "init", str(proj)], check=True, capture_output=True)
+
+    # Directory-only CLI registration at /project AND at /project/src must both be refused as reserved!
+    assert tmp_db.register_live_session(
+        session_id="cli-at-root", machine=host, cwd=str(proj),
+        worktree_id=None, repo=None, branch=None, pid=9961, role="worker", now=now + 1,
+    ) == "reserved"
+    assert tmp_db.register_live_session(
+        session_id="cli-at-subdir", machine=host, cwd=str(src),
+        worktree_id=None, repo=None, branch=None, pid=9962, role="worker", now=now + 1,
+    ) == "reserved"
+
+    # Once the managed bridge stops, CLI registration is admitted.
+    tmp_db.update_session_status("mgr-pre-git", "stopped", now + 2)
+    tmp_db.release_worktree_ownership(session_id="mgr-pre-git")
+    assert tmp_db.register_live_session(
+        session_id="cli-after-stop", machine=host, cwd=str(proj),
+        worktree_id=None, repo=None, branch=None, pid=9963, role="worker", now=now + 3,
+    ) == "live"
+
+
+
