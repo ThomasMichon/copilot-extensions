@@ -692,14 +692,10 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
     from .watch_daemon import state_dir
     from .watch_storage import WATCH_ENGINE_GENERATION, WATCH_MAP_ENGINE_GENERATION
     from .watch_transition_active import active_lease_probe, preflight_watch_state
-    from .watch_transition_fresh import (
-        bootstrap_fresh_isolated_root,
-        has_pending_fresh_bootstrap,
-    )
+    from .watch_transition_fresh import bootstrap_fresh_isolated_root
 
     root = state_dir()
-    if has_pending_fresh_bootstrap(root):
-        bootstrap_fresh_isolated_root(root)
+    bootstrap_fresh_isolated_root(root)
     mode = preflight_watch_state(root)
     expected_identity: tuple[int, int] | None = None
     lease: SingleInstance | None

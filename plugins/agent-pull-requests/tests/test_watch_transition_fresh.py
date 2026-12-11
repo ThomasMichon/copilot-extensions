@@ -795,3 +795,64 @@ def test_reused_candidate_after_interrupted_sync_confirms_durability(
     assert bootstrap_fresh_isolated_root(tmp_path) is True
     assert paths.isolated_subscriptions in confirmed
     assert preflight_watch_state(tmp_path) == "active"
+
+
+def test_serve_restart_on_empty_root_bootstraps_active_isolated_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import argparse
+
+    from agent_pull_requests import __main__ as cli
+
+    empty_root = tmp_path / "brand-new"
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(empty_root))
+    booted: list[str] = []
+    monkeypatch.setattr(cli, "_watch_boot", lambda: booted.append("booted"))
+    monkeypatch.setattr(cli, "_watch_request", lambda *_a, **_k: {"pid": 4242})
+
+    assert cli._cmd_serve_restart(argparse.Namespace(json=True)) == 0
+    paths = watch_state_paths(empty_root)
+    assert booted == ["booted"]
+    assert paths.historical_lock.is_dir()
+    assert read_transition_phase(empty_root) == "active"
+    assert preflight_watch_state(empty_root) == "active"
+
+
+def test_leftover_marker_cleanup_confirms_journal_durability_and_retains_marker_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import watch_transition_fresh as fresh
+
+    paths = watch_state_paths(tmp_path)
+    real_unlink = fresh._unlink_marker
+    real_confirm = fresh.confirm_private
+
+    # Leave journal + fresh-bootstrap.json present as if interrupted before marker removal.
+    monkeypatch.setattr(fresh, "_unlink_marker", lambda _paths: None)
+    with pytest.raises(PermissionError, match="unexpected entries"):
+        bootstrap_fresh_isolated_root(tmp_path)
+    monkeypatch.setattr(fresh, "_unlink_marker", real_unlink)
+
+    # If confirm_private(journal) fails, marker must remain intact for a later retry.
+    def fail_confirm(path: Path) -> None:
+        if path == paths.journal:
+            raise OSError("simulated fsync failure on journal")
+        real_confirm(path)
+
+    monkeypatch.setattr(fresh, "confirm_private", fail_confirm)
+    with pytest.raises(OSError, match="simulated fsync failure"):
+        bootstrap_fresh_isolated_root(tmp_path)
+    assert (paths.historical_lock / "fresh-bootstrap.json").is_file()
+
+    # Once confirm_private succeeds, marker is removed cleanly after journal durability proof.
+    confirmed: list[Path] = []
+
+    def track_confirm(path: Path) -> None:
+        confirmed.append(path)
+        real_confirm(path)
+
+    monkeypatch.setattr(fresh, "confirm_private", track_confirm)
+    assert bootstrap_fresh_isolated_root(tmp_path) is False
+    assert paths.journal in confirmed
+    assert not (paths.historical_lock / "fresh-bootstrap.json").exists()
+    assert preflight_watch_state(tmp_path) == "active"

@@ -461,6 +461,7 @@ def _cleanup_leftover_marker(
             time.sleep(_CONCURRENT_BOOTSTRAP_POLL_S)
         return not _has_marker_or_staging(paths)
     try:
+        confirm_private(paths.journal)
         _unlink_marker(paths)
         _cleanup_marker_staging(paths)
         return True
@@ -476,6 +477,7 @@ def _finish_bootstrap_under_lease(
 ) -> bool:
     """Complete isolated-state and active-journal publication while holding writer.lock."""
     if os.path.lexists(paths.journal):
+        confirm_private(paths.journal)
         _unlink_marker(paths)
         _cleanup_marker_staging(paths)
         return True
