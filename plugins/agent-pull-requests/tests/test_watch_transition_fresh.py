@@ -288,3 +288,127 @@ def test_governed_fresh_root_bootstraps_and_survives_generation_upgrade(
         assert preflight_watch_state(
             gen2.state_root, installation=gen2, guard=guard,
         ) == "active"
+
+
+def test_interrupted_bootstrap_before_journal_publication_recovers_on_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import watch_transition_fresh as fresh
+
+    paths = watch_state_paths(tmp_path)
+    real_write_private = fresh.write_private
+
+    def fail_on_journal(path: Path, data: Any, **kwargs: Any) -> None:
+        if path == paths.journal:
+            raise OSError("simulated crash before journal publication")
+        real_write_private(path, data, **kwargs)
+
+    monkeypatch.setattr(fresh, "write_private", fail_on_journal)
+    with pytest.raises(OSError, match="simulated crash"):
+        bootstrap_fresh_isolated_root(tmp_path)
+
+    # Barrier directory, writer.lock, empty isolated state, and fresh-bootstrap marker remain;
+    # historical engines are still excluded throughout the interrupted window.
+    assert paths.historical_lock.is_dir()
+    assert paths.writer_lock.is_file()
+    assert paths.isolated_subscriptions.is_file()
+    assert (paths.historical_lock / "fresh-bootstrap.json").is_file()
+    assert not paths.journal.exists()
+    assert fresh.has_pending_fresh_bootstrap(tmp_path) is True
+    with pytest.raises((IsADirectoryError, PermissionError, OSError)):
+        SingleInstance(tmp_path, service="agent-pull-requests-watch").acquire()
+
+    # Retry under the real writer recovers cleanly and commits active isolated state.
+    monkeypatch.setattr(fresh, "write_private", real_write_private)
+    assert bootstrap_fresh_isolated_root(tmp_path) is True
+    assert not (paths.historical_lock / "fresh-bootstrap.json").exists()
+    assert read_transition_phase(tmp_path) == "active"
+    assert preflight_watch_state(tmp_path) == "active"
+
+
+def test_leftover_bootstrap_marker_after_journal_publication_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import watch_transition_fresh as fresh
+
+    paths = watch_state_paths(tmp_path)
+    real_unlink = fresh._unlink_marker
+
+    monkeypatch.setattr(fresh, "_unlink_marker", lambda _paths: None)
+    with pytest.raises(PermissionError, match="unexpected entries"):
+        bootstrap_fresh_isolated_root(tmp_path)
+    assert paths.journal.is_file()
+    assert (paths.historical_lock / "fresh-bootstrap.json").is_file()
+    assert fresh.has_pending_fresh_bootstrap(tmp_path) is True
+
+    monkeypatch.setattr(fresh, "_unlink_marker", real_unlink)
+    assert bootstrap_fresh_isolated_root(tmp_path) is False
+    assert not (paths.historical_lock / "fresh-bootstrap.json").exists()
+    assert preflight_watch_state(tmp_path) == "active"
+
+
+def test_concurrent_starts_paused_before_journal_wait_and_converge_to_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import watch_transition_fresh as fresh
+
+    paths = watch_state_paths(tmp_path)
+    real_write_private = fresh.write_private
+    paused = threading.Event()
+    release = threading.Event()
+
+    def pause_before_journal(path: Path, data: Any, **kwargs: Any) -> None:
+        if path == paths.journal:
+            paused.set()
+            assert release.wait(timeout=5.0)
+        real_write_private(path, data, **kwargs)
+
+    monkeypatch.setattr(fresh, "write_private", pause_before_journal)
+    peer_results: list[bool] = []
+    peer_errors: list[BaseException] = []
+
+    def run_peer() -> None:
+        try:
+            peer_results.append(bootstrap_fresh_isolated_root(tmp_path))
+        except BaseException as exc:  # pragma: no cover
+            peer_errors.append(exc)
+
+    first = threading.Thread(target=run_peer, daemon=True)
+    first.start()
+    assert paused.wait(timeout=5.0)
+
+    # Second concurrent start arrives while first holds writer.lock before journal publication.
+    second_results: list[bool] = []
+    second_errors: list[BaseException] = []
+
+    def run_second() -> None:
+        try:
+            assert fresh.has_pending_fresh_bootstrap(tmp_path) is True
+            second_results.append(bootstrap_fresh_isolated_root(tmp_path))
+        except BaseException as exc:  # pragma: no cover
+            second_errors.append(exc)
+
+    second = threading.Thread(target=run_second, daemon=True)
+    second.start()
+    time.sleep(0.1)
+    assert second.is_alive()
+
+    release.set()
+    first.join(timeout=5.0)
+    second.join(timeout=5.0)
+    assert not peer_errors and not second_errors
+    assert peer_results == [True]
+    assert second_results == [True]
+    assert preflight_watch_state(tmp_path) == "active"
+
+
+def test_unattributed_stray_barrier_directory_still_refuses(tmp_path: Path) -> None:
+    from agent_pull_requests import watch_transition_fresh as fresh
+
+    paths = watch_state_paths(tmp_path)
+    paths.historical_lock.mkdir(mode=0o700)
+    assert fresh.has_pending_fresh_bootstrap(tmp_path) is False
+    with pytest.raises(ValueError, match="has no journal"):
+        bootstrap_fresh_isolated_root(tmp_path)
+    with pytest.raises(ValueError, match="has no journal"):
+        preflight_watch_state(tmp_path)

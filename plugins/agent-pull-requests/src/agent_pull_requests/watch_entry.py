@@ -198,20 +198,17 @@ def ensure(
     """Ensure an owner is ready; report whether guarded discovery found one."""
     invocation.require_current()
     installation = invocation.fresh_installation()
-    preflight_watch_state(installation.state_root, installation=installation)
+    from .watch_transition_fresh import bootstrap_fresh_isolated_root, has_pending_fresh_bootstrap
+
+    if not has_pending_fresh_bootstrap(installation.state_root, installation=installation):
+        preflight_watch_state(installation.state_root, installation=installation)
     with installation.transaction(timeout=timeout, environment={}) as guard:
         invocation.require_current()
-        mode = preflight_watch_state(
-            installation.state_root, installation=installation, guard=guard,
-        )
-        if mode == "legacy" and not os.path.lexists(
-            installation.run_root / "watch-owner-transaction.json"
-        ):
-            from .watch_transition_fresh import bootstrap_fresh_isolated_root
-
+        if not os.path.lexists(installation.run_root / "watch-owner-transaction.json"):
             bootstrap_fresh_isolated_root(
                 installation.state_root, installation=installation, guard=guard,
             )
+        preflight_watch_state(installation.state_root, installation=installation, guard=guard)
         owner = incumbent(invocation, guard, timeout=timeout)
         if owner is not None and not restart and owner.instance.runtime == invocation.runtime:
             return True
