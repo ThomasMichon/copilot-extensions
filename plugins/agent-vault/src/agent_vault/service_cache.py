@@ -197,10 +197,10 @@ def clear_memory(service: VaultService, kpdb: str, *entries: str) -> int:
     from .keepassxc import canonical_kpdb
 
     targets = {config.normalize_entry(entry, "") for entry in entries}
-    target_db = canonical_kpdb(kpdb)
+    ids = service.cli.known_identities(kpdb) if hasattr(service.cli, "known_identities") else {kpdb, canonical_kpdb(kpdb)}
     keys = [
         key for key in tuple(service.cache)
-        if (key[0] == kpdb or canonical_kpdb(key[0]) == target_db)
+        if (key[0] in ids or canonical_kpdb(key[0]) in ids)
         and config.normalize_entry(key[1], "") in targets
     ]
     for key in keys:

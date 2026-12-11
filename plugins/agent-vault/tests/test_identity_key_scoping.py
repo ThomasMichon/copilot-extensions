@@ -176,3 +176,54 @@ def test_whitespace_padded_target_segment_is_rejected_as_ambiguous(
     with pytest.raises(identity_key.IdentityKeyError) as exc_info:
         backend.read_identity_key("/vault/shared.kdbx", "Identity/ key", time.monotonic() + 10)
     assert exc_info.value.code == "ambiguous_entry"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink semantics")
+def test_symlink_removal_and_retargeting_still_invalidate_cache_on_expiry(
+    tmp_path: Path,
+) -> None:
+    """Retained unlock-time database identity ensures expiry invalidates the
+    original resolved-path cache even if the unlock symlink is deleted or
+    retargeted to another database before expiry."""
+    from agent_vault import password_lifetime, service
+
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    db_a = dir_a / "shared.kdbx"
+    db_b = dir_b / "shared.kdbx"
+    db_a.write_bytes(b"a")
+    db_b.write_bytes(b"b")
+    link_dir = tmp_path / "link"
+    link_dir.symlink_to(dir_a)
+    link_db = link_dir / "shared.kdbx"
+
+    # Case 1: Unlock via symlink, cache via resolved db_a, then REMOVE symlink before expiry
+    svc = service.VaultService()
+    svc.password_ttl = 60
+    svc.cli.set_password(str(link_db), "master-a")
+    svc._password_set_at[str(link_db)] = time.time() - 120
+    svc.cache[(str(db_a), "Identity/PR-attribution", "password")] = SAMPLE_KEY
+
+    link_dir.unlink()
+    password_lifetime.expire_passwords(svc)
+    assert (str(db_a), "Identity/PR-attribution", "password") not in svc.cache
+    assert svc.cli.has_password(str(db_a)) is False
+    assert svc._password_set_at == {}
+
+    # Case 2: Unlock via symlink -> dir_a, cache via db_a, then RETARGET symlink -> dir_b
+    link_dir.symlink_to(dir_a)
+    svc.cli.set_password(str(link_db), "master-a")
+    svc._password_set_at[str(link_db)] = time.time() - 120
+    svc.cache[(str(db_a), "Identity/PR-attribution", "password")] = SAMPLE_KEY
+
+    link_dir.unlink()
+    link_dir.symlink_to(dir_b)
+    # Retargeted symlink must NOT grant access to db_b's unlock state
+    assert svc.cli.has_password(str(db_b)) is False
+    # Expiry must still clear db_a's cached credential and unlocked password
+    password_lifetime.expire_passwords(svc)
+    assert (str(db_a), "Identity/PR-attribution", "password") not in svc.cache
+    assert svc.cli.has_password(str(db_a)) is False
+    assert svc._password_set_at == {}

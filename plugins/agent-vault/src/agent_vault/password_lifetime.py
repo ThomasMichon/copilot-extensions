@@ -92,13 +92,18 @@ def expire_passwords(service: VaultService) -> None:
     try:
         for kpdb, stamp in list(service._password_set_at.items()):
             deadline = service._password_expiration(kpdb, stamp)
-            if deadline is None or time.time() < deadline or not service.cli.has_password(kpdb):
+            still_held = (
+                service.cli.has_password(kpdb)
+                or kpdb in tuple(getattr(service.cli, "_master_pass", ()))
+            )
+            if deadline is None or time.time() < deadline or not still_held:
                 continue
             log.info("Password TTL expired - clearing %s", kpdb)
-            service.cli.clear_password(kpdb)
+            ids = service.cli.known_identities(kpdb) if hasattr(service.cli, "known_identities") else None
             service.invalidate_cache(kpdb)
-            pop_kpdb_aliases(service._password_set_at, kpdb)
-            pop_kpdb_aliases(service._password_handoff_deadlines, kpdb)
+            service.cli.clear_password(kpdb)
+            pop_kpdb_aliases(service._password_set_at, kpdb, identities=ids)
+            pop_kpdb_aliases(service._password_handoff_deadlines, kpdb, identities=ids)
     finally:
         service._credential_lock.release()
 

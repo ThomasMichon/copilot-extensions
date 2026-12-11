@@ -349,7 +349,8 @@ class VaultService:
             self.cache.clear()
             self._credential_generations.clear()
         else:
-            invalidate_kpdb_cache_entries(self.cache, self._credential_generations, kpdb)
+            ids = self.cli.known_identities(kpdb) if hasattr(self.cli, "known_identities") else None
+            invalidate_kpdb_cache_entries(self.cache, self._credential_generations, kpdb, identities=ids)
         if persistent:
             self._blocked_service_cache.add(
                 service_cache.database_binding(kpdb) if kpdb else service_cache.PREFIX,
@@ -745,11 +746,12 @@ class VaultService:
         if action == "lock":
             lock_kpdb = request.get("kpdb")
             if lock_kpdb:
+                ids = self.cli.known_identities(lock_kpdb) if hasattr(self.cli, "known_identities") else None
                 was_unlocked = self.cli.has_password(lock_kpdb)
-                self.cli.clear_password(lock_kpdb)
                 self.invalidate_cache(lock_kpdb)
+                self.cli.clear_password(lock_kpdb)
                 for _m in (self._password_set_at, self._password_handoff_deadlines, self._unlock_failed_at, self._last_dismiss):
-                    pop_kpdb_aliases(_m, lock_kpdb)
+                    pop_kpdb_aliases(_m, lock_kpdb, identities=ids)
                 self._record_unlock_error(lock_kpdb, None)
             else:
                 was_unlocked = bool(self.cli.unlocked_vaults())

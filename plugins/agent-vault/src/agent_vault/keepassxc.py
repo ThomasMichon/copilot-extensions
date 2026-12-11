@@ -58,25 +58,29 @@ def canonical_kpdb(kpdb: str) -> str:
         return kpdb
 
 
-def pop_kpdb_aliases(mapping: dict[str, Any], kpdb: str) -> None:
-    """Remove *kpdb* and any symlink-equivalent keys from *mapping*."""
+def pop_kpdb_aliases(
+    mapping: dict[str, Any], kpdb: str, *, identities: set[str] | None = None,
+) -> None:
+    """Remove *kpdb* and any symlink-equivalent or retained-alias keys from *mapping*."""
     if not kpdb:
         return
-    target = canonical_kpdb(kpdb)
+    targets = {kpdb, canonical_kpdb(kpdb)} | (identities or set())
     for key in tuple(mapping):
-        if key == kpdb or canonical_kpdb(key) == target:
+        if key in targets or canonical_kpdb(key) in targets:
             mapping.pop(key, None)
 
 
-def get_kpdb_alias(mapping: dict[str, Any], kpdb: str) -> Any:
-    """Return the value for *kpdb* or any symlink-equivalent key in *mapping*."""
+def get_kpdb_alias(
+    mapping: dict[str, Any], kpdb: str, *, identities: set[str] | None = None,
+) -> Any:
+    """Return the value for *kpdb* or any symlink-equivalent/retained-alias key in *mapping*."""
     if not kpdb:
         return None
     if kpdb in mapping:
         return mapping[kpdb]
-    target = canonical_kpdb(kpdb)
+    targets = {kpdb, canonical_kpdb(kpdb)} | (identities or set())
     for key, value in tuple(mapping.items()):
-        if canonical_kpdb(key) == target:
+        if key in targets or canonical_kpdb(key) in targets:
             return value
     return None
 
@@ -85,10 +89,12 @@ def invalidate_kpdb_cache_entries(
     cache: dict[tuple[str, str, str], str],
     generations: dict[tuple[str, str, str], int],
     kpdb: str,
+    *,
+    identities: set[str] | None = None,
 ) -> None:
-    """Remove all in-memory cache and generation entries for *kpdb* and symlink aliases."""
-    target = canonical_kpdb(kpdb)
-    for key in [k for k in tuple(cache) if k[0] == kpdb or canonical_kpdb(k[0]) == target]:
+    """Remove all in-memory cache and generation entries for *kpdb* and retained/symlink aliases."""
+    targets = {kpdb, canonical_kpdb(kpdb)} | (identities or set())
+    for key in [k for k in tuple(cache) if k[0] in targets or canonical_kpdb(k[0]) in targets]:
         cache.pop(key, None)
         generations.pop(key, None)
 
@@ -98,6 +104,7 @@ class KeePassXCBackend:
 
     def __init__(self) -> None:
         self._master_pass: dict[str, str] = {}
+        self._pass_identities: dict[str, str] = {}
         self._cli_path: str | None = self._find_cli()
 
     @staticmethod
@@ -111,14 +118,32 @@ class KeePassXCBackend:
     def available(self) -> bool:
         return self._cli_path is not None
 
+    def known_identities(self, kpdb: str) -> set[str]:
+        """Return *kpdb*, its live canonical path, and any unlock-time retained aliases."""
+        if not kpdb:
+            return set()
+        live = canonical_kpdb(kpdb)
+        found = {kpdb, live}
+        for stored, retained in tuple(self._pass_identities.items()):
+            if stored == kpdb or retained == live or retained == kpdb:
+                found.add(stored)
+                found.add(retained)
+        return found
+
     def _password_key(self, kpdb: str) -> str | None:
         if not kpdb:
             return None
-        if kpdb in self._master_pass:
-            return kpdb
         target = canonical_kpdb(kpdb)
+        if kpdb in self._master_pass:
+            retained = self._pass_identities.get(kpdb)
+            if retained is None or retained == target:
+                return kpdb
         for stored in tuple(self._master_pass):
-            if canonical_kpdb(stored) == target:
+            retained = self._pass_identities.get(stored)
+            if retained is not None:
+                if retained == target:
+                    return stored
+            elif canonical_kpdb(stored) == target:
                 return stored
         return None
 
@@ -139,10 +164,13 @@ class KeePassXCBackend:
         return "unlocked" if self._master_pass else "locked"
 
     def set_password(self, kpdb: str, password: str) -> None:
-        """Cache a master password for a database."""
+        """Cache a master password for a database, retaining its unlock-time canonical identity."""
         if kpdb:
-            pop_kpdb_aliases(self._master_pass, kpdb)
+            identities = self.known_identities(kpdb)
+            pop_kpdb_aliases(self._master_pass, kpdb, identities=identities)
+            pop_kpdb_aliases(self._pass_identities, kpdb, identities=identities)
             self._master_pass[kpdb] = password
+            self._pass_identities[kpdb] = canonical_kpdb(kpdb)
 
     def get_password(self, kpdb: str) -> str | None:
         """Return the cached password for a database."""
@@ -153,8 +181,11 @@ class KeePassXCBackend:
         """Clear one cached password, or all cached passwords when omitted."""
         if kpdb is None:
             self._master_pass.clear()
+            self._pass_identities.clear()
         else:
-            pop_kpdb_aliases(self._master_pass, kpdb)
+            identities = self.known_identities(kpdb)
+            pop_kpdb_aliases(self._master_pass, kpdb, identities=identities)
+            pop_kpdb_aliases(self._pass_identities, kpdb, identities=identities)
 
     def verify_password(self, kpdb: str, password: str) -> bool:
         """Verify a master password against a database."""
