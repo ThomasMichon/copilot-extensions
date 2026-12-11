@@ -771,12 +771,23 @@ def test_read_broker_token_refuses_replacement_race(
     replacement.write_text("TOKEN=swapped\n", encoding="utf-8")
 
     real_open = os.open
+    real_close = os.close
+    opened_fds: list[int] = []
+    closed_fds: list[int] = []
 
     def _racy_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
         if Path(str(path)) == token_file:
             # Simulate atomic replacement between lstat() and open().
-            return real_open(replacement, flags, *args, **kwargs)  # type: ignore[arg-type]
+            fd = real_open(replacement, flags, *args, **kwargs)  # type: ignore[arg-type]
+            opened_fds.append(fd)
+            return fd
         return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
 
+    def _track_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
     monkeypatch.setattr(os, "open", _racy_open)
+    monkeypatch.setattr(os, "close", _track_close)
     assert unlock_broker.read_broker_token(token_file, env_key="TOKEN") is None
+    assert opened_fds and set(opened_fds) <= set(closed_fds)

@@ -302,12 +302,13 @@ def read_broker_token(path: Path, *, env_key: str | None = None) -> str | None:
             fd = -1
             raw = stream.read(MAX_TOKEN_FILE_BYTES + 1)
     except OSError:
+        return None
+    finally:
         if fd >= 0:
             try:
                 os.close(fd)
             except OSError:
                 pass
-        return None
     if len(raw) > MAX_TOKEN_FILE_BYTES:
         return None
     try:
@@ -493,20 +494,14 @@ def _fetch_target(
     parsed = urllib.parse.urlsplit(request_url)
     hostname = parsed.hostname or ""
     path = parsed.path or "/"
+    if parsed.scheme not in ("http", "https"):
+        return None
     default_port = 443 if parsed.scheme == "https" else 80
     target_port = parsed.port or default_port
-    conn: http.client.HTTPConnection
-    if parsed.scheme == "https":
-        conn = http.client.HTTPSConnection(
-            hostname,
-            port=target_port,
-            timeout=remaining,
-            context=ssl.create_default_context(),
-        )
-    elif parsed.scheme == "http":
-        conn = http.client.HTTPConnection(hostname, port=target_port, timeout=remaining)
-    else:
-        return None
+    # _connect_bounded() creates and wraps the TLS socket inside the deadline
+    # watchdog/worker, so avoid loading the SSL trust store twice up front.
+    conn = http.client.HTTPConnection(hostname, port=target_port, timeout=remaining)
+    conn.default_port = default_port
 
     timed_out = threading.Event()
     state_lock = threading.Lock()
