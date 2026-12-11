@@ -127,6 +127,8 @@ def connect_dual_stack(
         while index < len(ordered) or pending:
             now = clock()
             while index < len(ordered) and (not pending or now >= next_start):
+                if deadline is not None and clock() >= deadline:
+                    raise TimeoutError("timed out")
                 af, socktype, proto, _canon, sa = ordered[index]
                 index += 1
                 next_start = now + stagger

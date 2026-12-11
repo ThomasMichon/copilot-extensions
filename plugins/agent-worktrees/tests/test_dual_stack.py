@@ -176,6 +176,57 @@ def test_connect_dual_stack_aborts_without_dial_when_dns_exhausts_budget(
     assert dialed == []
 
 
+def test_connect_dual_stack_aborts_fallback_dial_after_deadline_expires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [100.0]
+    dialed: list[int] = []
+
+    class _FailingSocket:
+        def setblocking(self, _flag: bool) -> None:
+            pass
+
+        def connect_ex(self, _sa: object) -> int:
+            return errno.EINPROGRESS
+
+        def getsockopt(self, _level: int, _opt: int) -> int:
+            return errno.ECONNREFUSED
+
+        def close(self) -> None:
+            pass
+
+    def fake_clock() -> float:
+        return now[0]
+
+    def fake_getaddrinfo(
+        _host: str, _port: int, _af: int, _st: int,
+    ) -> list[tuple[Any, ...]]:
+        return [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 443, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+        ]
+
+    def fake_socket(af: int, _socktype: int, _proto: int = 0) -> Any:
+        dialed.append(af)
+        if len(dialed) > 1:
+            raise AssertionError("fallback candidate must not be dialed after deadline expires")
+        return _FailingSocket()
+
+    def fake_select(
+        _r: list[Any], w: list[Any], _x: list[Any], _timeout: float | None,
+    ) -> tuple[list[Any], list[Any], list[Any]]:
+        now[0] = 105.0
+        return [], list(w), []
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(socket, "socket", fake_socket)
+    monkeypatch.setattr(stdlib_select, "select", fake_select)
+
+    with pytest.raises(TimeoutError):
+        dual_stack.connect_dual_stack(("dev.azure.com", 443), timeout=5.0, clock=fake_clock)
+    assert dialed == [socket.AF_INET6]
+
+
 def test_deadline_https_connection_rejects_expired_budget_before_dial() -> None:
     conn = _DeadlineHTTPSConnection("dev.azure.com", deadline=10.0, clock=lambda: 10.5)
     with pytest.raises(_ReadDeadlineExpired):
