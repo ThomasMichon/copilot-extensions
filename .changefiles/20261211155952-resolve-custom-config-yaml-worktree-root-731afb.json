@@ -1,0 +1,9 @@
+{
+  "comment": "Resolve custom config.yaml worktree_root and snapshot worktree roots so status-monitor events stay incremental",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

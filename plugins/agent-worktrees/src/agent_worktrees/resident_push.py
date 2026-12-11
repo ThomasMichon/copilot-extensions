@@ -199,6 +199,33 @@ class CachedProjectResolver:
         except FileNotFoundError:
             return None
 
+    @staticmethod
+    def _config_worktree_roots(project_name: str, cfg_mod: Any) -> list[str]:
+        """Read custom ``repos.*.worktree_root`` paths from a project's ``config.yaml``."""
+        try:
+            config_path = cfg_mod.project_dir(project_name) / "config.yaml"
+            if not config_path.is_file():
+                return []
+            import yaml
+
+            raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        if not isinstance(raw, dict):
+            return []
+        roots: list[str] = []
+        top_root = raw.get("worktree_root")
+        if isinstance(top_root, str) and top_root:
+            roots.append(top_root)
+        repos_map = raw.get("repos")
+        if isinstance(repos_map, dict):
+            for repo_entry in repos_map.values():
+                if isinstance(repo_entry, dict):
+                    wr = repo_entry.get("worktree_root")
+                    if isinstance(wr, str) and wr:
+                        roots.append(wr)
+        return roots
+
     def refresh(self) -> None:
         import time
         from . import config as cfg, installer, repos
@@ -240,6 +267,7 @@ class CachedProjectResolver:
             roots: list[str] = []
             if isinstance(anchor, str) and anchor:
                 roots.extend((anchor, entry.get("worktree_root") or cfg.derive_worktree_root(anchor)))
+            roots.extend(self._config_worktree_roots(name, cfg))
             try:
                 roots.append(str(cfg.tracking_dir(name)))
             except Exception:
@@ -254,9 +282,15 @@ class CachedProjectResolver:
             if not isinstance(name, str) or not name or name in seen_names:
                 continue
             anchor = repo_entry.local_path(selected_platform)
-            if not isinstance(anchor, str) or not anchor:
-                continue
-            for root in (anchor, cfg.derive_worktree_root(anchor)):
+            roots = []
+            if isinstance(anchor, str) and anchor:
+                roots.extend((anchor, cfg.derive_worktree_root(anchor)))
+            roots.extend(self._config_worktree_roots(name, cfg))
+            try:
+                roots.append(str(cfg.tracking_dir(name)))
+            except Exception:
+                pass
+            for root in roots:
                 if isinstance(root, str) and root:
                     for candidate in {os.path.abspath(root), os.path.realpath(root)}:
                         norm = os.path.normcase(candidate).rstrip("/\\")

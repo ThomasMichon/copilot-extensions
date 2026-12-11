@@ -737,3 +737,73 @@ def test_return_to_project_cross_project_claim_chain_notifies_same_project_ances
     assert rt.last_publish_was_incremental("proj-a") is True
     assert set(calls["classified"]) == {"a-child", "a-parent"}
     rt.shutdown()
+
+
+def test_custom_worktree_root_and_snapshot_root_index_avoid_global_full_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Custom config.yaml worktree_root and SnapshotRootIndex fallback keep sweeps incremental."""
+    from agent_worktrees import installer, repos, resident_push
+
+    # 1. CachedProjectResolver reads custom repos.<name>.worktree_root from config.yaml.
+    proj_dir = tmp_path / "projects" / "custom-proj"
+    proj_dir.mkdir(parents=True)
+    custom_wt_root = tmp_path / "src" / ".worktrees" / "custom-proj"
+    custom_wt_root.mkdir(parents=True)
+    (proj_dir / "config.yaml").write_text(
+        f"repos:\n  custom-proj:\n    worktree_root: {custom_wt_root}\n",
+        encoding="utf-8",
+    )
+    proj_yaml = tmp_path / "projects.yaml"
+    proj_yaml.write_text("projects: {}\n", encoding="utf-8")
+    repos_yaml = tmp_path / "repos.yaml"
+    repos_yaml.write_text("repos: {}\n", encoding="utf-8")
+
+    monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_path / "projects" / str(name or "custom-proj"))
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: tmp_path / "projects" / str(name or "custom-proj") / "worktrees")
+    monkeypatch.setattr(cfg, "detect_platform", lambda: "linux")
+    monkeypatch.setattr(installer, "projects_yaml_path", lambda: proj_yaml)
+    monkeypatch.setattr(repos, "_repos_yaml_path", lambda: repos_yaml)
+    monkeypatch.setattr(
+        installer, "read_projects_registry",
+        lambda strict=False: {"projects": {"custom-proj": {"anchor": str(tmp_path / "src" / "custom-proj")}}},
+    )
+    monkeypatch.setattr(repos, "read_registry", lambda strict=False: SimpleNamespace(repos={}))
+
+    resolver = resident_push.CachedProjectResolver({}, None)
+    resolver.refresh()
+    assert resolver(str(custom_wt_root / "wt-01")) == "custom-proj"
+
+    # 2. Even when an external resolver returns None for a custom-path worktree,
+    #    WorktreesRuntime falls back to SnapshotRootIndex.project_for() and stays 1-of-N incremental.
+    roots, rt, calls = _setup_env(tmp_path / "rt", monkeypatch, projects=("alpha", "beta"))
+    a_root, a_track = roots["alpha"]
+    b_root, b_track = roots["beta"]
+    a_recs = [_make_record(a_root, a_track, f"a-{i}", project="alpha") for i in range(6)]
+    for i in range(6):
+        _make_record(b_root, b_track, f"b-{i}", project="beta")
+    for proj in ("alpha", "beta"):
+        rt._test_active_proj[0] = proj  # type: ignore[attr-defined]
+        assert producer.publish_active_project(rt, allow_incremental=False) == 6
+
+    blind_resolver = lambda _p: None
+    rt.set_project_resolver(blind_resolver)
+    beta_ep_before = rt.publication_epoch("beta")
+    rt.note_changed(a_recs[2].worktree_path)
+    assert rt.publication_epoch("beta") == beta_ep_before
+    assert rt.take_changed_projects(blind_resolver) == {"alpha"}
+    rt._test_active_proj[0] = "alpha"  # type: ignore[attr-defined]
+    calls["classified"].clear()
+    assert producer.publish_active_project(rt, allow_incremental=True) == 6
+    assert rt.last_publish_was_incremental("alpha") is True
+    assert calls["classified"] == ["a-2"]
+
+    # 3. Single-project claim/allocation tracking_write verbs scope to their project.
+    for verb in ("claim_bind", "worktree_allocation", "resource_relationship"):
+        beta_ep = rt.publication_epoch("beta")
+        alpha_ep = rt.publication_epoch("alpha")
+        monkeypatch.setattr(rt.native_observations, "compute", lambda *a: {"ok": True})
+        rt.native_compute("tracking_write", {"verb": verb, "args": {"project": "alpha"}})
+        assert rt.publication_epoch("alpha") != alpha_ep
+        assert rt.publication_epoch("beta") == beta_ep
+    rt.shutdown()
