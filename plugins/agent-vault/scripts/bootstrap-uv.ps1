@@ -31,6 +31,43 @@ function Invoke-UvBootstrapCapturedProcess {
         -CaptureEncoding ([Text.UTF8Encoding]::new($false))
 }
 
+function Get-UvRuntimeAdmissionBudget {
+    [CmdletBinding()]
+    param(
+        [ValidateRange(2000, 7200000)][int]$DefaultTimeoutMilliseconds = 30000,
+        [ValidateRange(250, 2147483647)][int]$DefaultCleanupMilliseconds = 3000
+    )
+    $timeout = $DefaultTimeoutMilliseconds
+    $rawTimeout = [Environment]::GetEnvironmentVariable('COPILOT_EXTENSIONS_BOOTSTRAP_CAPTURE_TIMEOUT_MS', 'Process')
+    $explicitTimeout = -not [string]::IsNullOrWhiteSpace($rawTimeout)
+    if ($explicitTimeout) {
+        $parsed = 0
+        if (-not [int]::TryParse($rawTimeout.Trim(), [Globalization.NumberStyles]::None,
+                [Globalization.CultureInfo]::InvariantCulture, [ref]$parsed) -or
+            $parsed -lt 2000 -or $parsed -gt 7200000) {
+            throw 'COPILOT_EXTENSIONS_BOOTSTRAP_CAPTURE_TIMEOUT_MS must be an integer between 2000 and 7200000.'
+        }
+        $timeout = $parsed
+    }
+    $cleanup = $DefaultCleanupMilliseconds
+    $rawCleanup = [Environment]::GetEnvironmentVariable('COPILOT_EXTENSIONS_BOOTSTRAP_CAPTURE_CLEANUP_MS', 'Process')
+    if (-not [string]::IsNullOrWhiteSpace($rawCleanup)) {
+        $parsedCleanup = 0
+        if (-not [int]::TryParse($rawCleanup.Trim(), [Globalization.NumberStyles]::None,
+                [Globalization.CultureInfo]::InvariantCulture, [ref]$parsedCleanup) -or
+            $parsedCleanup -lt 250 -or $parsedCleanup -ge $timeout) {
+            throw "COPILOT_EXTENSIONS_BOOTSTRAP_CAPTURE_CLEANUP_MS must be an integer between 250 and $($timeout - 1)."
+        }
+        $cleanup = $parsedCleanup
+    } elseif ($explicitTimeout -and $cleanup -ge $timeout) {
+        $cleanup = [Math]::Max(250, [Math]::Min($DefaultCleanupMilliseconds, [int]($timeout / 10)))
+    }
+    return [pscustomobject]@{
+        TimeoutMilliseconds = $timeout
+        CleanupMilliseconds = $cleanup
+    }
+}
+
 function Get-UvBootstrapEnvironment {
     return @{
         UV_PYTHON = $null; UV_PYTHON_PREFERENCE = $null
@@ -138,7 +175,8 @@ function Resolve-UvBootstrapPython {
         [Parameter(Mandatory)][string]$RequestFile,
         [Parameter(Mandatory)][scriptblock]$InvokeCaptured,
         [ValidateSet('Inspect', 'Prepare')][string]$Operation = 'Inspect',
-        [switch]$IsolateSelection
+        [switch]$IsolateSelection,
+        [AllowEmptyString()][string]$UvPath
     )
 
     $callbackParameters = $InvokeCaptured.Ast.ParamBlock
@@ -165,16 +203,22 @@ function Resolve-UvBootstrapPython {
         throw 'Bootstrap Python request must declare one exact stable CPython version.'
     }
     $requirement = $requirement.TrimEnd([char]13, [char]10)
-    $commands = @(Get-Command uv -CommandType Application -ErrorAction SilentlyContinue)
-    if (-not $commands.Count) {
-        return [pscustomobject]@{
-            Status = 'unavailable'; Reason = 'uv-not-on-path'
-            Uv = $null; Python = $null; Requirement = $requirement
+    $explicitUv = $PSBoundParameters.ContainsKey('UvPath')
+    $uv = $UvPath
+    if (-not $explicitUv) {
+        $commands = @(Get-Command uv -CommandType Application -ErrorAction SilentlyContinue)
+        if (-not $commands.Count) {
+            return [pscustomobject]@{
+                Status = 'unavailable'; Reason = 'uv-not-on-path'
+                Uv = $null; Python = $null; Requirement = $requirement
+            }
         }
+        $uv = $commands[0].Source
     }
-    $uv = $commands[0].Source
-    if (-not [IO.Path]::IsPathRooted($uv) -or -not [IO.File]::Exists($uv) -or
+    if ($uv -match '[\r\n\x00]' -or -not [IO.Path]::IsPathRooted($uv) -or
+        -not [IO.File]::Exists($uv) -or
         $uv -match '[\\/]WindowsApps[\\/]') {
+        if ($explicitUv) { throw 'Bound UV must identify an existing absolute application, not an execution alias.' }
         throw 'PATH uv must identify an existing application, not an execution alias.'
     }
     # The caller retains its deadline, containment, cancellation and stream owner.

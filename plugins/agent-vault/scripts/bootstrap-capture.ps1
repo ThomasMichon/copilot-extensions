@@ -6,7 +6,8 @@ function Invoke-BootstrapOwnedCapture {
         [hashtable]$Environment,
         [string]$InputText = '',
         [ValidateRange(1, 7200000)][int]$TimeoutMilliseconds = 30000,
-        [ValidateRange(1, 2147483647)][int]$CleanupMilliseconds = 3000
+        [ValidateRange(1, 2147483647)][int]$CleanupMilliseconds = 3000,
+        [string]$WorkingDirectory = [System.Environment]::CurrentDirectory
     )
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
@@ -16,10 +17,49 @@ function Invoke-BootstrapOwnedCapture {
     if ($CleanupMilliseconds -ge $TimeoutMilliseconds) {
         throw 'Bootstrap capture must reserve cleanup inside its timeout.'
     }
+    if (-not [IO.Path]::IsPathRooted($WorkingDirectory) -or
+        [IO.Path]::GetFullPath($WorkingDirectory) -cne $WorkingDirectory -or
+        -not [IO.Directory]::Exists($WorkingDirectory)) {
+        throw 'Bootstrap capture requires an existing absolute working directory.'
+    }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $fenceKey = 'CopilotExtensions.BootstrapCapture.Unconfirmed'
-    if ($null -ne [AppDomain]::CurrentDomain.GetData($fenceKey)) {
-        throw 'Bootstrap capture retains unconfirmed cleanup; replay is refused.'
+    $retained = [AppDomain]::CurrentDomain.GetData($fenceKey)
+    if ($null -ne $retained) {
+        $cleared = $false
+        if ($retained -is [hashtable] -and $retained.ContainsKey('Job') -and $retained.ContainsKey('Process')) {
+            $recheckMs = [Math]::Min(1000, $CleanupMilliseconds)
+            $jobCleared = $true
+            if ($null -ne $retained.Job -and -not $retained.Job.IsClosed) {
+                $jobCleared = $false
+                if ($null -ne $retained.Retirement) {
+                    try {
+                        [void]$retained.Retirement.Invoke(
+                            $null, @($retained.Job.DangerousGetHandle(), [int]$recheckMs)
+                        )
+                        $retained.Job.Dispose()
+                        $jobCleared = $true
+                    } catch { $jobCleared = $false }
+                }
+            }
+            $processCleared = $true
+            if ($null -ne $retained.Process) {
+                try {
+                    $processCleared = $retained.Process.HasExited -or
+                        $retained.Process.WaitForExit([int]$recheckMs)
+                } catch { $processCleared = $false }
+            }
+            if ($jobCleared -and $processCleared) {
+                if ($null -ne $retained.Process) {
+                    try { $retained.Process.Dispose() } catch { }
+                }
+                [AppDomain]::CurrentDomain.SetData($fenceKey, $null)
+                $cleared = $true
+            }
+        }
+        if (-not $cleared) {
+            throw 'Bootstrap capture retains unconfirmed cleanup; replay is refused. Start a fresh PowerShell process if the stalled helper does not exit.'
+        }
     }
     $workDeadline = $TimeoutMilliseconds - $CleanupMilliseconds
     $utf8 = New-Object Text.UTF8Encoding($false)
@@ -61,7 +101,7 @@ function Invoke-BootstrapOwnedCapture {
     }
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.FileName = $hostPath
-    $start.WorkingDirectory = [System.Environment]::CurrentDirectory
+    $start.WorkingDirectory = $WorkingDirectory
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.EnvironmentVariables['COMPLUS_NoGuiFromShim'] = '1'
@@ -193,7 +233,7 @@ function Invoke-BootstrapOwnedCapture {
                 } finally {
                     if ($retain) {
                         [AppDomain]::CurrentDomain.SetData(
-                            $fenceKey, @{Job = $job; Process = $process; Failure = $failure}
+                            $fenceKey, @{Job = $job; Process = $process; Retirement = $retirement; Failure = $failure}
                         )
                     } else { $process.Dispose() }
                 }

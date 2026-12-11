@@ -278,16 +278,19 @@ function Get-AdmittedRuntimePython([string]$Interpreter) {
         } else {
             . (Join-Path $supportRoot 'versioned_runtime_native.ps1')
         }
+        $admissionBudget = Get-UvRuntimeAdmissionBudget
         $capture = {
             param([string]$FilePath, [string[]]$ArgList, [hashtable]$Environment)
             if ($windowsCapture) {
                 return Invoke-BootstrapOwnedCapture -FilePath $FilePath -ArgList $ArgList `
-                    -Environment $Environment -TimeoutMilliseconds 10000 -CleanupMilliseconds 500
+                    -Environment $Environment -TimeoutMilliseconds $admissionBudget.TimeoutMilliseconds `
+                    -CleanupMilliseconds $admissionBudget.CleanupMilliseconds
             }
             $diagnostic = ''
             $output = Invoke-Hidden -FilePath $FilePath -ArgList $ArgList -Environment $Environment `
                 -InputText '' -ErrorOutput ([ref]$diagnostic) `
-                -TimeoutMilliseconds 10000 -CleanupMilliseconds 500
+                -TimeoutMilliseconds $admissionBudget.TimeoutMilliseconds `
+                -CleanupMilliseconds $admissionBudget.CleanupMilliseconds
             [pscustomobject]@{
                 ExitCode = $LASTEXITCODE; Stdout = [string]$output; Stderr = $diagnostic
             }

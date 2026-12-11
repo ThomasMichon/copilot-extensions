@@ -2299,10 +2299,12 @@ if (-not [IO.File]::Exists(`$preparedUv)) {
 }
 . (Join-Path `$root 'bin\bootstrap-capture.ps1')
 . (Join-Path `$root 'bin\bootstrap-uv.ps1')
+`$admissionBudget = Get-UvRuntimeAdmissionBudget
 `$invoke = {
     param([string]`$FilePath, [string[]]`$ArgList, [hashtable]`$Environment)
     Invoke-BootstrapOwnedCapture -FilePath `$FilePath -ArgList `$ArgList ``
-        -Environment `$Environment -TimeoutMilliseconds 10000 -CleanupMilliseconds 500
+        -Environment `$Environment -TimeoutMilliseconds `$admissionBudget.TimeoutMilliseconds ``
+        -CleanupMilliseconds `$admissionBudget.CleanupMilliseconds
 }
 `$selection = Resolve-UvRuntimePython -ExpectedPython `$launchPy -UvPath `$preparedUv -InvokeCaptured `$invoke
 if (`$selection.Status -cne 'selected') {

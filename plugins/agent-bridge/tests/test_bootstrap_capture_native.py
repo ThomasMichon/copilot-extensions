@@ -400,3 +400,116 @@ Start-Sleep -Seconds 30
         outer.close()
         for handle in handles:
             assert kernel.CloseHandle(handle)
+
+
+@pytest.mark.parametrize("shell", ["pwsh", "powershell"])
+def test_retained_fence_refuses_while_live_and_clears_after_exit(
+    tmp_path: Path, shell: str,
+) -> None:
+    host = shutil.which(shell)
+    if host is None:
+        pytest.skip(f"{shell} is unavailable")
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    for name in ("bootstrap-capture.ps1", "bootstrap-capture.exe"):
+        shutil.copyfile(REPO / "libs/installer-engine" / name, capture / name)
+    script = tmp_path / "fence-recheck.ps1"
+    script.write_text(
+        """
+$ErrorActionPreference='Stop'
+. $env:BOOTSTRAP_CAPTURE_SCRIPT
+$fenceKey='CopilotExtensions.BootstrapCapture.Unconfirmed'
+$helperStart=New-Object Diagnostics.ProcessStartInfo
+$helperStart.FileName=$env:BOOTSTRAP_TARGET
+$helperStart.Arguments='-NoLogo -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 30"'
+$helperStart.UseShellExecute=$false
+$helperStart.CreateNoWindow=$true
+$liveHelper=[Diagnostics.Process]::Start($helperStart)
+try {
+    [AppDomain]::CurrentDomain.SetData($fenceKey, @{Job=$null; Process=$liveHelper; Retirement=$null; Failure=$null})
+    $refusal=''
+    try {
+        $null=Invoke-BootstrapOwnedCapture -FilePath $env:BOOTSTRAP_TARGET `
+            -ArgList @('-NoLogo','-NoProfile','-NonInteractive','-Command',"[Console]::Write('ok')") `
+            -TimeoutMilliseconds 5000 -CleanupMilliseconds 250
+        throw 'Live retained fence unexpectedly permitted replay.'
+    } catch {
+        $refusal=$_.Exception.Message
+    }
+    $liveHelper.Kill()
+    [void]$liveHelper.WaitForExit(5000)
+    $recovered=Invoke-BootstrapOwnedCapture -FilePath $env:BOOTSTRAP_TARGET `
+        -ArgList @('-NoLogo','-NoProfile','-NonInteractive','-Command',"[Console]::Write('recovered')") `
+        -TimeoutMilliseconds 30000 -CleanupMilliseconds 3000
+    @{
+        refusal=$refusal
+        fence_after=($null -ne [AppDomain]::CurrentDomain.GetData($fenceKey))
+        exit_code=$recovered.ExitCode
+        stdout=$recovered.Stdout
+    } | ConvertTo-Json -Compress
+} finally {
+    if (-not $liveHelper.HasExited) { try { $liveHelper.Kill() } catch { } }
+    try { $liveHelper.Dispose() } catch { }
+}
+""",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env.update(
+        BOOTSTRAP_CAPTURE_SCRIPT=str(capture / "bootstrap-capture.ps1"),
+        BOOTSTRAP_TARGET=host,
+    )
+    result = subprocess.run(
+        [host, "-NoProfile", "-NonInteractive", "-File", str(script)],
+        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=30, **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    observed = json.loads(result.stdout)
+    assert "Bootstrap capture retains unconfirmed cleanup; replay is refused." in observed["refusal"]
+    assert "fresh PowerShell process" in observed["refusal"]
+    assert observed["fence_after"] is False
+    assert observed["exit_code"] == 0
+    assert observed["stdout"] == "recovered"
+
+
+@pytest.mark.parametrize("shell", ["pwsh", "powershell"])
+def test_runtime_admission_budget_defaults_and_env_overrides(
+    tmp_path: Path, shell: str,
+) -> None:
+    host = shutil.which(shell)
+    if host is None:
+        pytest.skip(f"{shell} is unavailable")
+    script = tmp_path / "budget.ps1"
+    script.write_text(
+        """
+$ErrorActionPreference='Stop'
+. $env:BOOTSTRAP_UV_SCRIPT
+[Environment]::SetEnvironmentVariable('COPILOT_EXTENSIONS_BOOTSTRAP_CAPTURE_TIMEOUT_MS', $null, 'Process')
+[Environment]::SetEnvironmentVariable('COPILOT_EXTENSIONS_BOOTSTRAP_CAPTURE_CLEANUP_MS', $null, 'Process')
+$defaults=Get-UvRuntimeAdmissionBudget
+[Environment]::SetEnvironmentVariable('COPILOT_EXTENSIONS_BOOTSTRAP_CAPTURE_TIMEOUT_MS', '45000', 'Process')
+[Environment]::SetEnvironmentVariable('COPILOT_EXTENSIONS_BOOTSTRAP_CAPTURE_CLEANUP_MS', '5000', 'Process')
+$custom=Get-UvRuntimeAdmissionBudget
+[Environment]::SetEnvironmentVariable('COPILOT_EXTENSIONS_BOOTSTRAP_CAPTURE_TIMEOUT_MS', '2500', 'Process')
+[Environment]::SetEnvironmentVariable('COPILOT_EXTENSIONS_BOOTSTRAP_CAPTURE_CLEANUP_MS', $null, 'Process')
+$clamped=Get-UvRuntimeAdmissionBudget
+[Environment]::SetEnvironmentVariable('COPILOT_EXTENSIONS_BOOTSTRAP_CAPTURE_TIMEOUT_MS', 'bad', 'Process')
+$badRejected=$false
+try { $null=Get-UvRuntimeAdmissionBudget } catch { $badRejected=$true }
+@{defaults=$defaults; custom=$custom; clamped=$clamped; bad_rejected=$badRejected} | ConvertTo-Json -Compress -Depth 4
+""",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["BOOTSTRAP_UV_SCRIPT"] = str(REPO / "libs/installer-engine/bootstrap-uv.ps1")
+    result = subprocess.run(
+        [host, "-NoProfile", "-NonInteractive", "-File", str(script)],
+        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=30, **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    observed = json.loads(result.stdout)
+    assert observed["defaults"] == {"TimeoutMilliseconds": 30000, "CleanupMilliseconds": 3000}
+    assert observed["custom"] == {"TimeoutMilliseconds": 45000, "CleanupMilliseconds": 5000}
+    assert observed["clamped"] == {"TimeoutMilliseconds": 2500, "CleanupMilliseconds": 250}
+    assert observed["bad_rejected"] is True
+
