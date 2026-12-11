@@ -205,3 +205,48 @@ def test_cleanup_clean_paired_text_output(
     assert "removed wt-1: pair removed" in out
     assert "skipped wt-2: held claims" in out
     assert "Paired cleanup: 1 removed, 0 already retired, 1 skipped." in out
+
+
+def test_cleanup_clean_paired_reports_post_removal_incomplete_as_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    tdir = tmp_path / "worktrees"
+    tdir.mkdir()
+    _seed_record(tdir, "wt-partial", started_at="2026-08-01T10:00:00")
+    _seed_record(tdir, "wt-good", started_at="2026-08-02T10:00:00")
+    monkeypatch.setattr("agent_worktrees.config.tracking_dir", lambda: tdir)
+
+    def _fake_reap_pair(wid: str, **kwargs: Any) -> dict[str, Any]:
+        if wid == "wt-partial":
+            return {
+                "ok": False,
+                "removed": True,
+                "already_retired": False,
+                "reason": "joint removal complete; record retirement remains retryable",
+                "warnings": ["record retirement retryable"],
+            }
+        return {"ok": True, "removed": True, "already_retired": False, "reason": "", "warnings": []}
+
+    monkeypatch.setattr(paired_cleanup, "reap_pair", _fake_reap_pair)
+
+    rc = cleanup_gc_cli.cmd_cleanup(_parse_cleanup("--clean", "--paired", "--json"))
+    assert rc == 1
+    payload = json.loads(capfd.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["removed_count"] == 1
+    assert payload["skipped_count"] == 0
+    assert payload["failed_count"] == 1
+    assert payload["failed"] == [{
+        "worktree_id": "wt-partial",
+        "removed": True,
+        "reason": "joint removal complete; record retirement remains retryable",
+        "warnings": ["record retirement retryable"],
+    }]
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc_text = cleanup_gc_cli.cmd_cleanup(_parse_cleanup("--clean", "--paired"))
+    assert rc_text == 1
+    text = buf.getvalue()
+    assert "failed wt-partial (checkouts removed; incomplete)" in text
+    assert "1 failed." in text

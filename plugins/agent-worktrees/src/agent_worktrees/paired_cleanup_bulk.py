@@ -85,6 +85,7 @@ def handle_paired_cleanup(args: argparse.Namespace, worktree_ids: list[str]) -> 
     removed: list[dict[str, Any]] = []
     already_retired: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
 
     for wid in candidates:
         outcome = paired_cleanup.reap_pair(
@@ -102,8 +103,18 @@ def handle_paired_cleanup(args: argparse.Namespace, worktree_ids: list[str]) -> 
                 "worktree_id": wid,
                 "reason": outcome.get("reason") or "pair already retired",
             })
-        else:
+        elif outcome.get("removed"):
             entry: dict[str, Any] = {
+                "worktree_id": wid,
+                "removed": True,
+                "reason": outcome.get("reason") or "checkouts removed; completion incomplete",
+            }
+            warnings = list(outcome.get("warnings") or [])
+            if warnings:
+                entry["warnings"] = warnings
+            failed.append(entry)
+        else:
+            entry = {
                 "worktree_id": wid,
                 "reason": outcome.get("reason") or "pair not admitted for joint cleanup",
             }
@@ -112,18 +123,21 @@ def handle_paired_cleanup(args: argparse.Namespace, worktree_ids: list[str]) -> 
                 entry["warnings"] = warnings
             skipped.append(entry)
 
-    # Project-wide --clean --paired expects busy/unfinalized pairs to be skipped;
-    # explicit multi-ID selection reports ok=False (exit 1) if any requested ID was skipped.
-    ok = True if clean_all else (len(skipped) == 0)
+    # Project-wide --clean --paired expects busy/unfinalized pairs to be skipped,
+    # but any post-removal incomplete failure fails the pass. Explicit multi-ID
+    # selection also fails if any requested ID was skipped.
+    ok = (len(failed) == 0) if clean_all else (len(failed) == 0 and len(skipped) == 0)
     result: dict[str, Any] = {
         "ok": ok,
         "mode": "bulk-paired",
         "removed": removed,
         "already_retired": already_retired,
         "skipped": skipped,
+        "failed": failed,
         "removed_count": len(removed),
         "already_retired_count": len(already_retired),
         "skipped_count": len(skipped),
+        "failed_count": len(failed),
     }
     if json_out:
         output._json_output(result)
@@ -138,8 +152,13 @@ def handle_paired_cleanup(args: argparse.Namespace, worktree_ids: list[str]) -> 
         print(f"  already retired {item['worktree_id']}: {item['reason']}")
     for item in skipped:
         print(f"  skipped {item['worktree_id']}: {item['reason']}")
-    print(
+    for item in failed:
+        print(f"  failed {item['worktree_id']} (checkouts removed; incomplete): {item['reason']}")
+    summary = (
         f"Paired cleanup: {len(removed)} removed, "
-        f"{len(already_retired)} already retired, {len(skipped)} skipped."
+        f"{len(already_retired)} already retired, {len(skipped)} skipped"
     )
+    if failed:
+        summary += f", {len(failed)} failed"
+    print(f"{summary}.")
     return 0 if ok else 1
