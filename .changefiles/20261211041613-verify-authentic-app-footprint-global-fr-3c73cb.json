@@ -1,0 +1,9 @@
+{
+  "comment": "Verify authentic app-footprint global front doors directly and bypass legacy command_binding wrapping during selector=new prepared-application updates",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

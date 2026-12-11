@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Callable, Mapping
@@ -122,6 +123,41 @@ def _selection_mismatch_detail(expected: Mapping[str, Any], actual: Mapping[str,
     if differing:
         parts.append("differing=" + ",".join(differing))
     return "; ".join(parts)
+
+
+_APP_CMD_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_APP_ENV_RE = re.compile(r"[A-Z][A-Z0-9_]*")
+_APP_DIR_RE = re.compile(r"\.[a-z0-9][a-z0-9-]*(?:/[a-z0-9][a-z0-9-]*)*")
+_MAX_GLOBAL_COMMAND_BYTES = 65536
+
+
+def _is_indirect(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return path.is_symlink() or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _require_ordinary_dir(directory: Path) -> None:
+    if ".." in directory.parts:
+        raise ValueError("Command ownership conflict: global command directory contains parent traversal")
+    for member in (directory, *directory.parents):
+        if _is_indirect(member):
+            raise ValueError(
+                f"Command ownership conflict: global command directory is linked: {member}"
+            )
+    if directory.exists() and not directory.is_dir():
+        raise ValueError(
+            f"Command ownership conflict: global command path is not a directory: {directory}"
+        )
+
+
+def _declared_global_filenames(commands: list[str]) -> tuple[str, ...]:
+    names: list[str] = []
+    for cmd in commands:
+        names.extend((cmd, f"{cmd}.sh", f"{cmd}.ps1", f"{cmd}.cmd"))
+    return tuple(dict.fromkeys(names))
 
 
 def plan_step(step: RuntimeUpdateStep, *, force: bool) -> RuntimeUpdateStep:
@@ -429,6 +465,63 @@ class PreparedApplication:
             mismatch = _selection_mismatch_detail(expected, actual)
             suffix = f" ({mismatch})" if mismatch else ""
             raise ValueError(f"Prepared application validator returned a different selection{suffix}")
+
+    def verify_global_commands(
+        self, root: Path, environment: Mapping[str, str], *, home: Path | None = None,
+    ) -> None:
+        """Validate ``~/.local/bin`` ancestry and bounded ordinary targets in the declared scope.
+
+        Per ``visions/installer/README.md#authoritative-runtime-replacement``, explicit
+        app-footprint updates replace bounded ordinary launchers within the application's
+        declared ``commands`` scope without depending on incumbent launcher provenance,
+        while refusing symlinked/reparse parents or non-ordinary/oversized files and
+        leaving unrelated commands and user state untouched.
+        """
+        from . import reconcile
+
+        declaration = json.loads(self.declaration)
+        commands = declaration.get("commands")
+        root_env = declaration.get("root_environment")
+        default_dir = declaration.get("default_directory")
+        if (
+            not isinstance(commands, list) or not commands or len(commands) > 64
+            or any(not isinstance(cmd, str) or not _APP_CMD_RE.fullmatch(cmd) for cmd in commands)
+            or not isinstance(root_env, str) or not _APP_ENV_RE.fullmatch(root_env)
+            or not isinstance(default_dir, str) or not _APP_DIR_RE.fullmatch(default_dir)
+        ):
+            raise ValueError("Prepared application declaration lacks valid global command metadata")
+        filenames = _declared_global_filenames(commands)
+        primary_home = home if home is not None else reconcile._home()
+        homes: list[Path] = [primary_home]
+        raw_env_home = (
+            environment.get("USERPROFILE") or environment.get("HOME")
+            if os.name == "nt"
+            else environment.get("HOME")
+        )
+        if raw_env_home:
+            env_home = Path(raw_env_home)
+            if env_home.is_absolute() and not any(reconcile._same_path(env_home, h) for h in homes):
+                homes.append(env_home)
+        for candidate_home in homes:
+            directory = candidate_home / ".local" / "bin"
+            # Always validate ancestry even when ``bin`` does not exist yet so a linked
+            # ``~/.local`` parent cannot redirect first-time publication.
+            _require_ordinary_dir(directory)
+            if not os.path.lexists(directory):
+                continue
+            for filename in filenames:
+                path = directory / filename
+                if not os.path.lexists(path):
+                    continue
+                if _is_indirect(path):
+                    raise ValueError(
+                        f"Command ownership conflict: global command is linked: {path}"
+                    )
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_GLOBAL_COMMAND_BYTES:
+                    raise ValueError(
+                        f"Command ownership conflict: global command is not a bounded regular file: {path}"
+                    )
 
     def argv(self, root: Path, *, repair: bool) -> tuple[str, ...]:
         uv = shutil.which("uv")
