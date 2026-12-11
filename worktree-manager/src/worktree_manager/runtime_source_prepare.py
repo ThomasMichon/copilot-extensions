@@ -23,7 +23,7 @@ from .runtime_application_inputs import prepare_application_inputs as prepare_ap
 
 
 def _ensure_private_parent(directory: Path) -> None:
-    """Create missing private parent directories before invoking the preparer."""
+    """Validate existing ancestors and create missing private parent directories."""
     if ".." in directory.parts:
         raise ValueError("Preparation output parent must not contain parent traversal")
     missing: list[Path] = []
@@ -33,12 +33,33 @@ def _ensure_private_parent(directory: Path) -> None:
         if current.parent == current:
             break
         current = current.parent
-    if current.is_symlink() or not current.is_dir():
-        raise ValueError(f"Preparation output ancestor is not an ordinary directory: {current}")
     from agent_procutil import _daemon_instance_owner as owner
+    from agent_procutil import python_cache_permissions as permissions
 
+    permissions.check(current, ancestor=True)
+    permissions.check_ancestors(current)
     for path in reversed(missing):
         owner.mkdir_private(path, exist_ok=True)
+
+
+def _safe_error_line(raw: object) -> str:
+    """Return a single credential-safe stderr diagnostic line, never stdout or URLs."""
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", errors="replace")
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        return ""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    line = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://\S+", "<url>", lines[-1])
+    line = re.sub(
+        r"(?i)(authorization|bearer|token|password|passwd|secret|apikey|api_key)\s*[:=]\s*\S+",
+        r"\1=<redacted>",
+        line,
+    )
+    return line[:240]
 
 
 def _windows_safe_cwd(
@@ -329,15 +350,11 @@ def prepare_applications(
             procutil=agent_procutil, construction_fd=None,
         )
     except subprocess.CalledProcessError as error:
-        raw_detail: object = error.stderr or error.stdout or ""
-        if isinstance(raw_detail, bytes):
-            detail = raw_detail.decode("utf-8", errors="replace").strip()
-        elif isinstance(raw_detail, str):
-            detail = raw_detail.strip()
-        else:
-            detail = ""
-        suffix = f": {detail[-4096:]}" if detail else ""
-        raise ValueError(f"Complete-application preparation failed: {error}{suffix}") from error
+        detail = _safe_error_line(error.stderr)
+        suffix = f" ({detail})" if detail else ""
+        raise ValueError(
+            f"Complete-application preparation failed: preparer exited {error.returncode}{suffix}"
+        ) from error
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         raise ValueError(f"Complete-application preparation failed: {error}") from error
     if (

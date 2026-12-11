@@ -798,7 +798,7 @@ def test_e20_apply_writes_suite_footprint_receipt_for_registered_suite_and_rollb
 
 
 def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_registry(
-    home: Path, tmp_path: Path,
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """E20 review edges: repo_name default, ambiguity, bare-anchor warning, post-apply edit, empty registry."""
     import json
@@ -864,18 +864,75 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
     )
     assert bare_rec is not None and "materialized worktree" in str(bare_rec.get("compatibilityWarning", ""))
 
-    # 5. Migrated config-only registry (no registered projects yet) lets first_registration complete
-    #    without losing copied config.yaml.
+    # 5. Migrated config-only registry (no registered projects yet, or empty projects: {})
+    #    preserves copied config.yaml and existing repos.yaml entries on first_registration,
+    #    and recovers cleanly if publication is interrupted after repos.yaml.
     empty_suite = tmp_path / "empty-suite"
     empty_reg = empty_suite / "registry"
     write(empty_reg / "config.yaml", "machine: migrated-box\n")
+    write(empty_reg / "projects.yaml", "projects: {}\n")
+    write(empty_reg / "repos.yaml", "repos:\n  companion:\n    class: knowledge\n")
     checkout = tmp_path / "src" / "new-harness"
     checkout.mkdir(parents=True)
     subprocess.run(["git", "init", "--quiet", str(checkout)], check=True)
+    real_replace = os.replace
+    replace_calls = [0]
+
+    def fail_second_replace(src: object, dst: object) -> None:
+        replace_calls[0] += 1
+        if replace_calls[0] == 2:
+            raise OSError("simulated interruption after repos.yaml")
+        real_replace(src, dst)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("worktree_manager.bootstrap_harness.os.replace", fail_second_replace)
+    with pytest.raises(OSError, match="simulated interruption"):
+        bootstrap_harness.first_registration(empty_suite, tmp_path / "src", str(checkout))
+    assert not (empty_reg / "footprint.json").exists()
+    monkeypatch.setattr("worktree_manager.bootstrap_harness.os.replace", real_replace)
     registered = bootstrap_harness.first_registration(empty_suite, tmp_path / "src", str(checkout))
     assert registered.samefile(checkout)
     assert (empty_reg / "config.yaml").read_text(encoding="utf-8") == "machine: migrated-box\n"
+    assert "companion" in (empty_reg / "repos.yaml").read_text(encoding="utf-8")
     assert (empty_reg / "footprint.json").is_file()
+
+    # 6. Ambiguous multi-harness registry without footprint.json accepts an explicit --repo choice.
+    ambig_suite = tmp_path / "ambig-suite"
+    ambig_reg = ambig_suite / "registry"
+    subprocess.run(["git", "init", "--quiet", str(anchor_a)], check=True)
+    subprocess.run(["git", "init", "--quiet", str(anchor_b)], check=True)
+    write(ambig_reg / "projects.yaml", "projects:\n  alpha: {}\n  beta: {}\n")
+    write(
+        ambig_reg / "repos.yaml",
+        f"repos:\n"
+        f"  alpha:\n    {platform_key}: {json.dumps(str(anchor_a))}\n"
+        f"  beta:\n    {platform_key}: {json.dumps(str(anchor_b))}\n",
+    )
+    chosen = bootstrap_harness.first_registration(ambig_suite, tmp_path / "src", str(anchor_b))
+    assert chosen.samefile(anchor_b)
+    assert json.loads((ambig_reg / "footprint.json").read_text(encoding="utf-8"))["default_project"] == "beta"
+
+    # 7. Retry after a crashed pending record preserves a recovery-created receipt with a different digest.
+    retry_suite = tmp_path / "retry-suite"
+    retry_reg = retry_suite / "registry"
+    write(retry_reg / "projects.yaml", "projects:\n  alpha: {}\n")
+    write(retry_reg / "repos.yaml", f"repos:\n  alpha:\n    {platform_key}: {json.dumps(str(anchor_a))}\n")
+    recovery_receipt = {
+        "schema": "copilot-extensions.suite-footprint", "version": 1,
+        "root": str(retry_suite), "default_project": "alpha", "srcroot": str(tmp_path / "custom-src"),
+    }
+    write(retry_reg / "footprint.json", json.dumps(recovery_receipt) + "\n")
+    crashed_prior = {
+        "migrationId": "20261210T200002Z-crash001", "direction": "legacy-to-new", "state": "copying",
+        "suiteFootprintReceipt": {"state": "pending", "created": True, "sha256After": "0" * 64},
+    }
+    retry_journal: dict[str, object] = {"migrationId": "20261210T200003Z-retry001"}
+    res = receipts.ensure_suite_footprint_receipt(
+        home, retry_suite, states.migration_dir(home, "20261210T200003Z-retry001"),
+        retry_journal, persist=lambda: None,
+        prior_journals=[crashed_prior], folder_for=lambda mid: states.migration_dir(home, mid),
+    )
+    assert res is not None and res.get("preserved") is True
+    assert json.loads((retry_reg / "footprint.json").read_text(encoding="utf-8"))["srcroot"] == str(tmp_path / "custom-src")
 
 
 

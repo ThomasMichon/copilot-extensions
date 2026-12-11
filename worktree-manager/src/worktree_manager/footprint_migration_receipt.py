@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import hashlib
 import json
 import os
 from pathlib import Path
 from typing import Any
 
 from .footprint_migration_copy import (
-    first_indirect, move_aside, sha256, write_json_private, write_private,
+    first_indirect, json_bytes, move_aside, sha256, write_private,
 )
 
 SUITE_FOOTPRINT_RECEIPT = "footprint.json"
@@ -116,11 +117,27 @@ def _validated_paths(suite: Path, folder: Path) -> tuple[Path, Path]:
 def _reconcile_prior_unreverted(
     suite: Path, prior_journals: list[dict[str, Any]], folder_for: Callable[[str], Path],
 ) -> None:
-    """Undo a leftover receipt from an earlier failed forward apply before retrying."""
+    """Undo a leftover receipt from an earlier failed apply or failed rollback cleanup."""
+    by_id = {
+        str(item["migrationId"]): item
+        for item in prior_journals
+        if isinstance(item.get("migrationId"), str) and item.get("migrationId")
+    }
     for prior in reversed(prior_journals):
-        if prior.get("direction") != "legacy-to-new":
+        direction = prior.get("direction")
+        state = prior.get("state")
+        if direction == "new-to-legacy" and state == "rolled-back":
+            reverted_id = prior.get("revertsMigrationId")
+            if (
+                prior.get("suiteFootprintReceiptError")
+                and isinstance(reverted_id, str)
+                and reverted_id in by_id
+            ):
+                restore_suite_footprint_receipt(suite, folder_for(reverted_id), by_id[reverted_id])
+            break
+        if direction != "legacy-to-new":
             continue
-        if prior.get("state") in ("switched", "applied"):
+        if state in ("switched", "applied"):
             break
         mid = prior.get("migrationId")
         if isinstance(mid, str) and mid and isinstance(prior.get("suiteFootprintReceipt"), dict):
@@ -168,27 +185,30 @@ def ensure_suite_footprint_receipt(
         return record
     srcroot = _select_srcroot(home, config_doc, repos, default_project)
     had_prior = os.path.lexists(receipt_path)
-    # Persist undo intent before moving or writing so an interrupted copy can reconcile it.
-    record = {
-        "state": "pending",
-        "created": not had_prior,
-        "displaced": had_prior,
-        "defaultProject": default_project,
-        "srcroot": srcroot,
-    }
-    journal["suiteFootprintReceipt"] = record
-    persist()
-    if had_prior:
-        move_aside(receipt_path, displaced_path)
-    write_json_private(receipt_path, {
+    payload = json_bytes({
         "schema": SUITE_FOOTPRINT_SCHEMA,
         "version": 1,
         "root": str(suite),
         "default_project": default_project,
         "srcroot": srcroot,
     })
+    planned_digest = hashlib.sha256(payload).hexdigest()
+    # Persist undo intent and exact planned digest before moving or writing so
+    # retry after a crash never deletes or overwrites a recovery-created receipt.
+    record = {
+        "state": "pending",
+        "created": not had_prior,
+        "displaced": had_prior,
+        "defaultProject": default_project,
+        "srcroot": srcroot,
+        "sha256After": planned_digest,
+    }
+    journal["suiteFootprintReceipt"] = record
+    persist()
+    if had_prior:
+        move_aside(receipt_path, displaced_path)
+    write_private(receipt_path, payload)
     record["state"] = "written"
-    record["sha256After"] = sha256(receipt_path)
     from . import registered_suite
 
     try:

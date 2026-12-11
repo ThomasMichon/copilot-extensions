@@ -126,16 +126,8 @@ def first_registration(root: Path, srcroot: Path, repository: str) -> Path:
         checkout = srcroot / name
 
     existing = registry.exists() or registry.is_symlink()
-    unregistered_existing = (
-        existing
-        and not registry.is_symlink()
-        and registry.is_dir()
-        and not any(
-            (registry / item).exists() or (registry / item).is_symlink()
-            for item in ("footprint.json", "projects.yaml", "repos.yaml")
-        )
-    )
-    if existing and not unregistered_existing:
+    has_receipt = (registry / "footprint.json").exists() or (registry / "footprint.json").is_symlink()
+    if existing and has_receipt:
         default, anchors = registered_suite.registrations(root)
         if name != default or name not in anchors:
             raise ValueError("Existing registry requires an explicit registration update")
@@ -143,9 +135,13 @@ def first_registration(root: Path, srcroot: Path, repository: str) -> Path:
         if remote is None and not registered.samefile(checkout):
             raise ValueError("Existing harness name refers to another checkout")
         checkout = registered
+    elif existing:
+        runtime_source_repository._ordinary(registry)
+        if not registry.is_dir():
+            raise ValueError("Existing registry path must be a directory")
     if remote:
         acquire_checkout(srcroot, checkout, remote)
-    if not existing or unregistered_existing:
+    if not existing:
         root.mkdir(parents=True, exist_ok=True)
         entry = {harness_state._platform_key(): str(checkout)}
         if remote:
@@ -156,20 +152,58 @@ def first_registration(root: Path, srcroot: Path, repository: str) -> Path:
             ("footprint.json", {"schema": "copilot-extensions.suite-footprint", "version": 1,
                                 "root": str(root), "default_project": name, "srcroot": str(srcroot)}),
         )
-        if unregistered_existing:
-            runtime_source_repository._ordinary(registry)
-            with tempfile.TemporaryDirectory(dir=registry) as temporary:
-                for filename, document in documents:
-                    staged = Path(temporary) / filename
-                    staged.write_text(json.dumps(document) + "\n", encoding="utf-8")
-                    os.replace(staged, registry / filename)
+        with tempfile.TemporaryDirectory(dir=root) as temporary:
+            staging = Path(temporary) / "registry"
+            staging.mkdir()
+            for filename, document in documents:
+                (staging / filename).write_text(json.dumps(document) + "\n", encoding="utf-8")
+            staging.rename(registry)
+    elif not has_receipt:
+        # Complete first registration or select an explicit default in a migrated
+        # registry that lacks footprint.json, preserving existing copied state and
+        # writing footprint.json last so an interrupted run retries cleanly.
+        inputs = harness_state.ProfileInputRoots(registry, {})
+        existing_projects: dict[str, object] = {}
+        if (registry / "projects.yaml").exists() or (registry / "projects.yaml").is_symlink():
+            runtime_source_repository._ordinary(registry / "projects.yaml")
+            existing_projects = dict(harness_state.projects_registry(input_roots=inputs, strict=True)["projects"])
+        existing_repos: dict[str, object] = {}
+        if (registry / "repos.yaml").exists() or (registry / "repos.yaml").is_symlink():
+            runtime_source_repository._ordinary(registry / "repos.yaml")
+            existing_repos = dict(harness_state.repos_registry(input_roots=inputs, strict=True)["repos"])
+        receipt_doc: dict[str, object] = {
+            "schema": "copilot-extensions.suite-footprint", "version": 1,
+            "root": str(root), "default_project": name, "srcroot": str(srcroot),
+        }
+        to_write: list[tuple[str, dict[str, object]]] = []
+        if existing_projects:
+            if name not in existing_projects:
+                raise ValueError("Existing registry requires an explicit registration update")
+            selected = harness_state.project_anchor_selection(name, input_roots=inputs)
+            if not selected.anchor or not Path(selected.anchor).is_dir():
+                raise ValueError(f"Registered harness {name} has no available anchor")
+            if remote is None and not Path(selected.anchor).samefile(checkout):
+                raise ValueError("Existing harness name refers to another checkout")
+            to_write.append(("footprint.json", receipt_doc))
         else:
-            with tempfile.TemporaryDirectory(dir=root) as temporary:
-                staging = Path(temporary) / "registry"
-                staging.mkdir()
-                for filename, document in documents:
-                    (staging / filename).write_text(json.dumps(document) + "\n", encoding="utf-8")
-                staging.rename(registry)
+            existing_entry = existing_repos.get(name)
+            merged_entry: dict[str, object] = (
+                dict(existing_entry) if isinstance(existing_entry, dict) else {}
+            )
+            merged_entry[harness_state._platform_key()] = str(checkout)
+            if remote:
+                merged_entry["remote"] = remote
+            existing_repos[name] = merged_entry
+            to_write.extend([
+                ("repos.yaml", {"repos": existing_repos}),
+                ("projects.yaml", {"projects": {name: {}}}),
+                ("footprint.json", receipt_doc),
+            ])
+        with tempfile.TemporaryDirectory(dir=registry) as temporary:
+            for filename, document in to_write:
+                staged = Path(temporary) / filename
+                staged.write_text(json.dumps(document) + "\n", encoding="utf-8")
+                os.replace(staged, registry / filename)
     return registered_suite.registrations(root)[1][name]
 
 

@@ -240,16 +240,26 @@ def test_e21_prepare_applications_creates_missing_output_parent_and_surfaces_std
     assert snapshots == {"agent-worktrees": output / "profiles" / "agent-worktrees" / "snapshot"}
 
     def run_fail(command: list[str], **options: Any) -> SimpleNamespace:
-        raise subprocess.CalledProcessError(1, command, output="", stderr="diagnostic failure detail")
+        raise subprocess.CalledProcessError(
+            1, command,
+            output="unfiltered-stdout-secret",
+            stderr="line1\nFileNotFoundError: https://user:supersecret@feed.example/simple token=topsecret",
+        )
 
     monkeypatch.setattr(preparation, "_runtime_installer", lambda: SimpleNamespace(engine=SimpleNamespace(
         _select_uv_executable=lambda value: "selected-uv",
         _native_retained_path=lambda path: str(path), run_owned=run_fail,
     )))
-    with pytest.raises(ValueError, match="diagnostic failure detail"):
+    with pytest.raises(ValueError) as exc_info:
         preparation.prepare_applications(
             tool, resolved, ("agent-worktrees",), output.with_name("run-002"), deadline=deadline,
         )
+    message = str(exc_info.value)
+    assert "preparer exited 1" in message
+    assert "FileNotFoundError" in message
+    assert "supersecret" not in message
+    assert "topsecret" not in message
+    assert "unfiltered-stdout-secret" not in message
 
 
 @pytest.mark.parametrize("case", ["deadline", "names", "main", "assets", "uv", "extras"])
