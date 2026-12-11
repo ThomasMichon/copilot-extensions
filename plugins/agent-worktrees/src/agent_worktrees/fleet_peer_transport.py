@@ -82,6 +82,25 @@ class FleetTransportAdapter(Protocol):
         ...
 
 
+def _quote_powershell_arg(arg: str) -> str:
+    if arg and all(ch.isalnum() or ch in "-_./:\\" for ch in arg):
+        return arg
+    return "'" + arg.replace("'", "''") + "'"
+
+
+def _format_windows_command(parts: list[str], *, shell: str) -> str:
+    shell_norm = shell.strip().lower()
+    if shell_norm in {"cmd", "cmd.exe"}:
+        return subprocess.list2cmdline(parts)
+    if not parts:
+        return ""
+    quoted = [_quote_powershell_arg(part) for part in parts]
+    head = quoted[0]
+    if head.startswith("'") or head.startswith('"'):
+        return "& " + " ".join(quoted)
+    return " ".join(quoted)
+
+
 def peers_from_machines(
     machines: Mapping[str, MachineEntry],
     *,
@@ -91,9 +110,20 @@ def peers_from_machines(
     require_ready: bool = True,
 ) -> list[PeerSpec]:
     """Derive remote ``PeerSpec`` entries from a ``load_machines_yaml`` mapping."""
+    from . import config as cfg
+
     clean_project = validate_project(project)
-    local_machine_norm = local_machine.strip().lower()
     local_env_norm = local_env.strip().lower()
+    resolved_local: MachineEntry | None = None
+    try:
+        resolved_local = cfg.find_machine_entry(dict(machines), local_machine)
+    except ValueError:
+        resolved_local = None
+    local_machine_norm = (
+        resolved_local.key.strip().lower()
+        if resolved_local is not None
+        else local_machine.strip().lower()
+    )
     result: list[PeerSpec] = []
     seen: set[tuple[str, str]] = set()
     for key in sorted(machines):
@@ -132,13 +162,13 @@ def build_remote_follow_command(peer: PeerSpec) -> str:
 
     Omits ``--cache-only`` so the remote subscriber waits for a current resident
     publication instead of emitting a stale advisory snapshot as live. Applies
-    ``machine_transport.wrap_remote_command`` for POSIX targets while leaving
-    Windows targets unwrapped.
+    ``machine_transport.wrap_remote_command`` for POSIX targets and target-shell
+    quoting (PowerShell / cmd.exe) for Windows targets.
     """
-    if peer.remote_command:
-        raw = " ".join(shlex.quote(part) for part in peer.remote_command)
-    else:
-        parts = [
+    parts = (
+        list(peer.remote_command)
+        if peer.remote_command
+        else [
             "agent-worktrees",
             "--project",
             peer.project,
@@ -150,9 +180,10 @@ def build_remote_follow_command(peer: PeerSpec) -> str:
             "--classify",
             "--mux-details",
         ]
-        raw = " ".join(shlex.quote(part) for part in parts)
+    )
     if peer.platform == "windows":
-        return raw
+        return _format_windows_command(parts, shell=peer.shell or "pwsh")
+    raw = " ".join(shlex.quote(part) for part in parts)
     shell = peer.shell or default_shell_for_env_name(peer.platform, "")
     return wrap_remote_command(shell, raw)
 

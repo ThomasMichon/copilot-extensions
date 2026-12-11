@@ -82,6 +82,10 @@ class PeerSubscriptionManager:
         self._started = False
         self._next_incarnation = 0
         self._peers: dict[tuple[str, str], _PeerState] = {}
+        self._retiring: list[_PeerState] = []
+
+    def _prune_retiring_locked(self) -> None:
+        self._retiring = [st for st in self._retiring if st.thread is not None and st.thread.is_alive()]
 
     def _allocate_state(self, spec: PeerSpec) -> _PeerState:
         self._next_incarnation += 1
@@ -120,8 +124,9 @@ class PeerSubscriptionManager:
 
         with self._lifecycle_lock:
             to_stop: list[tuple[tuple[str, str], _PeerState, bool]] = []
-            to_start: list[tuple[tuple[str, str], _PeerState]] = []
+            pending_start: list[tuple[tuple[str, str], PeerSpec]] = []
             with self._lock:
+                self._prune_retiring_locked()
                 running = self._started and not self._global_stop.is_set()
                 for key in list(self._peers):
                     current = self._peers[key]
@@ -140,14 +145,15 @@ class PeerSubscriptionManager:
                         current.stop_event.set()
                 for key, spec in desired.items():
                     if key not in self._peers:
-                        st = self._allocate_state(spec)
-                        self._peers[key] = st
-                        if running:
-                            to_start.append((key, st))
+                        pending_start.append((key, spec))
 
             for (origin_env_id, project), st, replaced in to_stop:
                 if st.thread is not None:
                     st.thread.join(timeout=self._join_timeout_s)
+                    if st.thread.is_alive():
+                        with self._lock:
+                            st.state = "retiring"
+                            self._retiring.append(st)
                 if not replaced:
                     with self._write_lock:
                         with self._lock:
@@ -170,7 +176,22 @@ class PeerSubscriptionManager:
                             except (MirrorOwnershipSuperseded, FleetMirrorError):
                                 pass
 
-            for _key, st in to_start:
+            to_start: list[_PeerState] = []
+            with self._lock:
+                self._prune_retiring_locked()
+                running = self._started and not self._global_stop.is_set()
+                if running and (len(self._peers) + len(self._retiring) + len(pending_start) > MAX_PEERS):
+                    raise FleetMirrorError(
+                        "peer worker budget exceeded including retiring workers",
+                        code="capacity-exceeded",
+                    )
+                for key, spec in pending_start:
+                    st = self._allocate_state(spec)
+                    self._peers[key] = st
+                    if running:
+                        to_start.append(st)
+
+            for st in to_start:
                 self._launch_worker(st)
 
     def stop(self, *, timeout: float = 5.0) -> None:
@@ -182,13 +203,20 @@ class PeerSubscriptionManager:
                 items = list(self._peers.items())
                 for _key, st in items:
                     st.stop_event.set()
+                self._prune_retiring_locked()
+                retiring = list(self._retiring)
             deadline = time.monotonic() + max(0.1, float(timeout))
             for (origin_env_id, project), st in items:
                 if st.thread is not None:
                     remaining = max(0.0, deadline - time.monotonic())
                     st.thread.join(timeout=remaining)
+                    if st.thread.is_alive():
+                        with self._lock:
+                            st.state = "retiring"
+                            self._retiring.append(st)
                 with self._lock:
-                    st.state = "stopped"
+                    if st.state != "retiring":
+                        st.state = "stopped"
                 with self._write_lock:
                     try:
                         if self._store.cursor(origin_env_id, project) is not None:
@@ -200,17 +228,25 @@ class PeerSubscriptionManager:
                             )
                     except (MirrorOwnershipSuperseded, FleetMirrorError):
                         pass
+            for st in retiring:
+                if st.thread is not None:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    st.thread.join(timeout=remaining)
+            with self._lock:
+                self._prune_retiring_locked()
 
     def status(self) -> list[dict[str, Any]]:
-        """Return bounded diagnostics for every supervised peer."""
+        """Return bounded diagnostics for active and still-retiring peer workers."""
         with self._lock:
+            self._prune_retiring_locked()
             items = sorted(self._peers.items(), key=lambda kv: kv[0])
-            return [
+            result = [
                 {
                     "origin_env_id": st.spec.origin_env_id,
                     "project": st.spec.project,
                     "ssh_alias": st.spec.ssh_alias,
                     "state": st.state,
+                    "retiring": False,
                     "reconnects": st.reconnects,
                     "transactions_applied": st.transactions_applied,
                     "resyncs": st.resyncs,
@@ -219,6 +255,22 @@ class PeerSubscriptionManager:
                 }
                 for _, st in items
             ]
+            for st in self._retiring:
+                result.append(
+                    {
+                        "origin_env_id": st.spec.origin_env_id,
+                        "project": st.spec.project,
+                        "ssh_alias": st.spec.ssh_alias,
+                        "state": st.state,
+                        "retiring": True,
+                        "reconnects": st.reconnects,
+                        "transactions_applied": st.transactions_applied,
+                        "resyncs": st.resyncs,
+                        "last_error": st.last_error,
+                        "last_commit_at": st.last_commit_at,
+                    }
+                )
+            return result
 
     def _launch_worker(self, st: _PeerState) -> None:
         thread = threading.Thread(
@@ -336,6 +388,7 @@ class PeerSubscriptionManager:
             failure_reason: str | None = None
             committed_any = False
 
+            stream = None
             try:
                 stream = self._adapter.open_stream(
                     st.spec,
@@ -390,14 +443,21 @@ class PeerSubscriptionManager:
                         committed_any = True
                         consecutive_soft_retries = 0
                         backoff = self._initial_backoff_s
+                        avail_status, avail_reason = (
+                            _availability_status(tx_head.get("availability"))
+                            if "availability" in tx_head
+                            else ("current", None)
+                        )
+                        is_degraded = avail_status in {"stale", "degraded", "unavailable"}
                         with self._lock:
-                            st.state = "live"
+                            st.state = "stale" if is_degraded else "live"
                             st.transactions_applied += 1
-                            st.last_error = None
+                            st.last_error = (
+                                avail_reason or f"peer availability {avail_status}"
+                                if is_degraded
+                                else None
+                            )
                             st.last_commit_at = time.time()
-                        if "availability" in tx_head:
-                            if not self._apply_availability(st, tx_head.get("availability")):
-                                return
                 if tx_frames is not None and self._is_active_incarnation(st):
                     raise PeerTransportError("peer stream closed mid-transaction")
                 if not cutover_reconnect and self._is_active_incarnation(st):
@@ -415,6 +475,14 @@ class PeerSubscriptionManager:
                     st.resyncs += 1
             except (PeerTransportError, FleetMirrorError, OSError) as exc:
                 failure_reason = str(exc)
+            finally:
+                if stream is not None:
+                    close_fn = getattr(stream, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
 
             if self._is_stopped(st):
                 return

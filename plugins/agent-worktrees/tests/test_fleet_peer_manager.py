@@ -634,3 +634,134 @@ def test_ssh_stdout_close_without_process_exit_raises_transport_error() -> None:
         list(adapter.open_stream(peer, after_generation=None, after_revision=None, stop_event=threading.Event()))
     assert len(created) == 1 and created[0].terminated is True
 
+
+def test_stale_header_commits_atomically_without_intermediate_live_observation(tmp_path: Path) -> None:
+    observed_states: list[str] = []
+    store = FleetMirrorStore(tmp_path / "mirror.sqlite3", now=lambda: 100.0)
+
+    def _on_change(_seq: int) -> None:
+        cur = store.cursor("peer-stale:linux", "demo")
+        if cur is not None:
+            observed_states.append(str(cur["conn_state"]))
+
+    store.set_change_listener(_on_change)
+    pub = {
+        "contract_version": 1,
+        "availability": {"status": "stale", "reason": "git probe timed out"},
+        "projection": {"schema_version": 1, "generation": "g1", "revision": 1, "observed_at": 99.0},
+        "worktrees": [_sample_row("wt-1")],
+    }
+    store.apply_feed_transaction("peer-stale:linux", "demo", list(publication_frames(pub, previous=None)))
+    assert observed_states == ["stale"]
+
+
+def test_unchanged_connection_state_does_not_bump_mirror_seq(tmp_path: Path) -> None:
+    store = FleetMirrorStore(tmp_path / "mirror.sqlite3", now=lambda: 200.0)
+    seq1 = store.set_connection_state("peer-off:linux", "demo", "disconnected", error="connection refused")
+    seq2 = store.set_connection_state("peer-off:linux", "demo", "disconnected", error="connection refused")
+    assert seq1 == 1
+    assert seq2 == 1
+    assert store.current_seq() == 1
+    seq3 = store.set_connection_state("peer-off:linux", "demo", "disconnected", error="timeout")
+    assert seq3 == 2
+
+
+def test_stream_generator_closed_before_backoff_and_retiring_workers_tracked(tmp_path: Path) -> None:
+    store = FleetMirrorStore(tmp_path / "mirror.sqlite3")
+    closed_at: list[float] = []
+    attempt2_at: list[float] = []
+
+    def gen_attempt1(
+        _peer: PeerSpec, _gen: str | None, _rev: int | None, _stop: threading.Event
+    ) -> Iterator[dict[str, Any]]:
+        try:
+            yield {"type": "going-away", "reason": "restart"}
+            yield {"type": "heartbeat"}
+        finally:
+            closed_at.append(time.monotonic())
+
+    def gen_attempt2(
+        _peer: PeerSpec, _gen: str | None, _rev: int | None, stop_event: threading.Event
+    ) -> Iterator[dict[str, Any]]:
+        attempt2_at.append(time.monotonic())
+        stop_event.wait(timeout=3.0)
+        return iter(())
+
+    adapter = _ScriptedAdapter([gen_attempt1, gen_attempt2])
+    manager = PeerSubscriptionManager(store, adapter, initial_backoff_s=0.05, cutover_delay_s=0.06)
+    manager.start([PeerSpec(origin_env_id="peer-close:linux", project="demo", ssh_alias="peer-close")])
+    try:
+        _wait_until(lambda: len(attempt2_at) == 1)
+        assert len(closed_at) == 1
+        assert closed_at[0] < attempt2_at[0]
+    finally:
+        manager.stop()
+
+    # Retiring workers that outlive join_timeout_s stay visible in status().
+    stuck_entered = threading.Event()
+    release_stuck = threading.Event()
+
+    def stuck_attempt(
+        _peer: PeerSpec, _gen: str | None, _rev: int | None, _stop: threading.Event
+    ) -> Iterator[dict[str, Any]]:
+        stuck_entered.set()
+        release_stuck.wait(timeout=3.0)
+        return iter(())
+
+    mgr2 = PeerSubscriptionManager(store, _ScriptedAdapter([stuck_attempt]), join_timeout_s=0.05)
+    mgr2.start([PeerSpec(origin_env_id="peer-stuck:linux", project="demo", ssh_alias="peer-stuck")])
+    try:
+        assert stuck_entered.wait(timeout=3.0)
+        mgr2.reconcile_peers([])
+        statuses = mgr2.status()
+        assert any(s["origin_env_id"] == "peer-stuck:linux" and s["retiring"] is True for s in statuses)
+    finally:
+        release_stuck.set()
+        mgr2.stop()
+
+
+def test_local_machine_alias_resolution_and_windows_shell_quoting() -> None:
+    machines = {
+        "host-1": MachineEntry(
+            key="host-1",
+            display_name="Host One",
+            alias="workstation-alias",
+            copilot=True,
+            ssh_ready=True,
+            ssh_environments=[
+                SSHEnvironment(name="windows", alias="host-1", shell="pwsh"),
+                SSHEnvironment(name="wsl", alias="host-1-wsl", shell="bash"),
+            ],
+        ),
+    }
+    peers = peers_from_machines(
+        machines,
+        local_machine="workstation-alias",
+        local_env="windows",
+        project="demo",
+    )
+    assert [(p.origin_env_id, p.ssh_alias) for p in peers] == [("host-1:wsl", "host-1-wsl")]
+
+    pwsh_peer = PeerSpec(
+        origin_env_id="win-1:windows",
+        project="demo",
+        ssh_alias="win-1",
+        platform="windows",
+        shell="pwsh",
+        remote_command=(r"C:\Program Files\Agent Tool\agent-worktrees.exe", "--project", "demo", "list"),
+    )
+    pwsh_cmd = build_remote_follow_command(pwsh_peer)
+    assert pwsh_cmd.startswith("& 'C:\\Program Files\\Agent Tool\\agent-worktrees.exe' ")
+
+    cmd_peer = PeerSpec(
+        origin_env_id="win-2:windows",
+        project="demo",
+        ssh_alias="win-2",
+        platform="windows",
+        shell="cmd",
+        remote_command=(r"C:\Program Files\Agent Tool\agent-worktrees.exe", "--project", "demo", "list"),
+    )
+    cmd_str = build_remote_follow_command(cmd_peer)
+    assert cmd_str.startswith('"C:\\Program Files\\Agent Tool\\agent-worktrees.exe" ')
+
+
