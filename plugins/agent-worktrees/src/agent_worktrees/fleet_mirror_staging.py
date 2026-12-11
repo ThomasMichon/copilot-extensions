@@ -74,19 +74,32 @@ def stage_snapshot_begin(
                     cnt = conn.execute("SELECT COUNT(*) FROM fleet_mirror_stage").fetchone()
                     if cnt is not None and int(cnt[0]) >= MAX_STAGES:
                         raise FleetMirrorError("snapshot staging limit reached", code="capacity-exceeded")
+                peer = conn.execute(
+                    "SELECT origin_generation, origin_revision FROM fleet_mirror_peer "
+                    "WHERE origin_env_id = ? AND project = ?",
+                    (origin_env_id, project),
+                ).fetchone()
+                base_generation = "" if peer is None else str(peer[0])
+                base_revision = 0 if peer is None else int(peer[1])
                 conn.execute("DELETE FROM fleet_mirror_stage_row WHERE stage_id = ?", (stage_id,))
                 conn.execute(
                     "INSERT INTO fleet_mirror_stage "
                     "(stage_id, origin_env_id, project, origin_generation, origin_revision, "
-                    "observed_at, expected_count, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                    "observed_at, expected_count, base_generation, base_revision, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT(stage_id) DO UPDATE SET "
                     "origin_env_id = excluded.origin_env_id, project = excluded.project, "
                     "origin_generation = excluded.origin_generation, "
                     "origin_revision = excluded.origin_revision, "
                     "observed_at = excluded.observed_at, "
                     "expected_count = excluded.expected_count, "
+                    "base_generation = excluded.base_generation, "
+                    "base_revision = excluded.base_revision, "
                     "created_at = excluded.created_at",
-                    (stage_id, origin_env_id, project, generation, revision, observed_at, expected_count, now_ts),
+                    (
+                        stage_id, origin_env_id, project, generation, revision,
+                        observed_at, expected_count, base_generation, base_revision, now_ts,
+                    ),
                 )
                 conn.execute("COMMIT")
             except BaseException:
@@ -196,13 +209,18 @@ def stage_snapshot_commit(
                 store._assert_writer_authority(conn)
                 stage = conn.execute(
                     "SELECT origin_env_id, project, origin_generation, origin_revision, "
-                    "observed_at, expected_count FROM fleet_mirror_stage WHERE stage_id = ?",
+                    "observed_at, expected_count, base_generation, base_revision "
+                    "FROM fleet_mirror_stage WHERE stage_id = ?",
                     (stage_id,),
                 ).fetchone()
                 if stage is None:
-                    raise FleetMirrorError("unknown snapshot stage_id")
-                origin_env_id, project, generation, revision, observed_at, expected_count = (
-                    str(stage[0]), str(stage[1]), str(stage[2]), int(stage[3]), float(stage[4]), int(stage[5]),
+                    raise FleetMirrorError("unknown or invalidated snapshot stage_id", code="stale-snapshot")
+                (
+                    origin_env_id, project, generation, revision,
+                    observed_at, expected_count, base_generation, _base_revision,
+                ) = (
+                    str(stage[0]), str(stage[1]), str(stage[2]), int(stage[3]),
+                    float(stage[4]), int(stage[5]), str(stage[6]), int(stage[7]),
                 )
                 staged = conn.execute(
                     "SELECT worktree_id, payload FROM fleet_mirror_stage_row WHERE stage_id = ?",
@@ -212,8 +230,23 @@ def stage_snapshot_commit(
                     raise FleetMirrorError(
                         f"incomplete staged snapshot: expected {expected_count} rows, staged {len(staged)}"
                     )
+                cur_peer = conn.execute(
+                    "SELECT origin_generation FROM fleet_mirror_peer "
+                    "WHERE origin_env_id = ? AND project = ?",
+                    (origin_env_id, project),
+                ).fetchone()
+                if (
+                    cur_peer is not None
+                    and str(cur_peer[0]) != base_generation
+                    and str(cur_peer[0]) != generation
+                ):
+                    raise FleetMirrorError(
+                        f"staged snapshot superseded by intervening generation {cur_peer[0]!r}",
+                        code="stale-snapshot",
+                    )
                 reject_stale(conn, origin_env_id, project, generation, revision)
                 store._enforce_peer_capacity(conn, origin_env_id, project)
+                store._invalidate_peer_stages(conn, origin_env_id, project, keep_stage_id=stage_id)
                 conn.execute(
                     "DELETE FROM fleet_mirror_row WHERE origin_env_id = ? AND project = ?",
                     (origin_env_id, project),

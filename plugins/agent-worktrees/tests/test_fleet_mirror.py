@@ -620,3 +620,38 @@ def test_going_away_reports_last_delivered_sequence_not_undelivered_commits(tmp_
     assert closing_frame["type"] == "going-away"
     assert closing_frame["mirror_seq"] == 1
 
+
+def test_staged_snapshot_invalidated_by_intervening_newer_generation(tmp_path: Path) -> None:
+    store = FleetMirrorStore(tmp_path / "mirror.sqlite3", now=lambda: 9000.0)
+    store.stage_snapshot_begin(
+        "stage-old-gen",
+        "peer-a:linux",
+        "demo",
+        generation="gen-old",
+        revision=5,
+        observed_at=8990.0,
+        expected_count=1,
+    )
+    store.stage_snapshot_chunk("stage-old-gen", [_sample_row("wt-old", summary="old-gen")])
+
+    # Intervening snapshot from a newer generation replaces the peer roster before stage-old-gen commits.
+    store.apply_snapshot(
+        "peer-a:linux",
+        "demo",
+        generation="gen-new",
+        revision=1,
+        observed_at=8999.0,
+        rows=[_sample_row("wt-new", summary="new-gen")],
+    )
+
+    with pytest.raises(FleetMirrorError) as exc_info:
+        store.stage_snapshot_commit("stage-old-gen")
+    assert exc_info.value.code == "stale-snapshot"
+
+    cur = store.cursor("peer-a:linux", "demo")
+    assert cur is not None
+    assert cur["origin_generation"] == "gen-new"
+    assert cur["origin_revision"] == 1
+    assert [w["wt"]["id"] for w in store.read_fleet()["worktrees"]] == ["wt-new"]
+
+

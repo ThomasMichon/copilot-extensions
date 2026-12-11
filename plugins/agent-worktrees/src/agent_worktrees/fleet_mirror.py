@@ -76,6 +76,8 @@ CREATE TABLE IF NOT EXISTS fleet_mirror_stage (
     origin_revision INTEGER NOT NULL,
     observed_at REAL NOT NULL,
     expected_count INTEGER NOT NULL,
+    base_generation TEXT NOT NULL,
+    base_revision INTEGER NOT NULL,
     created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS fleet_mirror_stage_row (
@@ -356,6 +358,31 @@ class FleetMirrorStore:
                     "row_count": int(row[6]),
                 }
 
+    def _invalidate_peer_stages(
+        self,
+        conn: sqlite3.Connection,
+        origin_env_id: str,
+        project: str,
+        *,
+        keep_stage_id: str | None = None,
+    ) -> None:
+        if keep_stage_id is None:
+            rows = conn.execute(
+                "SELECT stage_id FROM fleet_mirror_stage WHERE origin_env_id = ? AND project = ?",
+                (origin_env_id, project),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT stage_id FROM fleet_mirror_stage "
+                "WHERE origin_env_id = ? AND project = ? AND stage_id != ?",
+                (origin_env_id, project, keep_stage_id),
+            ).fetchall()
+        stale_ids = [(str(r[0]),) for r in rows]
+        if not stale_ids:
+            return
+        conn.executemany("DELETE FROM fleet_mirror_stage_row WHERE stage_id = ?", stale_ids)
+        conn.executemany("DELETE FROM fleet_mirror_stage WHERE stage_id = ?", stale_ids)
+
     def _reject_stale_snapshot(
         self,
         conn: sqlite3.Connection,
@@ -415,6 +442,7 @@ class FleetMirrorStore:
                     self._assert_writer_authority(conn)
                     self._reject_stale_snapshot(conn, origin_env_id, project, generation, revision)
                     self._enforce_peer_capacity(conn, origin_env_id, project)
+                    self._invalidate_peer_stages(conn, origin_env_id, project)
                     conn.execute(
                         "DELETE FROM fleet_mirror_row WHERE origin_env_id = ? AND project = ?",
                         (origin_env_id, project),
