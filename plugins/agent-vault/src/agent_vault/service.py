@@ -431,6 +431,12 @@ class VaultService:
                 UnlockContext(kpdb=kpdb, vault_name=vault_name, reason=reason),
                 lambda candidate: self.cli.verify_password(kpdb, candidate),
             )
+            if provided is None:
+                from .unlock_broker import provide_configured_broker_unlock
+
+                provided = provide_configured_broker_unlock(
+                    lambda candidate: self.cli.verify_password(kpdb, candidate),
+                )
             if provided is not None:
                 pw, provider_name = provided
                 self.cli.set_password(kpdb, pw)

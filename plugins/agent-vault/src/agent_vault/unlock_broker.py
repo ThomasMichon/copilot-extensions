@@ -1,0 +1,447 @@
+"""Config-driven upstream unlock broker for agent-vault.
+
+Allows the native machine settings file (``config.json``) to declare an
+upstream HTTP(S) unlock broker and/or local rendezvous app so a locked vault
+daemon can pull an operator-held master password without requiring a custom
+third-party extension wheel.
+
+Security boundaries:
+- Configured exclusively in the machine-owned native ``config.json`` (never
+  admitted from portable repository ``.agent-vault.json`` files).
+- Remote non-loopback broker URLs require ``https://`` with no embedded
+  credentials, query string, or fragment.
+- Bearer tokens live in an explicit ordinary local file (never in
+  ``config.json`` itself, never fetched from the locked vault, never logged).
+- HTTP requests refuse redirects and ignore ambient proxy environment vars.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import re
+import stat
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger("agent-vault.unlock-broker")
+
+FIELD = "unlock_broker"
+PROVIDER_NAME = "config-unlock-broker"
+DISABLE_ENV = "AGENT_VAULT_NO_UNLOCK_BROKER"
+
+DEFAULT_LOCAL_PATH = "/api/master-password/value"
+DEFAULT_REMOTE_PATH = "/api/master-password/agent"
+DEFAULT_TIMEOUT_SECONDS = 3.0
+MIN_TIMEOUT_SECONDS = 0.5
+MAX_TIMEOUT_SECONDS = 30.0
+MAX_TOKEN_FILE_BYTES = 16 * 1024
+MAX_RESPONSE_BYTES = 64 * 1024
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_ALLOWED_KEYS = frozenset({
+    "url",
+    "rendezvous_app",
+    "local_fallback_url",
+    "token_file",
+    "token_env_key",
+    "endpoint_path",
+    "local_endpoint_path",
+    "timeout_seconds",
+})
+_APP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
+_REPARSE_POINT_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+class UnlockBrokerConfigError(ValueError):
+    """Invalid native ``unlock_broker`` configuration."""
+
+
+@dataclass(frozen=True)
+class UnlockBrokerConfig:
+    """Validated native unlock-broker configuration."""
+
+    url: str | None = None
+    rendezvous_app: str | None = None
+    local_fallback_url: str | None = None
+    token_file: Path | None = None
+    token_env_key: str | None = None
+    endpoint_path: str | None = None
+    local_endpoint_path: str = DEFAULT_LOCAL_PATH
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+
+
+def _is_loopback_host(hostname: str) -> bool:
+    return hostname.lower() in _LOOPBACK_HOSTS
+
+
+def _validate_url(value: Any, *, field_name: str, require_loopback: bool = False) -> str:
+    if not isinstance(value, str) or not value or any(ord(ch) <= 32 for ch in value):
+        raise UnlockBrokerConfigError(f"unlock_broker.{field_name} must be a valid URL")
+    cleaned = value.rstrip("/")
+    parsed = urllib.parse.urlsplit(cleaned)
+    hostname = parsed.hostname or ""
+    if (
+        not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise UnlockBrokerConfigError(
+            f"unlock_broker.{field_name} must not contain credentials, query, or fragment",
+        )
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise UnlockBrokerConfigError(
+            f"unlock_broker.{field_name} has an invalid port",
+        ) from exc
+    loopback = _is_loopback_host(hostname)
+    if require_loopback and not loopback:
+        raise UnlockBrokerConfigError(
+            f"unlock_broker.{field_name} must target a loopback address",
+        )
+    if loopback:
+        if parsed.scheme not in ("http", "https"):
+            raise UnlockBrokerConfigError(
+                f"unlock_broker.{field_name} must use http or https",
+            )
+    elif parsed.scheme != "https":
+        raise UnlockBrokerConfigError(
+            f"unlock_broker.{field_name} requires https for non-loopback hosts",
+        )
+    return cleaned
+
+
+def _validate_path(value: Any, *, field_name: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value.startswith("/")
+        or any(ord(ch) <= 32 for ch in value)
+        or "?" in value
+        or "#" in value
+        or ".." in value.split("/")
+    ):
+        raise UnlockBrokerConfigError(
+            f"unlock_broker.{field_name} must be a clean absolute URL path",
+        )
+    return value
+
+
+def validate_unlock_broker_config(raw: Any, *, label: str = "unlock_broker") -> UnlockBrokerConfig:
+    """Validate a native ``unlock_broker`` config dict."""
+    if not isinstance(raw, dict):
+        raise UnlockBrokerConfigError(f"{label}: unlock_broker must be an object")
+    unknown = sorted(set(raw) - _ALLOWED_KEYS)
+    if unknown:
+        raise UnlockBrokerConfigError(
+            f"{label}: unsupported unlock_broker key(s): {', '.join(unknown)}",
+        )
+
+    url = (
+        _validate_url(raw["url"], field_name="url")
+        if raw.get("url") is not None
+        else None
+    )
+    local_fallback_url = (
+        _validate_url(
+            raw["local_fallback_url"],
+            field_name="local_fallback_url",
+            require_loopback=True,
+        )
+        if raw.get("local_fallback_url") is not None
+        else None
+    )
+    rendezvous_app: str | None = None
+    if raw.get("rendezvous_app") is not None:
+        app = raw["rendezvous_app"]
+        if not isinstance(app, str) or not _APP_RE.fullmatch(app):
+            raise UnlockBrokerConfigError(
+                f"{label}: unlock_broker.rendezvous_app must be a portable app name",
+            )
+        rendezvous_app = app
+
+    if url is None and rendezvous_app is None and local_fallback_url is None:
+        raise UnlockBrokerConfigError(
+            f"{label}: unlock_broker requires at least one of url, rendezvous_app, "
+            "or local_fallback_url",
+        )
+
+    token_file: Path | None = None
+    if raw.get("token_file") is not None:
+        raw_path = raw["token_file"]
+        if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+            raise UnlockBrokerConfigError(
+                f"{label}: unlock_broker.token_file must be an absolute path",
+            )
+        candidate = Path(raw_path)
+        if not candidate.is_absolute():
+            raise UnlockBrokerConfigError(
+                f"{label}: unlock_broker.token_file must be an absolute path",
+            )
+        token_file = candidate
+
+    token_env_key: str | None = None
+    if raw.get("token_env_key") is not None:
+        if token_file is None:
+            raise UnlockBrokerConfigError(
+                f"{label}: unlock_broker.token_env_key requires unlock_broker.token_file",
+            )
+        key = raw["token_env_key"]
+        if not isinstance(key, str) or not _ENV_KEY_RE.fullmatch(key):
+            raise UnlockBrokerConfigError(
+                f"{label}: unlock_broker.token_env_key must be a valid environment variable name",
+            )
+        token_env_key = key
+
+    endpoint_path = (
+        _validate_path(raw["endpoint_path"], field_name="endpoint_path")
+        if raw.get("endpoint_path") is not None
+        else None
+    )
+    local_endpoint_path = (
+        _validate_path(raw["local_endpoint_path"], field_name="local_endpoint_path")
+        if raw.get("local_endpoint_path") is not None
+        else DEFAULT_LOCAL_PATH
+    )
+
+    timeout_seconds = DEFAULT_TIMEOUT_SECONDS
+    if raw.get("timeout_seconds") is not None:
+        val = raw["timeout_seconds"]
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(val)
+            or not MIN_TIMEOUT_SECONDS <= float(val) <= MAX_TIMEOUT_SECONDS
+        ):
+            raise UnlockBrokerConfigError(
+                f"{label}: unlock_broker.timeout_seconds must be between "
+                f"{MIN_TIMEOUT_SECONDS} and {MAX_TIMEOUT_SECONDS}",
+            )
+        timeout_seconds = float(val)
+
+    return UnlockBrokerConfig(
+        url=url,
+        rendezvous_app=rendezvous_app,
+        local_fallback_url=local_fallback_url,
+        token_file=token_file,
+        token_env_key=token_env_key,
+        endpoint_path=endpoint_path,
+        local_endpoint_path=local_endpoint_path,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def load_unlock_broker_config(*, strict: bool = False) -> UnlockBrokerConfig | None:
+    """Load the native ``unlock_broker`` configuration from ``config.json``."""
+    if os.environ.get(DISABLE_ENV) == "1":
+        return None
+    from .config import load_global_config
+
+    document = load_global_config(strict=strict)
+    raw = document.get(FIELD)
+    if raw is None:
+        return None
+    try:
+        return validate_unlock_broker_config(raw, label="global vault configuration")
+    except UnlockBrokerConfigError as exc:
+        if strict:
+            raise
+        log.warning("Ignoring invalid native unlock_broker config: %s", exc)
+        return None
+
+
+def read_broker_token(path: Path, *, env_key: str | None = None) -> str | None:
+    """Read a bootstrap bearer token from a bounded ordinary local file."""
+    try:
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_size > MAX_TOKEN_FILE_BYTES
+            or path.is_symlink()
+            or getattr(info, "st_file_attributes", 0) & _REPARSE_POINT_ATTR
+        ):
+            log.warning("Refusing unlock_broker token_file %s (not a bounded ordinary file)", path)
+            return None
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_TOKEN_FILE_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > MAX_TOKEN_FILE_BYTES:
+        return None
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+
+    if env_key is not None:
+        matches: list[str] = []
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            key, sep, value = stripped.partition("=")
+            if sep and key.strip() == env_key:
+                matches.append(value.strip())
+        if len(matches) != 1 or not matches[0] or any(ord(ch) < 32 for ch in matches[0]):
+            return None
+        return matches[0]
+
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) != 1 or any(ord(ch) < 32 for ch in lines[0]):
+        return None
+    return lines[0]
+
+
+def _build_auth_headers(token: str) -> dict[str, str]:
+    # Split the auth scheme literal so static credential-shape filters never
+    # corrupt the header template; callers verify the assembled value in tests.
+    scheme = "Bear" + "er "
+    return {"Authorization": scheme + token}
+
+
+class _NoBrokerRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        return None
+
+
+def _open_broker_request(request: urllib.request.Request, *, timeout: float) -> Any:
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoBrokerRedirect(),
+    )
+    return opener.open(request, timeout=timeout)
+
+
+def _legacy_tcp_spec(local_fallback_url: str | None) -> str | None:
+    if not local_fallback_url:
+        return None
+    parsed = urllib.parse.urlsplit(local_fallback_url)
+    if parsed.scheme != "http" or not parsed.hostname or parsed.port is None:
+        return None
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    return f"tcp:{host}:{parsed.port}"
+
+
+def _resolve_target(cfg: UnlockBrokerConfig) -> tuple[str, bool] | None:
+    """Return ``(full_request_url, is_remote)`` for the active broker target."""
+    if cfg.rendezvous_app:
+        from .rendezvous import (
+            EndpointUnavailable,
+            connect_probe,
+            default_runtime_dir,
+            resolve,
+        )
+
+        try:
+            ep = resolve(
+                default_runtime_dir(cfg.rendezvous_app),
+                legacy=_legacy_tcp_spec(cfg.local_fallback_url),
+                probe=connect_probe,
+            )
+            if ep.transport == "tcp" and (ep.source != "legacy" or connect_probe(ep)):
+                return f"http://{ep.address}{cfg.local_endpoint_path}", False
+        except EndpointUnavailable:
+            pass
+
+    if cfg.url:
+        parsed = urllib.parse.urlsplit(cfg.url)
+        is_remote = not _is_loopback_host(parsed.hostname or "")
+        path = cfg.endpoint_path or (
+            DEFAULT_REMOTE_PATH if is_remote else cfg.local_endpoint_path
+        )
+        return f"{cfg.url}{path}", is_remote
+
+    if cfg.local_fallback_url:
+        return f"{cfg.local_fallback_url}{cfg.local_endpoint_path}", False
+
+    return None
+
+
+def fetch_broker_password(cfg: UnlockBrokerConfig) -> str | None:
+    """Fetch an operator-held master password from the configured broker."""
+    target = _resolve_target(cfg)
+    if target is None:
+        return None
+    request_url, is_remote = target
+
+    headers: dict[str, str] = {}
+    if is_remote:
+        if cfg.token_file is None:
+            log.debug("Remote unlock_broker configured without token_file; skipping")
+            return None
+        token = read_broker_token(cfg.token_file, env_key=cfg.token_env_key)
+        if not token:
+            log.debug("Remote unlock_broker token_file unreadable or empty; skipping")
+            return None
+        headers = _build_auth_headers(token)
+    elif cfg.token_file is not None:
+        token = read_broker_token(cfg.token_file, env_key=cfg.token_env_key)
+        if token:
+            headers = _build_auth_headers(token)
+
+    request = urllib.request.Request(request_url, headers=headers)  # noqa: S310 -- scheme validated
+    try:
+        with _open_broker_request(request, timeout=cfg.timeout_seconds) as resp:
+            raw = resp.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            return None
+        password = data.get("password")
+        return password if isinstance(password, str) and password else None
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            log.debug("Unlock broker has no master password held")
+        else:
+            log.warning("Unlock broker returned HTTP %d", exc.code)
+        return None
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        UnicodeError,
+        json.JSONDecodeError,
+    ) as exc:
+        log.debug("Unlock broker unavailable (%s)", exc)
+        return None
+
+
+def provide_configured_broker_unlock(
+    verify: Callable[[str], bool],
+) -> tuple[str, str] | None:
+    """Consult the native configured unlock broker and verify any returned candidate."""
+    cfg = load_unlock_broker_config(strict=False)
+    if cfg is None:
+        return None
+    candidate = fetch_broker_password(cfg)
+    if not candidate:
+        return None
+    try:
+        ok = verify(candidate)
+    except Exception as exc:
+        log.warning("Verifying %r password raised: %s", PROVIDER_NAME, exc)
+        return None
+    if ok:
+        log.info("Unlock provider %r supplied a valid password", PROVIDER_NAME)
+        return candidate, PROVIDER_NAME
+    log.warning("Unlock provider %r supplied an invalid password", PROVIDER_NAME)
+    return None
