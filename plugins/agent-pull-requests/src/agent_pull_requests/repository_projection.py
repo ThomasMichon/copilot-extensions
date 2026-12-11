@@ -122,6 +122,31 @@ def _trim_bytes(state: dict[str, Any], now: int, first_new: int, version: int) -
         state["events"] = events[removed:]
 
 
+def _evict_departed_tombstone(
+    row: dict[str, Any], known: dict[int, dict[str, Any]] | None = None,
+) -> bool:
+    """Evict the oldest confirmed-terminal departed pull to bound retained summaries.
+
+    Active members and unresolved departures (missing facts or still-open facts)
+    are never evicted because the observer still needs to reconcile them.
+    """
+    candidates = [
+        (index, pull["departed_at"], pull["number"])
+        for index, pull in enumerate(row["pulls"])
+        if not pull["member"]
+        and pull["departed_at"] is not None
+        and isinstance(pull.get("facts"), dict)
+        and (pull["facts"].get("merged") is True or pull["facts"].get("pr_state") == "closed")
+    ]
+    if not candidates:
+        return False
+    index, _, number = min(candidates, key=lambda item: (item[1], item[2]))
+    row["pulls"].pop(index)
+    if known is not None:
+        known.pop(number, None)
+    return True
+
+
 def _new_repository(identity: RepositoryIdentity) -> dict[str, Any]:
     return {
         "identity": identity.document(), "pulls": [],
@@ -283,7 +308,10 @@ class RepositoryProjection:
         known = {pull["number"]: pull for pull in row["pulls"]}
         for number in scan["numbers"]:
             if number not in known:
-                if len(row["pulls"]) >= MAX_PULLS * 2:
+                if (
+                    len(row["pulls"]) >= MAX_PULLS * 2
+                    and not _evict_departed_tombstone(row, known)
+                ):
                     raise RepositoryBackpressure("retained repository summary capacity reached")
                 pull: dict[str, Any] = {"number": number, "member": True, "departed_at": None,
                                       "observed_at": None, "error": "", "facts": None}

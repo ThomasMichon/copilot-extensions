@@ -1,0 +1,171 @@
+"""Regression tests for bounded departed-tombstone eviction in RepositoryProjection."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import pytest
+
+from agent_pull_requests.repository_contract import (
+    MAX_PULLS,
+    RepositoryBackpressure,
+    RepositoryIdentity,
+)
+from agent_pull_requests.repository_projection import RepositoryProjection
+from agent_pull_requests.watch_contract import PRSnapshot
+from agent_pull_requests.watch_provider import decode_snapshot
+from agent_pull_requests.watch_replay_store import ReplayStore
+
+
+def _snapshot(
+    identity: RepositoryIdentity,
+    number: int,
+    *,
+    pr_state: str = "open",
+    merged: bool = False,
+) -> PRSnapshot:
+    return decode_snapshot(
+        {
+            "schema": "agent-worktrees.pr-snapshot",
+            "version": 1,
+            "provider": identity.provider,
+            "api_base": identity.endpoint,
+            "repo": identity.repo,
+            "pr": number,
+            "pr_state": pr_state,
+            "merged": merged,
+            "head_sha": f"{number:040x}",
+            "base_ref": "dev",
+            "base_sha": "b" * 40,
+            "mergeable": True,
+            "checks_state": "success",
+            "checks_complete": True,
+            "title": f"PR {number}",
+            "draft": False,
+            "reviews": [],
+            "reviews_complete": True,
+            "updated_at": "2026-12-11T08:00:00Z",
+        },
+        identity.repo,
+        number,
+    )
+
+
+def _setup(
+    tmp_path: Path,
+) -> tuple[ReplayStore, RepositoryIdentity, RepositoryProjection, list[int]]:
+    now = [int(time.time())]
+    store = ReplayStore(
+        tmp_path,
+        "ns-evict",
+        clock=lambda: float(now[0]),
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    identity = RepositoryIdentity(
+        "ns-evict", "github", "https://api.github.com", "reviewer-a", "owner/repo",
+    )
+    return store, identity, RepositoryProjection(store, (identity,)), now
+
+
+def test_evicts_oldest_confirmed_terminal_departed_pull_at_capacity(tmp_path: Path) -> None:
+    _store, identity, projection, now = _setup(tmp_path)
+    cap = MAX_PULLS * 2
+    # Fill capacity across two batches of 200 PRs where the first 200 depart and close.
+    batch1 = list(range(1, MAX_PULLS + 1))
+    snaps1: dict[tuple[str, str, int], PRSnapshot | None] = {
+        (identity.key, identity.repo, n): _snapshot(identity, n) for n in batch1
+    }
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": batch1, "pages": 1, "error": ""}},
+        snaps1,
+        expires_at=now[0] + 60,
+    )
+    # Mark batch1 departed (batch2 replaces them) and confirm terminal closed/merged facts.
+    now[0] += 10
+    batch2 = list(range(MAX_PULLS + 1, cap + 1))
+    snaps2: dict[tuple[str, str, int], PRSnapshot | None] = {
+        **{
+            (identity.key, identity.repo, n): _snapshot(
+                identity, n, pr_state="closed", merged=True,
+            )
+            for n in batch1
+        },
+        **{(identity.key, identity.repo, n): _snapshot(identity, n) for n in batch2},
+    }
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": batch2, "pages": 1, "error": ""}},
+        snaps2,
+        expires_at=now[0] + 60,
+    )
+    # Now at exact capacity (400). Admitting 3 new PRs evicts oldest departed tombstones 1, 2, 3.
+    now[0] += 10
+    new_numbers = [cap + 1, cap + 2, cap + 3]
+    snaps3: dict[tuple[str, str, int], PRSnapshot | None] = {
+        (identity.key, identity.repo, n): _snapshot(identity, n) for n in new_numbers
+    }
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "complete",
+                "numbers": [*batch2[3:], *new_numbers],
+                "pages": 1,
+                "error": "",
+            }
+        },
+        snaps3,
+        expires_at=now[0] + 60,
+    )
+    # Confirm new PRs are queryable and oldest tombstones (1, 2, 3) were evicted.
+    for n in new_numbers:
+        res = projection.query(identity.key, number=n, expires_at=now[0] + 60)
+        assert [p["number"] for p in res["pulls"]] == [n]
+    for evicted in (1, 2, 3):
+        res = projection.query(identity.key, number=evicted, expires_at=now[0] + 60)
+        assert res["pulls"] == []
+    # Departed tombstone 4 (newer tiebreak) is still retained.
+    res4 = projection.query(identity.key, number=4, expires_at=now[0] + 60)
+    assert [p["number"] for p in res4["pulls"]] == [4]
+
+
+def test_never_evicts_unresolved_departures_when_at_capacity(tmp_path: Path) -> None:
+    _store, identity, projection, now = _setup(tmp_path)
+    cap = MAX_PULLS * 2
+    batch1 = list(range(1, MAX_PULLS + 1))
+    snaps1: dict[tuple[str, str, int], PRSnapshot | None] = {
+        (identity.key, identity.repo, n): _snapshot(identity, n) for n in batch1
+    }
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": batch1, "pages": 1, "error": ""}},
+        snaps1,
+        expires_at=now[0] + 60,
+    )
+    # Depart batch1 WITHOUT confirming terminal facts (facts still pr_state="open").
+    now[0] += 10
+    batch2 = list(range(MAX_PULLS + 1, cap + 1))
+    snaps2: dict[tuple[str, str, int], PRSnapshot | None] = {
+        (identity.key, identity.repo, n): _snapshot(identity, n) for n in batch2
+    }
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": batch2, "pages": 1, "error": ""}},
+        snaps2,
+        expires_at=now[0] + 60,
+    )
+    # All 400 slots are either active or unresolved open departures -> must raise backpressure.
+    now[0] += 10
+    with pytest.raises(RepositoryBackpressure, match="retained repository summary capacity"):
+        projection.apply(
+            {
+                identity.key: {
+                    "outcome": "complete",
+                    "numbers": [*batch2[1:], cap + 1],
+                    "pages": 1,
+                    "error": "",
+                }
+            },
+            {},
+            expires_at=now[0] + 60,
+        )
