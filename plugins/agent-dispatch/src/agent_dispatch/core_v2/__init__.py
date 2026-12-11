@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .bridge_adapter import (
     BridgeAdapterError,
+    BridgeSessionNotFoundError,
     HttpKeyedBridgeClient,
     build_authorization_header,
     resolve_bridge_config_dir,
@@ -20,6 +21,7 @@ from .store import (
     HELD_STATUSES,
     TERMINAL_STATUSES,
     AttachmentV2,
+    CloseoutOutcome,
     CreateTaskOutcome,
     DedupConflictError,
     IdempotencyConflictError,
@@ -30,6 +32,7 @@ from .store import (
     TaskStatusV2,
     TaskStoreError,
     TaskStoreV2,
+    WakeOrUpdateOutcome,
 )
 from .supervisor import (
     BridgeSessionRef,
@@ -38,6 +41,7 @@ from .supervisor import (
     KeyedBridgeClient,
     SupervisorV2,
     WorkspaceAuthority,
+    park_dedup_key_for,
     session_dedup_key_for,
     stop_dedup_key_for,
 )
@@ -54,8 +58,10 @@ __all__ = [
     "TERMINAL_STATUSES",
     "AttachmentV2",
     "BridgeAdapterError",
+    "BridgeSessionNotFoundError",
     "BridgeSessionRef",
     "BridgeSessionStatus",
+    "CloseoutOutcome",
     "CreateTaskOutcome",
     "CycleReport",
     "DedupConflictError",
@@ -70,12 +76,14 @@ __all__ = [
     "TaskStatusV2",
     "TaskStoreError",
     "TaskStoreV2",
+    "WakeOrUpdateOutcome",
     "WorkspaceAdapterError",
     "WorkspaceAuthority",
     "WorktreesWorkspaceAuthority",
     "build_authorization_header",
     "core_v2_enabled_from_env",
     "create_supervisor_v2",
+    "park_dedup_key_for",
     "resolve_bridge_config_dir",
     "run_supervisor_v2_loop",
     "session_dedup_key_for",

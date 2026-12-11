@@ -1,0 +1,461 @@
+"""Task yield, suspension, and conclusion transitions for ``TaskStoreV2``."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, cast
+
+from .models import (
+    HELD_STATUSES,
+    TERMINAL_STATUSES,
+    IdempotencyConflictError,
+    LeaseOwnershipError,
+    TaskRecordV2,
+    TaskStatusV2,
+    TaskStoreError,
+    payload_hash,
+)
+
+if TYPE_CHECKING:
+    from .store import TaskStoreV2
+
+
+class _StoreLifecycleMixin:
+    """Task yield, suspend, submit, complete, and abandon transitions."""
+
+    def yield_task(
+        self,
+        task_id: str,
+        worker: str | None = None,
+        *,
+        note: str | None = None,
+        retry_after: float | None = None,
+        preserve_pending: bool = False,
+        now: float | None = None,
+    ) -> TaskRecordV2:
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        not_before = (ts + max(0.0, float(retry_after))) if retry_after is not None else 0.0
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                if task is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                if task.status not in HELD_STATUSES:
+                    raise TaskStoreError(
+                        f"Cannot yield task {task_id!r} from status {task.status.value!r}"
+                    )
+                if worker is not None and task.owner != worker:
+                    raise LeaseOwnershipError(
+                        f"Task {task_id!r} is owned by {task.owner!r}, not {worker!r}"
+                    )
+                if preserve_pending:
+                    store._conn.execute(
+                        "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
+                        "round_started_at = NULL, not_before = ?, updated_at = ? WHERE id = ?",
+                        (not_before, ts, task_id),
+                    )
+                else:
+                    active_att = store._conn.execute(
+                        "SELECT id, bridge_session_id, worktree_id FROM task_attachments "
+                        "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
+                        (task_id,),
+                    ).fetchone()
+                    if active_att is not None:
+                        att_sid = str(active_att["bridge_session_id"] or "")
+                        if att_sid:
+                            store._conn.execute(
+                                "INSERT OR IGNORE INTO v2_session_cleanups "
+                                "(dedup_key, task_id, bridge_session_id, repo, target, created_at) "
+                                "VALUES (?, ?, ?, ?, ?, ?)",
+                                (
+                                    f"yield-stop:{task_id}:{att_sid}",
+                                    task_id,
+                                    att_sid,
+                                    task.repo,
+                                    task.target,
+                                    ts,
+                                ),
+                            )
+                        if active_att["worktree_id"] is not None:
+                            store._conn.execute(
+                                "INSERT OR IGNORE INTO v2_workspace_cleanups "
+                                "(worktree_id, task_id, repo, target, created_at) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                (
+                                    str(active_att["worktree_id"]),
+                                    task_id,
+                                    task.repo,
+                                    task.target,
+                                    ts,
+                                ),
+                            )
+                        store._conn.execute(
+                            "UPDATE task_attachments SET detached_at = ?, detach_reason = ? "
+                            "WHERE id = ? AND detached_at IS NULL",
+                            (ts, "yielded", int(active_att["id"])),
+                        )
+                    else:
+                        if task.pending_worktree_id:
+                            store._conn.execute(
+                                "INSERT OR IGNORE INTO v2_workspace_cleanups "
+                                "(worktree_id, task_id, repo, target, created_at) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                (task.pending_worktree_id, task_id, task.repo, task.target, ts),
+                            )
+                        if task.pending_dedup_key:
+                            store._conn.execute(
+                                "INSERT OR IGNORE INTO v2_session_cleanups "
+                                "(dedup_key, task_id, bridge_session_id, repo, target, created_at) "
+                                "VALUES (?, ?, NULL, ?, ?, ?)",
+                                (task.pending_dedup_key, task_id, task.repo, task.target, ts),
+                            )
+                            if not task.pending_worktree_id:
+                                store._conn.execute(
+                                    "INSERT OR IGNORE INTO v2_workspace_key_cleanups "
+                                    "(dedup_key, task_id, repo, target, created_at) "
+                                    "VALUES (?, ?, ?, ?, ?)",
+                                    (task.pending_dedup_key, task_id, task.repo, task.target, ts),
+                                )
+                    store._conn.execute(
+                        "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
+                        "round_started_at = NULL, not_before = ?, pending_dedup_key = NULL, "
+                        "pending_worktree_id = NULL, pending_launch_attempted = 0, "
+                        "execution_key = NULL, updated_at = ? WHERE id = ?",
+                        (not_before, ts, task_id),
+                    )
+                store._audit(
+                    task_id,
+                    ts=ts,
+                    from_status=task.status.value,
+                    to_status=TaskStatusV2.QUEUED.value,
+                    worker=worker or task.owner,
+                    note=note or "yield",
+                )
+                updated = store._select_task(task_id)
+                store._conn.execute("COMMIT")
+                if updated is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                return updated
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
+    def suspend_task(
+        self,
+        task_id: str,
+        worker: str | None = None,
+        *,
+        reason: str | None = None,
+        expected_attempt: int | None = None,
+        expected_execution_key: str | None = None,
+        now: float | None = None,
+    ) -> TaskRecordV2:
+        """Suspend a held task, freeing its running slot while retaining its active attachment."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                if task is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                if task.status is TaskStatusV2.SUSPENDED:
+                    if expected_attempt is not None and task.attempt != expected_attempt:
+                        raise LeaseOwnershipError(
+                            f"Stale attempt {expected_attempt} for task {task_id!r} "
+                            f"(current {task.attempt})"
+                        )
+                    store._conn.execute("COMMIT")
+                    return task
+                if task.status not in HELD_STATUSES:
+                    raise TaskStoreError(
+                        f"Cannot suspend task {task_id!r} from status {task.status.value!r}"
+                    )
+                if worker is not None and task.owner != worker:
+                    raise LeaseOwnershipError(
+                        f"Task {task_id!r} is owned by {task.owner!r}, not {worker!r}"
+                    )
+                if expected_attempt is not None and task.attempt != expected_attempt:
+                    raise LeaseOwnershipError(
+                        f"Stale attempt {expected_attempt} for task {task_id!r} "
+                        f"(current {task.attempt})"
+                    )
+                if (
+                    expected_execution_key is not None
+                    and task.execution_key != expected_execution_key
+                ):
+                    raise LeaseOwnershipError(
+                        f"Stale execution key {expected_execution_key!r} for task {task_id!r} "
+                        f"(current {task.execution_key!r})"
+                    )
+                store._conn.execute(
+                    "UPDATE tasks SET status = 'suspended', owner = NULL, lease_until = NULL, "
+                    "round_started_at = NULL, suspended_at = ?, suspend_reason = ?, "
+                    "not_before = 0.0, pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                    "pending_launch_attempted = 0, updated_at = ? WHERE id = ?",
+                    (ts, reason, ts, task_id),
+                )
+                store._audit(
+                    task_id,
+                    ts=ts,
+                    from_status=task.status.value,
+                    to_status=TaskStatusV2.SUSPENDED.value,
+                    worker=worker or task.owner,
+                    note=reason or "suspend",
+                )
+                updated = store._select_task(task_id)
+                store._conn.execute("COMMIT")
+                if updated is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                return updated
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
+    def submit_task(
+        self,
+        task_id: str,
+        worker: str,
+        *,
+        result: Mapping[str, Any] | None = None,
+        note: str | None = None,
+        request_id: str | None = None,
+        expected_execution_key: str | None = None,
+        expected_attempt: int | None = None,
+        now: float | None = None,
+    ) -> TaskRecordV2:
+        """Transition a held task to ``submitted`` (releasing active dedup if unverified)."""
+        return self._conclude_task(
+            task_id,
+            target_status=TaskStatusV2.SUBMITTED,
+            worker=worker,
+            result=result,
+            note=note or "submit",
+            request_id=request_id,
+            expected_execution_key=expected_execution_key,
+            expected_attempt=expected_attempt,
+            now=now,
+        )
+
+    def complete_task(
+        self,
+        task_id: str,
+        *,
+        worker: str | None = None,
+        result: Mapping[str, Any] | None = None,
+        note: str | None = None,
+        request_id: str | None = None,
+        expected_execution_key: str | None = None,
+        expected_attempt: int | None = None,
+        now: float | None = None,
+    ) -> TaskRecordV2:
+        """Transition a held or submitted task to terminal ``completed`` (releasing dedup)."""
+        return self._conclude_task(
+            task_id,
+            target_status=TaskStatusV2.COMPLETED,
+            worker=worker,
+            result=result,
+            note=note or "complete",
+            request_id=request_id,
+            expected_execution_key=expected_execution_key,
+            expected_attempt=expected_attempt,
+            now=now,
+        )
+
+    def abandon_task(
+        self,
+        task_id: str,
+        *,
+        note: str | None = None,
+        request_id: str | None = None,
+        now: float | None = None,
+    ) -> TaskRecordV2:
+        """Transition a non-terminal task to terminal ``abandoned`` (releasing dedup)."""
+        return self._conclude_task(
+            task_id,
+            target_status=TaskStatusV2.ABANDONED,
+            worker=None,
+            result=None,
+            note=note or "abandon",
+            request_id=request_id,
+            expected_execution_key=None,
+            expected_attempt=None,
+            now=now,
+        )
+
+    def _conclude_task(
+        self,
+        task_id: str,
+        *,
+        target_status: TaskStatusV2,
+        worker: str | None,
+        result: Mapping[str, Any] | None,
+        note: str,
+        request_id: str | None,
+        expected_execution_key: str | None,
+        expected_attempt: int | None,
+        now: float | None,
+    ) -> TaskRecordV2:
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        scope = f"transition:{target_status.value}:{task_id}"
+        result_dict = dict(result) if result is not None else None
+        req_hash = payload_hash({
+            "task_id": task_id,
+            "target_status": target_status.value,
+            "worker": worker,
+            "result": result_dict,
+        })
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if request_id is not None:
+                    idem = store._conn.execute(
+                        "SELECT payload_hash, task_id FROM v2_request_idempotency "
+                        "WHERE scope = ? AND request_id = ?",
+                        (scope, request_id),
+                    ).fetchone()
+                    if idem is not None:
+                        if str(idem["payload_hash"]) != req_hash:
+                            raise IdempotencyConflictError(
+                                f"request_id {request_id!r} already used with a different payload"
+                            )
+                        existing = store._select_task(str(idem["task_id"]))
+                        store._conn.execute("COMMIT")
+                        if existing is None:
+                            raise KeyError(f"Task {task_id!r} not found")
+                        return existing
+
+                task = store._select_task(task_id)
+                if task is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                if target_status is TaskStatusV2.SUBMITTED:
+                    if task.status not in HELD_STATUSES:
+                        raise TaskStoreError(
+                            f"Cannot submit task {task_id!r} from status {task.status.value!r}"
+                        )
+                    if worker is not None and task.owner != worker:
+                        raise LeaseOwnershipError(
+                            f"Task {task_id!r} is owned by {task.owner!r}, not {worker!r}"
+                        )
+                    if (
+                        expected_execution_key is not None
+                        and task.execution_key != expected_execution_key
+                    ):
+                        raise LeaseOwnershipError(
+                            f"Stale execution key {expected_execution_key!r} for task {task_id!r} "
+                            f"(current {task.execution_key!r})"
+                        )
+                    if expected_attempt is not None and task.attempt != expected_attempt:
+                        raise LeaseOwnershipError(
+                            f"Stale attempt {expected_attempt} for task {task_id!r} "
+                            f"(current {task.attempt})"
+                        )
+                elif target_status is TaskStatusV2.COMPLETED:
+                    if task.status not in (
+                        TaskStatusV2.CLAIMED,
+                        TaskStatusV2.STARTED,
+                        TaskStatusV2.SUBMITTED,
+                    ):
+                        raise TaskStoreError(
+                            f"Cannot complete task {task_id!r} from status {task.status.value!r}"
+                        )
+                    if worker is not None and task.status in HELD_STATUSES and task.owner != worker:
+                        raise LeaseOwnershipError(
+                            f"Task {task_id!r} is owned by {task.owner!r}, not {worker!r}"
+                        )
+                    if (
+                        expected_execution_key is not None
+                        and task.execution_key != expected_execution_key
+                    ):
+                        raise LeaseOwnershipError(
+                            f"Stale execution key {expected_execution_key!r} for task {task_id!r} "
+                            f"(current {task.execution_key!r})"
+                        )
+                    if expected_attempt is not None and task.attempt != expected_attempt:
+                        raise LeaseOwnershipError(
+                            f"Stale attempt {expected_attempt} for task {task_id!r} "
+                            f"(current {task.attempt})"
+                        )
+                elif target_status is TaskStatusV2.ABANDONED:
+                    if task.status in TERMINAL_STATUSES:
+                        raise TaskStoreError(
+                            f"Cannot abandon task {task_id!r} in terminal status {task.status.value!r}"
+                        )
+
+                result_json = (
+                    json.dumps(result_dict, sort_keys=True, separators=(",", ":"))
+                    if result_dict is not None
+                    else (
+                        json.dumps(task.result, sort_keys=True, separators=(",", ":"))
+                        if task.result is not None
+                        else None
+                    )
+                )
+                awaiting_verification = (
+                    target_status is TaskStatusV2.SUBMITTED and task.require_verification
+                )
+                if task.pending_worktree_id and not awaiting_verification:
+                    store._conn.execute(
+                        "INSERT OR IGNORE INTO v2_workspace_cleanups "
+                        "(worktree_id, task_id, repo, target, created_at) VALUES (?, ?, ?, ?, ?)",
+                        (task.pending_worktree_id, task_id, task.repo, task.target, ts),
+                    )
+                if task.pending_dedup_key:
+                    has_active_att = store._conn.execute(
+                        "SELECT 1 FROM task_attachments "
+                        "WHERE task_id = ? AND detached_at IS NULL LIMIT 1",
+                        (task_id,),
+                    ).fetchone()
+                    if has_active_att is None:
+                        store._conn.execute(
+                            "INSERT OR IGNORE INTO v2_session_cleanups "
+                            "(dedup_key, task_id, bridge_session_id, repo, target, created_at) "
+                            "VALUES (?, ?, NULL, ?, ?, ?)",
+                            (task.pending_dedup_key, task_id, task.repo, task.target, ts),
+                        )
+                        if not task.pending_worktree_id and not awaiting_verification:
+                            store._conn.execute(
+                                "INSERT OR IGNORE INTO v2_workspace_key_cleanups "
+                                "(dedup_key, task_id, repo, target, created_at) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                (task.pending_dedup_key, task_id, task.repo, task.target, ts),
+                            )
+                next_pending_wt = task.pending_worktree_id if awaiting_verification else None
+                store._conn.execute(
+                    "UPDATE tasks SET status = ?, result = ?, lease_until = NULL, "
+                    "round_started_at = NULL, suspended_at = NULL, suspend_reason = NULL, "
+                    "not_before = 0.0, pending_dedup_key = NULL, pending_worktree_id = ?, "
+                    "pending_launch_attempted = 0, updated_at = ? WHERE id = ?",
+                    (target_status.value, result_json, next_pending_wt, ts, task_id),
+                )
+                store._audit(
+                    task_id,
+                    ts=ts,
+                    from_status=task.status.value,
+                    to_status=target_status.value,
+                    worker=worker or task.owner,
+                    note=note,
+                )
+                if request_id is not None:
+                    store._conn.execute(
+                        "INSERT INTO v2_request_idempotency "
+                        "(scope, request_id, payload_hash, task_id, response_json, created_at) "
+                        "VALUES (?, ?, ?, ?, '{}', ?)",
+                        (scope, request_id, req_hash, task_id, ts),
+                    )
+                updated = store._select_task(task_id)
+                store._conn.execute("COMMIT")
+                if updated is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                return updated
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise

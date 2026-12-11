@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, cast
 
 from .models import (
@@ -14,6 +15,7 @@ from .models import (
     TaskEventV2,
     TaskRecordV2,
     TaskStatusV2,
+    build_label_filter_sql,
 )
 
 if TYPE_CHECKING:
@@ -100,9 +102,11 @@ class _StoreAttachmentsMixin:
         owner: str,
         repo: str | None = None,
         target: str | None = None,
+        labels: Sequence[str] | None = None,
     ) -> int:
         """Exact SQL count of held tasks owned by ``owner`` plus unresolved queued launches in scope."""
         store = cast("TaskStoreV2", self)
+        label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
         with store._lock:
             row = store._conn.execute(
                 "SELECT COUNT(*) AS cnt FROM tasks "
@@ -111,8 +115,9 @@ class _StoreAttachmentsMixin:
                 "AND ("
                 "  (status IN ('claimed', 'started') AND owner = ?) "
                 "  OR (status = 'queued' AND pending_dedup_key IS NOT NULL AND pending_launch_attempted = 1)"
-                ")",
-                (repo, repo, target, target, owner),
+                ")"
+                f"{label_sql}",
+                (repo, repo, target, target, owner, *label_params),
             ).fetchone()
             return int(row["cnt"]) if row is not None else 0
 
@@ -398,10 +403,10 @@ class _StoreAttachmentsMixin:
                 )
                 if task.status is TaskStatusV2.CLAIMED:
                     store._conn.execute(
-                        "UPDATE tasks SET status = 'started', pending_dedup_key = NULL, "
-                        "pending_worktree_id = NULL, pending_launch_attempted = 0, "
-                        "updated_at = ? WHERE id = ?",
-                        (ts, task_id),
+                        "UPDATE tasks SET status = 'started', round_started_at = ?, "
+                        "pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                        "pending_launch_attempted = 0, updated_at = ? WHERE id = ?",
+                        (ts, ts, task_id),
                     )
                     store._audit(
                         task_id,
@@ -489,8 +494,12 @@ class _StoreAttachmentsMixin:
         *,
         repo: str | None = None,
         target: str | None = None,
+        labels: Sequence[str] | None = None,
     ) -> list[tuple[str, str, str | None]]:
         store = cast("TaskStoreV2", self)
+        label_sql, label_params = build_label_filter_sql(
+            labels, table_alias="t", require_task_row=True
+        )
         with store._lock:
             rows = store._conn.execute(
                 "SELECT wc.worktree_id, wc.task_id, COALESCE(wc.repo, t.repo) AS eff_repo "
@@ -499,8 +508,9 @@ class _StoreAttachmentsMixin:
                 "WHERE (? IS NULL OR COALESCE(wc.repo, t.repo) = ?) "
                 "AND (? IS NULL OR COALESCE(wc.target, t.target) IS NULL "
                 "     OR COALESCE(wc.target, t.target) = ?) "
+                f"{label_sql} "
                 "ORDER BY wc.created_at ASC",
-                (repo, repo, target, target),
+                (repo, repo, target, target, *label_params),
             ).fetchall()
             return [
                 (
@@ -516,8 +526,12 @@ class _StoreAttachmentsMixin:
         *,
         repo: str | None = None,
         target: str | None = None,
+        labels: Sequence[str] | None = None,
     ) -> list[tuple[str, str, str | None]]:
         store = cast("TaskStoreV2", self)
+        label_sql, label_params = build_label_filter_sql(
+            labels, table_alias="t", require_task_row=True
+        )
         with store._lock:
             rows = store._conn.execute(
                 "SELECT wc.dedup_key, wc.task_id, COALESCE(wc.repo, t.repo) AS eff_repo "
@@ -526,8 +540,9 @@ class _StoreAttachmentsMixin:
                 "WHERE (? IS NULL OR COALESCE(wc.repo, t.repo) = ?) "
                 "AND (? IS NULL OR COALESCE(wc.target, t.target) IS NULL "
                 "     OR COALESCE(wc.target, t.target) = ?) "
+                f"{label_sql} "
                 "ORDER BY wc.created_at ASC",
-                (repo, repo, target, target),
+                (repo, repo, target, target, *label_params),
             ).fetchall()
             return [
                 (
@@ -592,8 +607,12 @@ class _StoreAttachmentsMixin:
         *,
         repo: str | None = None,
         target: str | None = None,
+        labels: Sequence[str] | None = None,
     ) -> list[tuple[str, str, str | None]]:
         store = cast("TaskStoreV2", self)
+        label_sql, label_params = build_label_filter_sql(
+            labels, table_alias="t", require_task_row=True
+        )
         with store._lock:
             rows = store._conn.execute(
                 "SELECT sc.dedup_key, sc.task_id, sc.bridge_session_id "
@@ -602,8 +621,9 @@ class _StoreAttachmentsMixin:
                 "WHERE (? IS NULL OR COALESCE(sc.repo, t.repo) = ?) "
                 "AND (? IS NULL OR COALESCE(sc.target, t.target) IS NULL "
                 "     OR COALESCE(sc.target, t.target) = ?) "
+                f"{label_sql} "
                 "ORDER BY sc.created_at ASC",
-                (repo, repo, target, target),
+                (repo, repo, target, target, *label_params),
             ).fetchall()
             return [
                 (
@@ -782,8 +802,12 @@ class _StoreAttachmentsMixin:
         *,
         repo: str | None = None,
         target: str | None = None,
+        labels: Sequence[str] | None = None,
     ) -> list[AttachmentV2]:
         store = cast("TaskStoreV2", self)
+        label_sql, label_params = build_label_filter_sql(
+            labels, table_alias="t", require_task_row=True
+        )
         with store._lock:
             rows = store._conn.execute(
                 "SELECT a.id, a.task_id, a.bridge_session_id, a.worktree_id, a.attached_at, "
@@ -793,8 +817,9 @@ class _StoreAttachmentsMixin:
                 "WHERE a.detached_at IS NULL "
                 "AND (? IS NULL OR t.repo = ?) "
                 "AND (? IS NULL OR (t.id IS NOT NULL AND (t.target IS NULL OR t.target = ?))) "
+                f"{label_sql} "
                 "ORDER BY a.attached_at ASC, a.id ASC",
-                (repo, repo, target, target),
+                (repo, repo, target, target, *label_params),
             ).fetchall()
             return [self._row_to_attachment(r) for r in rows]
 

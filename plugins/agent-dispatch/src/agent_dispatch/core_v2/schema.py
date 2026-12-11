@@ -29,6 +29,14 @@ _REQUIRED_TASK_COLUMNS: tuple[tuple[str, str], ...] = (
     ("pending_worktree_id", "TEXT"),
     ("pending_launch_attempted", "INTEGER NOT NULL DEFAULT 0"),
     ("execution_key", "TEXT"),
+    ("title", "TEXT NOT NULL DEFAULT ''"),
+    ("labels", "TEXT NOT NULL DEFAULT '[]'"),
+    ("source", "TEXT"),
+    ("exclusive_key", "TEXT"),
+    ("evaluator_ref", "TEXT"),
+    ("suspended_at", "REAL"),
+    ("round_started_at", "REAL"),
+    ("suspend_reason", "TEXT"),
 )
 
 
@@ -80,7 +88,15 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 pending_dedup_key TEXT,
                 pending_worktree_id TEXT,
                 pending_launch_attempted INTEGER NOT NULL DEFAULT 0,
-                execution_key TEXT
+                execution_key TEXT,
+                title TEXT NOT NULL DEFAULT '',
+                labels TEXT NOT NULL DEFAULT '[]',
+                source TEXT,
+                exclusive_key TEXT,
+                evaluator_ref TEXT,
+                suspended_at REAL,
+                round_started_at REAL,
+                suspend_reason TEXT
             )
             """
         )
@@ -113,6 +129,10 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
             conn.execute(DESIRED_DEDUP_INDEX_SQL)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_repo ON tasks(repo)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_exclusive ON tasks(exclusive_key) "
+            "WHERE exclusive_key IS NOT NULL"
+        )
 
         conn.execute(
             """

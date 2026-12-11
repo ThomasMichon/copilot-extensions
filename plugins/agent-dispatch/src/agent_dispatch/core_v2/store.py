@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +29,7 @@ from .models import (
     HELD_STATUSES,
     TERMINAL_STATUSES,
     AttachmentV2,
+    CloseoutOutcome,
     CreateTaskOutcome,
     DedupConflictError,
     IdempotencyConflictError,
@@ -38,12 +39,18 @@ from .models import (
     TaskRecordV2,
     TaskStatusV2,
     TaskStoreError,
+    WakeOrUpdateOutcome,
+    build_label_filter_sql,
+    normalize_labels,
     parse_json_dict,
+    parse_json_str_tuple,
     parse_optional_json_dict,
     payload_hash,
 )
 from .schema import migrate_core_v2_schema
 from .store_attachments import _StoreAttachmentsMixin
+from .store_lifecycle import _StoreLifecycleMixin
+from .store_rounds import _StoreRoundsMixin
 
 __all__ = [
     "ACTIVE_DEDUP_STATUSES",
@@ -51,6 +58,7 @@ __all__ = [
     "HELD_STATUSES",
     "TERMINAL_STATUSES",
     "AttachmentV2",
+    "CloseoutOutcome",
     "CreateTaskOutcome",
     "DedupConflictError",
     "IdempotencyConflictError",
@@ -61,17 +69,19 @@ __all__ = [
     "TaskStatusV2",
     "TaskStoreError",
     "TaskStoreV2",
+    "WakeOrUpdateOutcome",
 ]
 
 
 _TASK_SELECT_COLS = (
     "id, repo, dedup_key, status, prompt, payload, result, target, "
     "owner, lease_until, require_verification, attempt, created_at, updated_at, "
-    "not_before, pending_dedup_key, pending_worktree_id, pending_launch_attempted, execution_key"
+    "not_before, pending_dedup_key, pending_worktree_id, pending_launch_attempted, execution_key, "
+    "title, labels, source, exclusive_key, evaluator_ref, suspended_at, round_started_at, suspend_reason"
 )
 
 
-class TaskStoreV2(_StoreAttachmentsMixin):
+class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixin):
     """Thread-safe SQLite store implementing ``agent-dispatch`` core_v2."""
 
     def __init__(self, db_path: Path | str) -> None:
@@ -158,6 +168,24 @@ class TaskStoreV2(_StoreAttachmentsMixin):
             execution_key=(
                 str(row["execution_key"]) if row["execution_key"] is not None else None
             ),
+            title=str(row["title"] or ""),
+            labels=parse_json_str_tuple(row["labels"]),
+            source=str(row["source"]) if row["source"] is not None else None,
+            exclusive_key=(
+                str(row["exclusive_key"]) if row["exclusive_key"] is not None else None
+            ),
+            evaluator_ref=(
+                str(row["evaluator_ref"]) if row["evaluator_ref"] is not None else None
+            ),
+            suspended_at=(
+                float(row["suspended_at"]) if row["suspended_at"] is not None else None
+            ),
+            round_started_at=(
+                float(row["round_started_at"]) if row["round_started_at"] is not None else None
+            ),
+            suspend_reason=(
+                str(row["suspend_reason"]) if row["suspend_reason"] is not None else None
+            ),
         )
 
     def _select_task(self, task_id: str) -> TaskRecordV2 | None:
@@ -199,6 +227,11 @@ class TaskStoreV2(_StoreAttachmentsMixin):
             )
         return self._row_to_task(rows[0]) if rows else None
 
+    def find_active_by_dedup_key(self, repo: str, dedup_key: str) -> TaskRecordV2 | None:
+        """Return the active dedup occupant for ``(repo, dedup_key)`` if one exists."""
+        with self._lock:
+            return self._find_active_dedup_occupant(repo, dedup_key)
+
     def create_task(
         self,
         *,
@@ -210,6 +243,11 @@ class TaskStoreV2(_StoreAttachmentsMixin):
         target: str | None = None,
         require_verification: bool = False,
         status: TaskStatusV2 = TaskStatusV2.QUEUED,
+        title: str = "",
+        labels: Sequence[str] | None = None,
+        source: str | None = None,
+        exclusive_key: str | None = None,
+        evaluator_ref: str | None = None,
         now: float | None = None,
     ) -> CreateTaskOutcome:
         """Create a task with distinct request-idempotency and active-work deduplication."""
@@ -219,6 +257,7 @@ class TaskStoreV2(_StoreAttachmentsMixin):
             raise ValueError(f"initial task status must be proposed or queued, got {status.value!r}")
         ts = time.time() if now is None else float(now)
         payload_dict = dict(payload or {})
+        norm_labels = normalize_labels(labels)
         req_hash = payload_hash({
             "repo": repo,
             "prompt": prompt,
@@ -227,6 +266,11 @@ class TaskStoreV2(_StoreAttachmentsMixin):
             "target": target,
             "require_verification": bool(require_verification),
             "status": status.value,
+            "title": title,
+            "labels": list(norm_labels),
+            "source": source,
+            "exclusive_key": exclusive_key,
+            "evaluator_ref": evaluator_ref,
         })
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -273,11 +317,13 @@ class TaskStoreV2(_StoreAttachmentsMixin):
 
                 task_id = uuid.uuid4().hex
                 payload_json = json.dumps(payload_dict, sort_keys=True, separators=(",", ":"))
+                labels_json = json.dumps(list(norm_labels), separators=(",", ":"))
                 self._conn.execute(
                     "INSERT INTO tasks ("
                     "  id, repo, dedup_key, status, prompt, payload, result, target, "
-                    "  owner, lease_until, require_verification, attempt, created_at, updated_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, 0, ?, ?)",
+                    "  owner, lease_until, require_verification, attempt, created_at, updated_at, "
+                    "  title, labels, source, exclusive_key, evaluator_ref"
+                    ") VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         task_id,
                         repo,
@@ -289,6 +335,11 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                         1 if require_verification else 0,
                         ts,
                         ts,
+                        title,
+                        labels_json,
+                        source,
+                        exclusive_key,
+                        evaluator_ref,
                     ),
                 )
                 self._audit(task_id, ts=ts, from_status=None, to_status=status.value, note="create")
@@ -335,9 +386,11 @@ class TaskStoreV2(_StoreAttachmentsMixin):
         repo: str | None = None,
         status: TaskStatusV2 | None = None,
         target: str | None = None,
+        labels: Sequence[str] | None = None,
         limit: int = 100,
     ) -> list[TaskRecordV2]:
         status_val = status.value if status is not None else None
+        label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
         with self._lock:
             rows = self._conn.execute(
                 f"SELECT {_TASK_SELECT_COLS} "  # noqa: S608
@@ -345,8 +398,9 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                 "WHERE (? IS NULL OR repo = ?) "
                 "AND (? IS NULL OR status = ?) "
                 "AND (? IS NULL OR target = ?) "
+                f"{label_sql} "
                 "ORDER BY created_at ASC, id ASC LIMIT ?",
-                (repo, repo, status_val, status_val, target, target, max(1, int(limit))),
+                (repo, repo, status_val, status_val, target, target, *label_params, max(1, int(limit))),
             ).fetchall()
             return [self._row_to_task(r) for r in rows]
 
@@ -356,11 +410,12 @@ class TaskStoreV2(_StoreAttachmentsMixin):
         *,
         repo: str | None = None,
         target: str | None = None,
+        labels: Sequence[str] | None = None,
         lease_seconds: float = 900.0,
         pending_only: bool = False,
         now: float | None = None,
     ) -> TaskRecordV2 | None:
-        """Atomically claim the oldest eligible queued task (honoring ``not_before``)."""
+        """Atomically claim the oldest eligible queued task (honoring ``not_before``, labels, exclusive_key)."""
         ts = time.time() if now is None else float(now)
         lease_until = ts + max(1.0, float(lease_seconds))
         pending_clause = (
@@ -368,6 +423,7 @@ class TaskStoreV2(_StoreAttachmentsMixin):
             if pending_only
             else ""
         )
+        label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -377,9 +433,16 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                     "AND (not_before IS NULL OR not_before <= ?) "
                     "AND (? IS NULL OR repo = ?) "
                     "AND (? IS NULL OR target IS NULL OR target = ?) "
+                    "AND (exclusive_key IS NULL OR NOT EXISTS ("
+                    "  SELECT 1 FROM tasks other "
+                    "  WHERE other.id != tasks.id "
+                    "    AND other.exclusive_key = tasks.exclusive_key "
+                    "    AND other.status IN ('claimed', 'started')"
+                    ")) "
                     f"{pending_clause}"
+                    f"{label_sql} "
                     "ORDER BY created_at ASC, id ASC LIMIT 1",
-                    (ts, repo, repo, target, target),
+                    (ts, repo, repo, target, target, *label_params),
                 ).fetchone()
                 if row is None:
                     self._conn.execute("COMMIT")
@@ -518,11 +581,13 @@ class TaskStoreV2(_StoreAttachmentsMixin):
         *,
         repo: str | None = None,
         target: str | None = None,
+        labels: Sequence[str] | None = None,
         exclude_attached: bool = False,
         now: float | None = None,
     ) -> list[str]:
         """Return expired ``claimed``/``started`` tasks in scope to ``queued`` atomically."""
         ts = time.time() if now is None else float(now)
+        label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -540,15 +605,16 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                     "AND lease_until IS NOT NULL AND lease_until <= ? "
                     "AND (? IS NULL OR repo = ?) "
                     "AND (? IS NULL OR target IS NULL OR target = ?) "
-                    f"{att_filter}",
-                    (ts, repo, repo, target, target),
+                    f"{att_filter}"
+                    f"{label_sql}",
+                    (ts, repo, repo, target, target, *label_params),
                 ).fetchall()
                 released: list[str] = []
                 for row in rows:
                     tid = str(row["id"])
                     self._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, "
-                        "lease_until = NULL, updated_at = ? WHERE id = ?",
+                        "lease_until = NULL, round_started_at = NULL, updated_at = ? WHERE id = ?",
                         (ts, tid),
                     )
                     self._audit(
@@ -593,8 +659,9 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                         f"Cannot start task {task_id!r} from status {task.status.value!r}"
                     )
                 self._conn.execute(
-                    "UPDATE tasks SET status = 'started', updated_at = ? WHERE id = ?",
-                    (ts, task_id),
+                    "UPDATE tasks SET status = 'started', round_started_at = ?, updated_at = ? "
+                    "WHERE id = ?",
+                    (ts, ts, task_id),
                 )
                 self._audit(
                     task_id,
@@ -604,369 +671,6 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                     worker=worker,
                     note="start",
                 )
-                updated = self._select_task(task_id)
-                self._conn.execute("COMMIT")
-                if updated is None:
-                    raise KeyError(f"Task {task_id!r} not found")
-                return updated
-            except BaseException:
-                if self._conn.in_transaction:
-                    self._conn.execute("ROLLBACK")
-                raise
-
-    def yield_task(
-        self,
-        task_id: str,
-        worker: str | None = None,
-        *,
-        note: str | None = None,
-        retry_after: float | None = None,
-        preserve_pending: bool = False,
-        now: float | None = None,
-    ) -> TaskRecordV2:
-        ts = time.time() if now is None else float(now)
-        not_before = (ts + max(0.0, float(retry_after))) if retry_after is not None else 0.0
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                task = self._select_task(task_id)
-                if task is None:
-                    raise KeyError(f"Task {task_id!r} not found")
-                if task.status not in HELD_STATUSES:
-                    raise TaskStoreError(
-                        f"Cannot yield task {task_id!r} from status {task.status.value!r}"
-                    )
-                if worker is not None and task.owner != worker:
-                    raise LeaseOwnershipError(
-                        f"Task {task_id!r} is owned by {task.owner!r}, not {worker!r}"
-                    )
-                if preserve_pending:
-                    self._conn.execute(
-                        "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                        "not_before = ?, updated_at = ? WHERE id = ?",
-                        (not_before, ts, task_id),
-                    )
-                else:
-                    # If an active attachment already exists for this yielded task, detach it
-                    # and record durable session + workspace cleanup obligations atomically so
-                    # the next dispatch attempt never leaks the prior worker or workspace.
-                    active_att = self._conn.execute(
-                        "SELECT id, bridge_session_id, worktree_id FROM task_attachments "
-                        "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
-                        (task_id,),
-                    ).fetchone()
-                    if active_att is not None:
-                        att_sid = str(active_att["bridge_session_id"] or "")
-                        if att_sid:
-                            self._conn.execute(
-                                "INSERT OR IGNORE INTO v2_session_cleanups "
-                                "(dedup_key, task_id, bridge_session_id, repo, target, created_at) "
-                                "VALUES (?, ?, ?, ?, ?, ?)",
-                                (
-                                    f"yield-stop:{task_id}:{att_sid}",
-                                    task_id,
-                                    att_sid,
-                                    task.repo,
-                                    task.target,
-                                    ts,
-                                ),
-                            )
-                        if active_att["worktree_id"] is not None:
-                            self._conn.execute(
-                                "INSERT OR IGNORE INTO v2_workspace_cleanups "
-                                "(worktree_id, task_id, repo, target, created_at) "
-                                "VALUES (?, ?, ?, ?, ?)",
-                                (
-                                    str(active_att["worktree_id"]),
-                                    task_id,
-                                    task.repo,
-                                    task.target,
-                                    ts,
-                                ),
-                            )
-                        self._conn.execute(
-                            "UPDATE task_attachments SET detached_at = ?, detach_reason = ? "
-                            "WHERE id = ? AND detached_at IS NULL",
-                            (ts, "yielded", int(active_att["id"])),
-                        )
-                    else:
-                        # Pre-binding yield: preserve cleanup obligations for any pending
-                        # workspace or potentially-created remote session before clearing them.
-                        if task.pending_worktree_id:
-                            self._conn.execute(
-                                "INSERT OR IGNORE INTO v2_workspace_cleanups "
-                                "(worktree_id, task_id, repo, target, created_at) "
-                                "VALUES (?, ?, ?, ?, ?)",
-                                (task.pending_worktree_id, task_id, task.repo, task.target, ts),
-                            )
-                        if task.pending_dedup_key:
-                            self._conn.execute(
-                                "INSERT OR IGNORE INTO v2_session_cleanups "
-                                "(dedup_key, task_id, bridge_session_id, repo, target, created_at) "
-                                "VALUES (?, ?, NULL, ?, ?, ?)",
-                                (task.pending_dedup_key, task_id, task.repo, task.target, ts),
-                            )
-                            if not task.pending_worktree_id:
-                                self._conn.execute(
-                                    "INSERT OR IGNORE INTO v2_workspace_key_cleanups "
-                                    "(dedup_key, task_id, repo, target, created_at) "
-                                    "VALUES (?, ?, ?, ?, ?)",
-                                    (task.pending_dedup_key, task_id, task.repo, task.target, ts),
-                                )
-                    self._conn.execute(
-                        "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                        "not_before = ?, pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                        "pending_launch_attempted = 0, execution_key = NULL, updated_at = ? WHERE id = ?",
-                        (not_before, ts, task_id),
-                    )
-                self._audit(
-                    task_id,
-                    ts=ts,
-                    from_status=task.status.value,
-                    to_status=TaskStatusV2.QUEUED.value,
-                    worker=worker or task.owner,
-                    note=note or "yield",
-                )
-                updated = self._select_task(task_id)
-                self._conn.execute("COMMIT")
-                if updated is None:
-                    raise KeyError(f"Task {task_id!r} not found")
-                return updated
-            except BaseException:
-                if self._conn.in_transaction:
-                    self._conn.execute("ROLLBACK")
-                raise
-
-    def submit_task(
-        self,
-        task_id: str,
-        worker: str,
-        *,
-        result: Mapping[str, Any] | None = None,
-        note: str | None = None,
-        request_id: str | None = None,
-        expected_execution_key: str | None = None,
-        expected_attempt: int | None = None,
-        now: float | None = None,
-    ) -> TaskRecordV2:
-        """Transition a held task to ``submitted`` (releasing active dedup if unverified)."""
-        return self._conclude_task(
-            task_id,
-            target_status=TaskStatusV2.SUBMITTED,
-            worker=worker,
-            result=result,
-            note=note or "submit",
-            request_id=request_id,
-            expected_execution_key=expected_execution_key,
-            expected_attempt=expected_attempt,
-            now=now,
-        )
-
-    def complete_task(
-        self,
-        task_id: str,
-        *,
-        worker: str | None = None,
-        result: Mapping[str, Any] | None = None,
-        note: str | None = None,
-        request_id: str | None = None,
-        expected_execution_key: str | None = None,
-        expected_attempt: int | None = None,
-        now: float | None = None,
-    ) -> TaskRecordV2:
-        """Transition a held or submitted task to terminal ``completed`` (releasing dedup)."""
-        return self._conclude_task(
-            task_id,
-            target_status=TaskStatusV2.COMPLETED,
-            worker=worker,
-            result=result,
-            note=note or "complete",
-            request_id=request_id,
-            expected_execution_key=expected_execution_key,
-            expected_attempt=expected_attempt,
-            now=now,
-        )
-
-    def abandon_task(
-        self,
-        task_id: str,
-        *,
-        note: str | None = None,
-        request_id: str | None = None,
-        now: float | None = None,
-    ) -> TaskRecordV2:
-        """Transition a non-terminal task to terminal ``abandoned`` (releasing dedup)."""
-        return self._conclude_task(
-            task_id,
-            target_status=TaskStatusV2.ABANDONED,
-            worker=None,
-            result=None,
-            note=note or "abandon",
-            request_id=request_id,
-            expected_execution_key=None,
-            expected_attempt=None,
-            now=now,
-        )
-
-    def _conclude_task(
-        self,
-        task_id: str,
-        *,
-        target_status: TaskStatusV2,
-        worker: str | None,
-        result: Mapping[str, Any] | None,
-        note: str,
-        request_id: str | None,
-        expected_execution_key: str | None,
-        expected_attempt: int | None,
-        now: float | None,
-    ) -> TaskRecordV2:
-        ts = time.time() if now is None else float(now)
-        scope = f"transition:{target_status.value}:{task_id}"
-        result_dict = dict(result) if result is not None else None
-        req_hash = payload_hash({
-            "task_id": task_id,
-            "target_status": target_status.value,
-            "worker": worker,
-            "result": result_dict,
-        })
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                if request_id is not None:
-                    idem = self._conn.execute(
-                        "SELECT payload_hash, task_id FROM v2_request_idempotency "
-                        "WHERE scope = ? AND request_id = ?",
-                        (scope, request_id),
-                    ).fetchone()
-                    if idem is not None:
-                        if str(idem["payload_hash"]) != req_hash:
-                            raise IdempotencyConflictError(
-                                f"request_id {request_id!r} already used with a different payload"
-                            )
-                        existing = self._select_task(str(idem["task_id"]))
-                        self._conn.execute("COMMIT")
-                        if existing is None:
-                            raise KeyError(f"Task {task_id!r} not found")
-                        return existing
-
-                task = self._select_task(task_id)
-                if task is None:
-                    raise KeyError(f"Task {task_id!r} not found")
-                if target_status is TaskStatusV2.SUBMITTED:
-                    if task.status not in HELD_STATUSES:
-                        raise TaskStoreError(
-                            f"Cannot submit task {task_id!r} from status {task.status.value!r}"
-                        )
-                    if worker is not None and task.owner != worker:
-                        raise LeaseOwnershipError(
-                            f"Task {task_id!r} is owned by {task.owner!r}, not {worker!r}"
-                        )
-                    if (
-                        expected_execution_key is not None
-                        and task.execution_key != expected_execution_key
-                    ):
-                        raise LeaseOwnershipError(
-                            f"Stale execution key {expected_execution_key!r} for task {task_id!r} "
-                            f"(current {task.execution_key!r})"
-                        )
-                    if expected_attempt is not None and task.attempt != expected_attempt:
-                        raise LeaseOwnershipError(
-                            f"Stale attempt {expected_attempt} for task {task_id!r} "
-                            f"(current {task.attempt})"
-                        )
-                elif target_status is TaskStatusV2.COMPLETED:
-                    if task.status not in (
-                        TaskStatusV2.CLAIMED,
-                        TaskStatusV2.STARTED,
-                        TaskStatusV2.SUBMITTED,
-                    ):
-                        raise TaskStoreError(
-                            f"Cannot complete task {task_id!r} from status {task.status.value!r}"
-                        )
-                    if worker is not None and task.status in HELD_STATUSES and task.owner != worker:
-                        raise LeaseOwnershipError(
-                            f"Task {task_id!r} is owned by {task.owner!r}, not {worker!r}"
-                        )
-                    if (
-                        expected_execution_key is not None
-                        and task.execution_key != expected_execution_key
-                    ):
-                        raise LeaseOwnershipError(
-                            f"Stale execution key {expected_execution_key!r} for task {task_id!r} "
-                            f"(current {task.execution_key!r})"
-                        )
-                    if expected_attempt is not None and task.attempt != expected_attempt:
-                        raise LeaseOwnershipError(
-                            f"Stale attempt {expected_attempt} for task {task_id!r} "
-                            f"(current {task.attempt})"
-                        )
-                elif target_status is TaskStatusV2.ABANDONED:
-                    if task.status in TERMINAL_STATUSES:
-                        raise TaskStoreError(
-                            f"Cannot abandon task {task_id!r} in terminal status {task.status.value!r}"
-                        )
-
-                result_json = (
-                    json.dumps(result_dict, sort_keys=True, separators=(",", ":"))
-                    if result_dict is not None
-                    else (
-                        json.dumps(task.result, sort_keys=True, separators=(",", ":"))
-                        if task.result is not None
-                        else None
-                    )
-                )
-                awaiting_verification = (
-                    target_status is TaskStatusV2.SUBMITTED and task.require_verification
-                )
-                if task.pending_worktree_id and not awaiting_verification:
-                    self._conn.execute(
-                        "INSERT OR IGNORE INTO v2_workspace_cleanups "
-                        "(worktree_id, task_id, repo, target, created_at) VALUES (?, ?, ?, ?, ?)",
-                        (task.pending_worktree_id, task_id, task.repo, task.target, ts),
-                    )
-                if task.pending_dedup_key:
-                    has_active_att = self._conn.execute(
-                        "SELECT 1 FROM task_attachments "
-                        "WHERE task_id = ? AND detached_at IS NULL LIMIT 1",
-                        (task_id,),
-                    ).fetchone()
-                    if has_active_att is None:
-                        self._conn.execute(
-                            "INSERT OR IGNORE INTO v2_session_cleanups "
-                            "(dedup_key, task_id, bridge_session_id, repo, target, created_at) "
-                            "VALUES (?, ?, NULL, ?, ?, ?)",
-                            (task.pending_dedup_key, task_id, task.repo, task.target, ts),
-                        )
-                        if not task.pending_worktree_id and not awaiting_verification:
-                            self._conn.execute(
-                                "INSERT OR IGNORE INTO v2_workspace_key_cleanups "
-                                "(dedup_key, task_id, repo, target, created_at) "
-                                "VALUES (?, ?, ?, ?, ?)",
-                                (task.pending_dedup_key, task_id, task.repo, task.target, ts),
-                            )
-                next_pending_wt = task.pending_worktree_id if awaiting_verification else None
-                self._conn.execute(
-                    "UPDATE tasks SET status = ?, result = ?, lease_until = NULL, "
-                    "not_before = 0.0, pending_dedup_key = NULL, pending_worktree_id = ?, "
-                    "pending_launch_attempted = 0, updated_at = ? WHERE id = ?",
-                    (target_status.value, result_json, next_pending_wt, ts, task_id),
-                )
-                self._audit(
-                    task_id,
-                    ts=ts,
-                    from_status=task.status.value,
-                    to_status=target_status.value,
-                    worker=worker or task.owner,
-                    note=note,
-                )
-                if request_id is not None:
-                    self._conn.execute(
-                        "INSERT INTO v2_request_idempotency "
-                        "(scope, request_id, payload_hash, task_id, response_json, created_at) "
-                        "VALUES (?, ?, ?, ?, '{}', ?)",
-                        (scope, request_id, req_hash, task_id, ts),
-                    )
                 updated = self._select_task(task_id)
                 self._conn.execute("COMMIT")
                 if updated is None:

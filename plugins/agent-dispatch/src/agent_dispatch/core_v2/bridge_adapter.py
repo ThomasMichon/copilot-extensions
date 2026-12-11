@@ -25,6 +25,10 @@ import yaml
 
 from agent_dispatch import install_paths, peer_launch
 
+from .models import (
+    BridgeAdapterError as BridgeAdapterError,
+    BridgeSessionNotFoundError as BridgeSessionNotFoundError,
+)
 from .supervisor import BridgeSessionRef, BridgeSessionStatus
 
 _DEFAULT_TIMEOUT_S = 30.0
@@ -38,10 +42,6 @@ WORKSPACE_CREATION_PROTOCOL_VERSION = 34
 _AUTH_SCHEME = "Bear" + "er"
 
 SessionKeyLookup = Callable[[str], str | None]
-
-
-class BridgeAdapterError(RuntimeError):
-    """Raised when ``agent-bridge`` HTTP discovery, auth, or an RPC fails."""
 
 
 def build_authorization_header(token: str) -> str:
@@ -524,6 +524,69 @@ class HttpKeyedBridgeClient:
             allow_statuses=frozenset({404}),
             settle_404_on_discovered=True,
         )
+
+    def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+        """Stop ``bridge_session_id`` while preserving its state and native conversation for resume."""
+        _ = dedup_key  # POST /stop?force=true&reap_host=true is idempotent on bridge_session_id.
+        quoted = urllib.parse.quote(bridge_session_id, safe="")
+        self._request_json(
+            "POST",
+            f"/api/v1/sessions/{quoted}/stop?force=true&reap_host=true",
+            allow_statuses=frozenset({404}),
+            settle_404_on_discovered=True,
+        )
+
+    def resume_session(self, bridge_session_id: str) -> BridgeSessionRef:
+        """Resume a parked/stopped Bridge session in place; raise ``BridgeSessionNotFoundError`` on 404."""
+        quoted = urllib.parse.quote(bridge_session_id, safe="")
+        code, body = self._request_json(
+            "POST",
+            f"/api/v1/sessions/{quoted}/resume",
+            body={},
+            allow_statuses=frozenset({404}),
+            settle_404_on_discovered=True,
+        )
+        if code == 404:
+            raise BridgeSessionNotFoundError(
+                f"agent-bridge session {bridge_session_id!r} not found for resume"
+            )
+        if not isinstance(body, dict):
+            raise BridgeAdapterError(
+                f"agent-bridge POST /api/v1/sessions/{bridge_session_id}/resume returned invalid payload"
+            )
+        resolved_sid = str(body.get("session_id") or bridge_session_id)
+        resolved_wt = _extract_created_worktree_id(body)
+        return BridgeSessionRef(session_id=resolved_sid, worktree_id=resolved_wt)
+
+    def submit_prompt(
+        self,
+        bridge_session_id: str,
+        prompt: str,
+        *,
+        queue: bool = True,
+        caller_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Submit or FIFO-queue a follow-up prompt to an existing Bridge session."""
+        quoted = urllib.parse.quote(bridge_session_id, safe="")
+        payload: dict[str, Any] = {"prompt": prompt, "queue": bool(queue)}
+        if caller_id:
+            payload["caller_id"] = caller_id
+        code, body = self._request_json(
+            "POST",
+            f"/api/v1/sessions/{quoted}/turns",
+            body=payload,
+            allow_statuses=frozenset({404}),
+            settle_404_on_discovered=True,
+        )
+        if code == 404:
+            raise BridgeSessionNotFoundError(
+                f"agent-bridge session {bridge_session_id!r} not found for prompt submission"
+            )
+        if not isinstance(body, dict):
+            raise BridgeAdapterError(
+                f"agent-bridge POST /api/v1/sessions/{bridge_session_id}/turns returned invalid payload"
+            )
+        return body
 
     def stop_session_by_dedup_key(self, dedup_key: str, *, stop_dedup_key: str) -> bool:
         """Stop any session created for ``dedup_key`` via owner-supported lookup, failing closed.
