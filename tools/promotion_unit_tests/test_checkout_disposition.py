@@ -159,6 +159,9 @@ def test_cached_classification_uses_history_hint_without_fresh_process_work(
         vars(closure)[name] = None
     lease = ModuleType(prefix + ".session_lease")
     vars(lease)["expired_finalized_self_claim"] = lambda rec, claim: False
+    vars(lease)["effective_held_claims"] = lambda rec: [
+        c for c in rec.resources if (c.is_live or c.is_unsettled)
+    ]
     module = ModuleType(prefix + ".prune")
     module.__package__ = prefix
     module.__file__ = str(PRUNE)

@@ -380,11 +380,7 @@ def cleanup_disposition(
     # -- purely cosmetic, not worth a subprocess spawn on every submitted
     # prompt.
     from . import session_lease
-    held_claims = [
-        c for c in rec.resources
-        if (c.is_live or c.is_unsettled)
-        and not session_lease.expired_finalized_self_claim(rec, c)
-    ]
+    held_claims = session_lease.effective_held_claims(rec)
     if held_claims and (
         rec.status == "finalized" or info.state == S.COMPLETED
         or v.category in ("merged", "empty", "conversation-only")
