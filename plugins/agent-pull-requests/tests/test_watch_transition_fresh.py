@@ -546,16 +546,18 @@ def test_peer_arriving_immediately_after_marker_publication_waits_for_creator(
 ) -> None:
     from agent_pull_requests import watch_transition_fresh as fresh
 
-    real_move = fresh._move_dir_no_replace
-    barrier_installed = threading.Event()
+    real_finish = fresh._finish_bootstrap_under_lease
+    lease_held = threading.Event()
     release_creator = threading.Event()
 
-    def pause_after_install(source: Path, destination: Path) -> None:
-        real_move(source, destination)
-        barrier_installed.set()
+    def pause_under_writer_lease(
+        canonical: Path, paths: Any, binding: Document, barrier: tuple[int, int],
+    ) -> bool:
+        lease_held.set()
         assert release_creator.wait(timeout=5.0)
+        return bool(real_finish(canonical, paths, binding, barrier))
 
-    monkeypatch.setattr(fresh, "_move_dir_no_replace", pause_after_install)
+    monkeypatch.setattr(fresh, "_finish_bootstrap_under_lease", pause_under_writer_lease)
     creator_results: list[bool] = []
     creator_errors: list[BaseException] = []
 
@@ -567,9 +569,9 @@ def test_peer_arriving_immediately_after_marker_publication_waits_for_creator(
 
     creator = threading.Thread(target=run_creator, daemon=True)
     creator.start()
-    assert barrier_installed.wait(timeout=5.0)
+    assert lease_held.wait(timeout=5.0)
 
-    # Peer arrives immediately after atomic barrier+marker install; creator holds writer.lock.
+    # Peer arrives after atomic barrier+marker install while creator holds writer.lock.
     peer_results: list[bool] = []
     peer_errors: list[BaseException] = []
 
