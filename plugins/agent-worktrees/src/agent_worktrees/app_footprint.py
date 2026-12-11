@@ -4,10 +4,52 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 import os
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 import re
 import stat
 import sys
+from typing import TypeVar
+
+_PathT = TypeVar("_PathT", bound=PurePath)
+
+
+def strip_extended_prefix(path: _PathT) -> _PathT:
+    """Remove Windows ``\\?\\`` / ``\\?\\UNC\\`` extended prefixes for URI and display use."""
+    if not isinstance(path, PureWindowsPath):
+        return path
+    value = str(path)
+    if not value.startswith("\\\\?\\"):
+        return path
+    if value[:8].casefold() == "\\\\?\\unc\\":
+        return type(path)("\\\\" + value[8:])
+    if len(value) >= 6 and value[5] == ":":
+        return type(path)(value[4:])
+    return path
+
+
+def normalize_short_windows_path(raw: str, *, is_dir: bool = False) -> str:
+    """Strip ``\\?\\`` when the plain path is under MAX_PATH and points to the same entry."""
+    if os.name != "nt" or not raw.startswith("\\\\?\\"):
+        return raw
+    plain = str(strip_extended_prefix(Path(raw)))
+    exists = os.path.isdir(plain) if is_dir else os.path.isfile(plain)
+    if plain != raw and len(plain) < 248 and exists and os.path.samefile(plain, raw):
+        return plain
+    return raw
+
+
+def sqlite_file_uri(
+    path: Path | PureWindowsPath, query: str = "", *, resolve: bool = True,
+) -> str:
+    """Build a SQLite ``file:`` URI without a Windows ``\\?\\`` authority."""
+    target: Path | PureWindowsPath
+    if isinstance(path, Path):
+        target = path.resolve() if resolve else path.absolute()
+    else:
+        target = path
+    clean = strip_extended_prefix(target)
+    uri = clean.as_uri()
+    return f"{uri}?{query}" if query else uri
 
 
 def _ordinary(path: Path, *, directory: bool, missing: bool = False) -> None:
@@ -87,11 +129,13 @@ def _capture(prefix: str, origin: str, profile: str) -> Layout | None:
         raise ValueError("Worktrees application and user profile must be absolute")
     for path in (root.parent.parent, root.parent, root, slot.parent, slot, env):
         _ordinary(path, directory=True)
-    if not Path(origin).resolve(strict=True).is_relative_to(env.resolve(strict=True)):
+    origin_resolved = strip_extended_prefix(Path(origin).resolve(strict=True))
+    env_resolved = strip_extended_prefix(env.resolve(strict=True))
+    if not origin_resolved.is_relative_to(env_resolved):
         raise ValueError("Worktrees code is outside the running application environment")
     _require_opt_in(Path(profile))
     _ordinary(slot / "application.json", directory=False)
-    return Layout(root)
+    return Layout(Path(normalize_short_windows_path(str(root), is_dir=True)))
 
 
 def current() -> Layout | None:

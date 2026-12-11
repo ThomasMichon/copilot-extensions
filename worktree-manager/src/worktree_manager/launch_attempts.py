@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Iterator
 from uuid import UUID
 
-from .private_state import protect, reject_links, verify_private
+from .private_state import protect, reject_links, sqlite_file_uri, verify_private
 from .self_install import default_root
 
 RETENTION_SECONDS = 90 * 24 * 60 * 60
@@ -305,7 +305,7 @@ class LaunchAttempts:
         self._verify_header()
         mode = "rw" if write else "ro"
         with closing(sqlite3.connect(
-            self.path.absolute().as_uri() + f"?mode={mode}", uri=True, timeout=5,
+            sqlite_file_uri(self.path, f"mode={mode}"), uri=True, timeout=5,
         )) as connection, connection:
             connection.row_factory = sqlite3.Row
             connection.create_function("manager_outcome", 4, _manager_outcome, deterministic=True)

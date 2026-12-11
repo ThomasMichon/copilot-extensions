@@ -91,9 +91,17 @@ def prepare_application_inputs(
         "--identity", json.dumps(identity, sort_keys=True),
         "--python", str(python), "--uv", str(uv), "--deadline", str(deadline),
     ]
+    from .private_state import strip_extended_prefix
+
+    child_cwd = root
+    if os.name == "nt":
+        anchor = str(strip_extended_prefix(root).anchor)
+        child_cwd = Path(anchor) if anchor and not anchor.startswith("\\\\?\\") else Path(
+            os.environ.get("SystemDrive", "C:") + "\\"
+        )
     try:
         result = process.run_owned(
-            command, cwd=root, env={
+            command, cwd=child_cwd, env={
                 key: value for key, value in os.environ.items()
                 if key.upper() not in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"}
             }, timeout=min(180, deadline - time.monotonic()), deadline=deadline,

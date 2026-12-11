@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import owner_observation_contract as c
+from . import app_footprint, owner_observation_contract as c
 from .owner_observation_history import CanonicalObservation
 from .owner_observation_runtime import observed_entry
 from .worktrees_observation_contract import semantic_row
@@ -95,7 +95,7 @@ def authority(
             raise c.ObservationError("resident observation admission closed", owner._reason)
     with closing(
         sqlite3.connect(
-            store.db_path.resolve().as_uri() + "?mode=ro",
+            app_footprint.sqlite_file_uri(store.db_path, "mode=ro"),
             uri=True,
             timeout=0.1,
         )
@@ -109,7 +109,7 @@ def previous_generation(path: Path) -> str | None:
     if path.is_symlink():
         raise c.ObservationError("linked optional observation index refused", "unavailable")
     with closing(
-        sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)
+        sqlite3.connect(app_footprint.sqlite_file_uri(path, "mode=ro"), uri=True, timeout=0.1)
     ) as conn:
         exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_observation_owner'"

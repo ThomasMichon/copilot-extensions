@@ -12,7 +12,7 @@ from dataclasses import asdict
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from .private_state import protect, reject_links
+from .private_state import protect, reject_links, sqlite_file_uri
 from .restart_evidence import PositiveEvidence, decode_recovery_json
 from .restart_observer import HostEpoch
 
@@ -226,7 +226,7 @@ class RestartAttempts:
             self._protect()
             mode = "rw" if recover_existing else "ro"
             with closing(sqlite3.connect(
-                self.path.absolute().as_uri() + f"?mode={mode}", uri=True, timeout=5,
+                sqlite_file_uri(self.path, f"mode={mode}"), uri=True, timeout=5,
             )) as connection:
                 connection.execute("BEGIN")
                 self._schema(connection, create=False)
@@ -252,7 +252,7 @@ class RestartAttempts:
             self._initialize()
             self._protect()
             with closing(sqlite3.connect(
-                self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=5,
+                sqlite_file_uri(self.path, "mode=rw"), uri=True, timeout=5,
             )) as connection, connection:
                 protect(self.path)
                 connection.execute("PRAGMA synchronous=FULL")
@@ -294,7 +294,7 @@ class RestartAttempts:
                 raise RestartAttemptError("Recovery attempts are absent; outcome cannot be retained.")
             self._protect()
             with closing(sqlite3.connect(
-                self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=5,
+                sqlite_file_uri(self.path, "mode=rw"), uri=True, timeout=5,
             )) as connection, connection:
                 connection.execute("PRAGMA synchronous=FULL")
                 connection.execute("BEGIN IMMEDIATE")

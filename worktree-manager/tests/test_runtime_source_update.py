@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -82,7 +83,7 @@ def test_complete_application_handoff_uses_one_owned_child(
             "--project", "agent-worktrees", "--project", "agent-bridge",
             *(["--application-extras", json.dumps(extras, sort_keys=True)] if extras is not None else []),
         ]
-        assert options["cwd"] == provider.parent
+        assert options["cwd"] == (Path(provider.anchor) if os.name == "nt" else provider.parent)
         assert options["env"] == {"FEED_SETTING": "retained", "PYTHONUTF8": "1", "PYTHONSAFEPATH": "1"}
         assert options["deadline"] == deadline and 0 < options["timeout"] <= 30
         assert options["procutil"] is preparation.agent_procutil
@@ -122,6 +123,74 @@ def test_complete_application_handoff_uses_one_owned_child(
         with pytest.raises(ValueError, match=message):
             preparation.prepare_applications(tool, resolved, names, output, **options)
     assert len(calls) == 1
+
+
+def test_e17_prepare_applications_uses_short_non_extended_windows_cwd_and_native_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E17: deep provider paths (>260 chars) and \\\\?\\ anchors use a safe short Windows cwd."""
+    from pathlib import PureWindowsPath
+
+    # Verify anchor stripping helper for both plain, \\?\ drive, and \\?\UNC\ paths.
+    monkeypatch.setattr(preparation.os, "name", "nt")
+    assert preparation._windows_safe_cwd(PureWindowsPath(r"\\?\C:\very\long\path\local_install_source.py")) == Path("C:\\")  # type: ignore[arg-type]
+    assert preparation._windows_safe_cwd(PureWindowsPath(r"\\?\UNC\server\share\tools\local_install_source.py")) == Path("\\\\server\\share\\")  # type: ignore[arg-type]
+    monkeypatch.setattr(preparation.os, "name", os.name)
+
+    deep = tmp_path / ("segment_" + "a" * 50) / ("segment_" + "b" * 50) / ("segment_" + "c" * 50) / ("segment_" + "d" * 50) / "tools"
+    if os.name == "nt":
+        native_deep = Path("\\\\?\\" + str(deep.resolve()))
+        native_deep.mkdir(parents=True)
+        provider = native_deep / "local_install_source.py"
+        provider.write_text("# deep provider\n", encoding="utf-8")
+        tool = native_deep / "prepare_runtime_source.py"
+    else:
+        deep.mkdir(parents=True)
+        provider = deep / "local_install_source.py"
+        provider.write_text("# deep provider\n", encoding="utf-8")
+        tool = deep / "prepare_runtime_source.py"
+
+    resolved = ResolvedSource(
+        config.RuntimeSource("dev", allow_dev=True), tmp_path / "checkout",
+        "a" * 40, "b" * 40, "c" * 40, "d" * 40,
+    )
+    output = tmp_path / "prepared"
+    deadline = time.monotonic() + 30
+    captured: dict[str, object] = {}
+
+    def fake_native(path: Path) -> str:
+        text = str(path)
+        if os.name == "nt" and not text.startswith("\\\\?\\"):
+            return "\\\\?\\" + text
+        return text
+
+    def run(command, **options):
+        captured["command"] = command
+        captured["cwd"] = options["cwd"]
+        return SimpleNamespace(stdout=json.dumps({
+            "agent-worktrees": str(output / "profiles" / "agent-worktrees" / "snapshot"),
+        }))
+
+    monkeypatch.setattr(preparation.shutil, "which", lambda name: "located-uv" if name == "uv" else None)
+    monkeypatch.setattr(preparation, "_runtime_installer", lambda: SimpleNamespace(engine=SimpleNamespace(
+        _select_uv_executable=lambda value: "selected-uv",
+        _native_retained_path=fake_native, run_owned=run,
+    )))
+
+    result = preparation.prepare_applications(
+        tool, resolved, ("agent-worktrees",), output, deadline=deadline,
+    )
+    assert "agent-worktrees" in result
+    cwd = captured["cwd"]
+    assert isinstance(cwd, Path)
+    if os.name == "nt":
+        assert not str(cwd).startswith("\\\\?\\")
+        assert len(str(cwd)) < 258
+        assert captured["command"][0] == fake_native(Path(sys.executable))
+        assert captured["command"][5] == fake_native(provider)
+        assert captured["command"][captured["command"].index("--output") + 1] == fake_native(output)
+    else:
+        assert cwd == provider.parent
 
 
 @pytest.mark.parametrize("case", ["deadline", "names", "main", "assets", "uv", "extras"])

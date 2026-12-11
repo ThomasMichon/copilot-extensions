@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .launch_attempts import RETENTION_SECONDS
 from .self_install import default_root
-from .private_state import protect, reject_links
+from .private_state import protect, reject_links, sqlite_file_uri
 
 _APPLICATION_ID = 0x57534831
 _INDEX = "CREATE INDEX seeds_expiry ON seeds(submitted_at)"
@@ -132,7 +132,7 @@ class SeedHistory:
                 header = stream.read(20)
             if header[18:20] == b"\x02\x02":
                 raise SeedHistoryError("Local WAL seed history requires retention maintenance.")
-            uri = self.path.absolute().as_uri() + "?mode=ro"
+            uri = sqlite_file_uri(self.path, "mode=ro")
             with closing(sqlite3.connect(uri, timeout=5, uri=True)) as conn:
                 conn.execute("BEGIN")
                 if not _has_history_schema(conn):

@@ -162,3 +162,88 @@ def test_start_publishes_only_after_healthy_selected_app(
             runtime_deployment.start_published_application()
         assert not manifest.exists()
     assert not (selector.parent.parent / ".agent-worktrees").exists()
+
+
+def test_e15_sqlite_file_uri_strips_windows_extended_length_prefix(tmp_path: Path) -> None:
+    """E15: Windows \\\\?\\ and \\\\?\\UNC\\ paths never emit file://%3F/... authorities."""
+    import os
+    from pathlib import PureWindowsPath
+    import sqlite3
+    from agent_worktrees import worktrees_runtime_contract
+
+    drive = PureWindowsPath(r"\\?\C:\Users\example\.copilot-extensions\apps\agent-worktrees\state\worktrees-current.sqlite3")
+    assert app_footprint.sqlite_file_uri(drive, "mode=ro") == (
+        "file:///C:/Users/example/.copilot-extensions/apps/agent-worktrees/state/worktrees-current.sqlite3?mode=ro"
+    )
+    unc = PureWindowsPath(r"\\?\UNC\server\share\apps\agent-worktrees\state\worktrees-current.sqlite3")
+    assert app_footprint.sqlite_file_uri(unc, "mode=ro") == (
+        "file://server/share/apps/agent-worktrees/state/worktrees-current.sqlite3?mode=ro"
+    )
+
+    db = tmp_path / "worktrees-current.sqlite3"
+    generation = "a" * 32
+    with sqlite3.connect(str(db)) as conn:
+        conn.execute(
+            "CREATE TABLE worktrees_projection_owner "
+            "(singleton INTEGER PRIMARY KEY CHECK (singleton=1), generation TEXT NOT NULL, writer_id TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO worktrees_projection_owner (singleton, generation, writer_id) VALUES (1, ?, ?)",
+            (generation, "w" * 32),
+        )
+    target = Path("\\\\?\\" + str(db.resolve())) if os.name == "nt" else db
+    assert worktrees_runtime_contract.owner_generation(target) == generation
+
+
+def test_e15_app_footprint_normalizes_extended_prefix_and_promote_propagates_error(
+    copied_slot: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E15: extended-length sys.prefix normalizes app.root and promote() surfaces its error detail."""
+    import os
+    from zdd import diagnostics, routing
+
+    suite, slot, selector = copied_slot
+    selector.write_bytes(b"new\n")
+    root = slot.parent.parent
+    if os.name == "nt":
+        app_footprint._capture.cache_clear()
+        ext_prefix = "\\\\?\\" + str((slot / ".venv").resolve())
+        monkeypatch.setattr(sys, "prefix", ext_prefix)
+        monkeypatch.setattr(app_footprint, "__file__", str((slot / ".venv" / "app_footprint.py").resolve()))
+        captured = app_footprint.current()
+        assert captured is not None
+        assert not str(captured.root).startswith("\\\\?\\")
+        assert captured.root == root.resolve()
+
+    guard = SimpleNamespace(release=lambda: None)
+    child = SimpleNamespace(pid=4242, poll=lambda: None)
+    published_endpoint = SimpleNamespace(generation=7)
+    monkeypatch.setattr(status_monitor_runtime, "_status_monitor_enabled", lambda: True)
+    monkeypatch.setattr(status_monitor_cutover, "routing_dir", lambda *a, **k: root / "status-monitor-routing")
+    monkeypatch.setattr(status_monitor_cutover, "_acquire_cutover_lock", lambda *a, **k: guard)
+    monkeypatch.setattr(routing, "read_table", lambda *a, **k: {})
+    monkeypatch.setattr(status_monitor_cutover, "load_or_create_control_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(status_monitor_cutover, "pick_free_port", lambda *a, **k: 18765)
+    monkeypatch.setattr(status_monitor_cutover, "spawn_passive", lambda *a, **k: child)
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: "birth-4242")
+    monkeypatch.setattr(diagnostics, "terminate_pid_if_identity", lambda *a, **k: {"exit_confirmed": True})
+    monkeypatch.setattr(routing, "publish_active_with_previous_guarded", lambda *a, **k: (published_endpoint, None))
+    monkeypatch.setattr(routing, "restore_previous_if_owner", lambda *a, **k: True)
+
+    class _RefusingClient:
+        def __init__(self, *a, **k):
+            pass
+
+        def health(self) -> dict[str, object]:
+            from agent_worktrees.runtime_identity import PROCESS_GENERATION
+            return {
+                "status": "ready", "pid": 4242, "runtime_slot": slot.name,
+                "runtime_generation": PROCESS_GENERATION, "published": False,
+            }
+
+        def promote(self) -> dict[str, object]:
+            return {"adopted": False, "error": "current-roster authority unavailable"}
+
+    monkeypatch.setattr(status_monitor_cutover, "ControlClient", _RefusingClient)
+    with pytest.raises(RuntimeError, match="New application monitor refused publication: current-roster authority unavailable"):
+        status_monitor_cutover.start_application(health_timeout=5.0)

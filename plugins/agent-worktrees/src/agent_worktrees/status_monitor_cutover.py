@@ -289,7 +289,9 @@ class ControlClient:
                     config_dir=self.config_dir, timeout=self.timeout,
                 ).promote()
                 if not promoted.get("adopted"):
-                    raise ValueError("status-monitor successor refused promotion")
+                    detail = promoted.get("error")
+                    suffix = f": {detail}" if detail else ""
+                    raise ValueError(f"status-monitor successor refused promotion{suffix}")
                 from .runtime_monitor_demand import retain_transition_demand
 
                 custody.enter_context(retain_transition_demand(self.config_dir.parent, active.pid))
@@ -384,8 +386,9 @@ def spawn_monitor(argv: list[str], env: dict[str, str], *, console_children: boo
 
 
 def spawn_passive(runtime_python: str, *, port: int):
-    from . import status_monitor_runtime as smr
+    from . import app_footprint, status_monitor_runtime as smr
 
+    runtime_python = app_footprint.normalize_short_windows_path(runtime_python)
     child_env = smr._daemon_environment()
     child_env["AGENT_WORKTREES_STATUS_MONITOR_ROUTING_DIR"] = str(routing_dir())
     argv = [
@@ -496,8 +499,11 @@ def start_application(*, health_timeout: float = _DEFAULT_HEALTH_TIMEOUT_S) -> i
             process_start_time=birth, demote_existing=True, expected_active=previous,
             lock_deadline=deadline,
         )
-        if not client.promote().get("adopted"):
-            raise RuntimeError("New application monitor refused publication")
+        promoted = client.promote()
+        if not promoted.get("adopted"):
+            detail = promoted.get("error")
+            suffix = f": {detail}" if detail else ""
+            raise RuntimeError(f"New application monitor refused publication{suffix}")
         health = client.health()
         if (
             health.get("status") != "ready" or health.get("published") is not True

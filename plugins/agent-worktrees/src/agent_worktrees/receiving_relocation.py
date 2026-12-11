@@ -10,7 +10,7 @@ import stat
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import checkout_relocation_state as location, owned_worktree as allocation
+from . import app_footprint, checkout_relocation_state as location, owned_worktree as allocation
 from . import resource_producer as producer
 
 
@@ -95,7 +95,9 @@ def _original_row(path: Path, key: str) -> dict:
     if header[:16] != b"SQLite format 3\x00" or header[18:20] != b"\x01\x01":
         raise ValueError("receiving proof requires a quiescent rollback-journal snapshot")
     try:
-        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True, timeout=1)
+        connection = sqlite3.connect(
+            app_footprint.sqlite_file_uri(path, "mode=ro&immutable=1"), uri=True, timeout=1,
+        )
     except sqlite3.Error as exc:
         raise ValueError("receiving original proof is unavailable or unsupported") from exc
     try:

@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import worktrees_observation_contract as observations
+from . import app_footprint, worktrees_observation_contract as observations
 from .worktrees_projection_index import (
     INDEX_SCHEMA,
     IndexDiff,
@@ -894,7 +894,7 @@ def read_advisory(
     )
     try:
         with closing(sqlite3.connect(
-            Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1,
+            app_footprint.sqlite_file_uri(Path(db_path), "mode=ro"), uri=True, timeout=0.1,
         )) as conn:
             conn.execute("BEGIN")
             head = conn.execute(

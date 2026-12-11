@@ -21,6 +21,23 @@ import agent_procutil
 from . import promoted_footprint
 from .runtime_application_inputs import prepare_application_inputs as prepare_application_inputs
 
+
+def _windows_safe_cwd(path: Path, *, posix_cwd: Path | None = None) -> Path:
+    """Return a short, non-``\\?\\`` Windows drive/UNC anchor for ``CreateProcess`` cwd."""
+    if os.name != "nt":
+        return path.parent if posix_cwd is None else posix_cwd
+    anchor = path.anchor
+    if anchor.startswith("\\\\?\\"):
+        if anchor[:8].casefold() == "\\\\?\\unc\\":
+            anchor = "\\\\" + anchor[8:]
+        elif len(anchor) >= 6 and anchor[5] == ":":
+            anchor = anchor[4:]
+        else:
+            anchor = ""
+    if anchor:
+        return Path(anchor)
+    return Path(os.environ.get("SystemDrive", "C:") + "\\")
+
 if TYPE_CHECKING:
     from .runtime_source import ResolvedSource
 
@@ -93,7 +110,7 @@ def prepare_footprint(
     if install_footprint() == "new":
         command.append("--published-applications")
     result = engine.run_owned(
-        command, cwd=Path(provider.anchor) if os.name == "nt" else provider.parent,
+        command, cwd=_windows_safe_cwd(provider),
         env=_engine_environment(environment),
         timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
     )
@@ -162,7 +179,7 @@ def prepare_local_footprint(
     if applications and install_footprint() == "new":
         command.append("--published-applications")
     result = engine.run_owned(
-        command, cwd=Path(provider.anchor) if os.name == "nt" else provider.parent,
+        command, cwd=_windows_safe_cwd(provider),
         env=_engine_environment(environment),
         timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
     )
@@ -269,11 +286,12 @@ def prepare_applications(
     if selected_uv is None:
         raise ValueError("uv is required for complete-application preparation")
     selected_uv = installer.engine._select_uv_executable(selected_uv)
+    native: Callable[[Path], str] = installer.engine._native_retained_path
     command = [
-        sys.executable, "-I", "-B", "-X", "utf8", str(provider),
+        native(Path(sys.executable)), "-I", "-B", "-X", "utf8", native(provider),
         "--source-checkout", str(resolved.checkout), "--source-commit", resolved.commit,
         "--main-head", resolved.main_head, "--branch", resolved.selection.branch,
-        "--output", str(output), "--prepare-applications", "--uv", selected_uv,
+        "--output", native(output), "--prepare-applications", "--uv", selected_uv,
         "--deadline", str(deadline),
     ]
     for name in names:
@@ -282,7 +300,7 @@ def prepare_applications(
         command.extend(["--application-extras", json.dumps(extras, sort_keys=True)])
     try:
         result = installer.engine.run_owned(
-            command, cwd=provider.parent, env=_engine_environment(environment),
+            command, cwd=_windows_safe_cwd(provider), env=_engine_environment(environment),
             timeout=deadline - time.monotonic(), deadline=deadline,
             procutil=agent_procutil, construction_fd=None,
         )
@@ -298,7 +316,6 @@ def prepare_applications(
         raise ValueError("Application preparer returned a different portfolio")
     snapshots = {}
     preparation_roots = set()
-    native = installer.engine._native_retained_path
     for name, value in record.items():
         if not isinstance(value, str) or not Path(value).is_absolute() or ".." in Path(value).parts:
             raise ValueError("Application preparer returned an invalid snapshot")
