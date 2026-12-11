@@ -1,0 +1,122 @@
+"""Tests for RFC 8305 dual-stack Happy Eyeballs connect fallback."""
+
+from __future__ import annotations
+
+import errno
+import socket
+import threading
+
+import pytest
+
+from agent_worktrees.providers import dual_stack
+from agent_worktrees.providers.azure_observation_reads import (
+    _DeadlineHTTPSConnection,
+    _ReadDeadlineExpired,
+)
+
+
+def test_interleave_addrinfo_alternates_families_preserving_first_preference() -> None:
+    v6_a = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 443, 0, 0))
+    v6_b = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::2", 443, 0, 0))
+    v4_a = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
+    assert dual_stack.interleave_addrinfo([v6_a, v6_b, v4_a]) == [v6_a, v4_a, v6_b]
+    assert dual_stack.interleave_addrinfo([v4_a, v6_a, v6_b]) == [v4_a, v6_a, v6_b]
+
+
+def test_connect_dual_stack_falls_back_when_ipv6_hangs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unrouted IPv6 candidate that never becomes writable falls back to IPv4."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    accepted: list[socket.socket] = []
+
+    def accept_once() -> None:
+        conn, _ = listener.accept()
+        accepted.append(conn)
+
+    thread = threading.Thread(target=accept_once, daemon=True)
+    thread.start()
+
+    closed_fakes: list[bool] = []
+
+    class _BlackholeSocket:
+        def setblocking(self, _flag: bool) -> None:
+            pass
+
+        def connect_ex(self, _sa: object) -> int:
+            return errno.EINPROGRESS
+
+        def fileno(self) -> int:
+            return -1
+
+        def close(self) -> None:
+            closed_fakes.append(True)
+
+    real_socket_cls = socket.socket
+
+    def fake_socket(af: int, socktype: int, proto: int = 0, fileno: int | None = None):
+        if fileno is None and af == socket.AF_INET6:
+            return _BlackholeSocket()
+        return real_socket_cls(af, socktype, proto, fileno=fileno)
+
+    def fake_getaddrinfo(_host: str, _port: int, _af: int, _st: int):
+        return [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::1", port, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port)),
+        ]
+
+    real_select = dual_stack.select.select
+
+    def fake_select(rlist, wlist, xlist, timeout):
+        real_w = [s for s in wlist if isinstance(s, real_socket_cls)]
+        if not real_w:
+            if timeout:
+                dual_stack.time.sleep(min(timeout, 0.02))
+            return [], [], []
+        return real_select(rlist, real_w, real_w, timeout)
+
+    monkeypatch.setattr(dual_stack.socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(dual_stack.socket, "socket", fake_socket)
+    monkeypatch.setattr(dual_stack.select, "select", fake_select)
+
+    try:
+        sock = dual_stack.connect_dual_stack(
+            ("dev.azure.com", port), timeout=5.0, stagger=0.02,
+        )
+        try:
+            assert sock.family == socket.AF_INET
+            assert sock.gettimeout() == 5.0
+            assert closed_fakes == [True]
+        finally:
+            sock.close()
+    finally:
+        thread.join(timeout=2)
+        for conn in accepted:
+            conn.close()
+        listener.close()
+
+
+def test_connect_dual_stack_single_family_delegates_to_create_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[object, object, object]] = []
+    sentinel = object()
+    monkeypatch.setattr(
+        dual_stack.socket,
+        "getaddrinfo",
+        lambda *_args: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))],
+    )
+    monkeypatch.setattr(
+        dual_stack.socket,
+        "create_connection",
+        lambda addr, timeout=None, src=None: (calls.append((addr, timeout, src)), sentinel)[1],
+    )
+    assert dual_stack.connect_dual_stack(("example.test", 443), timeout=3.5) is sentinel
+    assert calls == [(("example.test", 443), 3.5, None)]
+
+
+def test_deadline_https_connection_rejects_expired_budget_before_dial() -> None:
+    conn = _DeadlineHTTPSConnection("dev.azure.com", deadline=10.0, clock=lambda: 10.5)
+    with pytest.raises(_ReadDeadlineExpired):
+        conn._create_connection(("dev.azure.com", 443), 20.0, None)

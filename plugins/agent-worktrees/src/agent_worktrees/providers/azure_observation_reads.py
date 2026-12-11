@@ -12,6 +12,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from .base import ProviderError
+from .dual_stack import connect_dual_stack
 from .observation_credentials import (
     CredentialSource, ObservationCredentialError, ObservationCredentials,
 )
@@ -72,6 +73,21 @@ class _DeadlineSocket:
 class _DeadlineHTTPSConnection(HTTPSConnection):
     def __init__(self, host, *, deadline, clock, **kwargs):
         super().__init__(host, **kwargs)
+
+        def dial(address, timeout=None, source_address=None):
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise _ReadDeadlineExpired("ADO observation read budget exhausted")
+            effective = (
+                min(float(timeout), remaining)
+                if isinstance(timeout, (int, float))
+                else remaining
+            )
+            return connect_dual_stack(
+                address, timeout=effective, source_address=source_address, clock=clock,
+            )
+
+        self._create_connection = dial  # type: ignore[method-assign]
 
         def response(sock, *args, **options):
             # Wrap below HTTP buffering, including chunk framing and proxy headers.
