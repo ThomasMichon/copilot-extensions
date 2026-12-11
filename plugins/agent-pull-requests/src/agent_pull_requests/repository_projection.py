@@ -123,17 +123,22 @@ def _trim_bytes(state: dict[str, Any], now: int, first_new: int, version: int) -
 
 
 def _evict_departed_tombstone(
-    row: dict[str, Any], known: dict[int, dict[str, Any]] | None = None,
+    row: dict[str, Any],
+    known: dict[int, dict[str, Any]] | None = None,
+    *,
+    protected: frozenset[int] = frozenset(),
 ) -> bool:
     """Evict the oldest confirmed-terminal departed pull to bound retained summaries.
 
-    Active members and unresolved departures (missing facts or still-open facts)
-    are never evicted because the observer still needs to reconcile them.
+    Active members, returning PRs in the current scan, and unresolved departures
+    (missing facts or still-open facts) are never evicted because the observer
+    still needs to retain or reconcile them.
     """
     candidates = [
         (index, pull["departed_at"], pull["number"])
         for index, pull in enumerate(row["pulls"])
         if not pull["member"]
+        and pull["number"] not in protected
         and pull["departed_at"] is not None
         and isinstance(pull.get("facts"), dict)
         and (pull["facts"].get("merged") is True or pull["facts"].get("pr_state") == "closed")
@@ -306,11 +311,18 @@ class RepositoryProjection:
             }, now)
         row["inventory"] = coverage
         known = {pull["number"]: pull for pull in row["pulls"]}
+        incoming = frozenset(scan["numbers"])
+        for number in scan["numbers"]:
+            if number in known and not known[number]["member"]:
+                known[number].update(
+                    member=True, departed_at=None, error="selection_reentry_unconfirmed",
+                )
+                _event(state, key, number, "entry", None, now)
         for number in scan["numbers"]:
             if number not in known:
                 if (
                     len(row["pulls"]) >= MAX_PULLS * 2
-                    and not _evict_departed_tombstone(row, known)
+                    and not _evict_departed_tombstone(row, known, protected=incoming)
                 ):
                     raise RepositoryBackpressure("retained repository summary capacity reached")
                 pull: dict[str, Any] = {"number": number, "member": True, "departed_at": None,
@@ -320,11 +332,6 @@ class RepositoryProjection:
                 row["pulls"].append(pull)
                 known[number] = pull
                 _event(state, key, number, "baseline" if initial else "entry", None, now)
-            elif not known[number]["member"]:
-                known[number].update(
-                    member=True, departed_at=None, error="selection_reentry_unconfirmed",
-                )
-                _event(state, key, number, "entry", None, now)
         for number, pull in known.items():
             if scan["outcome"] == "complete" and number not in scan["numbers"] and pull["member"]:
                 pull.update(member=False, departed_at=now)

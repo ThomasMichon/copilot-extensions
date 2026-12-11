@@ -169,3 +169,67 @@ def test_never_evicts_unresolved_departures_when_at_capacity(tmp_path: Path) -> 
             {},
             expires_at=now[0] + 60,
         )
+
+
+@pytest.mark.parametrize("new_first", [True, False])
+def test_returning_pr_is_never_evicted_before_reentry_regardless_of_scan_order(
+    tmp_path: Path, new_first: bool,
+) -> None:
+    _store, identity, projection, now = _setup(tmp_path)
+    cap = MAX_PULLS * 2
+    batch1 = list(range(1, MAX_PULLS + 1))
+    snaps1: dict[tuple[str, str, int], PRSnapshot | None] = {
+        (identity.key, identity.repo, n): _snapshot(identity, n) for n in batch1
+    }
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": batch1, "pages": 1, "error": ""}},
+        snaps1,
+        expires_at=now[0] + 60,
+    )
+    # Mark batch1 departed and confirmed-terminal closed (oldest tombstone is PR #1).
+    now[0] += 10
+    batch2 = list(range(MAX_PULLS + 1, cap + 1))
+    snaps2: dict[tuple[str, str, int], PRSnapshot | None] = {
+        **{
+            (identity.key, identity.repo, n): _snapshot(
+                identity, n, pr_state="closed", merged=False,
+            )
+            for n in batch1
+        },
+        **{(identity.key, identity.repo, n): _snapshot(identity, n) for n in batch2},
+    }
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": batch2, "pages": 1, "error": ""}},
+        snaps2,
+        expires_at=now[0] + 60,
+    )
+    # PR #1 (oldest tombstone) re-enters alongside brand-new PR #401 in both scan orders.
+    now[0] += 10
+    pair = [cap + 1, 1] if new_first else [1, cap + 1]
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "complete",
+                "numbers": [*pair, *batch2[2:]],
+                "pages": 1,
+                "error": "",
+            }
+        },
+        {},
+        expires_at=now[0] + 60,
+    )
+    # PR #1 must retain its prior facts/activity and selection_reentry_unconfirmed marker,
+    # while PR #2 (the next-oldest non-returning tombstone) was evicted instead.
+    res1 = projection.query(identity.key, number=1, expires_at=now[0] + 60)
+    assert len(res1["pulls"]) == 1
+    pull1 = res1["pulls"][0]
+    assert pull1["member"] is True
+    assert pull1["error"] == "selection_reentry_unconfirmed"
+    assert pull1["facts"] is not None
+    assert pull1["activity"] is not None
+    assert projection.query(identity.key, number=2, expires_at=now[0] + 60)["pulls"] == []
+    assert [
+        p["number"]
+        for p in projection.query(identity.key, number=cap + 1, expires_at=now[0] + 60)["pulls"]
+    ] == [cap + 1]
+
