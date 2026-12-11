@@ -1,0 +1,409 @@
+"""Fail-closed resolution of a machine-local promoted-footprint marketplace override.
+
+Reads the per-machine promoted-footprint override (``COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT``
+environment variable or ``~/.copilot-extensions/promoted-footprint-override.json``) and
+validates that its active generation declares a complete materialized Copilot marketplace
+(``marketplace_dir`` with ``marketplace.json`` and every declared plugin's ``plugin.json``).
+
+Pure-stdlib and shared across ``agent-worktrees`` and ``agent-bridge`` via
+``plugin_resolve``. Returns ``None`` when no override is configured; raises
+:class:`PromotedOverrideError` fail-closed when an override is configured but invalid,
+incomplete, linked, or points at a raw source footprint (``.changefiles``).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
+
+MARKETPLACE_NAME = "copilot-extensions"
+OVERRIDE_ENV = "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT"
+OVERRIDE_FILE_NAME = "promoted-footprint-override.json"
+OVERRIDE_SCHEMA = "copilot-extensions.promoted-footprint-override"
+OVERRIDE_VERSION = 1
+MAX_OVERRIDE_BYTES = 65536
+
+LOCAL_MANIFEST_NAME = "promoted-footprint.json"
+LOCAL_MANIFEST_SCHEMA = "copilot-extensions.promoted-footprint"
+LOCAL_MANIFEST_VERSION = 1
+PIPELINE_STATE_PATH = ".github/release-pipeline-state.json"
+MAX_METADATA_BYTES = 1 << 20
+
+_SHA40 = re.compile(r"[0-9a-f]{40}")
+_MARKETPLACE_JSON_CANDIDATES = (
+    ".github/plugin/marketplace.json",
+    ".claude-plugin/marketplace.json",
+)
+_PLUGIN_JSON_CANDIDATES = (
+    "plugin.json",
+    ".github/plugin/plugin.json",
+    ".claude-plugin/plugin.json",
+)
+
+
+class PromotedOverrideError(ValueError):
+    """Raised when a configured promoted-footprint marketplace override fails validation."""
+
+
+@dataclass(frozen=True)
+class PromotedMarketplaceOverride:
+    """Validated machine-local promoted marketplace target."""
+
+    footprint_root: Path
+    generation_root: Path
+    marketplace_dir: Path
+    source_commit: str
+    generation_dir: str | None
+    plugins: Mapping[str, Path]
+
+    def marketplace_definition(self) -> dict[str, Any]:
+        """Return the pure Copilot schema ``extraKnownMarketplaces`` value."""
+        return {
+            "source": {
+                "source": "directory",
+                "path": self.marketplace_dir.as_posix(),
+            }
+        }
+
+    def plugin_dir(self, name: str) -> Path | None:
+        """Return the validated plugin directory for ``name`` inside this marketplace."""
+        candidate = self.plugins.get(name)
+        if candidate is None:
+            return None
+        return candidate
+
+
+def default_override_root() -> Path:
+    """Return the default suite root storing per-machine promoted-footprint overrides."""
+    return Path.home() / ".copilot-extensions"
+
+
+def _ordinary(path: Path) -> None:
+    if ".." in path.parts:
+        raise PromotedOverrideError("Promoted-footprint override paths must not traverse parents")
+    for candidate in reversed((path, *path.parents)):
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise PromotedOverrideError(
+                f"Promoted-footprint override must not traverse linked paths: {candidate}"
+            )
+
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise PromotedOverrideError(f"Duplicate JSON field in promoted-footprint metadata: {key}")
+        result[key] = value
+    return result
+
+
+def _read_ordinary_json(path: Path, *, label: str, max_bytes: int = MAX_METADATA_BYTES) -> dict[str, Any]:
+    _ordinary(path)
+    try:
+        info = path.stat(follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            raise PromotedOverrideError(f"{label} must be an ordinary regular file: {path}")
+        if info.st_size > max_bytes:
+            raise PromotedOverrideError(f"{label} exceeds its {max_bytes}-byte budget: {path}")
+        with path.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino)
+            ):
+                raise PromotedOverrideError(f"{label} changed during validation: {path}")
+            content = stream.read(max_bytes + 1)
+    except FileNotFoundError as exc:
+        raise PromotedOverrideError(f"Missing {label}: {path}") from exc
+    if len(content) > max_bytes:
+        raise PromotedOverrideError(f"{label} exceeds its {max_bytes}-byte budget: {path}")
+    try:
+        parsed = json.loads(content.decode("utf-8"), object_pairs_hook=_unique_pairs)
+    except (UnicodeError, ValueError) as exc:
+        raise PromotedOverrideError(f"Invalid {label}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise PromotedOverrideError(f"{label} must be a JSON object")
+    return parsed
+
+
+def _parse_path(raw: str | Path, *, source: str) -> Path:
+    text = str(raw) if isinstance(raw, Path) else raw
+    if (
+        not isinstance(text, str)
+        or not text
+        or text != text.strip()
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+    ):
+        raise PromotedOverrideError(
+            f"{source} promoted-footprint override must be a nonempty path without control characters"
+        )
+    candidate = Path(text).expanduser()
+    if not candidate.is_absolute():
+        raise PromotedOverrideError(
+            f"{source} promoted-footprint override must resolve to an absolute path: {text!r}"
+        )
+    _ordinary(candidate)
+    return candidate
+
+
+def _validate_relative_path(value: Any, *, field: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or value.startswith(("/", "\\"))
+        or "\\" in value
+        or ":" in value
+        or PurePosixPath(value).is_absolute()
+        or PureWindowsPath(value).is_absolute()
+        or bool(PureWindowsPath(value).drive)
+        or not PurePosixPath(value).parts
+        or any(part in {".", ".."} for part in PurePosixPath(value).parts)
+    ):
+        raise PromotedOverrideError(f"Promoted-footprint manifest has an invalid {field}")
+    return value
+
+
+def _validate_marketplace_dir(marketplace_path: Path, *, content_root: Path) -> dict[str, Path]:
+    _ordinary(marketplace_path)
+    resolved_market = marketplace_path.resolve()
+    if not marketplace_path.is_dir() or not resolved_market.is_relative_to(content_root.resolve()):
+        raise PromotedOverrideError(
+            f"Promoted-footprint marketplace directory is missing or outside footprint: {marketplace_path}"
+        )
+    if os.path.lexists(marketplace_path / ".changefiles"):
+        raise PromotedOverrideError(
+            f"Promoted-footprint marketplace directory unexpectedly contains .changefiles: {marketplace_path}"
+        )
+    manifest_file = next(
+        (
+            marketplace_path / rel
+            for rel in _MARKETPLACE_JSON_CANDIDATES
+            if os.path.lexists(marketplace_path / rel)
+        ),
+        None,
+    )
+    if manifest_file is None:
+        raise PromotedOverrideError(
+            f"Promoted-footprint marketplace directory is missing marketplace.json: {marketplace_path}"
+        )
+    parsed = _read_ordinary_json(manifest_file, label="marketplace.json")
+    raw_plugins = parsed.get("plugins")
+    if not isinstance(raw_plugins, list) or not raw_plugins:
+        raise PromotedOverrideError(
+            f"Promoted-footprint marketplace.json must declare a non-empty plugins list: {manifest_file}"
+        )
+    plugins: dict[str, Path] = {}
+    for index, entry in enumerate(raw_plugins):
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("name"), str)
+            or not entry["name"].strip()
+        ):
+            raise PromotedOverrideError(
+                f"Promoted-footprint marketplace.json plugins[{index}] is malformed: {manifest_file}"
+            )
+        name = entry["name"]
+        if name in plugins:
+            raise PromotedOverrideError(
+                f"Promoted-footprint marketplace.json declares duplicate plugin {name!r}"
+            )
+        raw_source = entry.get("source")
+        if (
+            not isinstance(raw_source, str)
+            or not raw_source
+            or raw_source != raw_source.strip()
+            or raw_source.startswith(("/", "\\"))
+            or "\\" in raw_source
+            or ":" in raw_source
+        ):
+            raise PromotedOverrideError(
+                f"Promoted-footprint marketplace.json plugin {name!r} lacks a valid relative source"
+            )
+        source_rel = PurePosixPath(raw_source)
+        parts = tuple(part for part in source_rel.parts if part != ".")
+        if source_rel.is_absolute() or any(part == ".." for part in source_rel.parts) or not parts:
+            raise PromotedOverrideError(
+                f"Promoted-footprint marketplace.json plugin {name!r} escapes marketplace root"
+            )
+        pdir = marketplace_path.joinpath(*parts)
+        _ordinary(pdir)
+        resolved_pdir = pdir.resolve()
+        if not pdir.is_dir() or not resolved_pdir.is_relative_to(resolved_market):
+            raise PromotedOverrideError(
+                f"Promoted-footprint marketplace is missing plugin directory for {name!r}: {pdir}"
+            )
+        has_pj = False
+        for rel in _PLUGIN_JSON_CANDIDATES:
+            pj = pdir / rel
+            if os.path.lexists(pj):
+                _ordinary(pj)
+                if pj.is_file():
+                    has_pj = True
+                    break
+        if not has_pj:
+            raise PromotedOverrideError(
+                f"Promoted-footprint marketplace plugin {name!r} is missing plugin.json: {pdir}"
+            )
+        plugins[name] = resolved_pdir
+    return plugins
+
+
+def _read_override_file(path: Path) -> Path | None:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise PromotedOverrideError(f"Cannot inspect {OVERRIDE_FILE_NAME} at {path}: {exc}") from exc
+    parsed = _read_ordinary_json(path, label=OVERRIDE_FILE_NAME, max_bytes=MAX_OVERRIDE_BYTES)
+    if (
+        parsed.get("schema") != OVERRIDE_SCHEMA
+        or type(parsed.get("version")) is not int
+        or parsed["version"] != OVERRIDE_VERSION
+    ):
+        raise PromotedOverrideError(f"Unsupported {OVERRIDE_FILE_NAME} schema or version")
+    raw_path = parsed.get("path")
+    if not isinstance(raw_path, str):
+        raise PromotedOverrideError(f"{OVERRIDE_FILE_NAME} requires a string path field")
+    return _parse_path(raw_path, source=OVERRIDE_FILE_NAME)
+
+
+def _validate_footprint(directory: Path) -> PromotedMarketplaceOverride:
+    _ordinary(directory)
+    try:
+        info = directory.lstat()
+    except FileNotFoundError as exc:
+        raise PromotedOverrideError(f"Promoted-footprint folder does not exist: {directory}") from exc
+    if not stat.S_ISDIR(info.st_mode):
+        raise PromotedOverrideError(f"Promoted-footprint path is not a directory: {directory}")
+    if os.path.lexists(directory / ".changefiles"):
+        raise PromotedOverrideError(
+            f"Directory {directory} is a raw source footprint (.changefiles present); "
+            "only promoted footprints are valid marketplace overrides"
+        )
+    resolved_root = directory.resolve()
+    local_manifest_path = directory / LOCAL_MANIFEST_NAME
+    if os.path.lexists(local_manifest_path):
+        manifest = _read_ordinary_json(local_manifest_path, label=LOCAL_MANIFEST_NAME)
+        if (
+            manifest.get("schema") != LOCAL_MANIFEST_SCHEMA
+            or type(manifest.get("version")) is not int
+            or manifest["version"] != LOCAL_MANIFEST_VERSION
+            or manifest.get("kind") != "local-promotion"
+        ):
+            raise PromotedOverrideError(
+                f"Unsupported promoted-footprint manifest in {directory}"
+            )
+        source_commit = manifest.get("source_commit")
+        source_tree = manifest.get("source_tree")
+        if (
+            not isinstance(source_commit, str)
+            or _SHA40.fullmatch(source_commit) is None
+            or not isinstance(source_tree, str)
+            or _SHA40.fullmatch(source_tree) is None
+        ):
+            raise PromotedOverrideError(
+                f"Promoted-footprint manifest requires valid 40-char source_commit and source_tree: {directory}"
+            )
+        content_root = directory
+        generation_dir = manifest.get("generation_dir")
+        if generation_dir is not None:
+            _validate_relative_path(generation_dir, field="generation_dir")
+            gen_path = directory / generation_dir
+            _ordinary(gen_path)
+            if (
+                not gen_path.is_dir()
+                or not gen_path.resolve().is_relative_to(resolved_root)
+                or gen_path.resolve() == resolved_root
+            ):
+                raise PromotedOverrideError(
+                    f"Promoted-footprint generation directory is missing or outside footprint: {gen_path}"
+                )
+            if os.path.lexists(gen_path / ".changefiles"):
+                raise PromotedOverrideError(
+                    f"Generation directory {gen_path} is a raw source footprint (.changefiles present)"
+                )
+            content_root = gen_path
+        marketplace_rel = manifest.get("marketplace_dir")
+        if marketplace_rel is None:
+            raise PromotedOverrideError(
+                f"Local promoted-footprint folder {directory} lacks a materialized marketplace_dir"
+            )
+        _validate_relative_path(marketplace_rel, field="marketplace_dir")
+        marketplace_path = directory / marketplace_rel
+        plugins = _validate_marketplace_dir(marketplace_path, content_root=content_root)
+        return PromotedMarketplaceOverride(
+            footprint_root=resolved_root,
+            generation_root=content_root.resolve(),
+            marketplace_dir=marketplace_path.resolve(),
+            source_commit=source_commit,
+            generation_dir=generation_dir,
+            plugins=plugins,
+        )
+
+    pipeline_path = directory / PIPELINE_STATE_PATH
+    if os.path.lexists(pipeline_path):
+        state = _read_ordinary_json(pipeline_path, label=PIPELINE_STATE_PATH)
+        last = state.get("last_promotion")
+        dev_head = last.get("dev_head") if isinstance(last, dict) else None
+        if not isinstance(dev_head, str) or _SHA40.fullmatch(dev_head) is None:
+            raise PromotedOverrideError(
+                f"Promoted checkout {directory} lacks valid release-pipeline promotion provenance"
+            )
+        plugins = _validate_marketplace_dir(directory, content_root=directory)
+        return PromotedMarketplaceOverride(
+            footprint_root=resolved_root,
+            generation_root=resolved_root,
+            marketplace_dir=resolved_root,
+            source_commit=dev_head,
+            generation_dir=None,
+            plugins=plugins,
+        )
+
+    raise PromotedOverrideError(
+        f"Directory {directory} is not a valid promoted footprint "
+        f"(missing {LOCAL_MANIFEST_NAME} or {PIPELINE_STATE_PATH})"
+    )
+
+
+def resolve_promoted_marketplace_override(
+    *,
+    explicit: str | Path | None = None,
+    root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> PromotedMarketplaceOverride | None:
+    """Resolve and validate the machine-local promoted-footprint marketplace override.
+
+    Precedence: ``explicit`` > ``COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT`` env var >
+    ``<root>/promoted-footprint-override.json`` (default ``~/.copilot-extensions``).
+    Returns ``None`` when no override is configured; raises :class:`PromotedOverrideError`
+    fail-closed on any malformed, missing, linked, raw-source, or marketplace-less target.
+    """
+    candidate: Path | None = None
+    if explicit is not None:
+        candidate = _parse_path(explicit, source="--promoted-footprint")
+    else:
+        environ = os.environ if env is None else env
+        raw_env = environ.get(OVERRIDE_ENV)
+        if raw_env is not None and raw_env != "":
+            candidate = _parse_path(raw_env, source=OVERRIDE_ENV)
+        else:
+            config_root = default_override_root() if root is None else Path(root)
+            candidate = _read_override_file(config_root / OVERRIDE_FILE_NAME)
+    if candidate is None:
+        return None
+    try:
+        return _validate_footprint(candidate)
+    except OSError as exc:
+        raise PromotedOverrideError(f"Cannot read promoted-footprint override {candidate}: {exc}") from exc

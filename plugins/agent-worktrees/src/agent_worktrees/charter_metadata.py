@@ -9,9 +9,12 @@ fleet snapshots can surface every worktree's charter in O(1).
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import os
 import re
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -107,8 +110,49 @@ def parse_charter(raw: Any) -> WorktreeCharter | None:
     return None if charter.is_empty else charter
 
 
+_CHARTER_DIR_SCOPE: contextvars.ContextVar[
+    dict[str, frozenset[str] | None] | None
+] = contextvars.ContextVar("worktrees_charter_dir_scope", default=None)
+
+
+@contextlib.contextmanager
+def charter_batch_scope() -> Iterator[None]:
+    """Scan each tracking dir's ``*.charter`` filenames once per materialization batch."""
+    if _CHARTER_DIR_SCOPE.get() is not None:
+        yield
+        return
+    token = _CHARTER_DIR_SCOPE.set({})
+    try:
+        yield
+    finally:
+        _CHARTER_DIR_SCOPE.reset(token)
+
+
+def _dir_charter_names(tracking_dir: Path) -> frozenset[str] | None:
+    scope = _CHARTER_DIR_SCOPE.get()
+    if scope is None:
+        return None
+    key = os.path.normcase(str(tracking_dir))
+    if key in scope:
+        return scope[key]
+    try:
+        root = config_cache.memoize_in_scope(_resolve_dir, tracking_dir)
+        with os.scandir(root) as entries:
+            names: frozenset[str] | None = frozenset(
+                folded for entry in entries
+                if (folded := entry.name.casefold()).endswith(".charter")
+            )
+    except OSError:
+        names = None
+    scope[key] = names
+    return names
+
+
 def load_charter(tracking_dir: Path, worktree_id: str) -> WorktreeCharter | None:
     """Read one worktree's charter sidecar in O(1), or None when absent/invalid."""
+    names = _dir_charter_names(tracking_dir)
+    if names is not None and f"{worktree_id.strip()}.charter".casefold() not in names:
+        return None
     try:
         path = charter_path(tracking_dir, worktree_id)
     except ValueError:

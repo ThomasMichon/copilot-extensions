@@ -1119,8 +1119,8 @@ class WorktreeRecord(record_machine_identity.RecordMachineIdentityView, _RecordR
         """
         if not self.prs:
             return None
-        pool = [p for p in self.prs if not _pr_is_terminal(p)] or self.prs
-        return max(pool, key=lambda p: (p.opened_at or "", self.prs.index(p)))
+        pool = [(i, p) for i, p in enumerate(self.prs) if not _pr_is_terminal(p)] or list(enumerate(self.prs))
+        return max(pool, key=lambda item: (item[1].opened_at or "", item[0]))[1]
 
     def has_live_pr(self) -> bool:
         """Return True if any tracked PR is still non-terminal (open/creating).

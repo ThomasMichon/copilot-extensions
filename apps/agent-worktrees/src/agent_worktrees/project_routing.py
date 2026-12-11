@@ -25,6 +25,7 @@ _NO_PROJECT_COMMANDS = {
     "resource-relationship",
     "worktree-allocation",
     "reconcile-marketplaces",
+    "refresh-promoted-overlays",
     "prepare-plugin-payloads",
     "trust-repository-configuration",
     "launch-update",
