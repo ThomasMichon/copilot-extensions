@@ -284,12 +284,21 @@ package. The executing runtime advertises `native-unlock-broker-v1` in
 - **Bootstrap token custody:** `token_file` must be an absolute path to a
   bounded (`<= 16 KiB`) ordinary non-symlink file. When `token_env_key` is set,
   the file is parsed as `KEY=VALUE` lines; otherwise its trimmed single-line
-  content is used as the bearer token.
-- **Resolution order:** registered extension unlock providers run first; if
-  none unlocks, `unlock_broker` probes `rendezvous_app` locally (falling back
-  to `url`, then `local_fallback_url`) and verifies any returned password
-  against the database before accepting it. Set `AGENT_VAULT_NO_UNLOCK_BROKER=1`
-  to disable configured broker lookups.
+  content is used as the bearer token. Non-loopback `url` targets require a
+  readable, non-empty `token_file` and are skipped if it is absent or empty.
+- **HTTP/JSON contract & path overrides:** `agent-vault` sends an HTTP `GET`
+  (with `Authorization: Bearer <token>` when a token is configured) to
+  `local_endpoint_path` (default `/api/master-password/value`) for loopback and
+  rendezvous targets, or `endpoint_path` (default `/api/master-password/agent`)
+  for non-loopback `url` targets. An HTTP `200` JSON object
+  `{"password": "<secret>"}` supplies the candidate password; `404` or any
+  non-`200` / malformed / timed-out response fails open to the next target.
+- **Resolution order & deadline:** registered extension unlock providers run
+  first; if none unlocks, `unlock_broker` reads `rendezvous_app` (selecting any
+  loopback TCP endpoint or advertised TCP alternate), then `url`, then
+  `local_fallback_url`, reserving shared `timeout_seconds` budget across
+  candidates and verifying each candidate against the database before accepting
+  it. Set `AGENT_VAULT_NO_UNLOCK_BROKER=1` to disable configured broker lookups.
 
 ## Runtime activation
 

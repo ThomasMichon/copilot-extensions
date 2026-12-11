@@ -312,17 +312,22 @@ def _build_auth_headers(token: str) -> dict[str, str]:
     return {"Authorization": scheme + token}
 
 
-def _close_connection_quietly(conn: http.client.HTTPConnection) -> None:
-    sock = getattr(conn, "sock", None)
-    if sock is not None:
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        try:
-            sock.close()
-        except OSError:
-            pass
+def _close_socket_quietly(sock: Any) -> None:
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+def _close_connection_quietly(conn: http.client.HTTPConnection, active_sock: Any = None) -> None:
+    _close_socket_quietly(active_sock)
+    _close_socket_quietly(getattr(conn, "sock", None))
     try:
         conn.close()
     except OSError:
@@ -363,20 +368,10 @@ def _read_bounded_response(resp: http.client.HTTPResponse, *, deadline: float) -
 def _rendezvous_loopback_target(cfg: UnlockBrokerConfig) -> tuple[str, bool] | None:
     if not cfg.rendezvous_app:
         return None
-    from .rendezvous import (
-        EndpointUnavailable,
-        connect_probe,
-        default_runtime_dir,
-        resolve,
-    )
+    from .rendezvous import default_runtime_dir, read_endpoint
 
-    try:
-        ep = resolve(
-            default_runtime_dir(cfg.rendezvous_app),
-            legacy=None,
-            probe=connect_probe,
-        )
-    except EndpointUnavailable:
+    ep = read_endpoint(default_runtime_dir(cfg.rendezvous_app))
+    if ep is None:
         return None
     tcp_ep = ep.usable(lambda transport: transport == "tcp")
     if tcp_ep is None:
@@ -469,46 +464,66 @@ def _fetch_target(
         return None
 
     timed_out = threading.Event()
+    state_lock = threading.Lock()
+    active_sock: list[Any] = [None]
+    result: list[str | None] = [None]
 
-    def _on_deadline() -> None:
+    def _abort() -> None:
         timed_out.set()
-        _close_connection_quietly(conn)
+        with state_lock:
+            sock_ref = active_sock[0]
+        _close_connection_quietly(conn, sock_ref)
 
-    watchdog = threading.Timer(remaining, _on_deadline)
-    watchdog.daemon = True
-    watchdog.start()
-    try:
-        conn.request("GET", path, headers=headers)
-        resp = conn.getresponse()
-        if timed_out.is_set() or time.monotonic() > deadline:
-            return None
-        if resp.status == 404:
-            log.debug("Unlock broker has no master password held")
-            return None
-        if resp.status != 200:
-            log.warning("Unlock broker returned HTTP %d", resp.status)
-            return None
-        raw = _read_bounded_response(resp, deadline=deadline)
-        if raw is None or timed_out.is_set():
-            log.debug("Unlock broker response exceeded deadline or size bound")
-            return None
-        data = json.loads(raw.decode("utf-8"))
-        if not isinstance(data, dict):
-            return None
-        password = data.get("password")
-        return password if isinstance(password, str) and password else None
-    except (
-        http.client.HTTPException,
-        TimeoutError,
-        OSError,
-        UnicodeError,
-        json.JSONDecodeError,
-    ) as exc:
-        log.debug("Unlock broker unavailable (%s)", exc)
+    def _run_request() -> None:
+        try:
+            conn.connect()
+            with state_lock:
+                active_sock[0] = conn.sock
+            if timed_out.is_set() or time.monotonic() > deadline:
+                return
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+            if timed_out.is_set() or time.monotonic() > deadline:
+                return
+            if resp.status == 404:
+                log.debug("Unlock broker has no master password held")
+                return
+            if resp.status != 200:
+                log.warning("Unlock broker returned HTTP %d", resp.status)
+                return
+            raw = _read_bounded_response(resp, deadline=deadline)
+            if raw is None or timed_out.is_set():
+                log.debug("Unlock broker response exceeded deadline or size bound")
+                return
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                return
+            password = data.get("password")
+            if isinstance(password, str) and password:
+                result[0] = password
+        except (
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            UnicodeError,
+            json.JSONDecodeError,
+        ) as exc:
+            # Never log exception message text from a secret-bearing endpoint
+            # (e.g. BadStatusLine echoes raw response bytes).
+            log.debug("Unlock broker unavailable (%s)", type(exc).__name__)
+        finally:
+            with state_lock:
+                sock_ref = active_sock[0]
+            _close_connection_quietly(conn, sock_ref)
+
+    worker = threading.Thread(target=_run_request, daemon=True)
+    worker.start()
+    worker.join(timeout=max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        _abort()
+        worker.join(timeout=0.2)
         return None
-    finally:
-        watchdog.cancel()
-        _close_connection_quietly(conn)
+    return result[0]
 
 
 def fetch_broker_password(cfg: UnlockBrokerConfig) -> str | None:

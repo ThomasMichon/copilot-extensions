@@ -288,7 +288,7 @@ def test_rendezvous_rejects_non_loopback_and_falls_back_in_order(
     # Non-loopback rendezvous target must be rejected before url / local_fallback_url.
     monkeypatch.setattr(
         rendezvous,
-        "resolve",
+        "read_endpoint",
         lambda *_a, **_kw: rendezvous.Endpoint(
             transport="tcp", address="192.0.2.10:20010", source="file",
         ),
@@ -441,7 +441,7 @@ def test_rendezvous_pipe_record_uses_advertised_loopback_tcp_alt(
             source="file",
             alt=(rendezvous.Endpoint(transport="tcp", address=host_port, source="file"),),
         )
-        monkeypatch.setattr(rendezvous, "resolve", lambda *_a, **_kw: ep)
+        monkeypatch.setattr(rendezvous, "read_endpoint", lambda *_a, **_kw: ep)
         cfg = unlock_broker.validate_unlock_broker_config({"rendezvous_app": "vault-broker"})
         assert unlock_broker.fetch_broker_password(cfg) == "from-alt-tcp"
 
@@ -526,3 +526,121 @@ def test_hanging_primary_reserves_budget_for_local_fallback() -> None:
     finally:
         stop_hang.set()
         hang_thread.join(timeout=3)
+
+
+def test_malformed_status_line_never_logs_secret_bytes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    synthetic_secret = "SYNTHETIC_SECRET_DO_NOT_LOG_987654"
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(2)
+    port = sock.getsockname()[1]
+
+    def _serve_secret_status() -> None:
+        try:
+            conn, _ = sock.accept()
+            with conn:
+                conn.recv(1024)
+                conn.sendall(f'{{"password":"{synthetic_secret}"}}\r\n\r\n'.encode())
+        except OSError:
+            pass
+        finally:
+            sock.close()
+
+    thread = threading.Thread(target=_serve_secret_status, daemon=True)
+    thread.start()
+
+    with caplog.at_level(logging.DEBUG, logger="agent-vault.unlock-broker"):
+        cfg = unlock_broker.validate_unlock_broker_config({
+            "url": f"http://127.0.0.1:{port}",
+            "timeout_seconds": 2,
+        })
+        assert unlock_broker.fetch_broker_password(cfg) is None
+    assert synthetic_secret not in caplog.text
+    assert "BadStatusLine" in caplog.text
+    thread.join(timeout=3)
+
+
+def test_stalled_dns_resolution_is_bounded_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_getaddrinfo = socket.getaddrinfo
+    release_dns = threading.Event()
+
+    def _slow_dns(host: object, *args: object, **kwargs: object) -> object:
+        if host == "slow-dns.example.test":
+            release_dns.wait(timeout=4.0)
+            raise socket.gaierror("simulated slow dns")
+        return real_getaddrinfo(host, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _slow_dns)
+
+    class HealthyFallback(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = json.dumps({"password": "after-slow-dns"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+    token_file = Path(__file__).resolve()
+    try:
+        with _BrokerCaptureServer(HealthyFallback) as fallback:
+            cfg = unlock_broker.validate_unlock_broker_config({
+                "url": "https://slow-dns.example.test/vault-broker",
+                "token_file": str(token_file),
+                "local_fallback_url": fallback.base_url,
+                "timeout_seconds": 1.2,
+            })
+            # Bypass token parsing by returning a synthetic token for the remote URL.
+            monkeypatch.setattr(unlock_broker, "read_broker_token", lambda *_a, **_kw: "tok-1")
+            start = time.monotonic()
+            assert unlock_broker.fetch_broker_password(cfg) == "after-slow-dns"
+            assert time.monotonic() - start < 1.5
+    finally:
+        release_dns.set()
+
+
+def test_chunked_connection_close_trickle_aborts_within_deadline() -> None:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(2)
+    port = sock.getsockname()[1]
+
+    def _serve_chunked_trickle() -> None:
+        try:
+            conn, _ = sock.accept()
+            with conn:
+                conn.recv(1024)
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n"
+                    b"1\r\n{\r\n",
+                )
+                for _ in range(15):
+                    time.sleep(0.12)
+                    conn.sendall(b"1\r\n \r\n")
+        except OSError:
+            pass
+        finally:
+            sock.close()
+
+    thread = threading.Thread(target=_serve_chunked_trickle, daemon=True)
+    thread.start()
+
+    cfg = unlock_broker.validate_unlock_broker_config({
+        "url": f"http://127.0.0.1:{port}",
+        "timeout_seconds": 0.5,
+    })
+    start = time.monotonic()
+    assert unlock_broker.fetch_broker_password(cfg) is None
+    assert time.monotonic() - start < 1.2
+    thread.join(timeout=3)
