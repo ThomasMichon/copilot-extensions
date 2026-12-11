@@ -1,0 +1,192 @@
+# Migrating an existing machine to the new application footprint
+
+Use this procedure to migrate an existing legacy installation (`~/.<app>`) to
+the Manager-owned application footprint (`~/.copilot-extensions/apps/<app>`),
+one machine at a time, without stopping active Copilot sessions or SSH.
+
+For a **fresh** machine with no prior state to carry over, use
+[New-footprint machine onboarding](new-footprint-bootstrap.md) instead. For
+artifact ownership and repair rules, see
+[Installation footprint and repair boundaries](installation-footprint.md).
+
+## Safety invariants
+
+- **Keep SSH up throughout.** `agent-ssh` and `agent-ssh-service` are protected
+  carriers: `worktree-manager footprint migrate` never quiesces, copies, or
+  switches them.
+- **Do not stop or relaunch active Copilot sessions.** Pinned runtime slots
+  stay in place. Forward migration installs legacy forwarding shims
+  (`~/.<app>/bin/resolve-runtime.{ps1,sh}`, enabled by default; opt out with
+  `--no-legacy-shims`) so sessions started before the switch keep resolving
+  through the active `apps/<app>` slot.
+- **One machine at a time.** Finish verification and soak on one host before
+  starting the next. Suspend non-SSH autonomous work on the target host during
+  its migration window.
+- **Preserve rollback.** The migration copies state into the incoming root and
+  records a journal under `~/.copilot-extensions/footprint-migration/`. Do not
+  delete legacy `~/.<app>` trees or the migration journal until the host has
+  soaked cleanly.
+
+## Step 1 — Update Worktree Manager and legacy applications
+
+Run from a fresh terminal, or clear inherited legacy Manager environment pins
+first (`WORKTREE_MANAGER_ROOT`, `WORKTREE_MANAGER_ENGINE_ARGV`):
+
+```powershell
+# PowerShell (Windows)
+$env:WORKTREE_MANAGER_ROOT = $null
+$env:WORKTREE_MANAGER_ENGINE_ARGV = $null
+worktree-manager --version
+```
+
+```bash
+# POSIX (Linux / macOS / WSL)
+unset WORKTREE_MANAGER_ROOT WORKTREE_MANAGER_ENGINE_ARGV
+worktree-manager --version
+```
+
+Update the machine on its current (legacy) footprint so `worktree-manager` and
+installed plugins carry fence-aware front doors, maintenance-owner admission,
+autostart registration holds, and legacy forwarding shims:
+
+- From an adopted project checkout:
+  ```bash
+  worktree-manager update --detach --json
+  worktree-manager update --request-status <request-id> --json
+  ```
+  `--request-status` inspects the request once and exits `0` even while the
+  update is still running or after a failure. Poll until the JSON reports
+  `"state": "completed"` and `"exit_code": 0`; if it reports a non-zero
+  `exit_code` or `"state": "interrupted"`, inspect `log_path` and resolve the
+  update failure before proceeding to Step 2.
+- If the installed `worktree-manager` predates the current update driver, refresh
+  Manager first through `worktree-manager/bootstrap.ps1` (Windows) or
+  `worktree-manager/bootstrap.sh` (POSIX), then run `worktree-manager update`.
+
+## Step 2 — Run a read-only plan and clear every refusal
+
+```bash
+worktree-manager footprint migrate --plan
+```
+
+Confirm `"direction": "legacy-to-new"`, `"ready": true`, and `"refusals": []`.
+Common refusals and how to resolve them before proceeding:
+
+| Refusal | Resolution |
+|---------|------------|
+| `front-door-not-fence-aware` | Update `agent-worktrees` on the legacy footprint so `~/.local/bin/agent-worktrees*` honors the write fence, then re-run `--plan`. |
+| `maintenance-admission-unsupported` | Update the named legacy applications so their active gates admit migration lifecycle verbs, then re-run `--plan`. |
+| `registration-access-denied` (Windows) | One or more enabled legacy scheduled tasks are administrator-owned (`O:BA`) or `RunLevel=Highest`. From an **elevated** prompt on that host (with operator approval), run the exact `schtasks /Change /TN "<name>" /DISABLE` commands listed in the refusal, then re-run `--plan`. Tasks disabled by hand are not re-enabled automatically on rollback. |
+| `incoming-writers-running` | A writer is already active on the destination footprint. Stop it through its owner before re-running `--plan`. |
+| `hosted-by-state-writer` | Run with `--detach` (required in Step 4), or outside `agent-worktrees run`. |
+
+## Step 3 — Stop non-auto-quiesced writers through their owners
+
+`footprint migrate` automatically stops and restarts declared service receivers
+(`agent-worktrees`, `agent-dispatch` coordinator, `agent-index`, `agent-vault`)
+and holds user-modifiable legacy autostart registrations. Three writer classes
+are deliberately **not** stopped automatically and must exit before `--apply`
+so the drain does not time out:
+
+1. **Worktree Picker windows** (`picker` / `picker-streamer` entries in
+   `--plan` `receivers` / `operatorSteps`):
+   Close any open Picker TUI windows on the target host.
+2. **Agent Bridge daemon** (terminates hosted Bridge sessions):
+   Check `agent-bridge status --json` and confirm `"live_host_count": 0` (end
+   or migrate any hosted sessions first), then run:
+   ```bash
+   agent-bridge service stop
+   ```
+3. **Agent Dispatch autonomous supervisors** (if present in `--plan`
+   `receivers` as `dispatch-supervisor`):
+   - **Windows** (`_retire-supervisors` is Windows-only):
+     ```powershell
+     agent-dispatch _retire-supervisors --install-dir "$HOME\.agent-dispatch"
+     ```
+   - **POSIX (Linux / macOS / WSL)**: stop each running supervisor through its
+     owning service (for example `systemctl --user stop agent-dispatch-supervisor.service`
+     or any per-profile supervisor unit) or foreground launcher.
+
+## Step 4 — Run detached migration and monitor to completion
+
+Always pass `--detach`. Pass `--owner-session <session-id>` whenever
+`COPILOT_AGENT_SESSION_ID` is unset in the environment (including in a fresh
+local terminal or over SSH); otherwise detached launch refuses with
+`owner-session-required`:
+
+```bash
+worktree-manager footprint migrate --apply --detach --drain-timeout 600 --owner-session <session-id>
+```
+
+Poll read-only status until `state.status` is `"finished"` (do not interrupt a
+running migration or kill its runner PID):
+
+```bash
+worktree-manager footprint migrate --status
+```
+
+Check `"outcome": "applied"` and inspect `receipt.summary`:
+- `notes` reminds you to unlock Vault if the Vault service was running
+  (`agent-vault unlock`; it restarts locked).
+- If the switch failed and kept the incoming footprint (`selector=new`), follow
+  the receipt's `advice` and inspect `setup.log` and `services.log` under
+  `~/.copilot-extensions/footprint-migration/<migration-id>/`.
+
+## Step 5 — Verify the migrated machine and soak
+
+Run these checks before starting the next host in the fleet:
+
+1. **Selector and maintenance released:**
+   - `~/.copilot-extensions/install-footprint` contains `new`.
+   - `~/.copilot-extensions/maintenance.json` reports `"status": "complete"`.
+2. **Front doors and project launch:**
+   - `worktree-manager --version`, `agent-worktrees --version`,
+     `agent-dispatch health`, and other installed `<app> --version` commands
+     exit `0` from the `apps/` footprint.
+   - Bare `<project>` (for example `example-harness`) opens the Worktree
+     Picker cleanly (confirming machine-global `control-plane-providers.d`
+     discovery).
+3. **Legacy forwarding shims (for pre-switch sessions):**
+   - Dot-sourcing `~/.agent-worktrees/bin/resolve-runtime.ps1` (or sourcing
+     `resolve-runtime.sh`) resolves the Python interpreter under
+     `~/.copilot-extensions/apps/agent-worktrees/versions/<slot>/`.
+4. **Services and connectivity:**
+   - SSH connectivity remains intact.
+   - Active Copilot sessions survived without restart.
+   - Start `agent-bridge` (`agent-bridge service start`) and confirm
+     `agent-bridge status --json` reports `"ready": true` with
+     `worktree_record_writer.installation_root` under `apps/agent-worktrees`.
+   - Unlock Vault (`agent-vault unlock`) if used on this host.
+   - Re-enable autonomous Dispatch supervisors only after verification passes.
+5. **Rollback readiness check (read-only):**
+   - `worktree-manager footprint migrate --plan` reports
+     `"direction": "new-to-legacy"`, `"selector": "new"`, and `"ready": true`.
+
+Allow the migrated host to soak under normal use before migrating additional
+machines.
+
+## Rolling back to the legacy footprint
+
+If a migrated machine must return to the legacy footprint:
+
+1. Close any open Picker windows, verify `"live_host_count": 0` on
+   `agent-bridge`, stop `agent-bridge` (`agent-bridge service stop`), and stop
+   any running Dispatch supervisors:
+   - **Windows:** `agent-dispatch _retire-supervisors --install-dir "$HOME\.copilot-extensions\apps\agent-dispatch"`
+   - **POSIX:** stop each supervisor through its owning user service or
+     foreground launcher.
+2. Confirm readiness:
+   ```bash
+   worktree-manager footprint migrate --plan
+   ```
+3. Run detached rollback (passing `--owner-session <session-id>` whenever
+   `COPILOT_AGENT_SESSION_ID` is unset) and watch to completion:
+   ```bash
+   worktree-manager footprint migrate --rollback --detach --drain-timeout 600 --owner-session <session-id>
+   worktree-manager footprint migrate --status
+   ```
+   Confirm `"outcome": "rolled-back"`.
+4. Verify `~/.copilot-extensions/install-footprint` contains `legacy`, held
+   autostart registrations were restored (any elevated Windows tasks disabled
+   by hand in Step 2 must be re-enabled from an elevated prompt), legacy
+   forwarding shims were removed, and services are healthy.
