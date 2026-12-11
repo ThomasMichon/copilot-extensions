@@ -349,3 +349,55 @@ def test_capacity_eviction_preserves_pending_reopening_snapshot_outside_inventor
     assert projection.query(identity.key, number=2, expires_at=now[0] + 60)["pulls"] == []
 
 
+def test_evicts_confirmed_terminal_tombstone_even_after_failed_departure_refresh(
+    tmp_path: Path,
+) -> None:
+    _store, identity, projection, now = _setup(tmp_path)
+    cap = MAX_PULLS * 2
+    batch1 = list(range(1, MAX_PULLS + 1))
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": batch1, "pages": 1, "error": ""}},
+        {
+            (identity.key, identity.repo, n): _snapshot(
+                identity, n, pr_state="closed", merged=True,
+            )
+            for n in batch1
+        },
+        expires_at=now[0] + 60,
+    )
+    # Batch1 departs with confirmed terminal facts while a departure-cycle refresh fails (None),
+    # setting error='snapshot_unavailable' on PR #1.
+    now[0] += 10
+    batch2 = list(range(MAX_PULLS + 1, cap + 1))
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": batch2, "pages": 1, "error": ""}},
+        {
+            (identity.key, identity.repo, 1): None,
+            **{(identity.key, identity.repo, n): _snapshot(identity, n) for n in batch2},
+        },
+        expires_at=now[0] + 60,
+    )
+    pull1 = projection.query(identity.key, number=1, expires_at=now[0] + 60)["pulls"][0]
+    assert pull1["error"] == "snapshot_unavailable"
+    # Admitting PR #401 must still evict oldest confirmed-terminal PR #1.
+    now[0] += 10
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "complete",
+                "numbers": [*batch2[1:], cap + 1],
+                "pages": 1,
+                "error": "",
+            }
+        },
+        {},
+        expires_at=now[0] + 60,
+    )
+    assert projection.query(identity.key, number=1, expires_at=now[0] + 60)["pulls"] == []
+    assert [
+        p["number"]
+        for p in projection.query(identity.key, number=cap + 1, expires_at=now[0] + 60)["pulls"]
+    ] == [cap + 1]
+
+
+

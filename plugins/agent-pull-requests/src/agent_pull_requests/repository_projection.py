@@ -140,7 +140,7 @@ def _evict_departed_tombstone(
         if not pull["member"]
         and pull["number"] not in protected
         and pull["departed_at"] is not None
-        and not pull.get("error")
+        and pull.get("error") != "selection_reentry_unconfirmed"
         and isinstance(pull.get("facts"), dict)
         and (pull["facts"].get("merged") is True or pull["facts"].get("pr_state") == "closed")
     ]
