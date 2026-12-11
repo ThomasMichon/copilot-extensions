@@ -1,0 +1,9 @@
+{
+  "comment": "Add explicit target-qualified, candidate-fenced, operator-confirmed pr-author-close for GitHub, Gitea, and Azure DevOps",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

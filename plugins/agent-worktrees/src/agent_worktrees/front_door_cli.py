@@ -54,7 +54,7 @@ def unavailable_project_response(argv: list[str], message: str) -> int | None:
         "worktree-observations", "worktree-observation-history",
         "agenda-read", "agenda-publish", "agenda-feed",
         "pr-author-ready", "pr-author-nudge", "pr-thread-resolve", "pr-thread-reopen",
-        "pr-author-comment", "pr-author-review",
+        "pr-author-comment", "pr-author-review", "pr-author-close",
     }:
         return project_resolution_failure(argv, RuntimeError(message))
     return None
@@ -68,7 +68,7 @@ def project_resolution_failure(argv: list[str], error: Exception) -> int:
         return int(cast(Callable[[list[str], str], int], project_unavailable)(argv, str(error)))
     if argv and argv[0] in (
         "pr-author-ready", "pr-author-nudge", "pr-thread-resolve", "pr-thread-reopen",
-        "pr-author-comment", "pr-author-review",
+        "pr-author-comment", "pr-author-review", "pr-author-close",
     ):
         from .pr_author_cli import readiness_project_unavailable
 
