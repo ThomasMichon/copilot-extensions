@@ -465,6 +465,17 @@ def _is_ip_literal(hostname: str) -> bool:
         return False
 
 
+class _ManualHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection whose socket is supplied solely by _connect_bounded()."""
+
+    auto_open = 0
+
+    def connect(self) -> None:
+        raise http.client.NotConnected(
+            "manual broker connection must not auto-connect"
+        )
+
+
 def _fetch_target(
     cfg: UnlockBrokerConfig,
     request_url: str,
@@ -499,8 +510,9 @@ def _fetch_target(
     default_port = 443 if parsed.scheme == "https" else 80
     target_port = parsed.port or default_port
     # _connect_bounded() creates and wraps the TLS socket inside the deadline
-    # watchdog/worker, so avoid loading the SSL trust store twice up front.
-    conn = http.client.HTTPConnection(hostname, port=target_port, timeout=remaining)
+    # watchdog/worker; auto_open = 0 prevents HTTPConnection.send() from ever
+    # auto-reconnecting over plaintext TCP if an abort clears conn.sock.
+    conn = _ManualHTTPConnection(hostname, port=target_port, timeout=remaining)
     conn.default_port = default_port
 
     timed_out = threading.Event()

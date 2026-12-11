@@ -791,3 +791,79 @@ def test_read_broker_token_refuses_replacement_race(
     monkeypatch.setattr(os, "close", _track_close)
     assert unlock_broker.read_broker_token(token_file, env_key="TOKEN") is None
     assert opened_fds and set(opened_fds) <= set(closed_fds)
+
+
+def test_abort_before_request_never_reconnects_over_plaintext(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.client
+    import ssl
+
+    token_file = tmp_path / "broker.env"
+    token_file.write_text("TOKEN=never-send-in-plaintext\n", encoding="utf-8")
+
+    accepted = 0
+    received = bytearray()
+    stop = threading.Event()
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(4)
+    server.settimeout(0.2)
+    port = server.getsockname()[1]
+
+    def _accept_loop() -> None:
+        nonlocal accepted
+        try:
+            while not stop.is_set():
+                try:
+                    client, _ = server.accept()
+                except TimeoutError:
+                    continue
+                accepted += 1
+                with client:
+                    client.settimeout(0.3)
+                    try:
+                        chunk = client.recv(4096)
+                        if chunk:
+                            received.extend(chunk)
+                    except OSError:
+                        pass
+        finally:
+            server.close()
+
+    class _FakeSSLContext:
+        def wrap_socket(self, sock: socket.socket, **_kwargs: object) -> socket.socket:
+            return sock
+
+    real_request = http.client.HTTPConnection.request
+
+    def _abort_then_request(
+        self: unlock_broker._ManualHTTPConnection, *args: object, **kwargs: object,
+    ) -> None:
+        # Simulate _abort() clearing conn.sock between the timeout check and request().
+        self.close()
+        real_request(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ssl, "create_default_context", lambda: _FakeSSLContext())
+    monkeypatch.setattr(
+        unlock_broker._ManualHTTPConnection, "request", _abort_then_request,
+    )
+
+    thread = threading.Thread(target=_accept_loop, daemon=True)
+    thread.start()
+    try:
+        cfg = unlock_broker.validate_unlock_broker_config({
+            "url": f"https://127.0.0.1:{port}",
+            "token_file": str(token_file),
+            "token_env_key": "TOKEN",
+            "timeout_seconds": 1.0,
+        })
+        assert unlock_broker.fetch_broker_password(cfg) is None
+    finally:
+        stop.set()
+        thread.join(timeout=3)
+
+    assert unlock_broker._ManualHTTPConnection.auto_open == 0
+    assert accepted == 1
+    assert b"never-send-in-plaintext" not in received
+
