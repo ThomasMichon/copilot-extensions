@@ -358,6 +358,11 @@ def test_gateway_review_regressions_redirects_empty_sse_bound_and_idle_cancel() 
         _iter_sse_or_ndjson_frames(truncated_sse, stop_event=threading.Event(), content_type="text/event-stream")
     ) == []
 
+    # 1b2. Invalid UTF-8 bytes must raise PeerTransportError (never silently substitute U+FFFD)
+    bad_utf8 = io.BytesIO(b'{"path":"/srv/invalid-\xff"}\n')
+    with pytest.raises(PeerTransportError, match="UTF-8"):
+        list(_iter_sse_or_ndjson_frames(bad_utf8, stop_event=threading.Event(), content_type="application/x-ndjson"))
+
     # 1c. Omitted Content-Type SSE response starting with `: keepalive` / `event:` decodes cleanly
     no_ct_sse = io.BytesIO(b': keepalive\n\nevent: fleet\ndata: {"type":"heartbeat"}\n\n')
     assert list(
@@ -493,4 +498,52 @@ def test_gateway_review_regressions_redirects_empty_sse_bound_and_idle_cancel() 
         idle_httpd.shutdown()
         idle_httpd.server_close()
         idle_thread.join(timeout=2.0)
+
+    # 4. Stalled TLS handshake cancels promptly on stop_event (<2s despite 10s connect_timeout_s)
+    import socket as sock_mod
+
+    tls_accepted = threading.Event()
+    tls_release = threading.Event()
+    listener = sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    tls_port = int(listener.getsockname()[1])
+
+    def _stall_tls_server() -> None:
+        try:
+            client, _addr = listener.accept()
+            tls_accepted.set()
+            tls_release.wait(timeout=10.0)
+            client.close()
+        except OSError:
+            pass
+
+    srv_t = threading.Thread(target=_stall_tls_server, daemon=True)
+    srv_t.start()
+    try:
+        tls_adapter = GatewayHubAdapter(
+            GatewayHubConfig(
+                base_url=f"https://127.0.0.1:{tls_port}",
+                connect_timeout_s=10.0,
+                verify_tls=False,
+            )
+        )
+        tls_peer = PeerSpec(origin_env_id="node-tls:linux", project="demo-proj", ssh_alias=GATEWAY_PEER_ALIAS)
+        tls_stop = threading.Event()
+        tls_t = threading.Thread(
+            target=lambda: list(
+                tls_adapter.open_stream(tls_peer, after_generation=None, after_revision=None, stop_event=tls_stop)
+            )
+        )
+        tls_t.start()
+        assert tls_accepted.wait(timeout=2.0)
+        t0 = time.monotonic()
+        tls_stop.set()
+        tls_t.join(timeout=3.0)
+        assert not tls_t.is_alive()
+        assert time.monotonic() - t0 < 2.0
+    finally:
+        tls_release.set()
+        listener.close()
+        srv_t.join(timeout=2.0)
 

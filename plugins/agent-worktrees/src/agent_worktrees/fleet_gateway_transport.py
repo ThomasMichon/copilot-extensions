@@ -13,6 +13,7 @@ import http.client
 import io
 import json
 import math
+import socket
 import ssl
 import threading
 import time
@@ -255,7 +256,10 @@ def _iter_sse_or_ndjson_frames(
             break
         if len(raw_line) > MAX_LINE_BYTES:
             raise PeerTransportError("gateway stream frame exceeded 256 KiB bound")
-        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+        try:
+            line = raw_line.decode("utf-8").rstrip("\r\n")
+        except UnicodeDecodeError as exc:
+            raise PeerTransportError(f"invalid UTF-8 frame from gateway: {exc}") from exc
 
         if is_sse:
             if not line:
@@ -356,6 +360,57 @@ class GatewayHubAdapter:
         if not 200 <= status < 300:
             raise PeerTransportError(f"gateway HTTP {status} for {context}")
 
+    def _connect_cancellable_socket(
+        self,
+        *,
+        host: str,
+        port: int,
+        use_tls: bool,
+        timeout_s: float,
+        stop_event: threading.Event,
+    ) -> socket.socket:
+        """Connect TCP and perform any TLS handshake with cooperative stop_event checks."""
+        deadline = time.monotonic() + timeout_s
+        raw_sock: socket.socket | None = None
+        last_exc: Exception | None = None
+        while not stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PeerTransportError(f"gateway connect timed out after {timeout_s:.1f}s") from last_exc
+            try:
+                raw_sock = socket.create_connection((host, port), timeout=min(0.25, remaining))
+                break
+            except TimeoutError as exc:
+                last_exc = exc
+                continue
+        if raw_sock is None:
+            raise PeerTransportError("gateway connection cancelled")
+
+        if not use_tls:
+            return raw_sock
+
+        ctx = self.config.ssl_context()
+        assert ctx is not None
+        ssl_sock = ctx.wrap_socket(raw_sock, server_hostname=host, do_handshake_on_connect=False)
+        try:
+            while not stop_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise PeerTransportError(f"gateway TLS handshake timed out after {timeout_s:.1f}s")
+                ssl_sock.settimeout(min(0.25, remaining))
+                try:
+                    ssl_sock.do_handshake()
+                    return ssl_sock
+                except (ssl.SSLWantReadError, ssl.SSLWantWriteError, TimeoutError):
+                    continue
+            raise PeerTransportError("gateway TLS handshake cancelled")
+        except BaseException:
+            try:
+                ssl_sock.close()
+            except OSError:
+                pass
+            raise
+
     def open_stream(
         self,
         peer: PeerSpec,
@@ -375,6 +430,10 @@ class GatewayHubAdapter:
         if after_revision is not None and after_revision >= 0:
             params["after_revision"] = str(after_revision)
         headers = self._headers({"Accept": "text/event-stream, application/x-ndjson"})
+        parsed = urllib.parse.urlsplit(self.config.base_url)
+        host = parsed.hostname or ""
+        use_tls = parsed.scheme.lower() == "https"
+        port = parsed.port if parsed.port is not None else (443 if use_tls else 80)
         conn, base_path = self._open_connection(timeout_s=self.config.connect_timeout_s)
         conn.response_class = _make_cancellable_response_class(
             stop_event=stop_event,
@@ -382,10 +441,24 @@ class GatewayHubAdapter:
         )
         target = f"{base_path}{self.config.stream_path}?{urllib.parse.urlencode(params)}"
         try:
+            conn.sock = self._connect_cancellable_socket(
+                host=host,
+                port=port,
+                use_tls=use_tls,
+                timeout_s=self.config.connect_timeout_s,
+                stop_event=stop_event,
+            )
             conn.request("GET", target, headers=headers)
             response = conn.getresponse()
+        except PeerTransportError:
+            conn.close()
+            if stop_event.is_set():
+                return
+            raise
         except (OSError, http.client.HTTPException) as exc:
             conn.close()
+            if stop_event.is_set():
+                return
             raise PeerTransportError(f"gateway stream connection failed for {peer.origin_env_id}: {exc}") from exc
 
         try:
@@ -460,7 +533,11 @@ class GatewayHubAdapter:
             conn.close()
         if not raw.strip():
             return {"ok": True}
-        return _decode_json_object(raw.decode("utf-8", errors="replace"), context="publish")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PeerTransportError(f"invalid UTF-8 response from gateway publish: {exc}") from exc
+        return _decode_json_object(text, context="publish")
 
     def discover_peers(
         self,
@@ -486,7 +563,11 @@ class GatewayHubAdapter:
         finally:
             conn.close()
 
-        payload = _decode_json_object(raw.decode("utf-8", errors="replace"), context="peers")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PeerTransportError(f"invalid UTF-8 response from gateway peers: {exc}") from exc
+        payload = _decode_json_object(text, context="peers")
         raw_peers = payload.get("peers")
         if not isinstance(raw_peers, list):
             return []
