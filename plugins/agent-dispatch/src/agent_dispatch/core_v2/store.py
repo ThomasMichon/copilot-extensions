@@ -27,6 +27,7 @@ from .admission import (
     _cohort_revision_active_conn,
     has_table,
     no_active_legacy_reservation_sql,
+    no_governed_relationship_sql,
     normalized_machine_pin,
     row_machine_matches,
     task_row_claim_rejected,
@@ -88,7 +89,8 @@ __all__ = [
 _TASK_SELECT_COLS = (
     "id, repo, dedup_key, status, prompt, payload, result, target, "
     "owner, lease_until, require_verification, attempt, created_at, updated_at, "
-    "not_before, pending_dedup_key, pending_worktree_id, pending_launch_attempted, execution_key, "
+    "not_before, pending_dedup_key, pending_worktree_id, pending_launch_attempted, "
+    "pending_launch_prompt, execution_key, "
     "title, labels, source, exclusive_key, evaluator_ref, suspended_at, round_started_at, "
     "suspend_reason, claimed_at, pending_delivery_key, pending_delivery_prompt, "
     "pending_delivery_inbox_ids, parked_at, recovery_prompt, resume_started_at, "
@@ -251,6 +253,11 @@ class TaskStoreV2(
                 str(row["pending_worktree_id"]) if row["pending_worktree_id"] is not None else None
             ),
             pending_launch_attempted=bool(row["pending_launch_attempted"]),
+            pending_launch_prompt=(
+                str(row["pending_launch_prompt"])
+                if row["pending_launch_prompt"] is not None
+                else None
+            ),
             execution_key=(
                 str(row["execution_key"]) if row["execution_key"] is not None else None
             ),
@@ -551,6 +558,7 @@ class TaskStoreV2(
         labels: Sequence[str] | None = None,
         lease_seconds: float = 900.0,
         pending_only: bool = False,
+        only_v2_managed: bool = False,
         exclude_pending_cleanups: bool = False,
         task_filter: Callable[[sqlite3.Row], bool] | None = None,
         now: float | None = None,
@@ -593,7 +601,10 @@ class TaskStoreV2(
                     "  WHERE a.task_id = tasks.id AND a.detached_at IS NULL"
                     ")) ",
                     no_active_legacy_reservation_sql(self._conn, "tasks"),
+                    no_governed_relationship_sql(self._conn, "tasks"),
                 ]
+                if only_v2_managed:
+                    admission_clauses.append("AND COALESCE(core_v2_managed, 0) = 1 ")
                 if "hold_reason" in cur_task_cols:
                     admission_clauses.append("AND hold_reason IS NULL ")
                 if "awaiting_steer" in cur_task_cols:
@@ -621,7 +632,11 @@ class TaskStoreV2(
                         "AND (EXISTS ("
                         "  SELECT 1 FROM task_attachments a "
                         "  WHERE a.task_id = tasks.id AND a.detached_at IS NULL"
-                        ") OR NOT EXISTS ("
+                        ") OR (COALESCE(core_v2_managed, 0) = 1 AND ("
+                        "  recovery_prompt IS NOT NULL "
+                        "  OR EXISTS (SELECT 1 FROM task_inbox ti "
+                        "    WHERE ti.task_id = tasks.id AND ti.kind = 'closeout')"
+                        ")) OR NOT EXISTS ("
                         "  SELECT 1 FROM task_relevance_closeouts rc "
                         "  WHERE rc.task_id = tasks.id AND rc.acknowledgement IS NULL"
                         ")) "
@@ -731,6 +746,12 @@ class TaskStoreV2(
                     ).fetchone()
                     is not None
                 )
+                if not has_active_att:
+                    self._conn.execute(
+                        "UPDATE tasks SET prompt = COALESCE(recovery_prompt, prompt), "
+                        "recovery_prompt = NULL WHERE id = ? AND recovery_prompt IS NOT NULL",
+                        (task_id,),
+                    )
                 self._sync_legacy_task_fields_locked(
                     task_id,
                     attempts=next_attempt,

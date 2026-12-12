@@ -150,7 +150,8 @@ class _StoreLifecycleMixin:
                         "parked_at = NULL, pickup_confirmed_at = NULL, not_before = ?, "
                         "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                         "pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                        "pending_launch_attempted = 0, pending_delivery_key = NULL, "
+                        "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                        "pending_delivery_key = NULL, "
                         "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                         "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "
                         "pending_closeout_delivery_inbox_ids = NULL, "
@@ -255,7 +256,8 @@ class _StoreLifecycleMixin:
                     "suspended_at = ?, parked_at = NULL, pickup_confirmed_at = NULL, "
                     "suspend_reason = ?, not_before = 0.0, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                    "pending_launch_attempted = 0, pending_delivery_key = NULL, "
+                    "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                    "pending_delivery_key = NULL, "
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                     "updated_at = ? WHERE id = ?",
                     (ts, reason, ts, task_id),
@@ -522,6 +524,7 @@ class _StoreLifecycleMixin:
                 next_pending_la = (
                     int(task.pending_launch_attempted) if awaiting_verification else 0
                 )
+                next_pending_lp = task.pending_launch_prompt if awaiting_verification else None
                 store._conn.execute(
                     "UPDATE tasks SET status = ?, owner = NULL, result = ?, lease_until = NULL, "
                     "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
@@ -529,6 +532,7 @@ class _StoreLifecycleMixin:
                     "suspend_reason = NULL, "
                     "recovery_prompt = NULL, not_before = 0.0, pending_dedup_key = ?, "
                     "pending_worktree_id = ?, pending_launch_attempted = ?, "
+                    "pending_launch_prompt = ?, "
                     "pending_delivery_key = NULL, pending_delivery_prompt = NULL, "
                     "pending_delivery_inbox_ids = NULL, updated_at = ? WHERE id = ?",
                     (
@@ -537,6 +541,7 @@ class _StoreLifecycleMixin:
                         next_pending_dk,
                         next_pending_wt,
                         next_pending_la,
+                        next_pending_lp,
                         ts,
                         task_id,
                     ),
@@ -711,7 +716,8 @@ class _StoreLifecycleMixin:
                     "parked_at = NULL, not_before = ?, "
                     "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                    "pending_launch_attempted = 0, pending_delivery_key = NULL, "
+                    "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                    "pending_delivery_key = NULL, "
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                     "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "
                     "pending_closeout_delivery_inbox_ids = NULL, "

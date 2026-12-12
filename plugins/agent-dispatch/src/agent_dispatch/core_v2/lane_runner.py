@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
 import os
 import signal
 import sys
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from ..loop_governance import LoopGovernance
 from .admission import (
     has_configured_pool_cohort,
     has_retained_legacy_work,
+    has_retained_v2_work,
     make_lane_paused_predicate,
     make_task_admission_filter,
 )
@@ -36,20 +38,43 @@ DEFAULT_IDLE_SUSPEND_GRACE_SECONDS = 10.0
 def format_lane_launch_prompt(
     task: TaskRecordV2,
     *,
-    supervisor_id: str,
+    supervisor_id: str | None = None,
     cli_authority_flag: str | None = None,
 ) -> str:
-    """Deterministically frame ``task.prompt`` with its task_id, worker_id, and CLI authority."""
+    """Deterministically frame ``task.prompt`` with its task_id, inspection step, and CLI authority.
+
+    Avoids baking a transient supervisor ID into the Bridge creation prompt so a
+    replacement supervisor replaying the same ``pending_dedup_key`` reproduces the
+    identical request and the worker always resolves its current ``owner`` from
+    ``agent-dispatch show <task_id>`` for owner-gated commands.
+    """
+    _ = supervisor_id
     base = task.prompt or ""
-    header_prefix = f"Assigned agent-dispatch task_id: {task.id} (worker_id: {supervisor_id};"
+    header_prefix = f"Assigned agent-dispatch task_id: {task.id} ("
     if base.startswith(header_prefix):
         return base
-    flag = cli_authority_flag.strip() if isinstance(cli_authority_flag, str) and cli_authority_flag.strip() else None
+    flag = (
+        cli_authority_flag.strip()
+        if isinstance(cli_authority_flag, str) and cli_authority_flag.strip()
+        else None
+    )
     cli_cmd = f"agent-dispatch {flag}" if flag else "agent-dispatch"
+    inspect_line = (
+        f"Run `{cli_cmd} show {task.id}` to read the task's current `owner` "
+        f"(pass that `owner` as `worker_id` to owner-gated `{cli_cmd}` commands "
+        "such as progress/complete/submit/abandon) as well as its full title, "
+        "goal, payload, and completion criteria."
+    )
+    if base.strip():
+        return (
+            f"{header_prefix}use `{cli_cmd}` for task lifecycle commands). "
+            f"{inspect_line}\n\n"
+            f"{base}"
+        )
+    title_line = f"Task title: {task.title}\n" if task.title else ""
     return (
-        f"{header_prefix} pass this worker_id to owner-gated "
-        f"`{cli_cmd}` commands such as progress/complete/submit/abandon).\n\n"
-        f"{base}"
+        f"{header_prefix}use `{cli_cmd}` for task lifecycle commands).\n\n"
+        f"{title_line}{inspect_line}"
     )
 
 
@@ -445,5 +470,134 @@ def run_local_headless_lane_v2(
         finally:
             _restore_stop_handlers(saved_handlers)
         return 0
+    finally:
+        store.close()
+
+
+def _structurally_eligible_for_v2_lane(
+    args: argparse.Namespace,
+    *,
+    environ: dict[str, str] | None = None,
+) -> bool:
+    if not core_v2_enabled_from_env(environ):
+        return False
+    if getattr(args, "pool", None):
+        return False
+    if (getattr(args, "embody_backend", None) or "headless") != "headless":
+        return False
+    if getattr(args, "cli_label", None) or getattr(args, "script_label", None):
+        return False
+    if getattr(args, "restricted_worker", None) or getattr(args, "ci_repair_bindings", None):
+        return False
+    if getattr(args, "evaluator", None):
+        return False
+    if getattr(args, "reject_label", None) or getattr(args, "label_max_attempts", None):
+        return False
+    labels = [label for label in (getattr(args, "label", None) or []) if label]
+    if len(labels) > 1:
+        return False
+    return _effective_authority_is_local(args, environ=environ)
+
+
+@contextlib.contextmanager
+def mixed_v2_reconciler(
+    args: argparse.Namespace,
+    *,
+    repo: str | None,
+    db_path: Path | None = None,
+    override_file: Path | None = None,
+    machine: str | None = None,
+    managed_scope: tuple[str, str] | None = None,
+    environ: dict[str, str] | None = None,
+) -> Iterator[Callable[[], CycleReport | None]]:
+    """Run V2-only reconciliation alongside a legacy fallback lane when retained V2 work exists."""
+    env = os.environ if environ is None else environ
+    if not _structurally_eligible_for_v2_lane(args, environ=environ):
+        yield lambda: None
+        return
+    raw_labels = [label for label in (getattr(args, "label", None) or []) if label]
+    canonical_repo = canonicalize_remote(repo) if repo else None
+    raw_db = env.get("AGENT_DISPATCH_DB")
+    eff_db = (
+        db_path
+        if db_path is not None
+        else (Path(raw_db).expanduser() if raw_db else Path(load_config().db_path).expanduser())
+    )
+    eff_machine = (
+        machine
+        if machine is not None
+        else (
+            managed_scope[0]
+            if managed_scope is not None
+            else (getattr(args, "machine", None) or resolve_machine())
+        )
+    )
+    if not has_retained_v2_work(
+        eff_db, repo=canonical_repo, labels=raw_labels or None, machine=eff_machine
+    ):
+        yield lambda: None
+        return
+
+    exempt_labels = [
+        label for label in (getattr(args, "idle_nudge_exempt_label", None) or []) if label
+    ]
+    watched = set(raw_labels)
+    auto_suspend_on_idle = bool(watched) and watched.issubset(set(exempt_labels))
+    supervisor_id = (
+        getattr(args, "supervisor_id", None)
+        or f"core_v2:{canonical_repo or 'all'}:{','.join(raw_labels) or 'any'}"
+    )
+    target_agent = getattr(args, "headless_agent", None) or "task-worker"
+    max_concurrent = max(1, int(getattr(args, "max_concurrent", 1) or 1))
+    raw_max_attempts = getattr(args, "max_attempts", 3)
+    parsed_max_attempts = int(raw_max_attempts) if raw_max_attempts is not None else 3
+    max_attempts: int | None = None if parsed_max_attempts <= 0 else parsed_max_attempts
+    eff_overrides = overrides_path() if override_file is None else override_file
+    pool_instance = (
+        (supervisor_id, managed_scope[0], managed_scope[1])
+        if managed_scope is not None
+        else None
+    )
+    charter = getattr(args, "charter", None)
+    charter_name = charter.strip() if isinstance(charter, str) and charter.strip() else None
+    copilot_args = ["--agent", charter_name] if charter_name is not None else None
+    lane_agents = tuple(dict.fromkeys(a for a in ("acp", target_agent, charter_name) if a))
+    explicit_local = bool(getattr(args, "local", False))
+    raw_auth = env.get(AUTHORITY_ENV, "").strip().lower()
+    cli_authority_flag = "--local" if (explicit_local or raw_auth in {"local", "central"}) else None
+
+    store, supervisor = create_supervisor_v2(
+        db_path=eff_db,
+        supervisor_id=supervisor_id,
+        repo=canonical_repo,
+        target=target_agent,
+        machine=eff_machine,
+        labels=raw_labels or None,
+        max_concurrent=max_concurrent,
+        paused=_make_killswitch_predicate(
+            supervisor_id,
+            override_file=eff_overrides,
+            agents=lane_agents,
+            instance=pool_instance,
+        ),
+        task_admission_check=make_task_admission_filter(
+            supervisor_id, agents=lane_agents, instance=pool_instance
+        ),
+        cli_authority_flag=cli_authority_flag,
+        auto_suspend_on_idle=auto_suspend_on_idle,
+        idle_suspend_grace_seconds=DEFAULT_IDLE_SUSPEND_GRACE_SECONDS,
+        pickup_timeout_seconds=DEFAULT_PICKUP_TIMEOUT_SECONDS,
+        review_timeout_seconds=DEFAULT_REVIEW_TIMEOUT_SECONDS,
+        max_attempts=max_attempts,
+        prompt_builder=lambda task: format_lane_launch_prompt(
+            task,
+            supervisor_id=supervisor_id,
+            cli_authority_flag=cli_authority_flag,
+        ),
+        only_v2_managed=True,
+        bridge_copilot_args=copilot_args,
+    )
+    try:
+        yield supervisor.run_cycle
     finally:
         store.close()

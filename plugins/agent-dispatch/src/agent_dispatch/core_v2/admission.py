@@ -49,6 +49,78 @@ def no_active_legacy_reservation_sql(conn: sqlite3.Connection, table_alias: str 
     )
 
 
+def no_governed_relationship_sql(conn: sqlite3.Connection, table_alias: str = "tasks") -> str:
+    """Return a SQL AND-clause excluding tasks guarded by ``task_relationship_execution_guard_v6``."""
+    parts: list[str] = []
+    if has_table(conn, "task_events"):
+        te_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(task_events)")}
+        if "task_relationship" in te_cols:
+            parts.append(
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM task_events te "
+                f"  WHERE te.task_id = {table_alias}.id AND te.task_relationship IS NOT NULL"
+                ") "
+            )
+    if has_table(conn, "spawn_reservations"):
+        sr_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(spawn_reservations)")}
+        if "task_relationship_required" in sr_cols:
+            parts.append(
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM spawn_reservations sr "
+                f"  WHERE sr.task_id = {table_alias}.id AND sr.task_relationship_required = 1"
+                ") "
+            )
+    return "".join(parts)
+
+
+def has_retained_v2_work(
+    db_path: Path | str,
+    *,
+    repo: str | None = None,
+    labels: Sequence[str] | None = None,
+    machine: str | None = None,
+) -> bool:
+    """Return ``True`` when ``db_path`` has any retained V2 task, attachment, or cleanup in scope."""
+    path = Path(db_path)
+    if not path.exists():
+        return False
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    try:
+        if not has_table(conn, "tasks"):
+            return False
+        task_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)")}
+        if "core_v2_managed" not in task_cols:
+            return False
+        label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+        has_tm = "target_machine" in task_cols
+        tm_col = ", target_machine" if has_tm else ""
+        rows = conn.execute(
+            f"SELECT id{tm_col} FROM tasks "  # noqa: S608
+            "WHERE core_v2_managed = 1 "
+            "AND status IN ('queued', 'claimed', 'started', 'suspended', 'submitted') "
+            "AND (? IS NULL OR repo = ?) "
+            f"{label_sql}",
+            (repo, repo, *label_params),
+        ).fetchall()
+        for row in rows:
+            if not has_tm or row_machine_matches(row["target_machine"], machine):
+                return True
+        for tbl in ("v2_session_cleanups", "v2_workspace_cleanups", "v2_workspace_key_cleanups"):
+            if has_table(conn, tbl):
+                c_row = conn.execute(
+                    f"SELECT 1 FROM {tbl} WHERE (? IS NULL OR repo IS NULL OR repo = ?) LIMIT 1",  # noqa: S608
+                    (repo, repo),
+                ).fetchone()
+                if c_row is not None:
+                    return True
+        return False
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
 def normalized_machine_pin(raw: object) -> str | None:
     """Normalize a stored ``target_machine`` value (treating blank strings as unpinned)."""
     if not isinstance(raw, str):

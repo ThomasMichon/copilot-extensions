@@ -69,6 +69,7 @@ class _StoreAttachmentsMixin:
         *,
         expected_attempt: int,
         included_inbox_ids: Sequence[int] = (),
+        launch_prompt: str | None = None,
         now: float | None = None,
     ) -> TaskRecordV2:
         """Durably mark that ``bridge.ensure_session()`` is about to be invoked for this attempt."""
@@ -94,14 +95,17 @@ class _StoreAttachmentsMixin:
                     )
                     store._conn.execute(
                         "UPDATE tasks SET pending_launch_attempted = 1, "
+                        "pending_launch_prompt = COALESCE(pending_launch_prompt, ?), "
                         "pending_delivery_inbox_ids = COALESCE(pending_delivery_inbox_ids, ?), "
                         "updated_at = ? WHERE id = ?",
-                        (ids_json, ts, task_id),
+                        (launch_prompt, ids_json, ts, task_id),
                     )
                 else:
                     store._conn.execute(
-                        "UPDATE tasks SET pending_launch_attempted = 1, updated_at = ? WHERE id = ?",
-                        (ts, task_id),
+                        "UPDATE tasks SET pending_launch_attempted = 1, "
+                        "pending_launch_prompt = COALESCE(pending_launch_prompt, ?), "
+                        "updated_at = ? WHERE id = ?",
+                        (launch_prompt, ts, task_id),
                     )
                 updated = store._select_task(task_id)
                 store._conn.execute("COMMIT")
@@ -246,7 +250,8 @@ class _StoreAttachmentsMixin:
                         store._conn.execute(
                             "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
                             "claimed_at = NULL, not_before = ?, "
-                            "pending_launch_attempted = 0, pending_delivery_inbox_ids = NULL, "
+                            "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                            "pending_delivery_inbox_ids = NULL, "
                             "updated_at = ? WHERE id = ?",
                             (not_before, ts, task_id),
                         )
@@ -264,7 +269,8 @@ class _StoreAttachmentsMixin:
                         "claimed_at = NULL, not_before = ?, "
                         "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                         "pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                        "pending_launch_attempted = 0, pending_delivery_key = NULL, "
+                        "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                        "pending_delivery_key = NULL, "
                         "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                         "execution_key = NULL, updated_at = ? WHERE id = ?",
                         (not_before, ts, task_id),
@@ -524,7 +530,8 @@ class _StoreAttachmentsMixin:
                         "pickup_confirmed_at = NULL, core_v2_managed = 1, "
                         "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                         "pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                        "pending_launch_attempted = 0, pending_delivery_inbox_ids = NULL, "
+                        "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                        "pending_delivery_inbox_ids = NULL, "
                         "updated_at = ? WHERE id = ?",
                         (ts, ts, task_id),
                     )
@@ -542,7 +549,8 @@ class _StoreAttachmentsMixin:
                         "prompt = COALESCE(recovery_prompt, prompt), "
                         "recovery_prompt = NULL, pending_dedup_key = NULL, "
                         "pending_worktree_id = NULL, pending_launch_attempted = 0, "
-                        "pending_delivery_inbox_ids = NULL, updated_at = ? WHERE id = ?",
+                        "pending_launch_prompt = NULL, pending_delivery_inbox_ids = NULL, "
+                        "updated_at = ? WHERE id = ?",
                         (ts, task_id),
                     )
                 store._sync_legacy_task_fields_locked(
@@ -648,7 +656,8 @@ class _StoreAttachmentsMixin:
                     "parked_at = NULL, pickup_confirmed_at = NULL, not_before = 0.0, "
                     "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                    "pending_launch_attempted = 0, pending_delivery_key = NULL, "
+                    "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                    "pending_delivery_key = NULL, "
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                     "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "
                     "pending_closeout_delivery_inbox_ids = NULL, "

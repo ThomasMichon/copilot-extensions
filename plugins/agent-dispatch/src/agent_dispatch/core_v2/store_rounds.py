@@ -499,7 +499,8 @@ class _StoreRoundsMixin:
                     "pickup_confirmed_at = NULL, "
                     "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                    "pending_launch_attempted = 0, pending_delivery_key = NULL, "
+                    "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                    "pending_delivery_key = NULL, "
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                     "updated_at = ? WHERE id = ?",
                     (ts, ts, task_id),
@@ -699,7 +700,8 @@ class _StoreRoundsMixin:
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
                         "suspended_at = NULL, resume_started_at = NULL, "
                         "suspend_reason = NULL, not_before = 0.0, pending_dedup_key = NULL, "
-                        "pending_worktree_id = NULL, pending_launch_attempted = 0, prompt = ?, "
+                        "pending_worktree_id = NULL, pending_launch_attempted = 0, "
+                        "pending_launch_prompt = NULL, prompt = ?, "
                         "recovery_prompt = NULL, payload = ?, title = ?, labels = ?, "
                         "evaluator_ref = ?, exclusive_key = ?, updated_at = ? WHERE id = ?",
                         (
@@ -845,7 +847,8 @@ class _StoreRoundsMixin:
                         "UPDATE tasks SET status = 'abandoned', owner = NULL, lease_until = NULL, "
                         "round_started_at = NULL, suspended_at = NULL, suspend_reason = NULL, "
                         "not_before = 0.0, pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                        "pending_launch_attempted = 0, updated_at = ? WHERE id = ?",
+                        "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                        "updated_at = ? WHERE id = ?",
                         (ts, task_id),
                     )
                     store._audit(
@@ -890,7 +893,8 @@ class _StoreRoundsMixin:
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
                         "suspended_at = NULL, resume_started_at = NULL, "
                         "suspend_reason = NULL, not_before = 0.0, pending_dedup_key = NULL, "
-                        "pending_worktree_id = NULL, pending_launch_attempted = 0, prompt = ?, "
+                        "pending_worktree_id = NULL, pending_launch_attempted = 0, "
+                        "pending_launch_prompt = NULL, prompt = ?, "
                         "recovery_prompt = NULL, payload = ?, updated_at = ? WHERE id = ?",
                         (prompt_text, payload_json, ts, task_id),
                     )

@@ -58,6 +58,7 @@ def create_supervisor_v2(
     review_timeout_seconds: float | None = None,
     max_attempts: int | None = None,
     prompt_builder: Callable[[TaskRecordV2], str] | None = None,
+    only_v2_managed: bool = False,
     bridge: KeyedBridgeClient | None = None,
     workspaces: WorkspaceAuthority | None = None,
     with_workspaces: bool = True,
@@ -104,6 +105,7 @@ def create_supervisor_v2(
         review_timeout_seconds=review_timeout_seconds,
         max_attempts=max_attempts,
         prompt_builder=prompt_builder,
+        only_v2_managed=only_v2_managed,
     )
     return store, supervisor
 

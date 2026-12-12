@@ -183,7 +183,7 @@ def test_shared_db_full_multi_round_pr_lifecycle_with_coordinator_and_supervisor
     assert r1.dispatched == [task_id]
     assert len(bridge.ensure_calls) == 1
     assert task_id in bridge.ensure_calls[0][2]
-    assert sup_id in bridge.ensure_calls[0][2]
+    assert f"show {task_id}" in bridge.ensure_calls[0][2]
     coord_task = queue.get(task_id)
     assert coord_task is not None
     assert coord_task.status == "started"
@@ -500,7 +500,7 @@ def test_concurrent_rejection_nowake_steer_receipts_framing_and_classic_serve(
     assert t1_rec is not None
     t1_with_id = type(t1_rec)(**{**t1_rec.__dict__, "prompt": f"Review {t1.id} thoroughly."})
     framed = format_lane_launch_prompt(t1_with_id, supervisor_id=sup_id)
-    assert f"worker_id: {sup_id}" in framed
+    assert f"show {t1.id}" in framed
     assert format_lane_launch_prompt(
         type(t1_rec)(**{**t1_rec.__dict__, "prompt": framed}), supervisor_id=sup_id
     ) == framed

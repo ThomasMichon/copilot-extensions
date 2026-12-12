@@ -217,7 +217,7 @@ class QueueSuspendMixin:
                         f"(expected {expected_generation}, got {current.generation})"
                     )
                 if (
-                    expected_owner_session_id is not None
+                    (expected_generation is not None or expected_owner_session_id is not None)
                     and current.owner_session_id != expected_owner_session_id
                 ):
                     raise TaskError(

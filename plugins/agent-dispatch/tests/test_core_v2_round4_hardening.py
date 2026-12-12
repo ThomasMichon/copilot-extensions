@@ -1331,3 +1331,254 @@ def test_round6_opt_out_guard_cold_start_coordinator_yield_local_auth_and_mid_al
     assert deferred.pending_worktree_id == "wt-r4-1"
     assert deferred.pending_launch_attempted is False
     s_g.close()
+
+
+def test_round8_title_only_prompt_governed_skip_closeout_recovery_takeover_and_resume_fence(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Covers all 6 Round 7 review findings end-to-end."""
+    import json
+    import sqlite3
+    import pytest
+    from agent_dispatch.core_v2 import format_lane_launch_prompt, lane_runner
+    from agent_dispatch.core_v2.lane_runner import mixed_v2_reconciler
+    from agent_dispatch.queue_records import TaskError
+
+    repo = "forge.example/org/app"
+
+    # --- Finding [1]: Title-only task launch prompt includes title + agent-dispatch show <id> ---
+    db1 = tmp_path / "r8-main.db"
+    q1 = TaskQueue(db1)
+    s1 = TaskStoreV2(db1)
+    t_title = q1.create("Fix the build", repo=repo, labels=["pr-review"], now=10.0)
+    assert isinstance(t_title, Task)
+    rec_title = s1.get_task(t_title.id)
+    assert rec_title is not None and rec_title.prompt == ""
+    framed_title = format_lane_launch_prompt(rec_title, supervisor_id="sup-1", cli_authority_flag="--local")
+    assert "Fix the build" in framed_title
+    assert f"agent-dispatch --local show {t_title.id}" in framed_title
+    assert "owner" in framed_title
+
+    # --- Finding [3]: Yielded legacy task with governed task_relationship is skipped by V2 ---
+    t_gov = q1.create("Governed legacy", repo=repo, prompt="gov", labels=["pr-review"], now=11.0)
+    t_plain = q1.create("Plain V2", repo=repo, prompt="plain", labels=["pr-review"], now=12.0)
+    assert isinstance(t_gov, Task) and isinstance(t_plain, Task)
+    with sqlite3.connect(str(db1)) as conn:
+        conn.execute(
+            "INSERT INTO task_events (task_id, ts, from_status, to_status, worker, note, task_relationship) "
+            "VALUES (?, ?, 'queued', 'claimed', 'gov-worker', 'claim', ?)",
+            (t_gov.id, 11.5, json.dumps({"state": "bound", "request": {"generation": 1}})),
+        )
+        conn.commit()
+    b1 = _FakeBridge()
+    w1 = _FakeWorkspaces()
+    sup1 = SupervisorV2(
+        store=s1,
+        bridge=b1,
+        workspaces=w1,
+        supervisor_id="lane:r8",
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=4,
+    )
+    r1 = sup1.run_cycle(now=15.0)
+    assert t_gov.id not in r1.dispatched
+    assert t_plain.id in r1.dispatched
+    assert not any("task relationship" in e for e in r1.errors)
+
+    # --- Finding [4]: Detached closeout task can be claimed for closeout-only recovery ---
+    t_close = q1.create(
+        "Closeout recovery PR",
+        repo=repo,
+        prompt="ORIGINAL GOAL DO NOT RESTART",
+        labels=["pr-review"],
+        source="recipe",
+        origin_ref="emitter-1",
+        now=20.0,
+    )
+    assert isinstance(t_close, Task)
+    assert t_close.id in sup1.run_cycle(now=22.0).dispatched
+    att_c = s1.active_attachment(t_close.id)
+    assert att_c is not None
+    q1.suspend(t_close.id, "lane:r8", reason="awaiting author", now=24.0)
+    snap = q1.relevance_snapshot(t_close.id)
+    rel = q1.reconcile_task_relevance(
+        t_close.id,
+        request_id="rel-r8-1",
+        scope=RelevanceScope(repo=repo, source="recipe", origin_ref="emitter-1"),
+        expected_generation=snap["generation"],
+        expected_revision=snap["revision"],
+        verdict="obsolete",
+        reason="PR merged",
+        observation_ref="pr:99:merged",
+        reporter="emitter-1",
+        now=26.0,
+    )
+    assert rel["decision"] == "closeout_pending"
+    # Simulate lost Bridge session during resume: detaches, requeues, and recovers with closeout-only prompt!
+    b1.sessions.pop(att_c.bridge_session_id, None)
+    r_rec = sup1.run_cycle(now=28.0)
+    assert t_close.id in r_rec.dispatched
+    new_att_c = s1.active_attachment(t_close.id)
+    assert new_att_c is not None and new_att_c.bridge_session_id != att_c.bridge_session_id
+    relaunch_prompt = b1.ensure_calls[-1][2]
+    assert "PR merged" in relaunch_prompt
+    assert "ORIGINAL GOAL DO NOT RESTART" not in relaunch_prompt
+
+    # --- Finding [6]: resume() with expected_generation checks expected_owner_session_id=None ---
+    t_fence = q1.create("Fence check", repo=repo, prompt="fence", labels=["pr-review"], now=40.0)
+    assert isinstance(t_fence, Task)
+    assert t_fence.id in sup1.run_cycle(now=42.0).dispatched
+    q1.suspend(t_fence.id, "lane:r8", reason="wait", now=44.0)
+    susp_row = q1.get(t_fence.id)
+    assert susp_row is not None and susp_row.owner_session_id is not None
+    with pytest.raises(TaskError, match="owner_session_id changed"):
+        q1.resume(
+            t_fence.id,
+            "lane:r8",
+            expected_generation=susp_row.generation,
+            expected_owner_session_id=None,
+            now=45.0,
+        )
+    s1.close()
+
+    # --- Finding [5]: Takeover replays persisted creation prompt without creation_conflict ---
+    db5 = tmp_path / "r8-takeover.db"
+    q5 = TaskQueue(db5)
+    s5 = TaskStoreV2(db5)
+    t_tk = q5.create("Takeover PR", repo=repo, prompt="review takeover", labels=["pr-review"], now=10.0)
+    assert isinstance(t_tk, Task)
+
+    class _StrictKeyBridge(_FakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bound_prompts: dict[str, tuple[str, str]] = {}
+            self.drop_first = True
+
+        def ensure_session(
+            self,
+            *,
+            dedup_key: str,
+            target: str | None,
+            worktree_id: str | None,
+            prompt: str,
+            task_id: str,
+        ) -> BridgeSessionRef:
+            existing = self.bound_prompts.get(dedup_key)
+            if existing is not None:
+                prev_prompt, prev_sid = existing
+                if prev_prompt != prompt:
+                    raise RuntimeError("creation_conflict: prompt mismatch for dedup_key")
+                self.ensure_calls.append((dedup_key, worktree_id, prompt))
+                return BridgeSessionRef(session_id=prev_sid, worktree_id=worktree_id)
+            ref = super().ensure_session(
+                dedup_key=dedup_key, target=target, worktree_id=worktree_id, prompt=prompt, task_id=task_id
+            )
+            self.bound_prompts[dedup_key] = (prompt, ref.session_id)
+            if self.drop_first:
+                self.drop_first = False
+                raise RuntimeError("lost response after Bridge accepted create")
+            return ref
+
+    b5 = _StrictKeyBridge()
+    w5 = _FakeWorkspaces()
+    sup_a = SupervisorV2(
+        store=s5,
+        bridge=b5,
+        workspaces=w5,
+        supervisor_id="sup-a",
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=1,
+        prompt_builder=lambda t: f"supervisor=sup-a task={t.id}\n{t.prompt}",
+    )
+    sup_b = SupervisorV2(
+        store=s5,
+        bridge=b5,
+        workspaces=w5,
+        supervisor_id="sup-b",
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=1,
+        prompt_builder=lambda t: f"supervisor=sup-b task={t.id}\n{t.prompt}",
+    )
+    # sup-a creates session in Bridge, loses response -> yields preserving pending key & prompt.
+    r_a = sup_a.run_cycle(now=12.0)
+    assert r_a.dispatched == [] and r_a.errors
+    mid = s5.get_task(t_tk.id)
+    assert mid is not None and mid.pending_launch_prompt is not None
+    # sup-b takes over after backoff -> replays persisted prompt verbatim (NO creation_conflict!).
+    r_b = sup_b.run_cycle(now=100.0)
+    assert r_b.dispatched == [t_tk.id] and r_b.errors == []
+    assert b5.ensure_calls[-1][2] == b5.ensure_calls[0][2]
+    assert s5.active_attachment(t_tk.id) is not None
+    s5.close()
+
+    # --- Finding [2]: Mixed-engine restart preserves V2 reconciliation during legacy fallback ---
+    db2 = tmp_path / "r8-mixed.db"
+    q2 = TaskQueue(db2)
+    s2 = TaskStoreV2(db2)
+    b2 = _FakeBridge()
+    w2 = _FakeWorkspaces()
+    t_v2 = q2.create("Parked V2 PR", repo=repo, prompt="v2 work", labels=["pr-review"], now=10.0)
+    t_leg = q2.create("Retained legacy PR", repo=repo, prompt="legacy work", labels=["pr-review"], now=11.0)
+    assert isinstance(t_v2, Task) and isinstance(t_leg, Task)
+    sup_init = SupervisorV2(
+        store=s2,
+        bridge=b2,
+        workspaces=w2,
+        supervisor_id="lane:mixed",
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=2,
+    )
+    # Give t_leg an active legacy spawn reservation and claim/park t_v2 under V2.
+    q2.reserve_spawn(t_leg.id, reserved_by="legacy-sup", now=12.5)
+    assert sup_init.run_cycle(now=14.0).dispatched == [t_v2.id]
+    q2.suspend(t_v2.id, "lane:mixed", reason="wait", now=16.0)
+    q2.submit_steer(t_v2.id, fields={"round": 2}, wake_requested=True, wake_message="Wake V2", now=18.0)
+    s2.close()
+
+    args = argparse.Namespace(
+        label=["pr-review"],
+        idle_nudge_exempt_label=[],
+        disposable_cli_label=[],
+        supervisor_id="lane:mixed",
+        headless_agent="pr-reviewer",
+        max_concurrent=4,
+        max_attempts=3,
+        once=True,
+        charter=None,
+        local=True,
+    )
+    # Default-on lane falls back to legacy because t_leg has retained legacy work.
+    assert not can_run_local_headless_lane_v2(
+        args, environ={}, repo=repo, db_path=db2, machine="host-a"
+    )
+    from agent_dispatch.core_v2 import runtime as core_v2_runtime
+
+    real_create = core_v2_runtime.create_supervisor_v2
+
+    def _spy_mixed(**kwargs: Any) -> tuple[TaskStoreV2, SupervisorV2]:
+        kwargs["bridge"] = b2
+        kwargs["workspaces"] = w2
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(lane_runner, "create_supervisor_v2", _spy_mixed)
+    with mixed_v2_reconciler(
+        args,
+        repo=repo,
+        db_path=db2,
+        override_file=tmp_path / "ov.json",
+        machine="host-a",
+        environ={},
+    ) as v2_tick:
+        rep = v2_tick()
+    assert rep is not None
+    assert rep.resumed_tasks == [t_v2.id]
+    assert "Wake V2" in b2.message_calls[-1][1]

@@ -81,6 +81,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
         review_timeout_seconds: float | None = None,
         max_attempts: int | None = None,
         prompt_builder: Callable[[TaskRecordV2], str] | None = None,
+        only_v2_managed: bool = False,
         suspended_probe_interval_seconds: float = 300.0,
         park_retry_base_seconds: float = 15.0,
         steer_retry_base_seconds: float = 15.0,
@@ -113,6 +114,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
         )
         self._max_attempts = int(max_attempts) if max_attempts is not None else None
         self._prompt_builder = prompt_builder
+        self._only_v2_managed = bool(only_v2_managed)
         self._suspended_probe_interval_seconds = max(0.0, float(suspended_probe_interval_seconds))
         self._park_retry_base_seconds = max(0.0, float(park_retry_base_seconds))
         self._steer_retry_base_seconds = max(0.0, float(steer_retry_base_seconds))
@@ -716,6 +718,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     labels=self._labels,
                     lease_seconds=self._lease_seconds,
                     pending_only=True,
+                    only_v2_managed=self._only_v2_managed,
                     exclude_pending_cleanups=True,
                     task_filter=self._task_admission_check,
                     now=ts,
@@ -738,6 +741,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     machine=self._machine,
                     labels=self._labels,
                     lease_seconds=self._lease_seconds,
+                    only_v2_managed=self._only_v2_managed,
                     exclude_pending_cleanups=True,
                     task_filter=self._task_admission_check,
                     now=ts,
@@ -846,19 +850,24 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         if entry.body.strip() == claimed.prompt.strip()
                     )
                 )
+                launch_prompt = (
+                    claimed.pending_launch_prompt
+                    if claimed.pending_launch_prompt is not None
+                    else (
+                        self._prompt_builder(claimed)
+                        if self._prompt_builder is not None
+                        else claimed.prompt
+                    )
+                )
                 self._store.record_pending_launch_attempted(
                     claimed.id,
                     self._supervisor_id,
                     expected_attempt=claimed.attempt,
                     included_inbox_ids=pre_launch_inbox_ids,
+                    launch_prompt=launch_prompt,
                     now=ts,
                 )
                 launch_attempted = True
-                launch_prompt = (
-                    self._prompt_builder(claimed)
-                    if self._prompt_builder is not None
-                    else claimed.prompt
-                )
                 ref = self._bridge.ensure_session(
                     dedup_key=dedup_key,
                     target=claimed.target or self._target,

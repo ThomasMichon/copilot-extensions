@@ -961,28 +961,33 @@ def _run_supervise(args: argparse.Namespace) -> int:
             # A one-shot poll exits before any grace window could expire.
             dormant_grace_seconds=0.0 if args.once else _dormant_grace_seconds(),
         )
-        if args.once:
-            spawned = sup.poll_once()
-            from .supervisor_relevance_finalize_first import drain as drain_finalize_first
+        from .core_v2.lane_runner import mixed_v2_reconciler
 
-            return _emit({"spawned": spawned, "finalize_first": drain_finalize_first(sup)})
+        with mixed_v2_reconciler(args, repo=repo, managed_scope=managed_scope) as v2_reconcile:
+            if args.once:
+                spawned = sup.poll_once()
+                v2_reconcile()
+                from .supervisor_relevance_finalize_first import drain as drain_finalize_first
 
-        def _on_cycle(spawned: list[str]) -> None:
-            if spawned:
-                print(
-                    f"agent-dispatch supervise: spawned {len(spawned)} task(s): "
-                    f"{', '.join(spawned)}",
-                    file=sys.stderr,
+                return _emit({"spawned": spawned, "finalize_first": drain_finalize_first(sup)})
+
+            def _on_cycle(spawned: list[str]) -> None:
+                v2_reconcile()
+                if spawned:
+                    print(
+                        f"agent-dispatch supervise: spawned {len(spawned)} task(s): "
+                        f"{', '.join(spawned)}",
+                        file=sys.stderr,
+                    )
+
+            profile = os.environ.pop("AGENT_DISPATCH_SUPERVISOR_PROFILE", None)
+            profile_generation = os.environ.pop("AGENT_DISPATCH_SUPERVISOR_PROFILE_GENERATION", None)
+            if profile:
+                from .supervisor_lane_status import serve_classic
+
+                serve_classic(
+                    sup, args.interval, Path(profile), profile_generation, _on_cycle,
                 )
-
-        profile = os.environ.pop("AGENT_DISPATCH_SUPERVISOR_PROFILE", None)
-        profile_generation = os.environ.pop("AGENT_DISPATCH_SUPERVISOR_PROFILE_GENERATION", None)
-        if profile:
-            from .supervisor_lane_status import serve_classic
-
-            serve_classic(
-                sup, args.interval, Path(profile), profile_generation, _on_cycle,
-            )
-        else:
-            sup.serve(interval=args.interval, on_cycle=_on_cycle)
+            else:
+                sup.serve(interval=args.interval, on_cycle=_on_cycle)
     return 0
