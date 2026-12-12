@@ -25,6 +25,12 @@ import yaml
 
 from agent_dispatch import install_paths, peer_launch
 
+from .models import (
+    BridgeAdapterError as BridgeAdapterError,
+    BridgeDeliveryTerminalError as BridgeDeliveryTerminalError,
+    BridgePreAdmissionError as BridgePreAdmissionError,
+    BridgeSessionNotFoundError as BridgeSessionNotFoundError,
+)
 from .supervisor import BridgeSessionRef, BridgeSessionStatus
 
 _DEFAULT_TIMEOUT_S = 30.0
@@ -38,10 +44,6 @@ WORKSPACE_CREATION_PROTOCOL_VERSION = 34
 _AUTH_SCHEME = "Bear" + "er"
 
 SessionKeyLookup = Callable[[str], str | None]
-
-
-class BridgeAdapterError(RuntimeError):
-    """Raised when ``agent-bridge`` HTTP discovery, auth, or an RPC fails."""
 
 
 def build_authorization_header(token: str) -> str:
@@ -74,6 +76,7 @@ class _CachedConnection:
     directory_creation_supported: bool = False
     remote_directory_creation_supported: bool = False
     directory_replay_supported: bool = False
+    managed_messages_supported: bool = False
 
 
 def resolve_bridge_config_dir(
@@ -333,6 +336,10 @@ class HttpKeyedBridgeClient:
             if code in allow_statuses:
                 return code, _decode_json_optional(raw_err)
             detail = _extract_error_detail(raw_err) or str(exc)
+            if method == "POST" and path == "/api/v1/sessions/workspace-creations" and code in {400, 401, 403, 422}:
+                raise BridgePreAdmissionError(
+                    f"agent-bridge {method} {path} rejected before admission ({code}): {detail}"
+                ) from exc
             raise BridgeAdapterError(f"agent-bridge {method} {path} failed ({code}): {detail}") from exc
         except (OSError, urllib.error.URLError) as exc:
             self._invalidate_connection()
@@ -345,6 +352,14 @@ class HttpKeyedBridgeClient:
                     retry_on_conn_refresh=False,
                     settle_404_on_discovered=settle_404_on_discovered,
                 )
+            conn_refused = isinstance(exc, ConnectionRefusedError) or (
+                isinstance(exc, urllib.error.URLError)
+                and isinstance(getattr(exc, "reason", None), ConnectionRefusedError)
+            )
+            if conn_refused and method == "POST" and path == "/api/v1/sessions/workspace-creations":
+                raise BridgePreAdmissionError(
+                    f"agent-bridge {method} {path} connection refused before admission: {exc}"
+                ) from exc
             raise BridgeAdapterError(f"agent-bridge {method} {path} unreachable: {exc}") from exc
         self._clear_settled_absent(path)
         return status, _decode_json_optional(raw)
@@ -391,6 +406,7 @@ class HttpKeyedBridgeClient:
         replay_ok = dir_ok or remote_dir_ok or (
             isinstance(caps, dict) and caps.get("directory_keyed_creation_replay") == 1
         )
+        managed_msg_ok = isinstance(caps, dict) and caps.get("durable_managed_messages") == 1
         with self._conn_lock:
             if self._cached_conn is conn:
                 self._cached_conn = _CachedConnection(
@@ -404,6 +420,7 @@ class HttpKeyedBridgeClient:
                     directory_creation_supported=dir_ok,
                     remote_directory_creation_supported=remote_dir_ok,
                     directory_replay_supported=replay_ok,
+                    managed_messages_supported=managed_msg_ok,
                 )
         if require_directory_creation:
             satisfied = (
@@ -425,6 +442,28 @@ class HttpKeyedBridgeClient:
                     f"agent-bridge daemon does not advertise {cap_name} capability; "
                     "refusing directory-only keyed creation"
                 )
+
+    def require_workspace_creation_support(
+        self,
+        *,
+        require_directory_creation: bool = False,
+        remote_target: bool = False,
+        replay_only: bool = False,
+        target: str | None = None,
+        worktree_id: str | None = None,
+        task_id: str = "",
+    ) -> None:
+        """Fail before launch admission if Bridge lacks required keyed workspace-creation support."""
+        if not target and worktree_id:
+            raise ValueError(
+                f"Cannot bind worktree_id={worktree_id!r} without a target agent "
+                f"(task={task_id}): anonymous agent-bridge sessions ignore worktree_id"
+            )
+        self._require_workspace_creation_protocol(
+            require_directory_creation=require_directory_creation,
+            remote_target=remote_target,
+            replay_only=replay_only,
+        )
 
     def require_directory_creation_support(
         self,
@@ -509,10 +548,30 @@ class HttpKeyedBridgeClient:
             raise BridgeAdapterError(
                 f"agent-bridge GET /api/v1/sessions/{bridge_session_id} returned invalid payload"
             )
+        raw_q = body.get("pending_queue_count", body.get("queued_prompts"))
+        pending_q = int(raw_q) if isinstance(raw_q, int) and not isinstance(raw_q, bool) else None
         return BridgeSessionStatus(
             session_id=str(body.get("session_id") or bridge_session_id),
             state=str(body["status"]).lower(),
+            pending_queue_count=pending_q,
         )
+
+    def has_pending_receiver_work(self, bridge_session_id: str) -> bool:
+        """Return whether Bridge still holds queued undelivered prompts for ``bridge_session_id``."""
+        quoted = urllib.parse.quote(bridge_session_id, safe="")
+        code, body = self._request_json(
+            "GET",
+            f"/api/v1/sessions/{quoted}/queue",
+            allow_statuses=frozenset({404}),
+            settle_404_on_discovered=True,
+        )
+        if code == 404:
+            return False
+        if not isinstance(body, dict) or not isinstance(body.get("pending"), list):
+            raise BridgeAdapterError(
+                f"agent-bridge GET /api/v1/sessions/{bridge_session_id}/queue returned invalid payload"
+            )
+        return len(body["pending"]) > 0
 
     def stop_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
         """Idempotently end ``bridge_session_id`` (204/200/404 all confirm stopped)."""
@@ -525,13 +584,183 @@ class HttpKeyedBridgeClient:
             settle_404_on_discovered=True,
         )
 
-    def stop_session_by_dedup_key(self, dedup_key: str, *, stop_dedup_key: str) -> bool:
-        """Stop any session created for ``dedup_key`` via owner-supported lookup, failing closed.
+    def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+        """Stop ``bridge_session_id`` while preserving its state and native conversation for resume."""
+        _ = dedup_key  # POST /stop?force=true&reap_host=true is idempotent on bridge_session_id.
+        quoted = urllib.parse.quote(bridge_session_id, safe="")
+        self._request_json(
+            "POST",
+            f"/api/v1/sessions/{quoted}/stop?force=true&reap_host=true",
+            allow_statuses=frozenset({404}),
+            settle_404_on_discovered=True,
+        )
+
+    def resume_session(
+        self,
+        bridge_session_id: str,
+        *,
+        allow_already_active: bool = False,
+    ) -> BridgeSessionRef:
+        """Resume a parked/stopped/disconnected-idle Bridge session in place; raise ``BridgeSessionNotFoundError`` on 404.
+
+        When ``allow_already_active=True`` (used when probing an ``idle`` session whose
+        underlying client transport may or may not still be connected), an HTTP 409
+        explicitly reporting that the session is already ``idle`` or ``running`` is
+        treated as confirmation that the transport is live. Any other 409 conflict
+        still raises :class:`BridgeAdapterError`.
+        """
+        quoted = urllib.parse.quote(bridge_session_id, safe="")
+        allow_codes = frozenset({404, 409}) if allow_already_active else frozenset({404})
+        code, body = self._request_json(
+            "POST",
+            f"/api/v1/sessions/{quoted}/resume",
+            body={},
+            allow_statuses=allow_codes,
+            settle_404_on_discovered=True,
+        )
+        if code == 404:
+            raise BridgeSessionNotFoundError(
+                f"agent-bridge session {bridge_session_id!r} not found for resume"
+            )
+        if code == 409:
+            detail = str(body.get("detail") or "") if isinstance(body, dict) else ""
+            lower_detail = detail.lower()
+            if "is idle, not stopped" in lower_detail or "is running, not stopped" in lower_detail:
+                return BridgeSessionRef(session_id=bridge_session_id)
+            raise BridgeAdapterError(
+                f"agent-bridge POST /api/v1/sessions/{bridge_session_id}/resume rejected (409): {detail}"
+            )
+        if not isinstance(body, dict):
+            raise BridgeAdapterError(
+                f"agent-bridge POST /api/v1/sessions/{bridge_session_id}/resume returned invalid payload"
+            )
+        resolved_sid = str(body.get("session_id") or bridge_session_id)
+        resolved_wt = _extract_created_worktree_id(body)
+        return BridgeSessionRef(session_id=resolved_sid, worktree_id=resolved_wt)
+
+    def _require_managed_messages_capability(self) -> None:
+        """Verify the Bridge daemon advertises receiver-deduplicated ``durable_managed_messages``."""
+        conn = self._connection()
+        if conn.managed_messages_supported:
+            return
+        _code, health = self._request_json("GET", "/health")
+        if not isinstance(health, dict):
+            raise BridgeAdapterError(
+                "agent-bridge /health returned invalid payload; refusing idempotent prompt delivery"
+            )
+        caps = health.get("capabilities")
+        managed_msg_ok = isinstance(caps, dict) and caps.get("durable_managed_messages") == 1
+        with self._conn_lock:
+            if self._cached_conn is conn:
+                self._cached_conn = _CachedConnection(
+                    base_url=conn.base_url,
+                    token=conn.token,
+                    config_dir=conn.config_dir,
+                    auth_mtime_ns=conn.auth_mtime_ns,
+                    endpoint_mtime_ns=conn.endpoint_mtime_ns,
+                    expires_at=conn.expires_at,
+                    creation_supported=conn.creation_supported,
+                    directory_creation_supported=conn.directory_creation_supported,
+                    remote_directory_creation_supported=conn.remote_directory_creation_supported,
+                    directory_replay_supported=conn.directory_replay_supported,
+                    managed_messages_supported=managed_msg_ok,
+                )
+        if not managed_msg_ok:
+            raise BridgeAdapterError(
+                "agent-bridge daemon does not advertise durable_managed_messages capability; "
+                "refusing non-idempotent prompt delivery"
+            )
+
+    def require_managed_messages_support(self) -> None:
+        """Fail closed before resuming or marking delivery if Bridge lacks ``durable_managed_messages``."""
+        self._require_managed_messages_capability()
+
+    def submit_prompt(
+        self,
+        bridge_session_id: str,
+        prompt: str,
+        *,
+        queue: bool = True,
+        caller_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Submit or FIFO-queue a follow-up prompt to an existing Bridge session.
+
+        When ``idempotency_key`` is supplied, requires ``durable_managed_messages``
+        and submits to ``POST /api/v1/sessions/{id}/messages`` so lost responses
+        retry without duplicating execution or triggering successor handoff.
+        Terminal-undelivered receipts (``removed`` / ``target_changed``) raise
+        :class:`BridgeDeliveryTerminalError`.
+        """
+        quoted = urllib.parse.quote(bridge_session_id, safe="")
+        if idempotency_key is not None:
+            self._require_managed_messages_capability()
+            msg_payload: dict[str, Any] = {
+                "prompt": prompt,
+                "idempotency_key": idempotency_key,
+            }
+            if caller_id:
+                msg_payload["caller_id"] = caller_id
+            code, body = self._request_json(
+                "POST",
+                f"/api/v1/sessions/{quoted}/messages",
+                body=msg_payload,
+                allow_statuses=frozenset({404}),
+                settle_404_on_discovered=True,
+            )
+            if code == 404:
+                raise BridgeSessionNotFoundError(
+                    f"agent-bridge session {bridge_session_id!r} not found for message delivery"
+                )
+            if not isinstance(body, dict):
+                raise BridgeAdapterError(
+                    f"agent-bridge POST /api/v1/sessions/{bridge_session_id}/messages returned invalid payload"
+                )
+            delivery_state = str(body.get("delivery_state") or "").lower()
+            if delivery_state in {"removed", "target_changed"}:
+                raise BridgeDeliveryTerminalError(
+                    f"agent-bridge message {idempotency_key!r} on {bridge_session_id!r} "
+                    f"ended in terminal-undelivered state {delivery_state!r}"
+                )
+            return body
+
+        payload: dict[str, Any] = {"prompt": prompt, "queue": bool(queue)}
+        if caller_id:
+            payload["caller_id"] = caller_id
+        code, body = self._request_json(
+            "POST",
+            f"/api/v1/sessions/{quoted}/turns",
+            body=payload,
+            allow_statuses=frozenset({404}),
+            settle_404_on_discovered=True,
+        )
+        if code == 404:
+            raise BridgeSessionNotFoundError(
+                f"agent-bridge session {bridge_session_id!r} not found for prompt submission"
+            )
+        if not isinstance(body, dict):
+            raise BridgeAdapterError(
+                f"agent-bridge POST /api/v1/sessions/{bridge_session_id}/turns returned invalid payload"
+            )
+        return body
+
+    def stop_session_by_dedup_key(
+        self,
+        dedup_key: str,
+        *,
+        stop_dedup_key: str,
+        project: str | None = None,
+        creation_request: dict[str, Any] | None = None,
+        allow_settled_absent: bool = False,
+    ) -> bool:
+        """Stop any session created for ``dedup_key`` via non-creating lookup, failing closed.
 
         Keyed workspace creation stamps ``caller_id = acquisition:creation:<digest>``
         rather than the raw ``dedup_key``, so an empty ``GET /api/v1/sessions``
-        match is NOT proof of absence. Returns ``False`` unless an owner-supported
-        lookup conclusively resolves or confirms absence of the session.
+        match is NOT proof of absence by default. Never invokes ``ensure_session``
+        during teardown. When ``allow_settled_absent=True`` (used by the supervisor
+        only after a bounded settle grace with healthy Bridge responses), an empty
+        match across both raw and hashed caller IDs confirms absence non-destructively.
         """
         if self._session_key_lookup is not None:
             resolved_sid = self._session_key_lookup(dedup_key)
@@ -545,20 +774,50 @@ class HttpKeyedBridgeClient:
         _code, body = self._request_json("GET", "/api/v1/sessions")
         if not isinstance(body, dict) or not isinstance(body.get("sessions"), list):
             raise BridgeAdapterError("agent-bridge GET /api/v1/sessions returned invalid payload")
+        expected_callers = {dedup_key}
+        if project:
+            expected_callers.add(workspace_creation_caller_id(project, dedup_key))
+        if isinstance(creation_request, dict):
+            req_payload = creation_request.get("payload")
+            raw_dir = req_payload.get("target_dir") if isinstance(req_payload, dict) else None
+            if isinstance(raw_dir, str) and raw_dir.strip():
+                expected_callers.add(workspace_creation_caller_id(raw_dir.strip(), dedup_key))
+            raw_proj = creation_request.get("project")
+            if isinstance(raw_proj, str) and raw_proj.strip():
+                expected_callers.add(workspace_creation_caller_id(raw_proj.strip(), dedup_key))
         matched = False
         for item in body["sessions"]:
             if not isinstance(item, dict):
                 continue
             item_caller = str(item.get("caller_id") or "")
             item_key = str(item.get("creation_key") or "")
-            if item_caller != dedup_key and item_key != dedup_key:
+            item_expected = set(expected_callers)
+            for scope in _session_item_scopes(item):
+                item_expected.add(workspace_creation_caller_id(scope, dedup_key))
+            if item_caller not in item_expected and item_key != dedup_key:
                 continue
             matched = True
             sid = str(item.get("session_id") or "")
             status = str(item.get("status") or "").lower()
             if sid and status != "ended":
                 self.stop_session(sid, dedup_key=stop_dedup_key)
-        return matched
+        return matched or bool(allow_settled_absent)
+
+
+def _session_item_scopes(item: dict[str, Any]) -> tuple[str, ...]:
+    """Extract project/cwd scopes from a ``GET /api/v1/sessions`` item for caller_id matching."""
+    scopes: list[str] = []
+    for key in ("project", "cwd"):
+        val = item.get(key)
+        if isinstance(val, str) and val.strip():
+            scopes.append(val.strip())
+    target = item.get("target")
+    if isinstance(target, dict):
+        for key in ("project", "cwd"):
+            val = target.get(key)
+            if isinstance(val, str) and val.strip():
+                scopes.append(val.strip())
+    return tuple(scopes)
 
 
 def _extract_created_worktree_id(created: dict[str, Any]) -> str | None:

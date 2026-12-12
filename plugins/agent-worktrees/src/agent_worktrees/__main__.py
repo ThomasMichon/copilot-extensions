@@ -124,7 +124,7 @@ from . import (
     reclaim,
     sessions,
     sessions_pane_retire,  # noqa: F401 -- compatibility re-export (handoff_cutover.py tests patch m.sessions_pane_retire)
-    charter_metadata, terminal_identity, tracking, tracking_lifecycle,
+    charter_metadata, startup_policy, terminal_identity, tracking, tracking_lifecycle,
 )
 procs = _procs_module
 
@@ -1343,6 +1343,7 @@ def _worktree_to_dict(
         effort_state = effort_focus.inspect_effort(Path(rec.worktree_path), rec.active_effort)
         d["active_effort"] = effort_state.to_dict()
     charter_metadata.attach_charter(d, rec)
+    startup_policy.attach_startup_state(d, rec)
     d["follow_up"] = rec.follow_up or bool(effort_state and effort_state.active)
     if rec.paused:
         d["paused"] = True
@@ -6667,6 +6668,7 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
         "fleet": ("list_views_cli", "run_fleet"),
         "reconcile": ("reconcile_cli", "run_reconcile"),
         "delegates": ("delegate_cli", "run_delegates"),
+        "startup-reconcile": ("startup_reconcile_cli", "run_startup_reconcile"),
     }
     if args_list[0] in _manual_verb_modules:
         mod_name, func_name = _manual_verb_modules[args_list[0]]
