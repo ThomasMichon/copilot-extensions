@@ -1317,13 +1317,9 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                 else None
             )
             try:
-                if (
-                    unit is not None and unit.companion_resolution is not None
-                    and unit.proc is not None and unit.proc.poll() is not None
-                ):
-                    self._companion().retire_crashed(
-                        unit.companion_resolution, _companion_process(unit.proc),
-                    )
+                if unit is not None and unit.companion_resolution is not None and unit.proc is not None and unit.proc.poll() is not None:
+                    self._note_unit_crashed(unit, self.clock())
+                    self._companion().retire_crashed(unit.companion_resolution, _companion_process(unit.proc))
                     unit.proc = None
                 if previous is None and unit is None:
                     accepted = self._companion_resolutions.get(rid)
@@ -1401,9 +1397,11 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                             # reconciliation of any other companion.
                             continue
                         if healthy is not False:
+                            self._note_unit_healthy(unit, self.clock())
                             continue
                         summary.unhealthy.append(rid)
                     else:
+                        self._note_unit_crashed(unit, self.clock())
                         if self.max_restarts is not None and unit.restarts >= self.max_restarts:
                             unit.dead = True
                             continue
@@ -1450,8 +1448,8 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                 self._managed_launch_failures.pop(rid, None)
                 launched_unit = self._units[rid]
                 launched_unit.restarts = restarts
-                if crashed:
-                    launched_unit.restart_after = self.clock() + self.restart_backoff
+                if crashed and unit is not None:
+                    self._apply_crash_backoff(unit, launched_unit, self.clock())
             except (
                 CompanionError, CompanionIndeterminate, ManagedRuntimeError,
                 OSError, ValueError, subprocess.SubprocessError,
