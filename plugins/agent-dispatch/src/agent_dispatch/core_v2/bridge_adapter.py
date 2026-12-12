@@ -183,10 +183,13 @@ class HttpKeyedBridgeClient:
         self._cached_conn: _CachedConnection | None = None
         # Bounded per-path settled-absence cache keyed by (base_url, active.json mtime, expires_at).
         self._settled_absent: dict[str, tuple[str, int | None, float]] = {}
+        # Bounded local-target classification cache keyed by qualified name -> (base_url, mtime, is_local, expires_at).
+        self._target_local_cache: dict[str, tuple[str, int | None, bool, float]] = {}
 
     def _invalidate_connection(self) -> None:
         with self._conn_lock:
             self._cached_conn = None
+            self._target_local_cache.clear()
 
     def _is_settled_absent(self, path: str, conn: _CachedConnection) -> bool:
         now = self._clock_fn()
@@ -454,7 +457,7 @@ class HttpKeyedBridgeClient:
             "GET",
             f"/api/v1/agents/{quoted}",
             allow_statuses=frozenset({404}),
-            settle_404_on_discovered=True,
+            settle_404_on_discovered=False,
         )
         if code == 200 and isinstance(body, dict):
             raw_type = body.get("target_type")
@@ -468,6 +471,8 @@ class HttpKeyedBridgeClient:
         ``project@agent`` profile first (when present, its ``target_type`` is
         authoritative and never falls back to the bare venue), and only fall back
         to the bare venue when the exact qualified profile is absent (404).
+        Results are cached per endpoint generation and discovery TTL so preparation
+        and submission do not repeat identical profile GETs.
         """
         if not target or not target.strip():
             return False
@@ -483,17 +488,42 @@ class HttpKeyedBridgeClient:
             return True
         if ":" in qualified:
             return False
+        conn = self._connection()
+        now = self._clock_fn()
+        if self._discovery_ttl_s > 0.0:
+            with self._conn_lock:
+                cached = self._target_local_cache.get(qualified)
+                if cached is not None:
+                    c_url, c_mtime, c_local, c_exp = cached
+                    if now < c_exp and c_url == conn.base_url and c_mtime == conn.endpoint_mtime_ns:
+                        return c_local
+                    self._target_local_cache.pop(qualified, None)
         exact_type = self._lookup_agent_target_type(qualified)
         if exact_type is not None:
-            return exact_type == "local"
-        if "@" not in qualified:
-            return False
-        venue = qualified.split("@", 1)[1].strip()
-        if venue == "local":
-            return True
-        if not venue or ":" in venue:
-            return False
-        return self._lookup_agent_target_type(venue) == "local"
+            is_local = exact_type == "local"
+        elif "@" not in qualified:
+            is_local = False
+        else:
+            venue = qualified.split("@", 1)[1].strip()
+            if venue == "local":
+                is_local = True
+            elif not venue or ":" in venue:
+                is_local = False
+            else:
+                is_local = self._lookup_agent_target_type(venue) == "local"
+        if self._discovery_ttl_s > 0.0:
+            post_conn = self._connection()
+            if post_conn.base_url == conn.base_url and post_conn.endpoint_mtime_ns == conn.endpoint_mtime_ns:
+                with self._conn_lock:
+                    if len(self._target_local_cache) >= _MAX_SETTLED_ABSENT:
+                        self._target_local_cache.pop(next(iter(self._target_local_cache)), None)
+                    self._target_local_cache[qualified] = (
+                        post_conn.base_url,
+                        post_conn.endpoint_mtime_ns,
+                        is_local,
+                        self._clock_fn() + self._discovery_ttl_s,
+                    )
+        return is_local
 
     def supports_worktree_directory_creation(
         self,

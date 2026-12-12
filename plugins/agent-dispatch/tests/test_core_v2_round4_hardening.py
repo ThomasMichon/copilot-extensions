@@ -4920,7 +4920,48 @@ def test_worktree_backed_launch_forwards_resolved_worktree_dir_to_bridge_core_v2
             assert "target_dir" not in captured_bodies[0]
         store_p.close()
 
-    # 8. release_workspace evicts cached path entry.
+    # 8. Target classification cache prevents duplicate agent-detail GETs across prep + POST
+    # (2 GETs total for app@pr-reviewer -> pr-reviewer on first launch, 0 GETs on second launch).
+    agent_get_paths: list[str] = []
+
+    def _counting_opener(req: urllib.request.Request, timeout: float) -> _FakeResp:
+        if req.get_method() == "GET" and "/api/v1/agents/" in req.full_url:
+            agent_get_paths.append(urllib.parse.unquote(req.full_url.rsplit("/api/v1/agents/", 1)[1]))
+        return _opener(req, timeout)
+
+    cached_bridge = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:45865",
+        token="tok",
+        http_opener=_counting_opener,
+        discovery_ttl_s=30.0,
+    )
+    captured_bodies.clear()
+    drop_next_post[0] = False
+    db_cache = tmp_path / "wt-target-cache.db"
+    store_cache = TaskStoreV2(db_cache)
+    sup_cache = SupervisorV2(
+        store=store_cache,
+        bridge=cached_bridge,
+        workspaces=ws,
+        supervisor_id="lane:wt-cache",
+        repo="forge.example/org/app",
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=2,
+    )
+    t_c1 = store_cache.create_task(
+        repo="forge.example/org/app", prompt="cache-1", labels=["pr-review"], now=10.0
+    ).task
+    assert sup_cache.run_cycle(now=12.0).dispatched == [t_c1.id]
+    assert agent_get_paths == ["app@pr-reviewer", "pr-reviewer"]
+    t_c2 = store_cache.create_task(
+        repo="forge.example/org/app", prompt="cache-2", labels=["pr-review"], now=15.0
+    ).task
+    assert sup_cache.run_cycle(now=16.0).dispatched == [t_c2.id]
+    assert agent_get_paths == ["app@pr-reviewer", "pr-reviewer"]
+    store_cache.close()
+
+    # 9. release_workspace evicts cached path entry.
     assert ws.release_workspace(wt_id, task_id="t1", repo="forge.example/org/app") is True
     assert ("app", wt_id) not in ws._path_map
     store.close()
