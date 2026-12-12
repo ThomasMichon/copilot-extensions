@@ -713,3 +713,403 @@ def test_coordinator_resume_and_cooldown_reconcile_route_through_v2_queued_resum
     rec_b = store.get_task(t_cd.id)
     assert rec_b is not None and rec_b.round_started_at == 9005.0
     store.close()
+
+
+def test_parked_wake_respects_max_concurrent_and_submitted_session_retains_slot(
+    tmp_path: Path,
+) -> None:
+    """Round 4 Findings [1] and [5]: parked wake capacity gate & retained submitted slot."""
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    bridge = _FakeBridge()
+    workspaces = _FakeWorkspaces()
+    repo = "forge.example/org/app"
+    sup_id = "lane:cap1"
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id=sup_id,
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=1,
+        auto_suspend_on_idle=True,
+        idle_suspend_grace_seconds=0.0,
+    )
+
+    # Finding [1]: Park task A, launch task B, steer A -> A must wait until B finishes!
+    t_a = queue.create("Task A", repo=repo, prompt="a", labels=["pr-review"], now=10.0)
+    t_b = queue.create("Task B", repo=repo, prompt="b", labels=["pr-review"], now=11.0)
+    assert isinstance(t_a, Task) and isinstance(t_b, Task)
+    assert sup.run_cycle(now=15.0).dispatched == [t_a.id]
+    att_a = store.active_attachment(t_a.id)
+    assert att_a is not None
+    bridge.sessions[att_a.bridge_session_id] = "idle"
+    r_park = sup.run_cycle(now=20.0)
+    assert r_park.auto_suspended == [t_a.id]
+    assert r_park.parked_sessions == [t_a.id]
+    assert r_park.dispatched == [t_b.id]
+
+    # Coordinator wake steer on parked A preserves parked_at so A cannot bypass max_concurrent=1!
+    queue.submit_steer(
+        t_a.id, fields={"n": 1}, sender="op", wake_requested=True, wake_message="Wake A", now=25.0
+    )
+    rec_a_q = store.get_task(t_a.id)
+    assert rec_a_q is not None and rec_a_q.status.value == "queued" and rec_a_q.parked_at is not None
+    r_busy = sup.run_cycle(now=30.0)
+    assert r_busy.resumed_tasks == []
+    assert r_busy.dispatched == []
+
+    # Complete B -> teardown frees the slot -> A resumes cleanly and clears parked_at!
+    queue.complete(t_b.id, sup_id, result={"ok": True}, now=35.0)
+    r_free = sup.run_cycle(now=40.0)
+    assert r_free.cleaned_attachments == [t_b.id]
+    assert r_free.resumed_tasks == [t_a.id]
+    rec_a_resumed = store.get_task(t_a.id)
+    assert rec_a_resumed is not None and rec_a_resumed.parked_at is None
+    queue.complete(t_a.id, sup_id, result={"ok": True}, now=45.0)
+    sup.run_cycle(now=50.0)
+
+    # Finding [5]: Retained submitted session stays counted in max_concurrent=1 across rejection!
+    t_v1 = queue.create(
+        "Verified 1",
+        repo=repo,
+        prompt="v1",
+        labels=["pr-review"],
+        require_verification=True,
+        evaluator_ref="eval-1",
+        now=60.0,
+    )
+    t_v2 = queue.create(
+        "Verified 2",
+        repo=repo,
+        prompt="v2",
+        labels=["pr-review"],
+        require_verification=True,
+        evaluator_ref="eval-1",
+        now=61.0,
+    )
+    assert isinstance(t_v1, Task) and isinstance(t_v2, Task)
+    assert sup.run_cycle(now=65.0).dispatched == [t_v1.id]
+    sub1 = queue.complete(t_v1.id, sup_id, result={"ok": True}, now=70.0)
+    assert store.count_active_slots(owner=sup_id, repo=repo, target="pr-reviewer", labels=["pr-review"]) == 1
+    assert sup.run_cycle(now=75.0).dispatched == []  # t_v2 blocked while t_v1 session retained!
+
+    queue.reject_submission(
+        t_v1.id,
+        reason="Retry",
+        expected_generation=sub1.generation,
+        expected_owner_session_id=sub1.owner_session_id,
+        expected_completed_by=sup_id,
+        expected_updated_at=sub1.updated_at,
+        now=80.0,
+    )
+    r_rej = sup.run_cycle(now=85.0)
+    assert r_rej.delivered_steers == [t_v1.id]
+    assert r_rej.dispatched == []
+
+    queue.complete(t_v1.id, sup_id, result={"ok": True}, now=90.0)
+    queue.confirm(t_v1.id, actor="eval-1", now=95.0)
+    r_next = sup.run_cycle(now=100.0)
+    assert r_next.cleaned_attachments == [t_v1.id]
+    assert r_next.dispatched == [t_v2.id]
+    store.close()
+
+
+def test_coordinator_terminal_cleanup_blocks_until_stop_succeeds_and_unmanaged_cohort_fence(
+    tmp_path: Path,
+) -> None:
+    """Round 4 Findings [2] and [4]: failed stop preserves slot/exclusive_key; cohort blocks unmanaged lanes."""
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    repo = "forge.example/org/app"
+
+    class _FlakyStopBridge(_FakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_stop = True
+
+        def stop_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+            if self.fail_stop:
+                raise RuntimeError("bridge stop 503")
+            super().stop_session(bridge_session_id, dedup_key=dedup_key)
+
+    bridge = _FlakyStopBridge()
+    workspaces = _FakeWorkspaces()
+    sup_id = "lane:stop-guard"
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id=sup_id,
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=2,
+    )
+    t1 = queue.create(
+        "Excl 1", repo=repo, prompt="e1", labels=["pr-review"], exclusive_key="pr:99", now=10.0
+    )
+    assert isinstance(t1, Task)
+    assert sup.run_cycle(now=15.0).dispatched == [t1.id]
+
+    # Coordinator completes t1 (unverified -> completed) while stop_session fails!
+    queue.complete(t1.id, sup_id, result={"ok": True}, now=20.0)
+    t2 = queue.create(
+        "Excl 2", repo=repo, prompt="e2", labels=["pr-review"], exclusive_key="pr:99", now=21.0
+    )
+    assert isinstance(t2, Task)
+    # Trigger atomically inserted a blocks_claim=1 cleanup row, so t2 CANNOT launch while stop fails!
+    r_fail = sup.run_cycle(now=25.0)
+    assert r_fail.dispatched == []
+    assert any("session_cleanup" in e or "cleanup" in e for e in r_fail.errors)
+
+    # Once stop succeeds, cleanup clears and t2 launches!
+    bridge.fail_stop = False
+    r_ok = sup.run_cycle(now=30.0)
+    assert r_ok.cleaned_attachments == [t1.id]
+    assert r_ok.dispatched == [t2.id]
+
+    # Finding [2]: Published cohort blocks unmanaged local lanes AND in-transaction claim_next!
+    t3 = queue.create("Post-cohort", repo=repo, prompt="p3", labels=["pr-review"], now=35.0)
+    assert isinstance(t3, Task)
+    with queue._connect() as conn:
+        conn.execute("UPDATE pool_catalog_clock SET cohort_revision = 1 WHERE singleton = 1")
+        conn.commit()
+    unmanaged_args = argparse.Namespace(
+        label=["pr-review"],
+        supervisor_id="ad-hoc",
+        headless_agent="pr-reviewer",
+        max_concurrent=2,
+        once=True,
+    )
+    assert (
+        can_run_local_headless_lane_v2(
+            unmanaged_args, environ={}, repo=repo, db_path=db_path, managed_scope=None
+        )
+        is False
+    )
+    assert store.claim_next(sup_id, repo=repo, labels=["pr-review"], now=40.0) is None
+    store.close()
+
+
+def test_local_authority_override_prompts_policy_snapshot_and_durable_task_hold(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Round 4 Findings [6], [7], and [8]: --local prompts, once-per-pass hold snapshot, task hold_reason."""
+    from agent_dispatch.core_v2 import admission as admission_mod, lane_runner
+    from agent_dispatch.core_v2.runtime import create_supervisor_v2 as real_create
+
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path / "policy"))
+    monkeypatch.setenv("AGENT_DISPATCH_TASK_AUTHORITY", "central")
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+    repo = "forge.example/org/app"
+    t = queue.create(
+        "Local override task",
+        repo=repo,
+        prompt="work",
+        labels=["pr-review"],
+        source="recipe",
+        origin_ref="review-emitter",
+        now=10.0,
+    )
+    assert isinstance(t, Task)
+
+    bridge = _FakeBridge()
+    workspaces = _FakeWorkspaces()
+    captured: dict[str, Any] = {}
+
+    def _inject(**kwargs: Any) -> tuple[TaskStoreV2, SupervisorV2]:
+        kwargs["bridge"] = bridge
+        kwargs["workspaces"] = workspaces
+        s, sup = real_create(**kwargs)
+        captured["store"] = s
+        captured["sup"] = sup
+        return s, sup
+
+    monkeypatch.setattr(lane_runner, "create_supervisor_v2", _inject)
+    args = argparse.Namespace(
+        label=["pr-review"],
+        idle_nudge_exempt_label=[],
+        disposable_cli_label=[],
+        supervisor_id="lane:local-override",
+        headless_agent="pr-reviewer",
+        max_concurrent=2,
+        max_attempts=3,
+        once=True,
+        local=True,
+        charter=None,
+    )
+    assert (
+        run_local_headless_lane_v2(
+            args,
+            repo=repo,
+            emit=lambda _o: 0,
+            db_path=db_path,
+            override_file=tmp_path / "overrides.json",
+            machine="host-a",
+        )
+        == 0
+    )
+    # Finding [6]: launch prompt carries explicit --local under central default!
+    assert len(bridge.ensure_calls) == 1
+    assert "`agent-dispatch --local`" in bridge.ensure_calls[0][2]
+
+    # Finding [8]: enqueue wake steer + closeout, then apply durable set_hold -> NEITHER delivers!
+    store = TaskStoreV2(db_path)
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id="lane:local-override",
+        repo=repo,
+        target="pr-reviewer",
+        machine="host-a",
+        labels=["pr-review"],
+        cli_authority_flag="--local",
+    )
+    queue.submit_steer(
+        t.id, fields={"k": "v"}, sender="op", wake_requested=True, wake_message="Steer msg", now=15.0
+    )
+    snap = queue.relevance_snapshot(t.id)
+    queue.reconcile_task_relevance(
+        t.id,
+        request_id="rel-hold-8",
+        scope=RelevanceScope(repo=repo, source="recipe", origin_ref="review-emitter"),
+        expected_generation=snap["generation"],
+        expected_revision=snap["revision"],
+        verdict="obsolete",
+        reason="PR closed",
+        observation_ref="pr:8:closed",
+        reporter="review-emitter",
+        now=16.0,
+    )
+    queue.set_hold(t.id, reason="operator hold", actor="operator", now=17.0)
+    r_held = sup.run_cycle(now=20.0)
+    assert r_held.delivered_steers == []
+    assert bridge.message_calls == []
+
+    # Clear hold -> closeout + steer deliver with explicit --local CLI command!
+    queue.clear_hold(t.id, actor="operator", now=22.0)
+    r_clear = sup.run_cycle(now=25.0)
+    assert t.id in r_clear.delivered_steers
+    assert any("`agent-dispatch --local complete" in msg for _, msg, _ in bridge.message_calls)
+
+    # Finding [7]: task_filter snapshots holds ONCE per claim_next() across many blocked candidates!
+    monkeypatch.delenv("AGENT_DISPATCH_TASK_AUTHORITY", raising=False)
+    assert early_cli.dispatch(["actions", "hold", "--label", "blocked", "--reason", "pause"]) == 0
+    for idx in range(10):
+        store.create_task(
+            repo=repo, prompt=f"b-{idx}", labels=["pr-review", "blocked"], now=30.0 + idx
+        )
+    from agent_dispatch.admission_holds import read_holds as real_read_holds
+
+    read_calls = 0
+
+    def _counting_read(path: Path) -> dict[str, dict[str, str]]:
+        nonlocal read_calls
+        read_calls += 1
+        return real_read_holds(path)
+
+    monkeypatch.setattr(admission_mod, "read_holds", _counting_read)
+    filt = make_task_admission_filter("lane:snap", agents=("acp", "pr-reviewer"))
+    assert store.claim_next("lane:snap", repo=repo, labels=["pr-review"], task_filter=filt, now=50.0) is None
+    assert read_calls == 1
+    store.close()
+
+
+def test_v2_serving_loops_enforce_governance_at_boundary_and_pre_mutation(
+    tmp_path: Path,
+) -> None:
+    """Round 4 Finding [3]: both V2 serving modes enforce LoopGovernance for maintenance & generation change."""
+    import threading
+
+    from agent_dispatch.core_v2 import run_supervisor_v2_loop
+    from agent_dispatch.core_v2.lane_runner import _ClassicStatusAdapter
+    from agent_dispatch.loop_governance import LoopGovernance
+
+    repo = "forge.example/org/app"
+    for status, reason in (
+        ("backoff", "maintenance-active"),
+        ("revalidation-required", "generation-changed"),
+    ):
+        store = TaskStoreV2(tmp_path / f"v2-gov-{status}.db")
+        store.create_task(repo=repo, prompt="work", labels=["pr-review"], now=10.0)
+        bridge = _FakeBridge()
+
+        # 1. Standard V2 loop: iteration-boundary backoff skips cycle with zero dispatch.
+        gov1 = LoopGovernance()
+        calls1: list[str] = []
+
+        def _recheck_boundary(
+            checkpoint: str,
+            *,
+            _status: str = status,
+            _reason: str = reason,
+            _calls: list[str] = calls1,
+        ) -> dict[str, Any]:
+            _calls.append(checkpoint)
+            return {"status": _status, "reason": _reason, "checkpoint": checkpoint}
+
+        gov1.set_recheck_fn(_recheck_boundary)
+        sup1 = SupervisorV2(
+            store=store,
+            bridge=bridge,
+            supervisor_id="v2:gov:std",
+            repo=repo,
+            target="local",
+            labels=["pr-review"],
+            governance=gov1,
+        )
+        reports = run_supervisor_v2_loop(
+            sup1, poll_interval=0.05, max_cycles=1, sleep_fn=lambda _d: None
+        )
+        assert len(reports) == 1 and reports[0].paused is True and reports[0].dispatched == []
+        assert calls1 == ["iteration-boundary"]
+        assert bridge.ensure_calls == []
+
+        # 2. Classic profile adapter serve(): iteration-boundary and pre-mutation block admission.
+        stop_ev = threading.Event()
+        calls2: list[str] = []
+        states2 = iter([
+            {"status": status, "reason": reason, "checkpoint": "iteration-boundary"},
+            {"status": "ready", "reason": "current", "checkpoint": "iteration-boundary"},
+            {"status": status, "reason": reason, "checkpoint": "pre-mutation:admit"},
+        ])
+        gov2 = LoopGovernance()
+
+        def _recheck_classic(
+            checkpoint: str,
+            *,
+            _calls: list[str] = calls2,
+            _states: Any = states2,
+            _stop: threading.Event = stop_ev,
+        ) -> dict[str, Any]:
+            _calls.append(checkpoint)
+            nxt: dict[str, Any] = next(_states)
+            if len(_calls) >= 3:
+                _stop.set()
+            return nxt
+
+        gov2.set_recheck_fn(_recheck_classic)
+        sup2 = SupervisorV2(
+            store=store,
+            bridge=bridge,
+            supervisor_id="v2:gov:classic",
+            repo=repo,
+            target="local",
+            labels=["pr-review"],
+            governance=gov2,
+        )
+        cycles: list[list[str]] = []
+        adapter = _ClassicStatusAdapter(sup2, stop_event=stop_ev, governance=gov2)
+        adapter.serve(interval=0.05, on_cycle=lambda spawned: cycles.append(list(spawned)))
+        assert calls2 == ["iteration-boundary", "iteration-boundary", "pre-mutation:admit"]
+        assert cycles == [[]]
+        assert bridge.ensure_calls == []
+        store.close()

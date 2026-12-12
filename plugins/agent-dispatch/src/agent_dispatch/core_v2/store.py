@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from .admission import (
+    _cohort_revision_active_conn,
     has_table,
     no_active_legacy_reservation_sql,
     normalized_machine_pin,
@@ -92,7 +93,7 @@ _TASK_SELECT_COLS = (
     "suspend_reason, claimed_at, pending_delivery_key, pending_delivery_prompt, "
     "pending_delivery_inbox_ids, parked_at, recovery_prompt, resume_started_at, "
     "pickup_confirmed_at, target_machine, pending_closeout_delivery_key, "
-    "pending_closeout_delivery_prompt, pending_closeout_delivery_inbox_ids"
+    "pending_closeout_delivery_prompt, pending_closeout_delivery_inbox_ids, hold_reason"
 )
 _UNSET = object()
 
@@ -306,6 +307,7 @@ class TaskStoreV2(
             pending_closeout_delivery_inbox_ids=parse_json_int_tuple(
                 row["pending_closeout_delivery_inbox_ids"]
             ),
+            hold_reason=str(row["hold_reason"]) if row["hold_reason"] is not None else None,
         )
 
     def _select_task(self, task_id: str) -> TaskRecordV2 | None:
@@ -571,9 +573,12 @@ class TaskStoreV2(
             else ""
         )
         label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+        snap_fn = getattr(task_filter, "snapshot", None)
+        effective_filter = snap_fn() if callable(snap_fn) else task_filter
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                cohort_active = _cohort_revision_active_conn(self._conn)
                 cur_task_cols = {
                     str(r["name"]) for r in self._conn.execute("PRAGMA table_info(tasks)")
                 }
@@ -647,6 +652,11 @@ class TaskStoreV2(
                     "            SELECT 1 FROM task_attachments a "
                     "            WHERE a.task_id = other.id AND a.detached_at IS NULL"
                     "          )) "
+                    "      OR (other.status = 'submitted' AND other.require_verification = 1 "
+                    "          AND EXISTS ("
+                    "            SELECT 1 FROM task_attachments a "
+                    "            WHERE a.task_id = other.id AND a.detached_at IS NULL"
+                    "          )) "
                     "      OR EXISTS ("
                     "        SELECT 1 FROM v2_session_cleanups sc "
                     "        WHERE sc.task_id = other.id AND sc.blocks_claim = 1"
@@ -669,7 +679,8 @@ class TaskStoreV2(
                                 self._conn,
                                 candidate,
                                 machine=machine,
-                                task_filter=task_filter,
+                                task_filter=effective_filter,
+                                cohort_active=cohort_active,
                             ):
                                 row = candidate
                                 break

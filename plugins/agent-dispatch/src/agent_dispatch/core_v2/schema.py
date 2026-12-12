@@ -51,6 +51,7 @@ _REQUIRED_TASK_COLUMNS: tuple[tuple[str, str], ...] = (
     ("pending_closeout_delivery_key", "TEXT"),
     ("pending_closeout_delivery_prompt", "TEXT"),
     ("pending_closeout_delivery_inbox_ids", "TEXT"),
+    ("hold_reason", "TEXT"),
 )
 
 
@@ -123,7 +124,8 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 target_machine TEXT,
                 pending_closeout_delivery_key TEXT,
                 pending_closeout_delivery_prompt TEXT,
-                pending_closeout_delivery_inbox_ids TEXT
+                pending_closeout_delivery_inbox_ids TEXT,
+                hold_reason TEXT
             )
             """
         )
@@ -304,6 +306,34 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 target TEXT,
                 created_at REAL NOT NULL
             )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_v2_terminal_session_cleanup
+            AFTER UPDATE OF status ON tasks
+            WHEN NEW.core_v2_managed = 1
+              AND (
+                NEW.status IN ('completed', 'abandoned', 'dead_letter')
+                OR (NEW.status = 'submitted' AND COALESCE(NEW.require_verification, 0) = 0)
+              )
+            BEGIN
+              INSERT OR IGNORE INTO v2_session_cleanups
+                (dedup_key, task_id, bridge_session_id, repo, target, created_at, blocks_claim)
+              SELECT
+                'conclude-stop:' || NEW.id || ':' || a.bridge_session_id,
+                NEW.id,
+                a.bridge_session_id,
+                NEW.repo,
+                NEW.target,
+                NEW.updated_at,
+                1
+              FROM task_attachments a
+              WHERE a.task_id = NEW.id
+                AND a.detached_at IS NULL
+                AND a.bridge_session_id IS NOT NULL
+                AND a.bridge_session_id != '';
+            END
             """
         )
         conn.execute("COMMIT")

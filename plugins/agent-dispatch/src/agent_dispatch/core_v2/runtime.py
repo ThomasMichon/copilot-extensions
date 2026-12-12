@@ -50,6 +50,8 @@ def create_supervisor_v2(
     lease_seconds: float = 900.0,
     paused: bool | Callable[[], bool] = False,
     task_admission_check: Callable[[Any], bool] | None = None,
+    cli_authority_flag: str | None = None,
+    governance: Any | None = None,
     auto_suspend_on_idle: bool = False,
     idle_suspend_grace_seconds: float = 10.0,
     pickup_timeout_seconds: float | None = None,
@@ -94,6 +96,8 @@ def create_supervisor_v2(
         lease_seconds=lease_seconds,
         paused=paused,
         task_admission_check=task_admission_check,
+        cli_authority_flag=cli_authority_flag,
+        governance=governance,
         auto_suspend_on_idle=auto_suspend_on_idle,
         idle_suspend_grace_seconds=idle_suspend_grace_seconds,
         pickup_timeout_seconds=pickup_timeout_seconds,
@@ -112,21 +116,33 @@ def run_supervisor_v2_loop(
     stop_event: threading.Event | None = None,
     sleep_fn: Callable[[float], None] | None = None,
     clock_fn: Callable[[], float] = time.time,
+    governance: Any | None = None,
 ) -> list[CycleReport]:
     """Drive ``supervisor.run_cycle()`` until ``stop_event`` is set or ``max_cycles`` completes."""
     reports: list[CycleReport] = []
     interval = max(0.05, float(poll_interval))
+    eff_gov = governance if governance is not None else getattr(supervisor, "_governance", None)
     cycle = 0
     while True:
         if stop_event is not None and stop_event.is_set():
             break
         if max_cycles is not None and cycle >= max_cycles:
             break
-        try:
-            cycle_report = supervisor.run_cycle(now=clock_fn())
-        except Exception as exc:
-            log.warning("core_v2 supervisor cycle %d failed: %s", cycle, exc, exc_info=True)
-            cycle_report = CycleReport(errors=[f"cycle:{type(exc).__name__}:{exc}"])
+        boundary = eff_gov.recheck("iteration-boundary") if eff_gov is not None else None
+        if boundary is not None and boundary.get("status") != "ready":
+            log.warning(
+                "core_v2 supervisor loop backing off at %s: %s (%s)",
+                boundary.get("checkpoint", "iteration-boundary"),
+                boundary.get("reason"),
+                boundary.get("status"),
+            )
+            cycle_report = CycleReport(paused=True)
+        else:
+            try:
+                cycle_report = supervisor.run_cycle(now=clock_fn())
+            except Exception as exc:
+                log.warning("core_v2 supervisor cycle %d failed: %s", cycle, exc, exc_info=True)
+                cycle_report = CycleReport(errors=[f"cycle:{type(exc).__name__}:{exc}"])
         if max_cycles is None:
             reports = [cycle_report]
         else:

@@ -73,6 +73,8 @@ class SupervisorV2(_SupervisorRoundsMixin):
         lease_seconds: float = 900.0,
         paused: bool | Callable[[], bool] = False,
         task_admission_check: Callable[[Any], bool] | None = None,
+        cli_authority_flag: str | None = None,
+        governance: Any | None = None,
         auto_suspend_on_idle: bool = False,
         idle_suspend_grace_seconds: float = 10.0,
         pickup_timeout_seconds: float | None = None,
@@ -99,6 +101,8 @@ class SupervisorV2(_SupervisorRoundsMixin):
         self._lease_seconds = lease_seconds
         self._paused = paused
         self._task_admission_check = task_admission_check
+        self._cli_authority_flag = cli_authority_flag.strip() if cli_authority_flag else None
+        self._governance = governance
         self._auto_suspend_on_idle = bool(auto_suspend_on_idle)
         self._idle_suspend_grace_seconds = max(0.0, float(idle_suspend_grace_seconds))
         self._pickup_timeout_seconds = (
@@ -392,7 +396,12 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         continue
                     if callable(getattr(self._bridge, "submit_prompt", None)) and (
                         adopted.pending_launch_attempted
-                        or (not self._is_paused() and self._can_admit_task(adopted))
+                        or (
+                            adopted.hold_reason is None
+                            and not self._is_paused()
+                            and self._can_admit_task(adopted)
+                            and self._governance_ready("pre-mutation:resume-claim")
+                        )
                     ):
                         self._resume_claimed_attachment(
                             adopted,
@@ -535,14 +544,12 @@ class SupervisorV2(_SupervisorRoundsMixin):
 
                     pending_inbox = self._store.peek_unconsumed_inbox(task.id)
                     paused_now = self._is_paused()
-                    admitted_now = not paused_now and self._can_admit_task(task)
+                    task_held = task.hold_reason is not None
+                    admitted_now = not paused_now and not task_held and self._can_admit_task(task)
                     has_closeout = task.pending_closeout_delivery_key is not None or any(
                         entry.kind == "closeout" for entry in pending_inbox
                     )
-                    if has_closeout and (not admitted_now or task.pending_closeout_delivery_key is not None):
-                        # Closeout-only exception: deliver ONLY closeout entries via
-                        # isolated pending_closeout_delivery_* state, leaving ordinary
-                        # steers unconsumed and any persisted ordinary delivery untouched.
+                    if not task_held and has_closeout and (not admitted_now or task.pending_closeout_delivery_key is not None):
                         if self._deliver_closeout_only_inbox(
                             task,
                             att.id,
@@ -560,15 +567,13 @@ class SupervisorV2(_SupervisorRoundsMixin):
                             pending_inbox = self._store.peek_unconsumed_inbox(task.id)
 
                     if task.pending_delivery_key is not None or pending_inbox:
-                        # While paused/held, never admit fresh ordinary steers or issue
-                        # pool-initiated session resumes; still allow settling an already-
-                        # admitted ordinary delivery key on a live non-idle/non-stopped child.
                         can_deliver = admitted_now or (
-                            task.pending_delivery_key is not None
+                            not task_held
+                            and task.pending_delivery_key is not None
                             and bridge_state not in {"stopped", "disconnected", "idle"}
                         )
                         submit_fn = getattr(self._bridge, "submit_prompt", None)
-                        if can_deliver and callable(submit_fn):
+                        if can_deliver and callable(submit_fn) and self._governance_ready("pre-mutation:deliver-steer"):
                             if (
                                 task.pending_delivery_key is not None
                                 and task.pending_delivery_prompt is not None
@@ -577,7 +582,9 @@ class SupervisorV2(_SupervisorRoundsMixin):
                                 steer_text = task.pending_delivery_prompt
                                 steer_ids = task.pending_delivery_inbox_ids
                             else:
-                                steer_text = format_inbox_prompt(pending_inbox, "")
+                                steer_text = self._apply_cli_authority_flag(
+                                    format_inbox_prompt(pending_inbox, "")
+                                )
                                 steer_ids = tuple(entry.id for entry in pending_inbox)
                                 steer_key = (
                                     f"dispatch-steer:{task.id}:{steer_ids[0]}-{steer_ids[-1]}"
@@ -760,9 +767,8 @@ class SupervisorV2(_SupervisorRoundsMixin):
             )
         )
 
-        # 4. Respect independent per-pool KillSwitch before admitting new or resumed work
-        # (reconciliation, cleanup, and manual Bridge operations remain completely unaffected).
-        if self._is_paused():
+        # 4. Respect KillSwitch and loop governance before admitting new or resumed work.
+        if self._is_paused() or not self._governance_ready("pre-mutation:admit"):
             report.paused = True
             return report
 

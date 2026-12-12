@@ -123,6 +123,7 @@ class TaskRecordV2:
     pending_closeout_delivery_key: str | None = None
     pending_closeout_delivery_prompt: str | None = None
     pending_closeout_delivery_inbox_ids: tuple[int, ...] = ()
+    hold_reason: str | None = None
 
 
 @dataclass(frozen=True)

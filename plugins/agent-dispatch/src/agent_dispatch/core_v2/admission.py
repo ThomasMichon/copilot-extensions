@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from ..action_controls import action_inhibited
-from ..admission_holds import inhibited as scoped_hold_inhibited
+from ..admission_holds import STATE_NAME as HOLDS_STATE_NAME, inhibited as scoped_hold_inhibited, read_holds
+from ..install_paths import install_dir
 from ..overrides import load_overrides, overridden_off_ids
 from ..queue_common import machine_matches
 from ..queue_execution_handoff import closed_execution
@@ -61,18 +62,52 @@ def row_machine_matches(raw_target_machine: object, machine: str | None) -> bool
     return machine_matches(normalized_machine_pin(raw_target_machine), machine)
 
 
+def _cohort_revision_active_conn(conn: sqlite3.Connection) -> bool:
+    if has_table(conn, "pool_catalog_clock"):
+        clock_row = conn.execute(
+            "SELECT cohort_revision FROM pool_catalog_clock WHERE singleton = 1"
+        ).fetchone()
+        if (
+            clock_row is not None
+            and clock_row["cohort_revision"] is not None
+            and int(clock_row["cohort_revision"]) > 0
+        ):
+            return True
+    if has_table(conn, "pool_catalog_cohort_history"):
+        hist_row = conn.execute(
+            "SELECT MAX(revision) AS rev FROM pool_catalog_cohort_history"
+        ).fetchone()
+        if hist_row is not None and hist_row["rev"] is not None and int(hist_row["rev"]) > 0:
+            return True
+    return False
+
+
 def task_row_claim_rejected(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
     *,
     machine: str | None = None,
     task_filter: Callable[[sqlite3.Row], bool] | None = None,
+    cohort_active: bool | None = None,
 ) -> bool:
     """Return ``True`` when ``row`` must NOT be claimed under the active transaction."""
     keys = set(row.keys())
     if "target_machine" in keys and not row_machine_matches(row["target_machine"], machine):
         return True
     task_id = str(row["id"])
+    source = str(row["source"]) if "source" in keys and row["source"] is not None else None
+    is_cohort_active = _cohort_revision_active_conn(conn) if cohort_active is None else cohort_active
+    if is_cohort_active and source != "ci-repair":
+        has_v2_att = (
+            conn.execute(
+                "SELECT 1 FROM task_attachments "
+                "WHERE task_id = ? AND detached_at IS NULL LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            is not None
+        )
+        if not has_v2_att:
+            return True
     if has_table(conn, "execution_admission_closures") and closed_execution(conn, task_id) is not None:
         return True
     if (
@@ -150,6 +185,59 @@ def make_lane_paused_predicate(
     return _is_paused
 
 
+class _TaskAdmissionFilter:
+    """Per-task admission filter supporting once-per-pass policy snapshots outside SQLite locks."""
+
+    def __init__(
+        self,
+        supervisor_id: str,
+        *,
+        agents: Sequence[str] = (),
+        instance: tuple[str, str, str] | None = None,
+    ) -> None:
+        self._supervisor_id = supervisor_id
+        self._agents = tuple(dict.fromkeys(a for a in agents if a))
+        self._instance = instance
+
+    def snapshot(self) -> Callable[[Any], bool]:
+        """Capture global inhibition, pool allocation, and holds ONCE in memory before BEGIN IMMEDIATE."""
+        if action_inhibited("worker-admission", logger=log):
+            return lambda _task_or_row: False
+        if (
+            self._instance is not None
+            and os.environ.get("AGENT_DISPATCH_POOL_ALLOCATION") is not None
+            and not instance_allocation_enabled(
+                self._instance, broad_enabled=allocation_enabled()
+            )
+        ):
+            return lambda _task_or_row: False
+        try:
+            holds = frozenset(read_holds(install_dir() / HOLDS_STATE_NAME))
+        except (OSError, ValueError, RecursionError, TypeError):
+            log.warning("invalid worker admission holds; refusing new admission")
+            return lambda _task_or_row: False
+        if not holds:
+            return lambda _task_or_row: True
+        sup_id = self._supervisor_id
+        inst = self._instance
+        agent_tuple = self._agents
+
+        def _check_cached(task_or_row: Any) -> bool:
+            return not scoped_hold_inhibited(
+                pool=sup_id,
+                instance=inst,
+                labels=_extract_labels(task_or_row),
+                kind=_extract_kind(task_or_row),
+                agents=agent_tuple,
+                holds=holds,
+            )
+
+        return _check_cached
+
+    def __call__(self, task_or_row: Any) -> bool:
+        return self.snapshot()(task_or_row)
+
+
 def make_task_admission_filter(
     supervisor_id: str,
     *,
@@ -157,28 +245,7 @@ def make_task_admission_filter(
     instance: tuple[str, str, str] | None = None,
 ) -> Callable[[Any], bool]:
     """Return a per-task predicate enforcing global ``worker-admission`` and scoped label/agent/instance holds."""
-    agent_tuple = tuple(dict.fromkeys(a for a in agents if a))
-
-    def _can_admit(task_or_row: Any) -> bool:
-        if action_inhibited("worker-admission", logger=log):
-            return False
-        if (
-            instance is not None
-            and os.environ.get("AGENT_DISPATCH_POOL_ALLOCATION") is not None
-            and not instance_allocation_enabled(instance, broad_enabled=allocation_enabled())
-        ):
-            return False
-        labels = _extract_labels(task_or_row)
-        kind = _extract_kind(task_or_row)
-        return not scoped_hold_inhibited(
-            pool=supervisor_id,
-            instance=instance,
-            labels=labels,
-            kind=kind,
-            agents=agent_tuple,
-        )
-
-    return _can_admit
+    return _TaskAdmissionFilter(supervisor_id, agents=agents, instance=instance)
 
 
 def has_configured_pool_cohort(db_path: Path | str) -> bool:

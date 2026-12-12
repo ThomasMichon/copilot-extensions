@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import inspect
 import logging
+import re
 from typing import TYPE_CHECKING, Any, cast
 
 from .models import (
@@ -35,10 +36,42 @@ _LIVE_SESSION_STATES = frozenset({"created", "starting", "idle", "running", "dis
 _NEEDS_RESUME_STATES = frozenset({"stopped", "disconnected"})
 _TERMINAL_BRIDGE_STATES = frozenset({"ended", "failed"})
 _TERMINAL_DELIVERY_STATES = frozenset({"removed", "target_changed"})
+_BARE_CLI_CMD_RE = re.compile(r"`agent-dispatch\s+(?!--(?:local|shared|url)\b)")
 
 
 class _SupervisorRoundsMixin:
     """Multi-round parking, resume, idempotent delivery, and receiver-queue inspection helpers."""
+
+    def set_governance_recheck_fn(
+        self,
+        fn: Callable[[str], dict[str, Any]] | None,
+    ) -> None:
+        """Override the loop-governance recheck callback (tests)."""
+        sup = cast("SupervisorV2", self)
+        if sup._governance is not None:
+            sup._governance.set_recheck_fn(fn)
+
+    def _governance_ready(self, checkpoint: str) -> bool:
+        sup = cast("SupervisorV2", self)
+        if sup._governance is None:
+            return True
+        decision = sup._governance.recheck(checkpoint)
+        if decision is not None and decision.get("status") != "ready":
+            log.warning(
+                "core_v2 supervisor backing off at %s: %s (%s)",
+                decision.get("checkpoint", checkpoint),
+                decision.get("reason"),
+                decision.get("status"),
+            )
+            return False
+        return True
+
+    def _apply_cli_authority_flag(self, prompt: str) -> str:
+        sup = cast("SupervisorV2", self)
+        flag = sup._cli_authority_flag
+        if not flag:
+            return prompt
+        return _BARE_CLI_CMD_RE.sub(f"`agent-dispatch {flag} ", prompt)
 
     def _require_idempotent_delivery_support(self) -> None:
         """Fail closed before resuming or marking delivery if receiver-side deduplication is unavailable."""
@@ -319,7 +352,9 @@ class _SupervisorRoundsMixin:
                 delivery_inbox_ids = claimed.pending_delivery_inbox_ids
             else:
                 pending_inbox = sup._store.peek_unconsumed_inbox(claimed.id)
-                wake_prompt = format_inbox_prompt(pending_inbox, claimed.prompt)
+                wake_prompt = self._apply_cli_authority_flag(
+                    format_inbox_prompt(pending_inbox, claimed.prompt)
+                )
                 delivery_inbox_ids = tuple(entry.id for entry in pending_inbox)
                 inbox_sig = (
                     f"{delivery_inbox_ids[0]}-{delivery_inbox_ids[-1]}"
@@ -443,6 +478,10 @@ class _SupervisorRoundsMixin:
         never consumes non-closeout inbox entries. Returns ``True`` when a closeout was delivered.
         """
         sup = cast("SupervisorV2", self)
+        if task.hold_reason is not None:
+            return False
+        if not self._governance_ready("pre-mutation:closeout-deliver"):
+            return False
         submit_fn = getattr(sup._bridge, "submit_prompt", None)
         if not callable(submit_fn):
             return False
@@ -464,7 +503,9 @@ class _SupervisorRoundsMixin:
             closeout_text = task.pending_closeout_delivery_prompt
             closeout_ids = task.pending_closeout_delivery_inbox_ids
         else:
-            closeout_text = format_inbox_prompt(pending_closeout, "")
+            closeout_text = self._apply_cli_authority_flag(
+                format_inbox_prompt(pending_closeout, "")
+            )
             closeout_ids = tuple(entry.id for entry in pending_closeout)
             closeout_key = f"dispatch-closeout:{task.id}:{closeout_ids[0]}-{closeout_ids[-1]}"
         if not closeout_key or not closeout_text:

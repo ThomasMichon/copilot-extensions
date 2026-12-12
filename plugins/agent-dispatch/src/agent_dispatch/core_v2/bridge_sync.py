@@ -14,6 +14,7 @@ dependencies onto ``core_v2``-managed tasks.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from collections.abc import Mapping
 from typing import Any
@@ -90,12 +91,19 @@ def format_closeout_inbox_body(
     reason: str,
     observation_ref: str,
     task_status: str | None = None,
+    cli_authority_flag: str | None = None,
 ) -> str:
     """Build a state-valid closeout prompt delivered to a ``core_v2`` worker when a task is obsolete."""
+    if cli_authority_flag is None:
+        raw_auth = os.environ.get("AGENT_DISPATCH_TASK_AUTHORITY", "").strip().lower()
+        eff_flag = "--local" if raw_auth == "central" else None
+    else:
+        eff_flag = cli_authority_flag.strip() or None
+    cli_prefix = f"agent-dispatch {eff_flag}" if eff_flag else "agent-dispatch"
     if task_status == "submitted":
         worker_flag = f" --worker-id {owner}" if owner else ""
         safe_reason = f"obsolete: {reason}".replace('"', "'")
-        cmd = f'`agent-dispatch abandon {task_id} --permit{worker_flag} --reason "{safe_reason}"`'
+        cmd = f'`{cli_prefix} abandon {task_id} --permit{worker_flag} --reason "{safe_reason}"`'
         return (
             f"Task {task_id} is now obsolete ({reason}; ref: {observation_ref}) while "
             "awaiting verification. Stop pursuing the original goal and do not post new "
@@ -103,10 +111,10 @@ def format_closeout_inbox_body(
             f"submitted task with {cmd} so the supervisor retires this session and workspace."
         )
     if owner:
-        cmd = f"`agent-dispatch complete {task_id} {owner}`"
+        cmd = f"`{cli_prefix} complete {task_id} {owner}`"
     else:
         cmd = (
-            f"`agent-dispatch complete {task_id} <worker_id>` "
+            f"`{cli_prefix} complete {task_id} <worker_id>` "
             "(using the worker_id from your assignment prompt)"
         )
     return (
@@ -169,12 +177,14 @@ def enqueue_core_v2_inbox_and_wake(
     if wake_suspended and status == "suspended":
         updates.append("status = 'queued'")
         updates.append("owner = NULL")
+        # Deliberately preserve ``parked_at`` until ``start_resumed_task()`` clears it
+        # after capacity-gated admission, so parked tasks cannot enter the pending-retry
+        # fast path and exceed ``max_concurrent``.
         for col in (
             "lease_until",
             "lease_expires_at",
             "suspended_at",
             "suspend_reason",
-            "parked_at",
             "round_started_at",
             "claimed_at",
             "resume_started_at",
