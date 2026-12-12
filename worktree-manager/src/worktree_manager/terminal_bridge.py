@@ -950,7 +950,7 @@ def plan_tab_reconcile(
                     "argv": list(attach_argv),
                     "reason": "background-mux",
                 })
-        elif is_local and not mux_live and (recovery or startup_policy == "reopen-tab"):
+        elif not mux_live and (recovery or startup_policy == "reopen-tab"):
             parked_argv = entry.get("parked_resume_argv")
             if isinstance(parked_argv, list) and parked_argv:
                 open_parked.append({

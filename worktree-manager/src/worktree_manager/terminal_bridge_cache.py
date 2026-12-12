@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import select
 import socket
 import tempfile
 import threading
@@ -75,18 +76,35 @@ def write_title_cache(
         return None
 
 
+def _is_feed_error(frame: dict[str, Any]) -> bool:
+    if frame.get("ok") is False or "error" in frame:
+        return True
+    result = frame.get("result")
+    return isinstance(result, dict) and (result.get("ok") is False or "error" in result)
+
+
+def _is_initial_done(frame: dict[str, Any]) -> bool:
+    if frame.get("done") is True or frame.get("event") in {"ready", "snapshot_done", "done"}:
+        return True
+    result = frame.get("result")
+    if isinstance(result, dict):
+        if result.get("done") is True or result.get("event") in {"ready", "snapshot_done", "done"}:
+            return True
+    return False
+
+
 def _wait_for_monitor_change(
+    project: str,
     *,
     runtime_home: Path | None,
     timeout_s: float,
     stop_event: threading.Event | None,
 ) -> bool:
-    """Wait briefly for a push frame on ``worktrees-feed`` or fall back to bounded sleep."""
+    """Wait for a push delta on ``worktrees-feed`` for *project*; return False on rejection/EOF."""
     from zdd import routing
 
     root = runtime_home if runtime_home is not None else terminal_bridge._default_runtime_home()
     if root is None:
-        _bounded_sleep(timeout_s, stop_event)
         return False
     try:
         endpoint = routing.read_active_endpoint(root / "status-monitor-routing")
@@ -96,32 +114,50 @@ def _wait_for_monitor_change(
             or endpoint.client_host not in {"127.0.0.1", "::1"}
             or not token_path.is_file()
         ):
-            _bounded_sleep(timeout_s, stop_event)
             return False
         token = token_path.read_text(encoding="utf-8").strip()
         if not token:
-            _bounded_sleep(timeout_s, stop_event)
             return False
         deadline = time.monotonic() + max(0.2, float(timeout_s))
         with socket.create_connection((endpoint.client_host, endpoint.port), timeout=0.5) as sock:
-            sock.sendall(terminal_bridge._request_bytes(token, "worktrees-feed", {"contract_version": 1}))
-            # Consume initial snapshot frame, then wait for the next push delta or deadline.
-            first = terminal_bridge._read_line(sock, deadline=min(deadline, time.monotonic() + 1.0))
-            if first is None:
-                _bounded_sleep(max(0.1, deadline - time.monotonic()), stop_event)
-                return False
+            sock.sendall(
+                terminal_bridge._request_bytes(
+                    token, "worktrees-feed", {"contract_version": 1, "project": project},
+                )
+            )
+            # Drain multipart initial publication through its done barrier before waiting for deltas.
+            initial_complete = False
+            buf = bytearray()
             while time.monotonic() < deadline:
                 if stop_event is not None and stop_event.is_set():
                     return False
-                try:
-                    line = terminal_bridge._read_line(sock, deadline=min(deadline, time.monotonic() + 0.5))
-                except TimeoutError:
+                if b"\n" not in buf:
+                    rem = min(0.5, max(0.05, deadline - time.monotonic()))
+                    readable, _, _ = select.select([sock], [], [], rem)
+                    if not readable:
+                        continue
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        return False
+                    buf.extend(chunk)
+                    if len(buf) > terminal_bridge._MAX_FRAME_BYTES:
+                        return False
                     continue
-                if line is None:
+                raw_line, _, rest = buf.partition(b"\n")
+                buf = bytearray(rest)
+                try:
+                    decoded = json.loads(raw_line.decode("utf-8"))
+                except (UnicodeError, ValueError):
                     return False
+                if not isinstance(decoded, dict) or _is_feed_error(decoded):
+                    return False
+                if not initial_complete:
+                    if _is_initial_done(decoded):
+                        initial_complete = True
+                    continue
                 return True
     except Exception:
-        _bounded_sleep(timeout_s, stop_event)
+        return False
     return False
 
 
@@ -143,16 +179,18 @@ def watch_title_cache(
     max_iterations: int | None = None,
     stop_event: threading.Event | None = None,
     snapshot_reader: Callable[..., dict[str, Any]] | None = None,
+    sleep_fn: Callable[[float, threading.Event | None], None] | None = None,
 ) -> dict[str, Any]:
     """Run the reusable single-process title-cache publisher for *project*."""
     target = out_path if out_path is not None else default_title_cache_path(project, home_dir=home_dir)
     reader = snapshot_reader if snapshot_reader is not None else terminal_bridge.read_warm_snapshot
+    sleeper = sleep_fn if sleep_fn is not None else _bounded_sleep
     writes = 0
     iterations = 0
     last_sig: str | None = None
     last_ok = False
-    backoff = max(0.2, float(interval_s))
-    base_interval = backoff
+    base_interval = max(0.05, float(interval_s))
+    backoff = base_interval
 
     while True:
         if stop_event is not None and stop_event.is_set():
@@ -161,7 +199,6 @@ def watch_title_cache(
         snap = reader(project, runtime_home=runtime_home)
         last_ok = bool(snap.get("ok"))
         if last_ok:
-            backoff = base_interval
             sig = _title_signature(snap)
             if sig != last_sig:
                 if write_title_cache(project, snap, path=target) is not None:
@@ -172,11 +209,21 @@ def watch_title_cache(
 
         if once or (max_iterations is not None and iterations >= max_iterations):
             break
-        _wait_for_monitor_change(
-            runtime_home=runtime_home,
-            timeout_s=backoff,
-            stop_event=stop_event,
-        )
+        if last_ok:
+            got_delta = _wait_for_monitor_change(
+                project,
+                runtime_home=runtime_home,
+                timeout_s=backoff,
+                stop_event=stop_event,
+            )
+            if got_delta:
+                backoff = base_interval
+            else:
+                # Subscription rejected, EOF, or unavailable: back off instead of tight-looping.
+                sleeper(backoff, stop_event)
+                backoff = min(300.0, backoff * 2.0)
+        else:
+            sleeper(backoff, stop_event)
 
     return {
         "ok": last_ok,

@@ -591,9 +591,11 @@ def test_review_round3_fail_closed_slot_remote_parked_and_cache_publisher(
     assert refuse_res["ok"] is False
     assert refuse_res["error"]["code"] == "unavailable"
 
-    # 3. Default Lua cache_file is wired and watch-cache publishes atomically
+    # 3. Default Lua cache_file matches WORKTREE_MANAGER_HOME contract and documents watch-cache
     lua = wezterm_lua.render_wezterm_bridge_lua("demo-proj")
-    assert ".worktree-manager/terminal-bridge-cache/" in lua
+    assert 'os.getenv("WORKTREE_MANAGER_HOME")' in lua
+    assert "terminal-bridge-cache/" in lua
+    assert "watch-cache --project demo-proj" in lua
     assert "cache_file = nil" not in lua
 
     cache_file = tmp_path / "cache" / "demo-proj.json"
@@ -611,5 +613,113 @@ def test_review_round3_fail_closed_slot_remote_parked_and_cache_publisher(
     assert cache_file.is_file()
     written = json.loads(cache_file.read_text(encoding="utf-8"))
     assert written["entries"][0]["tab_title"] == "[dev] wt-1234 ✓"
+
+    # 4. reconcile --include-remote --startup restores remote parked prompts
+    remote_plan = terminal_bridge.plan_tab_reconcile(
+        [remote_entry.to_dict()],
+        [],
+        include_remote=True,
+        startup_only=True,
+    )
+    assert [x["worktree_id"] for x in remote_plan.open_parked_recovery] == ["rem-park-11aa"]
+
+    # 5. watch_title_cache consumes multipart initial worktrees-feed through done and backs off on rejection/EOF
+    import os as _os
+    import socket as _socket
+    import threading as _threading
+    from zdd import routing as _routing
+
+    mon_home = tmp_path / "mon-home"
+    mon_home.mkdir()
+    (mon_home / "status-monitor-control.token").write_text("tok-feed", encoding="utf-8")
+
+    # (a) Rejected subscription + EOF enforces exponential backoff instead of tight-looping
+    srv_rej = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    srv_rej.bind(("127.0.0.1", 0))
+    srv_rej.listen(4)
+    port_rej = srv_rej.getsockname()[1]
+    seen_reqs: list[dict[str, Any]] = []
+
+    def _serve_reject() -> None:
+        srv_rej.settimeout(2.0)
+        handled = 0
+        while handled < 2:
+            try:
+                conn, _ = srv_rej.accept()
+            except OSError:
+                break
+            with conn:
+                raw = conn.recv(4096)
+                if not raw:
+                    continue
+                seen_reqs.append(json.loads(raw.decode("utf-8")))
+                conn.sendall(b'{"version":1,"result":{"ok":false,"error":"rejected"}}\n')
+                handled += 1
+
+    t_rej = _threading.Thread(target=_serve_reject, daemon=True)
+    t_rej.start()
+    _routing.publish_active(
+        mon_home / "status-monitor-routing",
+        bind="127.0.0.1", port=port_rej, pid=_os.getpid(), version=None, demote_existing=True,
+    )
+    sleeps: list[float] = []
+    res_rej = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "rej.json",
+        runtime_home=mon_home,
+        interval_s=0.1,
+        max_iterations=3,
+        snapshot_reader=lambda _p, **kw: {"ok": True, "entries": []},
+        sleep_fn=lambda sec, _ev: sleeps.append(sec),
+    )
+    t_rej.join(timeout=2.0)
+    srv_rej.close()
+    assert res_rej["iterations"] == 3
+    assert len(sleeps) == 2 and sleeps[1] > sleeps[0]
+    assert seen_reqs[0]["payload"]["project"] == "demo-proj"
+
+    # (b) Multipart initial publication drains through done barrier, then wakes on subsequent delta
+    srv_ok = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    srv_ok.bind(("127.0.0.1", 0))
+    srv_ok.listen(2)
+    port_ok = srv_ok.getsockname()[1]
+
+    def _serve_multipart() -> None:
+        srv_ok.settimeout(2.0)
+        while True:
+            try:
+                conn, _ = srv_ok.accept()
+            except OSError:
+                break
+            with conn:
+                raw = conn.recv(4096)
+                if not raw:
+                    continue
+                conn.sendall(b'{"version":1,"result":{"event":"chunk","done":false}}\n')
+                conn.sendall(b'{"version":1,"result":{"event":"snapshot_done","done":true}}\n')
+                conn.sendall(b'{"version":1,"result":{"event":"delta"}}\n')
+                break
+
+    t_ok = _threading.Thread(target=_serve_multipart, daemon=True)
+    t_ok.start()
+    _routing.publish_active(
+        mon_home / "status-monitor-routing",
+        bind="127.0.0.1", port=port_ok, pid=_os.getpid(), version=None, demote_existing=True,
+    )
+    sleeps_ok: list[float] = []
+    res_ok = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "ok.json",
+        runtime_home=mon_home,
+        interval_s=1.0,
+        max_iterations=2,
+        snapshot_reader=lambda _p, **kw: {"ok": True, "entries": []},
+        sleep_fn=lambda sec, _ev: sleeps_ok.append(sec),
+    )
+    t_ok.join(timeout=2.0)
+    srv_ok.close()
+    assert res_ok["iterations"] == 2
+    assert sleeps_ok == []
+
 
 
