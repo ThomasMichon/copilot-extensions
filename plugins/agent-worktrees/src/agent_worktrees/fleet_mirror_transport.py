@@ -330,6 +330,9 @@ class FleetMirrorRuntime:
                 raise FleetMirrorError("snapshot op requires a list of rows")
             raw_expected = payload.get("expected_count")
             expected_count = None if raw_expected is None else _require_int(payload, "expected_count")
+            raw_ctx = payload.get("reporting_context") if "reporting_context" in payload else None
+            if "reporting_context" in payload and not isinstance(raw_ctx, dict):
+                raise FleetMirrorError("reporting_context must be an object")
             seq = self.store.apply_snapshot(
                 origin_env_id,
                 project,
@@ -338,6 +341,7 @@ class FleetMirrorRuntime:
                 observed_at=_require_float(payload, "observed_at"),
                 rows=rows,
                 expected_count=expected_count,
+                reporting_context=raw_ctx,
             )
         elif op == "delta":
             upserts = payload.get("upserts", [])
@@ -346,6 +350,9 @@ class FleetMirrorRuntime:
                 raise FleetMirrorError("delta op requires list upserts/deletes")
             raw_expected = payload.get("expected_count")
             expected_count = None if raw_expected is None else _require_int(payload, "expected_count")
+            raw_ctx = payload.get("reporting_context") if "reporting_context" in payload else None
+            if "reporting_context" in payload and not isinstance(raw_ctx, dict):
+                raise FleetMirrorError("reporting_context must be an object")
             seq = self.store.apply_delta(
                 origin_env_id,
                 project,
@@ -356,6 +363,7 @@ class FleetMirrorRuntime:
                 upserts=upserts,
                 deletes=deletes,
                 expected_count=expected_count,
+                reporting_context=raw_ctx,
             )
         elif op == "feed_transaction":
             frames = payload.get("frames")

@@ -655,3 +655,144 @@ def test_staged_snapshot_invalidated_by_intervening_newer_generation(tmp_path: P
     assert [w["wt"]["id"] for w in store.read_fleet()["worktrees"]] == ["wt-new"]
 
 
+def test_feed_transaction_persists_reporting_context_and_migrates_legacy_db(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "legacy-mirror.sqlite3"
+    # Pre-seed an older database missing the reporting_context_json column.
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE fleet_mirror_meta (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), schema_version INTEGER NOT NULL, mirror_seq INTEGER NOT NULL);
+            CREATE TABLE fleet_mirror_owner (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), generation TEXT NOT NULL, writer_id TEXT NOT NULL);
+            CREATE TABLE fleet_mirror_peer (
+                origin_env_id TEXT NOT NULL, project TEXT NOT NULL, origin_generation TEXT NOT NULL,
+                origin_revision INTEGER NOT NULL, conn_state TEXT NOT NULL, observed_at REAL NOT NULL,
+                last_seen_at REAL NOT NULL, last_error TEXT, row_count INTEGER NOT NULL,
+                PRIMARY KEY (origin_env_id, project)
+            );
+            CREATE TABLE fleet_mirror_row (origin_env_id TEXT NOT NULL, project TEXT NOT NULL, worktree_id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (origin_env_id, project, worktree_id));
+            CREATE TABLE fleet_mirror_stage (stage_id TEXT PRIMARY KEY, origin_env_id TEXT NOT NULL, project TEXT NOT NULL, origin_generation TEXT NOT NULL, origin_revision INTEGER NOT NULL, observed_at REAL NOT NULL, expected_count INTEGER NOT NULL, base_generation TEXT NOT NULL, base_revision INTEGER NOT NULL, created_at REAL NOT NULL);
+            CREATE TABLE fleet_mirror_stage_row (stage_id TEXT NOT NULL, worktree_id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (stage_id, worktree_id));
+            INSERT INTO fleet_mirror_meta (singleton, schema_version, mirror_seq) VALUES (1, 1, 0);
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    store = FleetMirrorStore(db_path, now=lambda: 10000.0)
+    resolved_ctx = {
+        "version": 1,
+        "status": "resolved",
+        "hostname": "node-b",
+        "machine": "node-b",
+        "environment": "linux",
+        "execution_machine": "node-b",
+    }
+    proj1 = {"generation": "gen-rc", "revision": 1, "observed_at": 9990.0}
+    store.apply_feed_transaction(
+        "node-b:linux",
+        "demo",
+        [
+            {
+                "type": "begin",
+                "contract_version": 1,
+                "projection": proj1,
+                "cursor": 1,
+                "selected_count": 1,
+                "reporting_context": resolved_ctx,
+            },
+            {"type": "worktree", "projection": proj1, "wt": _sample_row("wt-rc-1")},
+            {"type": "done", "projection": proj1, "cursor": 1},
+        ],
+    )
+    snap1 = store.read_fleet(project="demo", origin_env_id="node-b:linux")
+    assert snap1["peers"][0]["reporting_context"] == resolved_ctx
+
+    # Delta omitting reporting_context preserves the persisted context.
+    proj2 = {"generation": "gen-rc", "revision": 2, "observed_at": 9995.0}
+    store.apply_feed_transaction(
+        "node-b:linux",
+        "demo",
+        [
+            {
+                "type": "update",
+                "contract_version": 1,
+                "projection": proj2,
+                "cursor": 2,
+                "base_cursor": 1,
+                "selected_count": 1,
+            },
+            {"type": "worktree", "projection": proj2, "wt": _sample_row("wt-rc-1", summary="updated")},
+            {"type": "commit", "projection": proj2, "cursor": 2},
+        ],
+    )
+    snap2 = store.read_fleet(project="demo", origin_env_id="node-b:linux")
+    assert snap2["peers"][0]["reporting_context"] == resolved_ctx
+
+    # Delta with explicit unavailable reporting_context updates it.
+    unavail_ctx = {"version": 1, "status": "unavailable"}
+    proj3 = {"generation": "gen-rc", "revision": 3, "observed_at": 9999.0}
+    store.apply_feed_transaction(
+        "node-b:linux",
+        "demo",
+        [
+            {
+                "type": "update",
+                "contract_version": 1,
+                "projection": proj3,
+                "cursor": 3,
+                "base_cursor": 2,
+                "selected_count": 1,
+                "reporting_context": unavail_ctx,
+            },
+            {"type": "commit", "projection": proj3, "cursor": 3},
+        ],
+    )
+    snap3 = store.read_fleet(project="demo", origin_env_id="node-b:linux")
+    assert snap3["peers"][0]["reporting_context"] == unavail_ctx
+
+    # Peer without reporting_context omits the key entirely to preserve legacy absence semantics.
+    store.apply_snapshot(
+        "legacy:linux", "demo", generation="gen-leg", revision=1, observed_at=9990.0, rows=[_sample_row("wt-leg")]
+    )
+    snap_leg = store.read_fleet(project="demo", origin_env_id="legacy:linux")
+    assert "reporting_context" not in snap_leg["peers"][0]
+
+    # Legacy staged snapshot replacement clears prior reporting_context just like apply_snapshot().
+    store.stage_snapshot_begin(
+        "stage-clear-ctx",
+        "node-b:linux",
+        "demo",
+        generation="gen-staged",
+        revision=1,
+        observed_at=10010.0,
+        expected_count=1,
+    )
+    store.stage_snapshot_chunk("stage-clear-ctx", [_sample_row("wt-staged")])
+    store.stage_snapshot_commit("stage-clear-ctx")
+    snap_staged = store.read_fleet(project="demo", origin_env_id="node-b:linux")
+    assert "reporting_context" not in snap_staged["peers"][0]
+
+    # Malformed reporting_context is rejected cleanly.
+    with pytest.raises(FleetMirrorError):
+        store.apply_feed_transaction(
+            "bad:linux",
+            "demo",
+            [
+                {
+                    "type": "begin",
+                    "contract_version": 1,
+                    "projection": proj1,
+                    "cursor": 1,
+                    "selected_count": 0,
+                    "reporting_context": None,
+                },
+                {"type": "done", "projection": proj1, "cursor": 1},
+            ],
+        )
+
+
+
