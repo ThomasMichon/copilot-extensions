@@ -969,7 +969,10 @@ def apply_tab_reconcile(
         if res.get("ok") is True:
             applied.append({"action": item["reason"], "worktree_id": item["worktree_id"], "result": res})
         else:
-            errors.append({"action": item["reason"], "worktree_id": item["worktree_id"], "error": res.get("error")})
+            err_rec: dict[str, Any] = {"action": item["reason"], "worktree_id": item["worktree_id"], "error": res.get("error")}
+            if type(res.get("pane_id")) is int:
+                err_rec["pane_id"] = res["pane_id"]
+            errors.append(err_rec)
     for item in plan.update_titles:
         res = caller({"op": "set_title", "pane_id": item["pane_id"], "title": item["title"]})
         if res.get("ok") is True:

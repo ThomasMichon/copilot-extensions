@@ -143,7 +143,18 @@ def open_tab_coordinated(
     def _apply_live_title(result: dict[str, Any]) -> dict[str, Any]:
         pane_id = result.get("pane_id")
         if result.get("ok") is True and type(pane_id) is int and tab_title and tab_title != creation_title:
-            terminal_caller({"op": "set_title", "pane_id": pane_id, "title": tab_title})
+            title_res = terminal_caller({"op": "set_title", "pane_id": pane_id, "title": tab_title})
+            if title_res.get("ok") is not True:
+                return {
+                    **result,
+                    "ok": False,
+                    "title_applied": False,
+                    "error": title_res.get("error") or {
+                        "code": "title-update-failed",
+                        "message": f"opened pane {pane_id}, but updating tab title failed",
+                    },
+                }
+            return {**result, "title_applied": True}
         return result
 
     with _target_lock(target):

@@ -230,7 +230,10 @@ def _run_jump(
     )
     if opened.get("ok") is True:
         return {"ok": True, "action": "opened", "worktree_id": worktree_id, "result": opened}
-    return {"ok": False, "action": "open-failed", "worktree_id": worktree_id, "error": opened.get("error")}
+    out_err: dict[str, Any] = {"ok": False, "action": "open-failed", "worktree_id": worktree_id, "error": opened.get("error")}
+    if type(opened.get("pane_id")) is int:
+        out_err["pane_id"] = opened["pane_id"]
+    return out_err
 
 
 def _run_parked_prompt(args: argparse.Namespace) -> int:

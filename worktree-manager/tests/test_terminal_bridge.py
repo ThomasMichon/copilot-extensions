@@ -1120,6 +1120,22 @@ def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeat
         terminal_bridge._load_project_machine_roster = orig_loader
     assert snap_origin["entries"][0]["ssh_alias"] == "ssh-node-a"
 
+    # 13. Post-open set_title failure returns ok=False while preserving the opened pane_id
+    def _fail_title_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["op"] == "open":
+            return {"ok": True, "pane_id": 612}
+        return {"ok": False, "error": {"code": "command-failed", "message": "title failed"}}
+
+    partial = terminal_bridge.open_tab_idempotent(
+        project="demo-proj", origin_env_id="dev-box:wsl", worktree_id="calm-otter-1a2b",
+        argv=["echo", "title-fail"], tab_title="[dev-box/WSL] calm-otter-1a2b ✓",
+        terminal_caller=_fail_title_caller, coord_db_path=tmp_path / "tf-coord.sqlite3",
+    )
+    assert partial["ok"] is False
+    assert partial["pane_id"] == 612
+    assert partial["title_applied"] is False
+    assert partial["error"]["code"] == "command-failed"
+
 
 
 
