@@ -36,8 +36,125 @@ class HostEpoch:
     boot_id: str
 
 
+_WINDOWS_CONTAINER_SUBKEYS = (
+    r"SYSTEM\CurrentControlSet\Control\ContainerType",
+    r"SYSTEM\CurrentControlSet\Services\cexecsvc",
+)
+_WINDOWS_CONTROL_KEY = r"SYSTEM\CurrentControlSet\Control"
+_WINDOWS_CRYPTO_KEY = r"SOFTWARE\Microsoft\Cryptography"
+_WINDOWS_PREFETCH_KEY = r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters"
+_REG_SZ = 1
+_REG_DWORD = 4
+_REG_QWORD = 11
+
+
+def _windows_registry_key_exists(subkey: str) -> bool:
+    """Return True if an HKLM 64-bit subkey exists; fail closed on non-ENOENT errors."""
+    if sys.platform != "win32":
+        raise RecoveryEvidenceError("Windows registry inspection is only available on Windows.")
+    import winreg
+
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, subkey, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+        ):
+            return True
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise RecoveryEvidenceError("Unable to verify Windows container status.") from exc
+
+
+def _read_windows_registry_value(subkey: str, value_name: str) -> tuple[Any, int]:
+    """Read one HKLM 64-bit registry value and its type."""
+    if sys.platform != "win32":
+        raise RecoveryEvidenceError("Windows registry inspection is only available on Windows.")
+    import winreg
+
+    with winreg.OpenKey(
+        winreg.HKEY_LOCAL_MACHINE, subkey, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+    ) as handle:
+        value, reg_type = winreg.QueryValueEx(handle, value_name)
+        return value, int(reg_type)
+
+
+def _unbiased_windows_boot_time(boot_time: int, boot_time_bias: int) -> int:
+    """Compute NTP-compensated Windows boot timestamp, interpreting 64-bit bias as signed."""
+    signed_bias = boot_time_bias - (1 << 64) if boot_time_bias >= (1 << 63) else boot_time_bias
+    unbiased = int(boot_time) - int(signed_bias)
+    if unbiased <= 0:
+        raise ValueError("invalid Windows kernel boot timestamp")
+    return unbiased
+
+
+def _read_windows_boot_time() -> int:
+    """Read NTP-bias-compensated kernel boot timestamp via NtQuerySystemInformation(3)."""
+    if sys.platform != "win32":
+        raise RecoveryEvidenceError("Windows kernel boot-time query is only available on Windows.")
+    import ctypes
+
+    class _SystemTimeOfDayInfo(ctypes.Structure):
+        _fields_ = [
+            ("BootTime", ctypes.c_int64),
+            ("CurrentTime", ctypes.c_int64),
+            ("TimeZoneBias", ctypes.c_int64),
+            ("TimeZoneId", ctypes.c_uint32),
+            ("Reserved", ctypes.c_uint32),
+            ("BootTimeBias", ctypes.c_int64),
+            ("SleepTimeBias", ctypes.c_int64),
+        ]
+
+    info = _SystemTimeOfDayInfo()
+    ret_len = ctypes.c_ulong(0)
+    ntdll = getattr(ctypes, "windll").ntdll
+    status = int(ntdll.NtQuerySystemInformation(3, ctypes.byref(info), ctypes.sizeof(info), ctypes.byref(ret_len)))
+    if status != 0:
+        raise OSError(f"NtQuerySystemInformation failed with NTSTATUS {status:#x}")
+    return _unbiased_windows_boot_time(int(info.BootTime), int(info.BootTimeBias))
+
+
+def _windows_native_epoch() -> HostEpoch:
+    """Read a provable Windows host epoch from 64-bit HKLM MachineGuid + kernel boot identity."""
+    for subkey in _WINDOWS_CONTAINER_SUBKEYS:
+        if _windows_registry_key_exists(subkey):
+            raise RecoveryEvidenceError("Container restart epochs are not qualified.")
+    try:
+        _read_windows_registry_value(_WINDOWS_CONTROL_KEY, "ContainerType")
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise RecoveryEvidenceError("Unable to verify Windows container status.") from exc
+    else:
+        raise RecoveryEvidenceError("Container restart epochs are not qualified.")
+
+    platform = detect_platform()
+    if platform != "windows":
+        raise RecoveryEvidenceError("Native restart evidence is not qualified on this platform.")
+    try:
+        raw_guid, guid_type = _read_windows_registry_value(_WINDOWS_CRYPTO_KEY, "MachineGuid")
+        if guid_type != _REG_SZ or not isinstance(raw_guid, str):
+            raise ValueError("invalid Windows MachineGuid registry type")
+        environment = str(UUID(raw_guid))
+        if raw_guid.lower() != environment:
+            raise ValueError("Windows MachineGuid is not a canonical hyphenated UUID")
+
+        try:
+            raw_boot, boot_type = _read_windows_registry_value(_WINDOWS_PREFETCH_KEY, "BootId")
+        except FileNotFoundError:
+            boot_id = f"win-boot-time:{_read_windows_boot_time()}"
+        else:
+            if boot_type not in (_REG_DWORD, _REG_QWORD) or type(raw_boot) is not int or raw_boot <= 0:
+                raise ValueError("invalid Windows BootId registry value")
+            boot_id = f"win-boot-id:{raw_boot}"
+        return HostEpoch(platform, environment, boot_id)
+    except (OSError, ValueError) as exc:
+        raise RecoveryEvidenceError("Native boot/environment identity is unavailable.") from exc
+
+
 def native_epoch() -> HostEpoch:
-    """Read a provable Linux/WSL epoch, refusing unqualified native platforms."""
+    """Read a provable Linux/WSL/Windows epoch, refusing unqualified platforms and containers."""
+    if sys.platform == "win32":
+        return _windows_native_epoch()
     if not sys.platform.startswith("linux"):
         raise RecoveryEvidenceError("Native restart evidence is not qualified on this platform.")
     if any(Path(marker).exists() for marker in ("/.dockerenv", "/run/.containerenv")):
