@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -20,7 +23,7 @@ def _record(
     wt_id: str,
     path: str,
     *,
-    sessions_list=None,
+    sessions_list: list[tracking.SessionEntry] | None = None,
     head: str | None = None,
 ) -> tracking.WorktreeRecord:
     return tracking.WorktreeRecord(
@@ -43,7 +46,7 @@ def _record(
 
 def _wire(
     tmp_path: Path,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
     records: list[tracking.WorktreeRecord],
 ) -> tuple[Path, Path]:
     tracking_dir = tmp_path / "tracking"
@@ -65,7 +68,7 @@ def _wire(
     return tracking_dir, state_dir
 
 
-def test_registers_missing_session_on_populated_record(tmp_path, monkeypatch):
+def test_registers_missing_session_on_populated_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     rec = _record(
         "wt-a",
         str(tmp_path / "wt-a"),
@@ -89,15 +92,17 @@ def test_registers_missing_session_on_populated_record(tmp_path, monkeypatch):
     after = tracking.load_record(tracking_dir / "wt-a.yaml")
     assert [entry.session_id for entry in after.sessions or []] == [
         "known", "missing"]
-    assert after.session_entry("missing").state == "active"
-    assert after.session_entry("missing").ended_at is None
+    missing = after.session_entry("missing")
+    assert missing is not None
+    assert missing.state == "active"
+    assert missing.ended_at is None
     assert after.lifecycle_revision > 0
     assert report["registered"] == 1
 
 
 def test_discovery_preserves_existing_derived_head_and_same_day_order(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     current = tracking.SessionEntry("current", "2026-06-01T10:00:00")
     rec = _record(
         "wt-head",
@@ -134,16 +139,22 @@ def test_discovery_preserves_existing_derived_head_and_same_day_order(
     "2026-06-01T10:00:00.000Z", "2026-06-02T10:00:00.000Z",
 ])
 def test_pid_catalog_refresh_preserves_source_bound_start_through_end(
-    tmp_path, monkeypatch, catalog_started,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, catalog_started: str,
+) -> None:
     from agent_worktrees import (
         config_authority, obligations, tracking_session_registration_write,
         tracking_session_deregistration_write,
     )
 
-    record = _record("wt-source", str(tmp_path / "wt-source"), sessions_list=[])
-    tracking_dir, state_dir = _wire(tmp_path, monkeypatch, [record])
-    path = tracking_dir / "wt-source.yaml"
+    record = _record("wt-source", str(tmp_path / "trees" / "wt-source"), sessions_list=[])
+    _, state_dir = _wire(tmp_path, monkeypatch, [])
+    # Registration verifies the record is the receiving project's own ledger.
+    ledger_dir = tmp_path / "projects" / record.repo / "worktrees"
+    ledger_dir.mkdir(parents=True)
+    path = ledger_dir / "wt-source.yaml"
+    tracking.save_record(record, path)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: ledger_dir)
+    monkeypatch.setattr(cfg, "project_dir", lambda name: tmp_path / "projects" / name)
     config = cfg.Config(
         srcroot=str(tmp_path), machine="test", platform="windows", repo_name="test",
         repos={"test": cfg.RepoConfig(anchor=str(tmp_path), worktree_root=str(tmp_path / "trees"))},
@@ -156,6 +167,7 @@ def test_pid_catalog_refresh_preserves_source_bound_start_through_end(
         "source_identity": "native:original", "started_at": "2026-06-01T10:00:00",
     })["ok"]
     started = tracking.load_record(path)
+    assert started.sessions is not None
     assert started.sessions[0].pid is None
     ref = tracking.format_claim_ref(
         record.machine, record.repo, record.worktree_id, session="qualified",
@@ -169,12 +181,13 @@ def test_pid_catalog_refresh_preserves_source_bound_start_through_end(
     report = reconciler.step()
     refreshed = tracking.load_record(path)
     assert report["pids"] == 1
+    assert refreshed.sessions is not None
     assert refreshed.sessions[0].pid == 12345
     assert len(refreshed.sessions[0].activations) == 1
     assert refreshed.sessions[0].activations[0].source_identity == "native:original"
     assert refreshed.sessions[0].activations[0].ended_at is None
     assert refreshed.lifecycle_revision == started.lifecycle_revision
-    stops = []
+    stops: list[str] = []
     monkeypatch.setattr(tracking_session_deregistration_write, "stop_fsmonitor_daemon", stops.append)
     assert tracking_session_deregistration_write.apply_session_deregister({
         "yaml_path": str(path), "session_id": "qualified",
@@ -182,11 +195,13 @@ def test_pid_catalog_refresh_preserves_source_bound_start_through_end(
         "ended_at": "2026-06-03T10:00:00",
     })["lifecycle"] == "ended"
     ended = tracking.load_record(path)
+    assert ended.sessions is not None
     assert ended.sessions[0].ended_at == "2026-06-03T10:00:00"
     assert next(item for item in ended.resources if item.ref == ref).state == obligations.RELEASED
     assert stops == [record.worktree_path]
     reconciler.step()
     final = tracking.load_record(path)
+    assert final.sessions is not None
     assert final.sessions[0].ended_at == ended.sessions[0].ended_at
     assert final.sessions[0].activations == ended.sessions[0].activations
     assert final.lifecycle_revision == ended.lifecycle_revision
@@ -195,8 +210,8 @@ def test_pid_catalog_refresh_preserves_source_bound_start_through_end(
 
 
 def test_empty_registry_derives_newest_across_same_catalog_cycle(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     rec = _record("wt-empty", str(tmp_path / "wt-empty"), sessions_list=[])
     tracking_dir, state_dir = _wire(tmp_path, monkeypatch, [rec])
     make_session_dir(
@@ -223,8 +238,8 @@ def test_empty_registry_derives_newest_across_same_catalog_cycle(
 
 
 def test_malformed_workspace_is_skipped_without_stopping_cycle(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     rec = _record("wt-a", str(tmp_path / "wt-a"), sessions_list=[])
     tracking_dir, state_dir = _wire(tmp_path, monkeypatch, [rec])
     broken = make_session_dir(state_dir, "broken", rec.worktree_path)
@@ -240,8 +255,8 @@ def test_malformed_workspace_is_skipped_without_stopping_cycle(
 
 
 def test_session_cursor_respects_budget_and_completes_cycle(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     rec = _record("wt-a", str(tmp_path / "wt-a"), sessions_list=[])
     tracking_dir, state_dir = _wire(tmp_path, monkeypatch, [rec])
     for index in range(5):
@@ -264,8 +279,8 @@ def test_session_cursor_respects_budget_and_completes_cycle(
 
 
 def test_repairs_stale_stored_head_without_concluding_sessions(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     old = tracking.SessionEntry(
         "old", "2026-06-01T10:00:00", state="concluded")
     current = tracking.SessionEntry("current", "2026-06-02T10:00:00")
@@ -283,22 +298,29 @@ def test_repairs_stale_stored_head_without_concluding_sessions(
 
     after = tracking.load_record(tracking_dir / "wt-head.yaml")
     assert after.head_session == "current"
-    assert after.session_entry("old").state == "concluded"
-    assert after.session_entry("current").state == "active"
+    old_entry = after.session_entry("old")
+    current_entry = after.session_entry("current")
+    assert old_entry is not None and current_entry is not None
+    assert old_entry.state == "concluded"
+    assert current_entry.state == "active"
     assert report["heads"] == 1
 
 
 def test_mux_catalog_refreshes_hint_and_monitor_registry(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     rec = _record("wt-mux", str(tmp_path / "wt-mux"), sessions_list=[])
     tracking_dir, _state_dir = _wire(tmp_path, monkeypatch, [rec])
     registered: list[tuple[str, str | None]] = []
+
+    def register_monitor_session(name: str, path: str | None) -> bool:
+        registered.append((name, path))
+        return True
+
     reconciler = session_catalog.ResidentSessionReconciler(
         record_budget=8,
         session_budget=8,
-        register_monitor_session=(
-            lambda name, path: registered.append((name, path)) or True),
+        register_monitor_session=register_monitor_session,
     )
     reconciler.observe_mux({"wt-wt-mux", "unmanaged-session"})
 
@@ -312,8 +334,8 @@ def test_mux_catalog_refreshes_hint_and_monitor_registry(
 
 
 def test_dark_worktree_with_no_live_process_stops_fsmonitor(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A worktree observed mux-dark right now, with no live Copilot process,
     gets its fsmonitor daemon reaped -- level-triggered, so it also covers a
     worktree that was ALREADY dark before this reconciler ever started
@@ -336,8 +358,8 @@ def test_dark_worktree_with_no_live_process_stops_fsmonitor(
 
 
 def test_dark_worktree_with_live_process_does_not_stop_fsmonitor(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A bare/bound Copilot process still holding the worktree's session lock
     vetoes the reap even though mux itself is dark."""
     rec = _record("wt-mux", str(tmp_path / "wt-mux"), sessions_list=[])
@@ -356,7 +378,7 @@ def test_dark_worktree_with_live_process_does_not_stop_fsmonitor(
     assert stopped == []
 
 
-def test_finalized_worktree_still_gets_reaped(tmp_path, monkeypatch):
+def test_finalized_worktree_still_gets_reaped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A finalized record is exactly the case the level-triggered check exists
     for: its directory is deliberately kept, so a daemon can (and does, in
     practice) come back after finalization from an unrelated incidental git
@@ -380,7 +402,7 @@ def test_finalized_worktree_still_gets_reaped(tmp_path, monkeypatch):
     assert report["records"] == 0  # active-only bookkeeping correctly skipped
 
 
-def test_fsmonitor_reap_is_cooldown_throttled(tmp_path, monkeypatch):
+def test_fsmonitor_reap_is_cooldown_throttled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A persistently-dark record costs one reap attempt per cooldown window,
     not one per tick -- otherwise a stale worktree left forever would spawn
     `git fsmonitor--daemon stop` on every ~15s resident-monitor tick."""
@@ -392,7 +414,7 @@ def test_fsmonitor_reap_is_cooldown_throttled(tmp_path, monkeypatch):
         tracking, "stop_fsmonitor_daemon", lambda path: stopped.append(path))
     now = {"value": 1000.0}
     monkeypatch.setattr(
-        session_catalog.time, "monotonic", lambda: now["value"])
+        time, "monotonic", lambda: now["value"])
 
     reconciler = session_catalog.ResidentSessionReconciler(
         record_budget=8, session_budget=8)
@@ -413,17 +435,13 @@ def test_fsmonitor_reap_is_cooldown_throttled(tmp_path, monkeypatch):
 
 # --- repo-scoped freshness sweep (worktree-finality-and-obligations Phase 9) -
 
-def _fake_git_result(returncode: int):
-    class _Result:
-        pass
-    r = _Result()
-    r.returncode = returncode
-    return r
+def _fake_git_result(returncode: int) -> Any:
+    return SimpleNamespace(returncode=returncode)
 
 
 def test_repo_freshness_sweep_fetches_and_records_when_stale(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from agent_worktrees import git_ops
 
     wt_dir = tmp_path / "wt-a"
@@ -433,13 +451,13 @@ def test_repo_freshness_sweep_fetches_and_records_when_stale(
     _wire(tmp_path, monkeypatch, [rec])
     monkeypatch.setattr(sessions, "worktree_has_live_session", lambda record: False)
     monkeypatch.setattr(tracking, "is_repo_fetch_fresh", lambda repo: False)
-    fetch_calls: list[tuple[str, ...]] = []
-    monkeypatch.setattr(
-        git_ops, "git",
-        lambda *args, **kw: (
-            fetch_calls.append((args, kw.get("cwd"))) or _fake_git_result(0)
-        ),
-    )
+    fetch_calls: list[tuple[tuple[str, ...], Any]] = []
+
+    def fake_git(*args: str, **kw: Any) -> Any:
+        fetch_calls.append((args, kw.get("cwd")))
+        return _fake_git_result(0)
+
+    monkeypatch.setattr(git_ops, "git", fake_git)
     recorded: list[str] = []
     monkeypatch.setattr(
         tracking, "record_repo_fetch_confirmed", lambda repo: recorded.append(repo))
@@ -453,7 +471,7 @@ def test_repo_freshness_sweep_fetches_and_records_when_stale(
     assert recorded == ["owner/repo"]
 
 
-def test_repo_freshness_sweep_skips_when_already_fresh(tmp_path, monkeypatch):
+def test_repo_freshness_sweep_skips_when_already_fresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import git_ops
 
     wt_dir = tmp_path / "wt-a"
@@ -463,9 +481,13 @@ def test_repo_freshness_sweep_skips_when_already_fresh(tmp_path, monkeypatch):
     _wire(tmp_path, monkeypatch, [rec])
     monkeypatch.setattr(sessions, "worktree_has_live_session", lambda record: False)
     monkeypatch.setattr(tracking, "is_repo_fetch_fresh", lambda repo: True)
-    fetch_calls: list = []
-    monkeypatch.setattr(
-        git_ops, "git", lambda *a, **kw: fetch_calls.append(1) or _fake_git_result(0))
+    fetch_calls: list[int] = []
+
+    def fake_git(*_args: str, **_kwargs: Any) -> Any:
+        fetch_calls.append(1)
+        return _fake_git_result(0)
+
+    monkeypatch.setattr(git_ops, "git", fake_git)
 
     reconciler = session_catalog.ResidentSessionReconciler(
         record_budget=8, session_budget=8)
@@ -475,8 +497,8 @@ def test_repo_freshness_sweep_skips_when_already_fresh(tmp_path, monkeypatch):
 
 
 def test_repo_freshness_sweep_does_not_record_on_fetch_failure(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from agent_worktrees import git_ops
 
     wt_dir = tmp_path / "wt-a"
@@ -498,7 +520,7 @@ def test_repo_freshness_sweep_does_not_record_on_fetch_failure(
     assert recorded == []
 
 
-def test_repo_freshness_sweep_skips_missing_directory(tmp_path, monkeypatch):
+def test_repo_freshness_sweep_skips_missing_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import git_ops
 
     rec = _record("wt-a", str(tmp_path / "does-not-exist"), sessions_list=[])
@@ -506,9 +528,13 @@ def test_repo_freshness_sweep_skips_missing_directory(tmp_path, monkeypatch):
     _wire(tmp_path, monkeypatch, [rec])
     monkeypatch.setattr(sessions, "worktree_has_live_session", lambda record: False)
     monkeypatch.setattr(tracking, "is_repo_fetch_fresh", lambda repo: False)
-    fetch_calls: list = []
-    monkeypatch.setattr(
-        git_ops, "git", lambda *a, **kw: fetch_calls.append(1) or _fake_git_result(0))
+    fetch_calls: list[int] = []
+
+    def fake_git(*_args: str, **_kwargs: Any) -> Any:
+        fetch_calls.append(1)
+        return _fake_git_result(0)
+
+    monkeypatch.setattr(git_ops, "git", fake_git)
 
     reconciler = session_catalog.ResidentSessionReconciler(
         record_budget=8, session_budget=8)
@@ -518,8 +544,8 @@ def test_repo_freshness_sweep_skips_missing_directory(tmp_path, monkeypatch):
 
 
 def test_repo_freshness_sweep_runs_without_any_mux_observation(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Unlike the fsmonitor reap, the repo-freshness sweep is NOT mux-gated:
     it must still fetch even when `observe_mux` was never called this
     session (mux unavailable/not yet observed)."""
@@ -532,9 +558,13 @@ def test_repo_freshness_sweep_runs_without_any_mux_observation(
     _wire(tmp_path, monkeypatch, [rec])
     monkeypatch.setattr(sessions, "worktree_has_live_session", lambda record: False)
     monkeypatch.setattr(tracking, "is_repo_fetch_fresh", lambda repo: False)
-    fetch_calls: list = []
-    monkeypatch.setattr(
-        git_ops, "git", lambda *a, **kw: fetch_calls.append(1) or _fake_git_result(0))
+    fetch_calls: list[int] = []
+
+    def fake_git(*_args: str, **_kwargs: Any) -> Any:
+        fetch_calls.append(1)
+        return _fake_git_result(0)
+
+    monkeypatch.setattr(git_ops, "git", fake_git)
     recorded: list[str] = []
     monkeypatch.setattr(
         tracking, "record_repo_fetch_confirmed", lambda repo: recorded.append(repo))
@@ -547,7 +577,7 @@ def test_repo_freshness_sweep_runs_without_any_mux_observation(
     assert recorded == ["owner/repo"]
 
 
-def test_repo_freshness_sweep_is_per_repo_not_per_worktree(tmp_path, monkeypatch):
+def test_repo_freshness_sweep_is_per_repo_not_per_worktree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Two worktrees of the SAME repo cost one fetch per cooldown window
     total, not one per worktree."""
     from agent_worktrees import git_ops
@@ -563,9 +593,13 @@ def test_repo_freshness_sweep_is_per_repo_not_per_worktree(tmp_path, monkeypatch
     _wire(tmp_path, monkeypatch, [rec_a, rec_b])
     monkeypatch.setattr(sessions, "worktree_has_live_session", lambda record: False)
     monkeypatch.setattr(tracking, "is_repo_fetch_fresh", lambda repo: False)
-    fetch_calls: list = []
-    monkeypatch.setattr(
-        git_ops, "git", lambda *a, **kw: fetch_calls.append(1) or _fake_git_result(0))
+    fetch_calls: list[int] = []
+
+    def fake_git(*_args: str, **_kwargs: Any) -> Any:
+        fetch_calls.append(1)
+        return _fake_git_result(0)
+
+    monkeypatch.setattr(git_ops, "git", fake_git)
 
     reconciler = session_catalog.ResidentSessionReconciler(
         record_budget=8, session_budget=8)
@@ -574,7 +608,7 @@ def test_repo_freshness_sweep_is_per_repo_not_per_worktree(tmp_path, monkeypatch
     assert len(fetch_calls) == 1
 
 
-def test_repo_freshness_sweep_is_cooldown_throttled(tmp_path, monkeypatch):
+def test_repo_freshness_sweep_is_cooldown_throttled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import git_ops
 
     wt_dir = tmp_path / "wt-a"
@@ -584,12 +618,16 @@ def test_repo_freshness_sweep_is_cooldown_throttled(tmp_path, monkeypatch):
     _wire(tmp_path, monkeypatch, [rec])
     monkeypatch.setattr(sessions, "worktree_has_live_session", lambda record: False)
     monkeypatch.setattr(tracking, "is_repo_fetch_fresh", lambda repo: False)
-    fetch_calls: list = []
-    monkeypatch.setattr(
-        git_ops, "git", lambda *a, **kw: fetch_calls.append(1) or _fake_git_result(0))
+    fetch_calls: list[int] = []
+
+    def fake_git(*_args: str, **_kwargs: Any) -> Any:
+        fetch_calls.append(1)
+        return _fake_git_result(0)
+
+    monkeypatch.setattr(git_ops, "git", fake_git)
     now = {"value": 1000.0}
     monkeypatch.setattr(
-        session_catalog.time, "monotonic", lambda: now["value"])
+        time, "monotonic", lambda: now["value"])
 
     reconciler = session_catalog.ResidentSessionReconciler(
         record_budget=8, session_budget=8)
@@ -605,12 +643,12 @@ def test_repo_freshness_sweep_is_cooldown_throttled(tmp_path, monkeypatch):
     assert len(fetch_calls) == 2  # cooldown elapsed
 
 
-def test_stale_mux_observation_is_not_restamped(tmp_path, monkeypatch):
+def test_stale_mux_observation_is_not_restamped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     rec = _record("wt-mux", str(tmp_path / "wt-mux"), sessions_list=[])
     tracking_dir, _state_dir = _wire(tmp_path, monkeypatch, [rec])
     now = {"value": 100.0}
     monkeypatch.setattr(
-        session_catalog.time, "monotonic", lambda: now["value"])
+        time, "monotonic", lambda: now["value"])
     reconciler = session_catalog.ResidentSessionReconciler(
         record_budget=8, session_budget=8, mux_max_age=45)
     reconciler.observe_mux({"wt-wt-mux"})
@@ -622,7 +660,7 @@ def test_stale_mux_observation_is_not_restamped(tmp_path, monkeypatch):
     assert after.mux_live is None
 
 
-def test_completed_record_is_not_reactivated(tmp_path, monkeypatch):
+def test_completed_record_is_not_reactivated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     rec = _record("wt-done", str(tmp_path / "wt-done"), sessions_list=[])
     rec.status = "complete"
     tracking_dir, state_dir = _wire(tmp_path, monkeypatch, [rec])
@@ -637,8 +675,8 @@ def test_completed_record_is_not_reactivated(tmp_path, monkeypatch):
 
 
 def test_project_index_remains_complete_until_shadow_pass_finishes(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     rec = _record("wt-a", str(tmp_path / "wt-a"), sessions_list=[])
     _tracking_dir, _state_dir = _wire(tmp_path, monkeypatch, [rec])
     reconciler = session_catalog.ResidentSessionReconciler(
@@ -655,8 +693,8 @@ def test_project_index_remains_complete_until_shadow_pass_finishes(
 
 
 def test_record_cursor_counts_non_yaml_entries_toward_budget(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     rec = _record("wt-a", str(tmp_path / "wt-a"), sessions_list=[])
     tracking_dir, _state_dir = _wire(tmp_path, monkeypatch, [rec])
     for index in range(5):
@@ -670,8 +708,8 @@ def test_record_cursor_counts_non_yaml_entries_toward_budget(
 
 
 def test_dark_record_repairs_projection_with_fixed_budget(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     rec = _record(
         "wt-a",
         str(tmp_path / "wt-a"),
@@ -706,8 +744,8 @@ def test_dark_record_repairs_projection_with_fixed_budget(
 
 
 def test_live_record_projection_repair_is_report_only(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     rec = _record(
         "wt-a",
         str(tmp_path / "wt-a"),
