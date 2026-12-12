@@ -1,9 +1,0 @@
-{
-  "comment": "Admit explicit external-provider host configuration with reserved-source refusal and bounded worker runtime admission errors.",
-  "changes": [
-    {
-      "plugin": "services/index",
-      "type": "patch"
-    }
-  ]
-}

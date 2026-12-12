@@ -1,9 +1,0 @@
-{
-  "comment": "Add agent-vault diagnostics: resident memory in ping, bounded per-action request counters, opt-in tracemalloc snapshots and a trim probe for investigating service memory growth",
-  "changes": [
-    {
-      "plugin": "agent-vault",
-      "type": "patch"
-    }
-  ]
-}

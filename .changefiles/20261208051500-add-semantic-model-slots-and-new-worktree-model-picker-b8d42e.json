@@ -1,6 +1,0 @@
-{
-  "comment": "Expose configurable semantic model slots (4 default slots) in Worktree Manager's New Worktree dialog and launch APIs, forwarding selected slot pins to agent-worktrees",
-  "changes": [
-    { "plugin": "worktree-manager", "type": "minor" }
-  ]
-}

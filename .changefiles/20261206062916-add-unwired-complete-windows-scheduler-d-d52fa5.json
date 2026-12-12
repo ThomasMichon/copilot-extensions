@@ -1,9 +1,0 @@
-{
-  "comment": "Add unwired complete Windows scheduler definition recognition with exact command and selector matching",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

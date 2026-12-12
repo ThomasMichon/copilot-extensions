@@ -1,9 +1,0 @@
-{
-  "comment": "Read repository attribution settings from .copilot-extensions/ai-attribution/ first; the legacy .github/ai-attribution.conf and .github/ai-attribution.json files still load with a deprecation notice.",
-  "changes": [
-    {
-      "plugin": "ai-attribution",
-      "type": "patch"
-    }
-  ]
-}

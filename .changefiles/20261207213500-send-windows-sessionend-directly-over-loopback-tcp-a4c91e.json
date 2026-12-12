@@ -1,9 +1,0 @@
-{
-  "comment": "Send Windows sessionEnd directly over loopback TCP from deregister-session.ps1 and avoid PowerShell Management cmdlets in runtime root resolution",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

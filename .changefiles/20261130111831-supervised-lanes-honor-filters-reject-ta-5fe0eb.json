@@ -1,9 +1,0 @@
-{
-  "comment": "Supervised lanes honor filters.reject.task-type: the lane never claims a task carrying a rejected label (supervise --reject-label)",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

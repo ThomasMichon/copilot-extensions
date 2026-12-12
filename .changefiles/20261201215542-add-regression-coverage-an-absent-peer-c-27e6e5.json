@@ -1,9 +1,0 @@
-{
-  "comment": "Add regression coverage: an absent peer carrier reports carrier_unavailable, not session_not_found",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "dev"
-    }
-  ]
-}

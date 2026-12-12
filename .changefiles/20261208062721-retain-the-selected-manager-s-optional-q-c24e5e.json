@@ -1,9 +1,0 @@
-{
-  "comment": "Retain the selected Manager's optional queued automatic ownership capability without changing legacy dispatch.",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

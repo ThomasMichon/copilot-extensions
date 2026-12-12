@@ -1,9 +1,0 @@
-{
-  "comment": "Keep creation journals compatible with additive custody columns.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

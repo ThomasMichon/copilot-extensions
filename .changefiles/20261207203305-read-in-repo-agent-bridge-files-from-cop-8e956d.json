@@ -1,9 +1,0 @@
-{
-  "comment": "Read in-repo agent bridge files from .copilot-extensions/agent-mcp/agents/<name>.mcp.yaml first; the legacy .github/agents/<name>.mcp.yaml file still loads with a deprecation notice.",
-  "changes": [
-    {
-      "plugin": "agent-mcp",
-      "type": "patch"
-    }
-  ]
-}

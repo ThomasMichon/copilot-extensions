@@ -1,9 +1,0 @@
-{
-  "comment": "Stop reading .github/machines.yaml as a machine registry candidate.",
-  "changes": [
-    {
-      "plugin": "agent-ssh",
-      "type": "patch"
-    }
-  ]
-}
