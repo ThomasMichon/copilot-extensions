@@ -130,6 +130,26 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
             self._legacy_task_cols: frozenset[str] = frozenset(
                 task_cols & {"owner_session_id", "attempts", "lease_expires_at", "generation"}
             )
+            self._admission_cols: frozenset[str] = frozenset(
+                task_cols
+                & {
+                    "hold_reason",
+                    "awaiting_steer",
+                    "kind",
+                    "execution_mode",
+                    "requires",
+                    "excludes",
+                    "target_worktree",
+                    "target_session_id",
+                }
+            )
+            self._has_relevance_closeouts_table = (
+                self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'task_relevance_closeouts' LIMIT 1"
+                ).fetchone()
+                is not None
+            )
         if sys.platform != "win32":
             for path_item in (
                 self._db_path,
@@ -513,6 +533,36 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
             else ""
         )
         label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+        admission_clauses: list[str] = []
+        if "hold_reason" in self._admission_cols:
+            admission_clauses.append("AND hold_reason IS NULL ")
+        if "awaiting_steer" in self._admission_cols:
+            admission_clauses.append("AND COALESCE(awaiting_steer, 0) = 0 ")
+        if "kind" in self._admission_cols:
+            admission_clauses.append("AND COALESCE(kind, 'finite') = 'finite' ")
+        if "execution_mode" in self._admission_cols:
+            admission_clauses.append(
+                "AND COALESCE(execution_mode, 'legacy') IN ('legacy', 'delegated') "
+            )
+        if "requires" in self._admission_cols:
+            admission_clauses.append("AND (requires IS NULL OR requires IN ('', '[]')) ")
+        if "excludes" in self._admission_cols:
+            admission_clauses.append("AND (excludes IS NULL OR excludes IN ('', '[]')) ")
+        if "target_worktree" in self._admission_cols:
+            admission_clauses.append("AND (target_worktree IS NULL OR target_worktree = '') ")
+        if "target_session_id" in self._admission_cols:
+            admission_clauses.append("AND (target_session_id IS NULL OR target_session_id = '') ")
+        if self._has_relevance_closeouts_table:
+            admission_clauses.append(
+                "AND (EXISTS ("
+                "  SELECT 1 FROM task_attachments a "
+                "  WHERE a.task_id = tasks.id AND a.detached_at IS NULL"
+                ") OR NOT EXISTS ("
+                "  SELECT 1 FROM task_relevance_closeouts rc "
+                "  WHERE rc.task_id = tasks.id AND rc.acknowledgement IS NULL"
+                ")) "
+            )
+        admission_sql = "".join(admission_clauses)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -523,6 +573,7 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                     "AND (? IS NULL OR repo = ?) "
                     "AND (? IS NULL OR target IS NULL OR target = ?) "
                     f"{cleanup_clause}"
+                    f"{admission_sql}"
                     "AND (exclusive_key IS NULL OR NOT EXISTS ("
                     "  SELECT 1 FROM tasks other "
                     "  WHERE other.id != tasks.id "
@@ -562,7 +613,8 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                     "UPDATE tasks SET status = 'claimed', owner = ?, lease_until = ?, "
                     "claimed_at = ?, resume_started_at = COALESCE(resume_started_at, ?), "
                     "attempt = ?, pending_dedup_key = ?, execution_key = ?, "
-                    "target = COALESCE(target, ?), not_before = 0.0, updated_at = ? WHERE id = ?",
+                    "target = COALESCE(target, ?), not_before = 0.0, core_v2_managed = 1, "
+                    "updated_at = ? WHERE id = ?",
                     (
                         worker,
                         lease_until,

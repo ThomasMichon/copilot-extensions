@@ -90,14 +90,31 @@ class QueueSubmissionRejectionMixin:
                 raise TaskError("submitting session retirement already began; cannot recover it safely")
             if retiring is not None and retiring["state"] != SpawnState.SPAWNED:
                 raise TaskError("submitting reservation is not spawned; same-session recovery unavailable")
-            collision = conn.execute(
-                "SELECT id FROM tasks WHERE id <> ? AND status IN (?, ?, ?)"
-                " AND (owner = ? OR owner_session_id = ?) LIMIT 1",
-                (
-                    task_id, Status.CLAIMED, Status.STARTED, Status.SUSPENDED,
-                    expected_completed_by, expected_owner_session_id,
-                ),
-            ).fetchone()
+            from .core_v2.bridge_sync import (
+                enqueue_core_v2_inbox_and_wake,
+                is_core_v2_managed_task,
+            )
+            core_v2_managed = is_core_v2_managed_task(conn, task_id)
+            if core_v2_managed:
+                # Multiple concurrent V2 tasks share one supervisor_id as owner;
+                # each task has its own Bridge session, so check session collision only.
+                collision = conn.execute(
+                    "SELECT id FROM tasks WHERE id <> ? AND status IN (?, ?, ?)"
+                    " AND owner_session_id = ? LIMIT 1",
+                    (
+                        task_id, Status.CLAIMED, Status.STARTED, Status.SUSPENDED,
+                        expected_owner_session_id,
+                    ),
+                ).fetchone()
+            else:
+                collision = conn.execute(
+                    "SELECT id FROM tasks WHERE id <> ? AND status IN (?, ?, ?)"
+                    " AND (owner = ? OR owner_session_id = ?) LIMIT 1",
+                    (
+                        task_id, Status.CLAIMED, Status.STARTED, Status.SUSPENDED,
+                        expected_completed_by, expected_owner_session_id,
+                    ),
+                ).fetchone()
             if collision is not None:
                 raise TaskError("submitting owner/session already holds other work")
             fields = {
@@ -142,16 +159,17 @@ class QueueSubmissionRejectionMixin:
                 "in this session; suspend for intermediate waits, and submit only "
                 "when the whole goal is satisfied."
             )
-            from .core_v2.bridge_sync import enqueue_core_v2_inbox_and_wake
-
-            if enqueue_core_v2_inbox_and_wake(
-                conn,
-                task_id,
-                body=rejection_msg,
-                kind="rejection",
-                sender="evaluator",
-                ts=ts,
-                wake_suspended=False,
+            if (
+                enqueue_core_v2_inbox_and_wake(
+                    conn,
+                    task_id,
+                    body=rejection_msg,
+                    kind="rejection",
+                    sender="evaluator",
+                    ts=ts,
+                    wake_suspended=False,
+                )
+                is not None
             ):
                 if any(
                     str(r["name"]) == "lease_until"

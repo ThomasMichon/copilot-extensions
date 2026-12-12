@@ -29,11 +29,11 @@ DEFAULT_IDLE_SUSPEND_GRACE_SECONDS = 10.0
 def format_lane_launch_prompt(task: TaskRecordV2, *, supervisor_id: str) -> str:
     """Deterministically frame ``task.prompt`` with its task_id and worker_id when absent."""
     base = task.prompt or ""
-    if task.id in base:
+    header_prefix = f"Assigned agent-dispatch task_id: {task.id} (worker_id: {supervisor_id};"
+    if base.startswith(header_prefix):
         return base
     return (
-        f"Assigned agent-dispatch task_id: {task.id} "
-        f"(worker_id: {supervisor_id}; pass this worker_id to owner-gated "
+        f"{header_prefix} pass this worker_id to owner-gated "
         f"agent-dispatch commands such as progress/complete/submit).\n\n"
         f"{base}"
     )
@@ -57,6 +57,11 @@ def can_run_local_headless_lane_v2(
     if getattr(args, "restricted_worker", None) or getattr(args, "ci_repair_bindings", None):
         return False
     if getattr(args, "evaluator", None):
+        return False
+    if getattr(args, "reject_label", None) or getattr(args, "label_max_attempts", None):
+        return False
+    labels = [label for label in (getattr(args, "label", None) or []) if label]
+    if len(labels) > 1:
         return False
     if getattr(args, "url", None) or getattr(args, "shared", None):
         return False
@@ -109,14 +114,45 @@ def _restore_stop_handlers(saved: Sequence[tuple[int, Any]]) -> None:
 
 
 class _ClassicStatusAdapter:
-    """Adapt ``SupervisorV2`` to ``serve_classic``'s ``poll_once() -> list[str]`` contract."""
+    """Adapt ``SupervisorV2`` to ``serve_classic``'s ``serve(...)`` contract."""
 
-    def __init__(self, supervisor: Any) -> None:
+    def __init__(self, supervisor: Any, *, stop_event: threading.Event | None = None) -> None:
         self._supervisor = supervisor
+        self._stop_event = stop_event or threading.Event()
 
     def poll_once(self) -> list[str]:
         report: CycleReport = self._supervisor.run_cycle()
         return list(report.dispatched)
+
+    def serve(
+        self,
+        *,
+        interval: float = 5.0,
+        on_cycle: Callable[[list[str]], None] | None = None,
+        on_cycle_start: Callable[[], None] | None = None,
+        on_cycle_failure: Callable[[], None] | None = None,
+    ) -> None:
+        poll_interval = max(0.05, float(interval))
+        saved_handlers = _install_stop_handlers(self._stop_event)
+        try:
+            while not self._stop_event.is_set():
+                if on_cycle_start is not None:
+                    on_cycle_start()
+                try:
+                    spawned = self.poll_once()
+                except Exception:
+                    if on_cycle_failure is not None:
+                        on_cycle_failure()
+                    log.warning("core_v2 classic profile cycle failed", exc_info=True)
+                else:
+                    if on_cycle is not None:
+                        on_cycle(spawned)
+                if self._stop_event.wait(poll_interval):
+                    break
+        except KeyboardInterrupt:
+            pass
+        finally:
+            _restore_stop_handlers(saved_handlers)
 
 
 def run_local_headless_lane_v2(
@@ -164,6 +200,8 @@ def run_local_headless_lane_v2(
     eff_db = default_db_path() if db_path is None else db_path
     eff_overrides = overrides_path() if override_file is None else override_file
 
+    charter = getattr(args, "charter", None)
+    copilot_args = ["--agent", str(charter)] if isinstance(charter, str) and charter.strip() else None
     store, supervisor = create_supervisor_v2(
         db_path=eff_db,
         supervisor_id=supervisor_id,
@@ -178,6 +216,7 @@ def run_local_headless_lane_v2(
         review_timeout_seconds=DEFAULT_REVIEW_TIMEOUT_SECONDS,
         max_attempts=max_attempts,
         prompt_builder=lambda task: format_lane_launch_prompt(task, supervisor_id=supervisor_id),
+        bridge_copilot_args=copilot_args,
     )
     print(
         f"agent-dispatch supervise (core_v2): supervisor_id={supervisor_id} "

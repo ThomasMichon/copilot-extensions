@@ -255,15 +255,16 @@ class SupervisorV2(_SupervisorRoundsMixin):
                 awaiting_verification = (
                     task.status is TaskStatusV2.SUBMITTED and task.require_verification
                 )
+                if awaiting_verification:
+                    # Retain session, workspace, and attachment until verification resolves
+                    # (a rejection resumes the exact submitting conversation).
+                    continue
                 try:
                     self._bridge.stop_session(
                         att.bridge_session_id,
                         dedup_key=stop_dedup_key_for(task.id, att.bridge_session_id),
                     )
                     self._store.complete_session_cleanup_for_session(task.id, att.bridge_session_id)
-                    if awaiting_verification:
-                        # Retain workspace & attachment until acceptance or abandonment.
-                        continue
                     if att.worktree_id is not None:
                         if self._workspaces is None:
                             # Retain attachment until a workspace authority can adjudicate release.

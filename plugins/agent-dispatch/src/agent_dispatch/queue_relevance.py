@@ -355,20 +355,23 @@ class QueueRelevanceMixin:
                     closeout_owner = task.owner or (
                         task.completed_by if task.status == Status.SUBMITTED else None
                     )
-                    core_v2_closeout_enqueued = enqueue_core_v2_inbox_and_wake(
-                        conn,
-                        task_id,
-                        body=format_closeout_inbox_body(
+                    core_v2_closeout_enqueued = (
+                        enqueue_core_v2_inbox_and_wake(
+                            conn,
                             task_id,
-                            owner=closeout_owner,
-                            reason=reason,
-                            observation_ref=observation_ref,
-                        ),
-                        kind="closeout",
-                        sender=reporter,
-                        ts=ts,
-                        wake_suspended=True,
-                        update_recovery_prompt=True,
+                            body=format_closeout_inbox_body(
+                                task_id,
+                                owner=closeout_owner,
+                                reason=reason,
+                                observation_ref=observation_ref,
+                            ),
+                            kind="closeout",
+                            sender=reporter,
+                            ts=ts,
+                            wake_suspended=True,
+                            update_recovery_prompt=True,
+                        )
+                        is not None
                     )
                     if core_v2_closeout_enqueued and task.status == Status.SUSPENDED:
                         to_status = Status.QUEUED

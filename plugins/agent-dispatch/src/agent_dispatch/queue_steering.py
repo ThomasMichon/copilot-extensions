@@ -301,6 +301,7 @@ class QueueSteeringMixin:
                 and not cold_headless
                 and is_core_v2_managed_task(conn, task_id)
             )
+            core_v2_inbox_id: int | None = None
             notify_owned_transition = resumed and not held
             if pool_recovery:
                 conn.execute(
@@ -319,15 +320,22 @@ class QueueSteeringMixin:
                     (ts, task_id),
                 )
             elif core_v2_managed:
-                enqueue_core_v2_inbox_and_wake(
-                    conn,
-                    task_id,
-                    body=format_steer_inbox_body(fields, message=wake_message),
-                    kind="steer",
-                    sender=sender,
-                    ts=ts,
-                    wake_suspended=True,
-                )
+                if resumed or wake_requested:
+                    core_v2_inbox_id = enqueue_core_v2_inbox_and_wake(
+                        conn,
+                        task_id,
+                        body=format_steer_inbox_body(fields, message=wake_message),
+                        kind="steer",
+                        sender=sender,
+                        ts=ts,
+                        wake_suspended=True,
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE tasks SET awaiting_steer = 0, card_draft = NULL,"
+                        " updated_at = ? WHERE id = ?",
+                        (ts, task_id),
+                    )
             elif cold_headless:
                 conn.execute(
                     "UPDATE tasks SET awaiting_steer = 0, resume_requested = 1,"
@@ -411,12 +419,13 @@ class QueueSteeringMixin:
             wake_status = (
                 "not_requested" if not wake_requested
                 else "held" if held
+                else "pending" if core_v2_inbox_id is not None
                 else "resume_requested" if cold_headless or pool_recovery
                 else wake.status if wake is not None
                 else "no_owner" if result is not None and not result.owner
                 else "no_owner_session"
             )
-            acceptance = {
+            acceptance: dict[str, Any] = {
                 "request_id": idempotency_key, "request_fingerprint": fingerprint,
                 "steer_id": inserted.lastrowid, "task_id": task_id, "accepted_at": ts,
                 "status": result.status, "owner": result.owner,
@@ -424,6 +433,8 @@ class QueueSteeringMixin:
                 "steering_revision": task.steering_revision, "wake_status": wake_status,
                 "wake_operation_id": wake.id if wake is not None else None,
             }
+            if core_v2_inbox_id is not None:
+                acceptance["core_v2_inbox_id"] = core_v2_inbox_id
             conn.execute(
                 "UPDATE task_steer SET acceptance = ?, wake_operation_id = ? WHERE id = ?",
                 (json.dumps(acceptance, separators=(",", ":")),
@@ -438,6 +449,8 @@ class QueueSteeringMixin:
 
     def steer_receipt(self, task_id: str, request_id: str) -> dict[str, Any] | None:
         """Original acceptance plus current consumption/original-wake observation."""
+        v2_status: str | None = None
+        v2_consumed: float | None = None
         with self._connect() as conn:
             conn.execute("BEGIN")
             row = conn.execute(
@@ -449,6 +462,7 @@ class QueueSteeringMixin:
                 return None
             if row["acceptance"] is None:
                 raise TaskError("steering request has no verifiable acceptance receipt")
+            acceptance = json.loads(row["acceptance"])
             wake_row = (
                 conn.execute(
                     "SELECT * FROM wake_outbox WHERE task_id = ? AND id = ?",
@@ -456,15 +470,28 @@ class QueueSteeringMixin:
                 ).fetchone()
                 if row["wake_operation_id"] is not None else None
             )
+            raw_v2_inbox_id = acceptance.get("core_v2_inbox_id")
+            if row["wake_operation_id"] is None and isinstance(raw_v2_inbox_id, int):
+                from .core_v2.bridge_sync import read_core_v2_inbox_wake_status
+
+                v2_status, v2_consumed = read_core_v2_inbox_wake_status(
+                    conn, task_id, raw_v2_inbox_id
+                )
             conn.execute("COMMIT")
-        acceptance = json.loads(row["acceptance"])
         if row["wake_operation_id"] is not None and wake_row is None:
             raise TaskError("steering request's original wake receipt is unavailable")
         wake = WakeOperation._from_row(wake_row) if wake_row is not None else None
         return {
-            "acceptance": acceptance, "consumed_at": row["taken_at"],
+            "acceptance": acceptance,
+            "consumed_at": row["taken_at"] if row["taken_at"] is not None else v2_consumed,
             "wake": asdict(wake) if wake is not None else None,
-            "wake_status": wake.status if wake is not None else acceptance["wake_status"],
+            "wake_status": (
+                wake.status
+                if wake is not None
+                else v2_status
+                if v2_status is not None
+                else acceptance["wake_status"]
+            ),
         }
 
     def save_card_draft(

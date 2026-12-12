@@ -213,9 +213,15 @@ def test_shared_db_full_multi_round_pr_lifecycle_with_coordinator_and_supervisor
     assert "bbb222" in bridge.message_calls[0][1]
     assert queue.get(task_id).generation == 1  # type: ignore[union-attr]
 
-    # Suppose reviewer prematurely calls complete while PR is open -> evaluator rejects submission!
+    # Suppose reviewer prematurely calls complete while PR is open -> a supervisor cycle
+    # running BEFORE verification resolves MUST retain the session (not stop/delete it)!
     submitted = queue.complete(task_id, sup_id, result={"posted": True}, now=210.0)
     assert submitted.status == "submitted"
+    sup.run_cycle(now=212.0)
+    assert bridge.stop_calls == []
+    assert bridge.sessions["v2-live-1"] != "ended"
+    assert store.active_attachment(task_id) is not None
+
     rejected = queue.reject_submission(
         task_id,
         reason="PR remains open; suspend instead of submitting.",
@@ -350,3 +356,225 @@ def test_can_run_local_headless_lane_v2_and_killswitch_override(
     assert emitted and emitted[0]["mode"] == "core_v2"
     assert emitted[0]["spawned"] == []
     assert bridge.ensure_calls == []
+
+    # Eligibility rejects unsupported --reject-label, --label-max-attempts, and multi-label lanes,
+    # while accepting single-label --charter lanes.
+    assert can_run_local_headless_lane_v2(
+        argparse.Namespace(**{**vars(base_args), "reject_label": ["skip"]}), environ={}
+    ) is False
+    assert can_run_local_headless_lane_v2(
+        argparse.Namespace(**{**vars(base_args), "label_max_attempts": ["pr-review=5"]}), environ={}
+    ) is False
+    assert can_run_local_headless_lane_v2(
+        argparse.Namespace(**{**vars(base_args), "label": ["pr-review", "maintenance"]}), environ={}
+    ) is False
+    assert can_run_local_headless_lane_v2(
+        argparse.Namespace(**{**vars(base_args), "charter": "pr-reviewer"}), environ={}
+    ) is True
+
+
+def test_migrated_legacy_task_not_misidentified_as_v2_and_admission_filters_enforced(
+    tmp_path: Path,
+) -> None:
+    """Legacy migrated rows keep core_v2_managed=0 and claim_next honors coordinator admission gates."""
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+
+    # Create a legacy suspended task with an attachment BEFORE opening TaskStoreV2.
+    legacy = queue.create("Legacy task", repo="forge.example/org/app", prompt="legacy", labels=["pr-review"])
+    assert isinstance(legacy, Task)
+    queue.claim_one("legacy-worker", repo="forge.example/org/app", task_id=legacy.id)
+    queue.start(legacy.id, "legacy-worker", owner_session_id="legacy-sess-1")
+    queue.suspend(legacy.id, "legacy-worker", reason="wait")
+
+    # Migrate schema with TaskStoreV2 (copies session_id -> bridge_session_id, core_v2_managed stays 0).
+    store = TaskStoreV2(db_path)
+    steered = queue.submit_steer(
+        legacy.id, fields={"note": "ping"}, sender="operator", wake_requested=True
+    )
+    # Legacy behavior preserved: status='started', owner='legacy-worker', no task_inbox row!
+    assert steered.status == "started"
+    assert steered.owner == "legacy-worker"
+    assert store.peek_unconsumed_inbox(legacy.id) == []
+
+    # Admission filters: held, awaiting_steer, standing, coordination, and requires tasks are NOT claimed.
+    held_task = queue.create("Held", repo="forge.example/org/app", prompt="h", labels=["pr-review"])
+    assert isinstance(held_task, Task)
+    with queue._connect() as conn:
+        conn.execute("UPDATE tasks SET hold_reason = 'maintenance' WHERE id = ?", (held_task.id,))
+
+    cap_task = queue.create(
+        "GPU task", repo="forge.example/org/app", prompt="g", labels=["pr-review"], requires=["gpu"]
+    )
+    assert isinstance(cap_task, Task)
+
+    coord_task = queue.create(
+        "Coord task",
+        repo="forge.example/org/app",
+        prompt="c",
+        labels=["pr-review"],
+        execution_mode="coordination",
+    )
+    assert isinstance(coord_task, Task)
+
+    awaiting_task = queue.create(
+        "Awaiting steer", repo="forge.example/org/app", prompt="w", labels=["pr-review"]
+    )
+    assert isinstance(awaiting_task, Task)
+    with queue._connect() as conn:
+        conn.execute("UPDATE tasks SET awaiting_steer = 1 WHERE id = ?", (awaiting_task.id,))
+
+    pinned_wt = queue.create(
+        "Pinned worktree",
+        repo="forge.example/org/app",
+        prompt="p",
+        labels=["pr-review"],
+        target_worktree="wt-pinned",
+    )
+    assert isinstance(pinned_wt, Task)
+
+    ordinary = queue.create(
+        "Ordinary", repo="forge.example/org/app", prompt="ok", labels=["pr-review"]
+    )
+    assert isinstance(ordinary, Task)
+
+    claimed = store.claim_next("sup-1", repo="forge.example/org/app", labels=["pr-review"])
+    assert claimed is not None
+    assert claimed.id == ordinary.id
+    # No other ineligible task is claimed.
+    assert store.claim_next("sup-1", repo="forge.example/org/app", labels=["pr-review"]) is None
+    store.close()
+
+
+def test_concurrent_rejection_nowake_steer_receipts_framing_and_classic_serve(
+    tmp_path: Path,
+) -> None:
+    """Covers concurrent rejection, no-wake steer gating, V2 wake receipts, prompt framing, and serve()."""
+    import threading
+
+    from agent_dispatch.core_v2.lane_runner import _ClassicStatusAdapter
+
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    bridge = _SharedDbFakeBridge()
+    workspaces = _FakeWorkspaces()
+    sup_id = "declared:review:reviewers"
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id=sup_id,
+        repo="forge.example/org/app",
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=2,
+        prompt_builder=lambda task: format_lane_launch_prompt(task, supervisor_id=sup_id),
+    )
+
+    # Prompt already containing task_id (without worker_id) MUST still get framed!
+    t1 = queue.create(
+        "PR 1",
+        repo="forge.example/org/app",
+        prompt="Initial prompt",
+        labels=["pr-review"],
+        require_verification=True,
+        evaluator_ref="eval-1",
+        now=10.0,
+    )
+    t2 = queue.create(
+        "PR 2",
+        repo="forge.example/org/app",
+        prompt="Second PR",
+        labels=["pr-review"],
+        require_verification=True,
+        evaluator_ref="eval-1",
+        now=11.0,
+    )
+    assert isinstance(t1, Task) and isinstance(t2, Task)
+    t1_rec = store.get_task(t1.id)
+    assert t1_rec is not None
+    t1_with_id = type(t1_rec)(**{**t1_rec.__dict__, "prompt": f"Review {t1.id} thoroughly."})
+    framed = format_lane_launch_prompt(t1_with_id, supervisor_id=sup_id)
+    assert f"worker_id: {sup_id}" in framed
+    assert format_lane_launch_prompt(
+        type(t1_rec)(**{**t1_rec.__dict__, "prompt": framed}), supervisor_id=sup_id
+    ) == framed
+
+    # Launch BOTH concurrent tasks under the same supervisor_id.
+    r = sup.run_cycle(now=15.0)
+    assert set(r.dispatched) == {t1.id, t2.id}
+
+    # No-wake steer on active t1 stores steer WITHOUT enqueueing into task_inbox.
+    queue.submit_steer(
+        t1.id,
+        fields={"note": "fyi"},
+        sender="operator",
+        wake_requested=False,
+        idempotency_key="req-nowake-1",
+        now=20.0,
+    )
+    assert store.peek_unconsumed_inbox(t1.id) == []
+    nowake_receipt = queue.steer_receipt(t1.id, "req-nowake-1")
+    assert nowake_receipt is not None
+    assert nowake_receipt["wake_status"] == "not_requested"
+
+    # Wake steer on active t1 produces V2 wake receipt: pending -> delivered!
+    queue.submit_steer(
+        t1.id,
+        fields={"note": "urgent"},
+        sender="operator",
+        wake_requested=True,
+        wake_message="Please check urgent note.",
+        idempotency_key="req-wake-1",
+        now=25.0,
+    )
+    pending_receipt = queue.steer_receipt(t1.id, "req-wake-1")
+    assert pending_receipt is not None
+    assert pending_receipt["wake_status"] == "pending"
+    r_del = sup.run_cycle(now=30.0)
+    assert r_del.delivered_steers == [t1.id]
+    delivered_receipt = queue.steer_receipt(t1.id, "req-wake-1")
+    assert delivered_receipt is not None
+    assert delivered_receipt["wake_status"] == "delivered"
+    assert delivered_receipt["consumed_at"] is not None
+
+    # Concurrent rejection: t1 submits while t2 is still STARTED under the SAME supervisor_id.
+    sub1 = queue.complete(t1.id, sup_id, result={"posted": True}, now=35.0)
+    sup.run_cycle(now=36.0)  # Must retain t1's session while verification is pending!
+    assert "v2-live-1" not in bridge.stop_calls
+    rej1 = queue.reject_submission(
+        t1.id,
+        reason="Still open",
+        expected_generation=sub1.generation,
+        expected_owner_session_id=sub1.owner_session_id,
+        expected_completed_by=sub1.completed_by,
+        expected_updated_at=sub1.updated_at,
+        now=40.0,
+    )
+    assert rej1.task.status == "started"
+    assert sup.run_cycle(now=45.0).delivered_steers == [t1.id]
+
+    # Classic profile adapter implements serve() with start/cycle/failure callbacks.
+    events: list[str] = []
+    stop_ev = threading.Event()
+    calls = 0
+
+    class _FakeSup:
+        def run_cycle(self) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("transient")
+            stop_ev.set()
+            return type("R", (), {"dispatched": ["t-x"]})()
+
+    adapter = _ClassicStatusAdapter(_FakeSup(), stop_event=stop_ev)
+    adapter.serve(
+        interval=0.05,
+        on_cycle_start=lambda: events.append("start"),
+        on_cycle=lambda s: events.append(f"cycle:{s}"),
+        on_cycle_failure=lambda: events.append("fail"),
+    )
+    assert events == ["start", "fail", "start", "cycle:['t-x']"]
+    store.close()

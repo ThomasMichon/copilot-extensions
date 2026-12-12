@@ -35,8 +35,16 @@ def _column_exists(conn: sqlite3.Connection, table_name: str, col_name: str) -> 
 
 
 def is_core_v2_managed_task(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Return ``True`` when ``task_id`` has an active ``core_v2`` attachment and no active legacy spawn."""
+    """Return ``True`` when ``task_id`` is explicitly V2-managed with a live attachment and no active legacy spawn."""
     if not _table_exists(conn, "task_inbox"):
+        return False
+    if not _column_exists(conn, "tasks", "core_v2_managed"):
+        return False
+    owner_row = conn.execute(
+        "SELECT core_v2_managed FROM tasks WHERE id = ? LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if owner_row is None or not int(owner_row["core_v2_managed"] or 0):
         return False
     if not _table_exists(conn, "task_attachments"):
         return False
@@ -114,30 +122,31 @@ def enqueue_core_v2_inbox_and_wake(
     ts: float,
     wake_suspended: bool = True,
     update_recovery_prompt: bool = False,
-) -> bool:
+) -> int | None:
     """Insert ``body`` into ``task_inbox`` and wake a suspended ``core_v2`` task back to ``queued``.
 
     Must be invoked inside the caller's open SQLite write transaction. Returns
-    ``True`` when the task was ``core_v2``-managed and updated; returns ``False``
-    without side effects for legacy tasks.
+    the inserted ``task_inbox.id`` when the task was ``core_v2``-managed and
+    updated; returns ``None`` without side effects for legacy or held tasks.
     """
     if not is_core_v2_managed_task(conn, task_id):
-        return False
+        return None
     row = conn.execute(
         "SELECT status, hold_reason FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
     if row is None:
-        return False
+        return None
     status = str(row["status"] or "")
     held = row["hold_reason"] is not None
     if held:
-        return False
-    conn.execute(
+        return None
+    cur = conn.execute(
         "INSERT INTO task_inbox (task_id, kind, sender, body, created_at) "
         "VALUES (?, ?, ?, ?, ?)",
         (task_id, kind, sender, body, ts),
     )
+    inbox_id = int(cur.lastrowid or 0)
     has_recovery_prompt = _column_exists(conn, "tasks", "recovery_prompt")
     has_lease_until = _column_exists(conn, "tasks", "lease_until")
     has_not_before = _column_exists(conn, "tasks", "not_before")
@@ -168,4 +177,24 @@ def enqueue_core_v2_inbox_and_wake(
             updates.append("not_before = 0.0")
     params.append(task_id)
     conn.execute(f"UPDATE tasks SET {', '.join(updates)} WHERE id = ?", params)
-    return True
+    return inbox_id
+
+
+def read_core_v2_inbox_wake_status(
+    conn: sqlite3.Connection,
+    task_id: str,
+    inbox_id: int,
+) -> tuple[str, float | None]:
+    """Return ``(wake_status, consumed_at)`` for a V2 inbox entry created by a coordinator steer."""
+    if not _table_exists(conn, "task_inbox"):
+        return "pending", None
+    row = conn.execute(
+        "SELECT consumed_at FROM task_inbox WHERE task_id = ? AND id = ? LIMIT 1",
+        (task_id, inbox_id),
+    ).fetchone()
+    if row is None:
+        return "pending", None
+    consumed = row["consumed_at"]
+    if consumed is not None:
+        return "delivered", float(consumed)
+    return "pending", None

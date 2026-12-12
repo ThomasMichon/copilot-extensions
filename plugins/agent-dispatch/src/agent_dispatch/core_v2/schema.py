@@ -46,6 +46,7 @@ _REQUIRED_TASK_COLUMNS: tuple[tuple[str, str], ...] = (
     ("recovery_prompt", "TEXT"),
     ("resume_started_at", "REAL"),
     ("pickup_confirmed_at", "REAL"),
+    ("core_v2_managed", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 
@@ -113,7 +114,8 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 parked_at REAL,
                 recovery_prompt TEXT,
                 resume_started_at REAL,
-                pickup_confirmed_at REAL
+                pickup_confirmed_at REAL,
+                core_v2_managed INTEGER NOT NULL DEFAULT 0
             )
             """
         )

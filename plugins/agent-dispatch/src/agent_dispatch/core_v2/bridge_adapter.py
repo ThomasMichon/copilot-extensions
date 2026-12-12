@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -164,6 +164,7 @@ class HttpKeyedBridgeClient:
         cutover_settle_s: float = _DEFAULT_CUTOVER_SETTLE_S,
         http_opener: HttpOpener | None = None,
         session_key_lookup: SessionKeyLookup | None = None,
+        copilot_args: Sequence[str] | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -175,6 +176,7 @@ class HttpKeyedBridgeClient:
         self._cutover_settle_s = max(0.0, float(cutover_settle_s))
         self._http_opener = http_opener or _default_http_opener
         self._session_key_lookup = session_key_lookup
+        self._copilot_args = tuple(str(a) for a in copilot_args) if copilot_args else ()
         self._clock_fn = clock_fn
         self._sleep_fn = sleep_fn
         self._conn_lock = threading.Lock()
@@ -519,6 +521,8 @@ class HttpKeyedBridgeClient:
             payload["worktree_id"] = worktree_id
         if prompt and prompt.strip():
             payload["creation_prompt"] = prompt
+        if self._copilot_args:
+            payload["copilot_args"] = list(self._copilot_args)
 
         _status, created = self._request_json(
             "POST",

@@ -59,6 +59,7 @@ def create_supervisor_v2(
     bridge_base_url: str | None = None,
     bridge_token: str | None = None,
     bridge_config_dir: Path | str | None = None,
+    bridge_copilot_args: Sequence[str] | None = None,
 ) -> tuple[TaskStoreV2, SupervisorV2]:
     """Build a wired ``(TaskStoreV2, SupervisorV2)`` using concrete bridge and worktree adapters."""
     store = TaskStoreV2(db_path)
@@ -69,6 +70,7 @@ def create_supervisor_v2(
             base_url=bridge_base_url,
             token=bridge_token,
             config_dir=bridge_config_dir,
+            copilot_args=bridge_copilot_args,
         )
     )
     eff_workspaces: WorkspaceAuthority | None = (
