@@ -51,13 +51,13 @@ def read_registry_report(path: Path, *, strict: bool = False) -> AcquisitionRepo
 def read_registry(path: Path, *, strict: bool = False) -> ReposRegistry:
     observations = acquisition.current_observations()
     start = len(observations) if observations is not None else 0
-    from . import config_migrations
-    from .repo_accounts import DEFAULT_ACCOUNT_OWNER
+    from . import config_migrations, repos as _repos
     from .repos_registry_transaction import read_bytes, revision
     from .repos import (
         VALID_CLASSES, _LEGACY_TYPE_MAP, RepoEntry, ReposRegistry,
         normalize_class, normalize_visibility,
     )
+    DEFAULT_ACCOUNT_OWNER = str(getattr(_repos, "DEFAULT_ACCOUNT_OWNER"))
 
     try:
         if strict:
