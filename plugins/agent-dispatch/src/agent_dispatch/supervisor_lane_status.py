@@ -136,7 +136,9 @@ class LaneStatus:
                 raise RuntimeError("classic native status directory is redirected")
         if hashlib.sha256(self.profile.read_bytes()).hexdigest() != self.profile_generation:
             raise RuntimeError("classic profile changed before admission")
-        if not self.lock.acquire():
+        from .single_instance import acquire_with_startup_wait
+
+        if not acquire_with_startup_wait(self.lock.acquire):
             raise LaneSuperseded()
         return self
 
@@ -405,8 +407,6 @@ def master_observation(
     args = build_profile_parser().parse_args(arguments)
     scope = supervisor_lease_scope(*registration_scope(args))
     lock = lock_path_for(run_dir(), scope)
-    if not lock.exists():
-        return None
     if not is_locked(lock):
         return None
     payload, error = read_status(runtime_status_path(scope))

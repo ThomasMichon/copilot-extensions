@@ -2001,13 +2001,13 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                 self, source_admission, once=once, single_instance=single_instance,
             ):
                 return 3
-        if source_admission is None and single_instance and not self.acquire_singleton():
-            daemon_audit(self, "selection", "singleton-held-by-peer", outcome="skipped")
-            log.info(
-                "another supervisor daemon already holds %s; standing down",
-                supervisor_lease_scope(self.machine, self.env),
-            )
-            return 3
+        if source_admission is None and single_instance:
+            from .single_instance import acquire_with_startup_wait
+            if not acquire_with_startup_wait(self.acquire_singleton):
+                daemon_audit(self, "selection", "singleton-held-by-peer", outcome="skipped")
+                log.info("another supervisor daemon already holds %s; standing down",
+                         supervisor_lease_scope(self.machine, self.env))
+                return 3
         daemon_audit(self, "start", "singleton-acquired" if single_instance else "unguarded-run", outcome="ok")
         try:
             while True:
