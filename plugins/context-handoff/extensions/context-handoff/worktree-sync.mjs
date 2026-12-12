@@ -4,6 +4,7 @@ import {
   renameSync, statSync, unlinkSync, writeFileSync, writeSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { gitStatusHasOutput } from "./git-status.mjs";
 import {
   describeSyncError,

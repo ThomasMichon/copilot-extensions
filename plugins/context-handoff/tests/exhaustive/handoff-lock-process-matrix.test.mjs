@@ -244,7 +244,7 @@ test("plainGitSync disables rebase.autoStash so a residual dirty-tree race fails
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -396,7 +396,7 @@ test("redactGitDiagnostics also redacts an auth header value, per its own source
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "cli-runner.mjs",
     ),
     "utf-8",
   );
@@ -690,7 +690,7 @@ test("stale-lock reclaim uses an atomic rename-away, not unlink+create", () => {
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -717,7 +717,7 @@ test("acquireLock verifies the claimed content still matches the stale lock it d
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -816,7 +816,7 @@ test("withWorktreeSyncLock reports a non-contention acquireLock failure distinct
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -843,7 +843,7 @@ test("acquireLock returns an ownership token, and releaseLock atomically claims 
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -854,7 +854,7 @@ test("acquireLock returns an ownership token, and releaseLock atomically claims 
   assert.match(acquireBody, /token/);
   const releaseBody = source.slice(
     source.indexOf("function releaseLock("),
-    source.indexOf("// Async-only twin of resolveRuntimePython"),
+    source.indexOf("async function worktreeIsDirty("),
   );
   assert.ok(releaseBody.length > 0, "could not locate releaseLock's body");
   const claimIndex = releaseBody.indexOf("renameSync(lockPath, claimedPath)");
@@ -880,7 +880,7 @@ test("releaseLock restores a foreign lock via linkSync (no-clobber), never renam
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -914,7 +914,7 @@ test("releaseLock restores the claim (never just returns) when reading the claim
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -950,7 +950,7 @@ test("restoreClaimedLock falls back to a no-clobber exclusive-create write (neve
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -981,7 +981,7 @@ test("restoreClaimedLock's exclusive-create fallback treats its own EEXIST as be
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -1014,7 +1014,7 @@ test("restoreClaimedLock's exclusive-create fallback catches a post-create write
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -1048,19 +1048,26 @@ test("attemptWorktreeSyncLocked disables rebase.autoStash and repo hooks for the
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "cli-runner.mjs",
     ),
     "utf-8",
   );
   const helperBody = source.slice(
     source.indexOf("function withUnattendedSyncGitConfig("),
-    source.indexOf("function rebaseInProgress("),
+    source.indexOf("export function isProcessAlive("),
   );
   assert.match(helperBody, /rebase\.autoStash/);
   assert.match(helperBody, /core\.hooksPath/);
-  const lockedBody = source.slice(
-    source.indexOf("async function attemptWorktreeSyncLocked("),
-    source.indexOf("// True if an agent-dispatch coordinator"),
+  const syncSource = readFileSync(
+    join(
+      dirname(fileURLToPath(import.meta.url)),
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
+    ),
+    "utf-8",
+  );
+  const lockedBody = syncSource.slice(
+    syncSource.indexOf("async function attemptWorktreeSyncLocked("),
+    syncSource.length,
   );
   const callCount = (lockedBody.match(/withUnattendedSyncGitConfig\(/g) || []).length;
   assert.ok(
@@ -1114,7 +1121,7 @@ test("writeLockToken's placeholder is parseable (pid-unknown-pending) so a genui
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -1168,7 +1175,7 @@ test("createLockWithToken cleans up (closes the fd, removes the lock) when write
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -1213,7 +1220,7 @@ test("waitForWorktreeSyncToSettle re-validates a dead-holder lock's content afte
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -1298,7 +1305,7 @@ test("acquireLock treats a failed stat on lock contention as contention, not as 
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -1333,7 +1340,7 @@ test("acquireLock never reclaims by age a lock it could not read at all, only on
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );
@@ -1364,7 +1371,7 @@ test("attemptWorktreeSync rechecks for an in-progress rebase immediately before 
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "..", "extensions", "context-handoff", "worktree-sync.mjs",
     ),
     "utf-8",
   );

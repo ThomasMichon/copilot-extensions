@@ -15,7 +15,7 @@ export function registerIntentObservation(session, state, {
   let delivery = Promise.resolve();
   let latest = null;
   let failures = 0;
-  let warnedUnavailable = false;
+  const warned = { capture: false, read: false, delivery: false };
   let startupPending = true;
   let scopedSessionId = session.sessionId || state.sessionId || null;
   function resolveScope() {
@@ -37,9 +37,9 @@ export function registerIntentObservation(session, state, {
     if (!corpora.has(key)) corpora.set(key, createCorpus(cwd, sid));
     return corpora.get(key);
   }
-  function warn() {
-    if (warnedUnavailable) return;
-    warnedUnavailable = true;
+  function warn(kind) {
+    if (warned[kind]) return;
+    warned[kind] = true;
     try {
       session.log("[Context Handoff] Intent continuity unavailable; retained inputs will be retried " +
         "at the next lifecycle boundary. Do not assume prompt history was preserved.", { level: "warning" });
@@ -47,17 +47,19 @@ export function registerIntentObservation(session, state, {
   }
   function retry() {
     resolveScope();
+    let failed = false;
     for (const [key, item] of pending) {
       if (item.blocked) continue;
       const { cwd, input } = item;
       if (!input.sessionId) input.sessionId = session.sessionId || state.sessionId || null;
       try { corpus(cwd, input.sessionId).capture(input); pending.delete(key); }
       catch (error) {
+        failed = true;
         if (error.message === "intent-event-identity-conflict") item.blocked = true;
-        failures++; warn();
+        failures++; warn("capture");
       }
     }
-    if (pending.size === 0) warnedUnavailable = false;
+    if (!failed && pending.size === 0) warned.capture = false;
   }
   function capture(event) {
     if (disposed) return;
@@ -68,7 +70,7 @@ export function registerIntentObservation(session, state, {
     const key = JSON.stringify([cwd, input.sessionId, input.eventId]);
     if (pending.has(key) && JSON.stringify(pending.get(key).input) !== JSON.stringify(input)) {
       failures++;
-      warn();
+      warn("capture");
       return;
     }
     pending.set(key, { cwd, input });
@@ -88,6 +90,7 @@ export function registerIntentObservation(session, state, {
     try {
       const snapshot = corpus(cwd).snapshot();
       const page = snapshot ? corpus(cwd).page(snapshot.id) : null;
+      warned.read = false;
       const data = { status: pending.size ? "incomplete" : "available", goal, corpus: snapshot, page,
         sessionId: session.sessionId || state.sessionId,
         ...intentReferenceFacts(corpus(cwd)),
@@ -96,7 +99,7 @@ export function registerIntentObservation(session, state, {
       return data;
     } catch {
       failures++;
-      warn();
+      warn("read");
       return { status: "unavailable", goal, corpus: null, page: null,
         pendingInputs: pending.size, failures, directive: INTENT_RESEARCH_DIRECTIVE,
         instruction: "Intent storage is unavailable; continue the handoff without claiming history was read." };
@@ -132,9 +135,10 @@ export function registerIntentObservation(session, state, {
       ].join("\n\n");
       await session.send({ prompt, source: "system", mode: "immediate",
         displayPrompt: "Goal and on-demand recovery pointers" });
+      warned.delivery = false;
       if (disposed || scopeChanged()) return;
       latest = { reason, ...data };
-    }).catch(() => { startupPending = true; failures++; warn(); });
+    }).catch(() => { startupPending = true; failures++; warn("delivery"); });
     return delivery;
   }
   for (const [event, handler] of [

@@ -204,3 +204,66 @@ test("sub-agent prompts are ignored and disposal aborts in-flight notification c
   assert.equal(aborted, true);
   assert.equal(session.logs.length, 0);
 });
+
+test("default seed-arrival path and runCliAsync respect shared deadline and abort signal", async () => {
+  const { runCliAsync } = await import("../extensions/context-handoff/cli-runner.mjs");
+  const { waitForWorktreeSyncToSettle } = await import("../extensions/context-handoff/handoff-core.mjs");
+
+  // Already-aborted signal returns immediately without spawning.
+  const abortedController = new AbortController();
+  abortedController.abort();
+  const abortedResult = await runCliAsync(process.execPath, ["-e", "process.exit(0)"], {
+    cwd: process.cwd(),
+    timeout: 2000,
+    signal: abortedController.signal,
+  });
+  assert.equal(abortedResult.ok, false);
+  assert.equal(abortedResult.reason, "aborted");
+
+  // Zero/expired timeout returns immediately without spawning.
+  const expiredResult = await runCliAsync(process.execPath, ["-e", "process.exit(0)"], {
+    cwd: process.cwd(),
+    timeout: 0,
+  });
+  assert.equal(expiredResult.ok, false);
+  assert.equal(expiredResult.reason, "timeout");
+
+  // Active abort signal cancels an in-flight child promptly.
+  const liveController = new AbortController();
+  const start = Date.now();
+  const pending = runCliAsync(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], {
+    cwd: process.cwd(),
+    timeout: 5000,
+    signal: liveController.signal,
+  });
+  setTimeout(() => liveController.abort(), 50);
+  const cancelled = await pending;
+  assert.equal(cancelled.ok, false);
+  assert.ok(Date.now() - start < 2000, "abort should cancel in-flight command quickly");
+
+  // Default seed-arrival notify path settles cleanly without throwing or spamming
+  // when run against a non-worktree temp directory.
+  const scratchDir = mkdtempSync(join(tmpdir(), "seed-arrival-default-"));
+  try {
+    const session = createFakeSession("sess-default-path");
+    const state = { sessionId: "sess-default-path", cwd: scratchDir, turnCount: 0, firstUserPrompt: null };
+    const obs = registerSeedArrivalObservation(session, state, { timeoutMs: 300 });
+    session.emit("user.message", {
+      content: buildCutoverSeed("task", "task-default-path", "Default notify"),
+    });
+    await obs.settle();
+    assert.equal(obs.status, "settled-unavailable");
+    assert.equal(session.logs.length, 0);
+    await obs.dispose();
+
+    // Exercise waitForWorktreeSyncToSettle's polling delay branch (sleep) cleanly.
+    const settle = await waitForWorktreeSyncToSettle(scratchDir, {
+      timeoutMs: 120,
+      pollMs: 20,
+      startGraceMs: 40,
+    });
+    assert.equal(settle.settled, true);
+  } finally {
+    rmSync(scratchDir, { recursive: true, force: true });
+  }
+});

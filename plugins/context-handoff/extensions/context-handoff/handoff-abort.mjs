@@ -1,5 +1,5 @@
 // Explicit cancellation (abort) of pending task-backed and file-backed handoffs.
-import { unlinkSync } from "node:fs";
+import { closeSync, unlinkSync } from "node:fs";
 import { cliJson, describeCliError, runCli } from "./cli-runner.mjs";
 import { agentWorktreesGet } from "./worktree-queries.mjs";
 import {

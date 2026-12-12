@@ -352,13 +352,15 @@ export async function processStartTimeMs(pid) {
 // and fails closed (never reclaims), exactly the protection a
 // genuinely-alive-but-slow placeholder holder needs; a truly DEAD holder
 // (this process crashed before finishing) is still reclaimed immediately
-// via the ordinary `!isProcessAlive` check, unaffected by this format
-// change.
-//
-// Shared by BOTH the fresh-create path and the reclaim-success path
-// below -- each is an independent act of becoming the new holder and gets
-
-export async function resolveRuntimePythonAsyncNoProvision(resolved, env, cwd, timeout) {
+export async function resolveRuntimePythonAsyncNoProvision(
+  resolved,
+  env,
+  cwd,
+  timeout,
+  { signal } = {},
+) {
+  if (signal?.aborted) throw new Error("aborted");
+  if (timeout <= 0) throw new Error("timeout");
   let python;
   if (process.platform === "win32") {
     const script = [
@@ -370,7 +372,7 @@ export async function resolveRuntimePythonAsyncNoProvision(resolved, env, cwd, t
     const { stdout } = await execFileAsync(
       windowsPowerShell(),
       ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
-      { cwd, timeout, env, encoding: "utf-8" },
+      { cwd, timeout, env, signal, encoding: "utf-8", windowsHide: true },
     );
     python = stdout.trim();
   } else {
@@ -379,7 +381,7 @@ export async function resolveRuntimePythonAsyncNoProvision(resolved, env, cwd, t
       "export AGENT_RT_ROOT",
       '. "$COPILOT_PLUGIN_ROOT/scripts/resolve-runtime.sh"',
       'printf %s "${AGENT_RT_PY:-}"',
-    ].join("; ")], { cwd, timeout, env, encoding: "utf-8" });
+    ].join("; ")], { cwd, timeout, env, signal, encoding: "utf-8", windowsHide: true });
     python = stdout.trim();
   }
   if (!python || !existsSync(python)) {
@@ -388,17 +390,17 @@ export async function resolveRuntimePythonAsyncNoProvision(resolved, env, cwd, t
   return python;
 }
 
-// Best-effort worktree sync for the fully-automated force-tier path (Phase 7:
-// a successor inherits the SAME on-disk worktree, so an un-synced predecessor
-// hands the same already-fixed-upstream bugs to its own successor). This path
-// has NO agent judgment in the loop, so it is deliberately more conservative
-// than the agent-guided skill flow: it NEVER commits anything. If the tree is
-
 // Non-blocking, non-provisioning CLI helper for ephemeral fire-and-forget hints
 // (such as turn-1 seed-arrival observation). Never runs the blocking installer.
+// Shares one deadline and cancellation signal across runtime resolution and CLI
+// execution so total elapsed time stays bounded within `timeout`.
 export async function runCliAsync(bin, args, opts = {}) {
   const { cwd, timeout = 2000, allowProvision = false, signal, env: extraEnv } = opts;
   if (signal?.aborted) return { ok: false, stdout: "", reason: "aborted" };
+  const deadline = Date.now() + Math.max(0, timeout);
+  const remaining = () => Math.max(0, deadline - Date.now());
+  if (remaining() <= 0) return { ok: false, stdout: "", reason: "timeout" };
+
   let resolved;
   try {
     resolved = resolveSystemCliDescriptor(bin);
@@ -412,16 +414,28 @@ export async function runCliAsync(bin, args, opts = {}) {
     let command = resolved.path;
     let argv = args;
     if (resolved.pluginRoot) {
+      const resolveBudget = remaining();
+      if (signal?.aborted) return { ok: false, stdout: "", reason: "aborted" };
+      if (resolveBudget <= 0) return { ok: false, stdout: "", reason: "timeout" };
       if (allowProvision) {
-        command = resolveRuntimePython(resolved, env, cwd, timeout, true);
+        command = resolveRuntimePython(resolved, env, cwd, resolveBudget, true);
       } else {
-        command = await resolveRuntimePythonAsyncNoProvision(resolved, env, cwd, timeout);
+        command = await resolveRuntimePythonAsyncNoProvision(
+          resolved,
+          env,
+          cwd,
+          resolveBudget,
+          { signal },
+        );
       }
       if (resolved.payloadRootEnv) env[resolved.payloadRootEnv] = resolved.pluginRoot;
       argv = isolatedPythonArgs(resolved.module, args);
     }
+    const execBudget = remaining();
+    if (signal?.aborted) return { ok: false, stdout: "", reason: "aborted" };
+    if (execBudget <= 0) return { ok: false, stdout: "", reason: "timeout" };
     const { stdout } = await execFileAsync(command, argv, {
-      cwd, timeout, env, signal, encoding: "utf-8", windowsHide: true,
+      cwd, timeout: execBudget, env, signal, encoding: "utf-8", windowsHide: true,
     });
     return { ok: true, stdout: String(stdout || "") };
   } catch (error) {

@@ -86,3 +86,68 @@ test("intent-observation deduplicates unavailable-storage warnings across repeat
 
   await obs.dispose();
 });
+
+test("intent-observation tracks read and delivery warnings independently from capture retries", async () => {
+  const handlers = new Map();
+  const logs = [];
+  let failSend = false;
+  const session = {
+    sessionId: "sess-indep",
+    on(event, fn) {
+      if (!handlers.has(event)) handlers.set(event, []);
+      handlers.get(event).push(fn);
+      return () => {};
+    },
+    log(message, options) {
+      logs.push({ message, options });
+    },
+    async send() {
+      if (failSend) throw new Error("send rejected");
+    },
+  };
+
+  let failSnapshot = true;
+  const state = { sessionId: "sess-indep", cwd: process.cwd() };
+  const obs = registerIntentObservation(session, state, {
+    allowAutomaticReplay: async () => true,
+    readGoal: async () => ({ status: "bound", goal: "Keep going", path: "effort.md" }),
+    createCorpus: () => ({
+      capture() {},
+      snapshot() {
+        if (failSnapshot) throw new Error("read failed");
+        return { id: "snap-1", count: 1, home: "/tmp/intent" };
+      },
+      page: () => ({ records: [], next: null }),
+    }),
+  });
+
+  // Repeated snapshot read failures must warn only once even though pending.size === 0.
+  await obs.facts();
+  await obs.facts();
+  await obs.facts();
+  assert.equal(logs.length, 1, "repeated read failures must not repeat the warning");
+
+  // Recovery resets the read latch; a later read failure warns once again.
+  failSnapshot = false;
+  await obs.facts();
+  failSnapshot = true;
+  await obs.facts();
+  await obs.facts();
+  assert.equal(logs.length, 2, "read latch resets after recovery and deduplicates again");
+
+  // Delivery failures are tracked independently and deduplicated across retries.
+  failSnapshot = false;
+  failSend = true;
+  await obs.replay("startup-or-reconnect");
+  await obs.replay("startup-or-reconnect");
+  assert.equal(logs.length, 3, "repeated delivery failures must warn only once");
+
+  failSend = false;
+  await obs.replay("startup-or-reconnect");
+  failSend = true;
+  await obs.replay("compaction-complete");
+  await obs.replay("compaction-complete");
+  assert.equal(logs.length, 4, "delivery latch resets after successful send");
+
+  await obs.dispose();
+});
