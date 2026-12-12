@@ -132,11 +132,14 @@ export function createRetainedInbox({
   onSubmitted = () => {},
   onConsumed = () => {},
   onObservation = () => {},
+  onReadinessControlsPending = () => {},
   receivingApi,
   validateSendContext,
   replayHistory,
   mainTurn,
   getHealth = null,
+  longPollMs = 15_000,
+  longPollSignal = null,
 }) {
   if (receivingApi !== undefined && receivingApi !== "native-sdk-v1") {
     throw new Error("unsupported native receiving API");
@@ -152,6 +155,9 @@ export function createRetainedInbox({
   let healthUntil = 0;
   let recoveryIdleUntil = 0;
   let nativeConsumptionInbox = false;
+  let longPollSupported = false;
+  let pollAbort = null;
+  let pollWoken = false;
   let historyAt = 0;
   let after = 0;
   let retryAt = 0;
@@ -296,9 +302,11 @@ export function createRetainedInbox({
     await report(receipt, outcome);
   }
 
-  async function currentRequest(sid, action, body) {
+  async function currentRequest(sid, action, body, options) {
     try {
-      return await request("POST", `${base(sid)}/${action}`, body);
+      return options !== undefined
+        ? await request("POST", `${base(sid)}/${action}`, body, options)
+        : await request("POST", `${base(sid)}/${action}`, body);
     } catch (error) {
       if (error?.status === 409) frontendStale = true;
       throw error;
@@ -507,9 +515,10 @@ export function createRetainedInbox({
   async function recover(sid) {
     const idleAtPre = idleEpisode();
     const hasNativeInputs = [...nativeInputs.values()].some((input) => input.sid === sid);
+    const deferredAcceptedOnly = [...deferred.values()].every((row) => row.stage === "sdk_accepted");
     if (
       after === 0 && !pendingReport && !sweepUnsettled && !nativeInputOverflow
-      && verified.size === 0 && deferred.size === 0 && !hasNativeInputs
+      && verified.size === 0 && deferredAcceptedOnly && !hasNativeInputs
       && now() < recoveryIdleUntil
       && (idleAtPre === null || idleAtPre === 0 || episode?.id === idleAtPre)
     ) {
@@ -590,11 +599,18 @@ export function createRetainedInbox({
     }
     if (managed) {
       const heldManaged = await recoverManaged(sid, response, attempts);
+      const deferredAcceptedOnly = [...deferred.values()].every((row) => row.stage === "sdk_accepted");
+      const onlyAcceptedCooldown = !heldManaged && response.next_after === null
+        && liveIds.length === 0 && !sweepUnsettled && verified.size === 0 && deferredAcceptedOnly
+        && attempts.length > 0 && attempts.every((row) => row.stage === "sdk_accepted")
+        && now() < historyAt;
       if (
         !heldManaged && receipts.length === 0 && response.next_after === null
         && liveIds.length === 0 && !sweepUnsettled && verified.size === 0 && deferred.size === 0
       ) {
         recoveryIdleUntil = now() + RECHECK_MS;
+      } else if (onlyAcceptedCooldown) {
+        recoveryIdleUntil = historyAt;
       } else {
         recoveryIdleUntil = 0;
       }
@@ -669,6 +685,7 @@ export function createRetainedInbox({
         throw new Error("portable inbox and readonly plugin controls are required; legacy downgrade refused");
       }
       nativeConsumptionInbox = compatible && health?.capabilities?.native_consumption_inbox === 1;
+      longPollSupported = health?.capabilities?.retained_inbox_long_poll === 1;
       healthUntil = now() + RECHECK_MS;
       reattemptSupported = health?.capabilities?.retained_delivery_reattempt === 1;
     }
@@ -758,19 +775,43 @@ export function createRetainedInbox({
     const canReattempt = reattemptSupported && context.consumer.message_base === 1;
     const reattempt = idleAt === null || !canReattempt ? []
       : [...verified].filter(([, at]) => at === idleAt).map(([id]) => id).slice(0, 100);
-    const poll = await currentRequest(sid, "poll", {
-      ...owner, binding: negotiation.binding, limit: 1,
-      ...(reattempt.length ? { reattempt } : {}),
-    });
+    const useLongPoll = longPollSupported && longPollMs > 0 && reattempt.length === 0;
+    const waitMs = useLongPoll ? (nudgeEligible(idleAt) ? 0 : longPollMs) : null;
+    let poll;
+    if (useLongPoll) {
+      pollWoken = false;
+      const localAbort = typeof AbortController === "function" ? new AbortController() : null;
+      pollAbort = localAbort;
+      const combinedSignal = localAbort && longPollSignal && typeof AbortSignal.any === "function"
+        ? AbortSignal.any([longPollSignal, localAbort.signal])
+        : (localAbort?.signal ?? longPollSignal);
+      try {
+        poll = await currentRequest(sid, "poll", {
+          ...owner, binding: negotiation.binding, limit: 1, wait_ms: waitMs,
+        }, { timeoutMs: (waitMs || 0) + 5_000, signal: combinedSignal });
+      } catch (error) {
+        if (pollWoken && !stopped && !longPollSignal?.aborted) return "idle";
+        throw error;
+      } finally {
+        if (pollAbort === localAbort) pollAbort = null;
+        pollWoken = false;
+      }
+    } else {
+      poll = await currentRequest(sid, "poll", {
+        ...owner, binding: negotiation.binding, limit: 1,
+        ...(reattempt.length ? { reattempt } : {}),
+      });
+    }
     if (poll?.contract !== CONTRACT || !sameBinding(poll.binding, negotiation.binding)
         || !sameConsumer(poll.consumer, context.consumer)
         || !Array.isArray(poll.messages) || poll.messages.length > 1) {
       throw new Error("retained poll observations changed");
     }
+    if (poll.readiness_controls_pending === true) onReadinessControlsPending(sid);
     const [msg] = poll.messages;
     if (!msg) {
       await nudge(sid, allowSend);
-      return;
+      return "idle";
     }
     recoveryIdleUntil = 0;
     if (context.consumer.message_base === 1) {
@@ -988,9 +1029,19 @@ export function createRetainedInbox({
     }
     if (redundant) {
       await settleRedundant();
-      return;
+      return "delivered";
     }
     await report(receipt, "sdk_accepted");
+    return "delivered";
+  }
+
+  function nudgeEligible(idleAt) {
+    return Boolean(
+      reattemptSupported && context?.consumer?.message_base === 1
+      && episode && !episode.nudged && episode.swept && episode.id === idleAt && idleAt !== 0
+      && submittedEpisode !== idleAt && episode.awaiting.size > 0
+      && ![...episode.awaiting].some((id) => !episode.redundant.has(id)),
+    );
   }
 
   // One plain resume prompt, only when this idle episode began with queued
@@ -998,10 +1049,7 @@ export function createRetainedInbox({
   async function nudge(sid, allowSend) {
     const idleAt = idleEpisode();
     // Legacy bridges keep observation-only behavior: never start a turn there.
-    if (!reattemptSupported || context?.consumer?.message_base !== 1) return;
-    if (!episode || episode.nudged || !episode.swept || episode.id !== idleAt || idleAt === 0
-        || submittedEpisode === idleAt || episode.awaiting.size === 0
-        || [...episode.awaiting].some((id) => !episode.redundant.has(id))) return;
+    if (!nudgeEligible(idleAt)) return;
     episode.nudged = true;
     await nativeContext(sid);
     if (!sendAllowed(sid, allowSend) || mainTurn.running) return;
@@ -1032,15 +1080,26 @@ export function createRetainedInbox({
     consumerIncarnation(sid) {
       return current(sid) && context?.sid === sid ? context.consumer.incarnation : null;
     },
+    isLongPolling() {
+      return !stopped && enrolled && !frontendStale && longPollSupported && longPollMs > 0 && now() >= retryAt;
+    },
+    wake() {
+      if (pollAbort) {
+        pollWoken = true;
+        pollAbort.abort();
+      }
+    },
     async tick(sid, { allowSend = true } = {}) {
-      if (stopped || busy || !nonblank(sid) || now() < retryAt) return;
+      if (stopped || busy || !nonblank(sid) || now() < retryAt) return "idle";
       busy = true;
       try {
-        await drain(sid, allowSend);
+        const result = await drain(sid, allowSend);
         retryAt = 0;
+        return result === "delivered" ? "delivered" : "idle";
       } catch (error) {
         note(`${errorText(error)}; original work retained`);
         retryAt = now() + RECHECK_MS;
+        return "error";
       } finally {
         busy = false;
       }

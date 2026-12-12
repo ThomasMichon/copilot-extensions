@@ -330,14 +330,13 @@ class WorktreesRuntime:
         return affected_projects(project, self._dependent_projects)
 
     def _resolve_project(self, path: str | None) -> str | None:
-        resolver = self._project_resolver
-        if path is None or resolver is None:
+        if path is None:
             return None
         try:
-            candidate = resolver(path)
+            candidate = self._project_resolver(path) if self._project_resolver is not None else None
         except Exception:
-            return None
-        return candidate if isinstance(candidate, str) and candidate else None
+            candidate = None
+        return candidate if isinstance(candidate, str) and candidate else self.incremental.root_index.project_for(path)
 
     def _bump_epochs_locked(
         self, project: str | None, *, targeted: bool = False,
@@ -961,7 +960,7 @@ class WorktreesRuntime:
             published |= self.store.published_projects()
             projects, targeted, full_projects = worktrees_incremental.resolve_changed_targets(
                 paths, everything=everything, queued_parents=queued_parents,
-                published=published, resolve=resolve,
+                published=published, resolve=self.incremental.root_index.wrap_resolver(resolve),
             )
         deferred_set = set(deferred)
         with self._lock:

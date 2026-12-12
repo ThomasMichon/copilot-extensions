@@ -282,6 +282,7 @@ class SnapshotRootIndex:
         self._alias_ttl = max(0.0, float(alias_ttl))
         self._lock = threading.Lock()
         self._project_paths: dict[str, tuple[str, ...]] = {}
+        self._root_projects: dict[str, str | None] = {}
         self._root_real_cache: dict[str, str] = {}
         self._norm_roots: tuple[tuple[str, str], ...] = ()
         self._real_roots: tuple[tuple[str, str], ...] = ()
@@ -293,23 +294,38 @@ class SnapshotRootIndex:
         seen_norm: set[str] = set()
         seen_real: set[str] = set()
         active_raw: set[str] = set()
-        for paths in self._project_paths.values():
+        identity_owners: dict[str, set[str]] = {}
+        raw_identities: dict[str, set[str]] = {}
+        for proj, paths in self._project_paths.items():
             for raw in paths:
                 active_raw.add(raw)
                 norm = os.path.normcase(os.path.normpath(raw)).rstrip("/\\")
-                if norm and norm not in seen_norm:
-                    seen_norm.add(norm)
-                    norm_roots.append((norm, raw))
                 real = self._root_real_cache.get(raw)
-                if real and real not in seen_real:
-                    seen_real.add(real)
-                    real_roots.append((real, raw))
+                ids = raw_identities.setdefault(raw, set())
+                if norm:
+                    ids.add(norm)
+                    identity_owners.setdefault(norm, set()).add(proj)
+                    if norm not in seen_norm:
+                        seen_norm.add(norm)
+                        norm_roots.append((norm, raw))
+                if real:
+                    ids.add(real)
+                    identity_owners.setdefault(real, set()).add(proj)
+                    if real not in seen_real:
+                        seen_real.add(real)
+                        real_roots.append((real, raw))
         for stale in [k for k in self._root_real_cache if k not in active_raw]:
             self._root_real_cache.pop(stale, None)
         norm_roots.sort(key=lambda item: len(item[0]), reverse=True)
         real_roots.sort(key=lambda item: len(item[0]), reverse=True)
         self._norm_roots = tuple(norm_roots)
         self._real_roots = tuple(real_roots)
+        self._root_projects = {}
+        for raw, ids in raw_identities.items():
+            owners: set[str] = set()
+            for ident in ids:
+                owners.update(identity_owners.get(ident, ()))
+            self._root_projects[raw] = next(iter(owners)) if len(owners) == 1 else None
         self._alias_cache.clear()
 
     def set_project(
@@ -354,10 +370,36 @@ class SnapshotRootIndex:
     def clear(self) -> None:
         with self._lock:
             self._project_paths.clear()
+            self._root_projects.clear()
             self._root_real_cache.clear()
             self._norm_roots = ()
             self._real_roots = ()
             self._alias_cache.clear()
+
+    def project_for(self, path: str | None) -> str | None:
+        """Resolve ``path`` to its unique owning project from published worktree roots."""
+        if not path:
+            return None
+        matched, ok = self.match((path,))
+        if not ok or len(matched) != 1:
+            return None
+        with self._lock:
+            return self._root_projects.get(matched[0])
+
+    def wrap_resolver(
+        self, resolve: Callable[[str], str | None],
+    ) -> Callable[[str], str | None]:
+        """Fall back to published snapshot worktree roots when ``resolve`` returns None."""
+        def _wrapped(path: str) -> str | None:
+            try:
+                candidate = resolve(path)
+            except Exception:
+                candidate = None
+            if isinstance(candidate, str) and candidate:
+                return candidate
+            return self.project_for(path)
+
+        return _wrapped
 
     @staticmethod
     def _prefix_match(target_norm: str, roots: tuple[tuple[str, str], ...]) -> str | None:
@@ -449,7 +491,10 @@ def native_write_project(
     if not isinstance(verb, str) or not verb:
         return None
     if not verb.startswith(
-        ("status_disposition_", "follow_up_", "effort_", "session_", "launch_"),
+        (
+            "status_disposition_", "follow_up_", "effort_", "session_", "launch_",
+            "claim_", "resource_", "worktree_allocation",
+        ),
     ):
         return None
     args = payload.get("args")

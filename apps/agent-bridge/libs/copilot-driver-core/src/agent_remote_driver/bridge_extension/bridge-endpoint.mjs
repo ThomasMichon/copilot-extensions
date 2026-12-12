@@ -23,7 +23,15 @@ export function makeBridgeEndpoint({ resolveBase, resolveToken, fetchImpl, log, 
     return changed;
   }
 
-  async function call(method, path, body) {
+  async function call(method, path, body, options = {}) {
+    const callTimeout = options?.timeoutMs ?? timeoutMs;
+    const extSignal = options?.signal;
+    const makeSignal = () => {
+      const timeoutSignal = AbortSignal.timeout(callTimeout);
+      return extSignal && typeof AbortSignal.any === "function"
+        ? AbortSignal.any([timeoutSignal, extSignal])
+        : timeoutSignal;
+    };
     const attempt = () => fetchImpl(`${ep.base}${path}`, {
       method,
       headers: {
@@ -31,7 +39,7 @@ export function makeBridgeEndpoint({ resolveBase, resolveToken, fetchImpl, log, 
         ...(body ? { "Content-Type": "application/json" } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: makeSignal(),
     });
     try {
       const res = await attempt();
@@ -40,7 +48,7 @@ export function makeBridgeEndpoint({ resolveBase, resolveToken, fetchImpl, log, 
       if (res.status !== 401 && res.status !== 404 && res.status < 500) return res;
       if (!refresh()) return res;
     } catch (e) {
-      if (!refresh()) throw e;
+      if (extSignal?.aborted || !refresh()) throw e;
     }
     return attempt();
   }

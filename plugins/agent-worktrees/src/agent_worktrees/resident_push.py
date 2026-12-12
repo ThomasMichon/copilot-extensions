@@ -199,6 +199,69 @@ class CachedProjectResolver:
         except FileNotFoundError:
             return None
 
+    @staticmethod
+    def _config_worktree_roots(
+        project_name: str,
+        cfg_mod: Any,
+        *,
+        repo_registry: Any = None,
+        platform: str = "",
+        project_anchor: str | None = None,
+    ) -> list[str]:
+        """Read the effective/default repo's anchor and worktree_root from ``config.yaml``."""
+        try:
+            config_path = cfg_mod.project_dir(project_name) / "config.yaml"
+            if not config_path.is_file():
+                return []
+            import yaml
+
+            raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        if not isinstance(raw, dict):
+            return []
+        machine_repos = raw.get("repos")
+        if not isinstance(machine_repos, dict):
+            machine_repos = {}
+        default_name = project_name
+        names = [n for n in machine_repos if isinstance(n, str) and isinstance(machine_repos[n], dict)]
+        if default_name and default_name not in names:
+            names.append(default_name)
+        reg_repos = getattr(repo_registry, "repos", None)
+        if not isinstance(reg_repos, dict):
+            reg_repos = {}
+        resolved: dict[str, tuple[str, str]] = {}
+        for name in names:
+            entry = machine_repos.get(name)
+            entry_dict = entry if isinstance(entry, dict) else {}
+            anchor = entry_dict.get("anchor")
+            if (not isinstance(anchor, str) or not anchor) and name in reg_repos:
+                anchor = reg_repos[name].local_path(platform)
+            if (
+                (not isinstance(anchor, str) or not anchor)
+                and name == default_name
+                and project_anchor
+                and (default_name in machine_repos or not machine_repos)
+            ):
+                anchor = project_anchor
+            if not isinstance(anchor, str) or not anchor:
+                continue
+            wr = entry_dict.get("worktree_root")
+            resolved[name] = (
+                anchor,
+                wr if isinstance(wr, str) and wr else cfg_mod.derive_worktree_root(anchor),
+            )
+        selected = resolved.get(default_name)
+        if selected is None and len(resolved) == 1:
+            selected = next(iter(resolved.values()))
+        if selected is not None:
+            return [selected[0], selected[1]]
+        if not machine_repos:
+            top_root = raw.get("worktree_root")
+            if isinstance(top_root, str) and top_root:
+                return [top_root]
+        return []
+
     def refresh(self) -> None:
         import time
         from . import config as cfg, installer, repos
@@ -240,6 +303,10 @@ class CachedProjectResolver:
             roots: list[str] = []
             if isinstance(anchor, str) and anchor:
                 roots.extend((anchor, entry.get("worktree_root") or cfg.derive_worktree_root(anchor)))
+            roots.extend(self._config_worktree_roots(
+                name, cfg, repo_registry=repo_registry, platform=selected_platform,
+                project_anchor=anchor if isinstance(anchor, str) and anchor else None,
+            ))
             try:
                 roots.append(str(cfg.tracking_dir(name)))
             except Exception:
@@ -254,9 +321,18 @@ class CachedProjectResolver:
             if not isinstance(name, str) or not name or name in seen_names:
                 continue
             anchor = repo_entry.local_path(selected_platform)
-            if not isinstance(anchor, str) or not anchor:
-                continue
-            for root in (anchor, cfg.derive_worktree_root(anchor)):
+            roots = []
+            if isinstance(anchor, str) and anchor:
+                roots.extend((anchor, cfg.derive_worktree_root(anchor)))
+            roots.extend(self._config_worktree_roots(
+                name, cfg, repo_registry=repo_registry, platform=selected_platform,
+                project_anchor=anchor if isinstance(anchor, str) and anchor else None,
+            ))
+            try:
+                roots.append(str(cfg.tracking_dir(name)))
+            except Exception:
+                pass
+            for root in roots:
                 if isinstance(root, str) and root:
                     for candidate in {os.path.abspath(root), os.path.realpath(root)}:
                         norm = os.path.normcase(candidate).rstrip("/\\")

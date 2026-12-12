@@ -844,6 +844,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
              association, contract),
             runtime_admission,
         )
+        self.live_inbox_wakeup.notify(session_id)
         return int(cur.lastrowid or 0)
 
     def enqueue_live_message_if_fresh(
@@ -884,11 +885,19 @@ class _LiveSessionsMixin(LiveControlsMixin):
         delivery = _validate_live_message_delivery(delivery)
         if not enrolled_inbox:
             _live_message_association(kind, runtime_admission)
-        return enqueue_fresh(cast("Database", self), LiveMessageEnqueue(
+        result = enqueue_fresh(cast("Database", self), LiveMessageEnqueue(
             session_id, sender, body, now, reply_to, kind, delivery,
             expected_session_id, idempotency_key, stale_seconds, report_duplicate, require_idle,
             exact_session, message_version, message_requires,
         ), runtime_admission, enrolled_inbox=enrolled_inbox, inbox_refusal=inbox_refusal)
+        if result[0] is not None and result[1] is None:
+            self.live_inbox_wakeup.notify(session_id)
+            if expected_session_id and expected_session_id != session_id:
+                self.live_inbox_wakeup.notify(expected_session_id)
+            row = self.get_live_session(session_id)
+            if row is not None and row["session_id"] != session_id:
+                self.live_inbox_wakeup.notify(row["session_id"])
+        return result
 
     def list_pending_live_messages(
         self, session_id: str, *, exact_native: bool = True, plugin_readiness: bool = True,

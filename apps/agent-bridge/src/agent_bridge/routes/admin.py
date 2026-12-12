@@ -113,6 +113,10 @@ async def shutdown(request: Request) -> dict[str, Any]:
     # Stop a passive frontend's deferred cold start first, so its in-flight
     # Session-Host reattach cannot claim a Host after the release below.
     request.app.state.shutting_down = True
+    db = getattr(request.app.state, "db", None)
+    wakeup = getattr(db, "live_inbox_wakeup", None)
+    if wakeup is not None:
+        wakeup.notify_all()
     deferred = getattr(request.app.state, "deferred_cold_start", None)
     if deferred is not None:
         await deferred.close()

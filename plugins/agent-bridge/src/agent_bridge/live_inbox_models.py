@@ -94,6 +94,9 @@ class InboxPollRequest(InboxCurrentRequest):
     # Idle receivers only: also return these started originals that were never
     # marked submitted and that the receiver verified absent from its history.
     reattempt: list[int] = Field(default_factory=list, max_length=100)
+    # Optional server-side long-poll bound (milliseconds) woken immediately on
+    # new messages, controls, or daemon drain/shutdown.
+    wait_ms: int | None = Field(default=None, ge=0, le=25_000)
 
 
 class InboxHandoffRequest(InboxCurrentRequest):
@@ -145,6 +148,14 @@ class InboxPollResult(BaseModel):
     binding: InboxBindingInfo
     consumer: InboxConsumerInfo
     messages: list[RetainedInboxMessage]
+    readiness_controls_pending: bool | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        value: dict[str, Any] = handler(self)
+        if self.readiness_controls_pending is None:
+            value.pop("readiness_controls_pending", None)
+        return value
 
 
 class InboxBeginResult(BaseModel):

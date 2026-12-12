@@ -257,11 +257,57 @@ def require_supported(
             raise RuntimeCustodyError("Original startup readiness or input is unsupported")
 
 
+def session_has_pending_readiness_controls(db: Database, session_id: str) -> bool:
+    """Read-only check for unclaimed or custody-associated plugin-readiness controls."""
+    from .db_live_session_aliases import CANONICAL_SESSION_SQL as _CANON
+
+    canon_rows = db.execute_read(f"SELECT {_CANON}", (session_id, session_id))
+    canon_sid = canon_rows[0][0] if canon_rows else session_id
+    return bool(db.execute_read(
+        "SELECT 1 FROM live_messages WHERE session_id=? AND kind='control:plugin-readiness' "
+        "AND disposition_json IS NULL "
+        "AND ((delivered_at IS NULL AND claimed_at IS NULL) "
+        "OR runtime_custody_json IS NOT NULL OR handoff_json IS NOT NULL) LIMIT 1",
+        (canon_sid,),
+    ))
+
+
 def poll(
     db: Database, consumer: InboxConsumer, *, now: float, limit: int | None,
     native_only: bool = False, reattempt: list[int] | None = None,
 ) -> list[dict[str, Any]]:
     observed_time(now)
+    # Read-first fast path: idle polls avoid acquiring the SQLite write lock
+    # and opening a BEGIN IMMEDIATE transaction when nothing is pending.
+    with db._runtime_transaction(write=False) as rconn:
+        require_live(rconn, consumer.session_id, now, native_only=native_only)
+        require_current(rconn, consumer)
+        eff_reattempt = (
+            reattempt
+            if consumer.message_base == 1 and retained_attempts.available(rconn)
+            else None
+        )
+        has_control = rconn.execute(
+            "SELECT 1 FROM live_messages WHERE session_id=? AND kind LIKE 'control:%' "
+            "AND kind NOT IN ('control:plugin-readiness','control:answer-question') "
+            "AND delivered_at IS NULL AND claimed_at IS NULL "
+            "AND handoff_started_at IS NULL AND consumed_at IS NULL "
+            "AND outcome IS NULL AND disposition_json IS NULL LIMIT 1",
+            (consumer.session_id,),
+        ).fetchone() is not None
+        has_message = has_control or rconn.execute(
+            "SELECT 1 FROM live_messages WHERE session_id=? AND consumed_at IS NULL "
+            "AND kind NOT LIKE 'control:%' AND delivered_at IS NULL "
+            "AND disposition_json IS NULL AND (("
+            "handoff_started_at IS NULL AND outcome IS NOT 'unknown' "
+            "AND (claimed_at IS NULL OR handoff_json IS NOT NULL)) "
+            "OR (handoff_started_at IS NOT NULL AND handoff_json IS NOT NULL "
+            "AND delivery!='interrupt' "
+            "AND id IN (SELECT value FROM json_each(?)))) LIMIT 1",
+            (consumer.session_id, encode(sorted(set(eff_reattempt or [])))),
+        ).fetchone() is not None
+        if not has_message:
+            return []
     with db._runtime_transaction(write=True) as conn:
         require_live(conn, consumer.session_id, now, native_only=native_only)
         require_current(conn, consumer)
