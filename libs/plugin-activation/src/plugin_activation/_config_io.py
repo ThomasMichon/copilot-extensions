@@ -16,7 +16,7 @@ from dropin_registry import Finding, ScanAuthority
 from plugin_resolve import RepoPluginSettings, split_source
 
 from ._findings import _combine_authority, _finding
-from .state import PluginStateError, read_json_object
+from .state import PluginStateError, read_json_object_with_stat
 
 _FastSafeLoader: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 _YAML_CACHE_MAX = 64
@@ -32,6 +32,11 @@ def _cache_enabled() -> bool:
     return os.name != "nt"
 
 
+def _is_settled(st: os.stat_result, now_ns: int) -> bool:
+    """Require both mtime and ctime to be outside the coarse-timestamp settle window."""
+    return (now_ns - max(st.st_mtime_ns, st.st_ctime_ns)) >= _YAML_SETTLE_NS
+
+
 def _yaml_stat_key(st: os.stat_result) -> tuple[int, int, int, int, int]:
     return (st.st_ino, st.st_dev, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
 
@@ -45,11 +50,13 @@ class _SettingsLoad:
     marketplace_origins: dict[str, Path] = field(default_factory=dict)
 
 
-def _load_json_object(path: Path) -> tuple[ScanAuthority, dict[str, Any], list[Finding]]:
+def _load_json_object_with_stat(
+    path: Path,
+) -> tuple[ScanAuthority, dict[str, Any], list[Finding], os.stat_result | None]:
     if not path.exists():
-        return ScanAuthority.ABSENT, {}, []
+        return ScanAuthority.ABSENT, {}, [], None
     try:
-        _, data = read_json_object(path)
+        _, data, st = read_json_object_with_stat(path)
     except PluginStateError as exc:
         reason = (
             "entry-indeterminate"
@@ -67,8 +74,14 @@ def _load_json_object(path: Path) -> tuple[ScanAuthority, dict[str, Any], list[F
                     detail=str(exc),
                 )
             ],
+            None,
         )
-    return ScanAuthority.COMPLETE, data, []
+    return ScanAuthority.COMPLETE, data, [], st
+
+
+def _load_json_object(path: Path) -> tuple[ScanAuthority, dict[str, Any], list[Finding]]:
+    authority, data, findings, _st = _load_json_object_with_stat(path)
+    return authority, data, findings
 
 
 def _read_settings(
@@ -204,7 +217,7 @@ def _load_yaml_object(path: Path) -> tuple[ScanAuthority, dict[object, Any], lis
     use_cache = _cache_enabled()
     stat_key = _yaml_stat_key(st)
     now_ns = time.time_ns()
-    if use_cache and now_ns - st.st_mtime_ns >= _YAML_SETTLE_NS:
+    if use_cache and _is_settled(st, now_ns):
         with _yaml_cache_lock:
             cached = _yaml_cache.get(cache_key)
             if cached is not None and cached[0] == stat_key:
@@ -266,7 +279,7 @@ def _load_yaml_object(path: Path) -> tuple[ScanAuthority, dict[object, Any], lis
             ],
         )
     read_key = _yaml_stat_key(st_read)
-    if use_cache and read_key == stat_key and (time.time_ns() - st_read.st_mtime_ns) >= _YAML_SETTLE_NS:
+    if use_cache and read_key == stat_key and _is_settled(st_read, time.time_ns()):
         with _yaml_cache_lock:
             _yaml_cache[cache_key] = (read_key, copy.deepcopy(data))
             _yaml_cache.move_to_end(cache_key)
