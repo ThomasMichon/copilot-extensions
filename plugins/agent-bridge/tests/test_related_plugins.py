@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
+from test_local_plugin_preparation import checkout as _checkout
+from test_local_plugin_preparation import marketplace as _marketplace
+from test_local_plugin_preparation import target_for as _target_for
 
 
 from agent_bridge import related_plugins as rp
+from agent_bridge import venue_plugins
 from agent_bridge.transport import PluginRef
+
+# The shared fixture helpers are untyped; bind them as Any for strict callers.
+checkout: Any = _checkout
+marketplace: Any = _marketplace
+target_for: Any = _target_for
 
 
 @pytest.fixture(autouse=True)
@@ -389,3 +401,68 @@ def test_contributor_disabled_by_the_project_stays_excluded(
     assert scopes == [tmp_path, tmp_path]  # one scan per lookup
     monkeypatch.setattr(rp, "control_plane_anchors", lambda: [])
     assert rp.related_plugins_for_repo("sample") == [PluginRef("optional@local", allow_missing=True)]
+
+def test_adopted_external_machines_yaml_contributes_related_doc_without_second_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, copilot_home: Path,
+) -> None:
+    # A user-installed contributor declares other-project; the adopting repo disables it.
+    _user_contributor(copilot_home)
+    _write_related(
+        copilot_home / "installed-plugins" / "catalog" / "contrib",
+        "related:\n  other-project:\n    plugins: [contrib-dep@catalog]\n",
+    )
+    harness = tmp_path / "harness"
+    (harness / ".git").mkdir(parents=True)
+    settings = harness / ".github" / "copilot" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"enabledPlugins": {"contrib@catalog": False}}), encoding="utf-8")
+    # The adopted topology's machines.yaml lives in a bound external repo whose entries
+    # select a plugin from its own marketplace and skip the target's absent local plugin.
+    knowledge = tmp_path / "knowledge"
+    marketplace(knowledge)
+    _write_related(knowledge, (
+        "related:\n  sample-project:\n    plugins:\n"
+        "      - sample@local\n"
+        "      - {source: absent@target-local, allow_missing: true}\n"
+    ))
+    (knowledge / "machines.yaml").write_text("machines: {}\n", encoding="utf-8")
+    profile = type("_Prof", (), {
+        "source_repo": str(harness), "machines_yaml": str(knowledge / "machines.yaml"),
+    })()
+    config = type("_Cfg", (), {"topologies": {"harness": profile}})()
+    monkeypatch.setattr(rp, "load_config", lambda: config)
+    monkeypatch.setattr(rp, "_registry_anchor", lambda name: None)
+    scopes = _count_scans(monkeypatch)
+
+    assert rp.control_plane_anchors() == [harness]
+    expected = [PluginRef("sample@local"), PluginRef("absent@target-local", allow_missing=True)]
+    assert rp.related_plugins_for_repo("sample-project") == expected
+    assert rp.related_plugins_for_repo("sample-project", anchors=[harness]) == expected
+    assert scopes == []  # matched in the external document, no activation scan
+    assert rp.related_plugins_for_repo("other-project") == []
+    assert scopes == [harness]  # only the project root is a scope, never the external repo
+
+    # The target enables a present and an absent plugin from its own local marketplace.
+    root = checkout(tmp_path / "allocated")
+    payload = root / ".target" / "ok"
+    payload.mkdir(parents=True)
+    (payload / "plugin.json").write_text(json.dumps({"name": "ok", "version": "1.0.0"}), encoding="utf-8")
+    (payload.parent / "marketplace.json").write_text(json.dumps({
+        "name": "target-local", "owner": {"name": "Synthetic Publisher"},
+        "plugins": [{"name": "ok", "source": "ok"}],
+    }), encoding="utf-8")
+    target_settings = root / ".github" / "copilot" / "settings.json"
+    target_settings.parent.mkdir(parents=True)
+    target_settings.write_text(json.dumps({
+        "extraKnownMarketplaces": {"target-local": {"source": {"source": "directory", "path": "./.target"}}},
+        "enabledPlugins": {"ok@target-local": True, "absent@target-local": True},
+    }), encoding="utf-8")
+    monkeypatch.setattr(venue_plugins, "resolve_controller_cwd", AsyncMock(return_value=str(harness)))
+    context: dict[str, Any] = {}
+    asyncio.run(venue_plugins.prepare_local_plugins(
+        target_for(root, harness), str(root), dict(os.environ), prepared_context=context,
+    ))
+    payloads = context["logical_payloads"]
+    assert "sample@local" in payloads  # the external repo's marketplace reached preparation
+    assert "ok@target-local" in payloads
+    assert "absent@target-local" not in payloads  # skipped by the external allow_missing entry

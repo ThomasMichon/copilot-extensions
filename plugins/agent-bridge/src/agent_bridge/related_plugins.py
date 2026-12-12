@@ -100,14 +100,19 @@ def _registry_anchor(repo_name: str) -> Path | None:
     return None
 
 
+def _path_key(path: Path) -> str:
+    """A path's resolved location (else its literal form), for de-duplication."""
+    try:
+        return str(Path(path).resolve())
+    except OSError:
+        return str(path)
+
+
 def _unique(paths: Iterable[Path]) -> Iterator[Path]:
-    """Yield each path once, keyed by its resolved location (else its literal form)."""
+    """Yield each path once, keyed by :func:`_path_key`."""
     seen: set[str] = set()
     for path in paths:
-        try:
-            key = str(Path(path).resolve())
-        except OSError:
-            key = str(path)
+        key = _path_key(path)
         if key not in seen:
             seen.add(key)
             yield path
@@ -172,6 +177,43 @@ def control_plane_anchors() -> list[Path]:
         anchor for name, profile in topologies.items()
         if (anchor := _topology_anchor(name, profile)) is not None
     ))
+
+
+def related_document_roots(project_roots: list[Path]) -> list[Path]:
+    """``related.yaml`` directories beside the ``machines_yaml`` of topologies at ``project_roots``.
+
+    An adopted topology records the adopting repo as ``source_repo`` while its
+    ``machines_yaml`` lives in a bound external repo whose related entries still
+    apply. These are documents only, never plugin-activation scopes.
+    """
+    if not project_roots:
+        return []
+    from .local_cache_refresh import _checkout_root
+
+    root_keys = {_path_key(root) for root in project_roots}
+    try:
+        topologies = getattr(load_config(), "topologies", {}) or {}
+    except Exception:
+        topologies = {}
+
+    found: list[Path] = []
+    for name, profile in topologies.items():
+        anchor = _topology_anchor(name, profile)
+        if anchor is None or _path_key(anchor) not in root_keys:
+            continue
+        machines_yaml = getattr(profile, "machines_yaml", None)
+        if not (isinstance(machines_yaml, str) and machines_yaml.strip()):
+            continue
+        parent = Path(machines_yaml.strip()).expanduser().parent
+        try:
+            if parent.is_dir():
+                found.extend(
+                    candidate for candidate in (parent, _checkout_root(parent))
+                    if (candidate / _RELATED_REL).is_file()
+                )
+        except OSError:
+            pass
+    return list(_unique(found))
 
 
 def _entry_repos(entry: dict[str, Any]) -> list[str]:
@@ -292,11 +334,13 @@ def related_plugins_for_repo(
     project = _registered_project(repo.strip()) if match_registered_remote else None
     targets = {target, *([project.lower()] if project else [])}
     roots = list(_unique(anchors if anchors is not None else control_plane_anchors()))
+    doc_roots = list(_unique((*roots, *related_document_roots(roots))))
     # With no project directory at all, user-scope active plugins still count.
+    # External ``machines_yaml`` directories are documents only, never scopes.
     scopes: list[Path | None] = [*roots] if roots else [None]
-    # Anchor-own documents first; each scope's plugins are scanned once, lazily.
+    # Configured documents first; each scope's plugins are scanned once, lazily.
     documents = (_load_yaml(root / _RELATED_REL) for root in itertools.chain(
-        roots, _unique(plugin for scope in scopes for plugin in _plugin_roots(scope)),
+        doc_roots, _unique(plugin for scope in scopes for plugin in _plugin_roots(scope)),
     ))
     for data in documents:
         if not data:
