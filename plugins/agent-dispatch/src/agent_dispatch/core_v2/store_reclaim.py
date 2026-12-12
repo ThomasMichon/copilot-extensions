@@ -491,6 +491,7 @@ class _StoreReclaimMixin:
         """Persist a successor Bridge session ID after handoff without touching pending delivery fields."""
         store = cast("TaskStoreV2", self)
         ts = time.time() if now is None else float(now)
+        att_machine = store._resolve_attachment_machine()
         with store._lock:
             store._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -524,6 +525,7 @@ class _StoreReclaimMixin:
                     ),
                     detach_reason="handoff_successor",
                     ts=ts,
+                    machine=att_machine,
                 )
                 store._sync_legacy_task_fields_locked(
                     task_id, owner_session_id=next_bridge_session_id

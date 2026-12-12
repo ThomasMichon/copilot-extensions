@@ -208,6 +208,7 @@ class _StoreRoundsMixin:
         """Atomically consume the persisted delivery's inbox IDs and transfer attachment if handed off."""
         store = cast("TaskStoreV2", self)
         ts = time.time() if now is None else float(now)
+        att_machine = store._resolve_attachment_machine() if next_bridge_session_id else None
         with store._lock:
             store._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -252,6 +253,7 @@ class _StoreRoundsMixin:
                             ),
                             detach_reason="handoff_successor",
                             ts=ts,
+                            machine=att_machine,
                         )
                         effective_sid = next_bridge_session_id
                 ids = list(task.pending_delivery_inbox_ids)
@@ -363,6 +365,7 @@ class _StoreRoundsMixin:
         """Consume only the persisted closeout inbox IDs without disturbing ordinary ``pending_delivery_*``."""
         store = cast("TaskStoreV2", self)
         ts = time.time() if now is None else float(now)
+        att_machine = store._resolve_attachment_machine() if next_bridge_session_id else None
         with store._lock:
             store._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -407,6 +410,7 @@ class _StoreRoundsMixin:
                             ),
                             detach_reason="handoff_successor",
                             ts=ts,
+                            machine=att_machine,
                         )
                         effective_sid = next_bridge_session_id
                 ids = list(task.pending_closeout_delivery_inbox_ids)
@@ -451,6 +455,7 @@ class _StoreRoundsMixin:
         store = cast("TaskStoreV2", self)
         ts = time.time() if now is None else float(now)
         ids = [int(eid) for eid in consumed_inbox_ids]
+        att_machine = store._resolve_attachment_machine() if next_bridge_session_id else None
         with store._lock:
             store._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -490,6 +495,7 @@ class _StoreRoundsMixin:
                         ),
                         detach_reason="handoff_successor",
                         ts=ts,
+                        machine=att_machine,
                     )
                 else:
                     att = store._row_to_attachment(att_row)

@@ -424,6 +424,20 @@ class _StoreAttachmentsMixin:
                     store._conn.execute("ROLLBACK")
                 raise
 
+    def _resolve_attachment_machine(self) -> str | None:
+        """Resolve and cache the local machine identity outside any SQLite transaction."""
+        store = cast("TaskStoreV2", self)
+        cached = getattr(store, "_cached_attachment_machine", None)
+        if isinstance(cached, str) and cached:
+            return cached
+        if not store._attachments_has_legacy_session_id:
+            return None
+        from ..identity import resolve_machine
+
+        machine = resolve_machine()
+        store._cached_attachment_machine = machine  # type: ignore[attr-defined]
+        return machine
+
     def _insert_attachment_locked(
         self,
         task_id: str,
@@ -432,6 +446,7 @@ class _StoreAttachmentsMixin:
         worktree_id: str | None,
         detach_reason: str,
         ts: float,
+        machine: str | None = None,
     ) -> AttachmentV2:
         store = cast("TaskStoreV2", self)
         active = store._conn.execute(
@@ -460,15 +475,12 @@ class _StoreAttachmentsMixin:
                 str(r["name"]) for r in store._conn.execute("PRAGMA table_info(task_attachments)")
             }
             if "machine" in att_cols:
-                from ..identity import resolve_machine
-
-                att_machine = resolve_machine()
                 cur = store._conn.execute(
                     "INSERT INTO task_attachments "
                     "(task_id, session_id, bridge_session_id, worktree_id, machine, "
                     " attached_at, detached_at, detach_reason) "
                     "VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)",
-                    (task_id, bridge_session_id, bridge_session_id, worktree_id, att_machine, ts),
+                    (task_id, bridge_session_id, bridge_session_id, worktree_id, machine, ts),
                 )
             else:
                 cur = store._conn.execute(
@@ -509,6 +521,7 @@ class _StoreAttachmentsMixin:
         """Idempotently attach ``(bridge_session_id, worktree_id)`` with optional owner/attempt fence."""
         store = cast("TaskStoreV2", self)
         ts = time.time() if now is None else float(now)
+        att_machine = self._resolve_attachment_machine()
         with store._lock:
             store._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -529,6 +542,7 @@ class _StoreAttachmentsMixin:
                     worktree_id=worktree_id,
                     detach_reason=detach_reason,
                     ts=ts,
+                    machine=att_machine,
                 )
                 store._conn.execute(
                     "UPDATE tasks SET core_v2_managed = 1 WHERE id = ?", (task_id,)
@@ -553,6 +567,7 @@ class _StoreAttachmentsMixin:
         """Atomically verify owner+attempt, attach session, and transition to ``started``."""
         store = cast("TaskStoreV2", self)
         ts = time.time() if now is None else float(now)
+        att_machine = self._resolve_attachment_machine()
         with store._lock:
             store._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -574,6 +589,7 @@ class _StoreAttachmentsMixin:
                     worktree_id=worktree_id,
                     detach_reason="replaced",
                     ts=ts,
+                    machine=att_machine,
                 )
                 if task.pending_delivery_inbox_ids:
                     placeholders = ",".join("?" for _ in task.pending_delivery_inbox_ids)

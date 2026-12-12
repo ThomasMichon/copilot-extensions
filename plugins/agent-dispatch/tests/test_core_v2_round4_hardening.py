@@ -3839,3 +3839,40 @@ def test_round21_safe_closeout_cmd_failover_authority_namespace_resolve_parked_c
     assert q5_rec is not None and q5_rec.owner_session_id == f"{orig_sid}-succ"
     s5.close()
 
+
+def test_round22_attachment_machine_resolved_outside_transaction(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Round 21 Finding [1]: resolve_machine() is resolved and cached before BEGIN IMMEDIATE."""
+    from agent_dispatch import identity as identity_mod
+
+    db_path = tmp_path / "r22-machine.db"
+    q = TaskQueue(db_path)
+    s = TaskStoreV2(db_path)
+    calls: list[bool] = []
+
+    def _assert_not_in_tx() -> str:
+        calls.append(bool(s._conn.in_transaction))
+        assert s._conn.in_transaction is False, "resolve_machine() called inside SQLite write tx!"
+        return "cached-host"
+
+    monkeypatch.setattr(identity_mod, "resolve_machine", _assert_not_in_tx)
+    t = q.create("Tx check", repo="forge.example/org/app", prompt="go", labels=["pr-review"], now=10.0)
+    assert isinstance(t, Task)
+    claimed = s.claim_next("lane:tx", repo="forge.example/org/app", labels=["pr-review"], now=11.0)
+    assert claimed is not None
+    _, att = s.bind_attachment_and_start(
+        claimed.id, "lane:tx", expected_attempt=claimed.attempt,
+        bridge_session_id="s-1", worktree_id="wt-1", now=12.0,
+    )
+    assert s.update_attachment_session_id(
+        claimed.id, "lane:tx", expected_attempt=claimed.attempt,
+        expected_attachment_id=att.id, next_bridge_session_id="s-2", now=13.0,
+    ) is True
+    # Resolved once outside any transaction and cached for subsequent handoffs.
+    assert calls == [False]
+    hist = q.attachment_history(claimed.id)
+    assert hist and hist[0].machine == "cached-host"
+    s.close()
+
