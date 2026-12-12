@@ -120,6 +120,15 @@ def retire_monitor(
     attempt(lambda: worktrees_runtime.agendas.feed.wait_closed(
         status_monitor_cutover._READ_TIMEOUT_S,
     ))
+
+    def _wait_fleet_mirror_closed() -> None:
+        fleet_mirror = getattr(worktrees_runtime, "fleet_mirror", None)
+        if fleet_mirror is not None and not fleet_mirror.wait_closed(
+            status_monitor_cutover._READ_TIMEOUT_S,
+        ):
+            raise RuntimeError("fleet-mirror subscribers or peer workers have not settled")
+
+    attempt(_wait_fleet_mirror_closed)
     attempt(lambda: worktrees_runtime.observation_wait_closed(
         status_monitor_cutover._READ_TIMEOUT_S,
     ))

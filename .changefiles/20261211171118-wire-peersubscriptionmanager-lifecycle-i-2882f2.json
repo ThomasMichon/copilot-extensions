@@ -1,0 +1,9 @@
+{
+  "comment": "Wire PeerSubscriptionManager lifecycle into FleetMirrorRuntime and add warm SSH remote action forwarding.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "minor"
+    }
+  ]
+}
