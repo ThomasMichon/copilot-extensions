@@ -931,7 +931,11 @@ def test_active_sweep_excludes_passive_pending_handoffs_and_passive_claimed_but_
     )
     _make_record(p_root, p_track, "p-final-mux", project="parent", status="finalized")
     _make_record(p_root, p_track, "p-arch-claimed", project="parent", status="archived", checkout=False)
-    for wid, status in (("p-arch-handoff", "archived"), ("p-final-handoff", "finalized")):
+    passive_handoffs: tuple[tuple[str, tracking.WorktreeStatus], ...] = (
+        ("p-arch-handoff", "archived"),
+        ("p-final-handoff", "finalized"),
+    )
+    for wid, status in passive_handoffs:
         rec = _make_record(
             p_root, p_track, wid, project="parent", status=status, checkout=(status == "finalized"),
             started_at="2026-09-01T00:00:00+00:00",
