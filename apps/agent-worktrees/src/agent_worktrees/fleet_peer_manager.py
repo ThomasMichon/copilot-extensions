@@ -223,8 +223,18 @@ class PeerSubscriptionManager:
             for st in to_start:
                 self._launch_worker(st)
 
-    def stop(self, *, timeout: float = 5.0) -> None:
-        """Stop all peer subscriber threads cleanly and mark retained peers disconnected."""
+    def request_stop(self) -> None:
+        """Non-blocking stop signal safe to invoke while holding external locks."""
+        with self._lock:
+            self._global_stop.set()
+            self._started = False
+            for st in self._peers.values():
+                st.stop_event.set()
+            for st in self._retiring.values():
+                st.stop_event.set()
+
+    def wait_stopped(self, *, timeout: float = 5.0) -> bool:
+        """Join signalled peer workers and mark retained peers disconnected."""
         with self._lifecycle_lock:
             with self._lock:
                 self._global_stop.set()
@@ -235,11 +245,13 @@ class PeerSubscriptionManager:
                 self._prune_retiring_locked()
                 retiring = list(self._retiring.values())
             deadline = time.monotonic() + max(0.1, float(timeout))
+            all_joined = True
             for (origin_env_id, project), st in items:
                 if st.thread is not None:
                     remaining = max(0.0, deadline - time.monotonic())
                     st.thread.join(timeout=remaining)
                     if st.thread.is_alive():
+                        all_joined = False
                         with self._lock:
                             self._track_retiring_locked(st)
                 with self._lock:
@@ -260,8 +272,16 @@ class PeerSubscriptionManager:
                 if st.thread is not None:
                     remaining = max(0.0, deadline - time.monotonic())
                     st.thread.join(timeout=remaining)
+                    if st.thread.is_alive():
+                        all_joined = False
             with self._lock:
                 self._prune_retiring_locked()
+                return all_joined and not self._retiring
+
+    def stop(self, *, timeout: float = 5.0) -> None:
+        """Stop all peer subscriber threads cleanly and mark retained peers disconnected."""
+        self.request_stop()
+        self.wait_stopped(timeout=timeout)
 
     def status(self) -> list[dict[str, Any]]:
         """Return bounded diagnostics for active and still-retiring peer workers."""

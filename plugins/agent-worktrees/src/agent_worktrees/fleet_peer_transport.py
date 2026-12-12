@@ -57,6 +57,8 @@ class PeerSpec:
         validate_ssh_alias(self.ssh_alias)
         if not isinstance(self.shell, str) or "\x00" in self.shell:
             raise FleetMirrorError("invalid peer shell")
+        if any(not isinstance(part, str) or not part or "\x00" in part for part in self.remote_command):
+            raise FleetMirrorError("invalid peer remote_command")
         if self.forward_port is not None and (
             type(self.forward_port) is not int or not 1 <= self.forward_port <= 65535
         ):

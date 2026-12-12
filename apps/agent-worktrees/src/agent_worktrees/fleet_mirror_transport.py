@@ -6,6 +6,7 @@ import json
 import math
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -17,6 +18,8 @@ from .fleet_mirror import (
     validate_project,
     validate_stage_id,
 )
+from .fleet_peer_lifecycle import FleetPeerController, parse_peer_spec_payload
+from .fleet_peer_transport import FleetTransportAdapter
 from .handoff_prompt_receipt_control import unique_object
 
 if TYPE_CHECKING:
@@ -45,6 +48,8 @@ _APPLY_OPS = frozenset({
     "feed_transaction",
     "connection_state",
     "remove_peer",
+    "reconcile_peers",
+    "peers_status",
 })
 
 
@@ -136,13 +141,16 @@ class FleetMirrorRuntime:
         db_path: Path | str,
         *,
         read_elected: Callable[[], bool] | None = None,
+        peer_adapter: FleetTransportAdapter | None = None,
     ) -> None:
+        self._lifecycle_lock = threading.Lock()
         self._condition = threading.Condition()
         self._subscribers: dict[object, dict[str, Any]] = {}
         self._closed: str | None = "unready"
         self._init_error: str | None = None
         self._read_elected = read_elected
         self.store = FleetMirrorStore(db_path, on_change=self._on_store_change)
+        self.peer_controller = FleetPeerController(self.store, adapter=peer_adapter)
 
     def _on_store_change(self, _seq: int) -> None:
         with self._condition:
@@ -155,37 +163,54 @@ class FleetMirrorRuntime:
         authority_check: Callable[[], bool] | None = None,
     ) -> bool:
         """Activate mirror admission; isolate DB errors so monitor startup never aborts."""
-        try:
-            if generation is not None:
-                self.store.activate(generation=generation, authority_check=authority_check)
-        except (sqlite3.Error, OSError, FleetMirrorError) as exc:
+        with self._lifecycle_lock:
+            try:
+                if generation is not None:
+                    self.store.activate(generation=generation, authority_check=authority_check)
+            except (sqlite3.Error, OSError, FleetMirrorError) as exc:
+                with self._condition:
+                    self._closed = "unavailable"
+                    self._init_error = str(exc)
+                    for subscriber in self._subscribers.values():
+                        subscriber["closed"] = "unavailable"
+                    self._condition.notify_all()
+                self.peer_controller.request_stop()
+                return False
             with self._condition:
-                self._closed = "unavailable"
-                self._init_error = str(exc)
-                for subscriber in self._subscribers.values():
-                    subscriber["closed"] = "unavailable"
+                self._closed = None
+                self._init_error = None
                 self._condition.notify_all()
-            return False
-        with self._condition:
-            self._closed = None
-            self._init_error = None
-            self._condition.notify_all()
+            peer_gen, desired = self.peer_controller.mark_active()
+        if desired:
+            threading.Thread(
+                target=self.peer_controller.start_if_generation,
+                args=(peer_gen, desired),
+                name="fleet-peer-activate",
+                daemon=True,
+            ).start()
         return True
 
     def close(self, reason: str) -> None:
-        with self._condition:
-            self._closed = reason
-            for subscriber in self._subscribers.values():
-                subscriber["closed"] = reason
-            self._condition.notify_all()
+        """Close admission and signal peer workers non-blockingly (safe under monitor state_lock)."""
+        with self._lifecycle_lock:
+            with self._condition:
+                self._closed = reason
+                for subscriber in self._subscribers.values():
+                    subscriber["closed"] = reason
+                self._condition.notify_all()
+            self.peer_controller.request_stop()
 
     def active_count(self) -> int:
         with self._condition:
             return len(self._subscribers)
 
     def wait_closed(self, timeout: float) -> bool:
+        """Wait for feed subscribers and peer subscription workers to settle outside state_lock."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
         with self._condition:
-            return self._condition.wait_for(lambda: not self._subscribers, timeout=timeout)
+            subs_closed = self._condition.wait_for(lambda: not self._subscribers, timeout=max(0.0, deadline - time.monotonic()))
+        peers_stopped = self.peer_controller.wait_stopped(timeout=max(0.05, deadline - time.monotonic()))
+        return subs_closed and peers_stopped
 
     def counts(self, server: ControlServer) -> dict[str, int]:
         return {
@@ -233,6 +258,28 @@ class FleetMirrorRuntime:
         op = payload.get("op")
         if not isinstance(op, str) or op not in _APPLY_OPS:
             raise FleetMirrorError(f"invalid fleet-mirror op: {op!r}")
+
+        if op == "peers_status":
+            return {
+                "ok": True,
+                "contract_version": CONTRACT_VERSION,
+                **self.peer_controller.status(),
+            }
+
+        if op == "reconcile_peers":
+            raw_peers = payload.get("peers")
+            if not isinstance(raw_peers, list):
+                raise FleetMirrorError("reconcile_peers op requires a list of peers")
+            raw_prune = payload.get("prune_removed", False)
+            if type(raw_prune) is not bool:
+                raise FleetMirrorError("prune_removed must be a boolean")
+            specs = [parse_peer_spec_payload(item) for item in raw_peers]
+            summary = self.peer_controller.reconcile_peers(specs, prune_removed=raw_prune)
+            return {
+                "ok": True,
+                "contract_version": CONTRACT_VERSION,
+                **summary,
+            }
 
         if op == "snapshot_begin":
             stage_id = validate_stage_id(_require_str(payload, "stage_id"))
