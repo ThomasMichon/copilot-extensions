@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import time
@@ -26,6 +27,12 @@ from typing import Any, Callable, NoReturn
 from machine_transport import detect_platform
 
 from . import checkout_hydration_catalog as catalog
+from . import checkout_hydration_timeout as timeouts
+from .checkout_hydration_timeout import GIT_TIMEOUT as GIT_TIMEOUT
+from .checkout_hydration_timeout import TREE_GIT_TIMEOUT as TREE_GIT_TIMEOUT
+from .checkout_hydration_timeout import TREE_TIMEOUT_ENV as TREE_TIMEOUT_ENV
+from .checkout_hydration_timeout import TREE_TIMEOUT_KEY as TREE_TIMEOUT_KEY
+from .checkout_hydration_timeout import tree_timeout as tree_timeout
 from . import config as cfg
 
 SCHEMA = "agent-worktrees.checkout-hydration.v1"
@@ -76,10 +83,20 @@ def _now() -> str:
 def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     from . import git_longpaths, git_ops
 
-    return git_ops.git(
-        "--no-optional-locks", "-c", "core.fsmonitor=false", *git_longpaths.invocation_args(), *args,
-        cwd=cwd, check=check, timeout=60, kill_tree=True, isolated_repository=True,
-    )
+    timeout = timeouts.timeout_for(args)
+    try:
+        return git_ops.git(
+            "--no-optional-locks", "-c", "core.fsmonitor=false", *git_longpaths.invocation_args(), *args,
+            cwd=cwd, check=check, timeout=timeout, kill_tree=True, isolated_repository=True,
+        )
+    except subprocess.TimeoutExpired as exc:
+        step = " ".join(args[:2])
+        raise HydrationRefused(
+            "git-timeout",
+            f"git {step} did not finish within {timeout:g} s; raise checkout_dehydration.{TREE_TIMEOUT_KEY} "
+            f"or {TREE_TIMEOUT_ENV}, then run 'hydration --reconcile <id>' to settle the checkout",
+            step=step, timeout_seconds=timeout,
+        ) from exc
 
 
 def _ledger(worktree_id: str, config: Any) -> Path:
@@ -145,11 +162,11 @@ def _load_admitted(ledger: Path, config: Any) -> Any:
 
 
 @contextmanager
-def _locked(ledger: Path, worktree_root: Path) -> Iterator[None]:
+def _locked(ledger: Path, worktree_root: Path, config: Any) -> Iterator[None]:
     from . import launch_admission, worktree_lifecycle
     from .finalize_lock import FinalizeLock
 
-    with FinalizeLock(
+    with timeouts.scoped(getattr(config, "repo_name", None)), FinalizeLock(
         worktree_root / ".finalize.lock", timeout=3,
         on_stale=lambda message: print(message, file=sys.stderr),
     ), worktree_lifecycle.guard(ledger), launch_admission.guard(ledger):
@@ -470,7 +487,7 @@ def dehydrate(
 
     ledger = _ledger(worktree_id, config)
     anchor, root = _repo(config)
-    with _locked(ledger, root):
+    with _locked(ledger, root, config):
         record = _load_admitted(ledger, config)
         entry_path = _entry_location(record, root, worktree_id)
         existing = _read_for(worktree_id, entry_path)
@@ -537,12 +554,20 @@ def dehydrate(
                 _abandon_removal(worktree_id, record, anchor, entry_path, entry, ignored_blocker, ledger=ledger)
             removed = _git(anchor, "worktree", "remove", str(checkout), check=False)
             if removed.returncode != 0:
-                _abandon_removal(worktree_id, record, anchor, entry_path, entry, removed.stderr, ledger=ledger)
-            if checkout.exists() or _is_registered(anchor, checkout):
-                raise HydrationRefused("removal-unverified", "checkout still present after removal; catalog retained")
-            entry["stage"] = catalog.STAGE_DEHYDRATED
-            entry["dehydrated_at"] = _now()
-            catalog.write_entry(entry_path, entry)
+                # Reconcile may finish a partial removal; anything else is refused with its report.
+                report = _reconcile_locked(worktree_id, record, anchor, entry_path, entry, ledger=ledger)
+                if report["state"] != catalog.STATE_DEHYDRATED:
+                    raise HydrationRefused(
+                        "remove-failed", f"git worktree remove refused: {removed.stderr.strip()}", report=report,
+                    )
+            else:
+                if checkout.exists() or _is_registered(anchor, checkout):
+                    raise HydrationRefused(
+                        "removal-unverified", "checkout still present after removal; catalog retained",
+                    )
+                entry["stage"] = catalog.STAGE_DEHYDRATED
+                entry["dehydrated_at"] = _now()
+                catalog.write_entry(entry_path, entry)
         finally:
             reservation.__exit__(None, None, None)
         return {
@@ -567,7 +592,7 @@ def _abandon_removal(
 def rehydrate(worktree_id: str, config: Any) -> dict[str, Any]:
     ledger = _ledger(worktree_id, config)
     anchor, root = _repo(config)
-    with _locked(ledger, root):
+    with _locked(ledger, root, config):
         record = _load_admitted(ledger, config)
         entry_path = _entry_location(record, root, worktree_id)
         entry = _read_for(worktree_id, entry_path)
@@ -688,6 +713,88 @@ def _hold(worktree_id: str, entry: dict[str, Any] | None, reason: str) -> dict[s
     }
 
 
+def _only_deletions(checkout: Path) -> bool:
+    """True when the index matches HEAD and the tree differs only by deleted tracked files."""
+    status = _git(
+        checkout, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none",
+        check=False,
+    )
+    if status.returncode != 0 or not all(e.startswith(" D ") for e in status.stdout.split("\0") if e):
+        return False
+    listing = _git(checkout, "ls-files", "-v", "-z", check=False)
+    return listing.returncode == 0 and not any(
+        e and (e[0].islower() or e[0] == "S") for e in listing.stdout.split("\0")
+    )
+
+
+def _registration_dir(anchor: Path, checkout: Path, branch: str) -> Path | None:
+    """The one unlocked Git admin dir that still registers ``checkout`` on ``branch``."""
+    common = Path(_git(anchor, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
+    marker = checkout / ".git"
+    matches: list[Path] = []
+    for admin in (common / "worktrees").iterdir() if (common / "worktrees").is_dir() else ():
+        try:
+            target = Path((admin / "gitdir").read_text(encoding="utf-8").strip())
+        except OSError:
+            continue
+        target = target if target.is_absolute() else admin / target
+        if catalog.same_path(target, marker) or target.resolve() == marker.resolve():
+            matches.append(admin)
+    if len(matches) != 1 or (matches[0] / "locked").exists():
+        return None
+    try:
+        head = (matches[0] / "HEAD").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return matches[0] if head == f"ref: refs/heads/{branch}" else None
+
+
+def _settle_removal(
+    worktree_id: str, anchor: Path, entry_path: Path, entry: dict[str, Any], base: dict[str, Any], why: str,
+) -> dict[str, Any]:
+    """Finish, or else roll back, a removal interrupted part-way (checkout valid at the snapshot HEAD).
+
+    Only deleted tracked files are allowed: the snapshot was clean, so anything
+    else means the tree changed and stays a hold.
+    """
+    checkout = Path(entry["identity"]["checkout_path"])
+    branch, head = entry["git"]["branch"], entry["git"]["head"]
+    try:
+        if not _only_deletions(checkout):
+            return _hold(worktree_id, entry, f"interrupted dehydration left a changed partial checkout ({why})")
+        try:
+            _require_not_in_use(checkout)
+            in_use = False
+        except HydrationRefused as exc:
+            if exc.code != "checkout-in-use":
+                return _hold(worktree_id, entry, f"{exc.code}: {exc}")
+            in_use = True
+        if not in_use:
+            from . import checkout_data
+
+            # Ignored retained history (e.g. `.effort-agenda`) is invisible to Git
+            # status, so recheck it fresh before the forced removal.
+            hold = checkout_data.preservation_hint(checkout)
+            if hold:
+                return _hold(worktree_id, entry, f"retained-data: {hold}")
+            # --force only skips the dirty check, which here sees nothing but the deletions.
+            _git(anchor, "worktree", "remove", "--force", str(checkout), check=False)
+            if not checkout.exists() and not _is_registered(anchor, checkout):
+                entry["stage"] = catalog.STAGE_DEHYDRATED
+                entry.setdefault("dehydrated_at", _now())
+                catalog.write_entry(entry_path, entry)
+                return {**base, "state": catalog.STATE_DEHYDRATED, "reconciled": "interrupted-dehydrate-completed"}
+        if _valid_checkout(checkout, anchor, branch) != head or not _only_deletions(checkout):
+            return _hold(worktree_id, entry, f"interrupted dehydration left a partial checkout ({why})")
+        if _git(checkout, "reset", "-q", "--hard", "HEAD", check=False).returncode != 0:
+            return _hold(worktree_id, entry, "partial checkout could not be restored from HEAD")
+        _require_clean(checkout)
+    except HydrationRefused as exc:
+        return _hold(worktree_id, entry, f"{exc.code}: {exc}")
+    catalog.delete_entry(entry_path)
+    return {**base, "state": catalog.STATE_HYDRATED, "reconciled": "interrupted-dehydrate-rolled-back"}
+
+
 def _reconcile_locked(
     worktree_id: str, record: Any, anchor: Path, entry_path: Path, entry: dict[str, Any], *, ledger: Path,
 ) -> dict[str, Any]:
@@ -696,8 +803,15 @@ def _reconcile_locked(
         return _hold(worktree_id, entry, conflict)
     checkout = Path(entry["identity"]["checkout_path"])
     branch, stage = entry["git"]["branch"], entry["stage"]
-    valid = _valid_checkout(checkout, anchor, branch)
     base = {"schema": SCHEMA, "worktree_id": worktree_id, "stage": stage}
+    removing = stage == catalog.STAGE_REMOVING and not entry.get("recovery_hold")
+    snapshot_on_branch = removing and _branch_tip(anchor, branch) == entry["git"]["head"]
+    if snapshot_on_branch and checkout.is_dir() and not checkout.is_symlink() and not (checkout / ".git").exists():
+        # `worktree remove` deletes the `.git` file early; restore it from the still-registered admin dir.
+        admin = _registration_dir(anchor, checkout, branch)
+        if admin is not None:
+            (checkout / ".git").write_text(f"gitdir: {admin.as_posix()}\n", encoding="utf-8")
+    valid = _valid_checkout(checkout, anchor, branch)
     if valid is not None:
         if entry.get("recovery_hold"):
             return _hold(worktree_id, entry, "recovered entry has a checkout but unreconciled relationships")
@@ -705,6 +819,8 @@ def _reconcile_locked(
             try:
                 _require_clean(checkout)
             except HydrationRefused as exc:
+                if snapshot_on_branch:
+                    return _settle_removal(worktree_id, anchor, entry_path, entry, base, exc.code)
                 return _hold(worktree_id, entry, f"interrupted dehydration left a partial checkout ({exc.code})")
             catalog.delete_entry(entry_path)
             return {**base, "state": catalog.STATE_HYDRATED, "reconciled": "interrupted-dehydrate-rolled-back"}
@@ -718,6 +834,11 @@ def _reconcile_locked(
         return {**report, "stage": stage, "reconciled": "interrupted-rehydrate-completed"}
     if checkout.exists() and (not checkout.is_dir() or any(checkout.iterdir())):
         return _hold(worktree_id, entry, "checkout path holds a partial or foreign checkout")
+    if _is_registered(anchor, checkout) and snapshot_on_branch:
+        # Interrupted after the files went but before Git dropped its admin dir.
+        admin = _registration_dir(anchor, checkout, branch)
+        if admin is not None:
+            shutil.rmtree(admin)
     if _is_registered(anchor, checkout):
         return _hold(worktree_id, entry, "git still registers the absent checkout")
     if stage != catalog.STAGE_DEHYDRATED or "config_restored" in entry:
@@ -732,10 +853,10 @@ def _reconcile_locked(
 
 
 def reconcile(worktree_id: str, config: Any) -> dict[str, Any]:
-    """Settle an interrupted transition; never removes a valid checkout."""
+    """Settle an interrupted transition; never removes a complete checkout."""
     ledger = _ledger(worktree_id, config)
     anchor, root = _repo(config)
-    with _locked(ledger, root):
+    with _locked(ledger, root, config):
         record = _load_admitted(ledger, config)
         entry_path = _entry_location(record, root, worktree_id)
         try:
@@ -751,7 +872,7 @@ def release_recovery_hold(worktree_id: str, config: Any) -> dict[str, Any]:
     """Explicitly accept a recovered record after its relationships were reconciled."""
     ledger = _ledger(worktree_id, config)
     anchor, root = _repo(config)
-    with _locked(ledger, root):
+    with _locked(ledger, root, config):
         record = _load_admitted(ledger, config)
         entry_path = _entry_location(record, root, worktree_id)
         entry = _read_for(worktree_id, entry_path)
@@ -831,7 +952,7 @@ def recover(config: Any, *, apply: bool = False) -> dict[str, Any]:
 def _recover_one(
     entry_path: Path, ledger: Path, anchor: Path, root: Path, tracking: Any, config: Any,
 ) -> dict[str, Any]:
-    with _locked(ledger, root):
+    with _locked(ledger, root, config):
         if ledger.exists():
             return {"verdict": "tracked", "applied": False}
         try:
