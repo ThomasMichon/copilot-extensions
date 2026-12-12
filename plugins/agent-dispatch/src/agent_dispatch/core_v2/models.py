@@ -262,21 +262,23 @@ def build_label_filter_sql(
     *,
     table_alias: str = "tasks",
     require_task_row: bool = False,
+    match_any: bool = False,
 ) -> tuple[str, list[Any]]:
-    """Build parameterized SQL ``AND`` clauses matching tasks that contain every label."""
+    """Build parameterized SQL clauses matching tasks containing all (or any) labels."""
     norm = normalize_labels(labels)
     if not norm:
         return "", []
-    clauses: list[str] = []
-    if require_task_row:
-        clauses.append(f"{table_alias}.id IS NOT NULL")
+    label_clauses: list[str] = []
     for label in norm:
-        clauses.append(
+        label_clauses.append(
             f"EXISTS (SELECT 1 FROM json_each("
             f"CASE WHEN json_valid({table_alias}.labels) THEN {table_alias}.labels ELSE '[]' END"
             f") WHERE json_each.value = ?)"
         )
-    return " AND " + " AND ".join(clauses), list(norm)
+    joiner = " OR " if match_any else " AND "
+    combined = f"({joiner.join(label_clauses)})" if match_any and len(label_clauses) > 1 else joiner.join(label_clauses)
+    prefix = f" AND {table_alias}.id IS NOT NULL AND " if require_task_row else " AND "
+    return prefix + combined, list(norm)
 
 
 def parse_json_dict(raw: Any) -> dict[str, Any]:

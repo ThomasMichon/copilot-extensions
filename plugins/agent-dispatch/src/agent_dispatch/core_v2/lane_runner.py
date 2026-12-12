@@ -382,6 +382,7 @@ def run_local_headless_lane_v2(
         cli_authority_flag=cli_authority_flag,
         governance=eff_governance,
         heartbeat=not bool(getattr(args, "no_heartbeat", False)),
+        reconcile_any_target=True,
         auto_suspend_on_idle=auto_suspend_on_idle,
         idle_suspend_grace_seconds=DEFAULT_IDLE_SUSPEND_GRACE_SECONDS,
         pickup_timeout_seconds=DEFAULT_PICKUP_TIMEOUT_SECONDS,
@@ -581,6 +582,21 @@ def mixed_v2_reconciler(
 
     stores: list[Any] = []
     supervisors: list[Any] = []
+
+    def _lane_active_slots() -> int:
+        if not stores:
+            return 0
+        return int(
+            stores[0].count_active_slots(
+                owner=supervisor_id,
+                repo=canonical_repo,
+                target=None,
+                machine=eff_machine,
+                labels=raw_labels or None,
+                match_any_label=len(raw_labels) > 1,
+            )
+        )
+
     for scope in active_scopes:
         auto_suspend = scope is not None and bool(scope) and set(scope).issubset(exempt_set)
         st, sup = create_supervisor_v2(
@@ -603,6 +619,8 @@ def mixed_v2_reconciler(
             cli_authority_flag=cli_authority_flag,
             governance=eff_governance,
             heartbeat=heartbeat,
+            reconcile_any_target=True,
+            active_slots_fn=_lane_active_slots,
             auto_suspend_on_idle=auto_suspend,
             idle_suspend_grace_seconds=DEFAULT_IDLE_SUSPEND_GRACE_SECONDS,
             pickup_timeout_seconds=DEFAULT_PICKUP_TIMEOUT_SECONDS,
@@ -618,8 +636,6 @@ def mixed_v2_reconciler(
         )
         stores.append(st)
         supervisors.append(sup)
-
-    primary_store = stores[0]
 
     def _run_all_cycles() -> CycleReport | None:
         merged = CycleReport()
@@ -642,26 +658,7 @@ def mixed_v2_reconciler(
     def _combined_capacity_gate(task: Any) -> bool:
         if base_capacity_gate is not None and not base_capacity_gate(task):
             return False
-        if len(active_scopes) == 1:
-            used = primary_store.count_active_slots(
-                owner=supervisor_id,
-                repo=canonical_repo,
-                target=target_agent,
-                machine=eff_machine,
-                labels=active_scopes[0],
-            )
-        else:
-            used = sum(
-                primary_store.count_active_slots(
-                    owner=supervisor_id,
-                    repo=canonical_repo,
-                    target=target_agent,
-                    machine=eff_machine,
-                    labels=scope,
-                )
-                for scope in active_scopes
-            )
-        return int(used) < max_concurrent
+        return _lane_active_slots() < max_concurrent
 
     try:
         yield _run_all_cycles, _combined_capacity_gate

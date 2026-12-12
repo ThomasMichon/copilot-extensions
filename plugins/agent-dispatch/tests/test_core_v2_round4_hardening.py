@@ -2234,3 +2234,189 @@ def test_round12_inbox_guard_no_heartbeat_changed_options_upgrade_backfill_and_v
         assert bridge_sync.is_core_v2_managed_task(conn, t_up_leg.id) is False
     assert [a.task_id for a in s4.list_active_attachments(repo=repo)] == [t_up_v2.id]
     s4.close()
+
+
+def test_round13_pre_marker_startup_probe_target_change_and_deduped_lane_budget(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Covers all 3 Round 12 review findings end-to-end."""
+    import sqlite3
+    from agent_dispatch.core_v2 import lane_runner, runtime as core_v2_runtime
+    from agent_dispatch.core_v2.admission import has_retained_legacy_work, has_retained_v2_work
+    from agent_dispatch.core_v2.lane_runner import mixed_v2_reconciler
+
+    repo = "forge.example/org/app"
+
+    # --- Finding [1]: Startup probes migrate pre-marker V2 DB before engine selection ---
+    db1 = tmp_path / "r13-premarker.db"
+    q1 = TaskQueue(db1)
+    t_v2 = q1.create("Pre-marker V2", repo=repo, prompt="v2", labels=["pr-review"], now=10.0)
+    assert isinstance(t_v2, Task)
+    with sqlite3.connect(str(db1)) as conn:
+        conn.execute("ALTER TABLE tasks ADD COLUMN lease_until REAL")
+        conn.execute("ALTER TABLE tasks ADD COLUMN execution_key TEXT")
+        conn.execute("ALTER TABLE task_attachments ADD COLUMN bridge_session_id TEXT")
+        conn.execute(
+            "UPDATE tasks SET status = 'started', owner = 'sup-v2', execution_key = 'ek-1', "
+            "lease_until = 999.0 WHERE id = ?",
+            (t_v2.id,),
+        )
+        conn.execute(
+            "INSERT INTO task_attachments (task_id, session_id, bridge_session_id, attached_at) "
+            "VALUES (?, 'sess-pm-1', 'sess-pm-1', 12.0)",
+            (t_v2.id,),
+        )
+        conn.commit()
+    # Without ever constructing TaskStoreV2 first, startup probes MUST classify this as V2, NOT legacy!
+    assert has_retained_legacy_work(db1, repo=repo, labels=["pr-review"], machine="host-a") is False
+    assert has_retained_v2_work(db1, repo=repo, labels=["pr-review"], machine="host-a") is True
+    args1 = argparse.Namespace(
+        label=["pr-review"],
+        idle_nudge_exempt_label=[],
+        disposable_cli_label=[],
+        supervisor_id="lane:pm",
+        headless_agent="pr-reviewer",
+        max_concurrent=2,
+        max_attempts=3,
+        once=True,
+        charter=None,
+        local=True,
+    )
+    assert can_run_local_headless_lane_v2(args1, environ={}, repo=repo, db_path=db1, machine="host-a") is True
+
+    # --- Finding [2]: Restarting with a different --headless-agent still reconciles retained V2 work ---
+    db2 = tmp_path / "r13-target.db"
+    q2 = TaskQueue(db2)
+    s2 = TaskStoreV2(db2)
+    b2 = _FakeBridge()
+    w2 = _FakeWorkspaces()
+    t_old_agent = q2.create("Old agent PR", repo=repo, prompt="old", labels=["pr-review"], now=10.0)
+    assert isinstance(t_old_agent, Task)
+    sup_old = SupervisorV2(
+        store=s2,
+        bridge=b2,
+        workspaces=w2,
+        supervisor_id="lane:tgt",
+        repo=repo,
+        target="agent-v1",
+        machine="host-a",
+        labels=["pr-review"],
+        max_concurrent=2,
+        reconcile_any_target=True,
+    )
+    assert sup_old.run_cycle(now=12.0).dispatched == [t_old_agent.id]
+    att_old = s2.active_attachment(t_old_agent.id)
+    assert att_old is not None
+    # Complete task, then restart lane with a DIFFERENT --headless-agent ("agent-v2")!
+    q2.complete(t_old_agent.id, "lane:tgt", result={"ok": True}, now=14.0)
+    sup_new = SupervisorV2(
+        store=s2,
+        bridge=b2,
+        workspaces=w2,
+        supervisor_id="lane:tgt",
+        repo=repo,
+        target="agent-v2",
+        machine="host-a",
+        labels=["pr-review"],
+        max_concurrent=2,
+        reconcile_any_target=True,
+    )
+    r_retire = sup_new.run_cycle(now=16.0)
+    assert r_retire.cleaned_attachments == [t_old_agent.id]
+    assert att_old.bridge_session_id in b2.stop_calls
+    s2.close()
+
+    # --- Finding [3]: One deduplicated lane-wide capacity budget across disjoint & overlapping labels ---
+    db3 = tmp_path / "r13-budget.db"
+    q3 = TaskQueue(db3)
+    s3 = TaskStoreV2(db3)
+    b3 = _FakeBridge()
+    w3 = _FakeWorkspaces()
+    # Two disjoint-label V2 tasks (A and B) parked & woken, plus one overlapping (A, B) task.
+    t_a = q3.create("Label A", repo=repo, prompt="a", labels=["label-a"], now=10.0)
+    t_b = q3.create("Label B", repo=repo, prompt="b", labels=["label-b"], now=11.0)
+    assert isinstance(t_a, Task) and isinstance(t_b, Task)
+    sup_a0 = SupervisorV2(
+        store=s3, bridge=b3, workspaces=w3, supervisor_id="lane:bud", repo=repo,
+        target="pr-reviewer", machine="host-a", labels=["label-a"], max_concurrent=2,
+    )
+    sup_b0 = SupervisorV2(
+        store=s3, bridge=b3, workspaces=w3, supervisor_id="lane:bud", repo=repo,
+        target="pr-reviewer", machine="host-a", labels=["label-b"], max_concurrent=2,
+    )
+    assert sup_a0.run_cycle(now=12.0).dispatched == [t_a.id]
+    assert sup_b0.run_cycle(now=13.0).dispatched == [t_b.id]
+    q3.suspend(t_a.id, "lane:bud", reason="wait", now=14.0)
+    q3.suspend(t_b.id, "lane:bud", reason="wait", now=15.0)
+    sup_a0.run_cycle(now=16.0)
+    sup_b0.run_cycle(now=16.0)
+    q3.submit_steer(t_a.id, fields={"r": 2}, wake_requested=True, wake_message="wake a", now=18.0)
+    q3.submit_steer(t_b.id, fields={"r": 2}, wake_requested=True, wake_message="wake b", now=19.0)
+    s3.close()
+
+    real_create = core_v2_runtime.create_supervisor_v2
+
+    def _spy_bud(**kwargs: Any) -> tuple[TaskStoreV2, SupervisorV2]:
+        kwargs["bridge"] = b3
+        kwargs["workspaces"] = w3
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(lane_runner, "create_supervisor_v2", _spy_bud)
+    # Restart with --label label-a --label label-b --max-concurrent 1: MUST resume at most ONE!
+    args3 = argparse.Namespace(
+        label=["label-a", "label-b"],
+        idle_nudge_exempt_label=[],
+        disposable_cli_label=[],
+        supervisor_id="lane:bud",
+        headless_agent="pr-reviewer",
+        max_concurrent=1,
+        max_attempts=3,
+        once=True,
+        charter=None,
+        local=True,
+    )
+    with mixed_v2_reconciler(
+        args3, repo=repo, db_path=db3, override_file=tmp_path / "ov5.json", machine="host-a", environ={}
+    ) as (v2_tick, cap_gate):
+        rep3 = v2_tick()
+        assert rep3 is not None and len(rep3.resumed_tasks) == 1
+        assert cap_gate is not None and cap_gate({"id": "extra"}) is False
+
+    # Overlapping labels (A + B on one task) MUST count as 1 slot (not 2) under max_concurrent=2!
+    db4 = tmp_path / "r13-overlap.db"
+    q4 = TaskQueue(db4)
+    s4 = TaskStoreV2(db4)
+    b4 = _FakeBridge()
+    w4 = _FakeWorkspaces()
+    t_both = q4.create("Both A and B", repo=repo, prompt="ab", labels=["label-a", "label-b"], now=10.0)
+    assert isinstance(t_both, Task)
+    sup_ab = SupervisorV2(
+        store=s4, bridge=b4, workspaces=w4, supervisor_id="lane:ov", repo=repo,
+        target="pr-reviewer", machine="host-a", labels=["label-a"], max_concurrent=2,
+    )
+    assert sup_ab.run_cycle(now=12.0).dispatched == [t_both.id]
+    s4.close()
+
+    def _spy_ov(**kwargs: Any) -> tuple[TaskStoreV2, SupervisorV2]:
+        kwargs["bridge"] = b4
+        kwargs["workspaces"] = w4
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(lane_runner, "create_supervisor_v2", _spy_ov)
+    args4 = argparse.Namespace(
+        label=["label-a", "label-b"],
+        idle_nudge_exempt_label=[],
+        disposable_cli_label=[],
+        supervisor_id="lane:ov",
+        headless_agent="pr-reviewer",
+        max_concurrent=2,
+        max_attempts=3,
+        once=True,
+        charter=None,
+        local=True,
+    )
+    with mixed_v2_reconciler(
+        args4, repo=repo, db_path=db4, override_file=tmp_path / "ov6.json", machine="host-a", environ={}
+    ) as (_v2_tick, cap_gate4):
+        assert cap_gate4 is not None and cap_gate4({"id": "second-slot"}) is True

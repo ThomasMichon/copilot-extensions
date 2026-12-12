@@ -87,6 +87,26 @@ def no_governed_relationship_sql(conn: sqlite3.Connection, table_alias: str = "t
     return "".join(parts)
 
 
+def _ensure_pre_marker_v2_migrated(path: Path) -> None:
+    """Upgrade a pre-marker V2 DB so ``core_v2_managed`` is backfilled before engine selection."""
+    if not path.exists():
+        return
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    try:
+        if not has_table(conn, "tasks"):
+            return
+        task_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)")}
+        if "lease_until" in task_cols and "core_v2_managed" not in task_cols:
+            from .schema import migrate_core_v2_schema
+
+            migrate_core_v2_schema(conn)
+    except sqlite3.Error:
+        return
+    finally:
+        conn.close()
+
+
 def has_retained_v2_work(
     db_path: Path | str,
     *,
@@ -98,6 +118,7 @@ def has_retained_v2_work(
     path = Path(db_path)
     if not path.exists():
         return False
+    _ensure_pre_marker_v2_migrated(path)
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
     try:
@@ -428,6 +449,7 @@ def has_retained_legacy_work(
     path = Path(db_path)
     if not path.exists():
         return False
+    _ensure_pre_marker_v2_migrated(path)
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
     try:

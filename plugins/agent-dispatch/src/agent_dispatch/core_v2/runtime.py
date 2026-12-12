@@ -60,6 +60,8 @@ def create_supervisor_v2(
     prompt_builder: Callable[[TaskRecordV2], str] | None = None,
     only_v2_managed: bool = False,
     heartbeat: bool = True,
+    reconcile_any_target: bool = False,
+    active_slots_fn: Callable[[], int] | None = None,
     bridge: KeyedBridgeClient | None = None,
     workspaces: WorkspaceAuthority | None = None,
     with_workspaces: bool = True,
@@ -108,6 +110,8 @@ def create_supervisor_v2(
         prompt_builder=prompt_builder,
         only_v2_managed=only_v2_managed,
         heartbeat=heartbeat,
+        reconcile_any_target=reconcile_any_target,
+        active_slots_fn=active_slots_fn,
     )
     return store, supervisor
 

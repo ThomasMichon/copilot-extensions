@@ -83,6 +83,8 @@ class SupervisorV2(_SupervisorRoundsMixin):
         prompt_builder: Callable[[TaskRecordV2], str] | None = None,
         only_v2_managed: bool = False,
         heartbeat: bool = True,
+        reconcile_any_target: bool = False,
+        active_slots_fn: Callable[[], int] | None = None,
         suspended_probe_interval_seconds: float = 300.0,
         park_retry_base_seconds: float = 15.0,
         steer_retry_base_seconds: float = 15.0,
@@ -117,6 +119,9 @@ class SupervisorV2(_SupervisorRoundsMixin):
         self._prompt_builder = prompt_builder
         self._only_v2_managed = bool(only_v2_managed)
         self._heartbeat = bool(heartbeat)
+        self._reconcile_any_target = bool(reconcile_any_target)
+        self._scope_target: str | None = None if self._reconcile_any_target else target
+        self._active_slots_fn = active_slots_fn
         self._suspended_probe_interval_seconds = max(0.0, float(suspended_probe_interval_seconds))
         self._park_retry_base_seconds = max(0.0, float(park_retry_base_seconds))
         self._steer_retry_base_seconds = max(0.0, float(steer_retry_base_seconds))
@@ -136,10 +141,12 @@ class SupervisorV2(_SupervisorRoundsMixin):
         return bool(self._task_admission_check(task))
 
     def _active_held_count(self) -> int:
+        if self._active_slots_fn is not None:
+            return int(self._active_slots_fn())
         return self._store.count_active_slots(
             owner=self._supervisor_id,
             repo=self._repo,
-            target=self._target,
+            target=self._scope_target,
             machine=self._machine,
             labels=self._labels,
         )
@@ -181,7 +188,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
         # 2. Reconcile active attachments in scope BEFORE expiring leases so a still-live
         # bridge session surviving a supervisor pause is adopted rather than duplicated.
         for att in self._store.list_active_attachments(
-            repo=self._repo, target=self._target, machine=self._machine, labels=self._labels
+            repo=self._repo, target=self._scope_target, machine=self._machine, labels=self._labels
         ):
             task = self._store.get_task(att.task_id)
             if task is None:
@@ -667,7 +674,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
         # retain slots or exclusive keys indefinitely.
         for pending_task in self._store.list_pending_unattached_launches(
             repo=self._repo,
-            target=self._target,
+            target=self._scope_target,
             machine=self._machine,
             labels=self._labels,
             supervisor_id=self._supervisor_id,
@@ -694,7 +701,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
         report.expired_leases.extend(
             self._store.release_expired_leases(
                 repo=self._repo,
-                target=self._target,
+                target=self._scope_target,
                 machine=self._machine,
                 labels=self._labels,
                 exclude_attached=True,
@@ -718,7 +725,8 @@ class SupervisorV2(_SupervisorRoundsMixin):
                 claimed = self._store.claim_next(
                     self._supervisor_id,
                     repo=self._repo,
-                    target=self._target,
+                    target=self._scope_target,
+                    default_target=self._target,
                     machine=self._machine,
                     labels=self._labels,
                     lease_seconds=self._lease_seconds,
@@ -742,7 +750,8 @@ class SupervisorV2(_SupervisorRoundsMixin):
                 claimed = self._store.claim_next(
                     self._supervisor_id,
                     repo=self._repo,
-                    target=self._target,
+                    target=self._scope_target,
+                    default_target=self._target,
                     machine=self._machine,
                     labels=self._labels,
                     lease_seconds=self._lease_seconds,
