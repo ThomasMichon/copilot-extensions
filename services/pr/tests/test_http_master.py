@@ -291,3 +291,90 @@ def test_http_master_security_boundaries_and_local_socket_reader() -> None:
     assert caps["target"] == "project"
     listed = sock_reader.list_repositories()
     assert listed["repositories"][0]["known_members"] == 42
+
+
+def test_http_master_concurrency_saturation_deadlines_and_slot_recovery() -> None:
+    import io
+    import socket
+
+    from agent_pull_requests_service.http_master import _DeadlineReader
+
+    # 1. Deterministic _DeadlineReader expiry on header and body reads.
+    class _FakeSock:
+        def __init__(self) -> None:
+            self.timeouts: list[float] = []
+
+        def settimeout(self, t: float) -> None:
+            self.timeouts.append(t)
+
+    expired = _DeadlineReader(io.BytesIO(b"GET / HTTP/1.1\r\n"), _FakeSock(), time.monotonic() - 1)
+    with pytest.raises(TimeoutError):
+        expired.readline()
+    with pytest.raises(TimeoutError):
+        expired.read(4)
+
+    # 2. Live max_concurrency=1 saturation rejects excess connection with 503 BEFORE handler
+    #    thread creation, then recovers the slot cleanly after handler error/completion.
+    now = int(time.time())
+    entered = threading.Event()
+    release = threading.Event()
+    fail_first = {"fail": True}
+
+    class _BlockingReader(_StubReader):
+        def request(self, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+            entered.set()
+            release.wait(timeout=5)
+            if fail_first["fail"]:
+                fail_first["fail"] = False
+                raise OSError("transient_reader_error")
+            return super().request(operation, payload)
+
+    reader = _BlockingReader("project", now)
+    server = HttpMasterServer(
+        HttpMasterConfig(
+            namespace="pr-master-ns",
+            targets=("project",),
+            host="127.0.0.1",
+            port=0,
+            require_capability=False,
+            max_concurrency=1,
+            read_deadline_seconds=5.0,
+        ),
+        lambda _t: reader,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # Hold the single slot inside the blocking reader.
+        first_status: list[int] = []
+
+        def run_first() -> None:
+            try:
+                urllib.request.urlopen(server.url + "/v1/repositories")
+            except urllib.error.HTTPError as err:
+                first_status.append(err.code)
+                err.close()
+
+        t1 = threading.Thread(target=run_first, daemon=True)
+        t1.start()
+        assert entered.wait(timeout=5)
+
+        # Second concurrent client hits bounded connection admission -> immediate 503.
+        with socket.create_connection(("127.0.0.1", server.port), timeout=5) as s2:
+            s2.sendall(b"GET /v1/repositories HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            banner = s2.recv(4096)
+        assert b"503 Service Unavailable" in banner
+
+        # Release first request (which raises OSError -> 503), verify slot recovers for request 3!
+        release.set()
+        t1.join(timeout=5)
+        assert first_status == [503]
+
+        with urllib.request.urlopen(server.url + "/v1/repositories", timeout=5) as resp:
+            assert resp.status == 200
+            listing = json.loads(resp.read().decode("utf-8"))
+            assert listing["namespace"] == "pr-master-ns"
+    finally:
+        release.set()
+        server.close()
+        thread.join(timeout=5)

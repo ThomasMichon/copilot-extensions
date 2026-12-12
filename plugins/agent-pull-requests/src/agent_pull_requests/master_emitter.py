@@ -12,11 +12,15 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
+
+from agent_procutil import no_window_kwargs
 
 from .master_federation import MAX_RESPONSE_BYTES, MasterUnavailableError
 from .repository_contract import RepositoryIdentity
@@ -252,11 +256,97 @@ def build_retained_steer_request(
     return {
         "task_id": existing_task["id"],
         "expected_revision": revision,
+        "expected_status": existing_task.get("status"),
+        "idempotency_key": "pr-steer:" + _digest(
+            {
+                "task_id": existing_task["id"],
+                "candidate": new_payload.get("candidate"),
+            }
+        ),
         "payload_inline": task_spec["payload_inline"],
         "wake": existing_task.get("status") == "suspended",
         "reason": new_payload.get("reason") or "author_update",
         "candidate": new_payload.get("candidate"),
     }
+
+
+DispatchRunner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
+
+
+def _run_dispatch(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603 - explicit validated absolute argv
+        argv,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=timeout,
+        **no_window_kwargs(),
+    )
+
+
+def steer_retained_tasks(
+    tasks: list[dict[str, Any]],
+    *,
+    dispatch_command: Path,
+    timeout_seconds: float = 15.0,
+    runner: DispatchRunner | None = None,
+) -> int:
+    """Atomically steer and wake suspended retained reviewer tasks whose candidate updated."""
+    if not dispatch_command.is_absolute():
+        raise MasterUnavailableError("invalid_dispatch_command")
+    invoke = runner if runner is not None else _run_dispatch
+    steered = 0
+    for task in tasks:
+        dedup_key = str(task.get("dedup_key") or "")
+        lane_repo = str(task.get("repo") or "")
+        if not dedup_key or not lane_repo:
+            continue
+        lookup_proc = invoke(
+            [str(dispatch_command), "lookup", "--dedup-key", dedup_key, "--repo", lane_repo],
+            timeout_seconds,
+        )
+        if lookup_proc.returncode != 0 or not lookup_proc.stdout.strip():
+            continue
+        try:
+            existing = json.loads(lookup_proc.stdout)
+        except ValueError:
+            continue
+        if not isinstance(existing, dict) or existing.get("status") != "suspended":
+            continue
+        steer = build_retained_steer_request(task, existing)
+        if steer is None:
+            continue
+        cand = steer["candidate"] if isinstance(steer.get("candidate"), dict) else {}
+        head = str(cand.get("head") or "")
+        base = str(cand.get("base") or "")
+        submit_argv = [
+            str(dispatch_command),
+            "steer",
+            "submit",
+            str(steer["task_id"]),
+            "--expected-status",
+            "suspended",
+            "--expected-revision",
+            str(steer["expected_revision"]),
+            "--idempotency-key",
+            str(steer["idempotency_key"]),
+            "--field",
+            f"candidate_head={head}",
+            "--field",
+            f"candidate_base={base}",
+            "--field",
+            f"payload_inline={steer['payload_inline']}",
+            "--message",
+            f"Updated PR candidate for re-review ({head[:12]})",
+        ]
+        submit_proc = invoke(submit_argv, timeout_seconds)
+        if submit_proc.returncode != 0:
+            raise MasterUnavailableError("retained_reviewer_steer_failed")
+        steered += 1
+    return steered
 
 
 def collect_reviewer_tasks(

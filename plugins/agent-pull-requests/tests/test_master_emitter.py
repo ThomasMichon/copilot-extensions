@@ -18,6 +18,7 @@ from agent_pull_requests.master_emitter import (
     build_retained_steer_request,
     build_task_spec,
     collect_reviewer_tasks,
+    steer_retained_tasks,
 )
 from agent_pull_requests.master_federation import SCHEMA, MasterUnavailableError
 from agent_pull_requests.repository_contract import PROTOCOL as REPOSITORY_PROTOCOL
@@ -143,6 +144,29 @@ def test_collect_reviewer_tasks_pages_base_path_and_steer_helper() -> None:
     assert steer["candidate"]["head"] == "d" * 40
     assert build_retained_steer_request(tasks[0], retained) is None
     assert build_retained_steer_request(newer, {**retained, "hold_reason": "paused"}) is None
+
+    # End-to-end steer_retained_tasks invokes lookup + revision-checked steer submit.
+    import subprocess
+
+    dispatch_calls: list[list[str]] = []
+
+    def fake_dispatch(argv: list[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        dispatch_calls.append(list(argv))
+        if argv[1] == "lookup":
+            return subprocess.CompletedProcess(
+                args=argv, returncode=0, stdout=json.dumps(retained), stderr="",
+            )
+        return subprocess.CompletedProcess(args=argv, returncode=0, stdout="{}", stderr="")
+
+    steered = steer_retained_tasks(
+        [newer], dispatch_command=Path("/usr/bin/agent-dispatch"), runner=fake_dispatch,
+    )
+    assert steered == 1
+    assert dispatch_calls[0][1] == "lookup"
+    assert dispatch_calls[1][1:4] == ["steer", "submit", "task-1"]
+    assert "--expected-status" in dispatch_calls[1] and "suspended" in dispatch_calls[1]
+    assert "--expected-revision" in dispatch_calls[1] and "rev-4" in dispatch_calls[1]
+    assert "--idempotency-key" in dispatch_calls[1]
 
 
 def test_author_rebase_excluded_and_all_unavailable_fails_closed() -> None:

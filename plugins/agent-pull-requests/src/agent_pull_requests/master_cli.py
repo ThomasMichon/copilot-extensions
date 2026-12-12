@@ -198,7 +198,11 @@ def run_master_command(
                 req["reviewer"] = args.reviewer
             return _emit(args, client.audit(args.target, req))
         if sub == "emit-reviewer":
-            from .master_emitter import ReviewerEmitterConfig, collect_reviewer_tasks
+            from .master_emitter import (
+                ReviewerEmitterConfig,
+                collect_reviewer_tasks,
+                steer_retained_tasks,
+            )
 
             emitter_cfg = ReviewerEmitterConfig(
                 target=args.target,
@@ -214,8 +218,14 @@ def run_master_command(
                 expected_namespace=args.namespace,
             )
             tasks, unavailable = collect_reviewer_tasks(client, emitter_cfg)
+            steered = 0
+            if args.dispatch_command is not None:
+                steered = steer_retained_tasks(
+                    tasks, dispatch_command=Path(args.dispatch_command),
+                )
             print(
-                f"pr_reviewer_emitter tasks={len(tasks)} unavailable={unavailable}",
+                f"pr_reviewer_emitter tasks={len(tasks)} unavailable={unavailable} "
+                f"steered={steered}",
                 file=sys.stderr,
             )
             print(json.dumps(tasks, allow_nan=False))
@@ -317,5 +327,9 @@ def add_parser(subparsers: Any) -> None:
     emit_rev.add_argument("--endpoint", default=None, help="optional expected HTTPS endpoint")
     emit_rev.add_argument("--account", default=None, help="optional expected observer account")
     emit_rev.add_argument("--namespace", default=None, help="optional expected cache namespace")
+    emit_rev.add_argument(
+        "--dispatch-command", default=None,
+        help="optional absolute agent-dispatch CLI path to steer/wake suspended retained tasks",
+    )
     emit_rev.add_argument("--master-config", default=None, help=cfg_help)
     emit_rev.set_defaults(handler=_cmd_master)
