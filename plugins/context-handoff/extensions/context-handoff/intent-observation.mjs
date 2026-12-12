@@ -15,6 +15,7 @@ export function registerIntentObservation(session, state, {
   let delivery = Promise.resolve();
   let latest = null;
   let failures = 0;
+  let warnedUnavailable = false;
   let startupPending = true;
   let scopedSessionId = session.sessionId || state.sessionId || null;
   function resolveScope() {
@@ -37,6 +38,8 @@ export function registerIntentObservation(session, state, {
     return corpora.get(key);
   }
   function warn() {
+    if (warnedUnavailable) return;
+    warnedUnavailable = true;
     try {
       session.log("[Context Handoff] Intent continuity unavailable; retained inputs will be retried " +
         "at the next lifecycle boundary. Do not assume prompt history was preserved.", { level: "warning" });
@@ -54,6 +57,7 @@ export function registerIntentObservation(session, state, {
         failures++; warn();
       }
     }
+    if (pending.size === 0) warnedUnavailable = false;
   }
   function capture(event) {
     if (disposed) return;
