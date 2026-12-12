@@ -178,6 +178,16 @@ def run_terminal_control(argv: list[str]) -> int:
 
     payload = _build_payload(args)
     if args.direct:
+        if payload.get("op") == "open" and payload.get("operation_key") is not None:
+            err = terminal_control.error_envelope(
+                "invalid-request",
+                "--operation-key requires the resident status-monitor and cannot be used with --direct",
+            )
+            if args.json:
+                output._json_output(err)
+            else:
+                _print_human(str(args.subcommand), err)
+            return 2
         result = _dispatch_direct(payload, timeout=args.timeout)
     else:
         result = terminal_control.call_terminal_control(payload, timeout=args.timeout)

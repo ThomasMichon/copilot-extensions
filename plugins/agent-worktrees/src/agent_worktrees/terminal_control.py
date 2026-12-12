@@ -11,22 +11,30 @@ from __future__ import annotations
 
 import json
 import math
-import os
-import re
-import shutil
 import socket
-import subprocess
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
-from urllib.parse import unquote, urlparse
-
-from agent_procutil import no_window_kwargs
+from typing import TYPE_CHECKING, Any
 
 from .handoff_prompt_receipt_control import unique_object
+from .terminal_control_state import TerminalControlStateStore
+from .terminal_control_wezterm import (
+    DEFAULT_COMMAND_TIMEOUT_S as DEFAULT_COMMAND_TIMEOUT_S,
+    ENV_WEZTERM_BIN as ENV_WEZTERM_BIN,
+    SubprocessRunner as SubprocessRunner,
+    TerminalBackend as TerminalBackend,
+    TerminalControlError as TerminalControlError,
+    TerminalPane as TerminalPane,
+    WezTermCliBackend as WezTermCliBackend,
+    _opt_int,
+    discover_wezterm_binary as discover_wezterm_binary,
+    infer_machine_tag as infer_machine_tag,
+    infer_worktree_id as infer_worktree_id,
+    normalize_pane_cwd as normalize_pane_cwd,
+)
 
 if TYPE_CHECKING:
     from .status_monitor_cutover import ControlServer
@@ -37,21 +45,10 @@ ACTION = "terminal-control"
 POINT_ACTIONS = frozenset({ACTION})
 ACTIONS = POINT_ACTIONS
 FRAME_BYTES = 256 * 1024
-DEFAULT_COMMAND_TIMEOUT_S = 5.0
 MAX_ARGV_LEN = 128
 MAX_TITLE_LEN = 256
-ENV_WEZTERM_BIN = "AGENT_WORKTREES_WEZTERM_BIN"
 
 SUPPORTED_OPS = frozenset({"capabilities", "list", "open", "focus", "close", "set_title"})
-
-_WORKTREE_ID_RE = re.compile(r"\b([a-z][a-z0-9]*-[a-z][a-z0-9]*-[0-9a-f]{4})\b")
-_MUX_SESSION_RE = re.compile(r"\bwt-([a-z0-9][a-z0-9._-]{2,63})\b")
-_WORKTREES_PATH_RE = re.compile(
-    r"(?:^|[\\/])(?:\.worktrees[\\/][^\\/]+[\\/]|[^\\/]+\.worktrees[\\/])"
-    r"([a-z0-9][a-z0-9._-]{2,63})(?:[\\/]|$)",
-    re.IGNORECASE,
-)
-_MACHINE_TAG_RE = re.compile(r"^\s*\[([A-Za-z0-9._-]{1,32})\]")
 
 _LIST_FIELDS = frozenset({"contract_version", "op", "worktree_id", "workspace", "window_id"})
 _CAPABILITIES_FIELDS = frozenset({"contract_version", "op"})
@@ -70,19 +67,8 @@ _OPEN_FIELDS = frozenset({
 })
 _OPEN_RECEIPT_TTL_S = 300.0
 _MAX_OPEN_RECEIPTS = 256
-_MIN_OPTIONAL_STAGE_BUDGET_S = 0.15
 _TARGET_FIELDS = frozenset({"contract_version", "op", "pane_id", "worktree_id"})
 _SET_TITLE_FIELDS = frozenset({"contract_version", "op", "pane_id", "worktree_id", "title"})
-
-SubprocessRunner = Callable[..., subprocess.CompletedProcess[str]]
-
-
-class TerminalControlError(Exception):
-    """Structured error raised by terminal-control validation or backend execution."""
-
-    def __init__(self, message: str, *, code: str = "invalid-request") -> None:
-        super().__init__(message)
-        self.code = code
 
 
 def error_envelope(code: str, message: str) -> dict[str, Any]:
@@ -130,172 +116,6 @@ def encode_result(result: dict[str, Any]) -> bytes:
     return encode_frame({"version": 1, "result": result})
 
 
-def normalize_pane_cwd(raw_cwd: str) -> str:
-    """Normalize a terminal-reported working directory (including ``file://`` URIs)."""
-    text = raw_cwd.strip()
-    if not text:
-        return ""
-    if text.lower().startswith("file://"):
-        parsed = urlparse(text)
-        path = unquote(parsed.path or "")
-        # Windows file://HOST/C:/dir -> C:/dir
-        if len(path) >= 3 and path[0] == "/" and path[2] == ":" and path[1].isalpha():
-            path = path[1:]
-        return path
-    return text
-
-
-def infer_worktree_id(
-    *,
-    tab_title: str = "",
-    title: str = "",
-    cwd: str = "",
-    user_vars: Mapping[str, Any] | None = None,
-) -> str | None:
-    """Best-effort worktree ID extraction from terminal pane metadata."""
-    if isinstance(user_vars, Mapping):
-        for key in ("WT_ID", "WORKTREE_ID", "AGENT_WORKTREE_ID"):
-            raw = user_vars.get(key)
-            if isinstance(raw, str) and raw.strip():
-                return raw.strip()
-    for candidate in (tab_title, title):
-        if not candidate:
-            continue
-        match = _WORKTREE_ID_RE.search(candidate)
-        if match:
-            return match.group(1)
-        mux_match = _MUX_SESSION_RE.search(candidate)
-        if mux_match:
-            return mux_match.group(1)
-    norm_cwd = normalize_pane_cwd(cwd)
-    if norm_cwd:
-        path_match = _WORKTREES_PATH_RE.search(norm_cwd)
-        if path_match:
-            return path_match.group(1)
-    return None
-
-
-def infer_machine_tag(
-    *,
-    tab_title: str = "",
-    user_vars: Mapping[str, Any] | None = None,
-) -> str | None:
-    """Best-effort machine tag extraction from user vars or tab title prefix."""
-    if isinstance(user_vars, Mapping):
-        raw = user_vars.get("WT_MACHINE")
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip()
-    match = _MACHINE_TAG_RE.match(tab_title or "")
-    if match:
-        return match.group(1)
-    return None
-
-
-@dataclass(frozen=True)
-class TerminalPane:
-    """Normalized view of one live terminal pane."""
-
-    pane_id: int
-    tab_id: int | None
-    window_id: int | None
-    title: str
-    tab_title: str
-    cwd: str
-    is_active: bool
-    workspace: str
-    worktree_id: str | None = None
-    machine: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "pane_id": self.pane_id,
-            "tab_id": self.tab_id,
-            "window_id": self.window_id,
-            "title": self.title,
-            "tab_title": self.tab_title,
-            "cwd": self.cwd,
-            "is_active": self.is_active,
-            "workspace": self.workspace,
-            "worktree_id": self.worktree_id,
-            "machine": self.machine,
-        }
-
-
-class TerminalBackend(Protocol):
-    """Pluggable terminal backend interface (WezTerm CLI, Tauri/xterm.js, etc.)."""
-
-    @property
-    def name(self) -> str: ...
-
-    def is_available(self) -> bool: ...
-
-    def executable_path(self) -> str | None: ...
-
-    def list_panes(self) -> list[TerminalPane]: ...
-
-    def open_pane(
-        self,
-        *,
-        argv: Sequence[str] | None = None,
-        cwd: str | None = None,
-        window_id: int | None = None,
-        new_window: bool = False,
-        workspace: str | None = None,
-        tab_title: str | None = None,
-        timeout_s: float | None = None,
-    ) -> dict[str, Any]: ...
-
-    def focus_pane(self, pane_id: int) -> None: ...
-
-    def close_pane(self, pane_id: int) -> None: ...
-
-    def set_tab_title(self, pane_id: int, title: str) -> None: ...
-
-
-def discover_wezterm_binary(
-    override: str | None = None,
-    *,
-    which: Callable[[str], str | None] = shutil.which,
-    env: Mapping[str, str] | None = None,
-) -> str | None:
-    """Locate the ``wezterm`` CLI executable without mutating host state."""
-    env_map = os.environ if env is None else env
-    explicit = (override if override is not None else env_map.get(ENV_WEZTERM_BIN, "")).strip()
-    if explicit:
-        path = Path(explicit)
-        if path.is_file():
-            return str(path)
-        if "/" in explicit or "\\" in explicit or os.sep in explicit:
-            return None
-        found = which(explicit)
-        return found if found else None
-
-    for candidate in ("wezterm", "wezterm.exe"):
-        found = which(candidate)
-        if found:
-            return found
-
-    standard_paths: list[Path] = []
-    if os.name == "nt":
-        for var, sub in (
-            ("ProgramFiles", ("WezTerm", "wezterm.exe")),
-            ("LOCALAPPDATA", ("Programs", "WezTerm", "wezterm.exe")),
-        ):
-            base = env_map.get(var, "").strip()
-            if base:
-                standard_paths.append(Path(base).joinpath(*sub))
-    else:
-        standard_paths.append(Path("/Applications/WezTerm.app/Contents/MacOS/wezterm"))
-    for path in standard_paths:
-        if path.is_file():
-            return str(path)
-    return None
-
-
-def _opt_int(value: Any) -> int | None:
-    return value if type(value) is int and value >= 0 else None
-
-
 def _require_nonneg_int(value: Any, name: str) -> int:
     if type(value) is not int or value < 0:
         raise TerminalControlError(f"invalid {name}: expected non-negative integer")
@@ -335,214 +155,6 @@ def _validate_timeout_s(value: Any) -> float:
     return out
 
 
-class WezTermCliBackend:
-    """Headless :class:`TerminalBackend` wrapping ``wezterm cli``."""
-
-    def __init__(
-        self,
-        *,
-        executable: str | None = None,
-        timeout_s: float = DEFAULT_COMMAND_TIMEOUT_S,
-        runner: SubprocessRunner = subprocess.run,
-    ) -> None:
-        self._executable = executable
-        self._timeout_s = max(0.5, float(timeout_s))
-        self._runner = runner
-
-    @property
-    def name(self) -> str:
-        return "wezterm"
-
-    def executable_path(self) -> str | None:
-        return discover_wezterm_binary(self._executable)
-
-    def is_available(self) -> bool:
-        return self.executable_path() is not None
-
-    def _run_cli(
-        self,
-        subargs: Sequence[str],
-        *,
-        no_auto_start: bool = True,
-        timeout_s: float | None = None,
-    ) -> str:
-        binary = self.executable_path()
-        if not binary:
-            raise TerminalControlError(
-                "wezterm CLI executable not found on PATH or standard install locations",
-                code="backend-unavailable",
-            )
-        effective_timeout = self._timeout_s if timeout_s is None else max(0.05, float(timeout_s))
-        prefix = [binary, "cli", "--no-auto-start"] if no_auto_start else [binary, "cli"]
-        argv = [*prefix, *subargs]
-        try:
-            proc = self._runner(
-                argv,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=effective_timeout,
-                **no_window_kwargs(),
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise TerminalControlError(
-                f"wezterm cli timed out after {effective_timeout:.1f}s",
-                code="timeout",
-            ) from exc
-        except OSError as exc:
-            raise TerminalControlError(
-                f"wezterm cli could not be launched: {exc}",
-                code="backend-unavailable",
-            ) from exc
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip()
-            snippet = detail[:400] if detail else f"exit code {proc.returncode}"
-            raise TerminalControlError(
-                f"wezterm cli failed: {snippet}",
-                code="command-failed",
-            )
-        return proc.stdout or ""
-
-    def list_panes(self, *, timeout_s: float | None = None) -> list[TerminalPane]:
-        raw_out = self._run_cli(["list", "--format", "json"], no_auto_start=True, timeout_s=timeout_s)
-        try:
-            parsed = json.loads(raw_out) if raw_out.strip() else []
-        except ValueError as exc:
-            raise TerminalControlError(
-                f"wezterm cli list returned invalid JSON: {exc}",
-                code="command-failed",
-            ) from exc
-        if not isinstance(parsed, list):
-            raise TerminalControlError(
-                "wezterm cli list returned a non-list payload",
-                code="command-failed",
-            )
-        panes: list[TerminalPane] = []
-        for item in parsed:
-            if not isinstance(item, dict):
-                continue
-            pane_id = _opt_int(item.get("pane_id"))
-            if pane_id is None:
-                continue
-            title = str(item.get("title") or "")
-            tab_title = str(item.get("tab_title") or "")
-            cwd = normalize_pane_cwd(str(item.get("cwd") or ""))
-            user_vars = item.get("user_vars") if isinstance(item.get("user_vars"), Mapping) else None
-            panes.append(
-                TerminalPane(
-                    pane_id=pane_id,
-                    tab_id=_opt_int(item.get("tab_id")),
-                    window_id=_opt_int(item.get("window_id")),
-                    title=title,
-                    tab_title=tab_title,
-                    cwd=cwd,
-                    is_active=bool(item.get("is_active", False)),
-                    workspace=str(item.get("workspace") or ""),
-                    worktree_id=infer_worktree_id(
-                        tab_title=tab_title, title=title, cwd=cwd, user_vars=user_vars,
-                    ),
-                    machine=infer_machine_tag(tab_title=tab_title, user_vars=user_vars),
-                )
-            )
-        panes.sort(key=lambda p: (p.window_id or 0, p.tab_id or 0, p.pane_id))
-        return panes
-
-    def open_pane(
-        self,
-        *,
-        argv: Sequence[str] | None = None,
-        cwd: str | None = None,
-        window_id: int | None = None,
-        new_window: bool = False,
-        workspace: str | None = None,
-        tab_title: str | None = None,
-        timeout_s: float | None = None,
-    ) -> dict[str, Any]:
-        budget = self._timeout_s if timeout_s is None else max(0.2, float(timeout_s))
-        deadline = time.monotonic() + budget
-        subargs: list[str] = ["spawn"]
-        if new_window:
-            subargs.append("--new-window")
-            if workspace:
-                subargs.extend(["--workspace", workspace])
-        elif window_id is not None:
-            subargs.extend(["--window-id", str(window_id)])
-        if cwd:
-            subargs.extend(["--cwd", cwd])
-        if argv:
-            subargs.append("--")
-            subargs.extend(argv)
-
-        raw_out = self._run_cli(
-            subargs,
-            no_auto_start=False,
-            timeout_s=max(0.1, deadline - time.monotonic()),
-        ).strip()
-        try:
-            pane_id = int(raw_out.splitlines()[-1].strip())
-        except (IndexError, ValueError) as exc:
-            raise TerminalControlError(
-                f"wezterm cli spawn did not return a pane id: {raw_out[:120]!r}",
-                code="command-failed",
-            ) from exc
-        if pane_id < 0:
-            raise TerminalControlError(
-                f"wezterm cli spawn returned negative pane id {pane_id}",
-                code="command-failed",
-            )
-
-        title_applied = False
-        title_error: str | None = None
-        if tab_title:
-            remaining = deadline - time.monotonic()
-            if remaining < _MIN_OPTIONAL_STAGE_BUDGET_S:
-                title_error = "operation budget exhausted after pane creation"
-            else:
-                try:
-                    self._run_cli(
-                        ["set-tab-title", "--pane-id", str(pane_id), "--", tab_title],
-                        no_auto_start=True,
-                        timeout_s=remaining,
-                    )
-                    title_applied = True
-                except TerminalControlError as exc:
-                    title_error = str(exc)
-
-        tab_id: int | None = None
-        resolved_window_id: int | None = window_id
-        remaining = deadline - time.monotonic()
-        if remaining >= _MIN_OPTIONAL_STAGE_BUDGET_S:
-            try:
-                for pane in self.list_panes(timeout_s=remaining):
-                    if pane.pane_id == pane_id:
-                        tab_id = pane.tab_id
-                        resolved_window_id = pane.window_id
-                        break
-            except TerminalControlError:
-                pass
-
-        result: dict[str, Any] = {
-            "pane_id": pane_id,
-            "tab_id": tab_id,
-            "window_id": resolved_window_id,
-            "title_applied": title_applied,
-        }
-        if title_error is not None:
-            result["title_error"] = title_error
-        return result
-
-    def focus_pane(self, pane_id: int) -> None:
-        self._run_cli(["activate-pane", "--pane-id", str(pane_id)], no_auto_start=True)
-
-    def close_pane(self, pane_id: int) -> None:
-        self._run_cli(["kill-pane", "--pane-id", str(pane_id)], no_auto_start=True)
-
-    def set_tab_title(self, pane_id: int, title: str) -> None:
-        self._run_cli(["set-tab-title", "--pane-id", str(pane_id), "--", title], no_auto_start=True)
-
-
 class _InflightOpen:
     def __init__(self) -> None:
         self.done = threading.Event()
@@ -558,13 +170,20 @@ class TerminalControlRuntime:
         backend: TerminalBackend | None = None,
         *,
         admitted: Callable[[], bool] | None = None,
+        state_path: Path | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self._backend: TerminalBackend = backend if backend is not None else WezTermCliBackend()
         self._admitted = admitted
         self._closed: str | None = "unready"
-        self._pane_worktrees: dict[int, str] = {}
-        self._open_receipts: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._state_store = TerminalControlStateStore(
+            state_path,
+            receipt_ttl_s=_OPEN_RECEIPT_TTL_S,
+            max_receipts=_MAX_OPEN_RECEIPTS,
+        )
+        panes, receipts = self._state_store.load()
+        self._pane_worktrees: dict[int, str] = panes
+        self._open_receipts: dict[str, dict[str, Any]] = receipts
         self._open_inflight: dict[str, _InflightOpen] = {}
 
     def set_backend(self, backend: TerminalBackend) -> None:
@@ -572,7 +191,12 @@ class TerminalControlRuntime:
             self._backend = backend
 
     def activate(self) -> None:
+        panes, receipts = self._state_store.load()
         with self._lock:
+            for pid, wt in panes.items():
+                self._pane_worktrees.setdefault(pid, wt)
+            for key, rec in receipts.items():
+                self._open_receipts.setdefault(key, rec)
             self._closed = None
 
     def close(self, reason: str = "draining") -> None:
@@ -581,6 +205,9 @@ class TerminalControlRuntime:
 
     def counts(self, server: ControlServer) -> dict[str, int]:
         return {ACTION: server.current_read_count(ACTION)}
+
+    def _persist_locked(self) -> None:
+        self._state_store.save(self._pane_worktrees, self._open_receipts)
 
     def _check_admitted(self) -> tuple[TerminalBackend, dict[str, Any] | None]:
         with self._lock:
@@ -594,12 +221,20 @@ class TerminalControlRuntime:
         return backend, None
 
     def _list_panes_with_associations(self, backend: TerminalBackend) -> list[TerminalPane]:
+        # Snapshot known associations BEFORE calling backend.list_panes() so a
+        # pane added concurrently by _handle_open() is never pruned as stale.
+        with self._lock:
+            before_snapshot = dict(self._pane_worktrees)
         panes = backend.list_panes()
         live_ids = {p.pane_id for p in panes}
         with self._lock:
-            stale = [pid for pid in self._pane_worktrees if pid not in live_ids]
-            for pid in stale:
-                self._pane_worktrees.pop(pid, None)
+            changed = False
+            for pid, wt in before_snapshot.items():
+                if pid not in live_ids and self._pane_worktrees.get(pid) == wt:
+                    self._pane_worktrees.pop(pid, None)
+                    changed = True
+            if changed:
+                self._persist_locked()
             associations = dict(self._pane_worktrees)
         enriched: list[TerminalPane] = []
         for pane in panes:
@@ -610,13 +245,73 @@ class TerminalControlRuntime:
                 enriched.append(pane)
         return enriched
 
-    def _prune_receipts_locked(self, now: float) -> None:
-        expired = [key for key, (ts, _) in self._open_receipts.items() if now - ts > _OPEN_RECEIPT_TTL_S]
+    def _prune_receipts_locked(self, now_wall: float) -> None:
+        expired = [
+            key for key, entry in self._open_receipts.items()
+            if now_wall - float(entry.get("ts") or 0.0) > _OPEN_RECEIPT_TTL_S
+        ]
         for key in expired:
             self._open_receipts.pop(key, None)
         while len(self._open_receipts) > _MAX_OPEN_RECEIPTS:
             oldest = next(iter(self._open_receipts))
             self._open_receipts.pop(oldest, None)
+
+    def _reconcile_unknown_open(
+        self,
+        backend: TerminalBackend,
+        operation_key: str,
+        entry: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Reconcile an unknown post-timeout open against live panes before allowing retry."""
+        raw_before = entry.get("before_pane_ids")
+        before_ids = {int(x) for x in raw_before if isinstance(x, int)} if isinstance(raw_before, list) else set()
+        expected_title = entry.get("tab_title")
+        expected_wt = entry.get("worktree_id")
+        try:
+            live_panes = backend.list_panes()
+        except TerminalControlError:
+            return error_envelope(
+                "outcome-unknown",
+                f"prior open for operation_key {operation_key!r} timed out and terminal state could not be reconciled",
+            )
+        new_panes = [p for p in live_panes if p.pane_id not in before_ids]
+        matched: list[TerminalPane] = []
+        for pane in new_panes:
+            if isinstance(expected_title, str) and expected_title and (
+                pane.tab_title == expected_title or pane.title == expected_title
+            ):
+                matched.append(pane)
+            elif isinstance(expected_wt, str) and expected_wt and pane.worktree_id == expected_wt:
+                matched.append(pane)
+        if len(matched) == 1:
+            adopted = matched[0]
+            resolved: dict[str, Any] = {
+                "ok": True,
+                "contract_version": CONTRACT_VERSION,
+                "backend": backend.name,
+                "pane_id": adopted.pane_id,
+                "tab_id": adopted.tab_id,
+                "window_id": adopted.window_id,
+                "title_applied": bool(expected_title and adopted.tab_title == expected_title),
+                "operation_key": operation_key,
+                "replayed": True,
+                "reconciled": True,
+                **({"worktree_id": expected_wt} if isinstance(expected_wt, str) else {}),
+            }
+            with self._lock:
+                if isinstance(expected_wt, str) and expected_wt:
+                    self._pane_worktrees[adopted.pane_id] = expected_wt
+                self._open_receipts[operation_key] = {
+                    "ts": time.time(),
+                    "status": "resolved",
+                    "result": dict(resolved),
+                }
+                self._persist_locked()
+            return resolved
+        return error_envelope(
+            "outcome-unknown",
+            f"prior open for operation_key {operation_key!r} timed out with ambiguous/unconfirmed terminal state; inspect terminal.list before retrying with a new key",
+        )
 
     def _resolve_target_pane_id(
         self,
@@ -689,19 +384,25 @@ class TerminalControlRuntime:
             tab_title = worktree_id
 
         inflight: _InflightOpen | None = None
+        unknown_entry: dict[str, Any] | None = None
         if operation_key is not None:
             wait_target: _InflightOpen | None = None
             with self._lock:
-                self._prune_receipts_locked(time.monotonic())
+                self._prune_receipts_locked(time.time())
                 cached = self._open_receipts.get(operation_key)
                 if cached is not None:
-                    return {**cached[1], "replayed": True}
-                existing = self._open_inflight.get(operation_key)
-                if existing is not None:
-                    wait_target = existing
+                    if cached.get("status") == "resolved" and isinstance(cached.get("result"), dict):
+                        return {**cached["result"], "replayed": True}
+                    unknown_entry = dict(cached)
                 else:
-                    inflight = _InflightOpen()
-                    self._open_inflight[operation_key] = inflight
+                    existing = self._open_inflight.get(operation_key)
+                    if existing is not None:
+                        wait_target = existing
+                    else:
+                        inflight = _InflightOpen()
+                        self._open_inflight[operation_key] = inflight
+            if unknown_entry is not None:
+                return self._reconcile_unknown_open(backend, operation_key, unknown_entry)
             if wait_target is not None:
                 wait_budget = timeout_s if timeout_s is not None else DEFAULT_COMMAND_TIMEOUT_S
                 if not wait_target.done.wait(timeout=wait_budget):
@@ -714,6 +415,13 @@ class TerminalControlRuntime:
                 if wait_target.result is not None:
                     return dict(wait_target.result)
                 raise TerminalControlError("concurrent open failed", code="command-failed")
+
+        before_pane_ids: list[int] | None = None
+        if operation_key is not None:
+            try:
+                before_pane_ids = [p.pane_id for p in backend.list_panes()]
+            except TerminalControlError:
+                before_pane_ids = None
 
         try:
             _, gate_err = self._check_admitted()
@@ -734,6 +442,7 @@ class TerminalControlRuntime:
             if worktree_id is not None and pane_id is not None:
                 with self._lock:
                     self._pane_worktrees[pane_id] = worktree_id
+                    self._persist_locked()
             result: dict[str, Any] = {
                 "ok": True,
                 "contract_version": CONTRACT_VERSION,
@@ -744,13 +453,31 @@ class TerminalControlRuntime:
             }
             if inflight is not None and operation_key is not None:
                 with self._lock:
-                    self._prune_receipts_locked(time.monotonic())
-                    self._open_receipts[operation_key] = (time.monotonic(), dict(result))
+                    self._prune_receipts_locked(time.time())
+                    self._open_receipts[operation_key] = {
+                        "ts": time.time(),
+                        "status": "resolved",
+                        "result": dict(result),
+                    }
+                    self._persist_locked()
                 inflight.result = result
                 inflight.ok = True
             return result
         except TerminalControlError as exc:
             err = error_envelope(exc.code, str(exc))
+            if exc.code == "timeout" and operation_key is not None:
+                # WezTerm may have created the pane before timing out; record unknown outcome
+                # so retries reconcile live panes rather than blindly spawning a duplicate.
+                with self._lock:
+                    self._prune_receipts_locked(time.time())
+                    self._open_receipts[operation_key] = {
+                        "ts": time.time(),
+                        "status": "unknown",
+                        "before_pane_ids": before_pane_ids,
+                        "worktree_id": worktree_id,
+                        "tab_title": tab_title,
+                    }
+                    self._persist_locked()
             if inflight is not None:
                 inflight.result = err
             return err
@@ -848,7 +575,8 @@ class TerminalControlRuntime:
                     return recheck_err
                 backend.close_pane(pane_id)
                 with self._lock:
-                    self._pane_worktrees.pop(pane_id, None)
+                    if self._pane_worktrees.pop(pane_id, None) is not None:
+                        self._persist_locked()
                 return {
                     "ok": True,
                     "contract_version": CONTRACT_VERSION,
@@ -879,6 +607,51 @@ class TerminalControlRuntime:
             return error_envelope(exc.code, str(exc))
 
 
+def _loopback_rpc(
+    host: str,
+    port: int,
+    token: str,
+    action: str,
+    payload: dict[str, Any],
+    *,
+    deadline: float,
+) -> dict[str, Any]:
+    request_bytes = encode_frame({
+        "version": 1,
+        "token": token,
+        "action": action,
+        "payload": payload,
+    })
+    remaining = max(0.1, deadline - time.monotonic())
+    with socket.create_connection((host, port), timeout=min(remaining, 1.0)) as sock:
+        sock.settimeout(max(0.1, deadline - time.monotonic()))
+        sock.sendall(request_bytes)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("status-monitor response timed out")
+            sock.settimeout(rem)
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > FRAME_BYTES:
+                raise ValueError("status-monitor response exceeded frame bound")
+            chunks.append(chunk)
+            if b"\n" in chunk:
+                break
+    raw = b"".join(chunks).partition(b"\n")[0]
+    if not raw.strip():
+        raise ValueError("empty response from status-monitor")
+    decoded = json.loads(raw.decode("utf-8"))
+    result = decoded.get("result") if isinstance(decoded, dict) else None
+    if not isinstance(result, dict):
+        raise ValueError("status-monitor response missing result object")
+    return result
+
+
 def call_terminal_control(
     payload: dict[str, Any],
     *,
@@ -901,53 +674,46 @@ def call_terminal_control(
         return error_envelope("monitor-unavailable", "resident status-monitor token is unavailable")
 
     effective_timeout = max(0.5, float(timeout))
+    deadline = time.monotonic() + effective_timeout
+    try:
+        health = _loopback_rpc(
+            endpoint.client_host,
+            endpoint.port,
+            token,
+            "health",
+            {},
+            deadline=min(deadline, time.monotonic() + 1.5),
+        )
+    except TimeoutError:
+        return error_envelope("timeout", "status-monitor health check timed out")
+    except (OSError, ValueError) as exc:
+        return error_envelope("monitor-unavailable", f"status-monitor health check failed: {exc}")
+
+    caps = health.get("capabilities")
+    if not isinstance(caps, list) or CAPABILITY not in caps:
+        return error_envelope(
+            "capability-unavailable",
+            "resident status-monitor does not support terminal-control-v1; restart or update status-monitor (or pass --direct for local backend access)",
+        )
+
     wire_payload: dict[str, Any] = {"contract_version": CONTRACT_VERSION, **payload}
     if wire_payload.get("op") == "open" and "timeout_s" not in wire_payload:
-        wire_payload["timeout_s"] = round(max(0.2, min(effective_timeout * 0.85, effective_timeout - 0.2)), 3)
+        remaining = max(0.2, deadline - time.monotonic())
+        budget = min(60.0, max(0.2, min(remaining * 0.85, remaining - 0.2)))
+        wire_payload["timeout_s"] = round(budget, 3)
 
-    deadline = time.monotonic() + effective_timeout
-    request_bytes = encode_frame({
-        "version": 1,
-        "token": token,
-        "action": ACTION,
-        "payload": wire_payload,
-    })
     try:
-        with socket.create_connection(
-            (endpoint.client_host, endpoint.port),
-            timeout=min(timeout, 1.0),
-        ) as sock:
-            sock.settimeout(max(0.1, deadline - time.monotonic()))
-            sock.sendall(request_bytes)
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return error_envelope("timeout", "status-monitor terminal-control response timed out")
-                sock.settimeout(remaining)
-                chunk = sock.recv(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > FRAME_BYTES:
-                    return error_envelope("invalid-response", "terminal-control response exceeded frame bound")
-                chunks.append(chunk)
-                if b"\n" in chunk:
-                    break
+        return _loopback_rpc(
+            endpoint.client_host,
+            endpoint.port,
+            token,
+            ACTION,
+            wire_payload,
+            deadline=deadline,
+        )
     except TimeoutError:
         return error_envelope("timeout", "status-monitor terminal-control request timed out")
+    except ValueError as exc:
+        return error_envelope("invalid-response", f"invalid status-monitor response: {exc}")
     except OSError as exc:
         return error_envelope("monitor-unavailable", f"status-monitor connection failed: {exc}")
-
-    raw = b"".join(chunks).partition(b"\n")[0]
-    if not raw.strip():
-        return error_envelope("invalid-response", "empty response from status-monitor")
-    try:
-        decoded = json.loads(raw.decode("utf-8"))
-    except (UnicodeError, ValueError) as exc:
-        return error_envelope("invalid-response", f"invalid JSON from status-monitor: {exc}")
-    result = decoded.get("result") if isinstance(decoded, dict) else None
-    if not isinstance(result, dict):
-        return error_envelope("invalid-response", "status-monitor response missing result object")
-    return result

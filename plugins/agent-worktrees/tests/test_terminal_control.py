@@ -549,3 +549,178 @@ def test_review_regressions_election_empty_args_association_coalescing_and_budge
     assert "budget" in str(opened_budget.get("title_error") or "")
     assert len(stage_calls) == 1
 
+
+def test_review_round2_persistence_concurrency_timeout_reconcile_legacy_and_main_routing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from agent_worktrees import __main__ as main_mod, invocation_project, project_routing
+
+    # 1. Cross-generation persistence of pane associations and operation_key receipts
+    state_file = tmp_path / "terminal-control-state.json"
+    shared_backend = _FakeTerminalBackend()
+    rt1 = terminal_control.TerminalControlRuntime(backend=shared_backend, state_path=state_file)
+    rt1.activate()
+    opened = rt1.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["echo", "hi"],
+        "tab_title": "shell",
+        "cwd": "/tmp",
+        "worktree_id": "persist-wt-77aa",
+        "operation_key": "persist-key-1",
+    })
+    assert opened["ok"] is True
+    created_pane_id = opened["pane_id"]
+
+    # Fresh replacement runtime loads persisted associations + operation receipt
+    rt2 = terminal_control.TerminalControlRuntime(backend=shared_backend, state_path=state_file)
+    rt2.activate()
+    listed = rt2.handle({"contract_version": 1, "op": "list", "worktree_id": "persist-wt-77aa"})
+    assert [p["pane_id"] for p in listed["panes"]] == [created_pane_id]
+    replayed = rt2.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["echo", "hi"],
+        "operation_key": "persist-key-1",
+    })
+    assert replayed["pane_id"] == created_pane_id
+    assert replayed["replayed"] is True
+    assert len(shared_backend.opened) == 1
+
+    # 2. Concurrent list snapshotting before open does NOT prune the newly recorded association
+    list_entered = threading.Event()
+    list_release = threading.Event()
+
+    class _SlowListBackend(_FakeTerminalBackend):
+        def list_panes(self) -> list[terminal_control.TerminalPane]:
+            snap = list(self.panes)
+            if not list_entered.is_set():
+                list_entered.set()
+                list_release.wait(timeout=2.0)
+            return snap
+
+    conc_backend = _SlowListBackend()
+    conc_rt = terminal_control.TerminalControlRuntime(backend=conc_backend)
+    conc_rt.activate()
+    list_thread = threading.Thread(target=lambda: conc_rt.handle({"contract_version": 1, "op": "list"}))
+    list_thread.start()
+    assert list_entered.wait(timeout=2.0)
+    open_during_list = conc_rt.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["echo"],
+        "tab_title": "shell",
+        "worktree_id": "race-wt-55cc",
+    })
+    list_release.set()
+    list_thread.join(timeout=2.0)
+    after_list = conc_rt.handle({"contract_version": 1, "op": "list", "worktree_id": "race-wt-55cc"})
+    assert [p["pane_id"] for p in after_list["panes"]] == [open_during_list["pane_id"]]
+
+    # 3. Post-timeout spawn reconciliation adopts created pane without spawning a duplicate
+    class _TimeoutAfterCreateBackend(_FakeTerminalBackend):
+        def open_pane(self, **kwargs: Any) -> dict[str, Any]:
+            super().open_pane(**kwargs)
+            raise terminal_control.TerminalControlError("timed out after spawn", code="timeout")
+
+    to_backend = _TimeoutAfterCreateBackend()
+    to_rt = terminal_control.TerminalControlRuntime(backend=to_backend)
+    to_rt.activate()
+    first = to_rt.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["echo"],
+        "tab_title": "unique-timeout-title",
+        "worktree_id": "timeout-wt-88dd",
+        "operation_key": "to-key-1",
+    })
+    assert first["ok"] is False
+    assert first["error"]["code"] == "timeout"
+    assert len(to_backend.opened) == 1
+    retry = to_rt.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["echo"],
+        "tab_title": "unique-timeout-title",
+        "worktree_id": "timeout-wt-88dd",
+        "operation_key": "to-key-1",
+    })
+    assert retry["ok"] is True
+    assert retry["reconciled"] is True
+    assert retry["replayed"] is True
+    assert len(to_backend.opened) == 1
+
+    # 4. --direct + --operation-key fails closed
+    emitted: list[str] = []
+    monkeypatch.setattr(output, "write_real_stdout", emitted.append)
+    rc_bad = terminal_control_cli.run_terminal_control([
+        "--direct", "--json", "open", "--operation-key", "k1", "--", "echo",
+    ])
+    assert rc_bad == 2
+    assert json.loads(emitted.pop())["error"]["code"] == "invalid-request"
+
+    # 5. Legacy monitor without terminal-control-v1 returns capability-unavailable,
+    #    and timeout=120.0 caps server timeout_s <= 60.0
+    token = "tok-cap-check"
+    (tmp_path / "status-monitor-control.token").write_text(token, encoding="utf-8")
+    seen_payloads: list[dict[str, Any]] = []
+    legacy_caps = {"caps": ["worktrees-read-v1"]}
+
+    def dispatch(action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if action == "health":
+            return {"capabilities": list(legacy_caps["caps"])}
+        seen_payloads.append(dict(payload))
+        return {"ok": True, "contract_version": 1, "pane_id": 1}
+
+    server = status_monitor_cutover.ControlServer(dispatch, token=token)
+    server.start()
+    try:
+        from zdd import routing
+
+        routing.publish_active(
+            tmp_path / "status-monitor-routing",
+            bind="127.0.0.1",
+            port=server.port,
+            pid=os.getpid(),
+            version=None,
+            demote_existing=True,
+        )
+        legacy_res = terminal_control.call_terminal_control({"op": "list"}, runtime_home=tmp_path)
+        assert legacy_res["ok"] is False
+        assert legacy_res["error"]["code"] == "capability-unavailable"
+
+        legacy_caps["caps"].append("terminal-control-v1")
+        ok_res = terminal_control.call_terminal_control(
+            {"op": "open", "argv": ["echo"]},
+            runtime_home=tmp_path,
+            timeout=120.0,
+        )
+        assert ok_res["ok"] is True
+        assert seen_payloads[-1]["timeout_s"] <= 60.0
+    finally:
+        server.close()
+
+    # 6. Outer main() routes terminal without a project and preserves -p after --
+    assert "terminal" in project_routing._NO_PROJECT_COMMANDS
+    extracted, proj = invocation_project._extract_project_flag(
+        ["terminal", "open", "--", "ssh", "-p", "2222", "host"]
+    )
+    assert proj is None
+    assert extracted == ["terminal", "open", "--", "ssh", "-p", "2222", "host"]
+
+    captured_calls: list[dict[str, Any]] = []
+
+    def _capture_call(payload: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        captured_calls.append(payload)
+        return {"ok": True, "pane_id": 9, "tab_id": 1, "window_id": 0}
+
+    monkeypatch.setattr(terminal_control, "call_terminal_control", _capture_call)
+    monkeypatch.setattr(main_mod, "_safe_cwd", lambda: tmp_path)
+    monkeypatch.setattr(main_mod, "_resolve_active_project", lambda _override: (None, None))
+    rc_main = main_mod.main(["terminal", "--json", "open", "--", "ssh", "-p", "2222", "host"])
+    assert rc_main == 0
+    assert captured_calls[-1]["argv"] == ["ssh", "-p", "2222", "host"]
+
+
