@@ -54,8 +54,16 @@ def _health_line(
 
 
 def origin_env_id_for_source(source: Any, *, machine_ssh_kind: str) -> str | None:
-    """Map a remote machine-SSH Picker source to its canonical ``<machine>:<env>`` mirror key."""
+    """Map a remote machine-SSH Picker source to its canonical ``<machine>:<env>`` mirror key.
+
+    PowerShell SSH sources request ``--include-other-platforms`` (so a Windows
+    source also surfaces that machine's WSL worktrees), which the current mirror
+    subscription does not carry; return ``None`` for those all-platform sources
+    so they retain direct SSH without hiding WSL worktrees.
+    """
     if getattr(source, "local", False) or getattr(source, "source_kind", "") != machine_ssh_kind:
+        return None
+    if str(getattr(source, "shell", "") or "").strip().lower() == "pwsh":
         return None
     env_name = _ENV_NAME_BY_LABEL.get(str(getattr(source, "env", "")))
     machine = str(getattr(source, "machine", "") or "").strip().lower()

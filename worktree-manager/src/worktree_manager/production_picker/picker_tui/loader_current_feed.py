@@ -261,7 +261,7 @@ class CurrentFeedMixin:
                             source, gen, rows, availability=availability
                         ),
                     )
-                except FeedUnavailable:
+                except (FeedUnavailable, OSError, ValueError):
                     result = None
                 if result is not None:
                     return result

@@ -245,3 +245,57 @@ def test_loader_falls_back_to_direct_ssh_when_peer_unsubscribed(
     with pytest.raises(FeedUnavailable, match="fallback-ssh-invoked"):
         loader._feed_once(source, 1)
     assert loader.spawned_ssh is True
+
+
+def test_loader_retains_direct_ssh_for_pwsh_all_platform_windows_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source_cls: Any = data_ssh.Source
+    win_source = source_cls(
+        "win-box",
+        "Win",
+        ["ssh", "win-box", "agent-worktrees list"],
+        local=False,
+        alias="win-box",
+        shell="pwsh",
+    )
+    assert (
+        fleet_mirror_transport.origin_env_id_for_source(
+            win_source, machine_ssh_kind=data_ssh.SOURCE_KIND_MACHINE_SSH
+        )
+        is None
+    )
+    loader = _DummyLoader(win_source)
+    monkeypatch.setattr(data_ssh, "_project", lambda: "demo")
+    monkeypatch.setattr(resident_picker, "root_for", lambda _proj: tmp_path)
+    mirror_called = False
+
+    def _should_not_call(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal mirror_called
+        mirror_called = True
+        return iter(())
+
+    monkeypatch.setattr(fleet_mirror_transport, "fleet_mirror_frames", _should_not_call)
+    with pytest.raises(FeedUnavailable, match="fallback-ssh-invoked"):
+        loader._feed_once(win_source, 1)
+    assert mirror_called is False
+    assert loader.spawned_ssh is True
+
+
+@pytest.mark.parametrize("exc", [OSError("missing token"), ValueError("oversized frame")])
+def test_loader_falls_back_to_direct_ssh_on_mirror_io_or_framing_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    source = _remote_source()
+    loader = _DummyLoader(source)
+    monkeypatch.setattr(data_ssh, "_project", lambda: "demo")
+    monkeypatch.setattr(resident_picker, "root_for", lambda _proj: tmp_path)
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise exc
+
+    monkeypatch.setattr(fleet_mirror_transport, "fleet_mirror_frames", _boom)
+    with pytest.raises(FeedUnavailable, match="fallback-ssh-invoked"):
+        loader._feed_once(source, 1)
+    assert loader.spawned_ssh is True
+
