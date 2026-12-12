@@ -4452,3 +4452,88 @@ def test_round30_clear_submitted_parked_preserves_updated_at_and_pre_launch_resp
     s2.close()
 
 
+def test_explicit_core_v2_runs_on_retired_pool_cohort_db_while_protecting_active_allocators(
+    tmp_path: Path,
+) -> None:
+    """Explicit AGENT_DISPATCH_CORE_V2=1 without V1 pool env flags admits ordinary tasks on retired cohort DBs."""
+    import argparse
+    import sqlite3
+
+    repo = "forge.example/org/app"
+    db = tmp_path / "retired-cohort.db"
+    q = TaskQueue(db)
+    s = TaskStoreV2(db)
+    with q._connect() as conn:
+        conn.execute("UPDATE pool_catalog_clock SET cohort_revision = 5 WHERE singleton = 1")
+        conn.commit()
+    args = argparse.Namespace(
+        label=["pr-review"],
+        supervisor_id="declared:id:reviewers",
+        headless_agent="pr-reviewer",
+        max_concurrent=1,
+        once=True,
+    )
+    # Default-on (unset AGENT_DISPATCH_CORE_V2) stays off historical cohort DBs.
+    assert can_run_local_headless_lane_v2(args, environ={}, repo=repo, db_path=db) is False
+    # Explicit V2 STILL refuses when V1 pool publication or allocation is configured in env.
+    assert (
+        can_run_local_headless_lane_v2(
+            args,
+            environ={"AGENT_DISPATCH_CORE_V2": "1", "AGENT_DISPATCH_POOL_PUBLICATION": "1"},
+            repo=repo,
+            db_path=db,
+        )
+        is False
+    )
+    assert (
+        can_run_local_headless_lane_v2(
+            args,
+            environ={
+                "AGENT_DISPATCH_CORE_V2": "1",
+                "AGENT_DISPATCH_POOL_ALLOCATION": '{"registration_id":"declared:id:reviewers","machine":"h","env":"default"}',
+            },
+            repo=repo,
+            db_path=db,
+        )
+        is False
+    )
+    # Explicit V2 with V1 pool env retired IS eligible!
+    assert (
+        can_run_local_headless_lane_v2(
+            args,
+            environ={"AGENT_DISPATCH_CORE_V2": "1"},
+            repo=repo,
+            db_path=db,
+        )
+        is True
+    )
+    # Claiming with allow_retired_cohort=True admits ordinary queued work while STILL
+    # rejecting tasks that have a retained task_pool_assignments row!
+    assigned = q.create("Pool assigned", repo=repo, prompt="assigned", labels=["pr-review"], now=10.0)
+    assert isinstance(assigned, Task)
+    with sqlite3.connect(str(db)) as conn:
+        conn.execute(
+            "INSERT INTO task_pool_assignments "
+            "(task_id, registration_id, machine, env, reservation_key, task_generation, catalog_revision, assignment_released) "
+            "VALUES (?, 'declared:id:reviewers', 'h', 'default', 'res-1', 1, 5, 0)",
+            (assigned.id,),
+        )
+    fresh = q.create("Fresh review", repo=repo, prompt="fresh", labels=["pr-review"], now=11.0)
+    assert isinstance(fresh, Task)
+    # Default claim_next still rejects both under cohort_revision=5.
+    assert s.claim_next("sup", repo=repo, labels=["pr-review"], now=12.0) is None
+    # With allow_retired_cohort=True, fresh is claimed while pool-assigned stays queued!
+    b = _FakeBridge()
+    w = _FakeWorkspaces()
+    sup = SupervisorV2(
+        store=s, bridge=b, workspaces=w, supervisor_id="sup",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+        allow_retired_cohort=True,
+    )
+    assert sup.run_cycle(now=13.0).dispatched == [fresh.id]
+    assert s.claim_next("sup", repo=repo, labels=["pr-review"], allow_retired_cohort=True, now=14.0) is None
+    assigned_after = q.get(assigned.id)
+    assert assigned_after is not None and assigned_after.status == "queued"
+    s.close()
+
+

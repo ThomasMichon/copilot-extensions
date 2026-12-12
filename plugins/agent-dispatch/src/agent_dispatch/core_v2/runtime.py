@@ -61,6 +61,7 @@ def create_supervisor_v2(
     only_v2_managed: bool = False,
     heartbeat: bool = True,
     reconcile_any_target: bool = False,
+    allow_retired_cohort: bool = False,
     active_slots_fn: Callable[[], int] | None = None,
     execution_project_resolver: Callable[[str | None, str | None], str | None] | None = None,
     bridge: KeyedBridgeClient | None = None,
@@ -124,6 +125,7 @@ def create_supervisor_v2(
         only_v2_managed=only_v2_managed,
         heartbeat=heartbeat,
         reconcile_any_target=reconcile_any_target,
+        allow_retired_cohort=allow_retired_cohort,
         active_slots_fn=active_slots_fn,
         execution_project_resolver=eff_project_resolver,
     )
