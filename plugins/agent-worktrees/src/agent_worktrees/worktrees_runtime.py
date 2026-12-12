@@ -35,14 +35,9 @@ from .worktrees_runtime_contract import (
     affected_projects,
     age_changed_pending,
     epoch_changed,
-    enter_native_compute_epochs,
-    exit_native_compute_epochs,
     freshness_bound_for,
     label_passive_freshness,
-    native_write_parents_scope,
     native_write_project,
-    resolve_native_compute_parents,
-    resolve_note_changed_parents,
     owner_generation,
     request_selection,
     set_claim_dependencies,
@@ -372,33 +367,37 @@ class WorktreesRuntime:
 
     def native_compute(self, kind: str, payload: _Document) -> _Document:
         project = self._native_write_project(payload)
-        parent_targets = resolve_native_compute_parents(payload, project, self.incremental)
-        touched: list[tuple[str, bool]] | None = None
+        affected: set[str] | None = None
         with self._lock:
             if project is not None:
-                touched = enter_native_compute_epochs(
-                    project, self._affected_projects_locked(project), parent_targets,
-                    self._project_epochs, self._project_untargeted_epochs, self._project_writers,
-                )
+                affected = self._affected_projects_locked(project)
+                for name in affected:
+                    next_ep = self._project_epochs.get(name, 0) + 1
+                    self._project_epochs[name] = next_ep
+                    if name != project:
+                        self._project_untargeted_epochs[name] = next_ep
+                    self._project_writers[name] = self._project_writers.get(name, 0) + 1
             else:
-                self._publication_epoch += 1; self._publication_writers += 1
-        succeeded = False
+                self._publication_epoch += 1
+                self._publication_writers += 1
         try:
-            with native_write_parents_scope(project, payload, self.incremental, parent_targets):
-                result = self.native_observations.compute(kind, payload)
-            succeeded = True
-            return result
+            return self.native_observations.compute(kind, payload)
         finally:
             with self._lock:
-                if touched is not None and project is not None:
-                    exit_native_compute_epochs(
-                        project, touched, parent_targets, self._project_epochs, self._project_untargeted_epochs,
-                        self._project_writers, succeeded=succeeded, changed_all=self._changed_all,
-                        changed_paths=self._changed_paths, changed_projects=self._changed_projects,
-                        targeted_projects=self._targeted_projects, path_limit=_CHANGED_PATH_LIMIT,
-                    )
+                if affected is not None:
+                    for name in affected:
+                        next_ep = self._project_epochs.get(name, 0) + 1
+                        self._project_epochs[name] = next_ep
+                        if name != project:
+                            self._project_untargeted_epochs[name] = next_ep
+                        remaining = self._project_writers.get(name, 1) - 1
+                        if remaining <= 0:
+                            self._project_writers.pop(name, None)
+                        else:
+                            self._project_writers[name] = remaining
                 else:
-                    self._publication_epoch += 1; self._publication_writers -= 1
+                    self._publication_epoch += 1
+                    self._publication_writers -= 1
 
     def observation_counts(self, server: ControlServer) -> dict[str, int]:
         from .owner_observation_transport import FEED_ACTION, HISTORY_ACTION, READ_ACTION
@@ -888,7 +887,11 @@ class WorktreesRuntime:
         """
         key = None if path is None else str(path)
         resolved_project = self._resolve_project(key)
-        parent_targets = resolve_note_changed_parents(self.incremental, resolved_project, key)
+        from . import worktrees_sweep_tiers
+
+        parent_targets = worktrees_sweep_tiers.claiming_parent_paths_for_target(
+            self.incremental, resolved_project, key,
+        ) if key is not None and resolved_project is not None else {}
         with self._lock:
             if not self._admitting:
                 return

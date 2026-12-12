@@ -738,8 +738,6 @@ def claiming_parent_paths_for_target(
     incremental: IncrementalPublicationState,
     target_project: str | None,
     target_path: str | None,
-    *,
-    target_worktree_id: str | None = None,
 ) -> dict[str, tuple[str, ...]]:
     """Map each provably-covered published ancestor project to its exact claiming worktree paths.
 
@@ -750,39 +748,24 @@ def claiming_parent_paths_for_target(
     project, or whose claiming ancestor lacks a recorded workspace path, is
     omitted so callers fall back safely to untargeted project invalidation.
     """
-    if not target_project or (not target_path and not target_worktree_id):
+    if not target_project or not target_path:
         return {}
-    from . import config as cfg
 
     snapshots, reverse_edges, deps_by_proj, target_indexes = _cached_reverse_claim_index(incremental)
     target_snap = snapshots.get(target_project)
     if target_snap is None:
         return {}
 
-    target_wid: str | None = (
-        target_worktree_id if isinstance(target_worktree_id, str) and target_worktree_id else None
-    )
-    if target_wid is None and target_path:
-        norm_target = _norm_path(target_path)
-        exact_ws, ws_prefixes, yaml_to_wid = target_indexes[target_project]
-        target_wid = exact_ws.get(norm_target) or yaml_to_wid.get(norm_target)
-        if target_wid is None:
-            sep = os.sep
-            for ws_norm, wid in ws_prefixes:
-                if norm_target.startswith(ws_norm + sep):
-                    target_wid = wid
-                    break
-        if target_wid is None and norm_target.endswith(".yaml"):
-            try:
-                tracking_norm = _norm_path(cfg.tracking_dir(target_project))
-            except Exception:
-                tracking_norm = ""
-            if tracking_norm and norm_target.startswith(tracking_norm + os.sep):
-                stem = Path(target_path).stem
-                if stem and "/" not in stem and "\\" not in stem:
-                    target_wid = stem
+    norm_target = _norm_path(target_path)
+    exact_ws, ws_prefixes, yaml_to_wid = target_indexes[target_project]
+    target_wid = exact_ws.get(norm_target) or yaml_to_wid.get(norm_target)
     if target_wid is None:
-        # Unknown/relocated/symlink-aliased path: preserve safe untargeted parent invalidation.
+        sep = os.sep
+        for ws_norm, wid in ws_prefixes:
+            if norm_target.startswith(ws_norm + sep):
+                target_wid = wid
+                break
+    if target_wid is None:
         return {}
 
     ancestors_by_proj: dict[str, set[str]] = {}
