@@ -4117,3 +4117,44 @@ def test_round26_external_resume_clears_stale_submitted_parked_at_and_reparks(tm
     s1.close()
 
 
+def test_round27_v2_rejects_ci_repair_and_pool_assigned_tasks(tmp_path: Path) -> None:
+    """Catch-all V2 lanes must reject source='ci-repair' (even with requires=[]) and pool-assigned tasks."""
+    import sqlite3
+
+    repo = "forge.example/org/app"
+    db = tmp_path / "r27-ci-repair.db"
+    q = TaskQueue(db)
+    s = TaskStoreV2(db)
+    b = _FakeBridge()
+    w = _FakeWorkspaces()
+    # Default-on catch-all lane (no label filter) must NOT steal ci-repair or pool-assigned tasks.
+    sup = SupervisorV2(
+        store=s, bridge=b, workspaces=w, supervisor_id="lane:catchall",
+        repo=repo, target="worker", max_concurrent=4,
+    )
+    ci_task = q.create(
+        "CI repair task", repo=repo, prompt="fix ci", source="ci-repair", requires=[], now=10.0
+    )
+    assert isinstance(ci_task, Task)
+    pool_task = q.create("Pool-assigned task", repo=repo, prompt="pool work", now=11.0)
+    assert isinstance(pool_task, Task)
+    with sqlite3.connect(str(db)) as conn:
+        conn.execute(
+            "INSERT INTO task_pool_assignments "
+            "(task_id, registration_id, machine, env, reservation_key, task_generation, catalog_revision, assignment_released) "
+            "VALUES (?, 'pool:reg-1', 'host-a', 'linux', 'res-1', 1, 1, 0)",
+            (pool_task.id,),
+        )
+    normal_task = q.create("Ordinary task", repo=repo, prompt="normal work", now=12.0)
+    assert isinstance(normal_task, Task)
+
+    rep = sup.run_cycle(now=15.0)
+    assert rep.dispatched == [normal_task.id]
+    assert s.claim_next("lane:catchall", repo=repo, now=16.0) is None
+    ci_after = q.get(ci_task.id)
+    pool_after = q.get(pool_task.id)
+    assert ci_after is not None and ci_after.status == "queued"
+    assert pool_after is not None and pool_after.status == "queued"
+    s.close()
+
+

@@ -268,8 +268,19 @@ def task_row_claim_rejected(
                 return True
     task_id = str(row["id"])
     source = str(row["source"]) if "source" in keys and row["source"] is not None else None
+    if source == "ci-repair":
+        return True
+    if (
+        has_table(conn, "task_pool_assignments")
+        and conn.execute(
+            "SELECT 1 FROM task_pool_assignments WHERE task_id = ? LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        is not None
+    ):
+        return True
     is_cohort_active = _cohort_revision_active_conn(conn) if cohort_active is None else cohort_active
-    if is_cohort_active and source != "ci-repair":
+    if is_cohort_active:
         has_v2_att = (
             conn.execute(
                 "SELECT 1 FROM task_attachments "
