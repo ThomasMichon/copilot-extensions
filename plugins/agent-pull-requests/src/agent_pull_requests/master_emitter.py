@@ -12,16 +12,21 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
-from agent_procutil import no_window_kwargs
-
+from .master_emitter_steer import (
+    DispatchRunner as DispatchRunner,
+)
+from .master_emitter_steer import (
+    build_retained_steer_request as build_retained_steer_request,
+)
+from .master_emitter_steer import (
+    steer_retained_tasks as steer_retained_tasks,
+)
 from .master_federation import MAX_RESPONSE_BYTES, MasterUnavailableError
 from .repository_contract import RepositoryIdentity
 
@@ -231,131 +236,29 @@ def build_task_spec(
     }
 
 
-def build_retained_steer_request(
-    task_spec: dict[str, Any],
-    existing_task: dict[str, Any],
-) -> dict[str, Any] | None:
-    """Build an idempotent owner-scoped steer/update request for a retained/suspended task.
+@dataclass(frozen=True)
+class ReviewerTaskBatch:
+    tasks: list[dict[str, Any]]
+    unavailable_count: int
+    oldest_inventory: int
+    earliest_expiry: int | None
+    max_age_seconds: int
 
-    Dispatch's command emitter calls `create` only; a dedup collision returns an
-    existing live or suspended task unchanged. Callers handling `new_verdict`
-    updates use this helper to compare candidate head/base against the retained
-    task's payload and produce a hold-checked `expected_revision` steer update
-    only when the candidate actually changed and the task is not held.
-    """
-    if existing_task.get("hold_reason") is not None:
-        return None
-    revision = existing_task.get("steering_revision")
-    if not isinstance(revision, str) or not revision.strip():
-        return None
-    new_payload = json.loads(str(task_spec.get("payload_inline") or "{}"))
-    old_raw = existing_task.get("payload_inline")
-    old_payload = json.loads(old_raw) if isinstance(old_raw, str) and old_raw else {}
-    if new_payload.get("candidate") == old_payload.get("candidate"):
-        return None
-    return {
-        "task_id": existing_task["id"],
-        "expected_revision": revision,
-        "expected_status": existing_task.get("status"),
-        "idempotency_key": "pr-steer:" + _digest(
-            {
-                "task_id": existing_task["id"],
-                "candidate": new_payload.get("candidate"),
-            }
-        ),
-        "payload_inline": task_spec["payload_inline"],
-        "wake": existing_task.get("status") == "suspended",
-        "reason": new_payload.get("reason") or "author_update",
-        "candidate": new_payload.get("candidate"),
-    }
+    def assert_fresh(self, *, clock: Callable[[], float] = time.time) -> None:
+        now = int(clock())
+        if not 0 <= now - self.oldest_inventory <= self.max_age_seconds or (
+            self.earliest_expiry is not None and now >= self.earliest_expiry
+        ):
+            raise MasterUnavailableError("feed_expired_before_publication")
 
 
-DispatchRunner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
-
-
-def _run_dispatch(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603 - explicit validated absolute argv
-        argv,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        timeout=timeout,
-        **no_window_kwargs(),
-    )
-
-
-def steer_retained_tasks(
-    tasks: list[dict[str, Any]],
-    *,
-    dispatch_command: Path,
-    timeout_seconds: float = 15.0,
-    runner: DispatchRunner | None = None,
-) -> int:
-    """Atomically steer and wake suspended retained reviewer tasks whose candidate updated."""
-    if not dispatch_command.is_absolute():
-        raise MasterUnavailableError("invalid_dispatch_command")
-    invoke = runner if runner is not None else _run_dispatch
-    steered = 0
-    for task in tasks:
-        dedup_key = str(task.get("dedup_key") or "")
-        lane_repo = str(task.get("repo") or "")
-        if not dedup_key or not lane_repo:
-            continue
-        lookup_proc = invoke(
-            [str(dispatch_command), "lookup", "--dedup-key", dedup_key, "--repo", lane_repo],
-            timeout_seconds,
-        )
-        if lookup_proc.returncode != 0 or not lookup_proc.stdout.strip():
-            continue
-        try:
-            existing = json.loads(lookup_proc.stdout)
-        except ValueError:
-            continue
-        if not isinstance(existing, dict) or existing.get("status") != "suspended":
-            continue
-        steer = build_retained_steer_request(task, existing)
-        if steer is None:
-            continue
-        cand = steer["candidate"] if isinstance(steer.get("candidate"), dict) else {}
-        head = str(cand.get("head") or "")
-        base = str(cand.get("base") or "")
-        submit_argv = [
-            str(dispatch_command),
-            "steer",
-            "submit",
-            str(steer["task_id"]),
-            "--expected-status",
-            "suspended",
-            "--expected-revision",
-            str(steer["expected_revision"]),
-            "--idempotency-key",
-            str(steer["idempotency_key"]),
-            "--field",
-            f"candidate_head={head}",
-            "--field",
-            f"candidate_base={base}",
-            "--field",
-            f"payload_inline={steer['payload_inline']}",
-            "--message",
-            f"Updated PR candidate for re-review ({head[:12]})",
-        ]
-        submit_proc = invoke(submit_argv, timeout_seconds)
-        if submit_proc.returncode != 0:
-            raise MasterUnavailableError("retained_reviewer_steer_failed")
-        steered += 1
-    return steered
-
-
-def collect_reviewer_tasks(
+def collect_reviewer_batch(
     source: NextActionsSource,
     config: ReviewerEmitterConfig,
     *,
     clock: Callable[[], float] = time.time,
-) -> tuple[list[dict[str, Any]], int]:
-    """Collect a complete, cursor-pinned, fail-closed list of reviewer tasks."""
+) -> ReviewerTaskBatch:
+    """Collect a complete, cursor-pinned, fail-closed batch of reviewer tasks."""
     after = 0
     cursor: str | None = None
     identity: dict[str, str] | None = None
@@ -433,13 +336,16 @@ def collect_reviewer_tasks(
                 tasks.append(task)
 
         if page.get("more") is False:
-            final_now = int(clock())
-            if (
-                oldest_inventory is None
-                or not 0 <= final_now - oldest_inventory <= config.max_age_seconds
-                or (earliest_expiry is not None and final_now >= earliest_expiry)
-            ):
+            if oldest_inventory is None:
                 raise MasterUnavailableError("feed_expired_before_publication")
+            batch = ReviewerTaskBatch(
+                tasks=tasks,
+                unavailable_count=unavailable_count,
+                oldest_inventory=oldest_inventory,
+                earliest_expiry=earliest_expiry,
+                max_age_seconds=config.max_age_seconds,
+            )
+            batch.assert_fresh(clock=clock)
             if selected_pr is not None and not tasks:
                 raise MasterUnavailableError("selected_reviewer_action_unavailable")
             if unavailable_count and not tasks:
@@ -447,7 +353,7 @@ def collect_reviewer_tasks(
             encoded = json.dumps(tasks, allow_nan=False).encode("utf-8")
             if len(encoded) > MAX_RESPONSE_BYTES:
                 raise MasterUnavailableError("emitter_output_too_large")
-            return tasks, unavailable_count
+            return batch
 
         next_after = _nonneg_int(page.get("next_after"), "invalid_feed_continuation")
         if page.get("more") is not True or not actions or next_after != after + len(actions):
@@ -455,3 +361,14 @@ def collect_reviewer_tasks(
         after = next_after
 
     raise MasterUnavailableError("feed_page_limit_exceeded")
+
+
+def collect_reviewer_tasks(
+    source: NextActionsSource,
+    config: ReviewerEmitterConfig,
+    *,
+    clock: Callable[[], float] = time.time,
+) -> tuple[list[dict[str, Any]], int]:
+    """Collect a complete, cursor-pinned, fail-closed list of reviewer tasks."""
+    batch = collect_reviewer_batch(source, config, clock=clock)
+    return batch.tasks, batch.unavailable_count

@@ -24,16 +24,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Protocol, TypeVar
+from typing import Any, Protocol
 from urllib.parse import urlsplit
 
-daemon_entrypoint: Callable[..., Callable[[_Entry], _Entry]]
 from agent_procutil.daemon_instances import daemon_entrypoint
 
 from .local_client import PROTOCOL as REPOSITORY_PROTOCOL
 from .local_client import LocalClient
-
-_Entry = TypeVar("_Entry", bound=Callable[..., object])
 
 MAX_REQUEST_BYTES = 16_384
 MAX_RESPONSE_BYTES = 1_048_576
@@ -574,7 +571,7 @@ def add_command(commands: Any) -> None:
     auth.add_argument("--allow-loopback-unauthenticated", action="store_true")
 
 
-@daemon_entrypoint(
+@daemon_entrypoint(  # type: ignore[untyped-decorator]
     "agent-pull-requests-service", source=__file__, purpose="production",
 )
 def run_command(args: argparse.Namespace) -> int:

@@ -131,6 +131,7 @@ def test_collect_reviewer_tasks_pages_base_path_and_steer_helper() -> None:
     # Retained/suspended task steering: new head wakes suspended task; same head or hold is no-op.
     retained = {
         "id": "task-1",
+        "dedup_key": newer["dedup_key"],
         "status": "suspended",
         "hold_reason": None,
         "steering_revision": "rev-4",
@@ -145,28 +146,120 @@ def test_collect_reviewer_tasks_pages_base_path_and_steer_helper() -> None:
     assert build_retained_steer_request(tasks[0], retained) is None
     assert build_retained_steer_request(newer, {**retained, "hold_reason": "paused"}) is None
 
-    # End-to-end steer_retained_tasks invokes lookup + revision-checked steer submit.
+    # A->B->A steering compares against the last accepted steer (B), not creation payload (A).
+    steered_b = [{"fields": {"candidate_head": "d" * 40, "candidate_base": "b" * 40}}]
+    assert build_retained_steer_request(newer, retained, prior_steers=steered_b) is None
+    revert_a = build_retained_steer_request(tasks[0], retained, prior_steers=steered_b)
+    assert revert_a is not None
+    assert revert_a["candidate"]["head"] == "a" * 40
+
+    # Deterministic retry: repeated observation with new observed_at produces identical steer.
+    updated_later = {**updated, "observed_at": 180, "expires_at": 480}
+    newer_later = build_task_spec(subpath_id, cfg, updated_later)
+    assert newer_later is not None
+    steer_retry = build_retained_steer_request(newer_later, retained)
+    assert steer_retry == steer
+
+    # Batched list + card show + revision-checked steer submit (plus lookup unwrap on 500-cap).
     import subprocess
 
     dispatch_calls: list[list[str]] = []
+    card_json = json.dumps({"task_id": "task-1", "steering_revision": "rev-4", "steers": []})
 
     def fake_dispatch(argv: list[str], _timeout: float) -> subprocess.CompletedProcess[str]:
         dispatch_calls.append(list(argv))
-        if argv[1] == "lookup":
+        if argv[1] == "list":
             return subprocess.CompletedProcess(
-                args=argv, returncode=0, stdout=json.dumps(retained), stderr="",
+                args=argv, returncode=0, stdout=json.dumps([retained]), stderr="",
+            )
+        if argv[1:3] == ["card", "show"]:
+            return subprocess.CompletedProcess(
+                args=argv, returncode=0, stdout=card_json, stderr="",
             )
         return subprocess.CompletedProcess(args=argv, returncode=0, stdout="{}", stderr="")
 
     steered = steer_retained_tasks(
-        [newer], dispatch_command=Path("/usr/bin/agent-dispatch"), runner=fake_dispatch,
+        [newer, tasks[1]],
+        dispatch_command=Path("/usr/bin/agent-dispatch"),
+        runner=fake_dispatch,
     )
     assert steered == 1
-    assert dispatch_calls[0][1] == "lookup"
-    assert dispatch_calls[1][1:4] == ["steer", "submit", "task-1"]
-    assert "--expected-status" in dispatch_calls[1] and "suspended" in dispatch_calls[1]
-    assert "--expected-revision" in dispatch_calls[1] and "rev-4" in dispatch_calls[1]
-    assert "--idempotency-key" in dispatch_calls[1]
+    assert dispatch_calls[0][1] == "list"
+    assert dispatch_calls[1][1:4] == ["card", "show", "task-1"]
+    assert dispatch_calls[2][1:4] == ["steer", "submit", "task-1"]
+    assert len(dispatch_calls) == 3  # single batched list for both tasks
+    assert "--expected-status" in dispatch_calls[2] and "suspended" in dispatch_calls[2]
+    assert "--expected-revision" in dispatch_calls[2] and "rev-4" in dispatch_calls[2]
+    assert "--idempotency-key" in dispatch_calls[2]
+
+    # Lookup fallback unwraps [task] array when batched list hits the 500-row cap.
+    filler = [
+        {"id": f"other-{i}", "dedup_key": f"k-{i}", "status": "suspended"} for i in range(500)
+    ]
+    lookup_calls: list[list[str]] = []
+
+    def fake_truncated(argv: list[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        lookup_calls.append(list(argv))
+        if argv[1] == "list":
+            return subprocess.CompletedProcess(
+                args=argv, returncode=0, stdout=json.dumps(filler), stderr="",
+            )
+        if argv[1] == "lookup":
+            return subprocess.CompletedProcess(
+                args=argv, returncode=0, stdout=json.dumps([retained]), stderr="",
+            )
+        if argv[1:3] == ["card", "show"]:
+            return subprocess.CompletedProcess(
+                args=argv, returncode=0, stdout=card_json, stderr="",
+            )
+        return subprocess.CompletedProcess(args=argv, returncode=0, stdout="{}", stderr="")
+
+    assert steer_retained_tasks(
+        [newer], dispatch_command=Path("/usr/bin/agent-dispatch"), runner=fake_truncated,
+    ) == 1
+    assert any(c[1] == "lookup" for c in lookup_calls)
+
+    # TimeoutExpired translates cleanly without leaking arguments or retrying submit.
+    def timeout_runner(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    with pytest.raises(
+        MasterUnavailableError, match="retained_reviewer_dispatch_timeout"
+    ) as exc_info:
+        steer_retained_tasks(
+            [newer], dispatch_command=Path("/usr/bin/agent-dispatch"), runner=timeout_runner,
+        )
+    assert "agent-dispatch" not in str(exc_info.value)
+
+    # Overall deadline & pre-steer freshness recheck both fail closed before mutation.
+    clock_vals = iter([100.0, 131.0])
+    with pytest.raises(MasterUnavailableError, match="retained_reviewer_steer_timeout"):
+        steer_retained_tasks(
+            [newer],
+            dispatch_command=Path("/usr/bin/agent-dispatch"),
+            total_timeout_seconds=30.0,
+            runner=fake_dispatch,
+            monotonic_clock=lambda: next(clock_vals),
+        )
+
+    def expired_freshness() -> None:
+        raise MasterUnavailableError("feed_expired_before_publication")
+
+    submit_seen = {"count": 0}
+
+    def track_submit(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        if argv[1] == "steer":
+            submit_seen["count"] += 1
+        return fake_dispatch(argv, timeout)
+
+    with pytest.raises(MasterUnavailableError, match="feed_expired_before_publication"):
+        steer_retained_tasks(
+            [newer],
+            dispatch_command=Path("/usr/bin/agent-dispatch"),
+            runner=track_submit,
+            freshness_check=expired_freshness,
+        )
+    assert submit_seen["count"] == 0
 
 
 def test_author_rebase_excluded_and_all_unavailable_fails_closed() -> None:

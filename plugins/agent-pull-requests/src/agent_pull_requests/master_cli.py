@@ -200,7 +200,7 @@ def run_master_command(
         if sub == "emit-reviewer":
             from .master_emitter import (
                 ReviewerEmitterConfig,
-                collect_reviewer_tasks,
+                collect_reviewer_batch,
                 steer_retained_tasks,
             )
 
@@ -217,18 +217,21 @@ def run_master_command(
                 expected_account=args.account,
                 expected_namespace=args.namespace,
             )
-            tasks, unavailable = collect_reviewer_tasks(client, emitter_cfg)
+            batch = collect_reviewer_batch(client, emitter_cfg)
             steered = 0
             if args.dispatch_command is not None:
                 steered = steer_retained_tasks(
-                    tasks, dispatch_command=Path(args.dispatch_command),
+                    batch.tasks,
+                    dispatch_command=Path(args.dispatch_command),
+                    freshness_check=batch.assert_fresh,
                 )
+            batch.assert_fresh()
             print(
-                f"pr_reviewer_emitter tasks={len(tasks)} unavailable={unavailable} "
-                f"steered={steered}",
+                f"pr_reviewer_emitter tasks={len(batch.tasks)} "
+                f"unavailable={batch.unavailable_count} steered={steered}",
                 file=sys.stderr,
             )
-            print(json.dumps(tasks, allow_nan=False))
+            print(json.dumps(batch.tasks, allow_nan=False))
             return 0
         raise MasterUnavailableError("master_unknown_command", str(sub))
     except (MasterUnavailableError, ValueError, OSError) as exc:

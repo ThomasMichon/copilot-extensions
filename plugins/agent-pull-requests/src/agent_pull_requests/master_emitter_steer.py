@@ -1,0 +1,304 @@
+"""Batched, hold-checked `agent-dispatch` steering for retained reviewer tasks."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from agent_procutil import no_window_kwargs
+
+from .master_federation import MasterUnavailableError
+
+DispatchRunner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
+_LIST_LIMIT = 500
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+
+
+def _extract_last_candidate(
+    existing_task: dict[str, Any],
+    prior_steers: list[dict[str, Any]] | None,
+) -> dict[str, str] | None:
+    steers = prior_steers if prior_steers is not None else existing_task.get("steers")
+    if isinstance(steers, list):
+        for entry in reversed(steers):
+            if not isinstance(entry, dict):
+                continue
+            raw_fields = entry.get("fields")
+            if isinstance(raw_fields, str):
+                try:
+                    raw_fields = json.loads(raw_fields)
+                except ValueError:
+                    continue
+            if not isinstance(raw_fields, dict):
+                continue
+            head = raw_fields.get("candidate_head")
+            base = raw_fields.get("candidate_base")
+            if isinstance(head, str) and isinstance(base, str) and head and base:
+                return {"head": head, "base": base}
+            if isinstance(raw_fields.get("payload_inline"), str):
+                try:
+                    parsed = json.loads(raw_fields["payload_inline"])
+                except ValueError:
+                    continue
+                cand = parsed.get("candidate") if isinstance(parsed, dict) else None
+                if (
+                    isinstance(cand, dict)
+                    and isinstance(cand.get("head"), str)
+                    and isinstance(cand.get("base"), str)
+                ):
+                    return {"head": cand["head"], "base": cand["base"]}
+    old_raw = existing_task.get("payload_inline")
+    if isinstance(old_raw, str) and old_raw:
+        try:
+            old_payload = json.loads(old_raw)
+        except ValueError:
+            return None
+        cand = old_payload.get("candidate") if isinstance(old_payload, dict) else None
+        if (
+            isinstance(cand, dict)
+            and isinstance(cand.get("head"), str)
+            and isinstance(cand.get("base"), str)
+        ):
+            return {"head": cand["head"], "base": cand["base"]}
+    return None
+
+
+def build_retained_steer_request(
+    task_spec: dict[str, Any],
+    existing_task: dict[str, Any],
+    *,
+    prior_steers: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Build a deterministic, hold-checked steer request for a retained/suspended task."""
+    if existing_task.get("hold_reason") is not None:
+        return None
+    revision = existing_task.get("steering_revision")
+    if not isinstance(revision, str) or not revision.strip():
+        return None
+    new_payload = json.loads(str(task_spec.get("payload_inline") or "{}"))
+    new_cand = new_payload.get("candidate")
+    if not isinstance(new_cand, dict):
+        return None
+    if new_cand == _extract_last_candidate(existing_task, prior_steers):
+        return None
+    cause = new_payload.get("cause") if isinstance(new_payload.get("cause"), dict) else {}
+    identity = (
+        new_payload.get("identity") if isinstance(new_payload.get("identity"), dict) else {}
+    )
+    fields = {
+        "action": str(new_payload.get("action") or "new_verdict"),
+        "candidate_base": str(new_cand.get("base") or ""),
+        "candidate_head": str(new_cand.get("head") or ""),
+        "cause_event_id": str(cause.get("event_id") or ""),
+        "pr_number": str(new_payload.get("pr_number") or ""),
+        "reason": str(new_payload.get("reason") or "author_update"),
+        "repo": str(identity.get("repo") or ""),
+        "reviewer": str(new_payload.get("reviewer") or ""),
+    }
+    return {
+        "task_id": existing_task["id"],
+        "expected_revision": revision,
+        "expected_status": existing_task.get("status"),
+        "idempotency_key": "pr-steer:" + _digest(
+            {
+                "task_id": existing_task["id"],
+                "expected_revision": revision,
+                "fields": fields,
+            }
+        ),
+        "fields": fields,
+        "wake": existing_task.get("status") == "suspended",
+        "reason": fields["reason"],
+        "candidate": new_cand,
+    }
+
+
+def _run_dispatch(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603 - explicit validated absolute argv
+        argv,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=timeout,
+        **no_window_kwargs(),
+    )
+
+
+def _invoke_dispatch(
+    invoke: DispatchRunner,
+    argv: list[str],
+    *,
+    deadline: float,
+    monotonic_clock: Callable[[], float],
+) -> subprocess.CompletedProcess[str]:
+    remaining = deadline - monotonic_clock()
+    if remaining <= 0:
+        raise MasterUnavailableError("retained_reviewer_steer_timeout")
+    try:
+        return invoke(argv, remaining)
+    except (subprocess.TimeoutExpired, OSError):
+        raise MasterUnavailableError("retained_reviewer_dispatch_timeout") from None
+
+
+def _parse_json_list(raw: str) -> list[dict[str, Any]]:
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        raise MasterUnavailableError("retained_reviewer_dispatch_invalid_json") from None
+    if not isinstance(parsed, list):
+        raise MasterUnavailableError("retained_reviewer_dispatch_invalid_json")
+    return [row for row in parsed if isinstance(row, dict)]
+
+
+def steer_retained_tasks(
+    tasks: list[dict[str, Any]],
+    *,
+    dispatch_command: Path,
+    total_timeout_seconds: float = 30.0,
+    runner: DispatchRunner | None = None,
+    freshness_check: Callable[[], None] | None = None,
+    monotonic_clock: Callable[[], float] = time.monotonic,
+) -> int:
+    """Batch-discover suspended reviewer tasks and steer only changed candidates."""
+    if not dispatch_command.is_absolute():
+        raise MasterUnavailableError("invalid_dispatch_command")
+    if (
+        isinstance(total_timeout_seconds, bool)
+        or not 0.5 <= float(total_timeout_seconds) <= 120.0
+    ):
+        raise MasterUnavailableError("invalid_dispatch_timeout")
+    if not tasks:
+        return 0
+    invoke = runner if runner is not None else _run_dispatch
+    deadline = monotonic_clock() + float(total_timeout_seconds)
+
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for task in tasks:
+        dedup_key = str(task.get("dedup_key") or "")
+        lane_repo = str(task.get("repo") or "")
+        if not dedup_key or not lane_repo:
+            continue
+        labels = task.get("labels")
+        label = str(labels[0]) if isinstance(labels, list) and labels else ""
+        groups.setdefault((lane_repo, label), []).append(task)
+
+    steered = 0
+    for (lane_repo, label), group_tasks in groups.items():
+        list_argv = [
+            str(dispatch_command),
+            "list",
+            "--repo",
+            lane_repo,
+            "--status",
+            "suspended",
+            "--limit",
+            str(_LIST_LIMIT),
+        ]
+        if label:
+            list_argv.extend(["--label", label])
+        list_proc = _invoke_dispatch(
+            invoke, list_argv, deadline=deadline, monotonic_clock=monotonic_clock,
+        )
+        if list_proc.returncode != 0:
+            raise MasterUnavailableError("retained_reviewer_dispatch_failed")
+        rows = _parse_json_list(list_proc.stdout)
+        by_key = {str(r.get("dedup_key")): r for r in rows if r.get("dedup_key")}
+        truncated = len(rows) >= _LIST_LIMIT
+
+        for task in group_tasks:
+            dedup_key = str(task["dedup_key"])
+            existing = by_key.get(dedup_key)
+            if existing is None and truncated:
+                lookup_proc = _invoke_dispatch(
+                    invoke,
+                    [
+                        str(dispatch_command),
+                        "lookup",
+                        "--dedup-key",
+                        dedup_key,
+                        "--repo",
+                        lane_repo,
+                    ],
+                    deadline=deadline,
+                    monotonic_clock=monotonic_clock,
+                )
+                if lookup_proc.returncode != 0:
+                    raise MasterUnavailableError("retained_reviewer_dispatch_failed")
+                matches = _parse_json_list(lookup_proc.stdout)
+                if len(matches) == 1:
+                    existing = matches[0]
+            if not isinstance(existing, dict) or existing.get("status") != "suspended":
+                continue
+            task_id = existing.get("id")
+            if not isinstance(task_id, str) or not task_id:
+                continue
+
+            prior_steers: list[dict[str, Any]] | None = None
+            if isinstance(existing.get("steers"), list):
+                prior_steers = existing["steers"]
+            else:
+                card_proc = _invoke_dispatch(
+                    invoke,
+                    [str(dispatch_command), "card", "show", task_id],
+                    deadline=deadline,
+                    monotonic_clock=monotonic_clock,
+                )
+                if card_proc.returncode != 0:
+                    raise MasterUnavailableError("retained_reviewer_dispatch_failed")
+                try:
+                    card_doc = json.loads(card_proc.stdout)
+                except ValueError:
+                    raise MasterUnavailableError(
+                        "retained_reviewer_dispatch_invalid_json"
+                    ) from None
+                if not isinstance(card_doc, dict):
+                    raise MasterUnavailableError("retained_reviewer_dispatch_invalid_json")
+                if isinstance(card_doc.get("steering_revision"), str):
+                    existing = {**existing, "steering_revision": card_doc["steering_revision"]}
+                if isinstance(card_doc.get("steers"), list):
+                    prior_steers = card_doc["steers"]
+
+            steer = build_retained_steer_request(task, existing, prior_steers=prior_steers)
+            if steer is None:
+                continue
+            if freshness_check is not None:
+                freshness_check()
+            fields: dict[str, str] = steer["fields"]
+            head = fields["candidate_head"]
+            submit_argv = [
+                str(dispatch_command),
+                "steer",
+                "submit",
+                str(steer["task_id"]),
+                "--expected-status",
+                "suspended",
+                "--expected-revision",
+                str(steer["expected_revision"]),
+                "--idempotency-key",
+                str(steer["idempotency_key"]),
+            ]
+            for fk, fv in sorted(fields.items()):
+                submit_argv.extend(["--field", f"{fk}={fv}"])
+            submit_argv.extend(
+                ["--message", f"Updated PR candidate for re-review ({head[:12]})"]
+            )
+            submit_proc = _invoke_dispatch(
+                invoke, submit_argv, deadline=deadline, monotonic_clock=monotonic_clock,
+            )
+            if submit_proc.returncode != 0:
+                raise MasterUnavailableError("retained_reviewer_steer_failed")
+            steered += 1
+    return steered
