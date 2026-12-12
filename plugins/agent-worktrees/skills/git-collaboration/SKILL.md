@@ -59,7 +59,7 @@ use plain git.
 | `status`, `log`, `diff`, `show`, `branch -v` | **plain git** | read-only inspection; no shared state |
 | `add`, `commit`, `restore`, local `switch`, `rebase -i` **on your own worktree branch** | **plain git** | local history; disposable until it lands |
 | `stash` | **avoid -- see below** | the stash stack is **shared across every worktree of the same clone**, not scoped to yours |
-| `fetch` | **plain git** | read-only; updates remote-tracking refs only |
+| `fetch` | **plain git** | read-only; updates the remote-tracking refs every worktree of the clone shares (see "Reuse shared fetches") |
 | Advance the worktree onto the merged default ("pull forward") | helper: `<agent-worktrees catalog argv[0]> git sync` | wraps fetch + rebase; drops squash-merged commits without losing local work |
 | Create / update / push a **shared** feature branch | helper: `<agent-worktrees catalog argv[0]> git feature-branch ...` | wraps create + ff + push; a real remote branch many agents build on |
 | Merge a delegate's slice into the shared feature branch | helper: `<agent-worktrees catalog argv[0]> git merge-to-feature ...` | wraps rebase + ff + push; must be **ff-only** (no two-parent nodes) |
@@ -73,6 +73,16 @@ Rule of thumb: **if a parser, a remote, or another agent will consume the
 result, reach for the helper; if only you and your local branch see it, just run
 git.** The helper never does anything you couldn't do by hand -- it just does the
 invariant-bearing steps the same way every time.
+
+## Reuse shared fetches across worktrees
+
+Worktrees of one clone share one object store and one set of remote-tracking
+refs, so a fetch in any worktree updates them for all. On a machine with many
+worktrees of one clone, avoid redundant fetches: reuse the shared refs when
+they are fresh enough for the task, and fetch before rebasing onto the default
+branch or publishing. If the machine provides a shared fetcher for the clone
+(for example, a git wrapper that routes `git fetch` to it), it does that
+fetching for you.
 
 ## Pull forward -- build on top of a merged PR
 
