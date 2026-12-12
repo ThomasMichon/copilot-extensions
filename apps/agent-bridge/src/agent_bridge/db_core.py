@@ -346,6 +346,8 @@ class _CoreMixin:
         if not read_only:
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._write_lock = threading.Lock()
+        from .live_inbox_wakeup import LiveInboxWakeup
+        self.live_inbox_wakeup = LiveInboxWakeup()
         self._membership_signal = MembershipSignal()
         self._membership_bind_lock = threading.Lock()
         self._local = threading.local()
@@ -497,6 +499,9 @@ class _CoreMixin:
 
     def close(self) -> None:
         """Flush pending event writes, stop the writer, and close this thread's connection."""
+        wakeup = getattr(self, "live_inbox_wakeup", None)
+        if wakeup is not None:
+            wakeup.notify_all()
         membership = getattr(self, "_owner_membership_source", None)
         if membership is not None:
             try:

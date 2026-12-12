@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
+import asyncio
 import ipaddress
 import time
 
@@ -246,31 +247,60 @@ def enroll(
 
 
 @router.post("/poll", response_model=InboxPollResult)
-def poll(session_id: str, body: InboxPollRequest, request: Request) -> InboxPollResult:
+async def poll(session_id: str, body: InboxPollRequest, request: Request) -> InboxPollResult:
     from .live_startup_controls import startup_readiness
     from ..message_contracts import project_offer
 
-    if _native_receiving(request, body):
-        db = _serving_database(request)
-        with _refusals():
-            _compatible_binding(body)
-            rows = compatible_inbox.poll(
-                db, _consumer(session_id, body), now=time.time(), limit=body.limit,
-                native_only=body.receiving_api is None, reattempt=body.reattempt,
-            )
-    else:
-        db, governance, runtime = _current_owners(request)
-        with _refusals():
-            rows = runtime.poll(
-                db, governance, _consumer(session_id, body), body.binding.observation(),
-                now=time.time(), limit=body.limit,
-            )
-    return InboxPollResult(
-        binding=body.binding, consumer=body.consumer,
-        messages=[RetainedInboxMessage.model_validate(project_offer({
-            **row, "plugin_readiness": startup_readiness(db, session_id, str(row["kind"])),
-        })) for row in rows],
-    )
+    def _run_poll() -> tuple[InboxPollResult, bool]:
+        if _native_receiving(request, body):
+            db = _serving_database(request)
+            with _refusals():
+                _compatible_binding(body)
+                rows = compatible_inbox.poll(
+                    db, _consumer(session_id, body), now=time.time(), limit=body.limit,
+                    native_only=body.receiving_api is None, reattempt=body.reattempt,
+                )
+        else:
+            db, governance, runtime = _current_owners(request)
+            with _refusals():
+                rows = runtime.poll(
+                    db, governance, _consumer(session_id, body), body.binding.observation(),
+                    now=time.time(), limit=body.limit,
+                )
+        readiness_pending = (
+            compatible_inbox.session_has_pending_readiness_controls(db, session_id)
+            if body.wait_ms is not None
+            else False
+        )
+        result = InboxPollResult(
+            binding=body.binding, consumer=body.consumer,
+            messages=[RetainedInboxMessage.model_validate(project_offer({
+                **row, "plugin_readiness": startup_readiness(db, session_id, str(row["kind"])),
+            })) for row in rows],
+            readiness_controls_pending=readiness_pending if body.wait_ms is not None else None,
+        )
+        return result, readiness_pending
+
+    db_hint = getattr(request.app.state, "db", None)
+    wakeup = getattr(db_hint, "live_inbox_wakeup", None)
+    wake_seq = wakeup.snapshot(session_id) if wakeup is not None else -1
+    result, readiness_pending = await asyncio.to_thread(_run_poll)
+    if (
+        not result.messages
+        and not readiness_pending
+        and body.wait_ms
+        and wakeup is not None
+        and not getattr(request.app.state, "shutting_down", False)
+    ):
+        await wakeup.wait(session_id, since=wake_seq, timeout=body.wait_ms / 1000.0)
+        mgr = getattr(request.app.state, "session_manager", None)
+        if (
+            not getattr(request.app.state, "shutting_down", False)
+            and getattr(request.app.state, "ready", False)
+            and not (mgr is not None and mgr.is_draining)
+        ):
+            result, _ = await asyncio.to_thread(_run_poll)
+    return result
 
 
 @router.post("/begin", response_model=InboxBeginResult)
