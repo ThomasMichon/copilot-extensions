@@ -1504,14 +1504,11 @@ def _yaml_safe_load(raw: str) -> object:
 
 def load_record(
     path: Path, *, copy_result: bool = True, reporting_context: LocalExecutionContext | None = None,
+    stat_result: os.stat_result | None = None,
 ) -> WorktreeRecord:
-    """Load using the record cache's ``(mtime_ns, size)`` invalidation.
-
-    Cache durable data only; reporter naming is refreshed after every lookup.
-    A non-copy result shares nested data and remains read-only.
-    """
+    """Load using the record cache's ``(mtime_ns, size)`` invalidation (non-copy is read-only)."""
     from . import record_reporting
-    return record_reporting.load_local(path, copy_result=copy_result, reporting_context=reporting_context)
+    return record_reporting.load_local(path, copy_result=copy_result, reporting_context=reporting_context, stat_result=stat_result)
 
 
 def parse_record_data(
@@ -3015,9 +3012,10 @@ def list_records(
         return records
 
     reporting_context = None
-    for yaml_file in sorted(tracking_path.glob("*.yaml")):
+    default_loader = getattr(load_record, "__module__", "").endswith(".tracking")
+    for yaml_file, stat_result in record_cache.list_yaml_entries(tracking_path):
         try:
-            rec = load_record(yaml_file, copy_result=copy_records, reporting_context=reporting_context)
+            rec = load_record(yaml_file, copy_result=copy_records, reporting_context=reporting_context, stat_result=stat_result) if default_loader else load_record(yaml_file, copy_result=copy_records, reporting_context=reporting_context)
             reporting_context = rec._reporting_context
         except Exception:
             continue

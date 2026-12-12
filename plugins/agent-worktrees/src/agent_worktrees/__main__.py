@@ -3456,10 +3456,12 @@ def _monitor_sweep(
     # set" (served can miss a genuinely live session for reasons unrelated to
     # whether it is safe to act -- e.g. a stale project scope on this tick).
     if mux_bin:
-        scan_projects = list(warm_projects)
+        use_live_mux = getattr(sessions.has_mux_session, "__module__", "").endswith(".sessions")
+        scan_projects = [] if (use_live_mux and not any(n.startswith("wt-") for n in live)) else list(warm_projects)
         active_project = cfg.active_project()
-        if active_project and active_project not in scan_projects:
-            scan_projects.append(active_project)
+        if scan_projects or not use_live_mux or any(n.startswith("wt-") for n in live):
+            if active_project and active_project not in scan_projects:
+                scan_projects.append(active_project)
         for project in scan_projects:
             _wait_for_lifecycle_priority(lifecycle_priority)
             with project_lock if project_lock is not None else contextlib.nullcontext():
@@ -3488,7 +3490,7 @@ def _monitor_sweep(
                             if not record.pending_handoffs and _monitor_pending_handoff_predecessor_retire(record) is None:
                                 continue
                             try:
-                                if not sessions.has_mux_session(record.worktree_id):
+                                if not (sessions.mux_session_name(record.worktree_id) in live if use_live_mux else sessions.has_mux_session(record.worktree_id)):
                                     continue
                             except Exception:
                                 continue

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import stat
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import yaml
 from dropin_registry import ScanAuthority
@@ -20,8 +20,11 @@ class RepositoryResolutionError(ValueError):
     """An authoritative registered repository could not be resolved."""
 
 
-class _UniqueRegistryLoader(yaml.SafeLoader):
-    def construct_mapping(self, node, deep=False):
+_FastSafeLoader: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+class _UniqueRegistryLoader(_FastSafeLoader):  # type: ignore[misc]
+    def construct_mapping(self, node: Any, deep: bool = False) -> Any:
         seen = set()
         for key_node, _ in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
@@ -48,12 +51,13 @@ def read_registry_report(path: Path, *, strict: bool = False) -> AcquisitionRepo
 def read_registry(path: Path, *, strict: bool = False) -> ReposRegistry:
     observations = acquisition.current_observations()
     start = len(observations) if observations is not None else 0
-    from . import config_migrations
+    from . import config_migrations, repos as _repos
     from .repos_registry_transaction import read_bytes, revision
     from .repos import (
-        DEFAULT_ACCOUNT_OWNER, VALID_CLASSES, _LEGACY_TYPE_MAP, RepoEntry, ReposRegistry,
+        VALID_CLASSES, _LEGACY_TYPE_MAP, RepoEntry, ReposRegistry,
         normalize_class, normalize_visibility,
     )
+    DEFAULT_ACCOUNT_OWNER = str(getattr(_repos, "DEFAULT_ACCOUNT_OWNER"))
 
     try:
         if strict:
@@ -85,7 +89,7 @@ def read_registry(path: Path, *, strict: bool = False) -> ReposRegistry:
             observe(observations, str(path), "repository-registry", ScanAuthority.ABSENT)
             return ReposRegistry(_baseline=baseline)
         text = content.decode("utf-8")
-        data = yaml.load(text, Loader=_UniqueRegistryLoader) if strict else yaml.safe_load(text)
+        data = yaml.load(text, Loader=_UniqueRegistryLoader if strict else _FastSafeLoader)
         if not isinstance(data, dict):
             failed(observations, str(path), "repository-registry", "invalid-shape", "registry document must be a mapping")
             if strict:

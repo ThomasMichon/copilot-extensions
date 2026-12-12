@@ -215,7 +215,10 @@ class CachedProjectResolver:
                 return []
             import yaml
 
-            raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+            raw = yaml.load(
+                config_path.read_text(encoding="utf-8"),
+                Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader),
+            )
         except Exception:
             return []
         if not isinstance(raw, dict):

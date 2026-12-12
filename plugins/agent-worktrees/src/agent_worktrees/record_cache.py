@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -64,11 +65,44 @@ _TRANSIENT_PROJECTION_ATTRS = (
 )
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def list_yaml_entries(tracking_path: Path) -> list[tuple[Path, os.stat_result | None]]:
+    """Return sorted ``(path, stat_or_none)`` pairs for ``*.yaml`` files via ``os.scandir``.
+
+    On POSIX, ``DirEntry.stat(follow_symlinks=True)`` avoids a second ``stat`` inside
+    :func:`cached_load` and bypasses ``pathlib.Path.glob``'s matching overhead. On Windows
+    NTFS, ``stat_result`` is left ``None`` so :func:`cached_load` issues direct ``os.stat``.
+    """
+    entries: list[tuple[str, Path, os.stat_result | None]] = []
+    windows = _is_windows()
+    try:
+        with os.scandir(tracking_path) as it:
+            for item in it:
+                name = item.name
+                if not (name.lower().endswith(".yaml") if windows else name.endswith(".yaml")):
+                    continue
+                st: os.stat_result | None = None
+                if not windows:
+                    try:
+                        st = item.stat(follow_symlinks=True)
+                    except OSError:
+                        st = None
+                entries.append((name, Path(item.path), st))
+    except OSError:
+        return []
+    entries.sort(key=lambda row: row[0])
+    return [(path, st) for _name, path, st in entries]
+
+
 def cached_load(
     path: Path,
     loader: Callable[[Path], WorktreeRecord],
     *,
     copy_result: bool = True,
+    stat_result: os.stat_result | None = None,
 ) -> WorktreeRecord:
     """``loader(path)``, memoized on the file's own ``(mtime_ns, size)``.
 
@@ -97,12 +131,15 @@ def cached_load(
     ``worktree_id`` and never assigns to the record it receives.
     """
     key = str(path)
-    try:
-        st = path.stat()
-    except OSError:
-        with _cache_lock:
-            _cache.pop(key, None)
-        raise
+    if stat_result is not None:
+        st = stat_result
+    else:
+        try:
+            st = path.stat()
+        except OSError:
+            with _cache_lock:
+                _cache.pop(key, None)
+            raise
     stamp = (st.st_mtime_ns, st.st_size)
     with _cache_lock:
         cached = _cache.get(key)
