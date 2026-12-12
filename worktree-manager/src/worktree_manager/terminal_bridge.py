@@ -9,6 +9,7 @@ through ``terminal-control-v1``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -51,14 +52,7 @@ GLYPH_PULSE = "\u27f3"    # ⟳ live pulse (agent actively running)
 
 
 def _request_bytes(token: str, action: str, payload: dict[str, Any]) -> bytes:
-    return (
-        json.dumps(
-            {"version": 1, "token": token, "action": action, "payload": payload},
-            separators=(",", ":"),
-            ensure_ascii=False,
-        ).encode("utf-8")
-        + b"\n"
-    )
+    return json.dumps({"version": 1, "token": token, "action": action, "payload": payload}, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
 
 
 def _read_line(
@@ -760,6 +754,8 @@ class TabReconcilePlan:
     open_background_mux: tuple[dict[str, Any], ...]
     open_parked_recovery: tuple[dict[str, Any], ...]
     update_titles: tuple[dict[str, Any], ...]
+    duplicate_wt_ids: frozenset[str] = frozenset()
+    duplicate_tags_for_wt: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -901,21 +897,18 @@ def plan_tab_reconcile(
             attach_argv = entry.get("attach_argv")
             if isinstance(attach_argv, list) and attach_argv:
                 open_bg.append({
-                    "op": "open",
-                    "worktree_id": wt_id,
-                    "origin_env_id": origin_env_id,
-                    "tab_title": desired_title or wt_id,
-                    "argv": list(attach_argv),
-                    "reason": "background-mux",
+                    "op": "open", "worktree_id": wt_id, "origin_env_id": origin_env_id,
+                    "machine": str(entry.get("machine") or ""), "env": str(entry.get("env") or ""),
+                    "is_local": is_local, "tab_title": desired_title or wt_id,
+                    "argv": list(attach_argv), "reason": "background-mux",
                 })
         elif not mux_live and (recovery or startup_policy == "reopen-tab"):
             parked_argv = entry.get("parked_resume_argv")
             if isinstance(parked_argv, list) and parked_argv:
                 open_parked.append({
-                    "op": "open",
-                    "worktree_id": wt_id,
-                    "origin_env_id": origin_env_id,
-                    "tab_title": desired_title or wt_id,
+                    "op": "open", "worktree_id": wt_id, "origin_env_id": origin_env_id,
+                    "machine": str(entry.get("machine") or ""), "env": str(entry.get("env") or ""),
+                    "is_local": is_local, "tab_title": desired_title or wt_id,
                     "argv": list(parked_argv),
                     "reason": "recovery-candidate" if recovery else "reopen-tab",
                 })
@@ -924,6 +917,8 @@ def plan_tab_reconcile(
         open_background_mux=tuple(open_bg),
         open_parked_recovery=tuple(open_parked),
         update_titles=tuple(update_titles),
+        duplicate_wt_ids=frozenset(duplicate_wt_ids),
+        duplicate_tags_for_wt=tuple((k, tuple(sorted(v))) for k, v in sorted(duplicate_tags.items())),
     )
 
 
@@ -936,9 +931,15 @@ def open_tab_idempotent(
     duplicate_tags_for_wt: Mapping[str, set[str]] | None = None,
     explicit_origin: bool = False,
 ) -> dict[str, Any]:
-    """Open a tab with a shared origin-aware ``operation_key`` and stale-receipt rediscovery."""
+    """Open a tab with a bounded request-bound ``operation_key`` and stale-receipt rediscovery."""
     key_origin = (origin_env_id or "local").strip().lower()
-    base_key = f"wt-open:{project}:{key_origin}:{worktree_id}"[:115]
+    digest = hashlib.sha256(
+        json.dumps(
+            {"project": project, "origin_env_id": key_origin, "worktree_id": worktree_id, "argv": list(argv), "tab_title": tab_title},
+            sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()[:24]
+    base_key = f"wt-open:{digest}"
     payload: dict[str, Any] = {
         "op": "open", "argv": list(argv), "tab_title": tab_title,
         "worktree_id": worktree_id, "operation_key": base_key,
@@ -948,7 +949,6 @@ def open_tab_idempotent(
     err_map: Mapping[str, Any] = raw_err if isinstance(raw_err, Mapping) else {}
     if res.get("ok") is True or err_map.get("code") != "stale-receipt":
         return res
-    # Stale receipt (prior pane closed or mux restarted): rediscover live panes first.
     listed = terminal_caller({"op": "list", "worktree_id": worktree_id})
     raw_panes = listed.get("panes") if isinstance(listed, Mapping) and listed.get("ok") is True else None
     if isinstance(raw_panes, list) and entry is not None:
@@ -958,7 +958,7 @@ def open_tab_idempotent(
                 duplicate_tags_for_wt=duplicate_tags_for_wt, explicit_origin=explicit_origin,
             ) and type(pane.get("pane_id")) is int:
                 return {"ok": True, "pane_id": pane["pane_id"], "replayed": True}
-    return terminal_caller({**payload, "operation_key": f"{base_key[:106]}:{uuid.uuid4().hex[:8]}"})
+    return terminal_caller({**payload, "operation_key": f"{base_key}:{uuid.uuid4().hex[:8]}"})
 
 
 def apply_tab_reconcile(
@@ -972,16 +972,15 @@ def apply_tab_reconcile(
     if dry_run:
         return {"ok": True, "dry_run": True, "plan": plan.to_dict(), "applied": [], "errors": []}
     caller = terminal_caller if terminal_caller is not None else call_resident_terminal_control
+    dup_tags = {k: set(v) for k, v in plan.duplicate_tags_for_wt}
     applied: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     for item in (*plan.open_background_mux, *plan.open_parked_recovery):
         res = open_tab_idempotent(
-            project=project or "default",
-            origin_env_id=str(item.get("origin_env_id") or ""),
-            worktree_id=str(item["worktree_id"]),
-            argv=item["argv"],
-            tab_title=str(item["tab_title"]),
-            terminal_caller=caller,
+            project=project or "default", origin_env_id=str(item.get("origin_env_id") or ""),
+            worktree_id=str(item["worktree_id"]), argv=item["argv"], tab_title=str(item["tab_title"]),
+            terminal_caller=caller, entry=item, duplicate_wt_ids=plan.duplicate_wt_ids,
+            duplicate_tags_for_wt=dup_tags, explicit_origin=bool(item.get("origin_env_id")),
         )
         if res.get("ok") is True:
             applied.append({"action": item["reason"], "worktree_id": item["worktree_id"], "result": res})

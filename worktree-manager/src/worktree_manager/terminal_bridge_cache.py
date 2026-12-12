@@ -134,6 +134,35 @@ def _is_heartbeat_frame(frame: dict[str, Any]) -> bool:
     return False
 
 
+def _is_shutdown_frame(frame: dict[str, Any]) -> bool:
+    if frame.get("type") in {"closed", "shutdown", "unavailable"} or frame.get("event") in {"closed", "shutdown", "unavailable"}:
+        return True
+    for key in ("result", "event", "frame"):
+        nested = frame.get(key)
+        if isinstance(nested, dict) and (
+            nested.get("type") in {"closed", "shutdown", "unavailable"}
+            or nested.get("event") in {"closed", "shutdown", "unavailable"}
+        ):
+            return True
+    return False
+
+
+def _is_commit_barrier(frame: dict[str, Any]) -> bool:
+    if (
+        frame.get("type") in {"commit", "done"}
+        or frame.get("event") in {"commit", "delta", "change", "snapshot_done", "done"}
+    ):
+        return True
+    for key in ("result", "event", "frame"):
+        nested = frame.get(key)
+        if isinstance(nested, dict) and (
+            nested.get("type") in {"commit", "done"}
+            or nested.get("event") in {"commit", "delta", "change", "snapshot_done", "done"}
+        ):
+            return True
+    return False
+
+
 class _PersistentFeedClient:
     """Keeps one ``worktrees-feed`` TCP subscription open across heartbeats and periodic refreshes."""
 
@@ -238,12 +267,14 @@ class _PersistentFeedClient:
             status, frame = self._read_next_frame(deadline=deadline, stop_event=stop_event)
             if status == "timeout":
                 return "interval"
-            if status == "eof" or frame is None or _is_feed_error(frame):
+            if status == "eof" or frame is None or _is_feed_error(frame) or _is_shutdown_frame(frame):
                 self.close()
                 return "disconnected"
             if _is_heartbeat_frame(frame):
                 continue
-            return "commit"
+            # Drain multipart transaction frames (header/row/delete/order) until commit/done barrier.
+            if _is_commit_barrier(frame):
+                return "commit"
         return "interval"
 
 
@@ -309,9 +340,7 @@ def watch_title_cache(
                 continue
 
             if feed._sock is None:
-                if feed.connect(timeout_s=periodic_interval, stop_event=stop_event):
-                    reconnect_backoff = min(periodic_interval, 1.0)
-                else:
+                if not feed.connect(timeout_s=periodic_interval, stop_event=stop_event):
                     sleeper(reconnect_backoff, stop_event)
                     reconnect_backoff = min(300.0, reconnect_backoff * 2.0)
                     continue

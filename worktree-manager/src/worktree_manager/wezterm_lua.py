@@ -256,8 +256,8 @@ local function extract_worktree_id(text)
     return nil
   end
   for raw_tok in string.gmatch(text, "%S+") do
-    local tok = string.gsub(raw_tok, "^[%[%]%(%)%{{%}}<>,;:\"'`|]+", "")
-    tok = string.gsub(tok, "[%[%]%(%)%{{%}}<>,;:\"'`|]+$", "")
+    local tok = string.gsub(raw_tok, [==[^[%[%]%(%)%{{%}}<>,;:"'`|]+]==], "")
+    tok = string.gsub(tok, [==[[%[%]%(%)%{{%}}<>,;:"'`|]+$]==], "")
     if string.sub(tok, 1, 3) == "wt-" then
       tok = string.sub(tok, 4)
     end
@@ -273,16 +273,20 @@ local function build_tab_title(tab)
   local uv = (pane and pane.user_vars) or nil
   local wt_id = (uv and uv.WT_ID) or extract_worktree_id(tab.tab_title) or extract_worktree_id(pane and pane.title)
   local origin = uv and uv.WT_ORIGIN
-  if origin and wt_id and LIVE_TITLES[string.lower(origin) .. "::" .. wt_id] then
-    return LIVE_TITLES[string.lower(origin) .. "::" .. wt_id]
-  end
-  local badge = (uv and uv.WT_MACHINE and #uv.WT_MACHINE > 0 and string.lower(uv.WT_MACHINE))
-    or extract_badge(tab.tab_title)
-  if badge and wt_id and LIVE_BADGE_TITLES[badge .. "::" .. wt_id] then
-    return LIVE_BADGE_TITLES[badge .. "::" .. wt_id]
-  end
-  if wt_id and LIVE_TITLES[wt_id] then
-    return LIVE_TITLES[wt_id]
+  if origin and #origin > 0 then
+    if wt_id and LIVE_TITLES[string.lower(origin) .. "::" .. wt_id] then
+      return LIVE_TITLES[string.lower(origin) .. "::" .. wt_id]
+    end
+  else
+    local badge = (uv and uv.WT_MACHINE and #uv.WT_MACHINE > 0 and string.lower(uv.WT_MACHINE))
+      or extract_badge(tab.tab_title)
+    if badge and #badge > 0 then
+      if wt_id and LIVE_BADGE_TITLES[badge .. "::" .. wt_id] then
+        return LIVE_BADGE_TITLES[badge .. "::" .. wt_id]
+      end
+    elseif wt_id and LIVE_TITLES[wt_id] then
+      return LIVE_TITLES[wt_id]
+    end
   end
   local explicit = tab.tab_title
   if explicit and #explicit > 0 then

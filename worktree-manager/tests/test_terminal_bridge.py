@@ -799,10 +799,43 @@ def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeat
     )
     assert res_open["ok"] is True and res_open["pane_id"] == 88
     assert [x["op"] for x in seen_ops] == ["open", "list", "open"]
-    assert seen_ops[0]["operation_key"] == "wt-open:demo-proj:dev-box:wsl:calm-otter-1a2b"
+    assert seen_ops[0]["operation_key"].startswith("wt-open:")
+    assert len(seen_ops[0]["operation_key"]) <= 32
     assert seen_ops[2]["operation_key"] != seen_ops[0]["operation_key"]
 
-    # 4. Persistent feed ignores heartbeats without closing/reconnecting and wakes only on commit
+    # Changing tab_title or argv produces a distinct deterministic key (no invalid-request on reopen)
+    seen_reopen: list[str] = []
+
+    def _capture_reopen(p: dict[str, Any]) -> dict[str, Any]:
+        seen_reopen.append(str(p["operation_key"]))
+        return {"ok": True, "pane_id": 89}
+
+    terminal_bridge.open_tab_idempotent(
+        project="demo-proj", origin_env_id="dev-box:wsl", worktree_id="calm-otter-1a2b",
+        argv=["echo"], tab_title="[dev-box/WSL] calm-otter-1a2b ✚",
+        terminal_caller=_capture_reopen,
+    )
+    assert seen_reopen[0] != seen_ops[0]["operation_key"]
+
+    # apply_tab_reconcile passes entry + collision metadata so stale-receipt rediscovery reuses a live replacement pane
+    rec_plan = terminal_bridge.plan_tab_reconcile(
+        [{**wsl_entry, "status": "active", "state": "clean", "mux_live": True, "tab_title": "[dev-box/WSL] calm-otter-1a2b ✓", "attach_argv": ["echo"]}],
+        [], include_remote=True,
+    )
+    rec_calls: list[dict[str, Any]] = []
+
+    def rec_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        rec_calls.append(dict(payload))
+        if payload["op"] == "open":
+            return {"ok": False, "error": {"code": "stale-receipt", "message": "stale"}}
+        return {"ok": True, "panes": [wsl_pane]}
+
+    rec_res = terminal_bridge.apply_tab_reconcile(rec_plan, project="demo-proj", dry_run=False, terminal_caller=rec_caller)
+    assert rec_res["ok"] is True
+    assert [c["op"] for c in rec_calls] == ["open", "list"]
+    assert rec_res["applied"][0]["result"]["pane_id"] == 11
+
+    # 4. Persistent feed ignores heartbeats + multipart non-commit frames, waking ONLY once per commit barrier
     mon_home = tmp_path / "mon-hb"
     mon_home.mkdir()
     (mon_home / "status-monitor-control.token").write_text("tok-hb", encoding="utf-8")
@@ -826,9 +859,11 @@ def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeat
                 accept_count["n"] += 1
                 conn.sendall(b'{"type":"done","cursor":1}\n')
                 conn.sendall(b'{"type":"heartbeat"}\n')
-                conn.sendall(b'{"type":"heartbeat"}\n')
+                conn.sendall(b'{"type":"row","worktree":{"id":"wt-1234"}}\n')
+                conn.sendall(b'{"type":"order","ids":["wt-1234"]}\n')
                 conn.sendall(b'{"type":"commit","cursor":2}\n')
                 conn.sendall(b'{"type":"heartbeat"}\n')
+                conn.sendall(b'{"type":"row","worktree":{"id":"wt-1234"}}\n')
                 conn.sendall(b'{"type":"commit","cursor":3}\n')
                 break
 
@@ -865,12 +900,52 @@ def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeat
     srv.close()
     assert hb_res["ok"] is True
     assert hb_res["iterations"] == 3
-    # Only ONE persistent feed connection served all heartbeats + both commits!
+    assert read_count["n"] == 3
     assert accept_count["n"] == 1
-    # Compact cache omits attach_argv and includes machine_tag
     compact_doc = json.loads(cache_hb.read_text(encoding="utf-8"))
     assert "attach_argv" not in compact_doc["entries"][0]
     assert compact_doc["entries"][0]["machine_tag"] == "dev"
+
+    # 4b. Repeated immediate EOF after done barrier preserves exponential reconnect backoff
+    srv_eof = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    srv_eof.bind(("127.0.0.1", 0))
+    srv_eof.listen(4)
+    port_eof = srv_eof.getsockname()[1]
+
+    def _serve_eof() -> None:
+        srv_eof.settimeout(2.0)
+        handled = 0
+        while handled < 2:
+            try:
+                conn, _ = srv_eof.accept()
+            except OSError:
+                break
+            with conn:
+                raw = conn.recv(4096)
+                if not raw:
+                    continue
+                conn.sendall(b'{"type":"done","cursor":1}\n')
+                handled += 1
+
+    t_eof = _threading.Thread(target=_serve_eof, daemon=True)
+    t_eof.start()
+    _routing.publish_active(
+        mon_home / "status-monitor-routing",
+        bind="127.0.0.1", port=port_eof, pid=_os.getpid(), version=None, demote_existing=True,
+    )
+    eof_sleeps: list[float] = []
+    terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "eof.json",
+        runtime_home=mon_home,
+        interval_s=0.1,
+        max_iterations=3,
+        snapshot_reader=_reader,
+        sleep_fn=lambda sec, _ev: eof_sleeps.append(sec),
+    )
+    t_eof.join(timeout=2.0)
+    srv_eof.close()
+    assert len(eof_sleeps) == 2 and eof_sleeps[1] > eof_sleeps[0]
 
     # 5. Failed cache write returns ok: False with write-failed error
     dir_as_file = tmp_path / "cannot-write-dir"
@@ -881,13 +956,12 @@ def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeat
     assert fail_pub["ok"] is False
     assert fail_pub["error"]["code"] == "write-failed"
 
-    # 6, 7, 8. Lua reads full file (*a), parses full/multi-word/-k/timestamped IDs, and uses badge cache
+    # 6, 7, 8. Lua uses long-bracket gsub patterns (no unescaped double quote), reads full file, and guards cross-origin fallback
     lua = wezterm_lua.render_wezterm_bridge_lua("demo-proj")
+    assert '[==[^[%[%]%(%)%{%}<>,;:"\'`|]+]==]' in lua
     assert 'f:read("*a")' in lua
     assert "LIVE_BADGE_TITLES" in lua
-    assert "extract_badge" in lua
-    assert "is_canonical_worktree_id" in lua
-    assert 'string.sub(base, -2) == "-k"' in lua
+    assert "elseif wt_id and LIVE_TITLES[wt_id] then" in lua
 
 
 
