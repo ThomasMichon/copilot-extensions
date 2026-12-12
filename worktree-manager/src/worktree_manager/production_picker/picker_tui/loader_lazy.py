@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import os
 import threading
+from collections.abc import Callable
+from typing import Any
 
 _PING_TIMEOUT_SECS = 5
 # A bare reachability probe -- deliberately NOT the full list/classify hardening
@@ -68,8 +70,22 @@ class LazyLoadMixin:
     core methods (``self._spawn``, ``self._load_one``).
     """
 
+    _lock: threading.Lock
+    _sources: list[Any]
+    _state: dict[str, str]
+    _records: dict[str, list[dict[str, Any]]]
+    _error: dict[str, Any]
+    _gen: dict[str, int]
+    _pinged_only: set[str]
+    _procs_by_source: dict[str, Any]
+    _procs_lock: threading.Lock
+    _active_source: Any
+    _cancelled: threading.Event
+    _spawn: Callable[[list[str], float], Any]
+    _load_one: Callable[[Any, int], Any]
+
     @staticmethod
-    def _matches_focus(source, focus_keys) -> bool:
+    def _matches_focus(source: Any, focus_keys: Any) -> bool:
         return (
             source.key in focus_keys
             or source.cache_key in focus_keys
@@ -77,7 +93,7 @@ class LazyLoadMixin:
             or (source.machine, source.env) in focus_keys
         )
 
-    def _ping_one(self, source, gen: int | None = None):
+    def _ping_one(self, source: Any, gen: int | None = None) -> None:
         """Cheap connectivity-only probe standing in for a deferred full load.
 
         Sets the SAME ``ready``/``failed`` state the operator already reads as
@@ -97,7 +113,8 @@ class LazyLoadMixin:
         cancellation in play)."""
         if gen is None:
             gen = self._gen.get(source.cache_key, 0)
-        from ... import resident_picker
+        from ... import fleet_mirror_transport, resident_picker
+        from . import data_ssh
         from .data_ssh import _project
         from .loader_current_feed import ReadFailure
 
@@ -107,6 +124,29 @@ class LazyLoadMixin:
             or self._gen.get(source.cache_key, 0) != gen,
         ):
             return
+        # Consult the local warm fleet mirror before spawning an SSH probe so
+        # subscribed peers (including offline peers with cached stale rows) do
+        # not pay SSH cold-start or drop out of _pinged_only before navigation.
+        origin_env_id = fleet_mirror_transport.origin_env_id_for_source(
+            source, machine_ssh_kind=data_ssh.SOURCE_KIND_MACHINE_SSH
+        )
+        if origin_env_id is not None:
+            root = resident_picker.root_for(_project())
+            if root is not None:
+                mirrored_peer = fleet_mirror_transport.probe_mirror_peer(
+                    root, _project(), origin_env_id=origin_env_id
+                )
+                if mirrored_peer is not None:
+                    with self._lock:
+                        if (
+                            source.cache_key not in self._pinged_only
+                            or self._gen.get(source.cache_key, 0) != gen
+                        ):
+                            return
+                        self._records[source.cache_key] = []
+                        self._state[source.cache_key] = "ready"
+                        self._error[source.cache_key] = ""
+                    return
         try:
             if self._cancelled.is_set():
                 return
@@ -162,7 +202,7 @@ class LazyLoadMixin:
                 )[0]
                 self._error[source.cache_key] = ReadFailure(reason, kind="connection")
 
-    def ensure_loaded(self, key) -> bool:
+    def ensure_loaded(self, key: Any) -> bool:
         """Promote one ping-only source to a real listing (picker-lazy-
         per-machine-loading): the operator just navigated onto its tab.
 
@@ -198,7 +238,7 @@ class LazyLoadMixin:
             keys = list(self._pinged_only)
         return sum(1 for k in keys if self.ensure_loaded(k))
 
-    def cancel_source(self, key) -> bool:
+    def cancel_source(self, key: Any) -> bool:
         """Stop this source's in-flight fetch (nav-away) without disturbing
         an already-resolved source's last-good rows.
 
@@ -252,7 +292,9 @@ class LazyLoadMixin:
         # Deferred import: `data_ssh` composes this mixin into `LiveLoader`,
         # so a top-level import here would be circular (see this package's
         # existing `from . import data_ssh` deferred-import convention).
-        from .data_ssh import _kill_proc_tree
+        from .data_ssh import _kill_proc_tree as _raw_kill_proc_tree
+
+        kill_proc_tree: Any = _raw_kill_proc_tree
         with self._lock:
             src = next(
                 (s for s in self._sources if self._matches_focus(s, {key})),
@@ -274,5 +316,5 @@ class LazyLoadMixin:
                 self._state[src.cache_key] = "ready"
                 self._records[src.cache_key] = []
         for p in procs:
-            _kill_proc_tree(p)
+            kill_proc_tree(p)
         return True
