@@ -1812,3 +1812,114 @@ test("evicted history evidence never authorizes a duplicate submission", async (
   assert.equal(original.handoff_stage, "consumed");
   assert.equal(f.sends.filter((send) => /msg-id="1"/.test(send.prompt)).length, 0);
 });
+
+test("long-poll sends wait_ms, fires readiness callback, and cools down sdk_accepted recovery", async () => {
+  const f = managedFixture();
+  f.capabilities.retained_inbox_long_poll = 1;
+  const accepted = f.started("sdk_accepted");
+  let readinessWakes = 0;
+  f.after = (_method, path, _body, result) => {
+    if (path.endsWith("/poll")) result.readiness_controls_pending = true;
+  };
+  const inbox = f.managed("consumer-lp", {
+    longPollMs: 12_000,
+    onReadinessControlsPending: () => { readinessWakes++; },
+  });
+  f.run();
+  await inbox.tick(sid);
+  assert.equal(inbox.isLongPolling(), true);
+  assert.equal(readinessWakes, 1);
+  const pollCall = f.calls.find((c) => c.path.endsWith("/poll"));
+  assert.equal(pollCall.body.wait_ms, 12_000);
+
+  // Subsequent ticks inside the history cooldown must skip /recovery instead of hammering every 2s.
+  const recoveryBefore = f.calls.filter((c) => c.path.includes("/recovery?")).length;
+  f.clock += 2_000;
+  await inbox.tick(sid);
+  f.clock += 2_000;
+  await inbox.tick(sid);
+  assert.equal(f.calls.filter((c) => c.path.includes("/recovery?")).length, recoveryBefore);
+
+  // Live consumption observation immediately clears the cooldown and settles the receipt.
+  inbox.observe(sid, f.history(accepted));
+  await inbox.tick(sid);
+  assert.equal(accepted.handoff_stage, "consumed");
+});
+
+test("wake() aborts an in-flight long-poll cleanly without triggering error backoff", async () => {
+  const f = managedFixture();
+  f.capabilities.retained_inbox_long_poll = 1;
+  let pollAborted = false;
+  const origRequest = f.request;
+  let releaseSecondPoll;
+  let pollCount = 0;
+  f.request = async (method, path, body, options) => {
+    if (path.endsWith("/poll")) {
+      pollCount++;
+      if (pollCount === 2) {
+        return await new Promise((resolve, reject) => {
+          releaseSecondPoll = resolve;
+          options?.signal?.addEventListener("abort", () => {
+            pollAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          }, { once: true });
+        });
+      }
+    }
+    return origRequest(method, path, body);
+  };
+  const inbox = f.managed("consumer-wake", { longPollMs: 12_000 });
+  f.run();
+  await inbox.tick(sid); // enroll + first poll
+  const second = inbox.tick(sid);
+  await tick();
+  inbox.wake();
+  const outcome = await second;
+  assert.equal(pollAborted, true);
+  assert.equal(outcome, "idle");
+  // Immediate follow-up tick (no 30s clock advance) must execute, proving no error backoff.
+  f.idle();
+  await inbox.tick(sid);
+  assert.equal(pollCount, 3);
+  void releaseSecondPoll;
+});
+
+test("long-poll disables status during retry cooldown, honors failed-history accepted cooldown, and uses zero-wait for eligible nudge", async () => {
+  // 1. Failed bounded history read keeps sdk_accepted in deferred, yet still cools down /recovery.
+  const f = managedFixture();
+  f.capabilities.retained_inbox_long_poll = 1;
+  f.started("sdk_accepted");
+  f.session.rpc.eventLog = { read: async () => { throw new Error("transient log error"); } };
+  const inbox = f.managed("consumer-err", { longPollMs: 12_000 });
+  f.run();
+  await inbox.tick(sid);
+  const recAfterFirst = f.calls.filter((c) => c.path.includes("/recovery?")).length;
+  f.clock += 2_000;
+  await inbox.tick(sid);
+  assert.equal(f.calls.filter((c) => c.path.includes("/recovery?")).length, recAfterFirst);
+
+  // 2. Transient /poll error puts inbox in 30s retry cooldown -> isLongPolling() becomes false until retryAt.
+  let failPoll = true;
+  f.after = (_method, path) => {
+    if (failPoll && path.endsWith("/poll")) {
+      throw Object.assign(new Error("503 unavailable"), { status: 503 });
+    }
+  };
+  await inbox.tick(sid);
+  assert.equal(inbox.isLongPolling(), false);
+  f.clock += 30_000;
+  assert.equal(inbox.isLongPolling(), true);
+  failPoll = false;
+
+  // 3. When an eligible resume nudge is ready on idle, /poll uses wait_ms: 0 instead of 12_000.
+  const f2 = managedFixture();
+  f2.capabilities.retained_inbox_long_poll = 1;
+  const orig = f2.started("unknown");
+  f2.events = [f2.history(orig)];
+  const inbox2 = f2.managed("consumer-nudge", { longPollMs: 12_000 });
+  f2.idle();
+  await inbox2.tick(sid);
+  const pollCall = f2.calls.find((c) => c.path.endsWith("/poll"));
+  assert.equal(pollCall.body.wait_ms, 0);
+  assert.equal(f2.nudges(), 1);
+});
