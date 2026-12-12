@@ -340,6 +340,37 @@ def test_remote_action_validation_and_command_building() -> None:
         build_ssh_action_argv(resume_req, control_path="-oBad=1")
 
 
+def test_remote_action_parts_parse_against_real_cli_parser() -> None:
+    """Every forwarded remote action must parse cleanly against the real agent-worktrees CLI parser."""
+    from agent_worktrees import __main__ as aw_main
+
+    aw_main._load_full_command_surface()
+    parser = aw_main.build_parser()
+    peer = PeerSpec(origin_env_id="node-b:linux", project="demo", ssh_alias="node-b")
+
+    cases = [
+        RemoteActionRequest(peer=peer, action="embody", worktree_id="wt-1", fresh=True),
+        RemoteActionRequest(peer=peer, action="resume", worktree_id="wt-1"),
+        RemoteActionRequest(peer=peer, action="stop", worktree_id="wt-1", grace_seconds=12),
+        RemoteActionRequest(
+            peer=peer, action="set-startup-policy", worktree_id="wt-1", startup_policy="auto-embody"
+        ),
+    ]
+    for req in cases:
+        parts = build_remote_action_parts(req)
+        # Strip leading binary + top-level --project <name> flags handled before subcommand parsing.
+        assert parts[:3] == ["agent-worktrees", "--project", "demo"]
+        parsed = parser.parse_args(parts[3:])
+        if req.action == "embody":
+            assert parsed.command == "embody" and parsed.worktree_id == "wt-1" and parsed.fresh is True
+        elif req.action == "resume":
+            assert parsed.command == "embody" and parsed.worktree_id == "wt-1" and parsed.resume_head is True
+        elif req.action == "stop":
+            assert parsed.command == "restart" and parsed.worktree_id == "wt-1" and parsed.settle_timeout == 12.0
+        elif req.action == "set-startup-policy":
+            assert parsed.command == "status" and parsed.worktree_id == "wt-1" and parsed.startup_policy == "auto-embody"
+
+
 def test_execute_remote_action_success_failure_and_timeout() -> None:
     peer = PeerSpec(origin_env_id="node-b:linux", project="demo", ssh_alias="node-b")
     req = RemoteActionRequest(peer=peer, action="resume", worktree_id="wt-1")
