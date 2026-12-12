@@ -135,7 +135,7 @@ def test_collect_reviewer_tasks_pages_base_path_and_steer_helper() -> None:
         "status": "suspended",
         "hold_reason": None,
         "steering_revision": "rev-4",
-        "updated_at": "2026-12-12T23:00:00Z",
+        "updated_at": 1797118800.25,
         "payload_inline": tasks[0]["payload_inline"],
     }
     steer = build_retained_steer_request(newer, retained)
@@ -180,7 +180,9 @@ def test_collect_reviewer_tasks_pages_base_path_and_steer_helper() -> None:
         return subprocess.CompletedProcess(
             args=argv,
             returncode=0,
-            stdout=json.dumps({"id": "task-1", "updated_at": "2026-12-12T23:00:00Z"}),
+            stdout=json.dumps(
+                {"task": {"id": "task-1", "updated_at": 1797118800.25}, "wake": None}
+            ),
             stderr="",
         )
 
@@ -316,11 +318,7 @@ def test_collect_reviewer_tasks_pages_base_path_and_steer_helper() -> None:
 
         def fake_aba(argv: list[str], _timeout: float) -> subprocess.CompletedProcess[str]:
             if argv[1] == "list":
-                ts = (
-                    "2026-12-12T23:00:00Z"
-                    if phase["step"] == "initial_a"
-                    else "2026-12-12T23:05:00Z"
-                )
+                ts = 1797118800.25 if phase["step"] == "initial_a" else 1797118900.5
                 return subprocess.CompletedProcess(
                     args=argv,
                     returncode=0,
@@ -344,7 +342,7 @@ def test_collect_reviewer_tasks_pages_base_path_and_steer_helper() -> None:
             return subprocess.CompletedProcess(
                 args=argv,
                 returncode=0,
-                stdout=json.dumps({"id": "task-1", "updated_at": "2026-12-12T23:06:00Z"}),
+                stdout=json.dumps({"task": {"id": "task-1", "updated_at": 1797118950.75}}),
                 stderr="",
             )
 

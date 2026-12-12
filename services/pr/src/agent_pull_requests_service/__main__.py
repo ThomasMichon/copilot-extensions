@@ -27,13 +27,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == evaluation_client.COMMAND:
         return evaluation_client.run(args)
-    if args.command == http_master.COMMAND:
-        return http_master.run_command(args)
     if args.command in local_client.COMMANDS:
         return local_client.run(args)
     if args.command in filtered_client.COMMANDS:
         return filtered_client.run(args)
     try:
+        if args.command == http_master.COMMAND:
+            return http_master.run_command(args)
         from .hosting import ready, run
 
         if args.command == "ready":

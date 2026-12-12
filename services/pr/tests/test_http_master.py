@@ -378,3 +378,41 @@ def test_http_master_concurrency_saturation_deadlines_and_slot_recovery() -> Non
         release.set()
         server.close()
         thread.join(timeout=5)
+
+
+def test_serve_master_sanitizes_capability_command_timeout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import subprocess
+
+    from agent_pull_requests_service import __main__ as service_main
+    from agent_pull_requests_service.http_master import read_capability_command
+
+    secret_arg = "--secret-marker-do-not-log"
+
+    def raise_timeout(argv: list[str], **_kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired(argv, 10.0)
+
+    monkeypatch.setattr(subprocess, "run", raise_timeout)
+    with pytest.raises(ValueError, match="capability command timed out or failed") as exc_info:
+        read_capability_command(["/usr/bin/fake-vault", secret_arg])
+    assert secret_arg not in str(exc_info.value)
+
+    rc = service_main.main(
+        [
+            "serve-master",
+            "--namespace",
+            "ns-test",
+            "--target",
+            "project",
+            "--socket",
+            "/tmp/nonexistent-pr-service.sock",
+            "--capability-command-arg",
+            "/usr/bin/fake-vault",
+            f"--capability-command-arg={secret_arg}",
+        ]
+    )
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "serve-master unavailable (ValueError)" in captured.err
+    assert secret_arg not in captured.err and secret_arg not in captured.out

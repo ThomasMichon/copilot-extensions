@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -165,6 +166,17 @@ def _parse_json_list(raw: str) -> list[dict[str, Any]]:
     return [row for row in parsed if isinstance(row, dict)]
 
 
+def _normalize_updated_at(value: Any) -> str | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return str(value) if math.isfinite(value) else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped if stripped else None
+    return None
+
+
 def _load_steer_cache(path: Path | None) -> dict[str, dict[str, Any]]:
     if path is None or path.is_symlink() or not path.is_file():
         return {}
@@ -174,16 +186,22 @@ def _load_steer_cache(path: Path | None) -> dict[str, dict[str, Any]]:
         return {}
     if not isinstance(raw, dict):
         return {}
-    return {
-        str(k): v
-        for k, v in raw.items()
-        if isinstance(k, str)
-        and isinstance(v, dict)
-        and isinstance(v.get("steering_revision"), str)
-        and isinstance(v.get("updated_at"), str)
-        and bool(v["updated_at"])
-        and isinstance(v.get("candidate"), dict)
-    }
+    loaded: dict[str, dict[str, Any]] = {}
+    for k, v in raw.items():
+        if (
+            isinstance(k, str)
+            and isinstance(v, dict)
+            and isinstance(v.get("steering_revision"), str)
+            and isinstance(v.get("candidate"), dict)
+        ):
+            norm_ts = _normalize_updated_at(v.get("updated_at"))
+            if norm_ts is not None:
+                loaded[k] = {
+                    "steering_revision": v["steering_revision"],
+                    "updated_at": norm_ts,
+                    "candidate": v["candidate"],
+                }
+    return loaded
 
 
 def _save_steer_cache(path: Path | None, cache: dict[str, dict[str, Any]]) -> None:
@@ -309,11 +327,10 @@ def steer_retained_tasks(
 
             new_payload = json.loads(str(task.get("payload_inline") or "{}"))
             new_cand = new_payload.get("candidate")
-            list_updated_at = existing.get("updated_at")
-            has_updated_at = isinstance(list_updated_at, str) and bool(list_updated_at.strip())
+            list_updated_at = _normalize_updated_at(existing.get("updated_at"))
             cached = cache.get(task_id)
             if (
-                has_updated_at
+                list_updated_at is not None
                 and cached is not None
                 and cached.get("steering_revision") == list_revision
                 and cached.get("updated_at") == list_updated_at
@@ -353,7 +370,7 @@ def steer_retained_tasks(
             last_cand = _extract_last_candidate(existing, prior_steers)
             steer = build_retained_steer_request(task, existing, prior_steers=prior_steers)
             if steer is None:
-                if has_updated_at and isinstance(last_cand, dict):
+                if list_updated_at is not None and isinstance(last_cand, dict):
                     cache[task_id] = {
                         "steering_revision": list_revision,
                         "updated_at": list_updated_at,
@@ -390,11 +407,16 @@ def steer_retained_tasks(
             submitted_updated_at: str | None = None
             try:
                 submit_doc = json.loads(submit_proc.stdout)
-                if isinstance(submit_doc, dict) and isinstance(submit_doc.get("updated_at"), str):
-                    submitted_updated_at = submit_doc["updated_at"]
+                if isinstance(submit_doc, dict):
+                    task_obj = (
+                        submit_doc["task"]
+                        if isinstance(submit_doc.get("task"), dict)
+                        else submit_doc
+                    )
+                    submitted_updated_at = _normalize_updated_at(task_obj.get("updated_at"))
             except ValueError:
                 submitted_updated_at = None
-            if submitted_updated_at:
+            if submitted_updated_at is not None:
                 cache[task_id] = {
                     "steering_revision": list_revision,
                     "updated_at": submitted_updated_at,

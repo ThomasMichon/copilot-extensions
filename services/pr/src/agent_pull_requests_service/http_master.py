@@ -95,17 +95,20 @@ def read_capability_command(argv: Sequence[str], *, timeout: float = 10.0) -> st
     extra: dict[str, Any] = {}
     if sys.platform == "win32":
         extra["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    proc = subprocess.run(
-        list(argv),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        timeout=timeout,
-        **extra,
-    )
+    try:
+        proc = subprocess.run(
+            list(argv),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=timeout,
+            **extra,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        raise ValueError("capability command timed out or failed") from None
     if proc.returncode != 0:
         raise ValueError("capability command exited non-zero")
     return _validate_capability(proc.stdout.rstrip("\r\n"))
