@@ -718,6 +718,11 @@ def run_queue_schema_migrations(
         "CREATE INDEX IF NOT EXISTS idx_spawn_res_state_reserved_at"
         " ON spawn_reservations(state, reserved_at DESC)"
     )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_spawn_res_conclusion_state_reserved_at"
+        " ON spawn_reservations(conclusion_state, state, reserved_at DESC)"
+        " WHERE conclusion_state IS NOT NULL"
+    )
     conn.execute("BEGIN IMMEDIATE")
     try:
         conn.execute("DROP INDEX IF EXISTS idx_spawn_res_exclusive_active")

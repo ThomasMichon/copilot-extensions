@@ -525,8 +525,10 @@ class QueueClaimQueriesMixin:
         if task_id is not None:
             clauses.append("r.task_id = ?")
             params.append(task_id)
+        single_state = False
         if state is not None:
             states = [state] if isinstance(state, str) else list(state)
+            single_state = len(states) == 1
             clauses.append(f"r.state IN ({','.join('?' * len(states))})")
             params.extend(states)
         if latest_only:
@@ -557,6 +559,7 @@ class QueueClaimQueriesMixin:
             and task_id is None
             and native_release_pending is not True
             and conclusion_state is None
+            and not single_state
         )
         if pool_accountable and not drive_from_bindings:
             clauses.append(

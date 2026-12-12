@@ -133,10 +133,50 @@ def test_spawn_reservation_latest_only_and_pool_accountable_query_plans(tmp_path
         )
         assert len(conc_rows) <= 1
         conc_sqls = [(s, p) for s, p in executed if "SELECT r.*" in s and "conclusion_state" in s]
+        executed.clear()
+
+        settled_conc_rows = queue.list_reservations(
+            state="settled",
+            conclusion_state="pending",
+            limit=10,
+        )
+        assert len(settled_conc_rows) == 0
+        settled_conc_sqls = [
+            (s, p) for s, p in executed
+            if "SELECT r.*" in s and "conclusion_state" in s and "r.state IN" in s
+        ]
+        executed.clear()
+
+        single_state_acct_rows = queue.list_reservations(
+            pool_accountable=True,
+            state="spawned",
+            limit=10,
+        )
+        assert len(single_state_acct_rows) == 0
+        single_state_acct_sqls = [
+            (s, p) for s, p in executed
+            if "SELECT r.*" in s and "r.state IN" in s and "pool_reservation_bindings" in s
+        ]
+        executed.clear()
+
+        broad_state_acct_rows = queue.list_reservations(
+            pool_accountable=True,
+            state=("reserved", "spawned", "settled"),
+            limit=10,
+        )
+        assert len(broad_state_acct_rows) <= 10
+        broad_state_acct_sqls = [
+            (s, p) for s, p in executed
+            if "SELECT r.*" in s and "r.state IN" in s and "CROSS JOIN spawn_reservations" in s
+        ]
     finally:
         setattr(queue, "_connect", orig_connect)
 
-    assert latest_sqls and unfiltered_sqls and failed_sqls and acct_sqls and inst_sqls and rel_sqls and conc_sqls
+    assert (
+        latest_sqls and unfiltered_sqls and failed_sqls and acct_sqls
+        and inst_sqls and rel_sqls and conc_sqls and settled_conc_sqls
+        and single_state_acct_sqls and broad_state_acct_sqls
+    )
 
     def _explain(sql: str, params: Any) -> str:
         with queue._connect() as conn:
@@ -169,3 +209,15 @@ def test_spawn_reservation_latest_only_and_pool_accountable_query_plans(tmp_path
 
     p_conc = _explain(*conc_sqls[0])
     assert "idx_spawn_res_conclusion" in p_conc and "SCAN p" not in p_conc, p_conc
+
+    p_settled_conc = _explain(*settled_conc_sqls[0])
+    assert "idx_spawn_res_conclusion_state_reserved_at" in p_settled_conc, p_settled_conc
+    assert "USE TEMP B-TREE" not in p_settled_conc, p_settled_conc
+
+    p_single_state_acct = _explain(*single_state_acct_sqls[0])
+    assert "idx_spawn_res_state_reserved_at" in p_single_state_acct, p_single_state_acct
+    assert "SCAN p" not in p_single_state_acct, p_single_state_acct
+    assert "USE TEMP B-TREE" not in p_single_state_acct, p_single_state_acct
+
+    p_broad_state_acct = _explain(*broad_state_acct_sqls[0])
+    assert "SCAN r" not in p_broad_state_acct and "pool_reservation_bindings" in p_broad_state_acct, p_broad_state_acct
