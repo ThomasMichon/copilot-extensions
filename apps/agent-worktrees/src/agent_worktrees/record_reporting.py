@@ -116,12 +116,15 @@ def same_reporter(left: WorktreeRecord, right: WorktreeRecord) -> bool:
 
 def load_local(
     path: Path, *, copy_result: bool = True, reporting_context: LocalExecutionContext | None = None,
+    stat_result: os.stat_result | None = None,
 ) -> WorktreeRecord:
     """Keep naming outside the durable-data cache, including its no-copy path."""
     from . import record_cache, record_machine_identity, tracking
     from .pr_publication_state import loaded
 
-    record = record_cache.cached_load(path, tracking._load_record_uncached, copy_result=copy_result)
+    record = record_cache.cached_load(
+        path, tracking._load_record_uncached, copy_result=copy_result, stat_result=stat_result,
+    )
     if not copy_result:
         record = copy.copy(record)
     try:
