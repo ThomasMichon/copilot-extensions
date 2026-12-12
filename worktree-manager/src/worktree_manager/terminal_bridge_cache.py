@@ -84,11 +84,19 @@ def _is_feed_error(frame: dict[str, Any]) -> bool:
 
 
 def _is_initial_done(frame: dict[str, Any]) -> bool:
-    if frame.get("done") is True or frame.get("event") in {"ready", "snapshot_done", "done"}:
+    if (
+        frame.get("type") == "done"
+        or frame.get("done") is True
+        or frame.get("event") in {"ready", "snapshot_done", "done"}
+    ):
         return True
-    result = frame.get("result")
-    if isinstance(result, dict):
-        if result.get("done") is True or result.get("event") in {"ready", "snapshot_done", "done"}:
+    for key in ("result", "event", "frame"):
+        nested = frame.get(key)
+        if isinstance(nested, dict) and (
+            nested.get("type") == "done"
+            or nested.get("done") is True
+            or nested.get("event") in {"ready", "snapshot_done", "done"}
+        ):
             return True
     return False
 

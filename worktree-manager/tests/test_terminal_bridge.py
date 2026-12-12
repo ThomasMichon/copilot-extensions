@@ -678,7 +678,7 @@ def test_review_round3_fail_closed_slot_remote_parked_and_cache_publisher(
     assert len(sleeps) == 2 and sleeps[1] > sleeps[0]
     assert seen_reqs[0]["payload"]["project"] == "demo-proj"
 
-    # (b) Multipart initial publication drains through done barrier, then wakes on subsequent delta
+    # (b) Multipart initial publication using real worktrees-feed wire format ({"type":"done"} / {"type":"commit"})
     srv_ok = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
     srv_ok.bind(("127.0.0.1", 0))
     srv_ok.listen(2)
@@ -695,9 +695,9 @@ def test_review_round3_fail_closed_slot_remote_parked_and_cache_publisher(
                 raw = conn.recv(4096)
                 if not raw:
                     continue
-                conn.sendall(b'{"version":1,"result":{"event":"chunk","done":false}}\n')
-                conn.sendall(b'{"version":1,"result":{"event":"snapshot_done","done":true}}\n')
-                conn.sendall(b'{"version":1,"result":{"event":"delta"}}\n')
+                conn.sendall(b'{"type":"row","worktree":{"id":"wt-1234"}}\n')
+                conn.sendall(b'{"type":"done","cursor":1}\n')
+                conn.sendall(b'{"type":"commit","cursor":2}\n')
                 break
 
     t_ok = _threading.Thread(target=_serve_multipart, daemon=True)
@@ -720,6 +720,17 @@ def test_review_round3_fail_closed_slot_remote_parked_and_cache_publisher(
     srv_ok.close()
     assert res_ok["iterations"] == 2
     assert sleeps_ok == []
+
+    # 6. parked-prompt rejects partial or empty SSH pairs instead of falling back to local resume
+    assert terminal_bridge_cli.main([
+        "parked-prompt", "--project", "demo-proj", "--worktree-id", "rem-park-11aa", "--ssh-alias", "node-b-ssh",
+    ]) == 2
+    assert terminal_bridge_cli.main([
+        "parked-prompt", "--project", "demo-proj", "--worktree-id", "rem-park-11aa", "--ssh-shell", "bash",
+    ]) == 2
+    assert terminal_bridge_cli.main([
+        "parked-prompt", "--project", "demo-proj", "--worktree-id", "rem-park-11aa", "--ssh-alias", " ", "--ssh-shell", "bash",
+    ]) == 2
 
 
 

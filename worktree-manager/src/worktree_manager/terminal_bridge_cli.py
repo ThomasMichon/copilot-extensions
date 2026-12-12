@@ -229,6 +229,14 @@ def _run_jump(
 
 
 def _run_parked_prompt(args: argparse.Namespace) -> int:
+    has_alias = args.ssh_alias is not None
+    has_shell = args.ssh_shell is not None
+    if has_alias != has_shell:
+        print("error: --ssh-alias and --ssh-shell must both be provided for remote parked recovery", file=sys.stderr)
+        return 2
+    if has_alias and (not str(args.ssh_alias).strip() or not str(args.ssh_shell).strip()):
+        print("error: --ssh-alias and --ssh-shell must be non-empty", file=sys.stderr)
+        return 2
     label = f"{args.worktree_id}" + (f" ({args.title})" if args.title else "")
     host = f" on {args.machine}" if args.machine else ""
     print()
