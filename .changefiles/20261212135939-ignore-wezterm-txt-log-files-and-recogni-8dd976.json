@@ -1,0 +1,9 @@
+{
+  "comment": "Ignore WezTerm .txt/.log files and recognize Windows default 'sock' socket in WezTermCliBackend",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

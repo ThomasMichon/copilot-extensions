@@ -263,6 +263,25 @@ class WezTermCliBackend:
     def is_available(self) -> bool:
         return self.executable_path() is not None
 
+    @staticmethod
+    def _is_candidate_socket(path: Path) -> bool:
+        name = path.name
+        if name.endswith((".txt", ".log")):
+            return False
+        if name != "sock" and not name.startswith(
+            ("gui-sock-", "wezterm-mux-sock-", "default-org.wezfurlong.wezterm")
+        ):
+            return False
+        try:
+            st = path.lstat()
+        except OSError:
+            return False
+        import stat as _stat
+
+        if _stat.S_ISDIR(st.st_mode):
+            return False
+        return True
+
     def _discover_candidate_sockets(self) -> list[Path]:
         candidate_dirs: list[Path] = []
         xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
@@ -275,7 +294,7 @@ class WezTermCliBackend:
             try:
                 socks = sorted(
                     p for p in directory.iterdir()
-                    if p.name.startswith(("gui-sock-", "wezterm-mux-"))
+                    if self._is_candidate_socket(p)
                 )
             except OSError:
                 continue

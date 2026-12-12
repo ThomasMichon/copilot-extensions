@@ -1008,4 +1008,32 @@ def test_review_round3_keyed_close_knowledge_sibling_and_incarnation_parity(
     assert replayed_dir["replayed"] is True
 
 
+def test_wezterm_socket_discovery_ignores_txt_logs_and_finds_windows_sock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_home = tmp_path / "home"
+    wez_dir = fake_home / ".local" / "share" / "wezterm"
+    wez_dir.mkdir(parents=True)
+    # Realistic Windows ~/.local/share/wezterm/ layout: log files alongside the actual 'sock'.
+    (wez_dir / "log").write_text("", encoding="utf-8")
+    (wez_dir / "wezterm-mux-server.exe-log-47044.txt").write_text("log line\n", encoding="utf-8")
+    (wez_dir / "wezterm.exe-log-44308.txt").write_text("cli log\n", encoding="utf-8")
+    (wez_dir / "gui-sock-dir").mkdir()
+    sock = wez_dir / "sock"
+    sock.write_text("", encoding="utf-8")
+
+    monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    backend = terminal_control.WezTermCliBackend()
+    found = backend._discover_candidate_sockets()
+    assert found == [sock]
+    selected, key, _ = backend._select_socket()
+    assert selected == sock
+    assert key is not None and "sock" in key
+
+
+
 
