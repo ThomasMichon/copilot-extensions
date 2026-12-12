@@ -165,6 +165,18 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
             conn.execute(DESIRED_DEDUP_INDEX_SQL)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_repo ON tasks(repo)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at DESC)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_status_created_at"
+            " ON tasks(status, created_at DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_repo_created_at ON tasks(repo, created_at DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_repo_status_created_at"
+            " ON tasks(repo, status, created_at DESC)"
+        )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_tasks_exclusive ON tasks(exclusive_key) "
             "WHERE exclusive_key IS NOT NULL"

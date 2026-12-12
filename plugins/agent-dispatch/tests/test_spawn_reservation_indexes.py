@@ -221,3 +221,96 @@ def test_spawn_reservation_latest_only_and_pool_accountable_query_plans(tmp_path
 
     p_broad_state_acct = _explain(*broad_state_acct_sqls[0])
     assert "SCAN r" not in p_broad_state_acct and "pool_reservation_bindings" in p_broad_state_acct, p_broad_state_acct
+
+
+def test_task_list_queries_use_created_at_indexes_without_temp_sort(tmp_path: Path) -> None:
+    """Task listing and claim scans use created_at indexes instead of full scans / temp sorts."""
+    from agent_dispatch.core_v2 import schema as v2_schema
+
+    v2_conn = sqlite3.connect(":memory:")
+    v2_schema.init_schema(v2_conn)
+    v2_indexes = {
+        str(row[0])
+        for row in v2_conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='tasks'"
+        ).fetchall()
+    }
+    v2_conn.close()
+    expected_indexes = {
+        "idx_tasks_created_at",
+        "idx_tasks_status_created_at",
+        "idx_tasks_repo_created_at",
+        "idx_tasks_repo_status_created_at",
+    }
+    assert expected_indexes <= v2_indexes
+
+    queue = TaskQueue(tmp_path / "tasks.db")
+    for idx in range(12):
+        repo = "repo-a" if idx % 2 == 0 else "repo-b"
+        task = queue.create(title=f"task-{idx}", prompt="p", repo=repo)
+        assert isinstance(task, Task)
+        if idx % 3 == 0:
+            queue.abandon(task.id, permitted=True, reason="done")
+
+    with queue._connect() as conn:
+        indexes = {
+            str(row["name"])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='tasks'"
+            ).fetchall()
+        }
+        assert expected_indexes <= indexes
+
+    executed: list[tuple[str, Any]] = []
+    orig_connect = queue._connect
+
+    @contextmanager
+    def _recording_connect() -> Iterator[Any]:
+        with orig_connect() as conn:
+            yield _RecordingConn(conn, executed)
+
+    setattr(queue, "_connect", _recording_connect)
+    try:
+        unfiltered = queue.list(limit=5)
+        assert len(unfiltered) == 5
+        unfiltered_sql = [(s, p) for s, p in executed if "FROM tasks" in s and "ORDER BY created_at DESC" in s]
+        executed.clear()
+
+        by_repo = queue.list(repo="repo-a", limit=5)
+        assert len(by_repo) == 5
+        repo_sql = [(s, p) for s, p in executed if "FROM tasks" in s and "ORDER BY created_at DESC" in s]
+        executed.clear()
+
+        by_status = queue.list(status="abandoned", limit=5)
+        assert len(by_status) == 4
+        status_sql = [(s, p) for s, p in executed if "FROM tasks" in s and "ORDER BY created_at DESC" in s]
+        executed.clear()
+
+        by_repo_status = queue.list(repo="repo-a", status="abandoned", limit=5)
+        assert len(by_repo_status) == 2
+        repo_status_sql = [(s, p) for s, p in executed if "FROM tasks" in s and "ORDER BY created_at DESC" in s]
+        executed.clear()
+    finally:
+        setattr(queue, "_connect", orig_connect)
+
+    assert unfiltered_sql and repo_sql and status_sql and repo_status_sql
+
+    def _explain(sql: str, params: Any) -> str:
+        with queue._connect() as conn:
+            return " | ".join(
+                str(row["detail"])
+                for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()
+            )
+
+    p_unfiltered = _explain(*unfiltered_sql[0])
+    assert "idx_tasks_created_at" in p_unfiltered and "USE TEMP B-TREE" not in p_unfiltered, p_unfiltered
+
+    p_repo = _explain(*repo_sql[0])
+    assert "idx_tasks_repo_created_at" in p_repo and "USE TEMP B-TREE" not in p_repo, p_repo
+
+    p_status = _explain(*status_sql[0])
+    assert "idx_tasks_status_created_at" in p_status and "USE TEMP B-TREE" not in p_status, p_status
+
+    p_repo_status = _explain(*repo_status_sql[0])
+    assert "idx_tasks_repo_status_created_at" in p_repo_status and "USE TEMP B-TREE" not in p_repo_status, p_repo_status
+
