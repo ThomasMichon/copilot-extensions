@@ -37,6 +37,13 @@ from .single_instance import SingleInstance
 
 log = logging.getLogger("agent-dispatch.server")
 
+def _uvicorn_access_log_enabled() -> bool:
+    """Keep uvicorn per-request access logs opt-in so loopback polls don't bloat logs."""
+    return os.environ.get("AGENT_DISPATCH_ACCESS_LOG", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
 # Set once this coordinator process has logged a START lifecycle record, so the
 # shutdown path emits a matching STOP even after a cutover demotes us. One
 # coordinator per process, so a module-level flag is sufficient.
@@ -472,7 +479,14 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
             write_running_version()
         fed_runner = _maybe_start_federation(drain_gate=app.state.drain_gate)
         app.state.federation_runner = fed_runner
-        server = uvicorn.Server(uvicorn.Config(app, log_level="info", log_config=None))
+        server = uvicorn.Server(
+            uvicorn.Config(
+                app,
+                log_level="info",
+                log_config=None,
+                access_log=_uvicorn_access_log_enabled(),
+            )
+        )
         # /shutdown requests clean exit through the live server.
         app.state.uvicorn_server = server
         if start_lock is not None:
