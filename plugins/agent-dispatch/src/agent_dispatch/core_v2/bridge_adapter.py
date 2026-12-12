@@ -503,6 +503,7 @@ class HttpKeyedBridgeClient:
         project: str | None = None,
         target_dir: str | None = None,
         worktree_dir: str | None = None,
+        require_worktree_dir: bool = False,
         replay_only: bool = False,
         copilot_args: Sequence[str] | None = None,
     ) -> BridgeSessionRef:
@@ -524,6 +525,16 @@ class HttpKeyedBridgeClient:
             remote_target=is_remote if effective_dir else False,
             replay_only=replay_only,
         )
+        if (
+            resolved_wt_dir
+            and require_worktree_dir
+            and not replay_only
+            and not conn.directory_creation_supported
+        ):
+            raise BridgePreAdmissionError(
+                "agent-bridge lost directory_keyed_creation capability before POST; "
+                "refusing to silently drop persisted worktree target_dir"
+            )
         payload: dict[str, Any] = {
             "caller_id": dedup_key,
             "creation_key": dedup_key,

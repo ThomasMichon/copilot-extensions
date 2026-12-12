@@ -4795,7 +4795,59 @@ def test_worktree_backed_launch_forwards_resolved_worktree_dir_to_bridge_core_v2
     assert "target_dir" not in captured_bodies[1]
     assert captured_bodies[1]["worktree_id"] == "wt-v2-1"
 
-    # 6. release_workspace evicts cached path entry.
+    # 6. Capability drop during path resolution: if Bridge loses directory_keyed_creation
+    # between supervisor preparation and ensure_session() POST, raise BridgePreAdmissionError
+    # BEFORE sending any POST so pending_launch_attempted & pending_launch_worktree_dir clear
+    # cleanly and the next cycle launches consistently in worktree-only form.
+    health_caps.clear()
+    health_caps["directory_keyed_creation"] = 1
+    health_caps["directory_keyed_creation_replay"] = 1
+    captured_bodies.clear()
+    drop_next_post[0] = False
+
+    class _DroppingCapWorkspaces:
+        def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
+            return "wt-race-1"
+
+        def resolve_workspace_path(self, worktree_id: str, *, repo: str | None = None) -> str:
+            health_caps.pop("directory_keyed_creation", None)
+            return wt_path
+
+        def release_workspace(self, worktree_id: str, *, task_id: str, repo: str | None = None) -> bool:
+            return True
+
+    db_race = tmp_path / "wt-cap-race.db"
+    store_race = TaskStoreV2(db_race)
+    sup_race = SupervisorV2(
+        store=store_race,
+        bridge=bridge,
+        workspaces=_DroppingCapWorkspaces(),
+        supervisor_id="lane:wt-race",
+        repo="forge.example/org/app",
+        target="pr-reviewer",
+        labels=["pr-review"],
+    )
+    t_race = store_race.create_task(
+        repo="forge.example/org/app", prompt="race", labels=["pr-review"], now=10.0
+    ).task
+    r_race = sup_race.run_cycle(now=12.0)
+    assert r_race.dispatched == []
+    assert any("BridgePreAdmissionError" in e or "directory_keyed_creation" in e for e in r_race.errors)
+    assert captured_bodies == []  # NO POST sent with mismatched request form!
+    mid_race = store_race.get_task(t_race.id)
+    assert mid_race is not None
+    assert mid_race.pending_launch_attempted is False
+    assert mid_race.pending_launch_worktree_dir is None
+    assert mid_race.pending_worktree_id == "wt-race-1"
+
+    # Next cycle after backoff re-probes capabilities -> chooses worktree-only consistently!
+    assert sup_race.run_cycle(now=60.0).dispatched == [t_race.id]
+    assert len(captured_bodies) == 1
+    assert captured_bodies[0]["worktree_id"] == "wt-race-1"
+    assert "target_dir" not in captured_bodies[0]
+    store_race.close()
+
+    # 7. release_workspace evicts cached path entry.
     assert ws.release_workspace(wt_id, task_id="t1", repo="forge.example/org/app") is True
     assert ("app", wt_id) not in ws._path_map
     store.close()

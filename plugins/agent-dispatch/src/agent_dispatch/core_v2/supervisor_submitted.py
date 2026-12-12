@@ -718,6 +718,8 @@ class _SupervisorSubmittedMixin:
                     if isinstance(raw_wt_path, str) and raw_wt_path.strip():
                         launch_worktree_dir = raw_wt_path.strip()
                         ensure_kwargs["worktree_dir"] = launch_worktree_dir
+                        if "require_worktree_dir" in ensure_params:
+                            ensure_kwargs["require_worktree_dir"] = True
                     else:
                         launch_worktree_dir = ""
                 else:
