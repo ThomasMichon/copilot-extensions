@@ -281,28 +281,61 @@ def test_plugin_contributed_related_yaml_fills_repos_the_anchor_omits(
     ]
 
 
-def test_anchor_related_entry_beats_plugin_contributed_entry(tmp_path: Path, copilot_home: Path) -> None:
+@pytest.mark.parametrize(("entry", "expected"), [
+    ("{plugins: [own@local]}", [PluginRef("own@local")]),
+    ("{}", []),
+    ("", []),  # bare ``sample:`` is null
+])
+def test_anchor_related_entry_beats_plugin_contributed_entry(
+    tmp_path: Path, copilot_home: Path, entry: str, expected: list[PluginRef],
+) -> None:
     _contributor(tmp_path, copilot_home, "marketplace")
-    _write_related(tmp_path, "related:\n  sample:\n    plugins: [own@local]\n")
-    assert rp.related_plugins_for_repo("sample", anchors=[tmp_path]) == [PluginRef("own@local")]
+    _write_related(tmp_path, f"related:\n  sample: {entry}\n")
+    assert rp.related_plugins_for_repo("sample", anchors=[tmp_path]) == expected
+
+
+def _topology(
+    monkeypatch: pytest.MonkeyPatch, anchor: Path, registry: Path | None, layout: str = "root",
+) -> None:
+    folder = {"root": "", "config-git": "config", "config-registered": "config"}
+    machines = anchor / folder.get(layout, ".agent-worktrees") / "machines.yaml"
+    if layout == "external-registered":  # a config directory outside the repo
+        machines = anchor.parent / f"{anchor.name}-external" / "machines.yaml"
+    machines.parent.mkdir(parents=True, exist_ok=True)
+    machines.write_text("machines: {}\n", encoding="utf-8")
+    if layout.endswith("-git"):
+        (anchor / ".git").mkdir()
+    fields = {"machines_yaml": str(machines)}
+    if layout == "source-repo":
+        fields["source_repo"] = str(anchor)
+    profile = type("_Prof", (), fields)()
+    config = type("_Cfg", (), {"topologies": {"dotfiles": profile}})()
+    monkeypatch.setattr(rp, "load_config", lambda: config)
+    monkeypatch.setattr(rp, "_registry_anchor", lambda name: registry)
+
+
+def _count_scans(monkeypatch: pytest.MonkeyPatch) -> list[Path | None]:
+    scan = rp._plugin_roots
+    scopes: list[Path | None] = []
+
+    def plugin_roots(scope: Path | None) -> list[Path]:
+        scopes.append(scope)
+        return scan(scope)
+
+    monkeypatch.setattr(rp, "_plugin_roots", plugin_roots)
+    return scopes
 
 
 def test_topology_anchor_may_delegate_all_related_entries_to_a_plugin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, copilot_home: Path,
 ) -> None:
     _contributor(tmp_path, copilot_home, "marketplace")
-    (tmp_path / "machines.yaml").write_text("machines: {}\n", encoding="utf-8")
-
-    class _Prof:
-        machines_yaml = str(tmp_path / "machines.yaml")
-
-    class _Cfg:
-        topologies = {"dotfiles": _Prof()}
-
-    monkeypatch.setattr(rp, "load_config", lambda: _Cfg())
-    monkeypatch.setattr(rp, "_registry_anchor", lambda name: None)
+    _topology(monkeypatch, tmp_path, registry=tmp_path)  # both topology sources name one anchor
+    scopes = _count_scans(monkeypatch)
     assert rp.control_plane_anchors() == [tmp_path]
+    assert scopes == []
     assert rp.related_plugins_for_repo("sample") == [PluginRef("optional@local", allow_missing=True)]
+    assert scopes == [tmp_path]
 
 
 def test_user_scope_plugins_contribute_without_any_anchor(
@@ -321,7 +354,8 @@ def test_user_scope_plugins_contribute_without_any_anchor(
     assert scopes == [None]
 
 
-def test_empty_anchor_list_consults_user_scope_installed_plugins(copilot_home: Path) -> None:
+def _user_contributor(copilot_home: Path) -> None:
+    """Install and enable at user scope a ``contrib`` plugin whose payload ships ``_OPTIONAL``."""
     payload = copilot_home / "installed-plugins" / "catalog" / "contrib"
     payload.mkdir(parents=True)
     (payload / "plugin.json").write_text(json.dumps({"name": "contrib"}), encoding="utf-8")
@@ -329,4 +363,29 @@ def test_empty_anchor_list_consults_user_scope_installed_plugins(copilot_home: P
         json.dumps({"enabledPlugins": {"contrib@catalog": True}}), encoding="utf-8",
     )
     _write_related(payload, _OPTIONAL)
+
+
+def test_empty_anchor_list_consults_user_scope_installed_plugins(copilot_home: Path) -> None:
+    _user_contributor(copilot_home)
     assert rp.related_plugins_for_repo("sample", anchors=[]) == [PluginRef("optional@local", allow_missing=True)]
+
+
+@pytest.mark.parametrize(("layout", "registered"), [
+    ("root", False), ("standard-git", False), ("config-git", False),
+    ("config-registered", True), ("external-registered", True), ("source-repo", True),
+])
+def test_contributor_disabled_by_the_project_stays_excluded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, copilot_home: Path, layout: str, registered: bool,
+) -> None:
+    _user_contributor(copilot_home)
+    settings = tmp_path / ".github" / "copilot" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"enabledPlugins": {"contrib@catalog": False}}), encoding="utf-8")
+    _topology(monkeypatch, tmp_path, registry=tmp_path if registered else None, layout=layout)
+    scopes = _count_scans(monkeypatch)
+    assert rp.control_plane_anchors() == [tmp_path]  # never the machines.yaml subdirectory
+    assert rp.related_plugins_for_repo("sample", anchors=[tmp_path]) == []
+    assert rp.related_plugins_for_repo("sample") == []
+    assert scopes == [tmp_path, tmp_path]  # one scan per lookup
+    monkeypatch.setattr(rp, "control_plane_anchors", lambda: [])
+    assert rp.related_plugins_for_repo("sample") == [PluginRef("optional@local", allow_missing=True)]

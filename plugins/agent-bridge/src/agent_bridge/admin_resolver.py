@@ -32,7 +32,6 @@ import logging
 import shutil
 import sys
 from dataclasses import replace
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -201,15 +200,12 @@ class AdminResolver:
             log.info(
                 "admin:%s -- daemon already elevated, spawning locally", name,
             )
-            # Only a repository-backed target has a checkout to prepare plugins in.
-            cwd = Path(target.cwd) if target.cwd else None
-            repository = bool(target.project) or (
-                cwd is not None and any((parent / ".git").exists() for parent in (cwd, *cwd.parents))
-            )
+            # Only a registered project has authoritative related plugins to prepare.
             return replace(
                 target, elevated=True,
                 local_plugin_preparation=(
-                    target.type == "local" and target.static_plugin_args is not None and repository
+                    target.type == "local" and target.static_plugin_args is not None
+                    and bool(target.project)
                 ),
             )
 

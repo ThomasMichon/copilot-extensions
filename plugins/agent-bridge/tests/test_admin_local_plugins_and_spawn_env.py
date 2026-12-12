@@ -53,11 +53,12 @@ def _already_elevated_admin(monkeypatch: pytest.MonkeyPatch, static: SpawnTarget
 
 @pytest.mark.parametrize(("backing", "plugin_args", "prepared"), [
     ("project", _PLUGIN_ARGS, True),
-    ("git-cwd", _PLUGIN_ARGS, True),
+    # A Git cwd alone names no registered project, so it has no related plugins to prepare.
+    ("git-cwd", _PLUGIN_ARGS, False),
     ("plain-cwd", _PLUGIN_ARGS, False),
     ("project", None, False),
 ])
-def test_already_elevated_windows_admin_target_prepares_only_repository_plugins(
+def test_already_elevated_windows_admin_target_prepares_only_project_plugins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backing: str, plugin_args: Any, prepared: bool,
 ) -> None:
     work = tmp_path / "work"
@@ -66,7 +67,7 @@ def test_already_elevated_windows_admin_target_prepares_only_repository_plugins(
     else:
         work.mkdir()
     static = SpawnTarget(
-        type="local", project="sample" if backing == "project" else None, cwd=str(work),
+        type="local", project="sample-project" if backing == "project" else None, cwd=str(work),
         static_plugin_args=plugin_args,
     )
 
@@ -74,6 +75,16 @@ def test_already_elevated_windows_admin_target_prepares_only_repository_plugins(
 
     assert target.elevated is True
     assert target.local_plugin_preparation is prepared
+    if backing == "git-cwd":
+        exe = str(tmp_path / "copilot.exe")
+        monkeypatch.setattr(transport, "_find_copilot", lambda *_args, **_kwargs: exe)
+        monkeypatch.setattr(hosting_policy, "require_path_hosting", lambda _path: None)
+        monkeypatch.setattr(venue_plugins, "prepare_local_plugins", AsyncMock(
+            side_effect=AssertionError("projectless git-cwd must not prepare plugins"),
+        ))
+        cmd, cwd, _env = asyncio.run(transport.resolve_local_launch(target))
+        assert (cmd[0], cwd) == (exe, str(work))
+        assert target.prepared_plugins is None
 
 
 def _contribute(tmp_path: Path, origin: str, allow_missing: bool) -> tuple[Path | None, str]:
