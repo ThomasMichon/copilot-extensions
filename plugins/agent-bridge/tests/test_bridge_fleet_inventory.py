@@ -450,7 +450,7 @@ async def test_selector_rejects_conflicting_heads_from_different_hosts(live: boo
 async def test_previous_v1_host_cannot_certify_a_missing_managed_alias() -> None:
     from agent_bridge.bridge_inventory import BridgeSelectionError, select_bridge
 
-    async def remote(_host: str) -> dict[str, Any]:
+    async def remote(_host: str, **_: object) -> dict[str, Any]:
         value = report("execution-host")
         value.pop("identity_version")
         return value
