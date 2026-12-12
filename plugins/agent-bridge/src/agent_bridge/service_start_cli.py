@@ -426,7 +426,11 @@ def _run_start(
     if cfg.idle_shutdown_seconds and cfg.idle_shutdown_seconds > 0:
         print(f"[agent-bridge] Idle shutdown after {cfg.idle_shutdown_seconds}s")
 
-    config_kwargs: dict[str, Any] = {"log_level": cfg.log_level, "ws": "wsproto"}
+    # Access lines go to the unrotated stdout capture (#8377) and grow without bound; debug only.
+    access_log = str(cfg.log_level).lower() == "debug"
+    config_kwargs: dict[str, Any] = {
+        "log_level": cfg.log_level, "ws": "wsproto", "access_log": access_log,
+    }
     if sys.platform == "win32":
         from .windows_proactor import resilient_loop_factory
 
