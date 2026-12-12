@@ -9,7 +9,26 @@ from ..identity import canonicalize_remote
 from ..steering import logical_candidate_digest
 
 _UPDATE_STEER_KEYS = frozenset({"fields", "idempotency_key", "message", "sender", "wake"})
-_STEERABLE_STATUSES = frozenset({"proposed", "queued", "claimed", "started", "suspended"})
+_ASSIGNED_STEERABLE_STATUSES = frozenset({"claimed", "started", "suspended"})
+
+
+def _is_assigned_steerable(matched: Mapping[str, Any]) -> bool:
+    status = matched.get("status")
+    if status in _ASSIGNED_STEERABLE_STATUSES:
+        return True
+    return bool(status == "queued" and int(matched.get("attempts") or 0) > 0)
+
+
+def _matches_exact_ref_and_prompt(
+    matched: Mapping[str, Any], fields: Mapping[str, Any],
+) -> bool:
+    """Treat matching explicit payload_ref + normalized prompt (with no inline payload) as unchanged."""
+    ref = fields.get("payload_ref")
+    if fields.get("payload_inline") is not None or not isinstance(ref, str) or not ref:
+        return False
+    if matched.get("payload_inline") is not None or matched.get("payload_ref") != ref:
+        return False
+    return (matched.get("prompt") or "") == (fields.get("prompt") or "")
 
 
 def validate_update_steer(row: dict[str, Any], *, error_cls: type[ValueError]) -> None:
@@ -79,11 +98,13 @@ def maybe_apply_update_steer(
             "coordinator did not return create_disposition on task create response; "
             "refusing emitter update_steer against an unsupported coordinator"
         )
-    if matched.get("status") not in _STEERABLE_STATUSES:
+    if not _is_assigned_steerable(matched):
         return matched
     if matched.get("awaiting_steer") or matched.get("hold_reason") is not None:
         return matched
     if not matches_emitter_scope(matched, fields):
+        return matched
+    if _matches_exact_ref_and_prompt(matched, fields):
         return matched
     if matched.get("candidate_digest_unavailable"):
         raise error_cls(
@@ -110,7 +131,6 @@ def maybe_apply_update_steer(
         task_id,
         fields=update_steer["fields"],
         idempotency_key=str(update_steer["idempotency_key"]).strip(),
-        candidate_digest=digest,
         expected_candidate_digest=current_digest,
         expected_repo=str(fields["repo"]),
         expected_source=str(fields["source"]),
@@ -121,7 +141,6 @@ def maybe_apply_update_steer(
         prompt=fields.get("prompt"),
         payload_inline=fields.get("payload_inline"),
         payload_ref=fields.get("payload_ref"),
-        update_candidate_fields=True,
     )
     if not isinstance(steered, dict):
         raise error_cls("emitter update_steer returned a non-object task response")

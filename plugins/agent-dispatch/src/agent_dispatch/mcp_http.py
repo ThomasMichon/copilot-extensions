@@ -585,7 +585,6 @@ def build_coordinator_mcp(
                 *,
                 fields: dict[str, Any],
                 idempotency_key: str,
-                candidate_digest: str,
                 expected_candidate_digest: str,
                 expected_repo: str,
                 expected_source: str,
@@ -596,16 +595,14 @@ def build_coordinator_mcp(
                 prompt: str | None = None,
                 payload_inline: str | None = None,
                 payload_ref: str | None = None,
-                update_candidate_fields: bool = False,
             ) -> dict[str, Any]:
                 from .steering import steer_wake_message
 
                 normalized_msg = steer_wake_message(task_id, message)
-                task = queue.submit_emitter_steer(
+                outcome = queue.submit_emitter_steer_outcome(
                     task_id,
                     fields=fields,
                     idempotency_key=idempotency_key,
-                    candidate_digest=candidate_digest,
                     expected_candidate_digest=expected_candidate_digest,
                     expected_repo=expected_repo,
                     expected_source=expected_source,
@@ -616,10 +613,10 @@ def build_coordinator_mcp(
                     prompt=prompt,
                     payload_inline=payload_inline,
                     payload_ref=payload_ref,
-                    update_candidate_fields=update_candidate_fields,
                 )
-                result = asdict(task)
-                _emit("task.steer", result)
+                result = asdict(outcome.task)
+                if outcome.event_type is not None:
+                    _emit(outcome.event_type, result)
                 return result
 
         try:

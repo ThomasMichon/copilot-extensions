@@ -24,6 +24,7 @@ import uuid
 
 from .queue_common import (
     DEFAULT_WAKE_DELIVERY_LEASE_SECONDS,
+    CompletionOutcome,
     Task,
     WakeOperation,
     _check_expected_status,
@@ -188,13 +189,19 @@ class QueueSteeringMixin:
             conn.execute("COMMIT")
         return result  # type: ignore[return-value]
 
+    def submit_emitter_steer_outcome(
+        self, task_id: str, **kwargs: Any,
+    ) -> CompletionOutcome:
+        """Delegate atomic guarded emitter update-steering with event outcome."""
+        from .queue_emitter_steer import submit_emitter_steer as _submit
+
+        return _submit(cast("TaskQueue", self), task_id, **kwargs)
+
     def submit_emitter_steer(
         self, task_id: str, **kwargs: Any,
     ) -> Task:
         """Delegate atomic guarded emitter update-steering to :mod:`queue_emitter_steer`."""
-        from .queue_emitter_steer import submit_emitter_steer as _submit
-
-        return _submit(cast("TaskQueue", self), task_id, **kwargs)
+        return self.submit_emitter_steer_outcome(task_id, **kwargs).task
 
     def submit_steer(
         self,

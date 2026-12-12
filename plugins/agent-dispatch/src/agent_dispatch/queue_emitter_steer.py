@@ -29,9 +29,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-_STEERABLE_STATUSES = frozenset({
-    Status.PROPOSED,
-    Status.QUEUED,
+_ASSIGNED_STEERABLE_STATUSES = frozenset({
     Status.CLAIMED,
     Status.STARTED,
     Status.SUSPENDED,
@@ -67,7 +65,6 @@ def submit_emitter_steer(
     *,
     fields: dict[str, Any],
     idempotency_key: str,
-    candidate_digest: str,
     expected_candidate_digest: str,
     expected_repo: str,
     expected_source: str,
@@ -78,16 +75,12 @@ def submit_emitter_steer(
     prompt: str | None = None,
     payload_inline: str | None = None,
     payload_ref: str | None = None,
-    update_candidate_fields: bool = False,
     now: float | None = None,
-) -> Task:
-    """Atomically apply a guarded, CAS-checked emitter candidate update."""
+) -> CompletionOutcome:
+    """Atomically apply a guarded, CAS-checked emitter update to an assigned task."""
     key = idempotency_key.strip() if isinstance(idempotency_key, str) else ""
     if not key:
         raise TaskError("emitter update-steer requires a non-empty idempotency_key")
-    digest = candidate_digest.strip() if isinstance(candidate_digest, str) else ""
-    if not digest:
-        raise TaskError("emitter update-steer requires a non-empty candidate_digest")
     expected_digest = (
         expected_candidate_digest.strip() if isinstance(expected_candidate_digest, str) else ""
     )
@@ -97,15 +90,17 @@ def submit_emitter_steer(
     if not (canon_repo and expected_source and expected_origin_ref and expected_dedup_key):
         raise TaskError("emitter update-steer requires complete expected emitter scope")
     normalized_prompt = "" if prompt is None else prompt
-    candidate_fields: dict[str, object] | None = (
-        {
-            "prompt": normalized_prompt,
-            "payload_inline": payload_inline,
-            "payload_ref": payload_ref,
-        }
-        if update_candidate_fields
-        else None
+    # Compute candidate digest and resolve any legacy baseline OUTSIDE the SQLite writer lock.
+    digest = logical_candidate_digest(
+        payload_inline=payload_inline,
+        payload_ref=payload_ref,
+        prompt=normalized_prompt,
     )
+    candidate_fields: dict[str, object] = {
+        "prompt": normalized_prompt,
+        "payload_inline": payload_inline,
+        "payload_ref": payload_ref,
+    }
     emitter_scope: dict[str, object] = {
         "repo": canon_repo,
         "source": expected_source,
@@ -128,7 +123,6 @@ def submit_emitter_steer(
         )
     except SteeringError as exc:
         raise TaskError(str(exc)) from exc
-    # Pre-resolve legacy baseline digest outside the SQLite writer lock.
     pre_task = queue.get(task_id)
     pre_legacy_basis: tuple[str | None, str | None, str] | None = None
     pre_legacy_digest: str | None = None
@@ -157,15 +151,28 @@ def submit_emitter_steer(
             conn.execute("COMMIT")
             if existing is None:
                 raise TaskError(f"no such task {task_id!r}")
-            return existing
+            return CompletionOutcome(existing, None)
         task = queue._fetch(conn, task_id)
         if task is None:
             conn.execute("COMMIT")
             raise TaskError(f"no such task {task_id!r}")
-        if task.status not in _STEERABLE_STATUSES:
+        from .core_v2.bridge_sync import (
+            enqueue_core_v2_inbox_and_wake,
+            format_steer_inbox_body,
+            is_core_v2_managed_task,
+        )
+        from .queue_pool_recovery import recovery_assignment, request_recovery
+
+        v2_managed = is_core_v2_managed_task(conn, task_id)
+        is_assigned = task.status in _ASSIGNED_STEERABLE_STATUSES or (
+            task.status == Status.QUEUED and (task.attempts > 0 or v2_managed)
+        )
+        if not is_assigned:
             conn.execute("COMMIT")
             raise TaskError(
-                f"cannot steer a {task.status!r} task"
+                f"cannot emitter-steer a {task.status!r} task before assignment"
+                if task.status in (Status.PROPOSED, Status.QUEUED)
+                else f"cannot steer a {task.status!r} task"
                 + (
                     " (use reopen_completed to re-queue it with steering)"
                     if task.status == Status.SUBMITTED
@@ -201,6 +208,7 @@ def submit_emitter_steer(
             raise TaskError(
                 f"cannot apply emitter update while task {task_id!r} is held"
             )
+        require_execution_admission(conn, task_id)
         current_digest = task.candidate_digest
         if current_digest is None and pre_legacy_basis == (
             task.payload_inline,
@@ -212,88 +220,64 @@ def submit_emitter_steer(
             conn.execute("COMMIT")
             raise TaskError("task candidate baseline is unavailable; refresh and retry")
         if current_digest == digest:
-            conn.execute("COMMIT")
-            return task
-        if current_digest != expected_digest:
-            conn.execute("COMMIT")
-            raise TaskError("task candidate changed; refresh and retry")
-
-        from .core_v2.bridge_sync import (
-            enqueue_core_v2_inbox_and_wake,
-            format_steer_inbox_body,
-            is_core_v2_managed_task,
-        )
-        from .queue_pool_recovery import recovery_assignment, request_recovery
-
-        v2_managed = is_core_v2_managed_task(conn, task_id)
-        pre_claim_update = bool(
-            update_candidate_fields
-            and task.status in (Status.PROPOSED, Status.QUEUED)
-            and task.attempts == 0
-            and task.owner is None
-            and not v2_managed
-        )
-        if not pre_claim_update and (
-            task.status == Status.SUSPENDED
-            or (task.owner and task.owner_session_id is not None)
-        ):
-            require_execution_admission(conn, task_id, closeout_start=True)
-        if pre_claim_update:
-            inserted = conn.execute(
+            noop_inserted = conn.execute(
                 "INSERT INTO task_steer"
                 " (task_id, ts, fields, sender, taken, taken_at, idempotency_key, request_fingerprint)"
                 " VALUES (?, ?, ?, ?, 1, ?, ?, ?)",
                 (task_id, ts, payload_json, sender, ts, key, fingerprint),
             )
-        else:
-            inserted = conn.execute(
-                "INSERT INTO task_steer"
-                " (task_id, ts, fields, sender, idempotency_key, request_fingerprint)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (task_id, ts, payload_json, sender, key, fingerprint),
+            noop_acceptance: dict[str, Any] = {
+                "request_id": key,
+                "request_fingerprint": fingerprint,
+                "steer_id": noop_inserted.lastrowid,
+                "task_id": task_id,
+                "accepted_at": ts,
+                "status": task.status,
+                "owner": task.owner,
+                "owner_session_id": task.owner_session_id,
+                "generation": task.generation,
+                "steering_revision": task.steering_revision,
+                "wake_status": "already_applied",
+                "wake_operation_id": None,
+                "candidate_digest": digest,
+            }
+            conn.execute(
+                "UPDATE task_steer SET acceptance = ? WHERE id = ?",
+                (json.dumps(noop_acceptance, separators=(",", ":")), noop_inserted.lastrowid),
             )
+            conn.execute("COMMIT")
+            return CompletionOutcome(task, None)
+        if current_digest != expected_digest:
+            conn.execute("COMMIT")
+            raise TaskError("task candidate changed; refresh and retry")
+
+        inserted = conn.execute(
+            "INSERT INTO task_steer"
+            " (task_id, ts, fields, sender, idempotency_key, request_fingerprint)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (task_id, ts, payload_json, sender, key, fingerprint),
+        )
         effective_wake_message = wake_message
-        if (
-            not pre_claim_update
-            and update_candidate_fields
-            and payload_ref is not None
-            and payload_ref != task.payload_ref
-        ):
+        if payload_ref is not None and payload_ref != task.payload_ref:
             base_msg = effective_wake_message or ""
             if payload_ref not in base_msg:
                 effective_wake_message = (
                     f"{base_msg}\nUpdated payload_ref: {payload_ref}".strip()
                 )
-        if update_candidate_fields:
-            if queue._payload_needs_spill(payload_ref, payload_inline):
-                spill_content = payload_inline
-            conn.execute(
-                "UPDATE tasks SET prompt = ?, payload_inline = ?, payload_ref = ?,"
-                " candidate_digest = ?, updated_at = ? WHERE id = ?",
-                (normalized_prompt, payload_inline, payload_ref, digest, ts, task_id),
-            )
-        else:
-            conn.execute(
-                "UPDATE tasks SET candidate_digest = ?, updated_at = ? WHERE id = ?",
-                (digest, ts, task_id),
-            )
+        if queue._payload_needs_spill(payload_ref, payload_inline):
+            spill_content = payload_inline
+        conn.execute(
+            "UPDATE tasks SET prompt = ?, payload_inline = ?, payload_ref = ?,"
+            " candidate_digest = ?, updated_at = ? WHERE id = ?",
+            (normalized_prompt, payload_inline, payload_ref, digest, ts, task_id),
+        )
         resumed = task.status == Status.SUSPENDED
         pool_recovery = resumed and recovery_assignment(conn, task_id) is not None
         cold_headless = bool(resumed and queue._has_headless_reservation(conn, task_id))
-        core_v2_managed = (
-            not pre_claim_update
-            and not pool_recovery
-            and not cold_headless
-            and v2_managed
-        )
+        core_v2_managed = not pool_recovery and not cold_headless and v2_managed
         core_v2_inbox_id: int | None = None
-        notify_owned_transition = not pre_claim_update and resumed
-        if pre_claim_update:
-            audit_note = (
-                f"emitter candidate updated before claim{f' by {sender}' if sender else ''}"
-            )
-            to_status = task.status
-        elif pool_recovery:
+        notify_owned_transition = resumed
+        if pool_recovery:
             request_recovery(
                 queue,
                 conn,
@@ -313,7 +297,7 @@ def submit_emitter_steer(
                 kind="steer",
                 sender=sender,
                 ts=ts,
-                wake_suspended=True,
+                wake_suspended=resumed,
             )
             audit_note = (
                 f"steer submitted{f' by {sender}' if sender else ''}; core_v2 inbox enqueued"
@@ -359,8 +343,7 @@ def submit_emitter_steer(
         result = queue._fetch(conn, task_id)
         wake: WakeOperation | None = None
         if (
-            not pre_claim_update
-            and pool_recovery
+            pool_recovery
             and result is not None
             and result.wake_operation_id is not None
         ):
@@ -369,8 +352,7 @@ def submit_emitter_steer(
             ).fetchone()
             wake = WakeOperation._from_row(row) if row is not None else None
         if (
-            not pre_claim_update
-            and not cold_headless
+            not cold_headless
             and not pool_recovery
             and not core_v2_managed
             and result is not None
@@ -383,8 +365,7 @@ def submit_emitter_steer(
         if result is None:
             raise TaskError(f"no such task {task_id!r}")
         wake_status = (
-            "pre_claim_updated" if pre_claim_update
-            else "pending" if core_v2_inbox_id is not None
+            "pending" if core_v2_inbox_id is not None
             else "resume_requested" if cold_headless or pool_recovery
             else wake.status if wake is not None
             else "no_owner" if not result.owner
@@ -404,7 +385,6 @@ def submit_emitter_steer(
             "wake_status": wake_status,
             "wake_operation_id": wake.id if wake is not None else None,
             "candidate_digest": digest,
-            "pre_claim_updated": pre_claim_update,
         }
         if core_v2_inbox_id is not None:
             acceptance["core_v2_inbox_id"] = core_v2_inbox_id
@@ -433,7 +413,7 @@ def submit_emitter_steer(
         queue._notify_wake()
     if notify_owned_transition:
         queue._notify_owned_transition()
-    return result
+    return CompletionOutcome(result, "task.steer")
 
 
 def register_emitter_steer_route(
@@ -448,11 +428,10 @@ def register_emitter_steer_route(
         request_id = body.idempotency_key.strip()
         message = steer_wake_message(task_id, body.message)
         task = guard(
-            lambda: queue.submit_emitter_steer(
+            lambda: queue.submit_emitter_steer_outcome(
                 task_id,
                 fields=body.fields,
                 idempotency_key=request_id,
-                candidate_digest=body.candidate_digest,
                 expected_candidate_digest=body.expected_candidate_digest,
                 expected_repo=body.expected_repo,
                 expected_source=body.expected_source,
@@ -463,19 +442,20 @@ def register_emitter_steer_route(
                 prompt=body.prompt,
                 payload_inline=body.payload_inline,
                 payload_ref=body.payload_ref,
-                update_candidate_fields=body.update_candidate_fields,
             ),
-            "task.steer",
+            None,
         )
         try:
             receipt = queue.steer_receipt(task_id, request_id)
         except TaskError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if receipt is None:
+            raise HTTPException(
+                status_code=409, detail="steering acceptance receipt is unavailable"
+            )
         return {
             **task,
             "steer_receipt": receipt,
             "steer_woken": None,
-            "steer_wake_status": (
-                receipt["wake_status"] if receipt is not None else "already_applied"
-            ),
+            "steer_wake_status": receipt["wake_status"],
         }

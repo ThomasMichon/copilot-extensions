@@ -256,7 +256,6 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
         *,
         fields: dict[str, Any],
         idempotency_key: str,
-        candidate_digest: str,
         expected_candidate_digest: str,
         expected_repo: str,
         expected_source: str,
@@ -267,13 +266,11 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
         prompt: str | None = None,
         payload_inline: str | None = None,
         payload_ref: str | None = None,
-        update_candidate_fields: bool = False,
     ) -> dict[str, Any]:
         """Submit a guarded, CAS-checked emitter update via ``POST /tasks/{id}/steer/emitter``."""
         payload: dict[str, Any] = {
             "fields": fields,
             "idempotency_key": idempotency_key,
-            "candidate_digest": candidate_digest,
             "expected_candidate_digest": expected_candidate_digest,
             "expected_repo": expected_repo,
             "expected_source": expected_source,
@@ -285,7 +282,6 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
             "prompt": prompt,
             "payload_inline": payload_inline,
             "payload_ref": payload_ref,
-            "update_candidate_fields": update_candidate_fields,
         }
         path = f"/tasks/{task_id}/steer/emitter"
         attempts = default_idempotent_retries() + 1

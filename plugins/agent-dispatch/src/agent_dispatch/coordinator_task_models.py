@@ -235,7 +235,6 @@ class EmitterSteerBody(BaseModel):
 
     fields: dict[str, Any]
     idempotency_key: str = Field(min_length=1, strict=True)
-    candidate_digest: str = Field(min_length=1, strict=True)
     expected_candidate_digest: str = Field(min_length=1, strict=True)
     expected_repo: str = Field(min_length=1, strict=True)
     expected_source: str = Field(min_length=1, strict=True)
@@ -247,7 +246,6 @@ class EmitterSteerBody(BaseModel):
     prompt: str | None = None
     payload_inline: str | None = None
     payload_ref: str | None = None
-    update_candidate_fields: bool = False
 
 
 class CardDraftBody(BaseModel):

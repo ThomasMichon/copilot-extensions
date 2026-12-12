@@ -134,7 +134,21 @@ class CategoryClientMixin:
         else:
             self.require_standing_charters()
         # Omitted/work requests retain the old wire shape for older peers.
-        return cast(Json, self._unwrap(self._http.post("/tasks", json={"title": title, **kwargs})))
+        track_digest = bool(kwargs.get("track_candidate_digest", False))
+        try:
+            return cast(
+                Json, self._unwrap(self._http.post("/tasks", json={"title": title, **kwargs}))
+            )
+        except DispatchError as exc:
+            if (
+                track_digest
+                and exc.status_code == 422
+                and "track_candidate_digest" in str(exc.detail)
+            ):
+                raise DispatchUpgradeRequired(
+                    "coordinator lacks emitter update-steering candidate tracking"
+                ) from exc
+            raise
 
     def classify_maintenance(self, **body: Any) -> Json:
         self.require_task_categories()
