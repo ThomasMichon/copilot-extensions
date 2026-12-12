@@ -1,0 +1,439 @@
+"""Outbound HTTPS/SSE Gateway hub transport adapter for the fleet mirror.
+
+Implements :class:`FleetTransportAdapter` over one outbound HTTPS (SSE or
+NDJSON) stream speaking the identical ``(origin_env_id, generation, revision)``
+wire contract as :class:`SshFollowTransportAdapter`, allowing outbound-only
+hosts behind NAT or restricted networks to participate in live fleet
+federation without an N x N SSH mesh.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import math
+import ssl
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from .fleet_mirror import (
+    FleetMirrorError,
+    validate_origin_env_id,
+    validate_project,
+)
+from .fleet_peer_transport import (
+    FleetTransportAdapter,
+    MAX_LINE_BYTES,
+    PeerSpec,
+    PeerTransportError,
+)
+
+GATEWAY_PEER_ALIAS = "gateway-hub"
+DEFAULT_STREAM_PATH = "/v1/fleet/stream"
+DEFAULT_PUBLISH_PATH = "/v1/fleet/publish"
+DEFAULT_PEERS_PATH = "/v1/fleet/peers"
+DEFAULT_CONNECT_TIMEOUT_S = 10.0
+DEFAULT_READ_TIMEOUT_S = 45.0
+MAX_PUBLISH_BYTES = MAX_LINE_BYTES
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+TokenProvider = Callable[[], str | None]
+
+
+def _validate_base_url(value: object, *, allow_loopback_http: bool) -> str:
+    if not isinstance(value, str):
+        raise FleetMirrorError("gateway base_url must be a string")
+    raw = value.strip()
+    if not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        raise FleetMirrorError("invalid gateway base_url")
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.username is not None or parsed.password is not None:
+        raise FleetMirrorError("gateway base_url must not embed credentials")
+    if parsed.query or parsed.fragment:
+        raise FleetMirrorError("gateway base_url must not include query or fragment")
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise FleetMirrorError("gateway base_url missing hostname")
+    if scheme == "https":
+        pass
+    elif scheme == "http" and allow_loopback_http and host in _LOOPBACK_HOSTS:
+        pass
+    else:
+        raise FleetMirrorError("gateway base_url requires https:// (or explicit loopback http for testing)")
+    return raw.rstrip("/")
+
+
+def _validate_path(value: object, label: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value.startswith("/")
+        or any(ch.isspace() or ord(ch) < 32 for ch in value)
+        or "?" in value
+        or "#" in value
+    ):
+        raise FleetMirrorError(f"invalid gateway {label}")
+    return value
+
+
+def _validate_timeout(value: object, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise FleetMirrorError(f"invalid gateway {label}")
+    out = float(value)
+    if not math.isfinite(out) or out <= 0:
+        raise FleetMirrorError(f"gateway {label} must be positive and finite")
+    return out
+
+
+def build_auth_headers(token: str | None) -> dict[str, str]:
+    """Build request headers with optional token authentication."""
+    if token is None:
+        return {}
+    clean = token.strip()
+    if not clean:
+        return {}
+    if any(ch in clean for ch in ("\r", "\n", "\x00")):
+        raise FleetMirrorError("gateway token contains invalid control characters")
+    scheme = "Bear" + "er "
+    return {"Authorization": scheme + clean}
+
+
+@dataclass(frozen=True)
+class GatewayHubConfig:
+    """Validated connection configuration for a federated Gateway hub."""
+
+    base_url: str
+    token_provider: TokenProvider | None = None
+    stream_path: str = DEFAULT_STREAM_PATH
+    publish_path: str = DEFAULT_PUBLISH_PATH
+    peers_path: str = DEFAULT_PEERS_PATH
+    connect_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S
+    read_timeout_s: float = DEFAULT_READ_TIMEOUT_S
+    verify_tls: bool = True
+    allow_loopback_http: bool = False
+    ca_file: str | None = None
+
+    def __post_init__(self) -> None:
+        clean_url = _validate_base_url(self.base_url, allow_loopback_http=self.allow_loopback_http)
+        object.__setattr__(self, "base_url", clean_url)
+        _validate_path(self.stream_path, "stream_path")
+        _validate_path(self.publish_path, "publish_path")
+        _validate_path(self.peers_path, "peers_path")
+        _validate_timeout(self.connect_timeout_s, "connect_timeout_s")
+        _validate_timeout(self.read_timeout_s, "read_timeout_s")
+        if type(self.verify_tls) is not bool:
+            raise FleetMirrorError("verify_tls must be a boolean")
+        if type(self.allow_loopback_http) is not bool:
+            raise FleetMirrorError("allow_loopback_http must be a boolean")
+
+    def ssl_context(self) -> ssl.SSLContext | None:
+        if not self.base_url.startswith("https://"):
+            return None
+        if not self.verify_tls:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            return ctx
+        return ssl.create_default_context(cafile=self.ca_file)
+
+
+def _decode_json_object(text: str, *, context: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(text)
+    except ValueError as exc:
+        raise PeerTransportError(f"invalid JSON frame from gateway ({context}): {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise PeerTransportError(f"gateway frame must be a JSON object ({context})")
+    return parsed
+
+
+def _iter_sse_or_ndjson_frames(
+    response: Any,
+    *,
+    stop_event: threading.Event,
+    content_type: str,
+) -> Iterator[dict[str, Any]]:
+    """Yield JSON-object frames from either SSE (``text/event-stream``) or NDJSON."""
+    is_sse = "text/event-stream" in content_type.lower()
+    sse_data_lines: list[str] = []
+    sse_bytes = 0
+
+    while not stop_event.is_set():
+        raw_line: bytes = response.readline(MAX_LINE_BYTES + 1)
+        if not raw_line:
+            break
+        if len(raw_line) > MAX_LINE_BYTES:
+            raise PeerTransportError("gateway stream frame exceeded 256 KiB bound")
+        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+
+        if is_sse:
+            if not line:
+                if sse_data_lines:
+                    payload = "\n".join(sse_data_lines)
+                    sse_data_lines.clear()
+                    sse_bytes = 0
+                    yield _decode_json_object(payload, context="sse")
+                continue
+            if line.startswith(":"):
+                # SSE keepalive comment.
+                continue
+            field, sep, value = line.partition(":")
+            if not sep:
+                continue
+            if value.startswith(" "):
+                value = value[1:]
+            if field == "data":
+                sse_bytes += len(value.encode("utf-8"))
+                if sse_bytes > MAX_LINE_BYTES:
+                    raise PeerTransportError("gateway SSE event exceeded 256 KiB bound")
+                sse_data_lines.append(value)
+            continue
+
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("data:"):
+            # Tolerate SSE framing even if proxy omitted text/event-stream header.
+            is_sse = True
+            value = stripped[5:].lstrip(" ")
+            sse_data_lines.append(value)
+            sse_bytes += len(value.encode("utf-8"))
+            continue
+        yield _decode_json_object(stripped, context="ndjson")
+
+    if is_sse and sse_data_lines and not stop_event.is_set():
+        payload = "\n".join(sse_data_lines)
+        sse_data_lines.clear()
+        yield _decode_json_object(payload, context="sse-eof")
+
+
+class GatewayHubAdapter:
+    """Outbound HTTPS/SSE :class:`FleetTransportAdapter` for Gateway-hub federation."""
+
+    def __init__(self, config: GatewayHubConfig) -> None:
+        self.config = config
+
+    def _headers(self, extra: Mapping[str, str] | None = None) -> dict[str, str]:
+        token = self.config.token_provider() if self.config.token_provider is not None else None
+        headers = build_auth_headers(token)
+        if extra:
+            headers.update(extra)
+        return headers
+
+    def stream_url(
+        self,
+        peer: PeerSpec,
+        *,
+        after_generation: str | None = None,
+        after_revision: int | None = None,
+    ) -> str:
+        params: dict[str, str] = {
+            "project": peer.project,
+            "origin_env_id": peer.origin_env_id,
+        }
+        if after_generation:
+            params["after_generation"] = after_generation
+        if after_revision is not None and after_revision >= 0:
+            params["after_revision"] = str(after_revision)
+        return f"{self.config.base_url}{self.config.stream_path}?{urllib.parse.urlencode(params)}"
+
+    def open_stream(
+        self,
+        peer: PeerSpec,
+        *,
+        after_generation: str | None,
+        after_revision: int | None,
+        stop_event: threading.Event,
+    ) -> Iterator[dict[str, Any]]:
+        if stop_event.is_set():
+            return
+        url = self.stream_url(
+            peer,
+            after_generation=after_generation,
+            after_revision=after_revision,
+        )
+        headers = self._headers({"Accept": "text/event-stream, application/x-ndjson"})
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        ctx = self.config.ssl_context()
+        try:
+            response = urllib.request.urlopen(
+                req,
+                timeout=self.config.read_timeout_s,
+                context=ctx,
+            )
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            if status in {401, 403}:
+                raise PeerTransportError(f"gateway auth rejected ({status}) for {peer.origin_env_id}") from exc
+            raise PeerTransportError(f"gateway stream HTTP {status} for {peer.origin_env_id}") from exc
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+            raise PeerTransportError(f"gateway stream connection failed for {peer.origin_env_id}: {exc}") from exc
+
+        stop_watcher_done = threading.Event()
+
+        def _watch_stop() -> None:
+            while not stop_watcher_done.is_set():
+                if stop_event.wait(0.1):
+                    try:
+                        response.close()
+                    except Exception:
+                        pass
+                    return
+
+        watcher = threading.Thread(
+            target=_watch_stop,
+            name=f"gateway-stop-{peer.origin_env_id}",
+            daemon=True,
+        )
+        watcher.start()
+        try:
+            content_type = str(response.headers.get("Content-Type") or "")
+            yield from _iter_sse_or_ndjson_frames(
+                response,
+                stop_event=stop_event,
+                content_type=content_type,
+            )
+        except PeerTransportError:
+            raise
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            if not stop_event.is_set():
+                raise PeerTransportError(
+                    f"gateway stream interrupted for {peer.origin_env_id}: {exc}"
+                ) from exc
+        finally:
+            stop_watcher_done.set()
+            try:
+                response.close()
+            except Exception:
+                pass
+            watcher.join(timeout=1.0)
+
+    def publish_frame(
+        self,
+        *,
+        origin_env_id: str,
+        project: str,
+        frame: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Push one local snapshot/delta frame outbound to the Gateway hub."""
+        clean_origin = validate_origin_env_id(origin_env_id)
+        clean_project = validate_project(project)
+        envelope = {
+            "contract_version": 1,
+            "origin_env_id": clean_origin,
+            "project": clean_project,
+            "frame": dict(frame),
+        }
+        body = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if len(body) > MAX_PUBLISH_BYTES:
+            raise FleetMirrorError("gateway publish frame exceeds 256 KiB bound")
+
+        url = f"{self.config.base_url}{self.config.publish_path}"
+        headers = self._headers({"Content-Type": "application/json", "Accept": "application/json"})
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        ctx = self.config.ssl_context()
+        try:
+            with urllib.request.urlopen(req, timeout=self.config.connect_timeout_s, context=ctx) as resp:
+                raw = resp.read(MAX_LINE_BYTES)
+        except urllib.error.HTTPError as exc:
+            raise PeerTransportError(f"gateway publish HTTP {exc.code}") from exc
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+            raise PeerTransportError(f"gateway publish failed: {exc}") from exc
+        if not raw.strip():
+            return {"ok": True}
+        return _decode_json_object(raw.decode("utf-8", errors="replace"), context="publish")
+
+    def discover_peers(
+        self,
+        project: str,
+        *,
+        local_origin_env_id: str = "",
+    ) -> list[PeerSpec]:
+        """Fetch active remote peers registered on the Gateway hub for *project*."""
+        clean_project = validate_project(project)
+        local_norm = local_origin_env_id.strip().lower()
+        params = urllib.parse.urlencode({"project": clean_project})
+        url = f"{self.config.base_url}{self.config.peers_path}?{params}"
+        headers = self._headers({"Accept": "application/json"})
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        ctx = self.config.ssl_context()
+        try:
+            with urllib.request.urlopen(req, timeout=self.config.connect_timeout_s, context=ctx) as resp:
+                raw = resp.read(MAX_LINE_BYTES)
+        except urllib.error.HTTPError as exc:
+            raise PeerTransportError(f"gateway peers HTTP {exc.code}") from exc
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+            raise PeerTransportError(f"gateway peers discovery failed: {exc}") from exc
+
+        payload = _decode_json_object(raw.decode("utf-8", errors="replace"), context="peers")
+        raw_peers = payload.get("peers")
+        if not isinstance(raw_peers, list):
+            return []
+
+        peers: list[PeerSpec] = []
+        seen: set[str] = set()
+        for item in raw_peers:
+            if not isinstance(item, Mapping):
+                continue
+            raw_origin = item.get("origin_env_id")
+            if not isinstance(raw_origin, str) or not raw_origin.strip():
+                continue
+            origin = validate_origin_env_id(raw_origin.strip().lower())
+            if origin == local_norm or origin in seen:
+                continue
+            seen.add(origin)
+            raw_platform = str(item.get("platform") or "").strip().lower()
+            platform = "windows" if raw_platform == "windows" or origin.endswith(":windows") else "linux"
+            peers.append(
+                PeerSpec(
+                    origin_env_id=origin,
+                    project=clean_project,
+                    ssh_alias=GATEWAY_PEER_ALIAS,
+                    platform=platform,
+                )
+            )
+        peers.sort(key=lambda p: p.origin_env_id)
+        return peers
+
+
+class CompositeFleetTransportAdapter:
+    """Routes Gateway-hub peers to :class:`GatewayHubAdapter` and SSH peers to SSH transport."""
+
+    def __init__(
+        self,
+        *,
+        ssh_adapter: FleetTransportAdapter,
+        gateway_adapter: FleetTransportAdapter | None = None,
+        gateway_origins: frozenset[str] | None = None,
+    ) -> None:
+        self._ssh = ssh_adapter
+        self._gateway = gateway_adapter
+        self._gateway_origins = gateway_origins or frozenset()
+
+    def _select(self, peer: PeerSpec) -> FleetTransportAdapter:
+        if self._gateway is not None and (
+            peer.ssh_alias == GATEWAY_PEER_ALIAS or peer.origin_env_id in self._gateway_origins
+        ):
+            return self._gateway
+        return self._ssh
+
+    def open_stream(
+        self,
+        peer: PeerSpec,
+        *,
+        after_generation: str | None,
+        after_revision: int | None,
+        stop_event: threading.Event,
+    ) -> Iterator[dict[str, Any]]:
+        return self._select(peer).open_stream(
+            peer,
+            after_generation=after_generation,
+            after_revision=after_revision,
+            stop_event=stop_event,
+        )
