@@ -1277,9 +1277,12 @@ def test_unlaunched_claim_skips_session_cleanup_and_guards_relabeling_target_dir
         def __init__(self) -> None:
             super().__init__()
             self.receiver_queued = False
+            self.fail_queue_check = False
 
         def has_pending_receiver_work(self, bridge_session_id: str) -> bool:
             _ = bridge_session_id
+            if self.fail_queue_check:
+                raise BridgeAdapterError("queue 503")
             return self.receiver_queued
 
     bridge = _QueuedReceiverBridge()
@@ -1300,15 +1303,14 @@ def test_unlaunched_claim_skips_session_cleanup_and_guards_relabeling_target_dir
     # Round 7 Finding [1]: transient /queue probe failure leaves explicit suspension SUSPENDED
     # (never restoring STARTED) and retries parking cleanly with backoff once /queue recovers!
     store.suspend_task(t_unlaunched.id, "sup-1", reason="worker_suspend_2", now=35.0)
-    orig_check = bridge.has_pending_receiver_work
-    bridge.has_pending_receiver_work = lambda _sid: (_ for _ in ()).throw(BridgeAdapterError("queue 503"))  # type: ignore[method-assign]
+    bridge.fail_queue_check = True
     r_qerr = sup.run_cycle(now=40.0)
     assert any(e.startswith(f"probe:{t_unlaunched.id}:receiver_queue_unavailable") for e in r_qerr.errors)
     assert store.get_task(t_unlaunched.id).status is TaskStatusV2.SUSPENDED  # type: ignore[union-attr]
     assert bridge.park_calls == []
 
     # Once /queue recovers and backoff elapses, parking completes cleanly!
-    bridge.has_pending_receiver_work = orig_check  # type: ignore[method-assign]
+    bridge.fail_queue_check = False
     bridge.receiver_queued = False
     r_qok = sup.run_cycle(now=60.0)
     assert r_qok.parked_sessions == [t_unlaunched.id]
