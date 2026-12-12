@@ -815,9 +815,7 @@ def prepare_applications(
     if output.is_symlink():
         raise ValueError("application output must be new and outside the source checkout")
     output = output.absolute()
-    permissions = preparation_process.procutil_module("python_cache_permissions")
-    permissions.check(output.parent, ancestor=True)
-    permissions.check_ancestors(output.parent)
+    preparation._check_ordinary_directory_chain(output.parent)
     output = output.resolve()
     if output.exists() or output == repository or output.is_relative_to(repository):
         raise ValueError("application output must be new and outside the source checkout")
@@ -826,7 +824,6 @@ def prepare_applications(
     admitted = preparation._admit(repository, commit, branch, deadline=deadline)
     owner = preparation_process.procutil_module("_daemon_instance_owner")
     owner.mkdir_private(output)
-    permissions.check(output, private=True)
     built = output / "inputs"
     published: dict[str, Any] = {"published_applications": True} if published_applications else {}
     with preparation_process.discard_on_failure(output, enabled=published_applications):
