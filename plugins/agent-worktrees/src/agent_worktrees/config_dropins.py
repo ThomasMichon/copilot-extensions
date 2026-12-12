@@ -454,8 +454,8 @@ def _validate_config(raw: object) -> str | None:
             location = f"copilot_profiles[{index}]"
             if not isinstance(profile, dict):
                 return f"{location} must be a mapping"
-            name = profile.get("name")
-            if not isinstance(name, str) or not name.strip():
+            profile_name = profile.get("name")
+            if not isinstance(profile_name, str) or not profile_name.strip():
                 return f"{location}.name must be a non-empty string"
             if "label" in profile and not isinstance(profile["label"], str):
                 return f"{location}.label must be a string"
@@ -499,12 +499,13 @@ def _validated_yaml(
         return verdict
     canonical = cast(Path, canonical)
     try:
+        loader: Any
         if strict:
             from .repos_registry_reader import _UniqueRegistryLoader
-        raw = yaml.load(
-            canonical.read_text(encoding="utf-8"),
-            Loader=_UniqueRegistryLoader if strict else getattr(yaml, "CSafeLoader", yaml.SafeLoader),
-        )
+            loader = _UniqueRegistryLoader
+        else:
+            loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+        raw = yaml.load(canonical.read_text(encoding="utf-8"), Loader=loader)
     except UnicodeDecodeError as exc:
         return EntryDecision.inactive(
             _finding(
@@ -867,7 +868,7 @@ def scan_config_dropin_registry(
         key = str(entry)
         if entry.suffix.lower() in {".yaml", ".yml"}:
             entry_classes[key] = "operator"
-            return _validated_yaml(entry, entry, entry_class="operator", **({"strict": True} if strict else {}))
+            return _validated_yaml(entry, entry, entry_class="operator", strict=strict)
         if entry.suffix.lower() != ".json":
             entry_classes[key] = "unknown"
             return EntryDecision.inactive(

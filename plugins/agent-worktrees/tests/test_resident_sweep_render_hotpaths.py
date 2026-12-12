@@ -79,6 +79,27 @@ def test_passive_presentation_snapshot_uses_in_memory_cache_and_falls_back_on_er
     assert first.current is True
     assert first.by_id["alpha"] == row
     assert handle_calls == []
+    assert len(presentation._presentation_cache) == 1
+
+    # Advancing a project's revision must evict its obsolete cached snapshot.
+    row_v2 = {**row, "title": "Alpha v2"}
+    runtime.publish("proj", [row_v2], observed_at=101.0, collected_from=101.0)
+    rev2 = runtime.store.current_revision("proj")
+    assert rev2 is not None and rev2 != rev
+    snap2 = SimpleNamespace(
+        generation=runtime.store.generation,
+        revision=rev2,
+        wire_platform=runtime.store.wire_platform,
+        rows={"alpha": row_v2},
+        record_heads={},
+    )
+    runtime.incremental.put("proj", snap2)  # type: ignore[arg-type]
+    third = presentation.passive_presentation_snapshot(runtime, "proj")
+    assert isinstance(third, presentation._ComputedProject)
+    assert third is not first
+    assert third.by_id["alpha"]["title"] == "Alpha v2"
+    assert len(presentation._presentation_cache) == 1
+    assert handle_calls == []
 
     # Freshness expiry must fall back to runtime.handle rather than serving stale current=True.
     now[0] = 200.0

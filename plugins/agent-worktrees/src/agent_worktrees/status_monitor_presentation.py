@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import os
 import threading
 import time
-from typing import Any
+from typing import Any, cast
 
 from agent_remote_driver.mux_creation import is_psmux
 
@@ -22,9 +22,9 @@ from .observation_progress import inventory_scope
 
 _PRESENTATION_CACHE_MAX = 64
 _presentation_cache_lock = threading.Lock()
-_presentation_cache: collections.OrderedDict[tuple[str, str, int, str | None], _ComputedProject] = (
-    collections.OrderedDict()
-)
+_presentation_cache: collections.OrderedDict[
+    str, tuple[str, int, str | None, _ComputedProject]
+] = collections.OrderedDict()
 
 
 @dataclass
@@ -72,7 +72,7 @@ def passive_presentation_snapshot(runtime: Any, project: str) -> _ComputedProjec
     read_elected = getattr(runtime, "_read_elected", None)
     if read_elected is not None and not read_elected():
         runtime.close_admission("superseded")
-        return runtime.handle({"contract_version": 1, "project": project, "passive": True})
+        return cast(dict[str, Any], runtime.handle({"contract_version": 1, "project": project, "passive": True}))
     with runtime._lock:
         admitting = bool(runtime._admitting)
         publication_error = runtime._publication_errors.get(project)
@@ -92,20 +92,20 @@ def passive_presentation_snapshot(runtime: Any, project: str) -> _ComputedProjec
             and snap.wire_platform == runtime.store.wire_platform
             and runtime.store.current_revision(project) == snap.revision
         ):
-            cache_key = (project, snap.generation, snap.revision, snap.wire_platform)
+            cache_tag = (snap.generation, snap.revision, snap.wire_platform)
             with _presentation_cache_lock:
-                cached = _presentation_cache.get(cache_key)
-                if cached is not None:
-                    _presentation_cache.move_to_end(cache_key)
-                    return cached
+                cached = _presentation_cache.get(project)
+                if cached is not None and cached[:3] == cache_tag:
+                    _presentation_cache.move_to_end(project)
+                    return cached[3]
             computed = _build_computed_project(list(snap.rows.values()), current=True)
             with _presentation_cache_lock:
-                _presentation_cache[cache_key] = computed
-                _presentation_cache.move_to_end(cache_key)
+                _presentation_cache[project] = (*cache_tag, computed)
+                _presentation_cache.move_to_end(project)
                 while len(_presentation_cache) > _PRESENTATION_CACHE_MAX:
                     _presentation_cache.popitem(last=False)
             return computed
-    return runtime.handle({"contract_version": 1, "project": project, "passive": True})
+    return cast(dict[str, Any], runtime.handle({"contract_version": 1, "project": project, "passive": True}))
 
 
 class PresentationProgress:

@@ -23,8 +23,8 @@ class RepositoryResolutionError(ValueError):
 _FastSafeLoader: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
-class _UniqueRegistryLoader(_FastSafeLoader):  # type: ignore[valid-type, misc]
-    def construct_mapping(self, node, deep=False):
+class _UniqueRegistryLoader(_FastSafeLoader):  # type: ignore[misc]
+    def construct_mapping(self, node: Any, deep: bool = False) -> Any:
         seen = set()
         for key_node, _ in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
@@ -52,9 +52,10 @@ def read_registry(path: Path, *, strict: bool = False) -> ReposRegistry:
     observations = acquisition.current_observations()
     start = len(observations) if observations is not None else 0
     from . import config_migrations
+    from .repo_accounts import DEFAULT_ACCOUNT_OWNER
     from .repos_registry_transaction import read_bytes, revision
     from .repos import (
-        DEFAULT_ACCOUNT_OWNER, VALID_CLASSES, _LEGACY_TYPE_MAP, RepoEntry, ReposRegistry,
+        VALID_CLASSES, _LEGACY_TYPE_MAP, RepoEntry, ReposRegistry,
         normalize_class, normalize_visibility,
     )
 
