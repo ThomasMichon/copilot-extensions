@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 import importlib
 import os
 from pathlib import Path
+import stat
 import threading
 import time
 from typing import Any
@@ -21,10 +22,15 @@ from .state import PluginStateError, read_json_object_with_stat
 yaml: Any = importlib.import_module("yaml")
 _FastSafeLoader: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 _YAML_CACHE_MAX = 64
+_JSON_CACHE_MAX = 64
 _YAML_SETTLE_NS = 1_000_000_000
 _yaml_cache_lock = threading.Lock()
 _yaml_cache: collections.OrderedDict[
     str, tuple[tuple[int, int, int, int, int], dict[object, Any]]
+] = collections.OrderedDict()
+_json_cache_lock = threading.Lock()
+_json_cache: collections.OrderedDict[
+    str, tuple[tuple[int, int, int, int, int], dict[str, Any]]
 ] = collections.OrderedDict()
 
 
@@ -42,6 +48,13 @@ def _yaml_stat_key(st: os.stat_result) -> tuple[int, int, int, int, int]:
     return (st.st_ino, st.st_dev, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
 
 
+def _safe_deepcopy_json(data: dict[str, Any]) -> dict[str, Any] | None:
+    try:
+        return copy.deepcopy(data)
+    except RecursionError:
+        return None
+
+
 @dataclass
 class _SettingsLoad:
     settings: RepoPluginSettings = field(default_factory=RepoPluginSettings)
@@ -54,11 +67,44 @@ class _SettingsLoad:
 def _load_json_object_with_stat(
     path: Path,
 ) -> tuple[ScanAuthority, dict[str, Any], list[Finding], os.stat_result | None]:
-    if not path.exists():
+    cache_key = os.path.normcase(os.path.abspath(str(path)))
+    use_cache = _cache_enabled()
+    stat_key: tuple[int, int, int, int, int] | None = None
+    now_ns = time.time_ns() if use_cache else 0
+    if use_cache:
+        try:
+            st_pre = path.stat()
+        except FileNotFoundError:
+            with _json_cache_lock:
+                _json_cache.pop(cache_key, None)
+            return ScanAuthority.ABSENT, {}, [], None
+        except OSError:
+            st_pre = None
+        if st_pre is not None and stat.S_ISREG(st_pre.st_mode):
+            stat_key = _yaml_stat_key(st_pre)
+            if _is_settled(st_pre, now_ns):
+                cached_val: dict[str, Any] | None = None
+                with _json_cache_lock:
+                    cached = _json_cache.get(cache_key)
+                    if cached is not None and cached[0] == stat_key:
+                        _json_cache.move_to_end(cache_key)
+                        cached_val = cached[1]
+                if cached_val is not None:
+                    copied = _safe_deepcopy_json(cached_val)
+                    if copied is not None:
+                        return ScanAuthority.COMPLETE, copied, [], st_pre
+                    with _json_cache_lock:
+                        _json_cache.pop(cache_key, None)
+    elif not path.exists():
         return ScanAuthority.ABSENT, {}, [], None
     try:
         _, data, st = read_json_object_with_stat(path)
     except PluginStateError as exc:
+        if use_cache:
+            with _json_cache_lock:
+                _json_cache.pop(cache_key, None)
+        if isinstance(exc.__cause__, FileNotFoundError):
+            return ScanAuthority.ABSENT, {}, [], None
         reason = (
             "entry-indeterminate"
             if isinstance(exc.__cause__, (OSError, UnicodeError))
@@ -77,6 +123,26 @@ def _load_json_object_with_stat(
             ],
             None,
         )
+    if (
+        use_cache
+        and stat_key is not None
+        and st is not None
+        and stat.S_ISREG(st.st_mode)
+        and _yaml_stat_key(st) == stat_key
+        and _is_settled(st, now_ns)
+    ):
+        stored = _safe_deepcopy_json(data)
+        with _json_cache_lock:
+            if stored is not None:
+                _json_cache[cache_key] = (stat_key, stored)
+                _json_cache.move_to_end(cache_key)
+                while len(_json_cache) > _JSON_CACHE_MAX:
+                    _json_cache.popitem(last=False)
+            else:
+                _json_cache.pop(cache_key, None)
+    elif use_cache:
+        with _json_cache_lock:
+            _json_cache.pop(cache_key, None)
     return ScanAuthority.COMPLETE, data, [], st
 
 
