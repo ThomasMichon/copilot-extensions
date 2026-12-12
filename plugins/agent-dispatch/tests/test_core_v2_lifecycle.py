@@ -14,6 +14,7 @@ import pytest
 
 from agent_dispatch.core_v2 import (
     BridgeAdapterError,
+    BridgePreAdmissionError,
     BridgeSessionNotFoundError,
     BridgeSessionRef,
     BridgeSessionStatus,
@@ -23,6 +24,7 @@ from agent_dispatch.core_v2 import (
     TaskStoreV2,
     create_supervisor_v2,
 )
+from agent_dispatch.core_v2.bridge_adapter import workspace_creation_caller_id
 
 
 class _MultiRoundFakeBridge:
@@ -640,4 +642,193 @@ def test_schema_migration_preserves_legacy_labels_and_metadata(tmp_path: Path) -
     assert task.exclusive_key == "pr:1"
     assert task.evaluator_ref == "eval-1"
     assert task.suspended_at == 50.0
+    store.close()
+
+
+def test_stop_session_by_dedup_key_matches_project_derived_caller_id_without_project() -> None:
+    """Cleanup without a local workspace/project matches listed sessions by their project-derived caller_id."""
+    dedup_key = "dispatch:t-proj:attempt:1"
+    hashed = workspace_creation_caller_id("proj-alpha", dedup_key)
+    stopped: list[str] = []
+
+    def fake_opener(req: urllib.request.Request, _timeout: float) -> _FakeHttpResponse:
+        if req.get_method() == "GET" and req.full_url.endswith("/api/v1/sessions"):
+            payload = {
+                "sessions": [
+                    {
+                        "session_id": "v2-live-1",
+                        "status": "running",
+                        "project": "proj-alpha",
+                        "caller_id": hashed,
+                    },
+                    {
+                        "session_id": "v2-unrelated",
+                        "status": "running",
+                        "project": "proj-alpha",
+                        "caller_id": workspace_creation_caller_id("proj-alpha", "other-key"),
+                    },
+                ]
+            }
+            return _FakeHttpResponse(200, json.dumps(payload).encode())
+        if req.get_method() == "DELETE" and "/api/v1/sessions/" in req.full_url:
+            sid = req.full_url.split("/api/v1/sessions/", 1)[1].split("?", 1)[0]
+            stopped.append(sid)
+            return _FakeHttpResponse(204, b"")
+        raise AssertionError(f"unexpected request {req.get_method()} {req.full_url}")
+
+    client = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:45865",
+        token="test-token",
+        http_opener=fake_opener,
+    )
+    ok = client.stop_session_by_dedup_key(
+        dedup_key,
+        stop_dedup_key="stop-1",
+        project=None,
+        allow_settled_absent=True,
+    )
+    assert ok is True
+    assert stopped == ["v2-live-1"]
+
+
+def test_idle_disconnected_attachment_recovers_before_resume_delivery(tmp_path: Path) -> None:
+    """Woken idle attachments whose client transport disconnected call resume before message delivery."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    call_order: list[tuple[str, Any]] = []
+
+    class _DisconnectedIdleBridge(_MultiRoundFakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.client_running = True
+
+        def resume_session(
+            self,
+            bridge_session_id: str,
+            *,
+            allow_already_active: bool = False,
+        ) -> BridgeSessionRef:
+            call_order.append(("resume", (bridge_session_id, allow_already_active)))
+            self.client_running = True
+            return super().resume_session(bridge_session_id)
+
+        def submit_prompt(
+            self,
+            bridge_session_id: str,
+            prompt: str,
+            *,
+            queue: bool = True,
+            caller_id: str | None = None,
+            idempotency_key: str | None = None,
+        ) -> dict[str, Any]:
+            assert self.client_running is True, "submit_prompt ran while client was disconnected!"
+            call_order.append(("submit", idempotency_key))
+            return super().submit_prompt(
+                bridge_session_id,
+                prompt,
+                queue=queue,
+                caller_id=caller_id,
+                idempotency_key=idempotency_key,
+            )
+
+    bridge = _DisconnectedIdleBridge()
+    sup = SupervisorV2(store=store, bridge=bridge, supervisor_id="sup-1", repo="org/repo")
+    t1 = store.create_task(repo="org/repo", dedup_key="pr:1", prompt="p1", now=10.0).task
+    sup.run_cycle(now=10.0)
+    store.suspend_task(t1.id, "sup-1", now=20.0)
+    # Simulate Bridge reporting status='idle' even though the ACP client died (not parked).
+    bridge.sessions["v2-sess-1"] = "idle"
+    bridge.client_running = False
+    store.update_or_wake_task(repo="org/repo", dedup_key="pr:1", steer_body="head-2", now=25.0)
+
+    r = sup.run_cycle(now=30.0)
+    assert r.resumed_tasks == [t1.id]
+    assert call_order[0] == ("resume", ("v2-sess-1", True))
+    assert call_order[1][0] == "submit"
+    assert store.peek_unconsumed_inbox(t1.id) == []
+    store.close()
+
+    # Also verify HttpKeyedBridgeClient.resume_session(allow_already_active=True) accepts
+    # legacy 409 "is idle, not stopped" while rejecting other 409 conflicts.
+    def conflict_opener(req: urllib.request.Request, _timeout: float) -> _FakeHttpResponse:
+        if req.full_url.endswith("/v2-idle/resume"):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                409,
+                "Conflict",
+                {},  # type: ignore[arg-type]
+                io.BytesIO(b'{"detail":"Session v2-idle is idle, not stopped"}'),
+            )
+        if req.full_url.endswith("/v2-refused/resume"):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                409,
+                "Conflict",
+                {},  # type: ignore[arg-type]
+                io.BytesIO(b'{"detail":"Acquisition refused"}'),
+            )
+        raise AssertionError(f"unexpected URL {req.full_url}")
+
+    http_client = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:45865",
+        token="test-token",
+        http_opener=conflict_opener,
+    )
+    assert http_client.resume_session("v2-idle", allow_already_active=True) == BridgeSessionRef(
+        session_id="v2-idle"
+    )
+    with pytest.raises(BridgeAdapterError, match="Acquisition refused"):
+        http_client.resume_session("v2-refused", allow_already_active=True)
+
+
+def test_pre_admission_rejection_clears_launch_marker_freeing_slot_during_backoff(
+    tmp_path: Path,
+) -> None:
+    """Definitive pre-admission rejection clears pending_launch_attempted while retaining workspace/key."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    workspaces = _FakeWorkspaces()
+
+    class _RejectFirstTaskBridge(_MultiRoundFakeBridge):
+        def ensure_session(
+            self,
+            *,
+            dedup_key: str,
+            target: str | None,
+            worktree_id: str | None,
+            prompt: str,
+            task_id: str,
+        ) -> BridgeSessionRef:
+            if prompt == "bad-request":
+                raise BridgePreAdmissionError("422 invalid agent target")
+            return super().ensure_session(
+                dedup_key=dedup_key,
+                target=target,
+                worktree_id=worktree_id,
+                prompt=prompt,
+                task_id=task_id,
+            )
+
+    bridge = _RejectFirstTaskBridge()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        target="reviewer",
+        max_concurrent=1,
+    )
+    t1 = store.create_task(repo="org/repo", dedup_key="pr:1", prompt="bad-request", now=10.0).task
+    t2 = store.create_task(repo="org/repo", dedup_key="pr:2", prompt="good-request", now=11.0).task
+
+    # Cycle 1: t1 allocates workspace, hits pre-admission 422 -> backs off with workspace/key
+    # retained AND pending_launch_attempted cleared, allowing t2 to claim the freed slot!
+    r1 = sup.run_cycle(now=12.0)
+    t1_after = store.get_task(t1.id)
+    assert t1_after is not None
+    assert t1_after.status is TaskStatusV2.QUEUED
+    assert t1_after.pending_worktree_id == "wt-1"
+    assert t1_after.pending_dedup_key is not None
+    assert t1_after.pending_launch_attempted is False
+    assert t2.id in r1.dispatched
+    assert store.get_task(t2.id).status is TaskStatusV2.STARTED  # type: ignore[union-attr]
     store.close()

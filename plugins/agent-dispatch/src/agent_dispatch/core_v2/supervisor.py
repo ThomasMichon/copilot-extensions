@@ -532,8 +532,11 @@ class SupervisorV2(_SupervisorRoundsMixin):
                                     )
                                     eff_key = persisted.pending_delivery_key or steer_key
                                     eff_text = persisted.pending_delivery_prompt or steer_text
+                                    effective_sid = self._ensure_live_transport_for_delivery(
+                                        att.bridge_session_id, bridge_state
+                                    )
                                     returned_sid = self._submit_idempotent_prompt(
-                                        att.bridge_session_id,
+                                        effective_sid,
                                         eff_text,
                                         delivery_key=eff_key,
                                         caller_id=eff_key,
@@ -544,7 +547,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                                         expected_attempt=task.attempt,
                                         expected_delivery_key=eff_key,
                                         expected_attachment_id=att.id,
-                                        next_bridge_session_id=returned_sid,
+                                        next_bridge_session_id=returned_sid or effective_sid,
                                         now=ts,
                                     )
                                     self._steer_failures.pop(eff_key, None)
@@ -875,6 +878,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     retry_after=backoff,
                     preserve_pending=preserve_key,
                     launch_attempted=uncertain_remote,
+                    clear_launch_attempted=pre_admission and not uncertain_remote,
                     now=ts,
                 )
                 if yielded and uncertain_remote and consumes_new_slot:

@@ -179,6 +179,7 @@ class _StoreAttachmentsMixin:
         retry_after: float,
         preserve_pending: bool,
         launch_attempted: bool = True,
+        clear_launch_attempted: bool = False,
         now: float | None = None,
     ) -> bool:
         """Atomically requeue ONLY if ``task_id`` is still CLAIMED by ``worker`` on ``expected_attempt``."""
@@ -198,13 +199,22 @@ class _StoreAttachmentsMixin:
                     store._conn.execute("COMMIT")
                     return False
                 if preserve_pending:
-                    store._conn.execute(
-                        "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                        "claimed_at = NULL, not_before = ?, "
-                        "pending_launch_attempted = CASE WHEN ? THEN 1 ELSE pending_launch_attempted END, "
-                        "updated_at = ? WHERE id = ?",
-                        (not_before, 1 if launch_attempted else 0, ts, task_id),
-                    )
+                    if clear_launch_attempted and not launch_attempted:
+                        store._conn.execute(
+                            "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
+                            "claimed_at = NULL, not_before = ?, "
+                            "pending_launch_attempted = 0, pending_delivery_inbox_ids = NULL, "
+                            "updated_at = ? WHERE id = ?",
+                            (not_before, ts, task_id),
+                        )
+                    else:
+                        store._conn.execute(
+                            "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
+                            "claimed_at = NULL, not_before = ?, "
+                            "pending_launch_attempted = CASE WHEN ? THEN 1 ELSE pending_launch_attempted END, "
+                            "updated_at = ? WHERE id = ?",
+                            (not_before, 1 if launch_attempted else 0, ts, task_id),
+                        )
                 else:
                     store._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "

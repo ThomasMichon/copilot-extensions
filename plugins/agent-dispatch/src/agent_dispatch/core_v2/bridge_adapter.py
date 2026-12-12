@@ -595,19 +595,40 @@ class HttpKeyedBridgeClient:
             settle_404_on_discovered=True,
         )
 
-    def resume_session(self, bridge_session_id: str) -> BridgeSessionRef:
-        """Resume a parked/stopped Bridge session in place; raise ``BridgeSessionNotFoundError`` on 404."""
+    def resume_session(
+        self,
+        bridge_session_id: str,
+        *,
+        allow_already_active: bool = False,
+    ) -> BridgeSessionRef:
+        """Resume a parked/stopped/disconnected-idle Bridge session in place; raise ``BridgeSessionNotFoundError`` on 404.
+
+        When ``allow_already_active=True`` (used when probing an ``idle`` session whose
+        underlying client transport may or may not still be connected), an HTTP 409
+        explicitly reporting that the session is already ``idle`` or ``running`` is
+        treated as confirmation that the transport is live. Any other 409 conflict
+        still raises :class:`BridgeAdapterError`.
+        """
         quoted = urllib.parse.quote(bridge_session_id, safe="")
+        allow_codes = frozenset({404, 409}) if allow_already_active else frozenset({404})
         code, body = self._request_json(
             "POST",
             f"/api/v1/sessions/{quoted}/resume",
             body={},
-            allow_statuses=frozenset({404}),
+            allow_statuses=allow_codes,
             settle_404_on_discovered=True,
         )
         if code == 404:
             raise BridgeSessionNotFoundError(
                 f"agent-bridge session {bridge_session_id!r} not found for resume"
+            )
+        if code == 409:
+            detail = str(body.get("detail") or "") if isinstance(body, dict) else ""
+            lower_detail = detail.lower()
+            if "is idle, not stopped" in lower_detail or "is running, not stopped" in lower_detail:
+                return BridgeSessionRef(session_id=bridge_session_id)
+            raise BridgeAdapterError(
+                f"agent-bridge POST /api/v1/sessions/{bridge_session_id}/resume rejected (409): {detail}"
             )
         if not isinstance(body, dict):
             raise BridgeAdapterError(
@@ -761,13 +782,19 @@ class HttpKeyedBridgeClient:
             raw_dir = req_payload.get("target_dir") if isinstance(req_payload, dict) else None
             if isinstance(raw_dir, str) and raw_dir.strip():
                 expected_callers.add(workspace_creation_caller_id(raw_dir.strip(), dedup_key))
+            raw_proj = creation_request.get("project")
+            if isinstance(raw_proj, str) and raw_proj.strip():
+                expected_callers.add(workspace_creation_caller_id(raw_proj.strip(), dedup_key))
         matched = False
         for item in body["sessions"]:
             if not isinstance(item, dict):
                 continue
             item_caller = str(item.get("caller_id") or "")
             item_key = str(item.get("creation_key") or "")
-            if item_caller not in expected_callers and item_key != dedup_key:
+            item_expected = set(expected_callers)
+            for scope in _session_item_scopes(item):
+                item_expected.add(workspace_creation_caller_id(scope, dedup_key))
+            if item_caller not in item_expected and item_key != dedup_key:
                 continue
             matched = True
             sid = str(item.get("session_id") or "")
@@ -775,6 +802,22 @@ class HttpKeyedBridgeClient:
             if sid and status != "ended":
                 self.stop_session(sid, dedup_key=stop_dedup_key)
         return matched or bool(allow_settled_absent)
+
+
+def _session_item_scopes(item: dict[str, Any]) -> tuple[str, ...]:
+    """Extract project/cwd scopes from a ``GET /api/v1/sessions`` item for caller_id matching."""
+    scopes: list[str] = []
+    for key in ("project", "cwd"):
+        val = item.get(key)
+        if isinstance(val, str) and val.strip():
+            scopes.append(val.strip())
+    target = item.get("target")
+    if isinstance(target, dict):
+        for key in ("project", "cwd"):
+            val = target.get(key)
+            if isinstance(val, str) and val.strip():
+                scopes.append(val.strip())
+    return tuple(scopes)
 
 
 def _extract_created_worktree_id(created: dict[str, Any]) -> str | None:

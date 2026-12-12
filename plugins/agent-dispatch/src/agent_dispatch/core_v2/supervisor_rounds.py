@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from .models import (
     BridgeAdapterError,
@@ -16,6 +17,7 @@ from .store import (
     TaskStatusV2,
 )
 from .supervisor_types import (
+    BridgeSessionRef,
     BridgeSessionStatus,
     CycleReport,
     bridge_supports_idempotent_delivery,
@@ -48,6 +50,45 @@ class _SupervisorRoundsMixin:
         check_mm = getattr(sup._bridge, "require_managed_messages_support", None)
         if callable(check_mm):
             check_mm()
+
+    def _ensure_live_transport_for_delivery(
+        self,
+        bridge_session_id: str,
+        bridge_state: str,
+    ) -> str:
+        """Ensure the Bridge session's underlying client transport is connected before prompt delivery.
+
+        Bridge can report ``idle`` while the client transport is disconnected; managed
+        messages queue input without restarting a disconnected client. For ``stopped`` or
+        ``disconnected`` sessions, ``resume_session`` must succeed unconditionally. For
+        ``idle`` sessions, call ``resume_session(..., allow_already_active=True)`` when
+        supported so disconnected-idle clients are recovered while already-connected
+        clients proceed cleanly.
+        """
+        sup = cast("SupervisorV2", self)
+        state = bridge_state.lower()
+        if state not in _NEEDS_RESUME_STATES and state != "idle":
+            return bridge_session_id
+        resume_fn = getattr(sup._bridge, "resume_session", None)
+        if not callable(resume_fn):
+            return bridge_session_id
+        resumed: Any
+        if state == "idle":
+            try:
+                params = inspect.signature(resume_fn).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "allow_already_active" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                resumed = resume_fn(bridge_session_id, allow_already_active=True)
+            else:
+                resumed = resume_fn(bridge_session_id)
+        else:
+            resumed = resume_fn(bridge_session_id)
+        if isinstance(resumed, BridgeSessionRef) and resumed.session_id:
+            return resumed.session_id
+        return bridge_session_id
 
     def _submit_idempotent_prompt(
         self,
@@ -284,12 +325,11 @@ class _SupervisorRoundsMixin:
             wake_prompt = persisted.pending_delivery_prompt or wake_prompt
             delivery_inbox_ids = persisted.pending_delivery_inbox_ids
 
-            if cur_status.state.lower() in _NEEDS_RESUME_STATES:
-                resume_fn = getattr(sup._bridge, "resume_session", None)
-                if callable(resume_fn):
-                    resume_fn(bridge_session_id)
+            effective_sid = self._ensure_live_transport_for_delivery(
+                bridge_session_id, cur_status.state
+            )
             returned_sid = self._submit_idempotent_prompt(
-                bridge_session_id,
+                effective_sid,
                 wake_prompt,
                 delivery_key=delivery_key,
                 caller_id=delivery_key,
@@ -300,7 +340,7 @@ class _SupervisorRoundsMixin:
                 expected_attempt=claimed.attempt,
                 expected_attachment_id=att_id,
                 consumed_inbox_ids=delivery_inbox_ids,
-                next_bridge_session_id=returned_sid,
+                next_bridge_session_id=returned_sid or effective_sid,
                 now=ts,
             )
             sup._park_failures.pop(att_id, None)
