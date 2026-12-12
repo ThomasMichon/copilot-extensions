@@ -776,6 +776,8 @@ def _loose_ref_is_oid(common: Path, refname: str) -> bool | None:
         return False
     except OSError:
         return None
+    if stat.S_ISDIR(lst.st_mode):
+        return False
     if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
         return None
     try:
@@ -958,14 +960,17 @@ def _resolve(
         except OSError:
             return None
         if lst is not None:
-            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+            if stat.S_ISDIR(lst.st_mode):
+                value: str | None = None
+            elif stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
                 return None
-            try:
-                value: str | None = loose.read_text(encoding="utf-8").strip(_WS)
-            except (FileNotFoundError, NotADirectoryError):
-                value = None
-            except (OSError, UnicodeDecodeError):
-                return None
+            else:
+                try:
+                    value = loose.read_text(encoding="utf-8").strip(_WS)
+                except (FileNotFoundError, NotADirectoryError):
+                    value = None
+                except (OSError, UnicodeDecodeError):
+                    return None
         else:
             value = None
         if value is None:

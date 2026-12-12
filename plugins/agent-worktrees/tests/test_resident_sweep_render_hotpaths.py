@@ -373,6 +373,18 @@ def test_current_branch_file_probe_skips_git_spawn_and_handles_edge_cases(
     assert git_ops._get_current_branch_safe(colliding) == "heads/release"
     assert len(spawns) == 1
 
+    # Ref-prefix directory (branch "release" + tag "release/v1") is not a collision:
+    # refs/tags/release is a directory, so read_current_branch still resolves locally.
+    (colliding / ".git" / "packed-refs").unlink()
+    tag_prefix = colliding / ".git" / "refs" / "tags" / "release"
+    tag_prefix.mkdir()
+    (tag_prefix / "v1").write_text(f"{c_oid}\n", encoding="utf-8")
+    memo.clear()
+    spawns.clear()
+    assert memo.read_current_branch(colliding) == (True, "release")
+    assert git_ops._get_current_branch_safe(colliding) == "release"
+    assert spawns == []
+
     # Filesystem-symlink HEAD (core.preferSymlinkRefs) must defer to git, never report detached.
     import os as _os
 
