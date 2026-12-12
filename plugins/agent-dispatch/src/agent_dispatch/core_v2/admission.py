@@ -478,7 +478,6 @@ def has_retained_legacy_work(
             return False
         has_v2_col = "core_v2_managed" in task_cols
         has_target_machine = "target_machine" in task_cols
-        has_req_ver = "require_verification" in task_cols
         has_att = has_table(conn, "task_attachments")
         has_res = has_table(conn, "spawn_reservations")
 
@@ -498,12 +497,17 @@ def has_retained_legacy_work(
                 "WHERE a.task_id = tasks.id AND a.detached_at IS NULL)"
             )
         if has_res:
+            sr_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(spawn_reservations)")}
+            pending_rel = (
+                " OR COALESCE(sr.native_release_pending, 0) != 0"
+                if "native_release_pending" in sr_cols
+                else ""
+            )
             legacy_signals.append(
                 "EXISTS (SELECT 1 FROM spawn_reservations sr "
                 "WHERE sr.task_id = tasks.id "
-                f"AND sr.state IN {ACTIVE_LEGACY_RESERVATION_STATES_SQL})"
+                f"AND (sr.state IN {ACTIVE_LEGACY_RESERVATION_STATES_SQL}{pending_rel}))"
             )
-            sr_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(spawn_reservations)")}
             if "task_relationship_required" in sr_cols:
                 legacy_signals.append(
                     "(tasks.status = 'queued' AND EXISTS (SELECT 1 FROM spawn_reservations sr "
@@ -516,16 +520,10 @@ def has_retained_legacy_work(
                     "(tasks.status = 'queued' AND EXISTS (SELECT 1 FROM task_events te "
                     "WHERE te.task_id = tasks.id AND te.task_relationship IS NOT NULL))"
                 )
-        submitted_clause = (
-            "OR (tasks.status = 'submitted' AND COALESCE(tasks.require_verification, 0) = 1)"
-            if has_req_ver
-            else ""
-        )
         select_tm = "tasks.target_machine" if has_target_machine else "NULL AS target_machine"
         rows = conn.execute(
             f"SELECT tasks.id, {select_tm} FROM tasks "  # noqa: S608
             f"WHERE ({v2_clause}) "
-            f"AND (tasks.status IN ('queued', 'claimed', 'started', 'suspended') {submitted_clause}) "
             f"AND ({' OR '.join(legacy_signals)}) "
             f"{repo_sql}"
             f"{label_sql}",

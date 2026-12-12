@@ -2598,3 +2598,79 @@ def test_round14_legacy_att_migration_releasing_capacity_venue_project_and_persi
     r_ok = sup_b.run_cycle(now=25.0)
     assert r_ok.resumed_tasks == [t_h.id]
     s4.close()
+
+
+def test_round15_retained_legacy_resources_detected_on_concluded_tasks(
+    tmp_path: Path,
+) -> None:
+    """Round 14 Finding [1]: active legacy reservations on concluded tasks keep classic supervisor on restart."""
+    import sqlite3
+
+    from agent_dispatch.core_v2.admission import has_retained_legacy_work
+
+    repo = "forge.example/org/app"
+    args = argparse.Namespace(
+        label=["pr-review"],
+        idle_nudge_exempt_label=[],
+        disposable_cli_label=[],
+        supervisor_id="declared:test:reviewers",
+        headless_agent="pr-reviewer",
+        max_concurrent=2,
+        max_attempts=3,
+        once=True,
+        charter=None,
+    )
+
+    for task_status, res_state, pending_rel in (
+        ("submitted", "spawned", 0),
+        ("completed", "releasing", 0),
+        ("abandoned", "spawned", 0),
+        ("completed", "settled", 1),
+    ):
+        db_path = tmp_path / f"r15-{task_status}-{res_state}-{pending_rel}.db"
+        q = TaskQueue(db_path)
+        t = q.create(
+            f"Concluded legacy {task_status}",
+            repo=repo,
+            prompt="work",
+            labels=["pr-review"],
+            require_verification=False,
+            now=10.0,
+        )
+        assert isinstance(t, Task)
+        res, _ = q.reserve_spawn(t.id, reserved_by="legacy-sup", now=11.0)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute(
+                "UPDATE tasks SET status = ?, require_verification = 0 WHERE id = ?",
+                (task_status, t.id),
+            )
+            conn.execute(
+                "UPDATE spawn_reservations SET state = ?, native_release_pending = ? WHERE key = ?",
+                (res_state, pending_rel, res.key),
+            )
+            conn.commit()
+
+        # On restart, default engine selection MUST keep classic supervisor active to retire the reservation!
+        assert has_retained_legacy_work(db_path, repo=repo, labels=["pr-review"], machine="host-a") is True
+        assert (
+            can_run_local_headless_lane_v2(
+                args, environ={}, repo=repo, db_path=db_path, machine="host-a"
+            )
+            is False
+        )
+
+        # Once the classic supervisor releases the reservation, default engine switches cleanly to V2!
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute(
+                "UPDATE spawn_reservations SET state = 'settled', native_release_pending = 0 WHERE key = ?",
+                (res.key,),
+            )
+            conn.commit()
+        assert has_retained_legacy_work(db_path, repo=repo, labels=["pr-review"], machine="host-a") is False
+        assert (
+            can_run_local_headless_lane_v2(
+                args, environ={}, repo=repo, db_path=db_path, machine="host-a"
+            )
+            is True
+        )
+
