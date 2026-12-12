@@ -571,7 +571,7 @@ def add_command(commands: Any) -> None:
     auth.add_argument("--allow-loopback-unauthenticated", action="store_true")
 
 
-@daemon_entrypoint(  # type: ignore[untyped-decorator]
+@daemon_entrypoint(
     "agent-pull-requests-service", source=__file__, purpose="production",
 )
 def run_command(args: argparse.Namespace) -> int:
