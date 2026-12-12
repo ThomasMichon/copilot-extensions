@@ -835,6 +835,10 @@ function Assert-HostLauncherPython {
 function Start-HostLauncher {
     param([switch]$Foreground)
     if (Get-HostProcess) { Write-Host "dtssh host already running"; return }
+    # Every SSH session inherits the host's environment. An agent shell's
+    # GIT_EXEC_PATH can name a bundled git without the https remote helper,
+    # which would break every git fetch/clone/push over SSH.
+    Remove-Item Env:GIT_EXEC_PATH -ErrorAction SilentlyContinue
     Assert-HostLauncherPython
     if (-not (Test-Path $LauncherDst)) { throw "Launcher not installed: $LauncherDst" }
     $args = @('-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', "`"$LauncherDst`"", '-Alias', $Alias, '-Port', "$Port")
