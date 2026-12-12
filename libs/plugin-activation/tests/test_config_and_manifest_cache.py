@@ -247,3 +247,49 @@ def test_reader_paused_across_settle_deadline_does_not_admit_cache_entry(
     assert _fs_candidates._manifest_name(tmp_path) == ("paused-v1", None, False)
     assert _fs_candidates._manifest_name(tmp_path) == ("paused-v1", None, False)
     assert json_loads == 2
+
+
+def test_load_json_object_caches_settled_files_and_invalidates_on_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text('{"enabledPlugins": {"demo@mp": true}}\n', encoding="utf-8")
+    real_time_ns = time.time_ns
+    future_ns = real_time_ns() + 10_000_000_000
+    monkeypatch.setattr(time, "time_ns", lambda: future_ns)
+
+    from plugin_activation import state as _state
+
+    reads = 0
+    orig_read = _state.read_json_object_with_stat
+
+    def _spy_read(p: Path) -> Any:
+        nonlocal reads
+        reads += 1
+        return orig_read(p)
+
+    monkeypatch.setattr(_config_io, "read_json_object_with_stat", _spy_read)
+    auth1, data1, findings1, st1 = _config_io._load_json_object_with_stat(path)
+    assert auth1 is ScanAuthority.COMPLETE and findings1 == [] and st1 is not None
+    assert data1["enabledPlugins"]["demo@mp"] is True
+    assert reads == 1
+
+    # Mutating returned dict must not corrupt cached copy.
+    data1["enabledPlugins"]["demo@mp"] = False
+    auth2, data2, findings2, st2 = _config_io._load_json_object_with_stat(path)
+    assert auth2 is ScanAuthority.COMPLETE and findings2 == [] and st2 is not None
+    assert data2["enabledPlugins"]["demo@mp"] is True
+    if os.name != "nt":
+        assert reads == 1
+
+    # Updating or deleting the file invalidates cache immediately.
+    path.write_text('{"enabledPlugins": {"demo@mp": false}}\n', encoding="utf-8")
+    future_ns = real_time_ns() + 20_000_000_000
+    auth3, data3, findings3, _st3 = _config_io._load_json_object_with_stat(path)
+    assert auth3 is ScanAuthority.COMPLETE and findings3 == []
+    assert data3["enabledPlugins"]["demo@mp"] is False
+
+    path.unlink()
+    auth4, data4, findings4, st4 = _config_io._load_json_object_with_stat(path)
+    assert auth4 is ScanAuthority.ABSENT and data4 == {} and findings4 == [] and st4 is None
+

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 import importlib
 import os
 from pathlib import Path
+import stat
 import threading
 import time
 from typing import Any
@@ -21,10 +22,15 @@ from .state import PluginStateError, read_json_object_with_stat
 yaml: Any = importlib.import_module("yaml")
 _FastSafeLoader: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 _YAML_CACHE_MAX = 64
+_JSON_CACHE_MAX = 64
 _YAML_SETTLE_NS = 1_000_000_000
 _yaml_cache_lock = threading.Lock()
 _yaml_cache: collections.OrderedDict[
     str, tuple[tuple[int, int, int, int, int], dict[object, Any]]
+] = collections.OrderedDict()
+_json_cache_lock = threading.Lock()
+_json_cache: collections.OrderedDict[
+    str, tuple[tuple[int, int, int, int, int], dict[str, Any]]
 ] = collections.OrderedDict()
 
 
@@ -54,11 +60,37 @@ class _SettingsLoad:
 def _load_json_object_with_stat(
     path: Path,
 ) -> tuple[ScanAuthority, dict[str, Any], list[Finding], os.stat_result | None]:
-    if not path.exists():
+    cache_key = os.path.normcase(os.path.abspath(str(path)))
+    use_cache = _cache_enabled()
+    stat_key: tuple[int, int, int, int, int] | None = None
+    now_ns = time.time_ns() if use_cache else 0
+    if use_cache:
+        try:
+            st_pre = path.stat()
+        except FileNotFoundError:
+            with _json_cache_lock:
+                _json_cache.pop(cache_key, None)
+            return ScanAuthority.ABSENT, {}, [], None
+        except OSError:
+            st_pre = None
+        if st_pre is not None and stat.S_ISREG(st_pre.st_mode):
+            stat_key = _yaml_stat_key(st_pre)
+            if _is_settled(st_pre, now_ns):
+                with _json_cache_lock:
+                    cached = _json_cache.get(cache_key)
+                    if cached is not None and cached[0] == stat_key:
+                        _json_cache.move_to_end(cache_key)
+                        return ScanAuthority.COMPLETE, copy.deepcopy(cached[1]), [], st_pre
+    elif not path.exists():
         return ScanAuthority.ABSENT, {}, [], None
     try:
         _, data, st = read_json_object_with_stat(path)
     except PluginStateError as exc:
+        if use_cache:
+            with _json_cache_lock:
+                _json_cache.pop(cache_key, None)
+        if isinstance(exc.__cause__, FileNotFoundError):
+            return ScanAuthority.ABSENT, {}, [], None
         reason = (
             "entry-indeterminate"
             if isinstance(exc.__cause__, (OSError, UnicodeError))
@@ -77,6 +109,22 @@ def _load_json_object_with_stat(
             ],
             None,
         )
+    if (
+        use_cache
+        and stat_key is not None
+        and st is not None
+        and stat.S_ISREG(st.st_mode)
+        and _yaml_stat_key(st) == stat_key
+        and _is_settled(st, now_ns)
+    ):
+        with _json_cache_lock:
+            _json_cache[cache_key] = (stat_key, copy.deepcopy(data))
+            _json_cache.move_to_end(cache_key)
+            while len(_json_cache) > _JSON_CACHE_MAX:
+                _json_cache.popitem(last=False)
+    elif use_cache:
+        with _json_cache_lock:
+            _json_cache.pop(cache_key, None)
     return ScanAuthority.COMPLETE, data, [], st
 
 
