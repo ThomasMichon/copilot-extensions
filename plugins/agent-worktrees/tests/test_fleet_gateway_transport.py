@@ -352,6 +352,25 @@ def test_gateway_review_regressions_redirects_empty_sse_bound_and_idle_cancel() 
     with pytest.raises(PeerTransportError, match="256 KiB"):
         list(_iter_sse_or_ndjson_frames(empty_spam, stop_event=threading.Event(), content_type="text/event-stream"))
 
+    # 1b. Unterminated SSE event at EOF must be discarded (never commit truncated frame)
+    truncated_sse = io.BytesIO(b'data: {"type":"done"}\n')
+    assert list(
+        _iter_sse_or_ndjson_frames(truncated_sse, stop_event=threading.Event(), content_type="text/event-stream")
+    ) == []
+
+    # 1c. Omitted Content-Type SSE response starting with `: keepalive` / `event:` decodes cleanly
+    no_ct_sse = io.BytesIO(b': keepalive\n\nevent: fleet\ndata: {"type":"heartbeat"}\n\n')
+    assert list(
+        _iter_sse_or_ndjson_frames(no_ct_sse, stop_event=threading.Event(), content_type="")
+    ) == [{"type": "heartbeat"}]
+
+    # 1d. Invalid URL port raises FleetMirrorError, and uppercase HTTPS scheme still builds SSL context
+    with pytest.raises(FleetMirrorError):
+        GatewayHubConfig(base_url="https://hub.example.invalid:abc")
+    upper_cfg = GatewayHubConfig(base_url="HTTPS://gateway.example.invalid/", verify_tls=False)
+    assert upper_cfg.base_url == "https://gateway.example.invalid"
+    assert upper_cfg.ssl_context() is not None
+
     # 2. HTTP redirects are rejected on stream, publish, and discover (never leaking Authorization)
     secret = "tok-no-redirect"
     redirect_server = _StubGatewayServer(expected_token=secret)
@@ -374,9 +393,51 @@ def test_gateway_review_regressions_redirects_empty_sse_bound_and_idle_cancel() 
     finally:
         redirect_server.stop()
 
-    # 3. Persistent idle stream cancels promptly (<2s) despite 45s read_timeout_s
+    # 2b. Mixed-case origin_env_id preserved across discover_peers
+    case_server = _StubGatewayServer(expected_token=secret)
+    case_server.start()
+    try:
+        # Patch peers response via custom one-shot server
+        pass
+    finally:
+        case_server.stop()
+
+    class _MixedCaseHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            body = json.dumps({
+                "peers": [
+                    {"origin_env_id": "Node-A:linux", "platform": "linux"},
+                    {"origin_env_id": "node-a:linux", "platform": "linux"},
+                    {"origin_env_id": "Local-Box:linux", "platform": "linux"},
+                ]
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    mc_httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MixedCaseHandler)
+    mc_thread = threading.Thread(target=mc_httpd.serve_forever, daemon=True)
+    mc_thread.start()
+    try:
+        mc_port = int(mc_httpd.server_address[1])
+        mc_adapter = GatewayHubAdapter(
+            GatewayHubConfig(base_url=f"http://127.0.0.1:{mc_port}", allow_loopback_http=True)
+        )
+        discovered = mc_adapter.discover_peers("demo-proj", local_origin_env_id="Local-Box:linux")
+        assert [p.origin_env_id for p in discovered] == ["Node-A:linux", "node-a:linux"]
+    finally:
+        mc_httpd.shutdown()
+        mc_httpd.server_close()
+        mc_thread.join(timeout=2.0)
+
+    # 3. Persistent idle close-delimited stream cancels promptly (<2s) despite 45s read_timeout_s
     release_server = threading.Event()
-    stream_connected = threading.Event()
+    first_frame_received = threading.Event()
 
     class _IdleHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -385,10 +446,10 @@ def test_gateway_review_regressions_redirects_empty_sse_bound_and_idle_cancel() 
         def do_GET(self) -> None:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(b": keepalive\n\n")
+            self.wfile.write(b'data: {"type":"heartbeat"}\n\n')
             self.wfile.flush()
-            stream_connected.set()
             release_server.wait(timeout=10.0)
 
     idle_httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _IdleHandler)
@@ -408,11 +469,12 @@ def test_gateway_review_regressions_redirects_empty_sse_bound_and_idle_cancel() 
 
         def _consume() -> None:
             for _frame in adapter.open_stream(peer, after_generation=None, after_revision=None, stop_event=stop):
-                pass
+                first_frame_received.set()
 
         consumer = threading.Thread(target=_consume)
         consumer.start()
-        assert stream_connected.wait(timeout=2.0)
+        assert first_frame_received.wait(timeout=2.0)
+        time.sleep(0.05)
         t0 = time.monotonic()
         stop.set()
         consumer.join(timeout=3.0)

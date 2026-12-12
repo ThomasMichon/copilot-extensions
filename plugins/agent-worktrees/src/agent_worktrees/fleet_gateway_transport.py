@@ -12,9 +12,9 @@ from __future__ import annotations
 import http.client
 import json
 import math
-import socket
 import ssl
 import threading
+import time
 import urllib.parse
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
@@ -51,7 +51,13 @@ def _validate_base_url(value: object, *, allow_loopback_http: bool) -> str:
     raw = value.strip()
     if not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
         raise FleetMirrorError("invalid gateway base_url")
-    parsed = urllib.parse.urlsplit(raw)
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError as exc:
+        raise FleetMirrorError(f"invalid gateway base_url: {exc}") from exc
+    if port is not None and not 1 <= port <= 65535:
+        raise FleetMirrorError("gateway base_url port out of range")
     if parsed.username is not None or parsed.password is not None:
         raise FleetMirrorError("gateway base_url must not embed credentials")
     if parsed.query or parsed.fragment:
@@ -66,7 +72,9 @@ def _validate_base_url(value: object, *, allow_loopback_http: bool) -> str:
         pass
     else:
         raise FleetMirrorError("gateway base_url requires https:// (or explicit loopback http for testing)")
-    return raw.rstrip("/")
+    # Normalize scheme casing so downstream checks see canonical lowercase.
+    normalized = urllib.parse.urlunsplit((scheme, parsed.netloc, parsed.path.rstrip("/"), "", ""))
+    return normalized
 
 
 def _validate_path(value: object, label: str) -> str:
@@ -132,7 +140,7 @@ class GatewayHubConfig:
             raise FleetMirrorError("allow_loopback_http must be a boolean")
 
     def ssl_context(self) -> ssl.SSLContext | None:
-        if not self.base_url.startswith("https://"):
+        if urllib.parse.urlsplit(self.base_url).scheme.lower() != "https":
             return None
         if not self.verify_tls:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -157,16 +165,26 @@ def _iter_sse_or_ndjson_frames(
     *,
     stop_event: threading.Event,
     content_type: str,
+    read_timeout_s: float = DEFAULT_READ_TIMEOUT_S,
 ) -> Iterator[dict[str, Any]]:
     """Yield JSON-object frames from either SSE (``text/event-stream``) or NDJSON."""
     is_sse = "text/event-stream" in content_type.lower()
     sse_data_lines: list[str] = []
     sse_bytes = 0
+    last_activity = time.monotonic()
 
     while not stop_event.is_set():
-        raw_line: bytes = response.readline(MAX_LINE_BYTES + 1)
+        try:
+            raw_line: bytes = response.readline(MAX_LINE_BYTES + 1)
+        except TimeoutError as exc:
+            if stop_event.is_set():
+                return
+            if time.monotonic() - last_activity >= read_timeout_s:
+                raise PeerTransportError("gateway stream read timed out") from exc
+            continue
         if not raw_line:
             break
+        last_activity = time.monotonic()
         if len(raw_line) > MAX_LINE_BYTES:
             raise PeerTransportError("gateway stream frame exceeded 256 KiB bound")
         line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -199,21 +217,20 @@ def _iter_sse_or_ndjson_frames(
         stripped = line.strip()
         if not stripped:
             continue
-        if stripped.startswith("data:"):
-            # Tolerate SSE framing even if proxy omitted text/event-stream header.
+        if stripped.startswith(":") or stripped.startswith(("event:", "id:", "retry:", "data:")):
+            # Recognize SSE comments, metadata fields, and data lines even when
+            # a proxy omits the text/event-stream Content-Type header.
             is_sse = True
-            value = stripped[5:].lstrip(" ")
-            sse_bytes += len(value.encode("utf-8")) + 1
-            if sse_bytes > MAX_LINE_BYTES:
-                raise PeerTransportError("gateway SSE event exceeded 256 KiB bound")
-            sse_data_lines.append(value)
+            if stripped.startswith("data:"):
+                value = stripped[5:].lstrip(" ")
+                sse_bytes += len(value.encode("utf-8")) + 1
+                if sse_bytes > MAX_LINE_BYTES:
+                    raise PeerTransportError("gateway SSE event exceeded 256 KiB bound")
+                sse_data_lines.append(value)
             continue
         yield _decode_json_object(stripped, context="ndjson")
-
-    if is_sse and sse_data_lines and not stop_event.is_set():
-        payload = "\n".join(sse_data_lines)
-        sse_data_lines.clear()
-        yield _decode_json_object(payload, context="sse-eof")
+    # Discard any unterminated SSE event at EOF rather than dispatching a
+    # truncated frame without its required blank-line terminator.
 
 
 class GatewayHubAdapter:
@@ -294,6 +311,9 @@ class GatewayHubAdapter:
         target = f"{base_path}{self.config.stream_path}?{urllib.parse.urlencode(params)}"
         try:
             conn.request("GET", target, headers=headers)
+            # Capture the live socket BEFORE getresponse(), which clears conn.sock
+            # on close-delimited HTTP/1.0 or HTTP/1.1 responses.
+            live_sock = conn.sock
             response = conn.getresponse()
         except (OSError, http.client.HTTPException) as exc:
             conn.close()
@@ -306,45 +326,23 @@ class GatewayHubAdapter:
             conn.close()
             raise
 
-        raw_sock = conn.sock
-        if raw_sock is not None:
+        sock_ref = conn.sock or live_sock
+        if sock_ref is not None:
             try:
-                raw_sock.settimeout(self.config.read_timeout_s)
+                # Short poll slice guarantees prompt cooperative cancellation on
+                # Windows, POSIX, TLS, and close-delimited responses while
+                # enforcing the full read_timeout_s idle budget in the loop.
+                sock_ref.settimeout(min(0.25, self.config.read_timeout_s))
             except OSError:
                 pass
 
-        stop_watcher_done = threading.Event()
-
-        def _interrupt_socket() -> None:
-            sock = conn.sock
-            if sock is not None:
-                try:
-                    sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-
-        def _watch_stop() -> None:
-            while not stop_watcher_done.is_set():
-                if stop_event.wait(0.05):
-                    _interrupt_socket()
-                    return
-
-        watcher = threading.Thread(
-            target=_watch_stop,
-            name=f"gateway-stop-{peer.origin_env_id}",
-            daemon=True,
-        )
-        watcher.start()
         try:
             content_type = str(response.getheader("Content-Type") or "")
             yield from _iter_sse_or_ndjson_frames(
                 response,
                 stop_event=stop_event,
                 content_type=content_type,
+                read_timeout_s=self.config.read_timeout_s,
             )
         except PeerTransportError:
             if not stop_event.is_set():
@@ -355,7 +353,6 @@ class GatewayHubAdapter:
                     f"gateway stream interrupted for {peer.origin_env_id}: {exc}"
                 ) from exc
         finally:
-            stop_watcher_done.set()
             try:
                 response.close()
             except Exception:
@@ -364,7 +361,6 @@ class GatewayHubAdapter:
                 conn.close()
             except Exception:
                 pass
-            watcher.join(timeout=1.0)
 
     def publish_frame(
         self,
@@ -411,7 +407,7 @@ class GatewayHubAdapter:
     ) -> list[PeerSpec]:
         """Fetch active remote peers registered on the Gateway hub for *project*."""
         clean_project = validate_project(project)
-        local_norm = local_origin_env_id.strip().lower()
+        local_norm = local_origin_env_id.strip()
         params = urllib.parse.urlencode({"project": clean_project})
         headers = self._headers({"Accept": "application/json"})
         conn, base_path = self._open_connection(timeout_s=self.config.connect_timeout_s)
@@ -440,12 +436,12 @@ class GatewayHubAdapter:
             raw_origin = item.get("origin_env_id")
             if not isinstance(raw_origin, str) or not raw_origin.strip():
                 continue
-            origin = validate_origin_env_id(raw_origin.strip().lower())
+            origin = validate_origin_env_id(raw_origin.strip())
             if origin == local_norm or origin in seen:
                 continue
             seen.add(origin)
             raw_platform = str(item.get("platform") or "").strip().lower()
-            platform = "windows" if raw_platform == "windows" or origin.endswith(":windows") else "linux"
+            platform = "windows" if raw_platform == "windows" or origin.lower().endswith(":windows") else "linux"
             peers.append(
                 PeerSpec(
                     origin_env_id=origin,
