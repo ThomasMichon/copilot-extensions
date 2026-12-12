@@ -1020,19 +1020,62 @@ def test_cross_project_native_compute_and_new_child_allocation_stay_incremental_
     assert rt.last_publish_was_incremental("parent") is True
     assert set(calls["classified"]) == {"p-owner"}
 
-    # 3. Newly allocated child worktree (not yet in child snapshot) never forces an untargeted full sweep of parent.
+    # 3. Newly allocated child with established identity (worktree_id or tracking yaml_path) stays targeted.
     new_child_path = str(c_root / "c-brand-new")
+    new_child_yaml = str(c_track / "c-brand-new.yaml")
     p_ep = rt.publication_epoch("parent")
     p_untargeted_before = rt._project_untargeted_epochs.get("parent", 0)
     rt.native_compute(
         "tracking_write",
         {"verb": "worktree_allocation", "args": {"project": "child", "worktree_id": "c-brand-new", "worktree_path": new_child_path}},
     )
-    rt.note_changed(new_child_path)
+    rt.note_changed(new_child_yaml)
     assert rt._project_untargeted_epochs.get("parent", 0) == p_untargeted_before
     queued = rt.take_changed_projects(resolver)
     assert "parent" not in queued
     assert rt.publication_epoch("parent") == p_ep
+
+    # 4. Unrecognized/relocated/symlink-aliased path with unknown child ID preserves safe parent invalidation.
+    relocated_path = str(c_root / "relocated-c-claimed")
+    p_ep = rt.publication_epoch("parent")
+    rt.note_changed(relocated_path)
+    assert rt.publication_epoch("parent") != p_ep
+    assert rt._project_untargeted_epochs.get("parent", 0) > p_untargeted_before
+    assert "parent" in rt.take_changed_projects(resolver)
+
+    # 5. Repeated lookups over unchanged snapshots reuse the cached reverse-claim graph (built once)
+    #    and invalidate automatically when a snapshot is replaced.
+    from agent_worktrees import worktrees_sweep_tiers
+
+    build_calls = 0
+    orig_build = worktrees_sweep_tiers._build_reverse_claim_index
+
+    def spy_build(snaps: Any) -> Any:
+        nonlocal build_calls
+        build_calls += 1
+        return orig_build(snaps)
+
+    monkeypatch.setattr(worktrees_sweep_tiers, "_build_reverse_claim_index", spy_build)
+    # Clear any prior cache entry so the first lookup builds once.
+    if hasattr(rt.incremental, "_reverse_claim_cache"):
+        delattr(rt.incremental, "_reverse_claim_cache")
+    first = worktrees_sweep_tiers.claiming_parent_paths_for_target(
+        rt.incremental, "child", c_claimed.worktree_path, target_worktree_id="c-claimed",
+    )
+    second = worktrees_sweep_tiers.claiming_parent_paths_for_target(
+        rt.incremental, "child", c_claimed.worktree_path,
+    )
+    assert first == second == {"parent": (str(p_root / "p-owner"),)}
+    assert build_calls == 1
+
+    # Replacing a snapshot invalidates the cache and triggers exactly one rebuild.
+    rt._test_active_proj[0] = "child"  # type: ignore[attr-defined]
+    producer.publish_active_project(rt, allow_incremental=False)
+    third = worktrees_sweep_tiers.claiming_parent_paths_for_target(
+        rt.incremental, "child", c_claimed.worktree_path,
+    )
+    assert third == {"parent": (str(p_root / "p-owner"),)}
+    assert build_calls == 2
     rt.shutdown()
 
 
