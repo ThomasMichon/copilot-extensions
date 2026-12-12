@@ -1,0 +1,9 @@
+{
+  "comment": "git-collaboration: reuse shared remote-tracking refs across a clone's worktrees instead of fetching redundantly.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
