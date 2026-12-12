@@ -860,8 +860,21 @@ def test_heartbeat_updates_reporting_context_for_rename_and_unavailable_without_
     ) -> Iterator[dict[str, Any]]:
         yield from publication_frames(pub, previous=None)
         step_events[0].wait(timeout=3.0)
-        # 1. Identical heartbeat: must be a no-op (no seq bump, no notify).
+        # 1. Identical heartbeat (including reordered keys): must be a no-op (no seq bump, no notify).
         yield {"type": "heartbeat", "generation": "g-hb", "cursor": 7, "reporting_context": ctx_initial}
+        yield {
+            "type": "heartbeat",
+            "generation": "g-hb",
+            "cursor": 7,
+            "reporting_context": {
+                "execution_machine": "peer-hb",
+                "environment": "linux",
+                "machine": "peer-hb",
+                "hostname": "peer-hb",
+                "status": "resolved",
+                "version": 1,
+            },
+        }
         # 2. Mismatched generation/cursor heartbeat: must be ignored.
         yield {"type": "heartbeat", "generation": "g-other", "cursor": 7, "reporting_context": ctx_renamed}
         yield {"type": "heartbeat", "generation": "g-hb", "cursor": 8, "reporting_context": ctx_renamed}

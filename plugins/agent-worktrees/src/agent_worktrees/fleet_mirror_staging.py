@@ -273,7 +273,8 @@ def stage_snapshot_commit(
                     "observed_at = excluded.observed_at, "
                     "last_seen_at = excluded.last_seen_at, "
                     "last_error = NULL, "
-                    "row_count = excluded.row_count",
+                    "row_count = excluded.row_count, "
+                    "reporting_context_json = NULL",
                     (origin_env_id, project, generation, revision, observed_at, seen_at, len(staged)),
                 )
                 conn.execute("DELETE FROM fleet_mirror_stage_row WHERE stage_id = ?", (stage_id,))
@@ -300,7 +301,7 @@ def encode_reporting_context(value: object) -> str | None:
         worktrees_reporting.validate(plain)
     except ProjectionError as exc:
         raise FleetMirrorError(str(exc)) from exc
-    return json.dumps(plain, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return json.dumps(plain, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
 def decode_reporting_context(raw: object) -> dict[str, Any] | None:
@@ -354,11 +355,16 @@ def update_reporting_context(
                     "FROM fleet_mirror_peer WHERE origin_env_id = ? AND project = ?",
                     (origin_env_id, project),
                 ).fetchone()
+                same_ctx = False
+                if row is not None and row[2] == encoded_ctx:
+                    same_ctx = True
+                elif row is not None and row[2] is not None:
+                    same_ctx = decode_reporting_context(row[2]) == dict(reporting_context)
                 if (
                     row is not None
                     and str(row[0]) == generation
                     and int(row[1]) == revision
-                    and row[2] != encoded_ctx
+                    and not same_ctx
                 ):
                     conn.execute(
                         "UPDATE fleet_mirror_peer SET reporting_context_json = ? "

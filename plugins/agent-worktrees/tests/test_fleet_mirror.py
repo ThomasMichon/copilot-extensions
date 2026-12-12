@@ -761,6 +761,21 @@ def test_feed_transaction_persists_reporting_context_and_migrates_legacy_db(tmp_
     snap_leg = store.read_fleet(project="demo", origin_env_id="legacy:linux")
     assert "reporting_context" not in snap_leg["peers"][0]
 
+    # Legacy staged snapshot replacement clears prior reporting_context just like apply_snapshot().
+    store.stage_snapshot_begin(
+        "stage-clear-ctx",
+        "node-b:linux",
+        "demo",
+        generation="gen-staged",
+        revision=1,
+        observed_at=10010.0,
+        expected_count=1,
+    )
+    store.stage_snapshot_chunk("stage-clear-ctx", [_sample_row("wt-staged")])
+    store.stage_snapshot_commit("stage-clear-ctx")
+    snap_staged = store.read_fleet(project="demo", origin_env_id="node-b:linux")
+    assert "reporting_context" not in snap_staged["peers"][0]
+
     # Malformed reporting_context is rejected cleanly.
     with pytest.raises(FleetMirrorError):
         store.apply_feed_transaction(
