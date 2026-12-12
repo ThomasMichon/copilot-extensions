@@ -82,6 +82,8 @@ def _is_no_project_invocation(args_list: list[str]) -> bool:
     command = args_list[0]
     if command in _NO_PROJECT_COMMANDS or command.startswith("-"):
         return True
+    if command == "list" and "--all-projects" in args_list[1:]:
+        return True
     if args_list[:2] == ["worktree-allocation-receive", "capabilities"]:
         return True
     if command == "attribution-prepare" and "--comment-origin" in args_list[1:] and (

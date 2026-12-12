@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TypedDict, cast
 
-from .list_arguments import ARGUMENTS
+from .list_arguments import ARGUMENTS, INVENTORY_FLAGS
 from .configuration_entry import select_configuration_read
 from .identity_read_entry import select_identity_read
 
@@ -43,7 +43,7 @@ def select_current_feed(argv: list[str]) -> Callable[[], int] | None:
             if "choices" in options and argv[index] not in options["choices"]:
                 return None
             index += 1
-    if "--follow" not in seen:
+    if "--follow" not in seen or (seen & INVENTORY_FLAGS):
         return None
     captured = tuple(argv)
     return lambda: _run_current_feed(captured)
