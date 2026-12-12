@@ -82,6 +82,15 @@ class _SupervisorSubmittedMixin:
             return
         if has_closeout:
             sup._park_failures.pop(att_id, None)
+            # Capacity-gate a NEW closeout resume on a parked submitted task so
+            # resuming it never exceeds max_concurrent; allow an already-persisted
+            # closeout delivery (already counted in count_active_slots) to settle.
+            if (
+                task.parked_at is not None
+                and task.pending_closeout_delivery_key is None
+                and sup._active_held_count() >= sup._max_concurrent
+            ):
+                return
             sup._deliver_closeout_only_inbox(
                 task, att_id, bridge_session_id, ts=ts, report=report, bridge_status=status
             )
@@ -471,9 +480,19 @@ class _SupervisorSubmittedMixin:
             effective_sid = sup._ensure_live_transport_for_delivery(
                 bridge_session_id, status.state.lower()
             )
-            sup._submit_idempotent_prompt(
+            returned_sid = sup._submit_idempotent_prompt(
                 effective_sid, nudge_text, delivery_key=nudge_key, caller_id=nudge_key
             )
+            next_sid = returned_sid or effective_sid
+            if next_sid and next_sid != bridge_session_id:
+                sup._store.update_attachment_session_id(
+                    task.id,
+                    sup._supervisor_id,
+                    expected_attempt=task.attempt,
+                    expected_attachment_id=att_id,
+                    next_bridge_session_id=next_sid,
+                    now=ts,
+                )
             sup._idle_nudge_counts[key] = nudge_num
             sup._idle_nudge_last[task.id] = ts
             report.delivered_steers.append(task.id)
@@ -504,4 +523,7 @@ class _SupervisorSubmittedMixin:
                 now=ts,
             )
         except Exception as exc:
+            # Apply cooldown on failed idle-nudge attempts without incrementing the
+            # successful nudge count so persistent Bridge failures back off cleanly.
+            sup._idle_nudge_last[task.id] = ts
             report.errors.append(f"idle_nudge:{task.id}:{exc}")

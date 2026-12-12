@@ -48,6 +48,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from typing import Any
 
 from .client import DispatchError
 from .loop_commands import _resolve_cli_module
@@ -56,7 +57,7 @@ _NS_NOT_FOUND_EXIT = 3
 _NS_BAD_STATE_EXIT = 4
 
 
-def _core():
+def _core() -> Any:
     return _resolve_cli_module()
 
 
@@ -108,16 +109,42 @@ def _cmd_namespace_resolve(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return _NS_BAD_STATE_EXIT
 
+    active_attachment = None
+    if isinstance(attachments, list):
+        for entry in attachments:
+            if isinstance(entry, dict) and entry.get("detached_at") is None:
+                active_attachment = entry
+                break
     status = task.get("status")
     owner = task.get("owner")
     claimed = bool(owner) and status in (
         "claimed", "started", "suspended", "submitted",
     )
-    if claimed:
+    supervisor_lease_owner = (
+        isinstance(owner, str)
+        and (
+            owner.startswith(("core_v2:", "declared:"))
+            or (
+                active_attachment is not None
+                and not reservations
+                and (
+                    active_attachment.get("machine") is not None
+                    or active_attachment.get("worktree_id") is not None
+                )
+            )
+        )
+    )
+    if claimed and not supervisor_lease_owner:
         machine, worktree_id = core._split_owner(owner)
     else:
-        machine = task.get("target_machine")
-        worktree_id = task.get("target_worktree")
+        machine = (
+            (active_attachment.get("machine") if isinstance(active_attachment, dict) else None)
+            or task.get("target_machine")
+        )
+        worktree_id = (
+            (active_attachment.get("worktree_id") if isinstance(active_attachment, dict) else None)
+            or task.get("target_worktree")
+        )
     acquisition_reservation = reservations[0] if reservations else None
     active_allocation = (
         isinstance(acquisition_reservation, dict)
@@ -125,7 +152,7 @@ def _cmd_namespace_resolve(args: argparse.Namespace) -> int:
         and acquisition_reservation.get("state") in {"reserving", "spawned"}
         and not acquisition_reservation.get("release_requested")
     )
-    if active_allocation:
+    if active_allocation and isinstance(acquisition_reservation, dict):
         worktree_id = worktree_id or acquisition_reservation.get("worktree")
 
     if not worktree_id:
@@ -214,7 +241,11 @@ def _cmd_namespace_resolve(args: argparse.Namespace) -> int:
             "acquisition_reservation_history": reservation_history,
         },
     }
-    if active_allocation and acquisition_reservation.get("worktree") == worktree_id:
+    if (
+        active_allocation
+        and isinstance(acquisition_reservation, dict)
+        and acquisition_reservation.get("worktree") == worktree_id
+    ):
         project = acquisition_reservation.get("allocation_project")
         if project is not None:
             if not isinstance(project, str) or not project.strip():

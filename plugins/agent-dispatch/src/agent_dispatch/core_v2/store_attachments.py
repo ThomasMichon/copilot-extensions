@@ -456,12 +456,27 @@ class _StoreAttachmentsMixin:
                 (ts, detach_reason, task_id),
             )
         if store._attachments_has_legacy_session_id:
-            cur = store._conn.execute(
-                "INSERT INTO task_attachments "
-                "(task_id, session_id, bridge_session_id, worktree_id, attached_at, detached_at, detach_reason) "
-                "VALUES (?, ?, ?, ?, ?, NULL, NULL)",
-                (task_id, bridge_session_id, bridge_session_id, worktree_id, ts),
-            )
+            att_cols = {
+                str(r["name"]) for r in store._conn.execute("PRAGMA table_info(task_attachments)")
+            }
+            if "machine" in att_cols:
+                from ..identity import resolve_machine
+
+                att_machine = resolve_machine()
+                cur = store._conn.execute(
+                    "INSERT INTO task_attachments "
+                    "(task_id, session_id, bridge_session_id, worktree_id, machine, "
+                    " attached_at, detached_at, detach_reason) "
+                    "VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)",
+                    (task_id, bridge_session_id, bridge_session_id, worktree_id, att_machine, ts),
+                )
+            else:
+                cur = store._conn.execute(
+                    "INSERT INTO task_attachments "
+                    "(task_id, session_id, bridge_session_id, worktree_id, attached_at, detached_at, detach_reason) "
+                    "VALUES (?, ?, ?, ?, ?, NULL, NULL)",
+                    (task_id, bridge_session_id, bridge_session_id, worktree_id, ts),
+                )
         else:
             cur = store._conn.execute(
                 "INSERT INTO task_attachments "

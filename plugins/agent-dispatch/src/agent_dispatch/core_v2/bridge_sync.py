@@ -191,8 +191,7 @@ def format_closeout_inbox_body(
         eff_flag = cli_authority_flag.strip() or None
     cli_prefix = f"agent-dispatch {eff_flag}" if eff_flag else "agent-dispatch"
     if task_status == "submitted":
-        safe_reason = f"obsolete: {reason}".replace('"', "'")
-        cmd = f'`{cli_prefix} abandon {task_id} --permit --reason "{safe_reason}"`'
+        cmd = f'`{cli_prefix} abandon {task_id} --permit --reason "obsolete"`'
         return (
             f"Task {task_id} is now obsolete ({reason}; ref: {observation_ref}) while "
             "awaiting verification. Stop pursuing the original goal and do not post new "

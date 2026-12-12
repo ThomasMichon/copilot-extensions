@@ -3634,3 +3634,208 @@ def test_round20_idle_nudges_lost_session_rejection_running_closeout_and_unparke
     assert sup4.run_cycle(now=18.0).dispatched == []
     s4.close()
 
+
+def test_round21_safe_closeout_cmd_failover_authority_namespace_resolve_parked_closeout_and_nudge_handoff(
+    tmp_path: Path,
+    monkeypatch: Any,
+    capsys: Any,
+) -> None:
+    """Round 20 Findings [1]-[6]: shell-safe closeout cmd, failover authority, namespace resolve, parked closeout capacity, idle nudge successor persistence & failure cooldown."""
+    import contextlib
+    import json
+
+    from agent_dispatch import bridge_namespace_cli
+    from agent_dispatch.core_v2.bridge_sync import format_closeout_inbox_body
+
+    repo = "forge.example/org/app"
+
+    # --- Finding [1]: Submitted closeout command uses fixed static --reason without shell substitution ---
+    malicious = "$(touch /tmp/pwn) `id`"
+    body = format_closeout_inbox_body(
+        "task-123",
+        owner="sup",
+        reason=malicious,
+        observation_ref="pr:1:merged",
+        task_status="submitted",
+        cli_authority_flag="--local",
+    )
+    assert '`agent-dispatch --local abandon task-123 --permit --reason "obsolete"`' in body
+    assert malicious in body  # Detailed reason retained in explanatory prose only.
+
+    # --- Finding [2]: Unqualified failover-capable lanes stay off local V2 unless --local is explicit ---
+    db_fo = tmp_path / "r21-fo.db"
+    TaskQueue(db_fo)
+    args_unq = argparse.Namespace(
+        label=["pr-review"], idle_nudge_exempt_label=[], disposable_cli_label=[],
+        supervisor_id=None, headless_agent="pr-reviewer", max_concurrent=1,
+        max_attempts=3, once=True, no_pair=False, charter=None,
+    )
+    assert can_run_local_headless_lane_v2(
+        args_unq, environ={"AGENT_DISPATCH_SHARED_URL": "http://shared:9847"}, repo=repo, db_path=db_fo
+    ) is False
+    assert can_run_local_headless_lane_v2(
+        args_unq, environ={"AGENT_DISPATCH_FAILOVER_MACHINE": "peer-host"}, repo=repo, db_path=db_fo
+    ) is False
+    args_loc = argparse.Namespace(**{**args_unq.__dict__, "local": True})
+    assert can_run_local_headless_lane_v2(
+        args_loc, environ={"AGENT_DISPATCH_SHARED_URL": "http://shared:9847"}, repo=repo, db_path=db_fo
+    ) is True
+
+    # --- Finding [3]: bridge_namespace_cli resolves V2 supervisor-owned task via active attachment ---
+    db_ns = tmp_path / "r21-ns.db"
+    q_ns = TaskQueue(db_ns)
+    s_ns = TaskStoreV2(db_ns)
+    b_ns = _FakeBridge()
+    w_ns = _FakeWorkspaces()
+    sup_ns = SupervisorV2(
+        store=s_ns, bridge=b_ns, workspaces=w_ns,
+        supervisor_id="core_v2:forge.example/org/app:pr-review",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+    )
+    t_ns = q_ns.create("NS Task", repo=repo, prompt="work", labels=["pr-review"], now=10.0)
+    assert isinstance(t_ns, Task)
+    assert sup_ns.run_cycle(now=12.0).dispatched == [t_ns.id]
+    att_ns = s_ns.active_attachment(t_ns.id)
+    assert att_ns is not None and att_ns.worktree_id is not None
+
+    class _FakeNSClient:
+        def get(self, tid: str) -> dict[str, Any]:
+            import dataclasses
+
+            rec = q_ns.get(tid)
+            assert rec is not None
+            return dict(dataclasses.asdict(rec))
+
+        def attachments(self, tid: str) -> list[dict[str, Any]]:
+            import dataclasses
+
+            return [dict(dataclasses.asdict(a)) for a in q_ns.attachment_history(tid)]
+
+        def list_reservations(self, **_kw: Any) -> list[dict[str, Any]]:
+            return []
+
+    class _FakeCore:
+        @staticmethod
+        def _client(_args: Any) -> Any:
+            return contextlib.nullcontext(_FakeNSClient())
+
+        @staticmethod
+        def _split_owner(owner: str) -> tuple[str | None, str | None]:
+            head, sep, tail = owner.partition("/")
+            return (head, tail) if sep else (None, owner)
+
+    monkeypatch.setattr(bridge_namespace_cli, "_core", lambda: _FakeCore())
+    from agent_dispatch.identity import resolve_machine
+
+    monkeypatch.setattr(bridge_namespace_cli, "_local_machine_name", lambda: resolve_machine())
+    capsys.readouterr()
+    rc = bridge_namespace_cli._cmd_namespace_resolve(argparse.Namespace(name=t_ns.id))
+    assert rc == 0
+    resolved = json.loads(capsys.readouterr().out)
+    assert resolved["type"] == "worktree"
+    assert resolved["worktree_id"] == att_ns.worktree_id
+    s_ns.close()
+
+    # --- Finding [4]: Parked submitted closeout waits when lane is full (max_concurrent=1) ---
+    db4 = tmp_path / "r21-parked-closeout.db"
+    q4 = TaskQueue(db4)
+    s4 = TaskStoreV2(db4)
+    b4 = _FakeBridge()
+    w4 = _FakeWorkspaces()
+    sup4 = SupervisorV2(
+        store=s4, bridge=b4, workspaces=w4, supervisor_id="lane:pc",
+        repo=repo, target="pr-reviewer", labels=["pr-review"], max_concurrent=1,
+    )
+    t4a = q4.create(
+        "Sub A", repo=repo, prompt="a", labels=["pr-review"],
+        require_verification=True, evaluator_ref="eval-1",
+        source="recipe", origin_ref="review-emitter", now=10.0,
+    )
+    t4b = q4.create("Running B", repo=repo, prompt="b", labels=["pr-review"], now=11.0)
+    assert isinstance(t4a, Task) and isinstance(t4b, Task)
+    assert sup4.run_cycle(now=12.0).dispatched == [t4a.id]
+    att4a = s4.active_attachment(t4a.id)
+    assert att4a is not None
+    b4.sessions[att4a.bridge_session_id] = "idle"
+    q4.complete(t4a.id, "lane:pc", result={"ok": True}, now=14.0)
+    # A parks cold and B occupies the 1 slot.
+    r_ab = sup4.run_cycle(now=15.0)
+    assert r_ab.parked_sessions == [t4a.id] and r_ab.dispatched == [t4b.id]
+    # Mark A obsolete while B is running -> A MUST NOT resume while lane is full!
+    snap4a = q4.relevance_snapshot(t4a.id)
+    q4.reconcile_task_relevance(
+        t4a.id,
+        request_id="rel-pc-a",
+        scope=RelevanceScope(repo=repo, source="recipe", origin_ref="review-emitter"),
+        expected_generation=snap4a["generation"],
+        expected_revision=snap4a["revision"],
+        verdict="obsolete",
+        reason="PR merged",
+        observation_ref="pr:4a:merged",
+        reporter="review-emitter",
+        now=16.0,
+    )
+    r_full = sup4.run_cycle(now=18.0)
+    assert r_full.delivered_steers == []
+    # Once B completes and frees the slot, A's parked closeout resumes & delivers!
+    q4.complete(t4b.id, "lane:pc", result={"ok": True}, now=20.0)
+    r_free = sup4.run_cycle(now=22.0)
+    assert r_free.cleaned_attachments == [t4b.id]
+    assert r_free.delivered_steers == [t4a.id] or sup4.run_cycle(now=24.0).delivered_steers == [t4a.id]
+    s4.close()
+
+    # --- Finding [5] + Finding [6]: Idle nudge persists successor session ID & backs off on failure ---
+    db5 = tmp_path / "r21-nudge-handoff.db"
+    q5 = TaskQueue(db5)
+    s5 = TaskStoreV2(db5)
+
+    class _HandoffAndFlakyNudgeBridge(_FakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_nudge = True
+            self.submit_calls = 0
+
+        def submit_prompt(
+            self,
+            bridge_session_id: str,
+            prompt: str,
+            *,
+            queue: bool = True,
+            caller_id: str | None = None,
+            idempotency_key: str | None = None,
+        ) -> dict[str, Any]:
+            self.submit_calls += 1
+            if self.fail_nudge:
+                raise RuntimeError("transient nudge 503")
+            successor = f"{bridge_session_id}-succ"
+            self.sessions[successor] = "running"
+            self.message_calls.append((successor, prompt, idempotency_key))
+            return {"status": "sent", "session_id": successor}
+
+    b5 = _HandoffAndFlakyNudgeBridge()
+    w5 = _FakeWorkspaces()
+    sup5 = SupervisorV2(
+        store=s5, bridge=b5, workspaces=w5, supervisor_id="lane:nh",
+        repo=repo, target="pr-reviewer", labels=["pr-review"], auto_suspend_on_idle=False,
+    )
+    t5 = q5.create("Idle Nudge Handoff", repo=repo, prompt="work", labels=["pr-review"], now=10.0)
+    assert isinstance(t5, Task)
+    assert sup5.run_cycle(now=12.0).dispatched == [t5.id]
+    att5 = s5.active_attachment(t5.id)
+    assert att5 is not None
+    orig_sid = att5.bridge_session_id
+    b5.sessions[orig_sid] = "idle"
+    # Finding [6]: Failed idle nudge backs off for 180s without incrementing nudge count!
+    sup5.run_cycle(now=200.0)
+    assert b5.submit_calls == 1
+    sup5.run_cycle(now=210.0)
+    assert b5.submit_calls == 1  # Cooldown respected!
+    # Finding [5]: After cooldown, successful nudge hands off to successor -> persisted on attachment & owner_session_id!
+    b5.fail_nudge = False
+    assert sup5.run_cycle(now=400.0).delivered_steers == [t5.id]
+    att5_new = s5.active_attachment(t5.id)
+    assert att5_new is not None and att5_new.bridge_session_id == f"{orig_sid}-succ"
+    q5_rec = q5.get(t5.id)
+    assert q5_rec is not None and q5_rec.owner_session_id == f"{orig_sid}-succ"
+    s5.close()
+

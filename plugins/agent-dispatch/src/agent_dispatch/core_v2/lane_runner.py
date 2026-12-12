@@ -89,7 +89,7 @@ def _effective_authority_is_local(
     *,
     environ: dict[str, str] | None = None,
 ) -> bool:
-    """Return whether ``args`` + environment target the local SQLite coordinator."""
+    """Return whether ``args`` + environment unambiguously target the local SQLite coordinator."""
     env = os.environ if environ is None else environ
     if getattr(args, "url", None) or getattr(args, "shared", None):
         return False
@@ -98,8 +98,24 @@ def _effective_authority_is_local(
         raw_auth = str(env.get(AUTHORITY_ENV, "") or "").strip().lower()
         if raw_auth and raw_auth != "local":
             return False
-        if raw_auth == "" and str(env.get("AGENT_DISPATCH_URL", "") or "").strip():
-            return False
+        if raw_auth == "":
+            if str(env.get("AGENT_DISPATCH_URL", "") or "").strip():
+                return False
+            # Retain legacy routing for unqualified failover-capable lanes (shared
+            # coordinator URL or SSH failover peer configured) so a down local
+            # coordinator falls over rather than silently opening local tasks.db.
+            if environ is not None:
+                has_shared = bool(str(env.get("AGENT_DISPATCH_SHARED_URL", "") or "").strip())
+                has_failover = bool(
+                    str(env.get("AGENT_DISPATCH_FAILOVER_MACHINE", "") or "").strip()
+                )
+            else:
+                from ..config import failover_machine, shared_url
+
+                has_shared = bool(shared_url())
+                has_failover = bool(failover_machine())
+            if has_shared or has_failover:
+                return False
         raw_wsl = str(env.get(WSL_WINDOWS_CLIENT_ENV, "") or "").strip().lower()
         if raw_wsl in {"1", "true", "yes", "on"}:
             return False

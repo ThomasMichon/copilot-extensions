@@ -478,6 +478,63 @@ class _StoreReclaimMixin:
             )
             return cur.rowcount > 0
 
+    def update_attachment_session_id(
+        self,
+        task_id: str,
+        worker: str,
+        *,
+        expected_attempt: int,
+        expected_attachment_id: int,
+        next_bridge_session_id: str,
+        now: float | None = None,
+    ) -> bool:
+        """Persist a successor Bridge session ID after handoff without touching pending delivery fields."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                if (
+                    task is None
+                    or task.status not in HELD_STATUSES
+                    or task.owner != worker
+                    or task.attempt != expected_attempt
+                ):
+                    store._conn.execute("COMMIT")
+                    return False
+                att_row = store._conn.execute(
+                    "SELECT id, bridge_session_id, worktree_id FROM task_attachments "
+                    "WHERE id = ? AND task_id = ? AND detached_at IS NULL",
+                    (expected_attachment_id, task_id),
+                ).fetchone()
+                if att_row is None:
+                    store._conn.execute("COMMIT")
+                    return False
+                if str(att_row["bridge_session_id"] or "") == next_bridge_session_id:
+                    store._conn.execute("COMMIT")
+                    return True
+                store._insert_attachment_locked(
+                    task_id,
+                    bridge_session_id=next_bridge_session_id,
+                    worktree_id=(
+                        str(att_row["worktree_id"])
+                        if att_row["worktree_id"] is not None
+                        else None
+                    ),
+                    detach_reason="handoff_successor",
+                    ts=ts,
+                )
+                store._sync_legacy_task_fields_locked(
+                    task_id, owner_session_id=next_bridge_session_id
+                )
+                store._conn.execute("COMMIT")
+                return True
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
     def list_unattached_obsolete_submitted(
         self,
         *,
