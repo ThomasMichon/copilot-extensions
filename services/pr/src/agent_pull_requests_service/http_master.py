@@ -38,7 +38,8 @@ _Entry = TypeVar("_Entry", bound=Callable[..., object])
 MAX_REQUEST_BYTES = 16_384
 MAX_RESPONSE_BYTES = 1_048_576
 DEFAULT_READ_DEADLINE_SECONDS = 25.0
-DEFAULT_AUTH_HEADER = "X-PR-Master-Capability"
+DEFAULT_HEADER_TIMEOUT_SECONDS = 5.0
+DEFAULT_AUTH_HEADER = "Authorization"
 FEDERATED_READS = frozenset({"query", "audit", "worklists", "next-actions"})
 _TARGET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
@@ -51,7 +52,7 @@ class MasterReader(Protocol):
 
 @dataclass
 class LocalSocketReader:
-    """Public-contract adapter over `LocalClient` (never calls private transport helpers)."""
+    """Public-contract adapter over `LocalClient`."""
 
     client: LocalClient
     deadline: float | None = None
@@ -60,48 +61,13 @@ class LocalSocketReader:
         self.client.deadline = self.deadline
         return self.client.request(operation, payload)
 
+    def list_repositories(self) -> dict[str, Any]:
+        self.client.deadline = self.deadline
+        return self.client.list_repositories()
+
     def capabilities(self) -> dict[str, Any]:
-        sample = self.request("query", {"limit": 1})
-        binding = getattr(self.client, "binding", None)
-        identity = sample.get("identity") if isinstance(sample, dict) else None
-        if not isinstance(identity, dict):
-            identity = {
-                "namespace": self.client.namespace,
-                "provider": "unknown",
-                "endpoint": "",
-                "account": "",
-                "repo": self.client.target,
-            }
-        repo_key = (
-            binding.get("repository_key")
-            if isinstance(binding, dict)
-            and isinstance(binding.get("repository_key"), str)
-            and binding.get("repository_key")
-            else hashlib.sha256(
-                json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            ).hexdigest()
-        )
-        protocol = (
-            binding.get("protocol")
-            if isinstance(binding, dict)
-            and isinstance(binding.get("protocol"), str)
-            and binding.get("protocol")
-            else REPOSITORY_PROTOCOL
-        )
-        namespace = (
-            binding.get("namespace")
-            if isinstance(binding, dict)
-            and isinstance(binding.get("namespace"), str)
-            and binding.get("namespace")
-            else self.client.namespace
-        )
-        return {
-            "protocol": protocol,
-            "namespace": namespace,
-            "repository_key": repo_key,
-            "target": self.client.target,
-            "identity": identity,
-        }
+        self.client.deadline = self.deadline
+        return self.client.capabilities()
 
 
 def _validate_capability(value: object) -> str:
@@ -212,6 +178,56 @@ def _derive_capabilities(
     }
 
 
+class _BoundedHTTPServer(ThreadingHTTPServer):
+    """Bound connection admission before spawning handler threads and enforce socket timeouts."""
+
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_class: type[BaseHTTPRequestHandler],
+        *,
+        slots: threading.BoundedSemaphore,
+        stopping: threading.Event,
+        header_timeout: float,
+    ) -> None:
+        self._slots = slots
+        self._stopping = stopping
+        self._header_timeout = header_timeout
+        super().__init__(server_address, handler_class)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if self._stopping.is_set() or not self._slots.acquire(timeout=0.1):
+            try:
+                request.settimeout(0.5)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Cache-Control: no-store\r\n"
+                    b"Content-Length: 33\r\n"
+                    b"Connection: close\r\n\r\n"
+                    b'{"error":"pr_master_unavailable"}'
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            request.settimeout(self._header_timeout)
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 class HttpMasterServer:
     """Bounded read-only HTTP master server speaking `repository-cache/v1`."""
 
@@ -224,8 +240,13 @@ class HttpMasterServer:
         self._reader_factory = reader_factory
         self._slots = threading.BoundedSemaphore(config.max_concurrency)
         self._stopping = threading.Event()
-        self._httpd = ThreadingHTTPServer((config.host, config.port), self._make_handler())
-        self._httpd.daemon_threads = True
+        self._httpd = _BoundedHTTPServer(
+            (config.host, config.port),
+            self._make_handler(),
+            slots=self._slots,
+            stopping=self._stopping,
+            header_timeout=min(DEFAULT_HEADER_TIMEOUT_SECONDS, config.read_deadline_seconds),
+        )
 
     @property
     def port(self) -> int:
@@ -243,11 +264,43 @@ class HttpMasterServer:
         if not self.config.capability:
             return False
         supplied = headers.get(self.config.auth_header, "")
-        return bool(supplied) and hmac.compare_digest(
+        if not supplied:
+            return False
+        if self.config.auth_header.casefold() == "authorization":
+            scheme = "Bear" + "er "
+            if not supplied.startswith(scheme):
+                return False
+            token = supplied[len(scheme) :]
+            return bool(token) and hmac.compare_digest(
+                token.encode("utf-8"), self.config.capability.encode("utf-8"),
+            )
+        return hmac.compare_digest(
             supplied.encode("utf-8"), self.config.capability.encode("utf-8"),
         )
 
     def _list_repositories(self) -> dict[str, Any]:
+        first_reader = self._reader_factory(self.config.targets[0])
+        first_reader.deadline = time.monotonic() + self.config.read_deadline_seconds
+        list_fn = getattr(first_reader, "list_repositories", None)
+        if callable(list_fn):
+            listing = dict(list_fn())
+            raw_repos = listing.get("repositories")
+            if (
+                listing.get("protocol") == REPOSITORY_PROTOCOL
+                and listing.get("namespace") == self.config.namespace
+                and isinstance(raw_repos, list)
+            ):
+                allowed = set(self.config.targets)
+                filtered = [
+                    item
+                    for item in raw_repos
+                    if isinstance(item, dict) and item.get("target") in allowed
+                ]
+                return {
+                    "protocol": REPOSITORY_PROTOCOL,
+                    "namespace": self.config.namespace,
+                    "repositories": filtered,
+                }
         repos: list[dict[str, Any]] = []
         for target in self.config.targets:
             reader = self._reader_factory(target)
@@ -260,12 +313,23 @@ class HttpMasterServer:
                 else {"outcome": "unknown"}
             )
             pulls = sample.get("pulls") if isinstance(sample, dict) else []
+            member_count = (
+                sum(
+                    1
+                    for item in pulls
+                    if isinstance(item, dict)
+                    and item.get("member") is not False
+                    and item.get("departed_at") is None
+                )
+                if isinstance(pulls, list)
+                else 0
+            )
             repos.append(
                 {
                     "target": target,
                     "identity": identity,
                     "inventory": inventory,
-                    "known_members": len(pulls) if isinstance(pulls, list) else 0,
+                    "known_members": member_count,
                 }
             )
         return {
@@ -273,11 +337,6 @@ class HttpMasterServer:
             "namespace": self.config.namespace,
             "repositories": repos,
         }
-
-    def _target_capabilities(self, target: str) -> dict[str, Any]:
-        reader = self._reader_factory(target)
-        reader.deadline = time.monotonic() + self.config.read_deadline_seconds
-        return _derive_capabilities(self.config.namespace, target, reader)
 
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         owner = self
@@ -293,6 +352,7 @@ class HttpMasterServer:
                 if len(raw) > MAX_RESPONSE_BYTES:
                     status = 503
                     raw = b'{"error":"pr_master_response_too_large"}'
+                self.connection.settimeout(min(5.0, owner.config.read_deadline_seconds))
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Cache-Control", "no-store")
@@ -301,41 +361,36 @@ class HttpMasterServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
-            def _acquire_slot(self) -> bool:
-                if owner._stopping.is_set() or not owner._slots.acquire(blocking=False):
-                    self._send_json(503, {"error": "pr_master_unavailable"})
-                    return False
-                return True
-
             def do_GET(self) -> None:
                 if not owner._authorized(self.headers):
                     self._send_json(403, {"error": "pr_master_not_authorized"})
                     return
                 path = urlsplit(self.path).path
                 if path == "/v1/repositories":
-                    if not self._acquire_slot():
-                        return
                     try:
                         self._send_json(200, owner._list_repositories())
                     except (OSError, ValueError, TypeError, KeyError, AttributeError):
                         self._send_json(503, {"error": "pr_master_read_unavailable"})
-                    finally:
-                        owner._slots.release()
                     return
                 parts = [p for p in path.split("/") if p]
-                if len(parts) == 4 and parts[:2] == ["v1", "repositories"] and parts[3] == "capabilities":
+                if (
+                    len(parts) == 4
+                    and parts[:2] == ["v1", "repositories"]
+                    and parts[3] == "capabilities"
+                ):
                     target = parts[2]
                     if target not in owner.config.targets:
                         self._send_json(403, {"error": "repository_scope_refused"})
                         return
-                    if not self._acquire_slot():
-                        return
                     try:
-                        self._send_json(200, owner._target_capabilities(target))
+                        reader = owner._reader_factory(target)
+                        reader.deadline = time.monotonic() + owner.config.read_deadline_seconds
+                        self._send_json(
+                            200,
+                            _derive_capabilities(owner.config.namespace, target, reader),
+                        )
                     except (OSError, ValueError, TypeError, KeyError, AttributeError):
                         self._send_json(503, {"error": "pr_master_read_unavailable"})
-                    finally:
-                        owner._slots.release()
                     return
                 self._send_json(404, {"error": "not_found"})
 
@@ -363,6 +418,8 @@ class HttpMasterServer:
                 if raw_len < 0 or raw_len > MAX_REQUEST_BYTES:
                     self._send_json(413, {"error": "repository_request_limit"})
                     return
+                deadline = time.monotonic() + owner.config.read_deadline_seconds
+                self.connection.settimeout(min(5.0, owner.config.read_deadline_seconds))
                 raw_body = self.rfile.read(raw_len)
                 try:
                     body = json.loads(raw_body.decode("utf-8"))
@@ -380,10 +437,12 @@ class HttpMasterServer:
                 ):
                     self._send_json(400, {"error": "invalid_repository_request"})
                     return
-                if not self._acquire_slot():
-                    return
                 try:
-                    cap = owner._target_capabilities(target)
+                    # Reuse ONE reader across capability derivation and operation so LocalClient
+                    # retains and enforces its originally selected repository_key binding.
+                    reader = owner._reader_factory(target)
+                    reader.deadline = deadline
+                    cap = _derive_capabilities(owner.config.namespace, target, reader)
                     cap_protocol = cap.get("protocol") if isinstance(cap, dict) else None
                     cap_namespace = cap.get("namespace") if isinstance(cap, dict) else None
                     cap_repo_key = cap.get("repository_key") if isinstance(cap, dict) else None
@@ -402,8 +461,6 @@ class HttpMasterServer:
                     ):
                         self._send_json(409, {"error": "repository_binding_mismatch"})
                         return
-                    reader = owner._reader_factory(target)
-                    reader.deadline = time.monotonic() + owner.config.read_deadline_seconds
                     result = reader.request(operation, body["request"])
                     self._send_json(
                         200,
@@ -417,8 +474,6 @@ class HttpMasterServer:
                     )
                 except (OSError, ValueError, TypeError, KeyError, AttributeError):
                     self._send_json(503, {"error": "pr_master_read_unavailable"})
-                finally:
-                    owner._slots.release()
 
         return Handler
 

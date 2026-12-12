@@ -15,6 +15,7 @@ from agent_pull_requests import master_cli
 from agent_pull_requests.master_emitter import (
     REVIEWER_ACTIONS_PROTOCOL,
     ReviewerEmitterConfig,
+    build_retained_steer_request,
     build_task_spec,
     collect_reviewer_tasks,
 )
@@ -22,11 +23,11 @@ from agent_pull_requests.master_federation import SCHEMA, MasterUnavailableError
 from agent_pull_requests.repository_contract import PROTOCOL as REPOSITORY_PROTOCOL
 
 
-def _identity() -> dict[str, str]:
+def _identity(endpoint: str = "https://forge.example") -> dict[str, str]:
     return {
         "namespace": "cache-main",
         "provider": "gitea",
-        "endpoint": "https://forge.example",
+        "endpoint": endpoint,
         "account": "observer",
         "repo": "owner/project",
     }
@@ -72,31 +73,51 @@ class _StubSource:
         return self.pages.pop(0)
 
 
-def test_collect_reviewer_tasks_pages_and_preserves_stable_dedup_key() -> None:
+def test_collect_reviewer_tasks_pages_base_path_and_steer_helper() -> None:
     cfg = ReviewerEmitterConfig(
         target="project",
         reviewer="reviewer",
         task_label="review-worker",
-        evaluator_ref="review-lifecycle",
+        dispatch_repo="harness-lane",
         max_age_seconds=300,
     )
-    first = _page([_action(1)], more=True, next_after=1)
-    second = _page([_action(2)])
+    subpath_id = _identity("https://forge.example/gitea")
+    first = _page([_action(1)], identity=subpath_id, more=True, next_after=1)
+    second = _page([_action(2)], identity=subpath_id)
     source = _StubSource([first, second])
     tasks, unavailable = collect_reviewer_tasks(source, cfg, clock=lambda: 150)
     assert [json.loads(t["payload_inline"])["pr_number"] for t in tasks] == [1, 2]
     assert unavailable == 0
     assert source.calls[1][1]["cursor"] == first["cursor"]
     assert source.calls[1][1]["after"] == 1
-    assert tasks[0]["repo"] == "forge.example/owner/project"
+    assert tasks[0]["repo"] == "harness-lane"
+    assert tasks[0]["target_repo"] == "forge.example/gitea/owner/project"
+    assert "evaluator_ref" not in tasks[0]
     assert tasks[0]["labels"] == ["review-worker", "pr-review"]
     assert tasks[0]["supersede_exclusive_key"] is False
 
     updated = _action(1, "new_verdict")
     updated["candidate"]["head"] = "d" * 40
-    newer = build_task_spec(_identity(), cfg, updated)
+    newer = build_task_spec(subpath_id, cfg, updated)
     assert newer is not None
     assert newer["dedup_key"] == tasks[0]["dedup_key"] == newer["exclusive_key"]
+
+    # Retained/suspended task steering: new head wakes suspended task; same head or hold is no-op.
+    retained = {
+        "id": "task-1",
+        "status": "suspended",
+        "hold_reason": None,
+        "steering_revision": "rev-4",
+        "payload_inline": tasks[0]["payload_inline"],
+    }
+    steer = build_retained_steer_request(newer, retained)
+    assert steer is not None
+    assert steer["task_id"] == "task-1"
+    assert steer["expected_revision"] == "rev-4"
+    assert steer["wake"] is True
+    assert steer["candidate"]["head"] == "d" * 40
+    assert build_retained_steer_request(tasks[0], retained) is None
+    assert build_retained_steer_request(newer, {**retained, "hold_reason": "paused"}) is None
 
 
 def test_author_rebase_excluded_and_all_unavailable_fails_closed() -> None:
@@ -104,7 +125,7 @@ def test_author_rebase_excluded_and_all_unavailable_fails_closed() -> None:
         target="project",
         reviewer="reviewer",
         task_label="review-worker",
-        evaluator_ref="review-lifecycle",
+        dispatch_repo="harness-lane",
         max_age_seconds=300,
     )
     rebase = {
@@ -133,7 +154,7 @@ def test_fail_closed_on_damaged_pages(defect: str) -> None:
         target="project",
         reviewer="reviewer",
         task_label="review-worker",
-        evaluator_ref="review-lifecycle",
+        dispatch_repo="harness-lane",
         max_age_seconds=300,
         expected_repo="owner/project",
     )
@@ -231,8 +252,8 @@ def test_master_cli_emit_reviewer_end_to_end_and_fail_closed(
                 "reviewer",
                 "--task-label",
                 "review-worker",
-                "--evaluator-ref",
-                "review-lifecycle",
+                "--dispatch-repo",
+                "harness-lane",
                 "--master-config",
                 str(cfg_path),
             ]
@@ -241,6 +262,10 @@ def test_master_cli_emit_reviewer_end_to_end_and_fail_closed(
         out = capsys.readouterr()
         tasks = json.loads(out.out)
         assert len(tasks) == 1
+        assert tasks[0]["repo"] == "harness-lane"
+        assert tasks[0]["target_repo"] == "forge.example/owner/project"
+        assert "evaluator_ref" not in tasks[0]
+        assert tasks[0]["require_verification"] is True
         assert json.loads(tasks[0]["payload_inline"])["pr_number"] == 7
         assert "tasks=1 unavailable=0" in out.err
 

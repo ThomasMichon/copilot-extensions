@@ -204,6 +204,7 @@ def run_master_command(
                 target=args.target,
                 reviewer=args.reviewer,
                 task_label=args.task_label,
+                dispatch_repo=args.dispatch_repo,
                 evaluator_ref=args.evaluator_ref,
                 max_age_seconds=args.max_age_seconds,
                 change_ref=args.change_ref,
@@ -302,7 +303,12 @@ def add_parser(subparsers: Any) -> None:
     emit_rev.add_argument("--reviewer", required=True, help="reviewer actor login")
     emit_rev.add_argument("--task-label", required=True, help="dispatch worker task label")
     emit_rev.add_argument(
-        "--evaluator-ref", required=True, help="dispatch lifecycle evaluator ref",
+        "--dispatch-repo", required=True,
+        help="trusted agent-dispatch lane repo (PR repo goes in target_repo)",
+    )
+    emit_rev.add_argument(
+        "--evaluator-ref", default=None,
+        help="optional advisory evaluator ref (Dispatch emitter declaration owns evaluator_ref)",
     )
     emit_rev.add_argument("--max-age-seconds", type=int, default=1800)
     emit_rev.add_argument(

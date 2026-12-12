@@ -137,6 +137,16 @@ class LocalClient:
         if self.binding is None:
             self._accept_selection(self._http("GET", "capabilities"))
 
+    def list_repositories(self) -> dict[str, Any]:
+        """Read the authoritative repository listing and member counts from the local service."""
+        return self._http("GET", "list")
+
+    def capabilities(self) -> dict[str, Any]:
+        """Fetch and bind the target's capabilities from the local service."""
+        selected = self._http("GET", "capabilities")
+        self._accept_selection(selected)
+        return selected
+
     def _accept_selection(self, selected: dict[str, Any]) -> None:
         if selected.get("continuing") is not True or selected.get("storage") != self.storage or (
             selected.get("forge_writes") is not False or selected.get("task_emissions") is not False

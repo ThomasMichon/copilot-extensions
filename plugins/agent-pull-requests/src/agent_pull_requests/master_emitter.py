@@ -19,6 +19,7 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from .master_federation import MAX_RESPONSE_BYTES, MasterUnavailableError
+from .repository_contract import RepositoryIdentity
 
 REVIEWER_ACTIONS_PROTOCOL = "agent-pull-requests.reviewer-actions/v1"
 MAX_PAGES = 50
@@ -38,7 +39,7 @@ def _non_empty_text(value: object) -> bool:
     )
 
 
-def _validate_https_origin(endpoint: object) -> str:
+def _validate_https_base(endpoint: object) -> str:
     if not isinstance(endpoint, str) or not endpoint or endpoint.endswith("/"):
         raise MasterUnavailableError("invalid_emitter_endpoint")
     parsed = urlsplit(endpoint)
@@ -49,9 +50,13 @@ def _validate_https_origin(endpoint: object) -> str:
         or parsed.password is not None
         or parsed.query
         or parsed.fragment
-        or parsed.path not in ("", "/")
+        or any(part in (".", "..") for part in parsed.path.split("/"))
     ):
         raise MasterUnavailableError("invalid_emitter_endpoint")
+    try:
+        _ = parsed.port
+    except ValueError:
+        raise MasterUnavailableError("invalid_emitter_endpoint") from None
     return endpoint
 
 
@@ -72,7 +77,8 @@ class ReviewerEmitterConfig:
     target: str
     reviewer: str
     task_label: str
-    evaluator_ref: str
+    dispatch_repo: str
+    evaluator_ref: str | None = None
     max_age_seconds: int = 1800
     change_ref: str | None = None
     expected_repo: str | None = None
@@ -84,8 +90,10 @@ class ReviewerEmitterConfig:
     def __post_init__(self) -> None:
         if any(
             not _non_empty_text(val)
-            for val in (self.target, self.reviewer, self.task_label, self.evaluator_ref)
+            for val in (self.target, self.reviewer, self.task_label, self.dispatch_repo)
         ):
+            raise MasterUnavailableError("invalid_emitter_scope")
+        if self.evaluator_ref is not None and not _non_empty_text(self.evaluator_ref):
             raise MasterUnavailableError("invalid_emitter_scope")
         if type(self.max_age_seconds) is not int or not 1 <= self.max_age_seconds <= 86400:
             raise MasterUnavailableError("invalid_emitter_scope")
@@ -96,7 +104,7 @@ class ReviewerEmitterConfig:
         if self.expected_repo is not None and not _REPO_RE.fullmatch(self.expected_repo):
             raise MasterUnavailableError("invalid_emitter_scope")
         if self.expected_endpoint is not None:
-            _validate_https_origin(self.expected_endpoint)
+            _validate_https_base(self.expected_endpoint)
         if self.expected_account is not None and not _non_empty_text(self.expected_account):
             raise MasterUnavailableError("invalid_emitter_scope")
         if self.expected_namespace is not None and not _non_empty_text(self.expected_namespace):
@@ -106,43 +114,24 @@ class ReviewerEmitterConfig:
 def _validate_identity(
     raw: object, config: ReviewerEmitterConfig,
 ) -> dict[str, str]:
-    if not isinstance(raw, dict):
+    try:
+        parsed = RepositoryIdentity.parse(raw)
+    except ValueError:
+        raise MasterUnavailableError("feed_unavailable_or_scope_changed") from None
+    if parsed.provider not in {"github", "gitea"}:
         raise MasterUnavailableError("feed_unavailable_or_scope_changed")
-    required = ("namespace", "provider", "endpoint", "account", "repo")
-    if set(raw) != set(required):
-        raise MasterUnavailableError("feed_unavailable_or_scope_changed")
-    namespace = raw["namespace"]
-    provider = raw["provider"]
-    endpoint = raw["endpoint"]
-    account = raw["account"]
-    repo = raw["repo"]
     if (
-        provider not in {"github", "gitea"}
-        or not isinstance(repo, str)
-        or not _REPO_RE.fullmatch(repo)
-        or not _non_empty_text(namespace)
-        or not _non_empty_text(account)
-    ):
-        raise MasterUnavailableError("feed_unavailable_or_scope_changed")
-    _validate_https_origin(endpoint)
-    if (
-        (config.expected_namespace is not None and namespace != config.expected_namespace)
-        or (config.expected_provider is not None and provider != config.expected_provider)
-        or (config.expected_endpoint is not None and endpoint != config.expected_endpoint)
-        or (config.expected_account is not None and account != config.expected_account)
+        (config.expected_namespace is not None and parsed.namespace != config.expected_namespace)
+        or (config.expected_provider is not None and parsed.provider != config.expected_provider)
+        or (config.expected_endpoint is not None and parsed.endpoint != config.expected_endpoint)
+        or (config.expected_account is not None and parsed.account != config.expected_account)
         or (
             config.expected_repo is not None
-            and repo.casefold() != config.expected_repo.casefold()
+            and parsed.repo.casefold() != config.expected_repo.casefold()
         )
     ):
         raise MasterUnavailableError("feed_unavailable_or_scope_changed")
-    return {
-        "namespace": str(namespace),
-        "provider": str(provider),
-        "endpoint": str(endpoint),
-        "account": str(account),
-        "repo": str(repo),
-    }
+    return parsed.document()
 
 
 def _parse_change_ref(change_ref: str | None, repo: str) -> int | None:
@@ -198,7 +187,9 @@ def build_task_spec(
     key_input = {**identity, "reviewer": config.reviewer, "pr": number}
     key = "pr-review:" + _digest(key_input)
     repo = identity["repo"]
-    dispatch_repo = f"{urlsplit(identity['endpoint']).netloc}/{repo}"
+    parsed_ep = urlsplit(identity["endpoint"])
+    base_prefix = parsed_ep.path.rstrip("/")
+    target_repo = f"{parsed_ep.netloc}{base_prefix}/{repo}"
     descriptor = {
         "kind": "pr-reviewer-action",
         "version": 1,
@@ -212,9 +203,10 @@ def build_task_spec(
         "observed_at": observed_at,
         "expires_at": expires_at,
     }
-    return {
+    spec: dict[str, Any] = {
         "title": f"Review {repo}#{number}: {action['action']}",
-        "repo": dispatch_repo,
+        "repo": config.dispatch_repo,
+        "target_repo": target_repo,
         "labels": [config.task_label, "pr-review"],
         "dedup_key": key,
         "exclusive_key": key,
@@ -227,12 +219,48 @@ def build_task_spec(
             "existing owner on updates. Never merge as the reviewer."
         ),
         "require_verification": True,
-        "evaluator_ref": config.evaluator_ref,
         "goal": f"Maintain the reviewer assignment for {repo}#{number}.",
         "done_criteria": (
             "The PR is closed or merged and the configured lifecycle evaluator "
             "confirms completion; a verdict alone suspends this assignment."
         ),
+    }
+    # Dispatch's emitter declaration owns `evaluator_ref` at authoring time; emit it
+    # only when explicitly supplied for callers that inspect standalone specs.
+    if config.evaluator_ref is not None:
+        spec["evaluator_ref"] = config.evaluator_ref
+    return spec
+
+
+def build_retained_steer_request(
+    task_spec: dict[str, Any],
+    existing_task: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Build an idempotent owner-scoped steer/update request for a retained/suspended task.
+
+    Dispatch's command emitter calls `create` only; a dedup collision returns an
+    existing live or suspended task unchanged. Callers handling `new_verdict`
+    updates use this helper to compare candidate head/base against the retained
+    task's payload and produce a hold-checked `expected_revision` steer update
+    only when the candidate actually changed and the task is not held.
+    """
+    if existing_task.get("hold_reason") is not None:
+        return None
+    revision = existing_task.get("steering_revision")
+    if not isinstance(revision, str) or not revision.strip():
+        return None
+    new_payload = json.loads(str(task_spec.get("payload_inline") or "{}"))
+    old_raw = existing_task.get("payload_inline")
+    old_payload = json.loads(old_raw) if isinstance(old_raw, str) and old_raw else {}
+    if new_payload.get("candidate") == old_payload.get("candidate"):
+        return None
+    return {
+        "task_id": existing_task["id"],
+        "expected_revision": revision,
+        "payload_inline": task_spec["payload_inline"],
+        "wake": existing_task.get("status") == "suspended",
+        "reason": new_payload.get("reason") or "author_update",
+        "candidate": new_payload.get("candidate"),
     }
 
 

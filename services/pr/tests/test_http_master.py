@@ -16,7 +16,6 @@ from agent_pull_requests.master_emitter import (
 from agent_pull_requests.master_federation import MasterClient, MasterConfig
 
 from agent_pull_requests_service.http_master import (
-    DEFAULT_AUTH_HEADER,
     HttpMasterConfig,
     HttpMasterServer,
     LocalSocketReader,
@@ -96,23 +95,42 @@ class _StubReader:
         return {"operation": operation, "payload": payload}
 
 
-def test_http_master_end_to_end_with_master_client_and_emitter() -> None:
+def test_http_master_end_to_end_authenticated_bearer_and_single_reader_reuse() -> None:
+    import subprocess
+
     now = int(time.time())
     reader = _StubReader("project", now)
+    factory_calls: list[str] = []
+
+    def factory(target: str) -> _StubReader:
+        factory_calls.append(target)
+        return reader
+
     server = HttpMasterServer(
         HttpMasterConfig(
             namespace="pr-master-ns",
             targets=("project",),
             host="127.0.0.1",
             port=0,
-            require_capability=False,
+            capability="bearer-master-token",
+            require_capability=True,
         ),
-        lambda _t: reader,
+        factory,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        client = MasterClient(MasterConfig(url=server.url, max_age_seconds=600))
+        # Authenticated MasterClient sending `Authorization: Bearer <token>` interoperates cleanly.
+        client = MasterClient(
+            MasterConfig(
+                url=server.url,
+                credential_command=("/usr/bin/fake-vault", "get"),
+                max_age_seconds=600,
+            ),
+            credential_runner=lambda cmd, _t: subprocess.CompletedProcess(
+                args=list(cmd), returncode=0, stdout="bearer-master-token\n", stderr="",
+            ),
+        )
         health = client.health()
         assert health["namespace"] == "pr-master-ns"
         assert [r["target"] for r in health["repositories"]] == ["project"]
@@ -121,15 +139,21 @@ def test_http_master_end_to_end_with_master_client_and_emitter() -> None:
         assert snap.head_sha == "1" * 40
         assert status["source"] == "master"
 
+        # Single POST reuses exactly ONE reader for both capability verification and operation.
+        before_post = len(factory_calls)
+        _ = client.query("project", {"number": 7})
+        assert len(factory_calls) - before_post == 1
+
         emitter_cfg = ReviewerEmitterConfig(
             target="project",
             reviewer="reviewer",
             task_label="review-worker",
-            evaluator_ref="review-lifecycle",
+            dispatch_repo="harness-lane",
             max_age_seconds=600,
         )
         tasks, unavailable = collect_reviewer_tasks(client, emitter_cfg)
         assert len(tasks) == 1 and unavailable == 0
+        assert tasks[0]["repo"] == "harness-lane"
         assert json.loads(tasks[0]["payload_inline"])["pr_number"] == 7
     finally:
         server.close()
@@ -139,6 +163,7 @@ def test_http_master_end_to_end_with_master_client_and_emitter() -> None:
 def test_http_master_security_boundaries_and_local_socket_reader() -> None:
     now = int(time.time())
     reader = _StubReader("project", now)
+    custom_header = "X-PR-Master-Capability"
     server = HttpMasterServer(
         HttpMasterConfig(
             namespace="pr-master-ns",
@@ -147,6 +172,7 @@ def test_http_master_security_boundaries_and_local_socket_reader() -> None:
             port=0,
             capability="secret-cap-value",
             require_capability=True,
+            auth_header=custom_header,
         ),
         lambda _t: reader,
     )
@@ -163,7 +189,7 @@ def test_http_master_security_boundaries_and_local_socket_reader() -> None:
         req_origin = urllib.request.Request(
             server.url + "/v1/repositories",
             headers={
-                DEFAULT_AUTH_HEADER: "secret-cap-value",
+                custom_header: "secret-cap-value",
                 "Origin": "https://browser.example",
             },
         )
@@ -177,7 +203,7 @@ def test_http_master_security_boundaries_and_local_socket_reader() -> None:
             server.url + "/v1/repositories/project/subscribe",
             data=b"{}",
             headers={
-                DEFAULT_AUTH_HEADER: "secret-cap-value",
+                custom_header: "secret-cap-value",
                 "Content-Type": "application/json",
             },
             method="POST",
@@ -192,7 +218,7 @@ def test_http_master_security_boundaries_and_local_socket_reader() -> None:
             server.url + "/v1/repositories/project/query",
             data=b"{broken",
             headers={
-                DEFAULT_AUTH_HEADER: "secret-cap-value",
+                custom_header: "secret-cap-value",
                 "Content-Type": "application/json",
             },
             method="POST",
@@ -215,23 +241,42 @@ def test_http_master_security_boundaries_and_local_socket_reader() -> None:
         server.close()
         thread.join(timeout=5)
 
-    # Direct LocalSocketReader unit check (public LocalClient.request + binding only).
+    # Direct LocalSocketReader unit check: authoritative list_repositories & capabilities.
     class _FakeClient:
         namespace = "pr-master-ns"
         target = "project"
         deadline: float | None = None
         binding: dict[str, str] | None = None
 
-        def request(self, op: str, _payload: dict[str, Any]) -> dict[str, Any]:
-            assert op == "query"
+        def list_repositories(self) -> dict[str, Any]:
+            return {
+                "protocol": REPOSITORY_PROTOCOL,
+                "namespace": self.namespace,
+                "repositories": [
+                    {
+                        "target": "project",
+                        "identity": reader.identity,
+                        "inventory": {"outcome": "complete"},
+                        "known_members": 42,
+                    }
+                ],
+            }
+
+        def capabilities(self) -> dict[str, Any]:
             self.binding = {
                 "protocol": REPOSITORY_PROTOCOL,
                 "namespace": self.namespace,
                 "repository_key": "f" * 64,
             }
-            return {"identity": reader.identity}
+            return {
+                **self.binding,
+                "target": self.target,
+                "identity": reader.identity,
+            }
 
     sock_reader = LocalSocketReader(_FakeClient())  # type: ignore[arg-type]
     caps = sock_reader.capabilities()
     assert caps["repository_key"] == "f" * 64
     assert caps["target"] == "project"
+    listed = sock_reader.list_repositories()
+    assert listed["repositories"][0]["known_members"] == 42

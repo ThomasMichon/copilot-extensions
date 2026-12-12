@@ -443,7 +443,6 @@
       "r:services/pr/container/Dockerfile::<script>::CMD": 1,
       "r:services/chat/container/Dockerfile::<script>::ENTRYPOINT": 1,
       "r:services/chat/container/Dockerfile::<script>::CMD": 1,
-      "sp:http_master.py::HttpMasterServer.__init__::ThreadingHTTPServer": 1,
       "sp:http_master.py::HttpMasterServer.serve_forever::serve_forever": 1,
       "sp:http_master.py::run_command::serve_forever": 1
     },
