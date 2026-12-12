@@ -509,11 +509,12 @@ def mixed_v2_reconciler(
     machine: str | None = None,
     managed_scope: tuple[str, str] | None = None,
     environ: dict[str, str] | None = None,
-) -> Iterator[Callable[[], CycleReport | None]]:
-    """Run V2-only reconciliation alongside a legacy fallback lane when retained V2 work exists."""
+    base_capacity_gate: Callable[[Any], bool] | None = None,
+) -> Iterator[tuple[Callable[[], CycleReport | None], Callable[[Any], bool] | None]]:
+    """Run V2-only reconciliation and combined capacity gating alongside a legacy fallback lane."""
     env = os.environ if environ is None else environ
     if not _structurally_eligible_for_v2_lane(args, environ=environ):
-        yield lambda: None
+        yield (lambda: None), base_capacity_gate
         return
     raw_labels = [label for label in (getattr(args, "label", None) or []) if label]
     canonical_repo = canonicalize_remote(repo) if repo else None
@@ -535,7 +536,7 @@ def mixed_v2_reconciler(
     if not has_retained_v2_work(
         eff_db, repo=canonical_repo, labels=raw_labels or None, machine=eff_machine
     ):
-        yield lambda: None
+        yield (lambda: None), base_capacity_gate
         return
 
     exempt_labels = [
@@ -597,7 +598,22 @@ def mixed_v2_reconciler(
         only_v2_managed=True,
         bridge_copilot_args=copilot_args,
     )
+
+    def _combined_capacity_gate(task: Any) -> bool:
+        if base_capacity_gate is not None and not base_capacity_gate(task):
+            return False
+        return (
+            store.count_active_slots(
+                owner=supervisor_id,
+                repo=canonical_repo,
+                target=target_agent,
+                machine=eff_machine,
+                labels=raw_labels or None,
+            )
+            < max_concurrent
+        )
+
     try:
-        yield supervisor.run_cycle
+        yield supervisor.run_cycle, _combined_capacity_gate
     finally:
         store.close()

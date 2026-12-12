@@ -128,6 +128,7 @@ def format_closeout_inbox_body(
     cli_authority_flag: str | None = None,
 ) -> str:
     """Build a state-valid closeout prompt delivered to a ``core_v2`` worker when a task is obsolete."""
+    _ = owner
     if cli_authority_flag is None:
         raw_auth = os.environ.get("AGENT_DISPATCH_TASK_AUTHORITY", "").strip().lower()
         eff_flag = "--local" if raw_auth in {"local", "central"} else None
@@ -135,28 +136,23 @@ def format_closeout_inbox_body(
         eff_flag = cli_authority_flag.strip() or None
     cli_prefix = f"agent-dispatch {eff_flag}" if eff_flag else "agent-dispatch"
     if task_status == "submitted":
-        worker_flag = f" --worker-id {owner}" if owner else ""
         safe_reason = f"obsolete: {reason}".replace('"', "'")
-        cmd = f'`{cli_prefix} abandon {task_id} --permit{worker_flag} --reason "{safe_reason}"`'
+        cmd = f'`{cli_prefix} abandon {task_id} --permit --reason "{safe_reason}"`'
         return (
             f"Task {task_id} is now obsolete ({reason}; ref: {observation_ref}) while "
             "awaiting verification. Stop pursuing the original goal and do not post new "
-            f"review verdicts. Preserve existing work and obligations, then close the "
-            f"submitted task with {cmd} so the supervisor retires this session and workspace."
+            f"review verdicts. Preserve existing work and obligations, confirm state with "
+            f"`{cli_prefix} show {task_id}`, then close the submitted task with {cmd} "
+            "so the supervisor retires this session and workspace."
         )
-    if owner:
-        cmd = f"`{cli_prefix} complete {task_id} {owner}`"
-    else:
-        cmd = (
-            f"`{cli_prefix} complete {task_id} <worker_id>` "
-            "(using the worker_id from your assignment prompt)"
-        )
+    cmd = f"`{cli_prefix} complete {task_id} <owner>`"
     return (
         f"Task {task_id} is now obsolete ({reason}; ref: {observation_ref}). "
         "Stop pursuing the original goal and do not post new review verdicts. "
-        f"Preserve existing work and obligations, then submit the task for final "
-        f"verification with {cmd} so the "
-        "evaluator confirms closure and the supervisor retires this session and workspace."
+        f"Preserve existing work and obligations, read the task's current `owner` via "
+        f"`{cli_prefix} show {task_id}`, then submit the task for final verification "
+        f"with {cmd} so the evaluator confirms closure and the supervisor retires this "
+        "session and workspace."
     )
 
 

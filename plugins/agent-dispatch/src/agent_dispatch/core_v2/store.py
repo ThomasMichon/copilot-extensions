@@ -615,10 +615,6 @@ class TaskStoreV2(
                     admission_clauses.append(
                         "AND COALESCE(execution_mode, 'legacy') IN ('legacy', 'delegated') "
                     )
-                if "requires" in cur_task_cols:
-                    admission_clauses.append("AND (requires IS NULL OR requires IN ('', '[]')) ")
-                if "excludes" in cur_task_cols:
-                    admission_clauses.append("AND (excludes IS NULL OR excludes IN ('', '[]')) ")
                 if "target_worktree" in cur_task_cols:
                     admission_clauses.append(
                         "AND (target_worktree IS NULL OR target_worktree = '') "
@@ -644,7 +640,7 @@ class TaskStoreV2(
                 admission_sql = "".join(admission_clauses)
                 extra_cols = [
                     col
-                    for col in ("producer_fence", "producer_request_hash", "kind")
+                    for col in ("producer_fence", "producer_request_hash", "kind", "requires", "excludes")
                     if col in cur_task_cols
                 ]
                 select_cols = (
@@ -699,6 +695,7 @@ class TaskStoreV2(
                                 self._conn,
                                 candidate,
                                 machine=machine,
+                                repo=repo,
                                 task_filter=effective_filter,
                                 cohort_active=cohort_active,
                             ):

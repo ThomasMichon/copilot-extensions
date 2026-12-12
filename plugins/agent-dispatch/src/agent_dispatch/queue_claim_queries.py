@@ -237,6 +237,14 @@ class QueueClaimQueriesMixin:
                 " attempts = attempts + 1 WHERE id = ? AND status = ?",
                 (Status.CLAIMED, worker_id, ts, ts, ts + lease, ts, chosen["id"], Status.QUEUED),
             )
+            if any(
+                str(r["name"]) == "core_v2_managed"
+                for r in conn.execute("PRAGMA table_info(tasks)")
+            ):
+                conn.execute(
+                    "UPDATE tasks SET core_v2_managed = 0 WHERE id = ?",
+                    (chosen["id"],),
+                )
             if relationship_event is None:
                 self._audit(
                     conn,

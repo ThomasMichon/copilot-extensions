@@ -12,6 +12,7 @@ from typing import Any
 
 from ..action_controls import action_inhibited
 from ..admission_holds import STATE_NAME as HOLDS_STATE_NAME, inhibited as scoped_hold_inhibited, read_holds
+from ..identity import canonicalize_remote
 from ..install_paths import install_dir
 from ..overrides import load_overrides, overridden_off_ids
 from ..queue_common import machine_matches
@@ -154,11 +155,46 @@ def _cohort_revision_active_conn(conn: sqlite3.Connection) -> bool:
     return False
 
 
+def _canonical_selector_set(raw: object) -> set[str]:
+    if not raw:
+        return set()
+    items: list[object]
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text or text == "[]":
+            return set()
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return set()
+        if not isinstance(parsed, list):
+            return set()
+        items = parsed
+    elif isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        return set()
+    result: set[str] = set()
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        token = item.strip()
+        if token.startswith("repo:"):
+            canon = canonicalize_remote(token.removeprefix("repo:"))
+            result.add(f"repo:{canon}" if canon else token)
+        elif token.startswith("machine:"):
+            result.add(f"machine:{token.removeprefix('machine:').strip().lower()}")
+        else:
+            result.add(token)
+    return result
+
+
 def task_row_claim_rejected(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
     *,
     machine: str | None = None,
+    repo: str | None = None,
     task_filter: Callable[[sqlite3.Row], bool] | None = None,
     cohort_active: bool | None = None,
 ) -> bool:
@@ -166,6 +202,23 @@ def task_row_claim_rejected(
     keys = set(row.keys())
     if "target_machine" in keys and not row_machine_matches(row["target_machine"], machine):
         return True
+    if "requires" in keys or "excludes" in keys:
+        full_caps: set[str] = set()
+        if machine and machine.strip():
+            full_caps.add(f"machine:{machine.strip().lower()}")
+        eff_repo = repo or (str(row["repo"]) if "repo" in keys and row["repo"] else None)
+        if eff_repo:
+            canon_repo = canonicalize_remote(eff_repo)
+            if canon_repo:
+                full_caps.add(f"repo:{canon_repo}")
+        if "requires" in keys:
+            req_tokens = _canonical_selector_set(row["requires"])
+            if req_tokens and not req_tokens.issubset(full_caps):
+                return True
+        if "excludes" in keys:
+            exc_tokens = _canonical_selector_set(row["excludes"])
+            if exc_tokens and (exc_tokens & full_caps):
+                return True
     task_id = str(row["id"])
     source = str(row["source"]) if "source" in keys and row["source"] is not None else None
     is_cohort_active = _cohort_revision_active_conn(conn) if cohort_active is None else cohort_active

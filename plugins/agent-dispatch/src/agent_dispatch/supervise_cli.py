@@ -929,41 +929,43 @@ def _run_supervise(args: argparse.Namespace) -> int:
                 "terminal tasks across the loop",
                 file=sys.stderr,
             )
-        sup = Supervisor(
-            c,
-            machine=_registration_scope(args)[0],
-            spawn_fn=spawn_fn,
-            repo=repo,
-            labels=args.label or None,
-            reject_labels=getattr(args, "reject_label", None),
-            max_concurrent=args.max_concurrent,
-            max_attempts=args.max_attempts,
-            label_max_attempts=_parse_label_max_attempts(
-                getattr(args, "label_max_attempts", None)
-            ),
-            heartbeat=not args.no_heartbeat,
-            publish_activity=True,
-            reactive=(not bool(getattr(args, "no_reactive", False)) and not bool(args.once)),
-            reactive_interval=getattr(args, "reactive_interval", 2.0) or 2.0,
-            supervisor_id=getattr(args, "supervisor_id", None),
-            pool_instance=(args.supervisor_id, *managed_scope) if managed_scope else None,
-            pool_allocation_enabled=allocation_enabled(),
-            disposable_cli_labels=disposable_cli_labels,
-            idle_nudge_exempt_labels=idle_nudge_exempt_labels,
-            capacity_gate=capacity_gate,
-            evaluator=evaluator,
-            redrive_fn=redrive_fn,
-            evaluator_ref=getattr(args, "evaluator_ref", None),
-            reserving_timeout=max(
-                600.0,
-                float(getattr(args, "verify_timeout", 0) or 0) + 120.0,
-            ),
-            # A one-shot poll exits before any grace window could expire.
-            dormant_grace_seconds=0.0 if args.once else _dormant_grace_seconds(),
-        )
         from .core_v2.lane_runner import mixed_v2_reconciler
 
-        with mixed_v2_reconciler(args, repo=repo, managed_scope=managed_scope) as v2_reconcile:
+        with mixed_v2_reconciler(
+            args, repo=repo, managed_scope=managed_scope, base_capacity_gate=capacity_gate
+        ) as (v2_reconcile, eff_capacity_gate):
+            sup = Supervisor(
+                c,
+                machine=_registration_scope(args)[0],
+                spawn_fn=spawn_fn,
+                repo=repo,
+                labels=args.label or None,
+                reject_labels=getattr(args, "reject_label", None),
+                max_concurrent=args.max_concurrent,
+                max_attempts=args.max_attempts,
+                label_max_attempts=_parse_label_max_attempts(
+                    getattr(args, "label_max_attempts", None)
+                ),
+                heartbeat=not args.no_heartbeat,
+                publish_activity=True,
+                reactive=(not bool(getattr(args, "no_reactive", False)) and not bool(args.once)),
+                reactive_interval=getattr(args, "reactive_interval", 2.0) or 2.0,
+                supervisor_id=getattr(args, "supervisor_id", None),
+                pool_instance=(args.supervisor_id, *managed_scope) if managed_scope else None,
+                pool_allocation_enabled=allocation_enabled(),
+                disposable_cli_labels=disposable_cli_labels,
+                idle_nudge_exempt_labels=idle_nudge_exempt_labels,
+                capacity_gate=eff_capacity_gate,
+                evaluator=evaluator,
+                redrive_fn=redrive_fn,
+                evaluator_ref=getattr(args, "evaluator_ref", None),
+                reserving_timeout=max(
+                    600.0,
+                    float(getattr(args, "verify_timeout", 0) or 0) + 120.0,
+                ),
+                # A one-shot poll exits before any grace window could expire.
+                dormant_grace_seconds=0.0 if args.once else _dormant_grace_seconds(),
+            )
             if args.once:
                 spawned = sup.poll_once()
                 v2_reconcile()

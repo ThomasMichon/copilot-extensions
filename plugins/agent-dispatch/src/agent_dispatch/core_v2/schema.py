@@ -407,7 +407,7 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 CREATE TRIGGER trg_v2_coordinator_yield_cleanup
                 AFTER UPDATE OF owner_session_id ON tasks
                 WHEN OLD.core_v2_managed = 1
-                  AND OLD.status IN ('claimed', 'started')
+                  AND OLD.status IN ('claimed', 'started', 'suspended')
                   AND NEW.status = 'queued'
                   AND NEW.owner IS NULL
                   AND NEW.owner_session_id IS NULL

@@ -269,11 +269,10 @@ def test_submitted_obsolete_closeout_executes_valid_abandon_and_preserves_ordina
     argv = shlex.split(match.group(1))
     assert argv[:3] == ["agent-dispatch", "abandon", t.id]
     assert "--permit" in argv
-    worker_idx = argv.index("--worker-id")
+    assert "--worker-id" not in argv
     reason_idx = argv.index("--reason")
     abandoned = queue.abandon(
         t.id,
-        worker_id=argv[worker_idx + 1],
         permitted=True,
         reason=argv[reason_idx + 1],
         now=35.0,
@@ -1577,8 +1576,182 @@ def test_round8_title_only_prompt_governed_skip_closeout_recovery_takeover_and_r
         override_file=tmp_path / "ov.json",
         machine="host-a",
         environ={},
-    ) as v2_tick:
+    ) as (v2_tick, cap_gate):
+        assert cap_gate is not None
+        assert cap_gate({}) is True
         rep = v2_tick()
     assert rep is not None
     assert rep.resumed_tasks == [t_v2.id]
     assert "Wake V2" in b2.message_calls[-1][1]
+
+
+def test_round9_suspended_release_combined_cap_closeout_owner_selectors_and_legacy_transfer(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Covers all 5 Round 8 review findings end-to-end."""
+    from agent_dispatch.core_v2 import bridge_sync, lane_runner, runtime as core_v2_runtime
+    from agent_dispatch.core_v2.lane_runner import mixed_v2_reconciler
+
+    repo = "forge.example/org/app"
+
+    # --- Finding [1]: release_suspended() records session + workspace cleanups & detaches ---
+    db1 = tmp_path / "r9-rel.db"
+    q1 = TaskQueue(db1)
+    s1 = TaskStoreV2(db1)
+    b1 = _FakeBridge()
+    w1 = _FakeWorkspaces()
+    sup1 = SupervisorV2(
+        store=s1,
+        bridge=b1,
+        workspaces=w1,
+        supervisor_id="lane:r9",
+        repo=repo,
+        target="pr-reviewer",
+        machine="host-a",
+        labels=["pr-review"],
+        max_concurrent=4,
+    )
+    t_rel = q1.create("Release suspended", repo=repo, prompt="rel", labels=["pr-review"], now=10.0)
+    assert isinstance(t_rel, Task)
+    assert sup1.run_cycle(now=12.0).dispatched == [t_rel.id]
+    att_rel = s1.active_attachment(t_rel.id)
+    assert att_rel is not None
+    q1.suspend(t_rel.id, "lane:r9", reason="wait", now=14.0)
+    q1.release_suspended(t_rel.id, "lane:r9", reason="operator release", now=16.0)
+    assert s1.active_attachment(t_rel.id) is None
+    assert any(
+        tid == t_rel.id and sid == att_rel.bridge_session_id
+        for _, tid, sid in s1.list_session_cleanups(repo=repo)
+    )
+    assert any(
+        wt == att_rel.worktree_id and tid == t_rel.id
+        for wt, tid in s1.list_workspace_cleanups(repo=repo)
+    )
+
+    # --- Finding [4]: V2 claim_next() honors requires/excludes local machine & repo selectors ---
+    t_req_ok = q1.create(
+        "Req host-a",
+        repo=repo,
+        prompt="ok",
+        labels=["pr-review"],
+        requires=["machine:host-a"],
+        excludes=["machine:host-b"],
+        now=20.0,
+    )
+    t_req_other = q1.create(
+        "Req host-b",
+        repo=repo,
+        prompt="nope",
+        labels=["pr-review"],
+        requires=["machine:host-b"],
+        now=21.0,
+    )
+    t_exc_self = q1.create(
+        "Exc host-a",
+        repo=repo,
+        prompt="nope",
+        labels=["pr-review"],
+        excludes=["machine:host-a"],
+        now=22.0,
+    )
+    assert isinstance(t_req_ok, Task) and isinstance(t_req_other, Task) and isinstance(t_exc_self, Task)
+    r_sel = sup1.run_cycle(now=25.0)
+    assert t_req_ok.id in r_sel.dispatched
+    assert t_req_other.id not in r_sel.dispatched
+    assert t_exc_self.id not in r_sel.dispatched
+
+    # --- Finding [3]: format_closeout_inbox_body resolves current owner via show (no stale ID) ---
+    closeout_text = bridge_sync.format_closeout_inbox_body(
+        t_req_ok.id,
+        owner="old-sup-a",
+        reason="PR merged",
+        observation_ref="pr:5:merged",
+        task_status="started",
+    )
+    assert "old-sup-a" not in closeout_text
+    assert f"show {t_req_ok.id}" in closeout_text
+    assert f"complete {t_req_ok.id} <owner>" in closeout_text
+
+    # --- Finding [5]: Legacy claim_one() on resource-free V2 task atomically clears core_v2_managed ---
+    t_xfer = q1.create("Transfer ownership", repo=repo, prompt="xfer", labels=["pr-review"], now=30.0)
+    assert isinstance(t_xfer, Task)
+    assert t_xfer.id in sup1.run_cycle(now=32.0).dispatched
+    att_x = s1.active_attachment(t_xfer.id)
+    assert att_x is not None
+    q1.yield_task(t_xfer.id, "lane:r9", note="yield", now=34.0)
+    # Drain V2 cleanups so task is resource-free and queued (still core_v2_managed=1).
+    sup1_paused = SupervisorV2(
+        store=s1,
+        bridge=b1,
+        workspaces=w1,
+        supervisor_id="lane:r9",
+        repo=repo,
+        target="pr-reviewer",
+        machine="host-a",
+        labels=["pr-review"],
+        max_concurrent=4,
+        paused=True,
+    )
+    sup1_paused.run_cycle(now=36.0)
+    claimed_leg = q1.claim_one("legacy-worker", task_id=t_xfer.id, now=38.0)
+    assert isinstance(claimed_leg, Task)
+    with q1._connect() as conn:
+        assert not bridge_sync.is_core_v2_managed_task(conn, t_xfer.id)
+    s1.close()
+
+    # --- Finding [2]: Mixed-engine fallback capacity_gate counts both legacy + V2 active slots ---
+    db2 = tmp_path / "r9-cap.db"
+    q2 = TaskQueue(db2)
+    s2 = TaskStoreV2(db2)
+    b2 = _FakeBridge()
+    w2 = _FakeWorkspaces()
+    t_v2_live = q2.create("Live V2", repo=repo, prompt="v2", labels=["pr-review"], now=10.0)
+    t_leg_live = q2.create("Live legacy", repo=repo, prompt="leg", labels=["pr-review"], now=11.0)
+    assert isinstance(t_v2_live, Task) and isinstance(t_leg_live, Task)
+    q2.reserve_spawn(t_leg_live.id, reserved_by="legacy-sup", now=12.0)
+    sup2 = SupervisorV2(
+        store=s2,
+        bridge=b2,
+        workspaces=w2,
+        supervisor_id="lane:cap",
+        repo=repo,
+        target="pr-reviewer",
+        machine="host-a",
+        labels=["pr-review"],
+        max_concurrent=2,
+    )
+    assert sup2.run_cycle(now=14.0).dispatched == [t_v2_live.id]
+    s2.close()
+
+    args2 = argparse.Namespace(
+        label=["pr-review"],
+        idle_nudge_exempt_label=[],
+        disposable_cli_label=[],
+        supervisor_id="lane:cap",
+        headless_agent="pr-reviewer",
+        max_concurrent=2,
+        max_attempts=3,
+        once=True,
+        charter=None,
+        local=True,
+    )
+    real_create = core_v2_runtime.create_supervisor_v2
+
+    def _spy_cap(**kwargs: Any) -> tuple[TaskStoreV2, SupervisorV2]:
+        kwargs["bridge"] = b2
+        kwargs["workspaces"] = w2
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(lane_runner, "create_supervisor_v2", _spy_cap)
+    with mixed_v2_reconciler(
+        args2,
+        repo=repo,
+        db_path=db2,
+        override_file=tmp_path / "ov2.json",
+        machine="host-a",
+        environ={},
+    ) as (_v2_tick, combined_gate):
+        assert combined_gate is not None
+        # 1 live V2 worker + 1 live legacy reservation == max_concurrent (2) -> legacy MUST block 3rd!
+        assert combined_gate({"id": "third-task"}) is False
