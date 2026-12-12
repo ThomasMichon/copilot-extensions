@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from configuration_context import RepositoryContextRequired
+
 from .agent_registry_common import (
     AgentConfig,
     AgentRegistryLoadError,
@@ -405,9 +407,22 @@ def build_resolver(cfg: Any) -> AgentResolver | None:
         repo_root = Path(profile.machines_yaml).expanduser().resolve().parent
         related = _load_related_entries(repo_root)
         local_machine = machines.get(local_key) if local_key is not None else None
-        from .config import load_repo_bridge_config
+        from .config import load_repo_bridge_config, _repo_config_layers
 
-        repo_cfg = load_repo_bridge_config(repo_root)
+        try:
+            repo_cfg = load_repo_bridge_config(repo_root)
+        except RepositoryContextRequired:
+            # A machines.yaml outside any adopted repository has no repository
+            # configuration to honor. Report it instead of failing every resolver
+            # build, which left the daemon never topology-ready.
+            if _repo_config_layers(repo_root):
+                raise
+            topology_errors.append(
+                f"{profile_name}: {repo_root} is not inside an adopted repository; "
+                "repository bridge configuration was skipped. Adopt a machines.yaml "
+                "kept in its repository."
+            )
+            repo_cfg = None
         eff_copilot_args, eff_env = _effective_spawn_defaults(profile, repo_cfg)
         derived = derive_topology_agents(
             machines,
