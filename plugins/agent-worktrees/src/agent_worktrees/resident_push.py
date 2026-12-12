@@ -237,7 +237,12 @@ class CachedProjectResolver:
             anchor = entry_dict.get("anchor")
             if (not isinstance(anchor, str) or not anchor) and name in reg_repos:
                 anchor = reg_repos[name].local_path(platform)
-            if (not isinstance(anchor, str) or not anchor) and name == default_name and project_anchor:
+            if (
+                (not isinstance(anchor, str) or not anchor)
+                and name == default_name
+                and project_anchor
+                and (default_name in machine_repos or not machine_repos)
+            ):
                 anchor = project_anchor
             if not isinstance(anchor, str) or not anchor:
                 continue

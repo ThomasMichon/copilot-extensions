@@ -833,6 +833,14 @@ def test_config_worktree_roots_selects_only_effective_default_repo_and_snapshot_
         f"repos:\n  beta:\n    worktree_root: {beta_wt}\n",
         encoding="utf-8",
     )
+    alias_wt = tmp_path / "wt-actual"
+    alias_wt.mkdir()
+    alias_dir = tmp_path / "projects" / "alias"
+    alias_dir.mkdir(parents=True)
+    (alias_dir / "config.yaml").write_text(
+        f"repos:\n  actual:\n    anchor: {tmp_path / 'src' / 'actual'}\n    worktree_root: {alias_wt}\n",
+        encoding="utf-8",
+    )
     proj_yaml = tmp_path / "projects.yaml"
     proj_yaml.write_text("projects: {}\n", encoding="utf-8")
     repos_yaml = tmp_path / "repos.yaml"
@@ -849,6 +857,7 @@ def test_config_worktree_roots_selects_only_effective_default_repo_and_snapshot_
             "projects": {
                 "alpha": {"anchor": str(tmp_path / "src" / "alpha")},
                 "beta": {"anchor": str(tmp_path / "src" / "beta")},
+                "alias": {"anchor": str(tmp_path / "src" / "alias")},
             }
         },
     )
@@ -858,6 +867,7 @@ def test_config_worktree_roots_selects_only_effective_default_repo_and_snapshot_
     resolver.refresh()
     assert resolver(str(alpha_wt / "a1")) == "alpha"
     assert resolver(str(beta_wt / "b1")) == "beta"
+    assert resolver(str(alias_wt / "x1")) == "alias"
 
     # 2. Equivalent lexical (/shared/wt vs /shared/wt/.) and canonical symlink roots registered
     #    under two projects must resolve to None (ambiguous), never silently favoring one project.
