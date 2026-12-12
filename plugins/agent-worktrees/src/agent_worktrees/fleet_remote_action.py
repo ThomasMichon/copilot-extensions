@@ -319,9 +319,9 @@ def execute_remote_action(
             detail=f"failed to launch ssh: {exc}",
         )
 
+    payload = _parse_json_object(stdout)
     bounded_out = stdout[:MAX_ACTION_OUTPUT_CHARS]
     bounded_err = stderr[:MAX_ACTION_OUTPUT_CHARS]
-    payload = _parse_json_object(bounded_out)
     ok = rc == 0 and (payload is None or payload.get("ok") is not False)
     unsupported = False
     detail = ""

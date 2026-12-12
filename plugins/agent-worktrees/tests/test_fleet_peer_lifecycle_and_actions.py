@@ -460,6 +460,17 @@ def test_remote_action_capability_gating_older_provider_and_devnull_stdin(
     assert rc == 0
     assert seen_kwargs.get("stdin") == subprocess.DEVNULL
 
+    # Oversized (>4096 char) JSON output is parsed in full before truncating diagnostic text.
+    big_json = '{"ok": false, "error": "remote refused", "padding": "' + ("x" * 5000) + '"}'
+    big_res = execute_remote_action(
+        old_req,
+        runner=lambda _argv, _t: (0, big_json, ""),
+    )
+    assert big_res.ok is False
+    assert big_res.detail == "remote refused"
+    assert big_res.payload is not None and big_res.payload["ok"] is False
+    assert len(big_res.stdout) == fleet_remote_action.MAX_ACTION_OUTPUT_CHARS
+
 
 def test_request_stop_does_not_block_on_concurrent_reconcile(tmp_path: Path) -> None:
     release_old = threading.Event()
@@ -497,8 +508,9 @@ def test_request_stop_does_not_block_on_concurrent_reconcile(tmp_path: Path) -> 
     reconcile_thread.start()
     time.sleep(0.05)
 
-    # Concurrent close()/request_stop() must return promptly without waiting on reconcile_peers().
+    # Concurrent activate() and close()/request_stop() must return promptly without waiting on reconcile_peers().
     t0 = time.monotonic()
+    assert runtime.activate(generation="host-gen-c2") is True
     runtime.close("shutdown")
     assert time.monotonic() - t0 < 0.25
     assert runtime.peer_controller.status()["active"] is False

@@ -106,15 +106,44 @@ class FleetPeerController:
         self._state_lock = threading.Lock()
         self._reconcile_lock = threading.RLock()
         self._active = False
+        self._generation = 0
         self._desired: list[PeerSpec] = []
 
-    def activate(self) -> None:
-        """Mark the resident mirror active and start any pre-registered peer subscriptions."""
+    def mark_active(self) -> tuple[int, list[PeerSpec]]:
+        """Atomically transition controller state to active without waiting on reconciliation."""
+        with self._state_lock:
+            self._generation += 1
+            self._active = True
+            return self._generation, list(self._desired)
+
+    def start_if_generation(self, generation: int, desired: list[PeerSpec]) -> None:
+        """Start ``desired`` peers only if ``generation`` is still the active incarnation."""
         with self._reconcile_lock:
             with self._state_lock:
-                self._active = True
-                desired = list(self._desired)
-            self._manager.start(desired)
+                if not self._active or self._generation != generation:
+                    return
+                current_desired = list(self._desired) if desired else []
+            self._manager.start(current_desired)
+            with self._state_lock:
+                if not self._active or self._generation != generation:
+                    self._manager.request_stop()
+
+    def activate(self) -> None:
+        """Mark active promptly and start any pre-registered peers off-lock."""
+        generation, desired = self.mark_active()
+        if desired:
+            threading.Thread(
+                target=self.start_if_generation,
+                args=(generation, desired),
+                name="fleet-peer-activate",
+                daemon=True,
+            ).start()
+        else:
+            # No pre-registered peers: mark manager ready without blocking on worker joins.
+            with self._state_lock:
+                still_current = self._active and self._generation == generation
+            if still_current:
+                self._manager.start([])
 
     def reconcile_peers(
         self,
@@ -127,9 +156,19 @@ class FleetPeerController:
         if len(peer_list) > MAX_PEERS:
             raise FleetMirrorError("peer subscription count exceeds MAX_PEERS", code="capacity-exceeded")
         with self._reconcile_lock:
-            self._manager.reconcile_peers(peer_list, prune_removed=prune_removed)
+            with self._state_lock:
+                generation = self._generation
+                active = self._active
+            if active:
+                self._manager.start(peer_list) if not self._manager.status() and peer_list else self._manager.reconcile_peers(
+                    peer_list, prune_removed=prune_removed
+                )
+            else:
+                self._manager.reconcile_peers(peer_list, prune_removed=prune_removed)
             with self._state_lock:
                 self._desired = peer_list
+                if not self._active or self._generation != generation:
+                    self._manager.request_stop()
             return self.status()
 
     def reconcile_from_machines(
@@ -166,6 +205,7 @@ class FleetPeerController:
     def request_stop(self) -> None:
         """Signal all peer subscribers to stop without blocking on reconciliation or SQLite."""
         with self._state_lock:
+            self._generation += 1
             self._active = False
         self._manager.request_stop()
 

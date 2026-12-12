@@ -180,8 +180,15 @@ class FleetMirrorRuntime:
                 self._closed = None
                 self._init_error = None
                 self._condition.notify_all()
-            self.peer_controller.activate()
-            return True
+            peer_gen, desired = self.peer_controller.mark_active()
+        if desired:
+            threading.Thread(
+                target=self.peer_controller.start_if_generation,
+                args=(peer_gen, desired),
+                name="fleet-peer-activate",
+                daemon=True,
+            ).start()
+        return True
 
     def close(self, reason: str) -> None:
         """Close admission and signal peer workers non-blockingly (safe under monitor state_lock)."""
