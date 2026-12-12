@@ -183,10 +183,13 @@ class HttpKeyedBridgeClient:
         self._cached_conn: _CachedConnection | None = None
         # Bounded per-path settled-absence cache keyed by (base_url, active.json mtime, expires_at).
         self._settled_absent: dict[str, tuple[str, int | None, float]] = {}
+        # Bounded local-target classification cache keyed by qualified name -> (base_url, mtime, is_local, expires_at).
+        self._target_local_cache: dict[str, tuple[str, int | None, bool, float]] = {}
 
     def _invalidate_connection(self) -> None:
         with self._conn_lock:
             self._cached_conn = None
+            self._target_local_cache.clear()
 
     def _is_settled_absent(self, path: str, conn: _CachedConnection) -> bool:
         now = self._clock_fn()
@@ -372,7 +375,7 @@ class HttpKeyedBridgeClient:
         require_directory_creation: bool = False,
         remote_target: bool = False,
         replay_only: bool = False,
-    ) -> None:
+    ) -> _CachedConnection:
         """Verify the running Bridge daemon advertises protocol >= 34 (and directory creation/replay if needed)."""
         conn = self._connection()
         if replay_only:
@@ -382,7 +385,7 @@ class HttpKeyedBridgeClient:
         else:
             dir_cap_cached = conn.directory_creation_supported
         if conn.creation_supported and (not require_directory_creation or dir_cap_cached):
-            return
+            return conn
         _code, health = self._request_json("GET", "/health")
         if not isinstance(health, dict):
             raise BridgeAdapterError(
@@ -409,21 +412,22 @@ class HttpKeyedBridgeClient:
             isinstance(caps, dict) and caps.get("directory_keyed_creation_replay") == 1
         )
         managed_msg_ok = isinstance(caps, dict) and caps.get("durable_managed_messages") == 1
+        updated_conn = _CachedConnection(
+            base_url=conn.base_url,
+            token=conn.token,
+            config_dir=conn.config_dir,
+            auth_mtime_ns=conn.auth_mtime_ns,
+            endpoint_mtime_ns=conn.endpoint_mtime_ns,
+            expires_at=conn.expires_at,
+            creation_supported=True,
+            directory_creation_supported=dir_ok,
+            remote_directory_creation_supported=remote_dir_ok,
+            directory_replay_supported=replay_ok,
+            managed_messages_supported=managed_msg_ok,
+        )
         with self._conn_lock:
             if self._cached_conn is conn:
-                self._cached_conn = _CachedConnection(
-                    base_url=conn.base_url,
-                    token=conn.token,
-                    config_dir=conn.config_dir,
-                    auth_mtime_ns=conn.auth_mtime_ns,
-                    endpoint_mtime_ns=conn.endpoint_mtime_ns,
-                    expires_at=conn.expires_at,
-                    creation_supported=True,
-                    directory_creation_supported=dir_ok,
-                    remote_directory_creation_supported=remote_dir_ok,
-                    directory_replay_supported=replay_ok,
-                    managed_messages_supported=managed_msg_ok,
-                )
+                self._cached_conn = updated_conn
         if require_directory_creation:
             satisfied = (
                 replay_ok
@@ -444,6 +448,94 @@ class HttpKeyedBridgeClient:
                     f"agent-bridge daemon does not advertise {cap_name} capability; "
                     "refusing directory-only keyed creation"
                 )
+        return updated_conn
+
+    def _lookup_agent_target_type(self, name: str) -> str | None:
+        """Query ``GET /api/v1/agents/{name}``; return ``target_type`` on 200 or ``None`` on 404."""
+        quoted = urllib.parse.quote(name, safe="")
+        code, body = self._request_json(
+            "GET",
+            f"/api/v1/agents/{quoted}",
+            allow_statuses=frozenset({404}),
+            settle_404_on_discovered=False,
+        )
+        if code == 200 and isinstance(body, dict):
+            raw_type = body.get("target_type")
+            return str(raw_type) if isinstance(raw_type, str) else ""
+        return None
+
+    def _is_local_target(self, target: str | None, *, project: str | None = None) -> bool:
+        """Return True only when the posted target positively resolves to a local execution venue.
+
+        Matches ``agent-bridge``'s resolver precedence: probe the exact qualified
+        ``project@agent`` profile first (when present, its ``target_type`` is
+        authoritative and never falls back to the bare venue), and only fall back
+        to the bare venue when the exact qualified profile is absent (404).
+        Results are cached per endpoint generation and discovery TTL so preparation
+        and submission do not repeat identical profile GETs.
+        """
+        if not target or not target.strip():
+            return False
+        raw = target.strip()
+        if raw == "local" and not (project and project.strip()):
+            return True
+        qualified = (
+            f"{project.strip()}@{raw}"
+            if (project and project.strip() and "@" not in raw)
+            else raw
+        )
+        if qualified == "local":
+            return True
+        if ":" in qualified:
+            return False
+        conn = self._connection()
+        now = self._clock_fn()
+        if self._discovery_ttl_s > 0.0:
+            with self._conn_lock:
+                cached = self._target_local_cache.get(qualified)
+                if cached is not None:
+                    c_url, c_mtime, c_local, c_exp = cached
+                    if now < c_exp and c_url == conn.base_url and c_mtime == conn.endpoint_mtime_ns:
+                        return c_local
+                    self._target_local_cache.pop(qualified, None)
+        exact_type = self._lookup_agent_target_type(qualified)
+        if exact_type is not None:
+            is_local = exact_type == "local"
+        elif "@" not in qualified:
+            is_local = False
+        else:
+            venue = qualified.split("@", 1)[1].strip()
+            if venue == "local":
+                is_local = True
+            elif not venue or ":" in venue:
+                is_local = False
+            else:
+                is_local = self._lookup_agent_target_type(venue) == "local"
+        if self._discovery_ttl_s > 0.0:
+            post_conn = self._connection()
+            if post_conn.base_url == conn.base_url and post_conn.endpoint_mtime_ns == conn.endpoint_mtime_ns:
+                with self._conn_lock:
+                    if len(self._target_local_cache) >= _MAX_SETTLED_ABSENT:
+                        self._target_local_cache.pop(next(iter(self._target_local_cache)), None)
+                    self._target_local_cache[qualified] = (
+                        post_conn.base_url,
+                        post_conn.endpoint_mtime_ns,
+                        is_local,
+                        self._clock_fn() + self._discovery_ttl_s,
+                    )
+        return is_local
+
+    def supports_worktree_directory_creation(
+        self,
+        *,
+        target: str | None = None,
+        project: str | None = None,
+    ) -> bool:
+        """Return whether Bridge supports sending ``target_dir`` alongside ``worktree_id`` for ``target``."""
+        conn = self._require_workspace_creation_protocol()
+        if not conn.directory_creation_supported:
+            return False
+        return self._is_local_target(target, project=project)
 
     def require_workspace_creation_support(
         self,
@@ -495,6 +587,8 @@ class HttpKeyedBridgeClient:
         task_id: str,
         project: str | None = None,
         target_dir: str | None = None,
+        worktree_dir: str | None = None,
+        require_worktree_dir: bool = False,
         replay_only: bool = False,
         copilot_args: Sequence[str] | None = None,
     ) -> BridgeSessionRef:
@@ -505,12 +599,28 @@ class HttpKeyedBridgeClient:
                 f"(task={task_id}): anonymous agent-bridge sessions ignore worktree_id"
             )
         effective_dir = target_dir if (target_dir and not worktree_id) else None
+        resolved_wt_dir = (
+            worktree_dir.strip()
+            if (worktree_id and isinstance(worktree_dir, str) and worktree_dir.strip())
+            else None
+        )
         is_remote = bool(target and target != "local")
-        self._require_workspace_creation_protocol(
-            require_directory_creation=bool(effective_dir),
-            remote_target=is_remote,
+        conn = self._require_workspace_creation_protocol(
+            require_directory_creation=bool(effective_dir or (resolved_wt_dir and replay_only)),
+            remote_target=is_remote if effective_dir else False,
             replay_only=replay_only,
         )
+        can_send_wt_dir = False
+        if resolved_wt_dir and not replay_only:
+            can_send_wt_dir = bool(
+                conn.directory_creation_supported
+                and self._is_local_target(target, project=project)
+            )
+            if require_worktree_dir and not can_send_wt_dir:
+                raise BridgePreAdmissionError(
+                    "agent-bridge cannot apply local worktree target_dir for this target; "
+                    "refusing to silently drop persisted worktree target_dir"
+                )
         payload: dict[str, Any] = {
             "caller_id": dedup_key,
             "creation_key": dedup_key,
@@ -523,6 +633,11 @@ class HttpKeyedBridgeClient:
             payload["agent"] = qualified_target
         if effective_dir:
             payload["target_dir"] = effective_dir
+        elif resolved_wt_dir and (replay_only or can_send_wt_dir):
+            # Supply the allocated worktree's concrete directory alongside worktree_id
+            # only when Bridge advertises local core_v2 directory keyed creation for a
+            # positively local target (or when replaying a persisted target_dir attempt).
+            payload["target_dir"] = resolved_wt_dir
         if worktree_id:
             payload["worktree_id"] = worktree_id
         if prompt and prompt.strip():

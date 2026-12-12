@@ -839,38 +839,15 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                 ensure_kwargs: dict[str, Any] = {}
                 if "project" in ensure_params:
                     ensure_kwargs["project"] = workspace_project
-                target_dir_override: str | None = None
-                if worktree_id is None and "target_dir" in ensure_params:
-                    raw_dir = claimed.payload.get("target_dir") if isinstance(claimed.payload, dict) else None
-                    if isinstance(raw_dir, str) and raw_dir.strip():
-                        target_dir_override = raw_dir.strip()
-                        ensure_kwargs["target_dir"] = target_dir_override
-                # Negotiate Bridge protocol / capability support BEFORE marking a potentially
-                # accepted launch so definitive pre-effect rejections (e.g. old protocol version
-                # or unsupported directory creation) never reserve cleanup capacity or slots.
-                is_remote = bool(eff_target and eff_target != "local")
-                check_ws = getattr(self._bridge, "require_workspace_creation_support", None)
-                if callable(check_ws):
-                    check_ws(
-                        require_directory_creation=bool(target_dir_override),
-                        remote_target=is_remote,
-                        replay_only=launch_attempted,
-                        target=eff_target,
-                        worktree_id=worktree_id,
-                        task_id=claimed.id,
-                    )
-                elif target_dir_override is not None:
-                    check_dir = getattr(self._bridge, "require_directory_creation_support", None)
-                    if callable(check_dir):
-                        check_params = inspect.signature(check_dir).parameters
-                        check_kw: dict[str, Any] = {}
-                        if "replay_only" in check_params:
-                            check_kw["replay_only"] = launch_attempted
-                        if "remote_target" in check_params:
-                            check_kw["remote_target"] = is_remote
-                        check_dir(**check_kw)
-                if target_dir_override is not None and launch_attempted and "replay_only" in ensure_params:
-                    ensure_kwargs["replay_only"] = True
+                launch_worktree_dir = self._prepare_launch_request_form(
+                    claimed,
+                    worktree_id=worktree_id,
+                    exec_repo=exec_repo,
+                    eff_target=eff_target,
+                    launch_attempted=launch_attempted,
+                    ensure_params=ensure_params,
+                    ensure_kwargs=ensure_kwargs,
+                )
                 pre_launch_inbox_ids = (
                     ()
                     if launch_attempted
@@ -909,6 +886,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                     included_inbox_ids=pre_launch_inbox_ids,
                     launch_prompt=launch_prompt,
                     launch_copilot_args=launch_copilot_args,
+                    launch_worktree_dir=launch_worktree_dir,
                     execution_project=persisted_project,
                     now=ts,
                 )

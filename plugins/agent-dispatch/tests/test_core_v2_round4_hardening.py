@@ -4576,3 +4576,619 @@ def test_explicit_core_v2_runs_on_retired_pool_cohort_db_while_protecting_active
     s.close()
 
 
+def test_worktree_backed_launch_forwards_resolved_worktree_dir_to_bridge_core_v2(
+    tmp_path: Path,
+) -> None:
+    """Worktree-backed launches forward worktree_dir as target_dir alongside worktree_id for native core_v2."""
+    import email.message
+    import json
+    import subprocess
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    from collections.abc import Sequence
+
+    import pytest
+
+    from agent_dispatch.core_v2.bridge_adapter import HttpKeyedBridgeClient
+    from agent_dispatch.core_v2.worktree_adapter import WorkspaceAdapterError, WorktreesWorkspaceAuthority
+
+    wt_path = str(tmp_path / "wt-native-v2")
+    calls: list[list[str]] = []
+    fail_list = [False]
+
+    def _runner(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        if "create" in argv:
+            return subprocess.CompletedProcess(
+                list(argv),
+                0,
+                stdout=json.dumps({"worktree": {"id": "wt-v2-1", "path": wt_path}}),
+                stderr="",
+            )
+        if "list" in argv:
+            if fail_list[0]:
+                return subprocess.CompletedProcess(list(argv), 1, stdout="", stderr="transient list fail")
+            return subprocess.CompletedProcess(
+                list(argv),
+                0,
+                stdout=json.dumps(
+                    {
+                        "worktrees": [
+                            {"id": "wt-v2-1", "path": wt_path},
+                            {"id": "wt-v2-2", "path": str(tmp_path / "wt-native-v2-second")},
+                        ]
+                    }
+                ),
+                stderr="",
+            )
+        if "finalize" in argv:
+            return subprocess.CompletedProcess(
+                list(argv), 0, stdout=json.dumps({"success": True, "status": "finalized"}), stderr=""
+            )
+        raise AssertionError(f"unexpected argv: {argv}")
+
+    # 1. ensure_workspace caches path; resolve_workspace_path hits cache without spawning list.
+    ws = WorktreesWorkspaceAuthority(
+        launch_prefix=["agent-worktrees"],
+        runner=_runner,
+        project_map={"forge.example/org/app": "app"},
+    )
+    wt_id = ws.ensure_workspace(repo="forge.example/org/app", task_id="t1", dedup_key="dk-1")
+    assert wt_id == "wt-v2-1"
+    assert ws.resolve_workspace_path(wt_id, repo="forge.example/org/app") == wt_path
+    assert len(calls) == 1
+
+    # 2. Fresh instance (restart) falls back to list --json, caches result, and raises on CLI error.
+    ws_restart = WorktreesWorkspaceAuthority(
+        launch_prefix=["agent-worktrees"],
+        runner=_runner,
+        project_map={"forge.example/org/app": "app"},
+    )
+    fail_list[0] = True
+    with pytest.raises(WorkspaceAdapterError, match="agent-worktrees list failed"):
+        ws_restart.resolve_workspace_path(wt_id, repo="forge.example/org/app")
+    fail_list[0] = False
+    list_calls_before = sum(1 for c in calls if "list" in c)
+    assert ws_restart.resolve_workspace_path(wt_id, repo="forge.example/org/app") == wt_path
+    # Second worktree from the same cold-restart roster hits cache with no extra subprocess!
+    assert ws_restart.resolve_workspace_path("wt-v2-2", repo="forge.example/org/app") == str(
+        tmp_path / "wt-native-v2-second"
+    )
+    assert sum(1 for c in calls if "list" in c) == list_calls_before + 1
+
+    # 3. SupervisorV2 + HttpKeyedBridgeClient sends BOTH worktree_id and target_dir=wt_path
+    # when Bridge advertises directory_keyed_creation=1 and target resolves as local, and
+    # persists pending_launch_worktree_dir before POST so lost-response retries replay the
+    # exact same form even if core_v2 turns off.
+    captured_bodies: list[dict[str, Any]] = []
+    health_caps: dict[str, Any] = {"directory_keyed_creation": 1, "directory_keyed_creation_replay": 1}
+    agent_types: dict[str, str] = {"pr-reviewer": "local", "ssh-reviewer": "ssh"}
+    drop_next_post = [True]
+
+    class _FakeResp:
+        def __init__(self, status: int, body: bytes) -> None:
+            self.status = status
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def close(self) -> None:
+            return None
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    def _opener(req: urllib.request.Request, _timeout: float) -> _FakeResp:
+        if req.full_url.endswith("/health"):
+            return _FakeResp(
+                200,
+                json.dumps(
+                    {
+                        "protocol_version": 52,
+                        "min_protocol_version": 1,
+                        "capabilities": dict(health_caps),
+                    }
+                ).encode(),
+            )
+        if req.get_method() == "GET" and "/api/v1/agents/" in req.full_url:
+            name = urllib.parse.unquote(req.full_url.rsplit("/api/v1/agents/", 1)[1])
+            target_type = agent_types.get(name)
+            if target_type is None:
+                raise urllib.error.HTTPError(
+                    req.full_url, 404, "Not Found", email.message.Message(), None
+                )
+            return _FakeResp(200, json.dumps({"name": name, "target_type": target_type}).encode())
+        if req.get_method() == "POST" and req.full_url.endswith("/workspace-creations"):
+            assert isinstance(req.data, bytes)
+            captured_bodies.append(json.loads(req.data.decode("utf-8")))
+            if drop_next_post[0]:
+                drop_next_post[0] = False
+                raise OSError("lost response after Bridge accepted creation")
+            return _FakeResp(200, json.dumps({"session_id": "v2-wt-native-1"}).encode())
+        raise AssertionError(f"unexpected request: {req.get_method()} {req.full_url}")
+
+    bridge = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:45865", token="tok", http_opener=_opener, discovery_ttl_s=0.0
+    )
+    db = tmp_path / "wt-dir-forward.db"
+    store = TaskStoreV2(db)
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=ws,
+        supervisor_id="lane:wt-v2",
+        repo="forge.example/org/app",
+        target="pr-reviewer",
+        labels=["pr-review"],
+    )
+    t = store.create_task(repo="forge.example/org/app", prompt="review", labels=["pr-review"], now=10.0).task
+    r_drop = sup.run_cycle(now=12.0)
+    assert r_drop.dispatched == [] and r_drop.errors
+    mid = store.get_task(t.id)
+    assert mid is not None
+    assert mid.pending_launch_attempted is True
+    assert mid.pending_launch_worktree_dir == wt_path
+    assert captured_bodies[0]["agent"] == "app@pr-reviewer"
+    assert captured_bodies[0]["worktree_id"] == "wt-v2-1"
+    assert captured_bodies[0]["target_dir"] == wt_path
+
+    # Disable core_v2 on Bridge (keeps replay capability only): retry MUST still send target_dir=wt_path.
+    health_caps.clear()
+    health_caps["directory_keyed_creation_replay"] = 1
+    assert sup.run_cycle(now=60.0).dispatched == [t.id]
+    assert len(captured_bodies) == 2
+    assert captured_bodies[1]["worktree_id"] == "wt-v2-1"
+    assert captured_bodies[1]["target_dir"] == wt_path
+    assert captured_bodies[1]["creation_key"] == captured_bodies[0]["creation_key"]
+
+    # 4. Pre-upgrade lost-response regression: an existing pending_launch_attempted=1 row whose
+    # pending_launch_worktree_dir is NULL (created worktree-only before upgrade) MUST retry
+    # worktree-only even on a Linux core_v2 Bridge advertising directory_keyed_creation=1.
+    health_caps.clear()
+    health_caps["directory_keyed_creation"] = 1
+    health_caps["directory_keyed_creation_replay"] = 1
+    captured_bodies.clear()
+    drop_next_post[0] = False
+    db_up = tmp_path / "wt-pre-upgrade.db"
+    store_up = TaskStoreV2(db_up)
+    t_pre = store_up.create_task(
+        repo="forge.example/org/app", prompt="pre-upgrade", labels=["pr-review"], now=10.0
+    ).task
+    claimed_pre = store_up.claim_next("lane:wt-v2", repo="forge.example/org/app", labels=["pr-review"], now=11.0)
+    assert claimed_pre is not None
+    store_up.record_pending_workspace(
+        t_pre.id, "lane:wt-v2", expected_attempt=claimed_pre.attempt, worktree_id="wt-v2-1", now=11.5
+    )
+    store_up.record_pending_launch_attempted(
+        t_pre.id, "lane:wt-v2", expected_attempt=claimed_pre.attempt, launch_prompt="pre-upgrade", now=12.0
+    )
+    store_up.yield_claimed_attempt(
+        t_pre.id,
+        "lane:wt-v2",
+        expected_attempt=claimed_pre.attempt,
+        note="pre_upgrade_lost_response",
+        retry_after=0.0,
+        preserve_pending=True,
+        launch_attempted=True,
+        now=12.5,
+    )
+    pre_row = store_up.get_task(t_pre.id)
+    assert pre_row is not None
+    assert pre_row.pending_launch_attempted is True
+    assert pre_row.pending_launch_worktree_dir is None
+
+    sup_up = SupervisorV2(
+        store=store_up,
+        bridge=bridge,
+        workspaces=ws,
+        supervisor_id="lane:wt-v2",
+        repo="forge.example/org/app",
+        target="pr-reviewer",
+        labels=["pr-review"],
+    )
+    assert sup_up.run_cycle(now=20.0).dispatched == [t_pre.id]
+    assert len(captured_bodies) == 1
+    assert captured_bodies[0]["worktree_id"] == "wt-v2-1"
+    assert "target_dir" not in captured_bodies[0]
+
+    # 5. When Bridge does NOT advertise directory_keyed_creation (e.g. non-Linux or CORE_V2=0),
+    # initial launch omits target_dir and persists "" so even if core_v2 is later enabled before
+    # a lost-response retry, the retry preserves the worktree-only request form.
+    health_caps.clear()
+    health_caps["remote_directory_keyed_creation"] = 1
+    captured_bodies.clear()
+    drop_next_post[0] = True
+    t_leg = store_up.create_task(
+        repo="forge.example/org/app", prompt="legacy-form", labels=["pr-review"], now=30.0
+    ).task
+    r_leg_drop = sup_up.run_cycle(now=32.0)
+    assert r_leg_drop.dispatched == [] and r_leg_drop.errors
+    mid_leg = store_up.get_task(t_leg.id)
+    assert mid_leg is not None
+    assert mid_leg.pending_launch_attempted is True
+    assert mid_leg.pending_launch_worktree_dir == ""
+    assert "target_dir" not in captured_bodies[0]
+
+    health_caps["directory_keyed_creation"] = 1
+    assert sup_up.run_cycle(now=90.0).dispatched == [t_leg.id]
+    assert len(captured_bodies) == 2
+    assert "target_dir" not in captured_bodies[1]
+    assert captured_bodies[1]["worktree_id"] == "wt-v2-1"
+
+    # 6. Capability drop during path resolution: if Bridge loses directory_keyed_creation
+    # between supervisor preparation and ensure_session() POST, raise BridgePreAdmissionError
+    # BEFORE sending any POST so pending_launch_attempted & pending_launch_worktree_dir clear
+    # cleanly and the next cycle launches consistently in worktree-only form.
+    health_caps.clear()
+    health_caps["directory_keyed_creation"] = 1
+    health_caps["directory_keyed_creation_replay"] = 1
+    captured_bodies.clear()
+    drop_next_post[0] = False
+
+    class _DroppingCapWorkspaces:
+        def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
+            return "wt-race-1"
+
+        def resolve_workspace_path(self, worktree_id: str, *, repo: str | None = None) -> str:
+            health_caps.pop("directory_keyed_creation", None)
+            return wt_path
+
+        def release_workspace(self, worktree_id: str, *, task_id: str, repo: str | None = None) -> bool:
+            return True
+
+        def release_workspace_by_dedup_key(
+            self, dedup_key: str, *, task_id: str, repo: str | None = None
+        ) -> bool:
+            return True
+
+    db_race = tmp_path / "wt-cap-race.db"
+    store_race = TaskStoreV2(db_race)
+    sup_race = SupervisorV2(
+        store=store_race,
+        bridge=bridge,
+        workspaces=_DroppingCapWorkspaces(),
+        supervisor_id="lane:wt-race",
+        repo="forge.example/org/app",
+        target="pr-reviewer",
+        labels=["pr-review"],
+    )
+    t_race = store_race.create_task(
+        repo="forge.example/org/app", prompt="race", labels=["pr-review"], now=10.0
+    ).task
+    r_race = sup_race.run_cycle(now=12.0)
+    assert r_race.dispatched == []
+    assert any("persisted worktree target_dir" in e for e in r_race.errors)
+    assert captured_bodies == []  # NO POST sent with mismatched request form!
+    mid_race = store_race.get_task(t_race.id)
+    assert mid_race is not None
+    assert mid_race.pending_launch_attempted is False
+    assert mid_race.pending_launch_worktree_dir is None
+    assert mid_race.pending_worktree_id == "wt-race-1"
+
+    # Next cycle after backoff re-probes capabilities -> chooses worktree-only consistently!
+    assert sup_race.run_cycle(now=60.0).dispatched == [t_race.id]
+    assert len(captured_bodies) == 1
+    assert captured_bodies[0]["worktree_id"] == "wt-race-1"
+    assert "target_dir" not in captured_bodies[0]
+    store_race.close()
+
+    # 7. SSH-backed registered agent and exact project@agent precedence on Linux core_v2 Bridge:
+    # (a) bare ssh-reviewer -> omits target_dir;
+    # (b) app@local-only-runner registered locally while bare local-only-runner is 404 -> sends target_dir;
+    # (c) app@override-runner registered as SSH while bare override-runner is local -> omits target_dir!
+    health_caps.clear()
+    health_caps["directory_keyed_creation"] = 1
+    health_caps["directory_keyed_creation_replay"] = 1
+    agent_types["app@local-only-runner"] = "local"
+    agent_types["override-runner"] = "local"
+    agent_types["app@override-runner"] = "ssh"
+    captured_bodies.clear()
+    drop_next_post[0] = False
+    for tgt_name, expect_dir in (
+        ("ssh-reviewer", False),
+        ("local-only-runner", True),
+        ("override-runner", False),
+    ):
+        captured_bodies.clear()
+        db_p = tmp_path / f"wt-prec-{tgt_name}.db"
+        store_p = TaskStoreV2(db_p)
+        sup_p = SupervisorV2(
+            store=store_p,
+            bridge=bridge,
+            workspaces=ws,
+            supervisor_id=f"lane:wt-{tgt_name}",
+            repo="forge.example/org/app",
+            target=tgt_name,
+            labels=["pr-review"],
+        )
+        t_p = store_p.create_task(
+            repo="forge.example/org/app", prompt=f"review-{tgt_name}", labels=["pr-review"], now=10.0
+        ).task
+        assert sup_p.run_cycle(now=12.0).dispatched == [t_p.id]
+        assert len(captured_bodies) == 1
+        assert captured_bodies[0]["agent"] == f"app@{tgt_name}"
+        assert captured_bodies[0]["worktree_id"] == "wt-v2-1"
+        if expect_dir:
+            assert captured_bodies[0]["target_dir"] == wt_path
+        else:
+            assert "target_dir" not in captured_bodies[0]
+        store_p.close()
+
+    # 8. Target classification cache prevents duplicate agent-detail GETs across prep + POST
+    # (2 GETs total for app@pr-reviewer -> pr-reviewer on first launch, 0 GETs on second launch).
+    agent_get_paths: list[str] = []
+
+    def _counting_opener(req: urllib.request.Request, timeout: float) -> _FakeResp:
+        if req.get_method() == "GET" and "/api/v1/agents/" in req.full_url:
+            agent_get_paths.append(urllib.parse.unquote(req.full_url.rsplit("/api/v1/agents/", 1)[1]))
+        return _opener(req, timeout)
+
+    cached_bridge = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:45865",
+        token="tok",
+        http_opener=_counting_opener,
+        discovery_ttl_s=30.0,
+    )
+    captured_bodies.clear()
+    drop_next_post[0] = False
+    db_cache = tmp_path / "wt-target-cache.db"
+    store_cache = TaskStoreV2(db_cache)
+    sup_cache = SupervisorV2(
+        store=store_cache,
+        bridge=cached_bridge,
+        workspaces=ws,
+        supervisor_id="lane:wt-cache",
+        repo="forge.example/org/app",
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=2,
+    )
+    t_c1 = store_cache.create_task(
+        repo="forge.example/org/app", prompt="cache-1", labels=["pr-review"], now=10.0
+    ).task
+    assert sup_cache.run_cycle(now=12.0).dispatched == [t_c1.id]
+    assert agent_get_paths == ["app@pr-reviewer", "pr-reviewer"]
+    t_c2 = store_cache.create_task(
+        repo="forge.example/org/app", prompt="cache-2", labels=["pr-review"], now=15.0
+    ).task
+    assert sup_cache.run_cycle(now=16.0).dispatched == [t_c2.id]
+    assert agent_get_paths == ["app@pr-reviewer", "pr-reviewer"]
+    store_cache.close()
+
+    # 9. release_workspace evicts cached path entry.
+    assert ws.release_workspace(wt_id, task_id="t1", repo="forge.example/org/app") is True
+    assert ("app", wt_id) not in ws._path_map
+    store.close()
+    store_up.close()
+
+
+def test_worktree_dir_capability_gating_through_bridge_receiving_route(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Verify Linux core_v2, CORE_V2=0, and non-Linux fallback through Bridge's real /health + workspace-creations route."""
+    import asyncio
+    import email.message
+    import json
+    import sys
+    import types
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    from typing import cast
+
+    from fastapi import HTTPException
+
+    root = Path(__file__).resolve().parents[3]
+    for pattern in ("plugins/*/src", "libs/*/src"):
+        for cand in sorted(root.glob(pattern)):
+            if cand.is_dir():
+                monkeypatch.syspath_prepend(str(cand))
+
+    from agent_bridge import workspace_creation
+    from agent_bridge.acquisition_contract import AcquisitionRefused
+    from agent_bridge.routes import agents as agents_route, health as health_route
+    from agent_bridge.session_start_models import StartSessionRequest
+    from agent_bridge.session_status import SessionStatus
+    from agent_bridge.transport import SpawnTarget
+    from agent_dispatch.core_v2.bridge_adapter import HttpKeyedBridgeClient
+
+    wt_path = str(tmp_path / "wt-route-check")
+
+    class _FakeResp:
+        def __init__(self, status: int, body: bytes) -> None:
+            self.status = status
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def close(self) -> None:
+            return None
+
+    for case_name, platform_name, core_v2_enabled, agent_host, agent_cwd, expect_v2 in (
+        ("linux_core_v2_enabled", "linux", True, "", "/local/default", True),
+        ("linux_core_v2_disabled", "linux", False, "", "/local/default", False),
+        ("windows_core_v2_enabled", "win32", True, "", "/local/default", False),
+        ("macos_core_v2_enabled", "darwin", True, "", "/local/default", False),
+        ("linux_ssh_registered_agent", "linux", True, "remote-box", "/remote/workspace", False),
+    ):
+        monkeypatch.setattr(sys, "platform", platform_name)
+
+        routes_hit: list[str] = []
+        observed_targets: list[SpawnTarget] = []
+        v2_keys: set[str] = set()
+        agent_cfg = types.SimpleNamespace(
+            name="pr-reviewer",
+            display_name="PR Reviewer",
+            aliases=[],
+            description="",
+            icon=None,
+            managed=False,
+            spawnable_as_target=True,
+            host=agent_host,
+            ssh_user=None,
+            ssh_environment=None,
+            cwd=agent_cwd,
+            copilot_path=None,
+            copilot_args=[],
+            worktree_root=None,
+            env={},
+            project="app",
+            auto_discovered=False,
+            supports_worktrees=True,
+        )
+
+        class _FakeResolver:
+            def get_agent_config(self, name: str) -> Any:
+                return agent_cfg if name == "pr-reviewer" else None
+
+            def _is_local_loopback_agent(self, _cfg: Any) -> bool:
+                return False
+
+        class _FakeManager:
+            is_draining = False
+
+            def __init__(self) -> None:
+                self.core_v2_enabled = core_v2_enabled
+                self._active_acquisitions = 0
+
+            def has_core_v2_create_key(self, key: str) -> bool:
+                return key in v2_keys
+
+            async def start_keyed_v2_session(
+                self, target: SpawnTarget, *, creation_key: str, **_kw: Any
+            ) -> tuple[Any, dict[str, Any]]:
+                assert target.explicit_cwd is True
+                assert target.cwd == wt_path
+                v2_keys.add(creation_key)
+                observed_targets.append(target)
+                routes_hit.append("core_v2")
+                sess = types.SimpleNamespace(
+                    session_id=f"v2-{case_name}",
+                    name="reviewer",
+                    status=SessionStatus.IDLE,
+                    caller_session_id=None,
+                )
+                return sess, {"worktree": {"id": target.worktree_id, "path": target.cwd}}
+
+        mgr = _FakeManager()
+
+        async def _fake_legacy_start(
+            manager: Any, target: SpawnTarget, *, key: str, **_kw: Any
+        ) -> tuple[Any, dict[str, Any]]:
+            # Exercise the real legacy explicit_cwd guard from workspace_creation.start().
+            if target.type == "local" and (not target.project or target.explicit_cwd):
+                raise AcquisitionRefused(
+                    "creation_venue_unsupported",
+                    "keyed creation requires a local worktree-backed target",
+                    effect="not_started",
+                )
+            observed_targets.append(target)
+            routes_hit.append("legacy")
+            sess = types.SimpleNamespace(
+                session_id=f"legacy-{case_name}",
+                name="reviewer",
+                status=SessionStatus.IDLE,
+                caller_session_id=None,
+            )
+            return sess, {"worktree": {"id": target.worktree_id, "path": target.cwd}}
+
+        monkeypatch.setattr(workspace_creation, "start", _fake_legacy_start)
+        monkeypatch.setattr(
+            health_route,
+            "get_default_manager",
+            lambda: types.SimpleNamespace(
+                list_hosts=lambda: [],
+                carrier_diagnostics=lambda: {},
+            ),
+        )
+        monkeypatch.setattr(health_route, "observe_worktree_writer", lambda *_a, **_k: {})
+        monkeypatch.setattr(health_route, "slot_descriptor", lambda *_a, **_k: {})
+
+        fake_req = types.SimpleNamespace(
+            app=types.SimpleNamespace(
+                state=types.SimpleNamespace(
+                    session_manager=mgr,
+                    resolver=_FakeResolver(),
+                    ready=True,
+                    topology_ready=True,
+                    credential_relay_ready=True,
+                )
+            )
+        )
+
+        def _route_opener(req: urllib.request.Request, _timeout: float) -> _FakeResp:
+            if req.full_url.endswith("/health"):
+                payload = asyncio.run(health_route.health(cast(Any, fake_req)))
+                return _FakeResp(200, json.dumps(payload).encode())
+            if req.get_method() == "GET" and "/api/v1/agents/" in req.full_url:
+                name = urllib.parse.unquote(req.full_url.rsplit("/api/v1/agents/", 1)[1])
+                try:
+                    agent_payload = asyncio.run(agents_route.get_agent(name, cast(Any, fake_req)))
+                except HTTPException as exc:
+                    raise urllib.error.HTTPError(
+                        req.full_url, exc.status_code, str(exc.detail), email.message.Message(), None
+                    ) from exc
+                return _FakeResp(200, json.dumps(agent_payload).encode())
+            if req.get_method() == "POST" and req.full_url.endswith("/workspace-creations"):
+                assert isinstance(req.data, bytes)
+                raw = json.loads(req.data.decode("utf-8"))
+                start_req = StartSessionRequest.model_validate(raw)
+                # Mirror routes/sessions.py:698-702 target resolution + target_dir override.
+                target = SpawnTarget(
+                    type="ssh" if agent_host else "local",
+                    host=agent_host or None,
+                    project="app",
+                    worktree_id=start_req.worktree_id,
+                    cwd=agent_cwd,
+                    explicit_cwd=False,
+                )
+                if start_req.target_dir:
+                    target.cwd = start_req.target_dir
+                    target.explicit_cwd = True
+                resp = asyncio.run(
+                    workspace_creation.start_request(
+                        start_req,
+                        cast(Any, mgr),
+                        target,
+                        agent_name=start_req.agent,
+                        env={},
+                        source="caller-settings",
+                    )
+                )
+                assert resp is not None
+                return _FakeResp(200, resp.model_dump_json().encode())
+            raise AssertionError(f"unexpected request: {req.get_method()} {req.full_url}")
+
+        client = HttpKeyedBridgeClient(
+            base_url="http://127.0.0.1:45865",
+            token="tok",
+            http_opener=_route_opener,
+            discovery_ttl_s=0.0,
+        )
+        ref = client.ensure_session(
+            dedup_key=f"dk-{case_name}",
+            target="pr-reviewer",
+            project="app",
+            worktree_id="wt-route-1",
+            worktree_dir=wt_path,
+            prompt="review",
+            task_id=f"task-{case_name}",
+        )
+        expected_route = "core_v2" if expect_v2 else "legacy"
+        assert routes_hit == [expected_route], f"{case_name}: got {routes_hit}"
+        assert ref.session_id == f"{'v2' if expect_v2 else 'legacy'}-{case_name}"
+        if agent_host:
+            assert observed_targets[0].type == "ssh"
+            assert observed_targets[0].cwd == "/remote/workspace"
+            assert observed_targets[0].explicit_cwd is False
+
+
+

@@ -1,0 +1,9 @@
+{
+  "comment": "Forward resolved worktree_dir alongside worktree_id on local core_v2 bridge launches so agent-bridge stays on native core_v2.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

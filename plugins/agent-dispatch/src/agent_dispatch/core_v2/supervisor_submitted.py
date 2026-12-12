@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
-from typing import TYPE_CHECKING, cast
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, cast
 
 from .models import (
     BridgeAdapterError,
@@ -635,3 +637,105 @@ class _SupervisorSubmittedMixin:
             now=ts,
         )
         return bool(yielded and uncertain_remote and consumes_new_slot)
+
+    def _prepare_launch_request_form(
+        self,
+        claimed: TaskRecordV2,
+        *,
+        worktree_id: str | None,
+        exec_repo: str,
+        eff_target: str | None,
+        launch_attempted: bool,
+        ensure_params: Mapping[str, inspect.Parameter],
+        ensure_kwargs: dict[str, Any],
+    ) -> str | None:
+        """Negotiate Bridge capabilities and select/preserve the creation request form."""
+        sup = cast("SupervisorV2", self)
+        target_dir_override: str | None = None
+        if worktree_id is None and "target_dir" in ensure_params:
+            raw_dir = claimed.payload.get("target_dir") if isinstance(claimed.payload, dict) else None
+            if isinstance(raw_dir, str) and raw_dir.strip():
+                target_dir_override = raw_dir.strip()
+                ensure_kwargs["target_dir"] = target_dir_override
+        persisted_wt_dir = (
+            claimed.pending_launch_worktree_dir.strip()
+            if (
+                launch_attempted
+                and worktree_id is not None
+                and isinstance(claimed.pending_launch_worktree_dir, str)
+                and claimed.pending_launch_worktree_dir.strip()
+            )
+            else None
+        )
+        is_remote = bool(eff_target and eff_target != "local")
+        check_ws = getattr(sup._bridge, "require_workspace_creation_support", None)
+        if callable(check_ws):
+            check_ws(
+                require_directory_creation=bool(target_dir_override or persisted_wt_dir),
+                remote_target=is_remote if target_dir_override else False,
+                replay_only=launch_attempted,
+                target=eff_target,
+                worktree_id=worktree_id,
+                task_id=claimed.id,
+            )
+        elif target_dir_override is not None:
+            check_dir = getattr(sup._bridge, "require_directory_creation_support", None)
+            if callable(check_dir):
+                check_params = inspect.signature(check_dir).parameters
+                check_kw: dict[str, Any] = {}
+                if "replay_only" in check_params:
+                    check_kw["replay_only"] = launch_attempted
+                if "remote_target" in check_params:
+                    check_kw["remote_target"] = is_remote
+                check_dir(**check_kw)
+        launch_worktree_dir: str | None = None
+        if worktree_id is not None:
+            if launch_attempted:
+                if persisted_wt_dir is not None:
+                    launch_worktree_dir = persisted_wt_dir
+                    if "worktree_dir" in ensure_params:
+                        ensure_kwargs["worktree_dir"] = persisted_wt_dir
+                else:
+                    launch_worktree_dir = ""
+            else:
+                supports_wt_dir = getattr(
+                    sup._bridge, "supports_worktree_directory_creation", None
+                )
+                if callable(supports_wt_dir):
+                    wt_params = inspect.signature(supports_wt_dir).parameters
+                    wt_kw: dict[str, Any] = {}
+                    if "target" in wt_params:
+                        wt_kw["target"] = eff_target
+                    if "project" in wt_params:
+                        wt_kw["project"] = ensure_kwargs.get("project")
+                    can_use_wt_dir = bool(supports_wt_dir(**wt_kw))
+                else:
+                    can_use_wt_dir = True
+                if (
+                    can_use_wt_dir
+                    and "worktree_dir" in ensure_params
+                    and sup._workspaces is not None
+                ):
+                    resolve_wt_path = getattr(sup._workspaces, "resolve_workspace_path", None)
+                    raw_wt_path = (
+                        resolve_wt_path(worktree_id, repo=exec_repo)
+                        if callable(resolve_wt_path)
+                        else None
+                    )
+                    if isinstance(raw_wt_path, str) and raw_wt_path.strip():
+                        launch_worktree_dir = raw_wt_path.strip()
+                        ensure_kwargs["worktree_dir"] = launch_worktree_dir
+                        if "require_worktree_dir" in ensure_params:
+                            ensure_kwargs["require_worktree_dir"] = True
+                    else:
+                        launch_worktree_dir = ""
+                else:
+                    launch_worktree_dir = ""
+        if (
+            (target_dir_override is not None or ensure_kwargs.get("worktree_dir"))
+            and launch_attempted
+            and "replay_only" in ensure_params
+        ):
+            ensure_kwargs["replay_only"] = True
+        return launch_worktree_dir
+
