@@ -84,8 +84,8 @@ class _SupervisorRoundsMixin:
         self,
         bridge_session_id: str,
         status: BridgeSessionStatus,
-    ) -> bool:
-        """Return True if Bridge holds queued undelivered prompts (fail closed on probe error)."""
+    ) -> bool | None:
+        """Return ``True`` if Bridge has queued prompts, ``False`` if confirmed empty, ``None`` if unknown."""
         sup = cast("SupervisorV2", self)
         if status.pending_queue_count is not None and status.pending_queue_count > 0:
             return True
@@ -95,7 +95,7 @@ class _SupervisorRoundsMixin:
                 return bool(check_fn(bridge_session_id))
             except Exception as exc:
                 log.debug("Receiver queue check deferred for %s: %s", bridge_session_id, exc)
-                return True
+                return None
         return False
 
     def _reconcile_suspended_attachment(
@@ -163,7 +163,8 @@ class _SupervisorRoundsMixin:
                 or sup._store.peek_unconsumed_inbox(task.id)
             ):
                 return
-            if self._has_pending_receiver_work(bridge_session_id, status):
+            queue_state = self._has_pending_receiver_work(bridge_session_id, status)
+            if queue_state is True:
                 if sup._store.restore_suspended_to_started(
                     task.id,
                     sup._supervisor_id,
@@ -173,6 +174,13 @@ class _SupervisorRoundsMixin:
                 ):
                     sup._park_failures.pop(att_id, None)
                     sup._suspended_next_probe.pop(att_id, None)
+                return
+            if queue_state is None:
+                fails = sup._park_failures.get(att_id, 0) + 1
+                sup._park_failures[att_id] = fails
+                backoff = min(300.0, sup._park_retry_base_seconds * (2 ** min(fails - 1, 5)))
+                sup._suspended_next_probe[att_id] = ts + backoff
+                report.errors.append(f"probe:{task.id}:receiver_queue_unavailable")
                 return
             park_fn = getattr(sup._bridge, "park_session", None)
             if callable(park_fn):

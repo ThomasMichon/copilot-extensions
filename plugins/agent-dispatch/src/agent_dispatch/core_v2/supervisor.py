@@ -562,7 +562,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                             task.round_started_at is None
                             or (ts - task.round_started_at) >= self._idle_suspend_grace_seconds
                         )
-                        and not self._has_pending_receiver_work(att.bridge_session_id, status)
+                        and self._has_pending_receiver_work(att.bridge_session_id, status) is False
                     ):
                         try:
                             self._store.suspend_task(
