@@ -227,6 +227,7 @@ class SteerBody(BaseModel):
     expected_status: str | None = None
     expected_revision: str | None = None
     idempotency_key: str | None = None
+    reject_awaiting_steer: bool = False
 
 
 class CardDraftBody(BaseModel):

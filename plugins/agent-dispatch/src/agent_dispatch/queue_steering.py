@@ -199,6 +199,7 @@ class QueueSteeringMixin:
         expected_status: str | None = None,
         expected_revision: str | None = None,
         idempotency_key: str | None = None,
+        reject_awaiting_steer: bool = False,
         now: float | None = None,
     ) -> Task:
         """Submit an operator's answer (a **steer**) to a task's card.
@@ -222,6 +223,7 @@ class QueueSteeringMixin:
                 fields=fields, sender=sender, wake_requested=wake_requested,
                 wake_message=wake_message, expected_status=expected_status,
                 expected_revision=expected_revision,
+                reject_awaiting_steer=reject_awaiting_steer,
             )
         except SteeringError as exc:
             raise TaskError(str(exc)) from exc
@@ -273,6 +275,11 @@ class QueueSteeringMixin:
                         if task.status == Status.SUBMITTED
                         else ""
                     )
+                )
+            if reject_awaiting_steer and task.awaiting_steer:
+                conn.execute("COMMIT")
+                raise TaskError(
+                    f"cannot steer task {task_id!r} while operator input is pending"
                 )
             if task.status == Status.SUSPENDED or (
                 wake_requested and task.owner and task.owner_session_id is not None

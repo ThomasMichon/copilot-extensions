@@ -25,7 +25,7 @@ from agent_procutil.daemon_instances import admit_daemon_instance
 
 from ..client import DispatchClient
 from .. import emission_trace
-from ..identity import canonicalize_remote
+from .emitter_updates import maybe_apply_update_steer, validate_update_steer
 from ..repository_resources import (
     RepositoryResourceSnapshot, resolve_execution_resources, resolve_resource_argument, validate_resource_arguments,
 )
@@ -219,37 +219,6 @@ def _render_command(command: list[str], *, change_ref: str | None = None) -> lis
     return rendered
 
 
-_UPDATE_STEER_KEYS = frozenset({"fields", "idempotency_key", "message", "sender", "wake"})
-_STEERABLE_STATUSES = frozenset({"proposed", "queued", "claimed", "started", "suspended"})
-
-
-def _validate_update_steer(row: dict[str, Any]) -> None:
-    steer = row.get("update_steer")
-    if steer is None:
-        return
-    if not isinstance(steer, dict):
-        raise EmitterError("emitted task 'update_steer' must be a JSON object")
-    extra = set(steer) - _UPDATE_STEER_KEYS
-    if extra:
-        raise EmitterError(f"emitted task 'update_steer' has unknown key(s): {sorted(extra)}")
-    if not isinstance(row.get("dedup_key"), str) or not row["dedup_key"].strip():
-        raise EmitterError("emitted task 'update_steer' requires a non-empty 'dedup_key'")
-    if not isinstance(steer.get("fields"), dict):
-        raise EmitterError("emitted task 'update_steer.fields' must be a JSON object")
-    idem = steer.get("idempotency_key")
-    if not isinstance(idem, str) or not idem.strip():
-        raise EmitterError("emitted task 'update_steer.idempotency_key' must be a non-empty string")
-    msg = steer.get("message")
-    if msg is not None and not isinstance(msg, str):
-        raise EmitterError("emitted task 'update_steer.message' must be a string")
-    sender = steer.get("sender")
-    if sender is not None and (not isinstance(sender, str) or not sender.strip()):
-        raise EmitterError("emitted task 'update_steer.sender' must be a non-empty string")
-    wake = steer.get("wake", True)
-    if not isinstance(wake, bool):
-        raise EmitterError("emitted task 'update_steer.wake' must be a boolean")
-
-
 def _task_specs(stdout: str) -> list[dict[str, Any]]:
     try:
         value = json.loads(stdout)
@@ -265,27 +234,8 @@ def _task_specs(stdout: str) -> list[dict[str, Any]]:
             row["dedup_key"], str
         ):
             raise EmitterError("emitted task 'dedup_key' must be a string")
-        _validate_update_steer(row)
+        validate_update_steer(row, error_cls=EmitterError)
     return rows
-
-
-def _candidate_changed(matched: dict[str, Any], fields: dict[str, Any]) -> bool:
-    if fields.get("payload_inline") is not None:
-        return bool(matched.get("payload_inline") != fields.get("payload_inline"))
-    return bool(matched.get("prompt") != fields.get("prompt"))
-
-
-def _matches_emitter_scope(matched: dict[str, Any], fields: dict[str, Any]) -> bool:
-    dedup_key = fields.get("dedup_key")
-    if not isinstance(dedup_key, str) or not dedup_key or matched.get("dedup_key") != dedup_key:
-        return False
-    if matched.get("source") != fields["source"] or matched.get("origin_ref") != fields["origin_ref"]:
-        return False
-    raw_repo = fields.get("repo")
-    expected_repo = canonicalize_remote(raw_repo) if isinstance(raw_repo, str) else raw_repo
-    matched_repo = matched.get("repo")
-    actual_repo = canonicalize_remote(matched_repo) if isinstance(matched_repo, str) else matched_repo
-    return bool(actual_repo == expected_repo)
 
 
 def _author_tasks(
@@ -296,6 +246,10 @@ def _author_tasks(
     runner: Callable[..., Any] = subprocess.run,
 ) -> list[dict[str, Any]]:
     rows = _task_specs(stdout)
+    if spec.get("managed_producer") is not None and any(
+        row.get("update_steer") is not None for row in rows
+    ):
+        raise EmitterError("update_steer is not supported for managed_producer emitters")
     emission_trace.start()
     emission_trace.record("emitter.source_read", spec["id"], count=len(rows))
     grant = None
@@ -303,7 +257,6 @@ def _author_tasks(
         from .emitter_managed import load_grant
 
         grant = load_grant(client, spec, runner=runner)
-    steer_cap_checked = False
     created = []
     for row in rows:
         fields = dict(row)
@@ -323,35 +276,14 @@ def _author_tasks(
                 from .emitter_managed import create_or_observe
 
                 matched = create_or_observe(client, title, fields, grant)
-            if (
-                update_steer is not None
-                and isinstance(matched.get("id"), str)
-                and matched["id"]
-                and matched.get("status") in _STEERABLE_STATUSES
-                and _matches_emitter_scope(matched, fields)
-                and _candidate_changed(matched, fields)
-            ):
-                steer_fn = getattr(client, "steer", None)
-                if not callable(steer_fn):
-                    raise EmitterError("emitter task author does not support update_steer")
-                if not steer_cap_checked:
-                    health_fn = getattr(client, "health", None)
-                    if callable(health_fn):
-                        health_data = health_fn()
-                        if not (isinstance(health_data, dict) and health_data.get("steer_idempotency_key")):
-                            raise EmitterError(
-                                "coordinator does not advertise steer_idempotency_key; "
-                                "refusing emitter update_steer"
-                            )
-                    steer_cap_checked = True
-                matched = steer_fn(
-                    matched["id"],
-                    fields=update_steer["fields"],
-                    sender=update_steer.get("sender") or f"emitter:{spec['id']}",
-                    wake=bool(update_steer.get("wake", True)),
-                    message=update_steer.get("message"),
-                    idempotency_key=str(update_steer["idempotency_key"]).strip(),
-                )
+            matched = maybe_apply_update_steer(
+                client,
+                spec,
+                fields=fields,
+                matched=matched,
+                update_steer=update_steer,
+                error_cls=EmitterError,
+            )
         except Exception:
             emission_trace.record("emitter.task_result", spec["id"], row=fields, outcome="unconfirmed")
             raise

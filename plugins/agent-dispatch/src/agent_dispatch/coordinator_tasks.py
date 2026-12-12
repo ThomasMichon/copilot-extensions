@@ -292,7 +292,7 @@ def register_task_routes(
             emission_trace.record("dispatch.create_result", body.origin_ref, row=data, task_id=task["id"], outcome=outcome.disposition)
         if outcome.event_type is not None:
             _emit(outcome.event_type, task)
-        return task
+        return {**task, "create_disposition": outcome.disposition}
 
     @app.get("/tasks")
     def list_tasks(
@@ -845,13 +845,10 @@ def register_task_routes(
         task = _guard(
             lambda: queue.submit_steer(
                 task_id,
-                fields=body.fields,
-                sender=body.sender,
-                wake_requested=body.wake,
-                wake_message=message,
-                expected_status=body.expected_status,
-                expected_revision=body.expected_revision,
-                idempotency_key=request_id,
+                fields=body.fields, sender=body.sender, wake_requested=body.wake,
+                wake_message=message, expected_status=body.expected_status,
+                expected_revision=body.expected_revision, idempotency_key=request_id,
+                reject_awaiting_steer=body.reject_awaiting_steer,
             ),
             "task.steer",
         )

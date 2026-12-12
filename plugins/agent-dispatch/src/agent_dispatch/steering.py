@@ -23,6 +23,8 @@ The queue stores the card/steer objects opaquely, so the coordinator stays a
 
 from __future__ import annotations
 
+from typing import Any
+
 import hashlib
 import json
 import re
@@ -60,14 +62,17 @@ def steer_wake_message(task_id: str, message: str | None) -> str:
 
 
 def steer_request_fingerprint(
-    *, fields: dict, sender: str | None, wake_requested: bool,
+    *, fields: dict[str, Any], sender: str | None, wake_requested: bool,
     wake_message: str | None, expected_status: str | None, expected_revision: str | None,
+    reject_awaiting_steer: bool = False,
 ) -> str:
     """Bind a retry key to the complete canonical request, not only its answer."""
-    request = {
+    request: dict[str, object] = {
         "fields": fields, "sender": sender, "wake": wake_requested, "message": wake_message,
         "expected_status": expected_status, "expected_revision": expected_revision,
     }
+    if reject_awaiting_steer:
+        request["reject_awaiting_steer"] = True
     try:
         payload = json.dumps(
             request, sort_keys=True, separators=(",", ":"), allow_nan=False,
@@ -86,7 +91,7 @@ def _clip(value: str | None, limit: int) -> str | None:
     return value if len(value) <= limit else value[:limit]
 
 
-def parse_request_input(spec: str | None) -> list[dict]:
+def parse_request_input(spec: str | None) -> list[dict[str, Any]]:
     """Parse a compact ``--request-input`` spec into a structured field list.
 
     Grammar (comma-separated fields; each ``name:type`` or ``name`` [=> text]):
@@ -119,7 +124,7 @@ def parse_request_input(spec: str | None) -> list[dict]:
     if not spec or not spec.strip():
         return []
 
-    fields: list[dict] = []
+    fields: list[dict[str, Any]] = []
     seen: set[str] = set()
     i = 0
     text = spec.strip()
@@ -231,9 +236,9 @@ def build_card(
     status: str | None = None,
     link: str | None = None,
     body: str | None = None,
-    request_input: list[dict] | None = None,
+    request_input: list[dict[str, Any]] | None = None,
     ts: float | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Assemble the stored card object from its parts (bounds-checked).
 
     A card is the glanceable brief the operator sees for a blocked task: a
@@ -242,7 +247,7 @@ def build_card(
     parts are optional; a card with a non-empty ``request_input`` marks the task
     as *awaiting operator steering*.
     """
-    card: dict = {}
+    card: dict[str, Any] = {}
     t = _clip(title, CARD_TITLE_MAX)
     if t:
         card["title"] = t
@@ -285,7 +290,7 @@ def _decode_multi(value: object) -> list[str]:
     return [p.strip() for p in s.split(",") if p.strip()]
 
 
-def validate_steer_fields(fields: dict, request_input: list[dict] | None) -> None:
+def validate_steer_fields(fields: dict[str, Any], request_input: list[dict[str, Any]] | None) -> None:
     """Best-effort check of an operator's submitted answer against a card's form.
 
     * A declared **choice**/**multichoice** field always carries

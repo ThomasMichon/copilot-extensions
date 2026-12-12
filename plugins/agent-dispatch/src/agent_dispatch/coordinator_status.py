@@ -122,6 +122,7 @@ def register_status_routes(
             # otherwise record a second, duplicate answer (see
             # client_steering.py's steer()).
             "steer_idempotency_key": True,
+            "emitter_update_steer": 1,
             "steering_acceptance": 1,
             "steering_request_context": 1,
             "card_draft_cas": 1,

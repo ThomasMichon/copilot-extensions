@@ -559,18 +559,19 @@ def build_coordinator_mcp(
 
         class _QueueClient:
             def health(self) -> dict[str, Any]:
-                return {"steer_idempotency_key": True}
+                return {"steer_idempotency_key": True, "emitter_update_steer": 1}
 
             def create(self, title: str, **fields: Any) -> dict[str, Any]:
                 proposed = bool(fields.pop("proposed", False))
-                task = (
-                    queue.propose(title, **fields)
+                outcome = (
+                    queue.propose_outcome(title, **fields)
                     if proposed
-                    else queue.create(title, **fields)
+                    else queue.create_outcome(title, **fields)
                 )
-                result = asdict(task)
-                _emit("task.proposed" if proposed else "task.created", result)
-                return result
+                result = asdict(outcome.task)
+                if outcome.event_type is not None:
+                    _emit(outcome.event_type, result)
+                return {**result, "create_disposition": outcome.disposition}
 
             def steer(
                 self,
@@ -581,17 +582,22 @@ def build_coordinator_mcp(
                 wake: bool = True,
                 message: str | None = None,
                 idempotency_key: str | None = None,
+                reject_awaiting_steer: bool = False,
             ) -> dict[str, Any]:
+                from .steering import steer_wake_message
+
+                normalized_msg = steer_wake_message(task_id, message)
                 task = queue.submit_steer(
                     task_id,
                     fields=fields,
                     sender=sender,
                     wake_requested=wake,
-                    wake_message=message,
+                    wake_message=normalized_msg,
                     idempotency_key=idempotency_key,
+                    reject_awaiting_steer=reject_awaiting_steer,
                 )
                 result = asdict(task)
-                _emit("task.steered", result)
+                _emit("task.steer", result)
                 return result
 
         try:
