@@ -99,7 +99,7 @@ def _manifest_name(root: Path) -> tuple[str | None, str | None, bool]:
                 use_cache
                 and handle_stat is not None
                 and _manifest_stat_key(handle_stat) == stat_key
-                and _is_settled(handle_stat, time.time_ns())
+                and _is_settled(handle_stat, now_ns)
             ):
                 with _manifest_cache_lock:
                     _manifest_cache[cache_key] = (stat_key, stripped)

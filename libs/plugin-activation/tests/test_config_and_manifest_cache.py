@@ -201,3 +201,49 @@ def test_manifest_name_refuses_cache_admission_across_directory_replacement_roll
     assert _fs_candidates._manifest_name(plugin_dir) == ("replaced-plugin", None, False)
     # Subsequent read of the restored original directory must NOT return the cached replacement name!
     assert _fs_candidates._manifest_name(plugin_dir) == ("original-plugin", None, False)
+
+
+def test_reader_paused_across_settle_deadline_does_not_admit_cache_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    yaml_path = tmp_path / "paused.yaml"
+    yaml_path.write_text("projects:\n  demo:\n    anchor: /tmp/v1\n", encoding="utf-8")
+    manifest = tmp_path / "plugin.json"
+    manifest.write_text('{"name": "paused-v1"}\n', encoding="utf-8")
+
+    # Pre-read clock is unsettled (0 ns past ctime); any post-read clock call crosses +10 s!
+    st_yaml = yaml_path.stat()
+    st_manifest = manifest.stat()
+    unsettled_ns = max(st_yaml.st_mtime_ns, st_yaml.st_ctime_ns, st_manifest.st_mtime_ns, st_manifest.st_ctime_ns)
+    settled_ns = unsettled_ns + 10_000_000_000
+
+    ticks = iter([unsettled_ns, settled_ns, settled_ns, settled_ns])
+    monkeypatch.setattr(time, "time_ns", lambda: next(ticks))
+
+    yaml_loads = 0
+    orig_yaml = yaml.load
+
+    def _spy_yaml(*args: Any, **kwargs: Any) -> Any:
+        nonlocal yaml_loads
+        yaml_loads += 1
+        return orig_yaml(*args, **kwargs)
+
+    monkeypatch.setattr(yaml, "load", _spy_yaml)
+    _config_io._load_yaml_object(yaml_path)
+    _config_io._load_yaml_object(yaml_path)
+    assert yaml_loads == 2
+
+    ticks_m = iter([unsettled_ns, settled_ns, settled_ns, settled_ns])
+    monkeypatch.setattr(time, "time_ns", lambda: next(ticks_m))
+    json_loads = 0
+    orig_json = _config_io._load_json_object_with_stat
+
+    def _spy_json(p: Path) -> Any:
+        nonlocal json_loads
+        json_loads += 1
+        return orig_json(p)
+
+    monkeypatch.setattr(_fs_candidates, "_load_json_object_with_stat", _spy_json)
+    assert _fs_candidates._manifest_name(tmp_path) == ("paused-v1", None, False)
+    assert _fs_candidates._manifest_name(tmp_path) == ("paused-v1", None, False)
+    assert json_loads == 2

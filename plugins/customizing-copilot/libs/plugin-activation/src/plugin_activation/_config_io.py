@@ -280,7 +280,7 @@ def _load_yaml_object(path: Path) -> tuple[ScanAuthority, dict[object, Any], lis
             ],
         )
     read_key = _yaml_stat_key(st_read)
-    if use_cache and read_key == stat_key and _is_settled(st_read, time.time_ns()):
+    if use_cache and read_key == stat_key and _is_settled(st_read, now_ns):
         with _yaml_cache_lock:
             _yaml_cache[cache_key] = (read_key, copy.deepcopy(data))
             _yaml_cache.move_to_end(cache_key)
