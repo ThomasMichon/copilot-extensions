@@ -444,24 +444,34 @@ class WezTermCliBackend:
         proc = self._invoke_cli_once(argv, effective_timeout=effective_timeout, env=child_env)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
+            inherited_sock = bool(os.environ.get("WEZTERM_UNIX_SOCKET", "").strip())
             if (
                 active_key is not None
                 and expected_incarnation is None
-                and os.environ.get("WEZTERM_UNIX_SOCKET", "").strip()
                 and self._is_socket_connection_error(detail)
             ):
-                # Inherited WEZTERM_UNIX_SOCKET points at a dead socket left behind
-                # after the original GUI/mux exited. Only retry on a newly discovered
-                # mux when the operation is read-only and budget remains.
-                self._dead_sockets.add(active_key)
-                if allow_socket_rediscovery:
+                if inherited_sock:
+                    # Inherited WEZTERM_UNIX_SOCKET points at a dead socket left behind
+                    # after the original GUI/mux exited. Only retry on a newly discovered
+                    # mux when the operation is read-only and budget remains.
+                    self._dead_sockets.add(active_key)
+                    if allow_socket_rediscovery:
+                        retry_timeout = call_deadline - time.monotonic()
+                        retry_env, retry_key = self._build_subprocess_env()
+                        if retry_key != active_key and retry_env is not None and retry_timeout >= 0.05:
+                            proc = self._invoke_cli_once(argv, effective_timeout=retry_timeout, env=retry_env)
+                            serving_inc = retry_key
+                        else:
+                            self._dead_sockets.discard(active_key)
+                elif allow_socket_rediscovery:
+                    # Auto-discovered named socket (e.g., stale gui-sock-* left by a
+                    # closed GUI) failed to connect on a read-only call. Retry once
+                    # with WezTerm's native endpoint selection without poisoning
+                    # _dead_sockets.
                     retry_timeout = call_deadline - time.monotonic()
-                    retry_env, retry_key = self._build_subprocess_env()
-                    if retry_key != active_key and retry_env is not None and retry_timeout >= 0.05:
-                        proc = self._invoke_cli_once(argv, effective_timeout=retry_timeout, env=retry_env)
-                        serving_inc = retry_key
-                    else:
-                        self._dead_sockets.discard(active_key)
+                    if retry_timeout >= 0.05:
+                        proc = self._invoke_cli_once(argv, effective_timeout=retry_timeout, env=None)
+                        serving_inc = None
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
             snippet = detail[:400] if detail else f"exit code {proc.returncode}"
