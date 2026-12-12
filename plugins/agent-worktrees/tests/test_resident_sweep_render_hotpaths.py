@@ -265,6 +265,7 @@ def test_packed_refs_stat_cache_and_replace_detection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import os
+    import time as _time
     from agent_worktrees import git_classification_memo as memo
 
     memo.clear()
@@ -273,9 +274,9 @@ def test_packed_refs_stat_cache_and_replace_detection(
     oid = "a" * 40
     packed_path = common / "packed-refs"
     packed_path.write_text(f"# pack-refs\n{oid} refs/heads/main\n", encoding="utf-8")
-    real_time_ns = memo.time.time_ns
+    real_time_ns = _time.time_ns
     future_ns = real_time_ns() + 10_000_000_000
-    monkeypatch.setattr(memo.time, "time_ns", lambda: future_ns)
+    monkeypatch.setattr(_time, "time_ns", lambda: future_ns)
 
     entry1 = memo._packed_refs_entry(common)
     assert entry1 is not None

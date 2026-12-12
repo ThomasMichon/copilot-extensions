@@ -252,8 +252,10 @@ def _resolve_remote_default_branch(
         if git_ops._windows_observation() else None
     )
 
+    default_git = getattr(git_ops, "_DEFAULT_GIT", None)
     if (
-        git_ops.git is git_ops._DEFAULT_GIT
+        default_git is not None
+        and git_ops.git is default_git
         and (deadline is None or time.monotonic() < deadline)
     ):
         resolved, local_branch = git_classification_memo.resolve_remote_default_branch_local(
