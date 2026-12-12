@@ -181,9 +181,8 @@ class TerminalControlRuntime:
             receipt_ttl_s=_OPEN_RECEIPT_TTL_S,
             max_receipts=_MAX_OPEN_RECEIPTS,
         )
-        panes, receipts = self._state_store.load()
-        self._pane_worktrees: dict[int, str] = panes
-        self._open_receipts: dict[str, dict[str, Any]] = receipts
+        self._pane_worktrees: dict[tuple[str, int], str] = {}
+        self._open_receipts: dict[str, dict[str, Any]] = {}
         self._open_inflight: dict[str, _InflightOpen] = {}
 
     def set_backend(self, backend: TerminalBackend) -> None:
@@ -191,12 +190,7 @@ class TerminalControlRuntime:
             self._backend = backend
 
     def activate(self) -> None:
-        panes, receipts = self._state_store.load()
         with self._lock:
-            for pid, wt in panes.items():
-                self._pane_worktrees.setdefault(pid, wt)
-            for key, rec in receipts.items():
-                self._open_receipts.setdefault(key, rec)
             self._closed = None
 
     def close(self, reason: str = "draining") -> None:
@@ -205,9 +199,6 @@ class TerminalControlRuntime:
 
     def counts(self, server: ControlServer) -> dict[str, int]:
         return {ACTION: server.current_read_count(ACTION)}
-
-    def _persist_locked(self) -> None:
-        self._state_store.save(self._pane_worktrees, self._open_receipts)
 
     def _check_admitted(self) -> tuple[TerminalBackend, dict[str, Any] | None]:
         with self._lock:
@@ -220,26 +211,89 @@ class TerminalControlRuntime:
             return backend, error_envelope("unavailable", "terminal control owner is superseded")
         return backend, None
 
+    def _get_pane_associations(self, incarnation: str) -> dict[int, str]:
+        if self._state_store.path is not None:
+            return self._state_store.list_pane_associations(incarnation)
+        with self._lock:
+            return {
+                pid: wt for (inc, pid), wt in self._pane_worktrees.items()
+                if inc == incarnation
+            }
+
+    def _set_pane_association(self, incarnation: str, pane_id: int, worktree_id: str) -> None:
+        if self._state_store.path is not None:
+            self._state_store.set_pane_association(incarnation, pane_id, worktree_id)
+            return
+        with self._lock:
+            self._pane_worktrees[(incarnation, pane_id)] = worktree_id
+
+    def _remove_pane_association(self, incarnation: str, pane_id: int) -> None:
+        if self._state_store.path is not None:
+            self._state_store.remove_pane_association(incarnation, pane_id)
+            return
+        with self._lock:
+            self._pane_worktrees.pop((incarnation, pane_id), None)
+
+    def _get_receipt(self, operation_key: str, *, incarnation: str) -> dict[str, Any] | None:
+        if self._state_store.path is not None:
+            return self._state_store.get_receipt(operation_key, incarnation=incarnation)
+        with self._lock:
+            now = time.time()
+            self._prune_receipts_locked(now)
+            entry = self._open_receipts.get(operation_key)
+            if entry is None or entry.get("incarnation") != incarnation:
+                return None
+            return dict(entry)
+
+    def _put_receipt(
+        self,
+        operation_key: str,
+        *,
+        incarnation: str,
+        status: str,
+        payload: Mapping[str, Any],
+    ) -> None:
+        if self._state_store.path is not None:
+            self._state_store.put_receipt(
+                operation_key,
+                incarnation=incarnation,
+                status=status,
+                payload=payload,
+            )
+            return
+        with self._lock:
+            now = time.time()
+            self._prune_receipts_locked(now)
+            self._open_receipts[operation_key] = {
+                "ts": now,
+                "status": status,
+                "incarnation": incarnation,
+                **dict(payload),
+            }
+
     def _list_panes_with_associations(self, backend: TerminalBackend) -> list[TerminalPane]:
+        incarnation = backend.incarnation()
         # Snapshot known associations BEFORE calling backend.list_panes() so a
         # pane added concurrently by _handle_open() is never pruned as stale.
-        with self._lock:
-            before_snapshot = dict(self._pane_worktrees)
+        before_snapshot = self._get_pane_associations(incarnation)
         panes = backend.list_panes()
         live_ids = {p.pane_id for p in panes}
-        with self._lock:
-            changed = False
-            for pid, wt in before_snapshot.items():
-                if pid not in live_ids and self._pane_worktrees.get(pid) == wt:
-                    self._pane_worktrees.pop(pid, None)
-                    changed = True
-            if changed:
-                self._persist_locked()
-            associations = dict(self._pane_worktrees)
+        stale = {pid: wt for pid, wt in before_snapshot.items() if pid not in live_ids}
+        if stale:
+            if self._state_store.path is not None:
+                self._state_store.prune_pane_associations(incarnation, stale)
+            else:
+                with self._lock:
+                    for pid, wt in stale.items():
+                        if self._pane_worktrees.get((incarnation, pid)) == wt:
+                            self._pane_worktrees.pop((incarnation, pid), None)
+        associations = self._get_pane_associations(incarnation)
         enriched: list[TerminalPane] = []
         for pane in panes:
+            # Never override fresh backend-inferred worktree_id metadata; only fill
+            # missing IDs from the matching backend incarnation.
             explicit_wt = associations.get(pane.pane_id)
-            if explicit_wt is not None and pane.worktree_id != explicit_wt:
+            if pane.worktree_id is None and explicit_wt is not None:
                 enriched.append(replace(pane, worktree_id=explicit_wt))
             else:
                 enriched.append(pane)
@@ -259,30 +313,34 @@ class TerminalControlRuntime:
     def _reconcile_unknown_open(
         self,
         backend: TerminalBackend,
+        *,
+        incarnation: str,
         operation_key: str,
         entry: Mapping[str, Any],
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
-        """Reconcile an unknown post-timeout open against live panes before allowing retry."""
+        """Reconcile an unknown post-timeout open strictly by operation-specific correlation."""
         raw_before = entry.get("before_pane_ids")
-        before_ids = {int(x) for x in raw_before if isinstance(x, int)} if isinstance(raw_before, list) else set()
-        expected_title = entry.get("tab_title")
+        if not isinstance(raw_before, list):
+            return error_envelope(
+                "outcome-unknown",
+                f"prior open for operation_key {operation_key!r} had no baseline pane snapshot; inspect terminal.list before retrying with a new key",
+            )
+        before_ids = {int(x) for x in raw_before if isinstance(x, int)}
         expected_wt = entry.get("worktree_id")
         try:
-            live_panes = backend.list_panes()
+            live_panes = backend.list_panes(timeout_s=timeout_s)
         except TerminalControlError:
             return error_envelope(
                 "outcome-unknown",
                 f"prior open for operation_key {operation_key!r} timed out and terminal state could not be reconciled",
             )
         new_panes = [p for p in live_panes if p.pane_id not in before_ids]
-        matched: list[TerminalPane] = []
-        for pane in new_panes:
-            if isinstance(expected_title, str) and expected_title and (
-                pane.tab_title == expected_title or pane.title == expected_title
-            ):
-                matched.append(pane)
-            elif isinstance(expected_wt, str) and expected_wt and pane.worktree_id == expected_wt:
-                matched.append(pane)
+        # Require operation-key-specific correlation (never match on generic title/worktree_id alone).
+        matched = [
+            pane for pane in new_panes
+            if operation_key in pane.tab_title or operation_key in pane.title
+        ]
         if len(matched) == 1:
             adopted = matched[0]
             resolved: dict[str, Any] = {
@@ -292,25 +350,24 @@ class TerminalControlRuntime:
                 "pane_id": adopted.pane_id,
                 "tab_id": adopted.tab_id,
                 "window_id": adopted.window_id,
-                "title_applied": bool(expected_title and adopted.tab_title == expected_title),
+                "title_applied": True,
                 "operation_key": operation_key,
                 "replayed": True,
                 "reconciled": True,
                 **({"worktree_id": expected_wt} if isinstance(expected_wt, str) else {}),
             }
-            with self._lock:
-                if isinstance(expected_wt, str) and expected_wt:
-                    self._pane_worktrees[adopted.pane_id] = expected_wt
-                self._open_receipts[operation_key] = {
-                    "ts": time.time(),
-                    "status": "resolved",
-                    "result": dict(resolved),
-                }
-                self._persist_locked()
+            if isinstance(expected_wt, str) and expected_wt:
+                self._set_pane_association(incarnation, adopted.pane_id, expected_wt)
+            self._put_receipt(
+                operation_key,
+                incarnation=incarnation,
+                status="resolved",
+                payload={"result": resolved},
+            )
             return resolved
         return error_envelope(
             "outcome-unknown",
-            f"prior open for operation_key {operation_key!r} timed out with ambiguous/unconfirmed terminal state; inspect terminal.list before retrying with a new key",
+            f"prior open for operation_key {operation_key!r} timed out without unique operation-key correlation; inspect terminal.list before retrying with a new key",
         )
 
     def _resolve_target_pane_id(
@@ -383,29 +440,23 @@ class TerminalControlRuntime:
         if tab_title is None and worktree_id is not None:
             tab_title = worktree_id
 
+        incarnation = backend.incarnation()
+        total_budget = timeout_s if timeout_s is not None else DEFAULT_COMMAND_TIMEOUT_S
+        deadline = time.monotonic() + total_budget
+
         inflight: _InflightOpen | None = None
-        unknown_entry: dict[str, Any] | None = None
         if operation_key is not None:
             wait_target: _InflightOpen | None = None
             with self._lock:
-                self._prune_receipts_locked(time.time())
-                cached = self._open_receipts.get(operation_key)
-                if cached is not None:
-                    if cached.get("status") == "resolved" and isinstance(cached.get("result"), dict):
-                        return {**cached["result"], "replayed": True}
-                    unknown_entry = dict(cached)
+                existing = self._open_inflight.get(operation_key)
+                if existing is not None:
+                    wait_target = existing
                 else:
-                    existing = self._open_inflight.get(operation_key)
-                    if existing is not None:
-                        wait_target = existing
-                    else:
-                        inflight = _InflightOpen()
-                        self._open_inflight[operation_key] = inflight
-            if unknown_entry is not None:
-                return self._reconcile_unknown_open(backend, operation_key, unknown_entry)
+                    inflight = _InflightOpen()
+                    self._open_inflight[operation_key] = inflight
             if wait_target is not None:
-                wait_budget = timeout_s if timeout_s is not None else DEFAULT_COMMAND_TIMEOUT_S
-                if not wait_target.done.wait(timeout=wait_budget):
+                wait_rem = max(0.05, deadline - time.monotonic())
+                if not wait_target.done.wait(timeout=wait_rem):
                     raise TerminalControlError(
                         "concurrent open with matching operation_key timed out",
                         code="timeout",
@@ -417,18 +468,68 @@ class TerminalControlRuntime:
                 raise TerminalControlError("concurrent open failed", code="command-failed")
 
         before_pane_ids: list[int] | None = None
-        if operation_key is not None:
-            try:
-                before_pane_ids = [p.pane_id for p in backend.list_panes()]
-            except TerminalControlError:
-                before_pane_ids = None
-
         try:
+            if operation_key is not None:
+                # Check persistent store under single-owner in-flight slot before spawning.
+                rechecked = self._get_receipt(operation_key, incarnation=incarnation)
+                if rechecked is not None:
+                    if rechecked.get("status") == "resolved" and isinstance(rechecked.get("result"), dict):
+                        replayed = {**rechecked["result"], "replayed": True}
+                        if inflight is not None:
+                            inflight.result = replayed
+                            inflight.ok = True
+                        return replayed
+                    rem = max(0.1, deadline - time.monotonic())
+                    rec_res = self._reconcile_unknown_open(
+                        backend,
+                        incarnation=incarnation,
+                        operation_key=operation_key,
+                        entry=rechecked,
+                        timeout_s=rem,
+                    )
+                    if inflight is not None:
+                        inflight.result = rec_res
+                        inflight.ok = bool(rec_res.get("ok"))
+                    return rec_res
+
+                disc_rem = deadline - time.monotonic()
+                if disc_rem < 0.15:
+                    raise TerminalControlError(
+                        "open operation budget exhausted before baseline discovery",
+                        code="timeout",
+                    )
+                try:
+                    before_pane_ids = [
+                        p.pane_id for p in backend.list_panes(timeout_s=min(disc_rem * 0.4, disc_rem - 0.1))
+                    ]
+                except TerminalControlError:
+                    before_pane_ids = None
+
+                # Persist an in-progress unknown receipt BEFORE invoking spawn so a
+                # crash/replacement mid-spawn never forgets the key.
+                self._put_receipt(
+                    operation_key,
+                    incarnation=incarnation,
+                    status="unknown",
+                    payload={
+                        "before_pane_ids": before_pane_ids,
+                        "worktree_id": worktree_id,
+                        "tab_title": tab_title,
+                    },
+                )
+
             _, gate_err = self._check_admitted()
             if gate_err is not None:
                 if inflight is not None:
                     inflight.result = gate_err
                 return gate_err
+
+            spawn_rem = deadline - time.monotonic()
+            if spawn_rem < 0.1:
+                raise TerminalControlError(
+                    "open operation budget exhausted before pane creation",
+                    code="timeout",
+                )
             opened = backend.open_pane(
                 argv=argv,
                 cwd=cwd,
@@ -436,13 +537,11 @@ class TerminalControlRuntime:
                 new_window=raw_new_window,
                 workspace=workspace,
                 tab_title=tab_title,
-                timeout_s=timeout_s,
+                timeout_s=spawn_rem,
             )
             pane_id = _opt_int(opened.get("pane_id"))
             if worktree_id is not None and pane_id is not None:
-                with self._lock:
-                    self._pane_worktrees[pane_id] = worktree_id
-                    self._persist_locked()
+                self._set_pane_association(incarnation, pane_id, worktree_id)
             result: dict[str, Any] = {
                 "ok": True,
                 "contract_version": CONTRACT_VERSION,
@@ -452,32 +551,17 @@ class TerminalControlRuntime:
                 **({"operation_key": operation_key, "replayed": False} if operation_key is not None else {}),
             }
             if inflight is not None and operation_key is not None:
-                with self._lock:
-                    self._prune_receipts_locked(time.time())
-                    self._open_receipts[operation_key] = {
-                        "ts": time.time(),
-                        "status": "resolved",
-                        "result": dict(result),
-                    }
-                    self._persist_locked()
+                self._put_receipt(
+                    operation_key,
+                    incarnation=incarnation,
+                    status="resolved",
+                    payload={"result": result},
+                )
                 inflight.result = result
                 inflight.ok = True
             return result
         except TerminalControlError as exc:
             err = error_envelope(exc.code, str(exc))
-            if exc.code == "timeout" and operation_key is not None:
-                # WezTerm may have created the pane before timing out; record unknown outcome
-                # so retries reconcile live panes rather than blindly spawning a duplicate.
-                with self._lock:
-                    self._prune_receipts_locked(time.time())
-                    self._open_receipts[operation_key] = {
-                        "ts": time.time(),
-                        "status": "unknown",
-                        "before_pane_ids": before_pane_ids,
-                        "worktree_id": worktree_id,
-                        "tab_title": tab_title,
-                    }
-                    self._persist_locked()
             if inflight is not None:
                 inflight.result = err
             return err
@@ -574,9 +658,7 @@ class TerminalControlRuntime:
                 if recheck_err is not None:
                     return recheck_err
                 backend.close_pane(pane_id)
-                with self._lock:
-                    if self._pane_worktrees.pop(pane_id, None) is not None:
-                        self._persist_locked()
+                self._remove_pane_association(backend.incarnation(), pane_id)
                 return {
                     "ok": True,
                     "contract_version": CONTRACT_VERSION,

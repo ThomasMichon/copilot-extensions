@@ -23,9 +23,10 @@ from agent_worktrees import (
 class _FakeTerminalBackend:
     """In-memory TerminalBackend for runtime, control-server, and CLI tests."""
 
-    def __init__(self, panes: list[terminal_control.TerminalPane] | None = None) -> None:
+    def __init__(self, panes: list[terminal_control.TerminalPane] | None = None, *, incarnation_id: str = "fake-inc-1") -> None:
         self.panes: list[terminal_control.TerminalPane] = list(panes or [])
         self.available = True
+        self._incarnation = incarnation_id
         self.focused: list[int] = []
         self.closed: list[int] = []
         self.titles: list[tuple[int, str]] = []
@@ -42,7 +43,10 @@ class _FakeTerminalBackend:
     def executable_path(self) -> str | None:
         return "/fake/bin/terminal" if self.available else None
 
-    def list_panes(self) -> list[terminal_control.TerminalPane]:
+    def incarnation(self) -> str:
+        return self._incarnation
+
+    def list_panes(self, *, timeout_s: float | None = None) -> list[terminal_control.TerminalPane]:
         if not self.available:
             raise terminal_control.TerminalControlError("backend unavailable", code="backend-unavailable")
         return list(self.panes)
@@ -557,12 +561,16 @@ def test_review_round2_persistence_concurrency_timeout_reconcile_legacy_and_main
     import threading
     from agent_worktrees import __main__ as main_mod, invocation_project, project_routing
 
-    # 1. Cross-generation persistence of pane associations and operation_key receipts
-    state_file = tmp_path / "terminal-control-state.json"
-    shared_backend = _FakeTerminalBackend()
+    # 1. Cross-generation transactional SQLite persistence + backend incarnation fencing
+    state_file = tmp_path / "terminal-control-state.sqlite3"
+    shared_backend = _FakeTerminalBackend(incarnation_id="mux-inc-1")
     rt1 = terminal_control.TerminalControlRuntime(backend=shared_backend, state_path=state_file)
     rt1.activate()
-    opened = rt1.handle({
+    rt2 = terminal_control.TerminalControlRuntime(backend=shared_backend, state_path=state_file)
+    rt2.activate()
+
+    # Overlapping generations write concurrently without overwriting each other's records
+    opened1 = rt1.handle({
         "contract_version": 1,
         "op": "open",
         "argv": ["echo", "hi"],
@@ -571,15 +579,24 @@ def test_review_round2_persistence_concurrency_timeout_reconcile_legacy_and_main
         "worktree_id": "persist-wt-77aa",
         "operation_key": "persist-key-1",
     })
-    assert opened["ok"] is True
-    created_pane_id = opened["pane_id"]
+    opened2 = rt2.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["echo", "two"],
+        "tab_title": "shell",
+        "cwd": "/tmp",
+        "worktree_id": "persist-wt-88bb",
+        "operation_key": "persist-key-2",
+    })
+    assert opened1["ok"] is True and opened2["ok"] is True
+    created_pane_id = opened1["pane_id"]
 
-    # Fresh replacement runtime loads persisted associations + operation receipt
-    rt2 = terminal_control.TerminalControlRuntime(backend=shared_backend, state_path=state_file)
-    rt2.activate()
-    listed = rt2.handle({"contract_version": 1, "op": "list", "worktree_id": "persist-wt-77aa"})
-    assert [p["pane_id"] for p in listed["panes"]] == [created_pane_id]
-    replayed = rt2.handle({
+    # Both records survive and replay across a fresh third runtime
+    rt3 = terminal_control.TerminalControlRuntime(backend=shared_backend, state_path=state_file)
+    rt3.activate()
+    assert [p["pane_id"] for p in rt3.handle({"contract_version": 1, "op": "list", "worktree_id": "persist-wt-77aa"})["panes"]] == [created_pane_id]
+    assert [p["pane_id"] for p in rt3.handle({"contract_version": 1, "op": "list", "worktree_id": "persist-wt-88bb"})["panes"]] == [opened2["pane_id"]]
+    replayed = rt3.handle({
         "contract_version": 1,
         "op": "open",
         "argv": ["echo", "hi"],
@@ -587,14 +604,18 @@ def test_review_round2_persistence_concurrency_timeout_reconcile_legacy_and_main
     })
     assert replayed["pane_id"] == created_pane_id
     assert replayed["replayed"] is True
-    assert len(shared_backend.opened) == 1
+
+    # Backend restart (new incarnation reusing the same numeric pane_id) must NOT inherit stale worktree_id
+    shared_backend._incarnation = "mux-inc-2"
+    stale_check = rt3.handle({"contract_version": 1, "op": "list", "worktree_id": "persist-wt-77aa"})
+    assert stale_check["panes"] == []
 
     # 2. Concurrent list snapshotting before open does NOT prune the newly recorded association
     list_entered = threading.Event()
     list_release = threading.Event()
 
     class _SlowListBackend(_FakeTerminalBackend):
-        def list_panes(self) -> list[terminal_control.TerminalPane]:
+        def list_panes(self, *, timeout_s: float | None = None) -> list[terminal_control.TerminalPane]:
             snap = list(self.panes)
             if not list_entered.is_set():
                 list_entered.set()
@@ -619,7 +640,7 @@ def test_review_round2_persistence_concurrency_timeout_reconcile_legacy_and_main
     after_list = conc_rt.handle({"contract_version": 1, "op": "list", "worktree_id": "race-wt-55cc"})
     assert [p["pane_id"] for p in after_list["panes"]] == [open_during_list["pane_id"]]
 
-    # 3. Post-timeout spawn reconciliation adopts created pane without spawning a duplicate
+    # 3. Post-timeout spawn reconciliation requires operation-key correlation; generic title fails closed
     class _TimeoutAfterCreateBackend(_FakeTerminalBackend):
         def open_pane(self, **kwargs: Any) -> dict[str, Any]:
             super().open_pane(**kwargs)
@@ -628,29 +649,72 @@ def test_review_round2_persistence_concurrency_timeout_reconcile_legacy_and_main
     to_backend = _TimeoutAfterCreateBackend()
     to_rt = terminal_control.TerminalControlRuntime(backend=to_backend)
     to_rt.activate()
-    first = to_rt.handle({
+    # Generic title without operation_key correlation -> outcome-unknown (never guesses!)
+    first_generic = to_rt.handle({
         "contract_version": 1,
         "op": "open",
         "argv": ["echo"],
-        "tab_title": "unique-timeout-title",
+        "tab_title": "generic-shell",
         "worktree_id": "timeout-wt-88dd",
-        "operation_key": "to-key-1",
+        "operation_key": "to-key-generic",
     })
-    assert first["ok"] is False
-    assert first["error"]["code"] == "timeout"
-    assert len(to_backend.opened) == 1
-    retry = to_rt.handle({
+    assert first_generic["error"]["code"] == "timeout"
+    retry_generic = to_rt.handle({
         "contract_version": 1,
         "op": "open",
         "argv": ["echo"],
-        "tab_title": "unique-timeout-title",
+        "tab_title": "generic-shell",
         "worktree_id": "timeout-wt-88dd",
-        "operation_key": "to-key-1",
+        "operation_key": "to-key-generic",
     })
-    assert retry["ok"] is True
-    assert retry["reconciled"] is True
-    assert retry["replayed"] is True
+    assert retry_generic["ok"] is False
+    assert retry_generic["error"]["code"] == "outcome-unknown"
     assert len(to_backend.opened) == 1
+
+    # Operation-key-correlated title adopts uniquely without spawning a duplicate
+    first_corr = to_rt.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["echo"],
+        "tab_title": "tab [to-key-corr]",
+        "worktree_id": "timeout-wt-99ee",
+        "operation_key": "to-key-corr",
+    })
+    assert first_corr["error"]["code"] == "timeout"
+    retry_corr = to_rt.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["echo"],
+        "tab_title": "tab [to-key-corr]",
+        "worktree_id": "timeout-wt-99ee",
+        "operation_key": "to-key-corr",
+    })
+    assert retry_corr["ok"] is True
+    assert retry_corr["reconciled"] is True
+    assert retry_corr["replayed"] is True
+    assert len(to_backend.opened) == 2
+
+    # 3b. Single deadline across baseline discovery and spawn refuses spawn when budget exhausted
+    import time
+
+    class _SlowDiscoveryBackend(_FakeTerminalBackend):
+        def list_panes(self, *, timeout_s: float | None = None) -> list[terminal_control.TerminalPane]:
+            time.sleep(0.25)
+            return super().list_panes(timeout_s=timeout_s)
+
+    slow_disc = _SlowDiscoveryBackend()
+    sd_rt = terminal_control.TerminalControlRuntime(backend=slow_disc)
+    sd_rt.activate()
+    exhausted = sd_rt.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["echo"],
+        "operation_key": "slow-disc-key",
+        "timeout_s": 0.25,
+    })
+    assert exhausted["ok"] is False
+    assert exhausted["error"]["code"] == "timeout"
+    assert len(slow_disc.opened) == 0
 
     # 4. --direct + --operation-key fails closed
     emitted: list[str] = []

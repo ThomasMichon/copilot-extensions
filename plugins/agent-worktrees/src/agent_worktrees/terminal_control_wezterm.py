@@ -140,7 +140,9 @@ class TerminalBackend(Protocol):
 
     def executable_path(self) -> str | None: ...
 
-    def list_panes(self) -> list[TerminalPane]: ...
+    def incarnation(self) -> str: ...
+
+    def list_panes(self, *, timeout_s: float | None = None) -> list[TerminalPane]: ...
 
     def open_pane(
         self,
@@ -228,6 +230,18 @@ class WezTermCliBackend:
 
     def is_available(self) -> bool:
         return self.executable_path() is not None
+
+    def incarnation(self) -> str:
+        """Identify the active WezTerm mux socket incarnation so restarts invalidate old pane IDs."""
+        sock_env = os.environ.get("WEZTERM_UNIX_SOCKET", "").strip()
+        if sock_env:
+            sock_path = Path(sock_env)
+            try:
+                st = sock_path.stat()
+                return f"wezterm:{sock_env}:{st.st_ino}:{st.st_ctime_ns}"
+            except OSError:
+                return f"wezterm:{sock_env}"
+        return f"wezterm:default:{self.executable_path() or 'missing'}"
 
     def _run_cli(
         self,
