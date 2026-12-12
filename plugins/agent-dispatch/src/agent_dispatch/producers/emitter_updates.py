@@ -81,10 +81,14 @@ def maybe_apply_update_steer(
         )
     if matched.get("status") not in _STEERABLE_STATUSES:
         return matched
-    if matched.get("awaiting_steer"):
+    if matched.get("awaiting_steer") or matched.get("hold_reason") is not None:
         return matched
     if not matches_emitter_scope(matched, fields):
         return matched
+    if matched.get("candidate_digest_unavailable"):
+        raise error_cls(
+            "existing task's legacy payload blob is unavailable; refusing emitter update_steer"
+        )
     current_digest = matched.get("candidate_digest")
     if not isinstance(current_digest, str) or not current_digest:
         raise error_cls(
@@ -107,12 +111,17 @@ def maybe_apply_update_steer(
         fields=update_steer["fields"],
         idempotency_key=str(update_steer["idempotency_key"]).strip(),
         candidate_digest=digest,
+        expected_candidate_digest=current_digest,
+        expected_repo=str(fields["repo"]),
+        expected_source=str(fields["source"]),
+        expected_origin_ref=str(fields["origin_ref"]),
+        expected_dedup_key=str(fields["dedup_key"]),
         sender=update_steer.get("sender") or f"emitter:{emitter_id}",
         message=update_steer.get("message"),
         prompt=fields.get("prompt"),
         payload_inline=fields.get("payload_inline"),
         payload_ref=fields.get("payload_ref"),
-        update_pre_claim_candidate=True,
+        update_candidate_fields=True,
     )
     if not isinstance(steered, dict):
         raise error_cls("emitter update_steer returned a non-object task response")

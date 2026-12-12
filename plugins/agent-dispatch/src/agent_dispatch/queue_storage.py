@@ -335,6 +335,7 @@ class QueueStorageMixin(StorageOwner):
         require_verification: bool = False,
         standing_parent_id: str | None = None,
         claim_as: str | None = None,
+        track_candidate_digest: bool = False,
         now: float | None = None,
         _with_outcome: bool = False,
     ) -> Task | CreationOutcome:
@@ -505,6 +506,13 @@ class QueueStorageMixin(StorageOwner):
                     )
         ts = self._now(now)
         task_id = self._new_task_id()
+        initial_digest = (
+            logical_candidate_digest(
+                payload_inline=payload_inline, payload_ref=payload_ref, prompt=prompt,
+            )
+            if track_candidate_digest
+            else None
+        )
         spill_content = (
             payload_inline if self._payload_needs_spill(payload_ref, payload_inline) else None
         )
@@ -868,10 +876,7 @@ class QueueStorageMixin(StorageOwner):
                             source, origin_ref, evaluator_ref, exclusive_key, dedup_key,
                             goal, done_criteria, 1 if require_verification else 0,
                             fence_json, request_hash, not_before, ts, ts,
-                            category, standing_parent_id, execution_mode,
-                            logical_candidate_digest(
-                                payload_inline=payload_inline, payload_ref=payload_ref, prompt=prompt,
-                            ),
+                            category, standing_parent_id, execution_mode, initial_digest,
                         ),
                     )
                     self._audit(

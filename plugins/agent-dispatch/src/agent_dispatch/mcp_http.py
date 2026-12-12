@@ -562,6 +562,7 @@ def build_coordinator_mcp(
                 from .queue_emitter_steer import resolve_task_candidate_digest
 
                 proposed = bool(fields.pop("proposed", False))
+                track_digest = bool(fields.get("track_candidate_digest", False))
                 outcome = (
                     queue.propose_outcome(title, **fields)
                     if proposed
@@ -570,11 +571,13 @@ def build_coordinator_mcp(
                 result = asdict(outcome.task)
                 if outcome.event_type is not None:
                     _emit(outcome.event_type, result)
-                return {
-                    **result,
-                    "create_disposition": outcome.disposition,
-                    "candidate_digest": resolve_task_candidate_digest(queue, outcome.task),
-                }
+                extra: dict[str, Any] = {"create_disposition": outcome.disposition}
+                if track_digest:
+                    digest, unavailable = resolve_task_candidate_digest(queue, outcome.task)
+                    extra["candidate_digest"] = digest
+                    if unavailable:
+                        extra["candidate_digest_unavailable"] = True
+                return {**result, **extra}
 
             def emitter_steer(
                 self,
@@ -583,12 +586,17 @@ def build_coordinator_mcp(
                 fields: dict[str, Any],
                 idempotency_key: str,
                 candidate_digest: str,
+                expected_candidate_digest: str,
+                expected_repo: str,
+                expected_source: str,
+                expected_origin_ref: str,
+                expected_dedup_key: str,
                 sender: str | None = None,
                 message: str | None = None,
                 prompt: str | None = None,
                 payload_inline: str | None = None,
                 payload_ref: str | None = None,
-                update_pre_claim_candidate: bool = False,
+                update_candidate_fields: bool = False,
             ) -> dict[str, Any]:
                 from .steering import steer_wake_message
 
@@ -598,12 +606,17 @@ def build_coordinator_mcp(
                     fields=fields,
                     idempotency_key=idempotency_key,
                     candidate_digest=candidate_digest,
+                    expected_candidate_digest=expected_candidate_digest,
+                    expected_repo=expected_repo,
+                    expected_source=expected_source,
+                    expected_origin_ref=expected_origin_ref,
+                    expected_dedup_key=expected_dedup_key,
                     sender=sender,
                     wake_message=normalized_msg,
                     prompt=prompt,
                     payload_inline=payload_inline,
                     payload_ref=payload_ref,
-                    update_pre_claim_candidate=update_pre_claim_candidate,
+                    update_candidate_fields=update_candidate_fields,
                 )
                 result = asdict(task)
                 _emit("task.steer", result)

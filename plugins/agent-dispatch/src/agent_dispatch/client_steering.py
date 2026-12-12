@@ -158,7 +158,6 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
         expected_revision: str | None = None,
         idempotency_key: str | None = None,
         expected_scope: dict[str, Any] | None = None,
-        reject_awaiting_steer: bool = False,
     ) -> dict[str, Any]:
         """Submit an answer and ask the coordinator to resume the task owner.
 
@@ -193,7 +192,6 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
             "card:" + steer_request_fingerprint(
                 fields=fields, sender=sender, wake_requested=wake, wake_message=message,
                 expected_status=expected_status, expected_revision=expected_revision,
-                reject_awaiting_steer=reject_awaiting_steer,
             ) if guarded else uuid.uuid4().hex
         )
         payload = {
@@ -204,8 +202,6 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
             "expected_status": expected_status,
             "idempotency_key": key,
         }
-        if reject_awaiting_steer:
-            payload["reject_awaiting_steer"] = True
         if guarded:
             payload["expected_revision"] = expected_revision
         path = f"/tasks/{task_id}/steer" + ("/guarded" if guarded else "")
@@ -231,7 +227,6 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
                             fields=fields, sender=sender, wake_requested=wake,
                             wake_message=message, expected_status=expected_status,
                             expected_revision=expected_revision,
-                            reject_awaiting_steer=reject_awaiting_steer,
                         )
                     ):
                         raise DispatchError(
@@ -262,25 +257,35 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
         fields: dict[str, Any],
         idempotency_key: str,
         candidate_digest: str,
+        expected_candidate_digest: str,
+        expected_repo: str,
+        expected_source: str,
+        expected_origin_ref: str,
+        expected_dedup_key: str,
         sender: str | None = None,
         message: str | None = None,
         prompt: str | None = None,
         payload_inline: str | None = None,
         payload_ref: str | None = None,
-        update_pre_claim_candidate: bool = False,
+        update_candidate_fields: bool = False,
     ) -> dict[str, Any]:
-        """Submit a guarded emitter candidate update via ``POST /tasks/{id}/steer/emitter``."""
+        """Submit a guarded, CAS-checked emitter update via ``POST /tasks/{id}/steer/emitter``."""
         payload: dict[str, Any] = {
             "fields": fields,
             "idempotency_key": idempotency_key,
             "candidate_digest": candidate_digest,
+            "expected_candidate_digest": expected_candidate_digest,
+            "expected_repo": expected_repo,
+            "expected_source": expected_source,
+            "expected_origin_ref": expected_origin_ref,
+            "expected_dedup_key": expected_dedup_key,
             "sender": sender,
             "wake": True,
             "message": message,
             "prompt": prompt,
             "payload_inline": payload_inline,
             "payload_ref": payload_ref,
-            "update_pre_claim_candidate": update_pre_claim_candidate,
+            "update_candidate_fields": update_candidate_fields,
         }
         path = f"/tasks/{task_id}/steer/emitter"
         attempts = default_idempotent_retries() + 1

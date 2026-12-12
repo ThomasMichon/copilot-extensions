@@ -88,6 +88,7 @@ class CreateBody(BaseModel):
     not_before: FiniteFloat = 0.0
     claim_as: str | None = None
     standing_parent_id: str | None = None
+    track_candidate_digest: bool = False
 
 
 class ProducerScopeHandoffBody(BaseModel):
@@ -227,7 +228,6 @@ class SteerBody(BaseModel):
     expected_status: str | None = None
     expected_revision: str | None = None
     idempotency_key: str | None = None
-    reject_awaiting_steer: bool = False
 
 
 class EmitterSteerBody(BaseModel):
@@ -236,13 +236,18 @@ class EmitterSteerBody(BaseModel):
     fields: dict[str, Any]
     idempotency_key: str = Field(min_length=1, strict=True)
     candidate_digest: str = Field(min_length=1, strict=True)
+    expected_candidate_digest: str = Field(min_length=1, strict=True)
+    expected_repo: str = Field(min_length=1, strict=True)
+    expected_source: str = Field(min_length=1, strict=True)
+    expected_origin_ref: str = Field(min_length=1, strict=True)
+    expected_dedup_key: str = Field(min_length=1, strict=True)
     sender: str | None = None
     wake: Literal[True] = True
     message: str | None = None
     prompt: str | None = None
     payload_inline: str | None = None
     payload_ref: str | None = None
-    update_pre_claim_candidate: bool = False
+    update_candidate_fields: bool = False
 
 
 class CardDraftBody(BaseModel):

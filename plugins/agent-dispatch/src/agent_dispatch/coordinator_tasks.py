@@ -271,7 +271,13 @@ def register_task_routes(
             emission_trace.record("dispatch.create_result", body.origin_ref, row=data, task_id=task["id"], outcome=outcome.disposition)
         if outcome.event_type is not None:
             _emit(outcome.event_type, task)
-        return {**task, "create_disposition": outcome.disposition, "candidate_digest": resolve_task_candidate_digest(queue, outcome.task)}
+        extra: dict[str, Any] = {"create_disposition": outcome.disposition}
+        if body.track_candidate_digest:
+            digest, unavailable = resolve_task_candidate_digest(queue, outcome.task)
+            extra["candidate_digest"] = digest
+            if unavailable:
+                extra["candidate_digest_unavailable"] = True
+        return {**task, **extra}
 
     @app.get("/tasks")
     def list_tasks(
@@ -817,7 +823,6 @@ def register_task_routes(
                     fields=body.fields, sender=body.sender, wake_requested=body.wake,
                     wake_message=message, expected_status=body.expected_status,
                     expected_revision=body.expected_revision,
-                    reject_awaiting_steer=body.reject_awaiting_steer,
                 ) if body.expected_revision is not None else uuid.uuid4().hex
             )
         except SteeringError as exc:
@@ -828,7 +833,6 @@ def register_task_routes(
                 fields=body.fields, sender=body.sender, wake_requested=body.wake,
                 wake_message=message, expected_status=body.expected_status,
                 expected_revision=body.expected_revision, idempotency_key=request_id,
-                reject_awaiting_steer=body.reject_awaiting_steer,
             ),
             "task.steer",
         )

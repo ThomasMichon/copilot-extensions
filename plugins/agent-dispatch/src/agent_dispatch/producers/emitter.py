@@ -271,7 +271,12 @@ def _author_tasks(
         emission_trace.record("emitter.candidate", spec["id"], row=fields)
         try:
             if grant is None:
-                matched = client.create(title, **fields)
+                create_fields = (
+                    {**fields, "track_candidate_digest": True}
+                    if update_steer is not None
+                    else fields
+                )
+                matched = client.create(title, **create_fields)
             else:
                 from .emitter_managed import create_or_observe
 

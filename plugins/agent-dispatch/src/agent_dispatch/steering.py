@@ -86,21 +86,24 @@ def logical_candidate_digest(
 def steer_request_fingerprint(
     *, fields: dict[str, Any], sender: str | None, wake_requested: bool,
     wake_message: str | None, expected_status: str | None, expected_revision: str | None,
-    reject_awaiting_steer: bool = False,
     candidate_digest: str | None = None,
-    pre_claim_candidate: dict[str, object] | None = None,
+    expected_candidate_digest: str | None = None,
+    emitter_scope: dict[str, object] | None = None,
+    candidate_fields: dict[str, object] | None = None,
 ) -> str:
     """Bind a retry key to the complete canonical request, not only its answer."""
     request: dict[str, object] = {
         "fields": fields, "sender": sender, "wake": wake_requested, "message": wake_message,
         "expected_status": expected_status, "expected_revision": expected_revision,
     }
-    if reject_awaiting_steer:
-        request["reject_awaiting_steer"] = True
     if candidate_digest is not None:
         request["candidate_digest"] = candidate_digest
-    if pre_claim_candidate is not None:
-        request["pre_claim_candidate"] = pre_claim_candidate
+    if expected_candidate_digest is not None:
+        request["expected_candidate_digest"] = expected_candidate_digest
+    if emitter_scope is not None:
+        request["emitter_scope"] = emitter_scope
+    if candidate_fields is not None:
+        request["candidate_fields"] = candidate_fields
     try:
         payload = json.dumps(
             request, sort_keys=True, separators=(",", ":"), allow_nan=False,
