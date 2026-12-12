@@ -3479,3 +3479,158 @@ def test_round19_local_flag_unparked_slot_terminal_closeout_rej_budget_held_clos
     assert sup5.run_cycle(now=30.0).resumed_tasks == [t5.id]
     s5.close()
 
+
+def test_round20_idle_nudges_lost_session_rejection_running_closeout_and_unparked_hold_rejection(
+    tmp_path: Path,
+) -> None:
+    """Round 19 Findings [1]-[4]: bounded idle nudges, rejection after submitted session loss, running closeout not force-parked, unparked rejection keeps slot under hold."""
+    repo = "forge.example/org/app"
+
+    # --- Finding [1]: Non-exempt idle worker receives bounded idle-confirm nudges, then reclaims ---
+    db1 = tmp_path / "r20-idle-nudge.db"
+    s1 = TaskStoreV2(db1)
+    b1 = _FakeBridge()
+    w1 = _FakeWorkspaces()
+    sup1 = SupervisorV2(
+        store=s1, bridge=b1, workspaces=w1, supervisor_id="lane:nudge",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+        auto_suspend_on_idle=False, max_attempts=2,
+    )
+    t1 = s1.create_task(repo=repo, prompt="finish", labels=["pr-review"], now=10.0).task
+    assert sup1.run_cycle(now=12.0).dispatched == [t1.id]
+    att1 = s1.active_attachment(t1.id)
+    assert att1 is not None
+    b1.sessions[att1.bridge_session_id] = "idle"
+    # Before 180s cooldown, no premature nudge.
+    assert sup1.run_cycle(now=100.0).delivered_steers == []
+    # 3 bounded nudges across 3 cooldown intervals, then 4th interval reclaims idle_unresponsive!
+    assert sup1.run_cycle(now=200.0).delivered_steers == [t1.id]
+    b1.sessions[att1.bridge_session_id] = "idle"
+    assert sup1.run_cycle(now=400.0).delivered_steers == [t1.id]
+    b1.sessions[att1.bridge_session_id] = "idle"
+    assert sup1.run_cycle(now=600.0).delivered_steers == [t1.id]
+    b1.sessions[att1.bridge_session_id] = "idle"
+    r_reclaim = sup1.run_cycle(now=800.0)
+    assert r_reclaim.timed_out_rounds == [t1.id]
+    rec1 = s1.get_task(t1.id)
+    assert rec1 is not None and rec1.status.value == "queued"
+    s1.close()
+
+    # --- Finding [2]: Evaluator rejection after submitted Bridge session loss dead-letters while preserving workspace ---
+    db2 = tmp_path / "r20-lost-sub-rej.db"
+    q2 = TaskQueue(db2)
+    s2 = TaskStoreV2(db2)
+    b2 = _FakeBridge()
+    w2 = _FakeWorkspaces()
+    sup2 = SupervisorV2(
+        store=s2, bridge=b2, workspaces=w2, supervisor_id="lane:lsr",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+    )
+    t2 = q2.create(
+        "Sub Lost", repo=repo, prompt="rev", labels=["pr-review"],
+        require_verification=True, evaluator_ref="eval-1", now=10.0,
+    )
+    assert isinstance(t2, Task)
+    assert sup2.run_cycle(now=12.0).dispatched == [t2.id]
+    att2 = s2.active_attachment(t2.id)
+    assert att2 is not None and att2.worktree_id is not None
+    sub2 = q2.complete(t2.id, "lane:lsr", result={"ok": True}, now=14.0)
+    # Bridge session vanishes before evaluator rejects!
+    b2.sessions.pop(att2.bridge_session_id, None)
+    sup2.run_cycle(now=16.0)
+    assert s2.active_attachment(t2.id) is None
+    # Evaluator rejects -> transitions cleanly to dead_letter without discarding retained workspace!
+    rej_out = q2.reject_submission(
+        t2.id,
+        reason="Missing tests",
+        expected_generation=sub2.generation,
+        expected_owner_session_id=sub2.owner_session_id,
+        expected_completed_by="lane:lsr",
+        expected_updated_at=sub2.updated_at,
+        now=20.0,
+    )
+    assert rej_out.task.status == "dead_letter"
+    assert att2.worktree_id not in w2.released
+    assert s2.list_workspace_cleanups(repo=repo) == []
+    s2.close()
+
+    # --- Finding [3]: Submitted closeout running across multiple polls is NOT force-parked until idle ---
+    db3 = tmp_path / "r20-run-closeout.db"
+    q3 = TaskQueue(db3)
+    s3 = TaskStoreV2(db3)
+    b3 = _FakeBridge()
+    w3 = _FakeWorkspaces()
+    sup3 = SupervisorV2(
+        store=s3, bridge=b3, workspaces=w3, supervisor_id="lane:rc",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+    )
+    t3 = q3.create(
+        "Run Closeout", repo=repo, prompt="rev", labels=["pr-review"],
+        require_verification=True, evaluator_ref="eval-1",
+        source="recipe", origin_ref="review-emitter", now=10.0,
+    )
+    assert isinstance(t3, Task)
+    assert sup3.run_cycle(now=12.0).dispatched == [t3.id]
+    att3 = s3.active_attachment(t3.id)
+    assert att3 is not None
+    q3.complete(t3.id, "lane:rc", result={"ok": True}, now=14.0)
+    snap3 = q3.relevance_snapshot(t3.id)
+    q3.reconcile_task_relevance(
+        t3.id,
+        request_id="rel-rc",
+        scope=RelevanceScope(repo=repo, source="recipe", origin_ref="review-emitter"),
+        expected_generation=snap3["generation"],
+        expected_revision=snap3["revision"],
+        verdict="obsolete",
+        reason="PR merged",
+        observation_ref="pr:3:merged",
+        reporter="review-emitter",
+        now=15.0,
+    )
+    # Deliver closeout; Bridge session stays running across multiple polls -> MUST NOT be parked!
+    assert sup3.run_cycle(now=16.0).delivered_steers == [t3.id]
+    b3.sessions[att3.bridge_session_id] = "running"
+    assert sup3.run_cycle(now=18.0).parked_sessions == []
+    assert sup3.run_cycle(now=20.0).parked_sessions == []
+    assert b3.sessions[att3.bridge_session_id] == "running"
+    # Once session finishes and becomes idle, parking succeeds cleanly.
+    b3.sessions[att3.bridge_session_id] = "idle"
+    assert sup3.run_cycle(now=22.0).parked_sessions == [t3.id]
+    s3.close()
+
+    # --- Finding [4]: Rejection before parking preserves parked_at=None so a hold cannot free the occupied slot ---
+    db4 = tmp_path / "r20-unparked-rej-hold.db"
+    q4 = TaskQueue(db4)
+    s4 = TaskStoreV2(db4)
+    b4 = _FakeBridge()
+    w4 = _FakeWorkspaces()
+    sup4 = SupervisorV2(
+        store=s4, bridge=b4, workspaces=w4, supervisor_id="lane:urh",
+        repo=repo, target="pr-reviewer", labels=["pr-review"], max_concurrent=1,
+    )
+    t4a = q4.create(
+        "Unparked A", repo=repo, prompt="a", labels=["pr-review"],
+        require_verification=True, evaluator_ref="eval-1", now=10.0,
+    )
+    t4b = q4.create("Queued B", repo=repo, prompt="b", labels=["pr-review"], now=11.0)
+    assert isinstance(t4a, Task) and isinstance(t4b, Task)
+    assert sup4.run_cycle(now=12.0).dispatched == [t4a.id]
+    sub4 = q4.complete(t4a.id, "lane:urh", result={"ok": True}, now=14.0)
+    # Reject BEFORE parking has run -> parked_at MUST stay None!
+    q4.reject_submission(
+        t4a.id,
+        reason="Need fix",
+        expected_generation=sub4.generation,
+        expected_owner_session_id=sub4.owner_session_id,
+        expected_completed_by="lane:urh",
+        expected_updated_at=sub4.updated_at,
+        now=15.0,
+    )
+    rec4a = s4.get_task(t4a.id)
+    assert rec4a is not None and rec4a.parked_at is None
+    # Hold t4a to delay delivery -> t4a STILL holds its slot so t4b CANNOT launch!
+    q4.set_hold(t4a.id, reason="pause", actor="operator", now=16.0)
+    assert s4.count_active_slots(owner="lane:urh", repo=repo, target="pr-reviewer", labels=["pr-review"]) == 1
+    assert sup4.run_cycle(now=18.0).dispatched == []
+    s4.close()
+

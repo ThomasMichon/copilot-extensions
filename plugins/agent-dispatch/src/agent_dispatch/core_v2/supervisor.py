@@ -134,6 +134,10 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
         self._steer_next_retry: dict[str, float] = {}
         self._steer_failures: dict[str, int] = {}
         self._uncertain_cleanup_misses: dict[str, int] = {}
+        self._idle_nudge_cooldown_seconds = 180.0
+        self._max_idle_nudges = 3
+        self._idle_nudge_last: dict[str, float] = {}
+        self._idle_nudge_counts: dict[tuple[str, int], int] = {}
 
     def _is_paused(self) -> bool:
         return bool(self._paused()) if callable(self._paused) else bool(self._paused)
@@ -679,6 +683,10 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                                         report.parked_sessions.append(task.id)
                         except (LeaseOwnershipError, TaskStoreError):
                             pass
+                    elif not self._auto_suspend_on_idle and bridge_state == "idle":
+                        self._maybe_nudge_idle_worker(
+                            task, att.id, att.bridge_session_id, status=status, ts=ts, report=report
+                        )
 
         # 2a/2b. Reconcile unattached obsolete submissions and timed-out/exhausted launches.
         self._reconcile_unattached_submitted_and_launches(ts=ts, report=report)

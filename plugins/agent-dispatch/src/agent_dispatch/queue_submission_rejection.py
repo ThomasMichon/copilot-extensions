@@ -57,11 +57,20 @@ class QueueSubmissionRejectionMixin:
                 if (
                     saved["reason"] != decision.reason
                     or saved["feedback"] != decision.feedback
-                    or task.status != to
                     or task.generation != expected_generation
-                    or task.owner_session_id != expected_owner_session_id
-                    or task.owner != expected_completed_by
                     or task.updated_at != prior["ts"]
+                    or not (
+                        (
+                            task.status == to
+                            and task.owner_session_id == expected_owner_session_id
+                            and task.owner == expected_completed_by
+                        )
+                        or (
+                            task.status == Status.DEAD_LETTER
+                            and task.owner is None
+                            and task.owner_session_id is None
+                        )
+                    )
                 ):
                     raise TaskError("rejected submission or recovery incarnation changed")
                 conn.execute("COMMIT")
@@ -84,6 +93,127 @@ class QueueSubmissionRejectionMixin:
                 is_core_v2_managed_task,
             )
             core_v2_managed = is_core_v2_managed_task(conn, task_id)
+            if core_v2_managed:
+                has_att_tbl = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_attachments' LIMIT 1"
+                    ).fetchone()
+                    is not None
+                )
+                if has_att_tbl:
+                    live_att = conn.execute(
+                        "SELECT 1 FROM task_attachments WHERE task_id = ? AND detached_at IS NULL LIMIT 1",
+                        (task_id,),
+                    ).fetchone()
+                    lost_att = (
+                        conn.execute(
+                            "SELECT worktree_id FROM task_attachments "
+                            "WHERE task_id = ? AND detach_reason = 'submitted_session_gone' "
+                            "ORDER BY id DESC LIMIT 1",
+                            (task_id,),
+                        ).fetchone()
+                        if live_att is None
+                        else None
+                    )
+                    if live_att is None and lost_att is not None:
+                        fields = {
+                            "verification_rejection": {
+                                "reason": decision.reason,
+                                "feedback": decision.feedback,
+                                "submission": {
+                                    "generation": task.generation,
+                                    "owner_session_id": task.owner_session_id,
+                                    "updated_at": task.updated_at,
+                                    "result": task.result,
+                                    "result_ref": task.result_ref,
+                                    "completed_by": task.completed_by,
+                                    "completed_at": task.completed_at,
+                                },
+                            }
+                        }
+                        conn.execute(
+                            "INSERT INTO task_steer (task_id, ts, fields, sender, idempotency_key)"
+                            " VALUES (?, ?, ?, 'evaluator', ?)",
+                            (task_id, ts, json.dumps(fields, separators=(",", ":")), key),
+                        )
+                        task_cols = {
+                            str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)")
+                        }
+                        retained_wt = (
+                            str(lost_att["worktree_id"])
+                            if lost_att["worktree_id"] is not None
+                            else None
+                        )
+                        if retained_wt is None and "pending_worktree_id" in task_cols:
+                            pw = conn.execute(
+                                "SELECT pending_worktree_id FROM tasks WHERE id = ?",
+                                (task_id,),
+                            ).fetchone()
+                            if pw is not None and pw["pending_worktree_id"]:
+                                retained_wt = str(pw["pending_worktree_id"])
+                        dl_sets = [
+                            "status = ?",
+                            "owner = NULL",
+                            "owner_session_id = NULL",
+                            "updated_at = ?",
+                            "lease_expires_at = NULL",
+                            "completed_at = NULL",
+                            "result = NULL",
+                            "result_ref = NULL",
+                            "completed_by = NULL",
+                            "awaiting_steer = 0",
+                            "card_draft = NULL",
+                            "resume_requested = 0",
+                            "monitor_kind = NULL",
+                            "monitor_not_before = NULL",
+                        ]
+                        # Clear pending_worktree_id BEFORE transitioning to dead_letter so the
+                        # terminal trigger preserves the retained workspace untouched.
+                        for col, expr in (
+                            ("lease_until", "NULL"),
+                            ("claimed_at", "NULL"),
+                            ("round_started_at", "NULL"),
+                            ("resume_started_at", "NULL"),
+                            ("parked_at", "NULL"),
+                            ("pickup_confirmed_at", "NULL"),
+                            ("not_before", "0.0"),
+                            ("pending_dedup_key", "NULL"),
+                            ("pending_worktree_id", "NULL"),
+                            ("pending_launch_attempted", "0"),
+                            ("pending_launch_prompt", "NULL"),
+                            ("pending_launch_copilot_args", "NULL"),
+                            ("pending_delivery_key", "NULL"),
+                            ("pending_delivery_prompt", "NULL"),
+                            ("pending_delivery_inbox_ids", "NULL"),
+                            ("pending_closeout_delivery_key", "NULL"),
+                            ("pending_closeout_delivery_prompt", "NULL"),
+                            ("pending_closeout_delivery_inbox_ids", "NULL"),
+                            ("execution_key", "NULL"),
+                        ):
+                            if col in task_cols:
+                                dl_sets.append(f"{col} = {expr}")
+                        conn.execute(
+                            f"UPDATE tasks SET {', '.join(dl_sets)} WHERE id = ?",  # noqa: S608
+                            (Status.DEAD_LETTER, ts, task_id),
+                        )
+                        note = (
+                            f"submission rejected after session loss (retained_worktree={retained_wt}): {decision.reason}"
+                            if retained_wt
+                            else f"submission rejected after session loss: {decision.reason}"
+                        )
+                        queue._audit(
+                            conn,
+                            task_id,
+                            ts=ts,
+                            from_status=task.status,
+                            to_status=Status.DEAD_LETTER,
+                            worker="evaluator",
+                            note=note,
+                        )
+                        dead = queue._fetch(conn, task_id)
+                        assert dead is not None
+                        conn.execute("COMMIT")
+                        return CompletionOutcome(dead, None)
             if not core_v2_managed:
                 retiring = conn.execute(
                     "SELECT state, release_requested, conclusion_state FROM spawn_reservations"
@@ -185,9 +315,6 @@ class QueueSubmissionRejectionMixin:
                 if "lease_until" in task_cols:
                     v2_updates.append("lease_until = ?")
                     v2_params.append(ts + queue.lease_seconds)
-                if "parked_at" in task_cols:
-                    v2_updates.append("parked_at = COALESCE(parked_at, ?)")
-                    v2_params.append(ts)
                 if "round_started_at" in task_cols:
                     v2_updates.append("round_started_at = ?")
                     v2_params.append(ts)

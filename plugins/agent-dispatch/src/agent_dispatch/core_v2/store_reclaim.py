@@ -323,17 +323,17 @@ class _StoreReclaimMixin:
                     "WHERE id = ? AND detached_at IS NULL",
                     (ts, detach_reason, expected_attachment_id),
                 )
+                # Preserve tasks.updated_at and tasks.owner_session_id so an evaluator's
+                # exact-submission confirm/reject optimistic lock stays valid and rejection
+                # can transition cleanly to dead_letter while keeping the retained workspace.
                 store._conn.execute(
                     "UPDATE tasks SET parked_at = COALESCE(parked_at, ?), "
                     "pending_worktree_id = COALESCE(pending_worktree_id, ?), "
                     "pending_closeout_delivery_key = NULL, "
                     "pending_closeout_delivery_prompt = NULL, "
-                    "pending_closeout_delivery_inbox_ids = NULL, "
-                    "updated_at = ? WHERE id = ? AND status = 'submitted'",
-                    (ts, retained_wt, ts, task_id),
-                )
-                store._sync_legacy_task_fields_locked(
-                    task_id, owner_session_id=None, lease_expires_at=None
+                    "pending_closeout_delivery_inbox_ids = NULL "
+                    "WHERE id = ? AND status = 'submitted'",
+                    (ts, retained_wt, task_id),
                 )
                 store._conn.execute("COMMIT")
                 return True

@@ -7,14 +7,13 @@ from typing import TYPE_CHECKING, cast
 
 from .models import BridgeDeliveryTerminalError, BridgeSessionNotFoundError
 from .store import LeaseOwnershipError, TaskRecordV2, TaskStatusV2
-from .supervisor_types import CycleReport, format_inbox_prompt, park_dedup_key_for
+from .supervisor_types import BridgeSessionStatus, CycleReport, format_inbox_prompt, park_dedup_key_for
 
 if TYPE_CHECKING:
     from .supervisor import SupervisorV2
 
 log = logging.getLogger("agent-dispatch.core-v2.supervisor")
 
-_LIVE_SESSION_STATES = frozenset({"created", "starting", "idle", "running", "disconnected"})
 _TERMINAL_BRIDGE_STATES = frozenset({"ended", "failed"})
 
 
@@ -94,7 +93,7 @@ class _SupervisorSubmittedMixin:
             if task.parked_at is None:
                 sup._store.mark_submitted_parked(task.id, expected_attempt=task.attempt, now=ts)
             return
-        if state in _LIVE_SESSION_STATES and task.parked_at is None:
+        if state == "idle" and task.parked_at is None:
             queue_state = sup._has_pending_receiver_work(bridge_session_id, status)
             # Recheck current DB state AFTER both Bridge probes so a concurrent
             # evaluator rejection/resume or closeout is never force-parked.
@@ -416,3 +415,93 @@ class _SupervisorSubmittedMixin:
                 )
                 if reclaimed:
                     report.timed_out_rounds.append(pending_task.id)
+
+    def _maybe_nudge_idle_worker(
+        self,
+        task: TaskRecordV2,
+        att_id: int,
+        bridge_session_id: str,
+        *,
+        status: BridgeSessionStatus,
+        ts: float,
+        report: CycleReport,
+    ) -> None:
+        """Apply bounded idle-confirm nudges to non-exempt unfinished workers before reclaiming."""
+        sup = cast("SupervisorV2", self)
+        if task.hold_reason is not None or sup._is_paused():
+            return
+        if not callable(getattr(sup._bridge, "submit_prompt", None)):
+            return
+        anchor = max(task.round_started_at or 0.0, sup._idle_nudge_last.get(task.id, 0.0))
+        if (ts - anchor) < sup._idle_nudge_cooldown_seconds:
+            return
+        if sup._has_pending_receiver_work(bridge_session_id, status) is not False:
+            return
+        if not sup._governance_ready("pre-mutation:idle-nudge"):
+            return
+        key = (task.id, task.attempt)
+        sent = sup._idle_nudge_counts.get(key, 0)
+        if sent >= sup._max_idle_nudges:
+            reclaimed = sup._store.reclaim_timed_out_round(
+                task.id,
+                supervisor_id=sup._supervisor_id,
+                expected_attachment_id=att_id,
+                expected_bridge_session_id=bridge_session_id,
+                expected_attempt=task.attempt,
+                expected_owner=task.owner,
+                reason="idle_unresponsive",
+                max_attempts=sup._max_attempts,
+                now=ts,
+            )
+            if reclaimed:
+                sup._idle_nudge_counts.pop(key, None)
+                sup._idle_nudge_last.pop(task.id, None)
+                report.timed_out_rounds.append(task.id)
+            return
+        from ..idle_confirm import idle_confirm_message
+
+        nudge_num = sent + 1
+        nudge_key = f"dispatch-idle-nudge:{task.id}:{task.attempt}:{nudge_num}"
+        nudge_text = sup._apply_cli_authority_flag(
+            idle_confirm_message({"id": task.id, "owner": task.owner, "title": task.title})
+        )
+        try:
+            sup._require_idempotent_delivery_support()
+            sup._require_resume_support(status.state)
+            effective_sid = sup._ensure_live_transport_for_delivery(
+                bridge_session_id, status.state.lower()
+            )
+            sup._submit_idempotent_prompt(
+                effective_sid, nudge_text, delivery_key=nudge_key, caller_id=nudge_key
+            )
+            sup._idle_nudge_counts[key] = nudge_num
+            sup._idle_nudge_last[task.id] = ts
+            report.delivered_steers.append(task.id)
+        except BridgeSessionNotFoundError:
+            if sup._store.reconcile_lost_attachment(
+                task.id,
+                supervisor_id=sup._supervisor_id,
+                expected_attachment_id=att_id,
+                expected_bridge_session_id=bridge_session_id,
+                expected_attempt=task.attempt,
+                expected_owner=task.owner,
+                detach_reason="session_gone",
+                note="bridge_session_gone",
+                now=ts,
+            ):
+                report.requeued_lost_sessions.append(task.id)
+        except BridgeDeliveryTerminalError as exc:
+            report.errors.append(f"idle_nudge_terminal:{task.id}:{exc}")
+            sup._store.reclaim_timed_out_round(
+                task.id,
+                supervisor_id=sup._supervisor_id,
+                expected_attachment_id=att_id,
+                expected_bridge_session_id=bridge_session_id,
+                expected_attempt=task.attempt,
+                expected_owner=task.owner,
+                reason="delivery_terminal_undelivered",
+                max_attempts=sup._max_attempts,
+                now=ts,
+            )
+        except Exception as exc:
+            report.errors.append(f"idle_nudge:{task.id}:{exc}")
