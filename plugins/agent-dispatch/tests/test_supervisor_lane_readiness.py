@@ -733,8 +733,9 @@ def test_downlevel_master_status_is_not_claimed_as_new_readiness(
         lock.release()
 
 
+@pytest.mark.parametrize("stale_lock", [False, True])
 def test_master_observation_does_not_refuse_a_starting_native_owner(
-    native: Any, monkeypatch: pytest.MonkeyPatch,
+    native: Any, monkeypatch: pytest.MonkeyPatch, stale_lock: bool,
 ) -> None:
     lane, root, profile, _, _, _, _ = native
     from agent_dispatch import config, single_instance, supervisor_registration
@@ -743,6 +744,12 @@ def test_master_observation_does_not_refuse_a_starting_native_owner(
     lock = single_instance.SingleInstance(single_instance.lock_path_for(
         config.run_dir(), "supervisor:fixture:default",
     ))
+    owner = lock.lock_path.with_suffix(".lock.owner")
+    if stale_lock:
+        # A dead pre-reboot holder left both files behind, unlocked.
+        lock.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock.lock_path.write_bytes(b"999999")
+        owner.write_text("999999", encoding="ascii")
     refusals = []
     original_sync = os.fsync
 
@@ -759,7 +766,45 @@ def test_master_observation_does_not_refuse_a_starting_native_owner(
         hashlib.sha256(profile.read_bytes()).hexdigest(),
     ) is None
     assert not any(refusals), "the readiness observer refused the real singleton acquisition"
-    assert not lock.lock_path.exists(), "an absent owner requires no singleton mutation"
+    if stale_lock:
+        assert lock.lock_path.read_bytes() == b"999999", "the observer rewrote the stale lock"
+        assert owner.read_text(encoding="ascii") == "999999"
+    else:
+        assert not lock.lock_path.exists(), "an absent owner requires no singleton mutation"
+
+
+def test_lane_startup_waits_out_a_momentary_lock_holder(native: Any) -> None:
+    import threading
+    from agent_dispatch.single_instance import SingleInstance
+
+    lane, root, profile, argv, guard, _, _ = native
+    status = lane.LaneStatus(root, profile, argv, guard)
+    holder = SingleInstance(status.lock.lock_path)
+    assert holder.acquire()
+    timer = threading.Timer(0.15, holder.release)
+    timer.start()
+    try:
+        with status:
+            assert status.lock.acquisition is not None
+    finally:
+        timer.join()
+
+
+def test_lane_startup_is_superseded_by_a_persistent_holder(
+    native: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch.single_instance import SingleInstance
+
+    lane, root, profile, argv, guard, _, _ = native
+    monkeypatch.setattr(lane, "_STARTUP_LOCK_WAIT_SECONDS", 0.1)
+    status = lane.LaneStatus(root, profile, argv, guard)
+    holder = SingleInstance(status.lock.lock_path)
+    assert holder.acquire()
+    try:
+        with pytest.raises(lane.LaneSuperseded):
+            status.__enter__()
+    finally:
+        holder.release()
 
 
 def test_master_observation_reports_pending_and_failed_serve_cycles(

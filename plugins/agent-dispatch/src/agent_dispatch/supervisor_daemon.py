@@ -101,6 +101,8 @@ from .supervisor_registration import (  # noqa: F401 -- re-exported below
 
 log = logging.getLogger("agent-dispatch.supervisor-daemon")
 _GOVERNANCE_BACKOFF_SECONDS = 10.0
+_STARTUP_LOCK_WAIT_SECONDS = 1.0
+_STARTUP_LOCK_POLL_SECONDS = 0.02
 #: Bounded grace window for shutdown() to wait out an in-flight managed-runtime
 #: task (materialize()/cleanup()) before a self-update hands off to its
 #: successor. Best-effort only; never a correctness guarantee.
@@ -2003,13 +2005,19 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                 self, source_admission, once=once, single_instance=single_instance,
             ):
                 return 3
-        if source_admission is None and single_instance and not self.acquire_singleton():
-            daemon_audit(self, "selection", "singleton-held-by-peer", outcome="skipped")
-            log.info(
-                "another supervisor daemon already holds %s; standing down",
-                supervisor_lease_scope(self.machine, self.env),
-            )
-            return 3
+        if source_admission is None and single_instance:
+            # A readiness probe may hold the OS lock for a moment; only a peer
+            # that holds it for the whole startup window wins the election.
+            deadline = time.monotonic() + _STARTUP_LOCK_WAIT_SECONDS
+            while not self.acquire_singleton():
+                if time.monotonic() >= deadline:
+                    daemon_audit(self, "selection", "singleton-held-by-peer", outcome="skipped")
+                    log.info(
+                        "another supervisor daemon already holds %s; standing down",
+                        supervisor_lease_scope(self.machine, self.env),
+                    )
+                    return 3
+                time.sleep(_STARTUP_LOCK_POLL_SECONDS)
         daemon_audit(self, "start", "singleton-acquired" if single_instance else "unguarded-run", outcome="ok")
         try:
             while True:

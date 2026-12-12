@@ -1,0 +1,9 @@
+{
+  "comment": "Fix post-reboot supervisor startup race from lock probes on stale lock files",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

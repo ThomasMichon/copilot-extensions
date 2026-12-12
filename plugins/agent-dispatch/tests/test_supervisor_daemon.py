@@ -1143,13 +1143,104 @@ def test_reconcile_keeps_declared_evaluator_desired_but_never_launches_it(monkey
 # -- serve / single-instance -------------------------------------------------
 
 
-def test_serve_stands_down_when_scope_already_held():
+def test_serve_stands_down_when_scope_already_held(monkeypatch, caplog):
+    from agent_dispatch import supervisor_daemon
+
+    monkeypatch.setattr(supervisor_daemon, "_STARTUP_LOCK_WAIT_SECONDS", 0.05)
     client = FakeClient([_reg("a")])
     launcher = FakeLauncher()
     d = _daemon(client, launcher, lock=FakeLock(granted=False))
-    rc = d.serve(once=True)
+    with caplog.at_level("INFO", logger="agent-dispatch.supervisor-daemon"):
+        rc = d.serve(once=True)
     assert rc == 3
+    assert "standing down" in caplog.text
     assert launcher.launched == []  # never ran
+
+
+def test_serve_waits_out_a_momentary_lock_holder(tmp_path):
+    from agent_dispatch.single_instance import SingleInstance
+
+    lock_path = tmp_path / "supervisor.lock"
+    holder = SingleInstance(lock_path)
+    assert holder.acquire()
+    timer = threading.Timer(0.15, holder.release)
+    timer.start()
+    lock = SingleInstance(lock_path)
+    try:
+        assert _daemon(FakeClient([]), FakeLauncher(), lock=lock).serve(once=True) == 0
+    finally:
+        timer.join()
+        lock.release()
+
+
+def _serve_in_child(lock_path):
+    """Run a real ``SupervisorDaemon.serve(once=True)`` in a child process."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    child = (
+        "import sys\n"
+        "from agent_dispatch.single_instance import SingleInstance\n"
+        "from tests.test_supervisor_daemon import FakeClient, FakeLauncher, _daemon\n"
+        f"lock = SingleInstance({str(lock_path)!r})\n"
+        "sys.exit(_daemon(FakeClient([]), FakeLauncher(), lock=lock).serve(once=True))\n"
+    )
+    return subprocess.run(
+        [sys.executable, "-c", child],
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)},
+        capture_output=True, text=True, timeout=60,
+    )
+
+
+def test_stale_lock_probe_never_blocks_a_real_daemon_start(tmp_path):
+    # Functional: a post-reboot stale lock plus a tight readiness probe loop in
+    # this process must not stop a real daemon process from taking the lock.
+    import os
+
+    from agent_dispatch.single_instance import is_locked
+
+    lock_path = tmp_path / "supervisor.lock"
+    lock_path.write_bytes(b"999999")
+    lock_path.with_suffix(".lock.owner").write_text("999999", encoding="ascii")
+    stop = threading.Event()
+
+    def probe() -> None:
+        while not stop.is_set():
+            is_locked(lock_path)
+
+    prober = threading.Thread(target=probe, daemon=True)
+    prober.start()
+    try:
+        result = _serve_in_child(lock_path)
+    finally:
+        stop.set()
+        prober.join()
+    assert result.returncode == 0, result.stderr
+    recorded = lock_path.read_bytes()
+    assert recorded not in (b"999999", str(os.getpid()).encode("ascii"))
+
+
+def test_live_lock_holder_stands_down_a_real_daemon_start(tmp_path):
+    # Functional: a live peer holding the real lock past the startup window
+    # must still make a real second daemon stand down, leaving ownership intact.
+    import os
+
+    from agent_dispatch.single_instance import SingleInstance, read_holder_pid
+
+    lock_path = tmp_path / "supervisor.lock"
+    holder = SingleInstance(lock_path)
+    assert holder.acquire()
+    acquisition = holder.acquisition
+    try:
+        result = _serve_in_child(lock_path)
+        assert result.returncode == 3, result.stderr
+        assert holder.acquisition == acquisition
+        assert read_holder_pid(lock_path) == os.getpid()
+    finally:
+        holder.release()
 
 
 def test_serve_runs_once_and_winds_down():
