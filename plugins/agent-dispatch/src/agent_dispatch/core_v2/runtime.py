@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from .bridge_adapter import HttpKeyedBridgeClient
 from .models import TaskRecordV2
@@ -43,10 +44,12 @@ def create_supervisor_v2(
     supervisor_id: str,
     repo: str | None = None,
     target: str | None = None,
+    machine: str | None = None,
     labels: Sequence[str] | None = None,
     max_concurrent: int = 4,
     lease_seconds: float = 900.0,
     paused: bool | Callable[[], bool] = False,
+    task_admission_check: Callable[[Any], bool] | None = None,
     auto_suspend_on_idle: bool = False,
     idle_suspend_grace_seconds: float = 10.0,
     pickup_timeout_seconds: float | None = None,
@@ -85,10 +88,12 @@ def create_supervisor_v2(
         supervisor_id=supervisor_id,
         repo=repo,
         target=target,
+        machine=machine,
         labels=labels,
         max_concurrent=max_concurrent,
         lease_seconds=lease_seconds,
         paused=paused,
+        task_admission_check=task_admission_check,
         auto_suspend_on_idle=auto_suspend_on_idle,
         idle_suspend_grace_seconds=idle_suspend_grace_seconds,
         pickup_timeout_seconds=pickup_timeout_seconds,

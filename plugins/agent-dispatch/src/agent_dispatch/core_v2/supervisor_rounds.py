@@ -426,3 +426,102 @@ class _SupervisorRoundsMixin:
                 now=ts,
             )
             return False, bool(yielded and delivery_attempted)
+
+    def _deliver_submitted_closeout_inbox(
+        self,
+        task: TaskRecordV2,
+        att_id: int,
+        bridge_session_id: str,
+        *,
+        ts: float,
+        report: CycleReport,
+    ) -> None:
+        """Deliver pending ``kind='closeout'`` inbox entries to a retained submitting session."""
+        sup = cast("SupervisorV2", self)
+        submit_fn = getattr(sup._bridge, "submit_prompt", None)
+        if not callable(submit_fn):
+            return
+        has_persisted_closeout = (
+            task.pending_delivery_key is not None
+            and task.pending_delivery_key.startswith("dispatch-closeout:")
+            and task.pending_delivery_prompt is not None
+        )
+        pending_closeout = [
+            entry
+            for entry in sup._store.peek_unconsumed_inbox(task.id)
+            if entry.kind == "closeout"
+        ]
+        if not has_persisted_closeout and not pending_closeout:
+            return
+        if has_persisted_closeout:
+            assert task.pending_delivery_key is not None
+            assert task.pending_delivery_prompt is not None
+            closeout_key = task.pending_delivery_key
+            closeout_text = task.pending_delivery_prompt
+            closeout_ids = task.pending_delivery_inbox_ids
+        else:
+            closeout_text = format_inbox_prompt(pending_closeout, "")
+            closeout_ids = tuple(entry.id for entry in pending_closeout)
+            closeout_key = f"dispatch-closeout:{task.id}:{closeout_ids[0]}-{closeout_ids[-1]}"
+        if not closeout_key or not closeout_text:
+            return
+        if ts < sup._steer_next_retry.get(closeout_key, 0.0):
+            return
+        eff_key = closeout_key
+        try:
+            status = sup._bridge.get_session_status(bridge_session_id)
+            if status is None or status.state.lower() in _TERMINAL_BRIDGE_STATES:
+                return
+            self._require_idempotent_delivery_support()
+            self._require_resume_support(status.state)
+            persisted = sup._store.record_pending_delivery(
+                task.id,
+                sup._supervisor_id,
+                expected_attempt=task.attempt,
+                delivery_key=closeout_key,
+                delivery_prompt=closeout_text,
+                inbox_ids=closeout_ids,
+                mark_launch_attempted=False,
+                expected_attachment_id=att_id,
+                allow_submitted_closeout=True,
+                now=ts,
+            )
+            eff_key = persisted.pending_delivery_key or closeout_key
+            eff_text = persisted.pending_delivery_prompt or closeout_text
+            effective_sid = self._ensure_live_transport_for_delivery(
+                bridge_session_id, status.state
+            )
+            returned_sid = self._submit_idempotent_prompt(
+                effective_sid,
+                eff_text,
+                delivery_key=eff_key,
+                caller_id=eff_key,
+            )
+            sup._store.complete_pending_delivery(
+                task.id,
+                sup._supervisor_id,
+                expected_attempt=task.attempt,
+                expected_delivery_key=eff_key,
+                expected_attachment_id=att_id,
+                next_bridge_session_id=returned_sid or effective_sid,
+                allow_submitted_closeout=True,
+                now=ts,
+            )
+            sup._steer_failures.pop(eff_key, None)
+            sup._steer_next_retry.pop(eff_key, None)
+            report.delivered_steers.append(task.id)
+        except LeaseOwnershipError:
+            return
+        except Exception as exc:
+            fails = sup._steer_failures.get(eff_key, 0) + 1
+            sup._steer_failures[eff_key] = fails
+            backoff = min(300.0, sup._steer_retry_base_seconds * (2 ** min(fails - 1, 5)))
+            sup._steer_next_retry[eff_key] = ts + backoff
+            log.warning(
+                "Submitted closeout delivery failed for %s (attempt %d, backoff %.1fs): %s",
+                task.id,
+                fails,
+                backoff,
+                exc,
+            )
+            report.errors.append(f"closeout:{task.id}:{exc}")

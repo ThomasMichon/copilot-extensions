@@ -66,10 +66,12 @@ class SupervisorV2(_SupervisorRoundsMixin):
         workspaces: WorkspaceAuthority | None = None,
         repo: str | None = None,
         target: str | None = None,
+        machine: str | None = None,
         labels: Sequence[str] | None = None,
         max_concurrent: int = 4,
         lease_seconds: float = 900.0,
         paused: bool | Callable[[], bool] = False,
+        task_admission_check: Callable[[Any], bool] | None = None,
         auto_suspend_on_idle: bool = False,
         idle_suspend_grace_seconds: float = 10.0,
         pickup_timeout_seconds: float | None = None,
@@ -89,11 +91,13 @@ class SupervisorV2(_SupervisorRoundsMixin):
         self._workspaces = workspaces
         self._repo = repo
         self._target = target
+        self._machine = machine
         norm_labels = normalize_labels(labels)
         self._labels: tuple[str, ...] | None = norm_labels or None
         self._max_concurrent = max_concurrent
         self._lease_seconds = lease_seconds
         self._paused = paused
+        self._task_admission_check = task_admission_check
         self._auto_suspend_on_idle = bool(auto_suspend_on_idle)
         self._idle_suspend_grace_seconds = max(0.0, float(idle_suspend_grace_seconds))
         self._pickup_timeout_seconds = (
@@ -117,11 +121,17 @@ class SupervisorV2(_SupervisorRoundsMixin):
     def _is_paused(self) -> bool:
         return bool(self._paused()) if callable(self._paused) else bool(self._paused)
 
+    def _can_admit_task(self, task: TaskRecordV2) -> bool:
+        if self._task_admission_check is None:
+            return True
+        return bool(self._task_admission_check(task))
+
     def _active_held_count(self) -> int:
         return self._store.count_active_slots(
             owner=self._supervisor_id,
             repo=self._repo,
             target=self._target,
+            machine=self._machine,
             labels=self._labels,
         )
 
@@ -233,7 +243,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
         # 2. Reconcile active attachments in scope BEFORE expiring leases so a still-live
         # bridge session surviving a supervisor pause is adopted rather than duplicated.
         for att in self._store.list_active_attachments(
-            repo=self._repo, target=self._target, labels=self._labels
+            repo=self._repo, target=self._target, machine=self._machine, labels=self._labels
         ):
             task = self._store.get_task(att.task_id)
             if task is None:
@@ -257,7 +267,11 @@ class SupervisorV2(_SupervisorRoundsMixin):
                 )
                 if awaiting_verification:
                     # Retain session, workspace, and attachment until verification resolves
-                    # (a rejection resumes the exact submitting conversation).
+                    # (a rejection resumes the exact submitting conversation), while still
+                    # delivering closeout-only notices if the task becomes obsolete.
+                    self._deliver_submitted_closeout_inbox(
+                        task, att.id, att.bridge_session_id, ts=ts, report=report
+                    )
                     continue
                 try:
                     self._bridge.stop_session(
@@ -376,7 +390,8 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     except LeaseOwnershipError:
                         continue
                     if callable(getattr(self._bridge, "submit_prompt", None)) and (
-                        not self._is_paused() or adopted.pending_launch_attempted
+                        adopted.pending_launch_attempted
+                        or (not self._is_paused() and self._can_admit_task(adopted))
                     ):
                         self._resume_claimed_attachment(
                             adopted,
@@ -504,10 +519,12 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     pending_inbox = self._store.peek_unconsumed_inbox(task.id)
                     if task.pending_delivery_key is not None or pending_inbox:
                         paused_now = self._is_paused()
-                        # While paused (KillSwitch), never admit fresh steers or issue
-                        # pool-initiated session resumes; still allow settling an already-
-                        # admitted delivery key on a live non-idle/non-stopped child.
-                        can_deliver = not paused_now or (
+                        has_closeout = any(entry.kind == "closeout" for entry in pending_inbox)
+                        admitted_now = not paused_now and self._can_admit_task(task)
+                        # While paused/held, never admit fresh steers or issue
+                        # pool-initiated session resumes; still allow closeout notices and
+                        # settling an already-admitted delivery key on a live child.
+                        can_deliver = admitted_now or has_closeout or (
                             task.pending_delivery_key is not None
                             and bridge_state not in {"stopped", "disconnected", "idle"}
                         )
@@ -652,6 +669,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
         for pending_task in self._store.list_pending_unattached_launches(
             repo=self._repo,
             target=self._target,
+            machine=self._machine,
             labels=self._labels,
             supervisor_id=self._supervisor_id,
             now=ts,
@@ -678,8 +696,10 @@ class SupervisorV2(_SupervisorRoundsMixin):
             self._store.release_expired_leases(
                 repo=self._repo,
                 target=self._target,
+                machine=self._machine,
                 labels=self._labels,
                 exclude_attached=True,
+                only_v2_managed=True,
                 now=ts,
             )
         )
@@ -700,10 +720,12 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     self._supervisor_id,
                     repo=self._repo,
                     target=self._target,
+                    machine=self._machine,
                     labels=self._labels,
                     lease_seconds=self._lease_seconds,
                     pending_only=True,
                     exclude_pending_cleanups=True,
+                    task_filter=self._task_admission_check,
                     now=ts,
                 )
                 if claimed is None:
@@ -717,9 +739,11 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     self._supervisor_id,
                     repo=self._repo,
                     target=self._target,
+                    machine=self._machine,
                     labels=self._labels,
                     lease_seconds=self._lease_seconds,
                     exclude_pending_cleanups=True,
+                    task_filter=self._task_admission_check,
                     now=ts,
                 )
                 if claimed is None:

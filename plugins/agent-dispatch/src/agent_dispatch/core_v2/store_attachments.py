@@ -5,8 +5,9 @@ from __future__ import annotations
 import sqlite3
 import time
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 
+from .admission import no_active_legacy_reservation_sql, row_machine_matches
 from .models import (
     HELD_STATUSES,
     AttachmentV2,
@@ -118,6 +119,7 @@ class _StoreAttachmentsMixin:
         owner: str,
         repo: str | None = None,
         target: str | None = None,
+        machine: str | None = None,
         labels: Sequence[str] | None = None,
     ) -> int:
         """Exact SQL count of held tasks, unresolved queued launches, and pending session teardowns."""
@@ -127,9 +129,12 @@ class _StoreAttachmentsMixin:
             labels, table_alias="t", require_task_row=True
         )
         with store._lock:
-            row = store._conn.execute(
-                "SELECT COUNT(*) AS cnt FROM tasks "
-                "WHERE (? IS NULL OR repo = ?) "
+            legacy_res_sql = no_active_legacy_reservation_sql(store._conn, "tasks")
+            task_rows = store._conn.execute(
+                "SELECT target_machine FROM tasks "
+                "WHERE core_v2_managed = 1 "
+                f"{legacy_res_sql}"
+                "AND (? IS NULL OR repo = ?) "
                 "AND (? IS NULL OR target IS NULL OR target = ?) "
                 "AND ("
                 "  (status IN ('claimed', 'started') AND owner = ?) "
@@ -142,10 +147,12 @@ class _StoreAttachmentsMixin:
                 ")"
                 f"{label_sql}",
                 (repo, repo, target, target, owner, *label_params),
-            ).fetchone()
-            task_slots = int(row["cnt"]) if row is not None else 0
-            cleanup_row = store._conn.execute(
-                "SELECT COUNT(*) AS cnt FROM v2_session_cleanups sc "
+            ).fetchall()
+            task_slots = sum(
+                1 for r in task_rows if row_machine_matches(r["target_machine"], machine)
+            )
+            cleanup_rows = store._conn.execute(
+                "SELECT t.target_machine AS target_machine FROM v2_session_cleanups sc "
                 "LEFT JOIN tasks t ON t.id = sc.task_id "
                 "WHERE sc.blocks_claim = 1 "
                 "AND (? IS NULL OR COALESCE(sc.repo, t.repo) = ?) "
@@ -153,20 +160,24 @@ class _StoreAttachmentsMixin:
                 "     OR COALESCE(sc.target, t.target) = ?) "
                 "AND ("
                 "  t.id IS NULL OR NOT ("
-                "    (t.status IN ('claimed', 'started') AND t.owner = ?) "
-                "    OR (t.status = 'queued' AND t.pending_dedup_key IS NOT NULL "
-                "        AND t.pending_launch_attempted = 1) "
-                "    OR (t.status IN ('suspended', 'queued') AND t.parked_at IS NULL "
-                "        AND EXISTS ("
-                "          SELECT 1 FROM task_attachments a "
-                "          WHERE a.task_id = t.id AND a.detached_at IS NULL"
-                "        ))"
+                "    t.core_v2_managed = 1 AND ("
+                "      (t.status IN ('claimed', 'started') AND t.owner = ?) "
+                "      OR (t.status = 'queued' AND t.pending_dedup_key IS NOT NULL "
+                "          AND t.pending_launch_attempted = 1) "
+                "      OR (t.status IN ('suspended', 'queued') AND t.parked_at IS NULL "
+                "          AND EXISTS ("
+                "            SELECT 1 FROM task_attachments a "
+                "            WHERE a.task_id = t.id AND a.detached_at IS NULL"
+                "          ))"
+                "    )"
                 "  )"
                 ")"
                 f"{cleanup_label_sql}",
                 (repo, repo, target, target, owner, *cleanup_label_params),
-            ).fetchone()
-            cleanup_slots = int(cleanup_row["cnt"]) if cleanup_row is not None else 0
+            ).fetchall()
+            cleanup_slots = sum(
+                1 for r in cleanup_rows if row_machine_matches(r["target_machine"], machine)
+            )
             return task_slots + cleanup_slots
 
     def yield_claimed_attempt(
@@ -422,6 +433,9 @@ class _StoreAttachmentsMixin:
                     detach_reason=detach_reason,
                     ts=ts,
                 )
+                store._conn.execute(
+                    "UPDATE tasks SET core_v2_managed = 1 WHERE id = ?", (task_id,)
+                )
                 store._conn.execute("COMMIT")
                 return att
             except BaseException:
@@ -475,7 +489,7 @@ class _StoreAttachmentsMixin:
                     store._conn.execute(
                         "UPDATE tasks SET status = 'started', claimed_at = NULL, "
                         "round_started_at = ?, resume_started_at = NULL, parked_at = NULL, "
-                        "pickup_confirmed_at = NULL, "
+                        "pickup_confirmed_at = NULL, core_v2_managed = 1, "
                         "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                         "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                         "pending_launch_attempted = 0, pending_delivery_inbox_ids = NULL, "
@@ -492,7 +506,8 @@ class _StoreAttachmentsMixin:
                     )
                 else:
                     store._conn.execute(
-                        "UPDATE tasks SET prompt = COALESCE(recovery_prompt, prompt), "
+                        "UPDATE tasks SET core_v2_managed = 1, "
+                        "prompt = COALESCE(recovery_prompt, prompt), "
                         "recovery_prompt = NULL, pending_dedup_key = NULL, "
                         "pending_worktree_id = NULL, pending_launch_attempted = 0, "
                         "pending_delivery_inbox_ids = NULL, updated_at = ? WHERE id = ?",
@@ -512,289 +527,6 @@ class _StoreAttachmentsMixin:
                 if store._conn.in_transaction:
                     store._conn.execute("ROLLBACK")
                 raise
-
-    def enqueue_workspace_cleanup(
-        self,
-        worktree_id: str,
-        *,
-        task_id: str,
-        repo: str | None = None,
-        target: str | None = None,
-        now: float | None = None,
-    ) -> None:
-        store = cast("TaskStoreV2", self)
-        ts = time.time() if now is None else float(now)
-        with store._lock:
-            store._conn.execute(
-                "INSERT OR IGNORE INTO v2_workspace_cleanups "
-                "(worktree_id, task_id, repo, target, created_at) VALUES (?, ?, ?, ?, ?)",
-                (worktree_id, task_id, repo, target, ts),
-            )
-
-    def enqueue_unadopted_workspace_cleanup(
-        self,
-        worktree_id: str,
-        *,
-        task_id: str,
-        repo: str | None = None,
-        target: str | None = None,
-        now: float | None = None,
-    ) -> bool:
-        """Atomically enqueue a rejected workspace allocation ONLY if unadopted by any active row."""
-        store = cast("TaskStoreV2", self)
-        ts = time.time() if now is None else float(now)
-        with store._lock:
-            store._conn.execute("BEGIN IMMEDIATE")
-            try:
-                in_att = store._conn.execute(
-                    "SELECT 1 FROM task_attachments "
-                    "WHERE worktree_id = ? AND detached_at IS NULL LIMIT 1",
-                    (worktree_id,),
-                ).fetchone()
-                in_pending = store._conn.execute(
-                    "SELECT 1 FROM tasks WHERE pending_worktree_id = ? LIMIT 1",
-                    (worktree_id,),
-                ).fetchone()
-                if in_att is not None or in_pending is not None:
-                    store._conn.execute("COMMIT")
-                    return False
-                store._conn.execute(
-                    "INSERT OR IGNORE INTO v2_workspace_cleanups "
-                    "(worktree_id, task_id, repo, target, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (worktree_id, task_id, repo, target, ts),
-                )
-                store._conn.execute("COMMIT")
-                return True
-            except BaseException:
-                if store._conn.in_transaction:
-                    store._conn.execute("ROLLBACK")
-                raise
-
-    def list_workspace_cleanups_with_repo(
-        self,
-        *,
-        repo: str | None = None,
-        target: str | None = None,
-        labels: Sequence[str] | None = None,
-    ) -> list[tuple[str, str, str | None]]:
-        store = cast("TaskStoreV2", self)
-        label_sql, label_params = build_label_filter_sql(
-            labels, table_alias="t", require_task_row=True
-        )
-        with store._lock:
-            rows = store._conn.execute(
-                "SELECT wc.worktree_id, wc.task_id, COALESCE(wc.repo, t.repo) AS eff_repo "
-                "FROM v2_workspace_cleanups wc "
-                "LEFT JOIN tasks t ON t.id = wc.task_id "
-                "WHERE (? IS NULL OR COALESCE(wc.repo, t.repo) = ?) "
-                "AND (? IS NULL OR COALESCE(wc.target, t.target) IS NULL "
-                "     OR COALESCE(wc.target, t.target) = ?) "
-                "AND NOT EXISTS ("
-                "  SELECT 1 FROM v2_session_cleanups sc "
-                "  WHERE sc.task_id = wc.task_id AND sc.blocks_claim = 1"
-                ") "
-                f"{label_sql} "
-                "ORDER BY wc.created_at ASC",
-                (repo, repo, target, target, *label_params),
-            ).fetchall()
-            return [
-                (
-                    str(r["worktree_id"]),
-                    str(r["task_id"]),
-                    str(r["eff_repo"]) if r["eff_repo"] is not None else None,
-                )
-                for r in rows
-            ]
-
-    def list_workspace_key_cleanups_with_repo(
-        self,
-        *,
-        repo: str | None = None,
-        target: str | None = None,
-        labels: Sequence[str] | None = None,
-    ) -> list[tuple[str, str, str | None]]:
-        store = cast("TaskStoreV2", self)
-        label_sql, label_params = build_label_filter_sql(
-            labels, table_alias="t", require_task_row=True
-        )
-        with store._lock:
-            rows = store._conn.execute(
-                "SELECT wc.dedup_key, wc.task_id, COALESCE(wc.repo, t.repo) AS eff_repo "
-                "FROM v2_workspace_key_cleanups wc "
-                "LEFT JOIN tasks t ON t.id = wc.task_id "
-                "WHERE (? IS NULL OR COALESCE(wc.repo, t.repo) = ?) "
-                "AND (? IS NULL OR COALESCE(wc.target, t.target) IS NULL "
-                "     OR COALESCE(wc.target, t.target) = ?) "
-                "AND NOT EXISTS ("
-                "  SELECT 1 FROM v2_session_cleanups sc "
-                "  WHERE sc.task_id = wc.task_id AND sc.blocks_claim = 1"
-                ") "
-                f"{label_sql} "
-                "ORDER BY wc.created_at ASC",
-                (repo, repo, target, target, *label_params),
-            ).fetchall()
-            return [
-                (
-                    str(r["dedup_key"]),
-                    str(r["task_id"]),
-                    str(r["eff_repo"]) if r["eff_repo"] is not None else None,
-                )
-                for r in rows
-            ]
-
-    def list_workspace_cleanups(
-        self,
-        *,
-        repo: str | None = None,
-        target: str | None = None,
-    ) -> list[tuple[str, str]]:
-        store = cast("TaskStoreV2", self)
-        with store._lock:
-            rows = store._conn.execute(
-                "SELECT wc.worktree_id, wc.task_id "
-                "FROM v2_workspace_cleanups wc "
-                "LEFT JOIN tasks t ON t.id = wc.task_id "
-                "WHERE (? IS NULL OR COALESCE(wc.repo, t.repo) = ?) "
-                "AND (? IS NULL OR COALESCE(wc.target, t.target) IS NULL "
-                "     OR COALESCE(wc.target, t.target) = ?) "
-                "ORDER BY wc.created_at ASC",
-                (repo, repo, target, target),
-            ).fetchall()
-            return [(str(r["worktree_id"]), str(r["task_id"])) for r in rows]
-
-    def complete_workspace_cleanup(self, worktree_id: str) -> bool:
-        store = cast("TaskStoreV2", self)
-        with store._lock:
-            cur = store._conn.execute(
-                "DELETE FROM v2_workspace_cleanups WHERE worktree_id = ?",
-                (worktree_id,),
-            )
-            return cur.rowcount > 0
-
-    def enqueue_session_cleanup(
-        self,
-        dedup_key: str,
-        *,
-        task_id: str,
-        bridge_session_id: str | None = None,
-        repo: str | None = None,
-        target: str | None = None,
-        now: float | None = None,
-    ) -> None:
-        store = cast("TaskStoreV2", self)
-        ts = time.time() if now is None else float(now)
-        with store._lock:
-            store._conn.execute(
-                "INSERT OR IGNORE INTO v2_session_cleanups "
-                "(dedup_key, task_id, bridge_session_id, repo, target, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (dedup_key, task_id, bridge_session_id, repo, target, ts),
-            )
-
-    def list_session_cleanups(
-        self,
-        *,
-        repo: str | None = None,
-        target: str | None = None,
-        labels: Sequence[str] | None = None,
-    ) -> list[tuple[str, str, str | None]]:
-        store = cast("TaskStoreV2", self)
-        label_sql, label_params = build_label_filter_sql(
-            labels, table_alias="t", require_task_row=True
-        )
-        with store._lock:
-            rows = store._conn.execute(
-                "SELECT sc.dedup_key, sc.task_id, sc.bridge_session_id "
-                "FROM v2_session_cleanups sc "
-                "LEFT JOIN tasks t ON t.id = sc.task_id "
-                "WHERE (? IS NULL OR COALESCE(sc.repo, t.repo) = ?) "
-                "AND (? IS NULL OR COALESCE(sc.target, t.target) IS NULL "
-                "     OR COALESCE(sc.target, t.target) = ?) "
-                f"{label_sql} "
-                "ORDER BY sc.created_at ASC",
-                (repo, repo, target, target, *label_params),
-            ).fetchall()
-            return [
-                (
-                    str(r["dedup_key"]),
-                    str(r["task_id"]),
-                    str(r["bridge_session_id"]) if r["bridge_session_id"] is not None else None,
-                )
-                for r in rows
-            ]
-
-    def complete_session_cleanup(self, dedup_key: str) -> bool:
-        store = cast("TaskStoreV2", self)
-        with store._lock:
-            cur = store._conn.execute(
-                "DELETE FROM v2_session_cleanups WHERE dedup_key = ?",
-                (dedup_key,),
-            )
-            return cur.rowcount > 0
-
-    def complete_session_cleanup_for_session(self, task_id: str, bridge_session_id: str) -> int:
-        """Delete any pending session-cleanup obligations resolved for ``(task_id, bridge_session_id)``."""
-        store = cast("TaskStoreV2", self)
-        with store._lock:
-            cur = store._conn.execute(
-                "DELETE FROM v2_session_cleanups WHERE task_id = ? AND bridge_session_id = ?",
-                (task_id, bridge_session_id),
-            )
-            return int(cur.rowcount)
-
-    def get_session_cleanup_request(self, dedup_key: str) -> dict[str, Any] | None:
-        """Return retained creation-request metadata for a keyed session cleanup, if recorded."""
-        import json
-
-        store = cast("TaskStoreV2", self)
-        with store._lock:
-            row = store._conn.execute(
-                "SELECT request_json, repo, created_at FROM v2_session_cleanups WHERE dedup_key = ?",
-                (dedup_key,),
-            ).fetchone()
-            if row is None:
-                return None
-            parsed: dict[str, Any] = {}
-            if row["request_json"]:
-                try:
-                    loaded = json.loads(str(row["request_json"]))
-                    if isinstance(loaded, dict):
-                        parsed = loaded
-                except ValueError:
-                    parsed = {}
-            if row["repo"] and "repo" not in parsed:
-                parsed["repo"] = str(row["repo"])
-            parsed["_created_at"] = float(row["created_at"] or 0.0)
-            return parsed
-
-    def list_workspace_key_cleanups(
-        self,
-        *,
-        repo: str | None = None,
-        target: str | None = None,
-    ) -> list[tuple[str, str]]:
-        store = cast("TaskStoreV2", self)
-        with store._lock:
-            rows = store._conn.execute(
-                "SELECT wc.dedup_key, wc.task_id "
-                "FROM v2_workspace_key_cleanups wc "
-                "LEFT JOIN tasks t ON t.id = wc.task_id "
-                "WHERE (? IS NULL OR COALESCE(wc.repo, t.repo) = ?) "
-                "AND (? IS NULL OR COALESCE(wc.target, t.target) IS NULL "
-                "     OR COALESCE(wc.target, t.target) = ?) "
-                "ORDER BY wc.created_at ASC",
-                (repo, repo, target, target),
-            ).fetchall()
-            return [(str(r["dedup_key"]), str(r["task_id"])) for r in rows]
-
-    def complete_workspace_key_cleanup(self, dedup_key: str) -> bool:
-        store = cast("TaskStoreV2", self)
-        with store._lock:
-            cur = store._conn.execute(
-                "DELETE FROM v2_workspace_key_cleanups WHERE dedup_key = ?",
-                (dedup_key,),
-            )
-            return cur.rowcount > 0
 
     def detach_active_attachment(
         self,
@@ -931,26 +663,39 @@ class _StoreAttachmentsMixin:
         *,
         repo: str | None = None,
         target: str | None = None,
+        machine: str | None = None,
         labels: Sequence[str] | None = None,
+        only_v2_managed: bool = True,
     ) -> list[AttachmentV2]:
         store = cast("TaskStoreV2", self)
         label_sql, label_params = build_label_filter_sql(
             labels, table_alias="t", require_task_row=True
         )
         with store._lock:
+            v2_sql = (
+                "AND t.id IS NOT NULL AND t.core_v2_managed = 1 "
+                + no_active_legacy_reservation_sql(store._conn, "t")
+                if only_v2_managed
+                else ""
+            )
             rows = store._conn.execute(
                 "SELECT a.id, a.task_id, a.bridge_session_id, a.worktree_id, a.attached_at, "
-                "a.detached_at, a.detach_reason "
+                "a.detached_at, a.detach_reason, t.target_machine "
                 "FROM task_attachments a "
                 "LEFT JOIN tasks t ON t.id = a.task_id "
                 "WHERE a.detached_at IS NULL "
+                f"{v2_sql}"
                 "AND (? IS NULL OR t.repo = ?) "
                 "AND (? IS NULL OR (t.id IS NOT NULL AND (t.target IS NULL OR t.target = ?))) "
                 f"{label_sql} "
                 "ORDER BY a.attached_at ASC, a.id ASC",
                 (repo, repo, target, target, *label_params),
             ).fetchall()
-            return [self._row_to_attachment(r) for r in rows]
+            return [
+                self._row_to_attachment(r)
+                for r in rows
+                if row_machine_matches(r["target_machine"], machine)
+            ]
 
     def list_attachments(self, task_id: str) -> list[AttachmentV2]:
         store = cast("TaskStoreV2", self)

@@ -12,9 +12,9 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from ..config import default_db_path, overrides_path
-from ..identity import canonicalize_remote
-from ..overrides import load_overrides, overridden_off_ids
+from ..config import load_config, overrides_path
+from ..identity import canonicalize_remote, resolve_machine
+from .admission import make_lane_paused_predicate, make_task_admission_filter
 from .models import TaskRecordV2
 from .runtime import core_v2_enabled_from_env, create_supervisor_v2, run_supervisor_v2_loop
 from .supervisor import CycleReport
@@ -72,17 +72,14 @@ def _make_killswitch_predicate(
     supervisor_id: str,
     *,
     override_file: Path,
+    agents: Sequence[str] = (),
 ) -> Callable[[], bool]:
-    """Return a live predicate honoring ``overrides.json`` without blocking manual Bridge resume."""
-
-    def _is_paused() -> bool:
-        try:
-            overrides = load_overrides(override_file)
-            return supervisor_id in overridden_off_ids(overrides)
-        except Exception:
-            return False
-
-    return _is_paused
+    """Return a live predicate honoring overrides, global ``worker-admission``, and lane holds."""
+    return make_lane_paused_predicate(
+        supervisor_id,
+        override_file=override_file,
+        agents=agents,
+    )
 
 
 def _install_stop_handlers(stop_event: threading.Event) -> list[tuple[int, Any]]:
@@ -162,6 +159,7 @@ def run_local_headless_lane_v2(
     emit: Callable[[object], int],
     db_path: Path | None = None,
     override_file: Path | None = None,
+    machine: str | None = None,
 ) -> int:
     """Run a local headless supervisor lane on ``core_v2`` (one-shot or steady loop)."""
     raw_labels = [label for label in (getattr(args, "label", None) or []) if label]
@@ -195,21 +193,33 @@ def run_local_headless_lane_v2(
     target_agent = getattr(args, "headless_agent", None) or "task-worker"
     max_concurrent = max(1, int(getattr(args, "max_concurrent", 1) or 1))
     raw_max_attempts = getattr(args, "max_attempts", 3)
-    max_attempts = int(raw_max_attempts) if raw_max_attempts is not None else 3
+    parsed_max_attempts = int(raw_max_attempts) if raw_max_attempts is not None else 3
+    max_attempts: int | None = None if parsed_max_attempts <= 0 else parsed_max_attempts
     auto_suspend_on_idle = bool(watched) and watched.issubset(set(exempt_labels))
-    eff_db = default_db_path() if db_path is None else db_path
+    eff_db = Path(load_config().db_path).expanduser() if db_path is None else db_path
     eff_overrides = overrides_path() if override_file is None else override_file
+    eff_machine = (
+        machine
+        if machine is not None
+        else (getattr(args, "machine", None) or resolve_machine())
+    )
 
     charter = getattr(args, "charter", None)
-    copilot_args = ["--agent", str(charter)] if isinstance(charter, str) and charter.strip() else None
+    charter_name = charter.strip() if isinstance(charter, str) and charter.strip() else None
+    copilot_args = ["--agent", charter_name] if charter_name is not None else None
+    lane_agents = tuple(dict.fromkeys(a for a in ("acp", target_agent, charter_name) if a))
     store, supervisor = create_supervisor_v2(
         db_path=eff_db,
         supervisor_id=supervisor_id,
         repo=canonical_repo,
         target=target_agent,
+        machine=eff_machine,
         labels=raw_labels or None,
         max_concurrent=max_concurrent,
-        paused=_make_killswitch_predicate(supervisor_id, override_file=eff_overrides),
+        paused=_make_killswitch_predicate(
+            supervisor_id, override_file=eff_overrides, agents=lane_agents
+        ),
+        task_admission_check=make_task_admission_filter(supervisor_id, agents=lane_agents),
         auto_suspend_on_idle=auto_suspend_on_idle,
         idle_suspend_grace_seconds=DEFAULT_IDLE_SUSPEND_GRACE_SECONDS,
         pickup_timeout_seconds=DEFAULT_PICKUP_TIMEOUT_SECONDS,

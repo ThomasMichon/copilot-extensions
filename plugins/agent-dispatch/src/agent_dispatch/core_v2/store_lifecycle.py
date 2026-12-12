@@ -7,6 +7,7 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
+from .admission import no_active_legacy_reservation_sql, row_machine_matches
 from .models import (
     HELD_STATUSES,
     TERMINAL_STATUSES,
@@ -558,6 +559,7 @@ class _StoreLifecycleMixin:
         *,
         repo: str | None = None,
         target: str | None = None,
+        machine: str | None = None,
         labels: Sequence[str] | None = None,
         supervisor_id: str | None = None,
         now: float | None = None,
@@ -569,9 +571,12 @@ class _StoreLifecycleMixin:
         ts = time.time() if now is None else float(now)
         label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
         with store._lock:
+            legacy_res_sql = no_active_legacy_reservation_sql(store._conn, "tasks")
             rows = store._conn.execute(
                 f"SELECT {_TASK_SELECT_COLS} FROM tasks "  # noqa: S608
-                "WHERE pending_dedup_key IS NOT NULL "
+                "WHERE core_v2_managed = 1 "
+                f"{legacy_res_sql}"
+                "AND pending_dedup_key IS NOT NULL "
                 "AND pending_launch_attempted = 1 "
                 "AND ("
                 "  status = 'queued' "
@@ -590,7 +595,11 @@ class _StoreLifecycleMixin:
                 "ORDER BY created_at ASC, id ASC",
                 (supervisor_id, supervisor_id, ts, repo, repo, target, target, *label_params),
             ).fetchall()
-            return [store._row_to_task(r) for r in rows]
+            return [
+                task
+                for r in rows
+                if row_machine_matches((task := store._row_to_task(r)).target_machine, machine)
+            ]
 
     def reclaim_timed_out_unattached_launch(
         self,

@@ -578,3 +578,523 @@ def test_concurrent_rejection_nowake_steer_receipts_framing_and_classic_serve(
     )
     assert events == ["start", "fail", "start", "cycle:['t-x']"]
     store.close()
+
+
+def test_lane_runner_honors_env_db_path_max_attempts_zero_and_machine_placement(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Covers Findings [1], [5], and [6]: AGENT_DISPATCH_DB, machine_matches, --max-attempts 0."""
+    from agent_dispatch.core_v2 import lane_runner
+    from agent_dispatch.core_v2.runtime import create_supervisor_v2 as real_create
+
+    env_db = tmp_path / "custom-env" / "tasks.db"
+    env_db.parent.mkdir(parents=True, exist_ok=True)
+    queue = TaskQueue(env_db)
+    t_local = queue.create(
+        "Local host task",
+        repo="forge.example/org/app",
+        prompt="run locally",
+        labels=["pr-review"],
+        target_machine="host-a",
+        now=10.0,
+    )
+    t_remote = queue.create(
+        "Remote host task",
+        repo="forge.example/org/app",
+        prompt="run remotely",
+        labels=["pr-review"],
+        target_machine="host-b",
+        now=11.0,
+    )
+    t_any = queue.create(
+        "Unpinned task",
+        repo="forge.example/org/app",
+        prompt="run anywhere",
+        labels=["pr-review"],
+        now=12.0,
+    )
+    assert isinstance(t_local, Task) and isinstance(t_remote, Task) and isinstance(t_any, Task)
+
+    captured_kwargs: dict[str, Any] = {}
+    bridge = _SharedDbFakeBridge()
+    workspaces = _FakeWorkspaces()
+
+    def _spy_create(**kwargs: Any) -> tuple[TaskStoreV2, SupervisorV2]:
+        captured_kwargs.update(kwargs)
+        kwargs["bridge"] = bridge
+        kwargs["workspaces"] = workspaces
+        return real_create(**kwargs)
+
+    monkeypatch.setenv("AGENT_DISPATCH_DB", str(env_db))
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path / "policy"))
+    monkeypatch.setattr(lane_runner, "create_supervisor_v2", _spy_create)
+    monkeypatch.setattr(lane_runner, "resolve_machine", lambda: "HOST-A")
+
+    args = argparse.Namespace(
+        label=["pr-review"],
+        idle_nudge_exempt_label=[],
+        disposable_cli_label=[],
+        supervisor_id="lane:host-a",
+        headless_agent="pr-reviewer",
+        max_concurrent=4,
+        max_attempts=0,
+        once=True,
+        charter=None,
+    )
+    emitted: list[object] = []
+
+    def _emit_capture(obj: object) -> int:
+        emitted.append(obj)
+        return 0
+
+    rc = run_local_headless_lane_v2(
+        args,
+        repo="forge.example/org/app",
+        emit=_emit_capture,
+        override_file=tmp_path / "overrides.json",
+    )
+    assert rc == 0
+    assert Path(captured_kwargs["db_path"]) == env_db
+    assert captured_kwargs["max_attempts"] is None
+    assert captured_kwargs["target"] == "pr-reviewer"
+    assert captured_kwargs["machine"] == "HOST-A"
+    assert len(emitted) == 1
+    payload = emitted[0]
+    assert isinstance(payload, dict)
+    assert set(payload["spawned"]) == {t_local.id, t_any.id}
+    assert t_remote.id not in payload["spawned"]
+
+    # Confirm max_attempts=None (from --max-attempts 0) retries rather than dead-lettering.
+    store = TaskStoreV2(env_db)
+    t_retry = queue.create(
+        "Retry forever",
+        repo="forge.example/org/app",
+        prompt="fail once",
+        labels=["pr-review"],
+        target_machine="host-a",
+        now=20.0,
+    )
+    assert isinstance(t_retry, Task)
+
+    class _FailOnceBridge(_SharedDbFakeBridge):
+        def ensure_session(self, **kwargs: Any) -> BridgeSessionRef:
+            raise RuntimeError("transient bridge error")
+
+    sup_unlimited = SupervisorV2(
+        store=store,
+        bridge=_FailOnceBridge(),
+        workspaces=_FakeWorkspaces(),
+        supervisor_id="lane:host-a",
+        repo="forge.example/org/app",
+        target="pr-reviewer",
+        machine="HOST-A",
+        labels=["pr-review"],
+        max_concurrent=4,
+        max_attempts=captured_kwargs["max_attempts"],
+    )
+    sup_unlimited.run_cycle(now=25.0)
+    after_fail = store.get_task(t_retry.id)
+    assert after_fail is not None
+    assert after_fail.status is TaskStatusV2.QUEUED
+    store.close()
+
+
+def test_global_worker_admission_and_scoped_holds_gate_v2_while_preserving_cleanup(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Covers Finding [2]: global worker-admission inhibition and scoped label/agent holds."""
+    from agent_dispatch import early_cli
+    from agent_dispatch.core_v2.admission import (
+        make_lane_paused_predicate,
+        make_task_admission_filter,
+    )
+
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path / "policy"))
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    bridge = _SharedDbFakeBridge()
+    workspaces = _FakeWorkspaces()
+    sup_id = "lane:holds"
+    agents = ("acp", "pr-reviewer")
+
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id=sup_id,
+        repo="forge.example/org/app",
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=4,
+        paused=make_lane_paused_predicate(
+            sup_id, override_file=tmp_path / "overrides.json", agents=agents
+        ),
+        task_admission_check=make_task_admission_filter(sup_id, agents=agents),
+    )
+
+    # First launch a task, complete it, then inhibit worker-admission: cleanup must still run!
+    t_done = queue.create(
+        "Concluding task", repo="forge.example/org/app", prompt="done", labels=["pr-review"], now=10.0
+    )
+    assert isinstance(t_done, Task)
+    assert sup.run_cycle(now=12.0).dispatched == [t_done.id]
+    queue.complete(t_done.id, sup_id, result={"ok": True}, now=14.0)
+
+    t_blocked = queue.create(
+        "Blocked label task",
+        repo="forge.example/org/app",
+        prompt="blocked",
+        labels=["pr-review", "paused-area"],
+        now=15.0,
+    )
+    t_open = queue.create(
+        "Open task",
+        repo="forge.example/org/app",
+        prompt="open",
+        labels=["pr-review"],
+        now=16.0,
+    )
+    assert isinstance(t_blocked, Task) and isinstance(t_open, Task)
+
+    assert early_cli.dispatch(["actions", "inhibit", "worker-admission", "--reason", "maint"]) == 0
+    r_inhibited = sup.run_cycle(now=20.0)
+    assert r_inhibited.paused is True
+    assert r_inhibited.dispatched == []
+    assert r_inhibited.cleaned_attachments == [t_done.id]
+
+    assert early_cli.dispatch(["actions", "clear", "worker-admission"]) == 0
+    assert early_cli.dispatch(["actions", "hold", "--label", "paused-area", "--reason", "pause"]) == 0
+    r_label_hold = sup.run_cycle(now=25.0)
+    assert r_label_hold.paused is False
+    assert r_label_hold.dispatched == [t_open.id]
+    assert store.get_task(t_blocked.id) is not None
+    assert store.get_task(t_blocked.id).status is TaskStatusV2.QUEUED  # type: ignore[union-attr]
+
+    assert early_cli.dispatch(["actions", "resume", "--label", "paused-area"]) == 0
+    assert early_cli.dispatch(["actions", "hold", "--agent", "pr-reviewer", "--reason", "drain"]) == 0
+    r_agent_hold = sup.run_cycle(now=30.0)
+    assert r_agent_hold.paused is True
+    assert r_agent_hold.dispatched == []
+
+    assert early_cli.dispatch(["actions", "resume", "--agent", "pr-reviewer"]) == 0
+    r_resumed = sup.run_cycle(now=35.0)
+    assert r_resumed.dispatched == [t_blocked.id]
+    store.close()
+
+
+def test_claim_next_enforces_producer_fences_and_execution_admission_closures(
+    tmp_path: Path,
+) -> None:
+    """Covers Finding [3]: protected-label producer fences & execution-admission closures in V2."""
+    from agent_dispatch.execution_effect_adapter import EffectRevocation, ExecutionScope
+
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+    repo = "forge.example/org/app"
+    source = "review-emitter"
+    protected_label = "protected-review"
+
+    handoff = queue.handoff_producer_scope(
+        repo,
+        source,
+        producer_id="emitter-1",
+        expected_generation=0,
+        required_label=protected_label,
+    )
+    cap = handoff.producer_capability
+    assert cap is not None
+
+    valid_task = queue.create(
+        "Valid fenced task",
+        repo=repo,
+        prompt="valid",
+        labels=[protected_label],
+        source=source,
+        producer_scope={"repo": repo, "source": source},
+        producer_id="emitter-1",
+        producer_generation=1,
+        producer_request_id="req-valid-1",
+        producer_capability=cap,
+        now=10.0,
+    )
+    assert isinstance(valid_task, Task)
+
+    # Inject an unfenced row carrying the protected label directly into SQLite (bypassing create).
+    with queue._connect() as conn:
+        conn.execute(
+            "INSERT INTO tasks (id, title, prompt, status, repo, labels, source, created_at, updated_at, not_before) "
+            "VALUES ('forged-1', 'Forged', 'bad', 'queued', ?, ?, ?, 5.0, 5.0, 0.0)",
+            (repo, json.dumps([protected_label]), source),
+        )
+        conn.commit()
+
+    store = TaskStoreV2(db_path)
+    # Must skip the older unfenced row and claim the valid fenced task!
+    claimed = store.claim_next("sup-1", repo=repo, labels=[protected_label], now=20.0)
+    assert claimed is not None
+    assert claimed.id == valid_task.id
+    # Forged row remains unclaimable.
+    assert store.claim_next("sup-1", repo=repo, labels=[protected_label], now=21.0) is None
+
+    # Now close execution admission for (repo, source): new fenced tasks MUST NOT be claimed!
+    valid_after_close = queue.create(
+        "After closure",
+        repo=repo,
+        prompt="closed",
+        labels=[protected_label],
+        source=source,
+        producer_scope={"repo": repo, "source": source},
+        producer_id="emitter-1",
+        producer_generation=1,
+        producer_request_id="req-valid-2",
+        producer_capability=cap,
+        now=25.0,
+    )
+    assert isinstance(valid_after_close, Task)
+    with queue._connect() as conn:
+        coord_id = str(
+            conn.execute(
+                "SELECT identity FROM workspace_queue_identity WHERE singleton = 1"
+            ).fetchone()["identity"]
+        )
+    scope = ExecutionScope(
+        installation="local",
+        coordinator=coord_id,
+        repository=repo,
+        producer_registration="reg-1",
+    )
+    queue.close_execution_admission(
+        EffectRevocation(
+            operation_id="close-1",
+            scope=scope,
+            retiring_mode="automatic",
+            destination_mode="manual",
+            generation=1,
+        ),
+        source=source,
+        expected_producer_generation=1,
+        now=26.0,
+    )
+    assert store.claim_next("sup-1", repo=repo, labels=[protected_label], now=30.0) is None
+    store.close()
+
+
+def test_v2_reconciliation_ignores_legacy_owned_tasks_and_reservations(tmp_path: Path) -> None:
+    """Covers Finding [4]: V2 never parks, cleans up, expires, or claims legacy-owned tasks."""
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+    repo = "forge.example/org/app"
+
+    legacy_susp = queue.create("Legacy suspended", repo=repo, prompt="ls", labels=["pr-review"], now=10.0)
+    legacy_held = queue.create("Legacy held", repo=repo, prompt="lh", labels=["pr-review"], now=11.0)
+    legacy_reserved = queue.create("Legacy reserved", repo=repo, prompt="lr", labels=["pr-review"], now=12.0)
+    assert isinstance(legacy_susp, Task) and isinstance(legacy_held, Task) and isinstance(legacy_reserved, Task)
+
+    queue.claim_one("legacy-w1", repo=repo, task_id=legacy_susp.id, now=15.0)
+    queue.start(legacy_susp.id, "legacy-w1", owner_session_id="legacy-sess-susp", now=16.0)
+    queue.suspend(legacy_susp.id, "legacy-w1", reason="waiting", now=17.0)
+
+    queue.claim_one("legacy-w2", repo=repo, task_id=legacy_held.id, now=15.0, lease_seconds=5)
+    queue.start(legacy_held.id, "legacy-w2", owner_session_id="legacy-sess-held", now=16.0)
+
+    queue.reserve_spawn(legacy_reserved.id, reserved_by="legacy-sup", now=18.0)
+
+    # Open V2 on the shared DB (migration backfills bridge_session_id, leaves core_v2_managed=0).
+    store = TaskStoreV2(db_path)
+    bridge = _SharedDbFakeBridge()
+    bridge.sessions["legacy-sess-susp"] = "idle"
+    bridge.sessions["legacy-sess-held"] = "ended"
+    workspaces = _FakeWorkspaces()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id="v2-sup",
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=1,
+    )
+
+    report = sup.run_cycle(now=100.0)
+    assert report.dispatched == []
+    assert report.parked_sessions == []
+    assert report.cleaned_attachments == []
+    assert report.expired_leases == []
+    assert bridge.park_calls == []
+    assert bridge.stop_calls == []
+    assert workspaces.released == []
+    assert store.list_active_attachments(repo=repo, labels=["pr-review"]) == []
+    assert store.count_active_slots(owner="v2-sup", repo=repo, labels=["pr-review"]) == 0
+    susp_row = queue.get(legacy_susp.id)
+    held_row = queue.get(legacy_held.id)
+    res_row = queue.get(legacy_reserved.id)
+    assert susp_row is not None and susp_row.status == "suspended"
+    assert held_row is not None and held_row.status == "started"
+    assert res_row is not None and res_row.status == "queued"
+    store.close()
+
+
+def test_active_handoff_mirrors_owner_session_submitted_closeout_and_delayed_rejection(
+    tmp_path: Path,
+) -> None:
+    """Covers Findings [7], [8], and [9]: active handoff sync, submitted closeout, delayed rejection."""
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    repo = "forge.example/org/app"
+
+    class _HandoffBridge(_SharedDbFakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.handoff_on_next_submit: str | None = None
+
+        def submit_prompt(
+            self,
+            bridge_session_id: str,
+            prompt: str,
+            *,
+            queue: bool = True,
+            caller_id: str | None = None,
+            idempotency_key: str | None = None,
+        ) -> dict[str, Any]:
+            res = super().submit_prompt(
+                bridge_session_id,
+                prompt,
+                queue=queue,
+                caller_id=caller_id,
+                idempotency_key=idempotency_key,
+            )
+            if self.handoff_on_next_submit:
+                successor = self.handoff_on_next_submit
+                self.handoff_on_next_submit = None
+                self.sessions[successor] = "running"
+                res["session_id"] = successor
+            return res
+
+    bridge = _HandoffBridge()
+    workspaces = _FakeWorkspaces()
+    sup_id = "lane:round3"
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id=sup_id,
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=4,
+        review_timeout_seconds=1800.0,
+        pickup_timeout_seconds=600.0,
+    )
+
+    # --- Finding [7] + Finding [9]: Active steer handoff sync + delayed rejection (>30m) ---
+    t_rej = queue.create(
+        "Delayed rejection PR",
+        repo=repo,
+        prompt="review pr 10",
+        labels=["pr-review"],
+        require_verification=True,
+        evaluator_ref="eval-1",
+        now=100.0,
+    )
+    assert isinstance(t_rej, Task)
+    assert sup.run_cycle(now=105.0).dispatched == [t_rej.id]
+
+    bridge.handoff_on_next_submit = "v2-handoff-successor-2"
+    queue.submit_steer(
+        t_rej.id,
+        fields={"note": "handoff check"},
+        sender="operator",
+        wake_requested=True,
+        wake_message="Continue on successor.",
+        now=120.0,
+    )
+    r_handoff = sup.run_cycle(now=125.0)
+    assert r_handoff.delivered_steers == [t_rej.id]
+    # Both V2 active attachment and coordinator tasks.owner_session_id reflect successor!
+    att_after = store.active_attachment(t_rej.id)
+    assert att_after is not None and att_after.bridge_session_id == "v2-handoff-successor-2"
+    coord_after = queue.get(t_rej.id)
+    assert coord_after is not None and coord_after.owner_session_id == "v2-handoff-successor-2"
+
+    # Worker submits at t=200.0; verification rejects AFTER 40 minutes (past 1800s review_timeout)!
+    sub = queue.complete(t_rej.id, sup_id, result={"ok": True}, now=200.0)
+    assert sub.owner_session_id == "v2-handoff-successor-2"
+    rej = queue.reject_submission(
+        t_rej.id,
+        reason="Missing verification check",
+        expected_generation=sub.generation,
+        expected_owner_session_id="v2-handoff-successor-2",
+        expected_completed_by=sup_id,
+        expected_updated_at=sub.updated_at,
+        now=2500.0,
+    )
+    assert rej.task.status == "started"
+    rec_after_rej = store.get_task(t_rej.id)
+    assert rec_after_rej is not None
+    assert rec_after_rej.round_started_at == 2500.0
+    assert rec_after_rej.pickup_confirmed_at is None
+    assert rec_after_rej.claimed_at is None
+
+    # Next cycle delivers rejection rather than tripping review_timeout!
+    bridge.sessions["v2-handoff-successor-2"] = "idle"
+    r_delayed = sup.run_cycle(now=2505.0)
+    assert r_delayed.timed_out_rounds == []
+    assert r_delayed.delivered_steers == [t_rej.id]
+    assert bridge.message_calls[-1][0] == "v2-handoff-successor-2"
+    assert "Missing verification check" in bridge.message_calls[-1][1]
+
+    # --- Finding [8]: Obsolete while submitted awaiting verification delivers closeout-only ---
+    t_obs = queue.create(
+        "Obsolete while submitted PR",
+        repo=repo,
+        prompt="review pr 11",
+        labels=["pr-review"],
+        source="recipe",
+        origin_ref="review-emitter",
+        require_verification=True,
+        evaluator_ref="eval-1",
+        now=2600.0,
+    )
+    assert isinstance(t_obs, Task)
+    assert sup.run_cycle(now=2605.0).dispatched == [t_obs.id]
+    obs_att = store.active_attachment(t_obs.id)
+    assert obs_att is not None
+    queue.complete(t_obs.id, sup_id, result={"posted": True}, now=2610.0)
+
+    # Non-closeout inbox entry while submitted MUST NOT be delivered by closeout-only path.
+    store.post_inbox(t_obs.id, body="ordinary steer", kind="steer", sender="op", now=2612.0)
+    r_no_closeout = sup.run_cycle(now=2615.0)
+    assert t_obs.id not in r_no_closeout.delivered_steers
+    assert obs_att.bridge_session_id not in bridge.stop_calls
+
+    # Mark task obsolete while still submitted; even a stopped submitting session resumes for closeout!
+    bridge.sessions[obs_att.bridge_session_id] = "stopped"
+    snap = queue.relevance_snapshot(t_obs.id)
+    rel = queue.reconcile_task_relevance(
+        t_obs.id,
+        request_id="rel-sub-obs-1",
+        scope=RelevanceScope(repo=repo, source="recipe", origin_ref="review-emitter"),
+        expected_generation=snap["generation"],
+        expected_revision=snap["revision"],
+        verdict="obsolete",
+        reason="PR merged externally",
+        observation_ref="pr:11:merged",
+        reporter="review-emitter",
+        now=2620.0,
+    )
+    assert rel["decision"] == "closeout_pending"
+    assert rel["delivery"] == "pending"
+
+    r_closeout = sup.run_cycle(now=2625.0)
+    assert t_obs.id in r_closeout.delivered_steers
+    assert obs_att.bridge_session_id in bridge.resume_calls
+    assert bridge.message_calls[-1][0] == obs_att.bridge_session_id
+    assert "PR merged externally" in bridge.message_calls[-1][1]
+    remaining = store.peek_unconsumed_inbox(t_obs.id)
+    assert [e.kind for e in remaining] == ["steer"]
+    store.close()

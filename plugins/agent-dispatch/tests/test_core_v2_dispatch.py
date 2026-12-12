@@ -223,10 +223,24 @@ def test_retained_history_migration_preserves_reused_dedup_keys_and_legacy_attac
             "hist-held",
             "hist-pinned",
         ]
-        # Legacy target_machine placement pin was preserved so host-a cannot steal host-b's task!
+        # Legacy target_machine placement pin was preserved separately from Bridge target
+        # so host-a cannot steal host-b's task while host-b (case-insensitively) can claim it!
         pinned_row = store.get_task("hist-pinned")
-        assert pinned_row is not None and pinned_row.target == "host-b"
-        assert store.claim_next("sup-a", repo="org/repo", target="host-a", now=88.0) is None
+        assert pinned_row is not None
+        assert pinned_row.target_machine == "host-b"
+        assert pinned_row.target is None
+        assert (
+            store.claim_next(
+                "sup-a", repo="org/repo", target="task-worker", machine="host-a", now=88.0
+            )
+            is None
+        )
+        claimed_pinned = store.claim_next(
+            "sup-b", repo="org/repo", target="task-worker", machine="HOST-B", now=88.0
+        )
+        assert claimed_pinned is not None and claimed_pinned.id == "hist-pinned"
+        assert claimed_pinned.target == "task-worker"
+        assert claimed_pinned.target_machine == "host-b"
         held = store.get_task("hist-held")
         assert held is not None and held.lease_until == 85.0 and held.attempt == 3
         # Backfilled legacy lease expires cleanly!
@@ -844,7 +858,7 @@ def test_round4_concurrent_migration_prebinding_yield_max_concurrent_and_abandon
         s = TaskStoreV2(mig_db)
         try:
             t = s.get_task("t-leg")
-            return t.target if t is not None else None
+            return t.target_machine if t is not None else None
         finally:
             s.close()
 

@@ -171,13 +171,29 @@ class QueueSubmissionRejectionMixin:
                 )
                 is not None
             ):
-                if any(
-                    str(r["name"]) == "lease_until"
+                task_cols = {
+                    str(r["name"])
                     for r in conn.execute("PRAGMA table_info(tasks)")
-                ):
+                }
+                v2_updates: list[str] = []
+                v2_params: list[object] = []
+                if "lease_until" in task_cols:
+                    v2_updates.append("lease_until = ?")
+                    v2_params.append(ts + queue.lease_seconds)
+                if "round_started_at" in task_cols:
+                    v2_updates.append("round_started_at = ?")
+                    v2_params.append(ts)
+                if "claimed_at" in task_cols:
+                    v2_updates.append("claimed_at = NULL")
+                if "resume_started_at" in task_cols:
+                    v2_updates.append("resume_started_at = NULL")
+                if "pickup_confirmed_at" in task_cols:
+                    v2_updates.append("pickup_confirmed_at = NULL")
+                if v2_updates:
+                    v2_params.append(task_id)
                     conn.execute(
-                        "UPDATE tasks SET lease_until = ? WHERE id = ?",
-                        (ts + queue.lease_seconds, task_id),
+                        f"UPDATE tasks SET {', '.join(v2_updates)} WHERE id = ?",  # noqa: S608
+                        v2_params,
                     )
             else:
                 queue._enqueue_wake(

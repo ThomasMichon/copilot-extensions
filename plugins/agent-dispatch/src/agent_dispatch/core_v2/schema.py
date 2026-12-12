@@ -47,6 +47,7 @@ _REQUIRED_TASK_COLUMNS: tuple[tuple[str, str], ...] = (
     ("resume_started_at", "REAL"),
     ("pickup_confirmed_at", "REAL"),
     ("core_v2_managed", "INTEGER NOT NULL DEFAULT 0"),
+    ("target_machine", "TEXT"),
 )
 
 
@@ -115,13 +116,23 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 recovery_prompt TEXT,
                 resume_started_at REAL,
                 pickup_confirmed_at REAL,
-                core_v2_managed INTEGER NOT NULL DEFAULT 0
+                core_v2_managed INTEGER NOT NULL DEFAULT 0,
+                target_machine TEXT
             )
             """
         )
         existing_cols = {str(row["name"]) for row in conn.execute("PRAGMA table_info(tasks)")}
         for col_name, col_decl in _REQUIRED_TASK_COLUMNS:
             _add_column_if_missing(conn, "tasks", col_name, col_decl, existing_cols)
+        # Preserve V2 ownership across pure-V2 schema upgrades (which already have
+        # ``lease_until`` without legacy ``lease_expires_at``), while leaving rows
+        # in shared/legacy databases at ``core_v2_managed = 0``.
+        if (
+            "core_v2_managed" not in existing_cols
+            and "lease_until" in existing_cols
+            and "lease_expires_at" not in existing_cols
+        ):
+            conn.execute("UPDATE tasks SET core_v2_managed = 1")
         # Backfill legacy lease, attempt, and placement-pin columns accurately.
         if "lease_expires_at" in existing_cols:
             conn.execute(
@@ -133,10 +144,15 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 "UPDATE tasks SET attempt = attempts "
                 "WHERE attempt = 0 AND attempts IS NOT NULL AND attempts > 0"
             )
+        # Keep machine placement (`target_machine`) strictly separate from Bridge agent
+        # selection (`target`); clear any legacy unowned rows where an earlier migration
+        # copied `target_machine` into `target`.
         if "target_machine" in existing_cols:
             conn.execute(
-                "UPDATE tasks SET target = target_machine "
-                "WHERE target IS NULL AND target_machine IS NOT NULL AND target_machine != ''"
+                "UPDATE tasks SET target = NULL "
+                "WHERE COALESCE(core_v2_managed, 0) = 0 "
+                "AND target_machine IS NOT NULL AND target_machine != '' "
+                "AND target = target_machine"
             )
         # Backfill durable round/claim timestamps for pre-upgrade active tasks so
         # timeout enforcement applies immediately after schema migration.

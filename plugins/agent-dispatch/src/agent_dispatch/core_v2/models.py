@@ -119,6 +119,7 @@ class TaskRecordV2:
     recovery_prompt: str | None = None
     resume_started_at: float | None = None
     pickup_confirmed_at: float | None = None
+    target_machine: str | None = None
 
 
 @dataclass(frozen=True)
