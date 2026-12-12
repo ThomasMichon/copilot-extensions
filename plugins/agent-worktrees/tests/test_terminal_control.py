@@ -56,6 +56,7 @@ class _FakeTerminalBackend:
         new_window: bool = False,
         workspace: str | None = None,
         tab_title: str | None = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         if not self.available:
             raise terminal_control.TerminalControlError("backend unavailable", code="backend-unavailable")
@@ -71,6 +72,7 @@ class _FakeTerminalBackend:
             "new_window": new_window,
             "workspace": workspace,
             "tab_title": tab_title,
+            "timeout_s": timeout_s,
         })
         self.panes.append(
             terminal_control.TerminalPane(
@@ -180,7 +182,7 @@ def test_wezterm_cli_backend_list_open_focus_close_and_headless_kwargs(tmp_path:
         calls.append((list(argv), dict(kwargs)))
         assert kwargs.get("stdin") is subprocess.DEVNULL
         assert kwargs.get("capture_output") is True
-        if argv[1:3] == ["cli", "list"]:
+        if argv[1:4] == ["cli", "--no-auto-start", "list"]:
             return subprocess.CompletedProcess(argv, 0, json.dumps(list_payload), "")
         if argv[1:3] == ["cli", "spawn"]:
             return subprocess.CompletedProcess(argv, 0, "12\n", "")
@@ -188,6 +190,7 @@ def test_wezterm_cli_backend_list_open_focus_close_and_headless_kwargs(tmp_path:
 
     backend = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=fake_runner)
     panes = backend.list_panes()
+    assert calls[0][0] == [str(fake_bin), "cli", "--no-auto-start", "list", "--format", "json"]
     assert [p.pane_id for p in panes] == [7, 12]
     assert panes[0].worktree_id == "calm-otter-1a2b"
     assert panes[0].machine == "WIN"
@@ -221,6 +224,7 @@ def test_wezterm_cli_backend_list_open_focus_close_and_headless_kwargs(tmp_path:
     assert title_argv == [
         str(fake_bin),
         "cli",
+        "--no-auto-start",
         "set-tab-title",
         "--pane-id",
         "12",
@@ -230,8 +234,8 @@ def test_wezterm_cli_backend_list_open_focus_close_and_headless_kwargs(tmp_path:
 
     backend.focus_pane(7)
     backend.close_pane(12)
-    assert calls[-2][0] == [str(fake_bin), "cli", "activate-pane", "--pane-id", "7"]
-    assert calls[-1][0] == [str(fake_bin), "cli", "kill-pane", "--pane-id", "12"]
+    assert calls[-2][0] == [str(fake_bin), "cli", "--no-auto-start", "activate-pane", "--pane-id", "7"]
+    assert calls[-1][0] == [str(fake_bin), "cli", "--no-auto-start", "kill-pane", "--pane-id", "12"]
 
 
 def test_wezterm_cli_backend_error_modes(tmp_path: Path) -> None:
@@ -416,3 +420,132 @@ def test_control_server_loopback_roundtrip_and_cli(tmp_path: Path, monkeypatch: 
     finally:
         server.close()
         runtime.shutdown()
+
+
+def test_review_regressions_election_empty_args_association_coalescing_and_budget(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    # 1. Election gate refuses terminal mutations after owner is superseded
+    elected = {"ok": True}
+    backend = _FakeTerminalBackend([
+        terminal_control.TerminalPane(
+            pane_id=10, tab_id=1, window_id=0, title="shell", tab_title="shell",
+            cwd="/tmp", is_active=True, workspace="main", worktree_id=None, machine=None,
+        )
+    ])
+    runtime = terminal_control.TerminalControlRuntime(
+        backend=backend,
+        admitted=lambda: elected["ok"],
+    )
+    runtime.activate()
+
+    # 2. Empty arguments after executable are accepted; empty executable still rejected
+    res_empty_arg = runtime.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["git", "commit", "--allow-empty-message", "-m", ""],
+        "tab_title": "shell",
+        "cwd": "/tmp",
+        "worktree_id": "calm-otter-1a2b",
+    })
+    assert res_empty_arg["ok"] is True
+    assert backend.opened[-1]["argv"] == ["git", "commit", "--allow-empty-message", "-m", ""]
+    assert runtime.handle({"contract_version": 1, "op": "open", "argv": ["", "arg"]})["error"]["code"] == "invalid-request"
+
+    # 3. Explicit worktree_id association survives custom non-ID tab_title and cwd
+    listed = runtime.handle({"contract_version": 1, "op": "list", "worktree_id": "calm-otter-1a2b"})
+    assert listed["ok"] is True
+    assert [p["pane_id"] for p in listed["panes"]] == [res_empty_arg["pane_id"]]
+    focused = runtime.handle({"contract_version": 1, "op": "focus", "worktree_id": "calm-otter-1a2b"})
+    assert focused["ok"] is True
+    assert backend.focused == [res_empty_arg["pane_id"]]
+
+    # 4. Operation-key coalescing (lost reply retry + concurrent same-key + distinct key)
+    started = threading.Event()
+    release = threading.Event()
+    slow_calls = {"count": 0}
+
+    class _CoalescingBackend(_FakeTerminalBackend):
+        def open_pane(self, **kwargs: Any) -> dict[str, Any]:
+            slow_calls["count"] += 1
+            started.set()
+            release.wait(timeout=2.0)
+            return super().open_pane(**kwargs)
+
+    c_backend = _CoalescingBackend()
+    c_runtime = terminal_control.TerminalControlRuntime(backend=c_backend)
+    c_runtime.activate()
+    results: list[dict[str, Any]] = []
+
+    def _worker() -> None:
+        results.append(c_runtime.handle({
+            "contract_version": 1,
+            "op": "open",
+            "argv": ["echo", "hi"],
+            "operation_key": "op-key-1",
+        }))
+
+    t1 = threading.Thread(target=_worker)
+    t2 = threading.Thread(target=_worker)
+    t1.start()
+    assert started.wait(timeout=2.0)
+    t2.start()
+    time.sleep(0.05)
+    release.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+    assert slow_calls["count"] == 1
+    assert len(results) == 2
+    assert results[0]["pane_id"] == results[1]["pane_id"]
+    assert sorted(bool(r.get("replayed")) for r in results) == [False, True]
+
+    # Sequential retry after reply loss reuses cached receipt
+    replayed = c_runtime.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["echo", "hi"],
+        "operation_key": "op-key-1",
+    })
+    assert replayed["pane_id"] == results[0]["pane_id"]
+    assert replayed["replayed"] is True
+    assert slow_calls["count"] == 1
+
+    # Distinct key opens a distinct pane
+    distinct = c_runtime.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["echo", "hi"],
+        "operation_key": "op-key-2",
+    })
+    assert distinct["pane_id"] != results[0]["pane_id"]
+    assert slow_calls["count"] == 2
+
+    # Flipping election blocks backend mutations immediately without holding lock
+    elected["ok"] = False
+    open_count_before = len(backend.opened)
+    close_count_before = len(backend.closed)
+    assert runtime.handle({"contract_version": 1, "op": "open", "argv": ["echo"]})["error"]["code"] == "unavailable"
+    assert runtime.handle({"contract_version": 1, "op": "close", "pane_id": 10})["error"]["code"] == "unavailable"
+    assert len(backend.opened) == open_count_before
+    assert len(backend.closed) == close_count_before
+
+    # 5. Cumulative stage budget preserves created pane_id when optional work runs out of budget
+    fake_bin = tmp_path / "wezterm"
+    fake_bin.write_text("stub", encoding="utf-8")
+    stage_calls: list[list[str]] = []
+
+    def slow_spawn_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        stage_calls.append(list(argv))
+        if argv[1:3] == ["cli", "spawn"]:
+            time.sleep(0.22)
+            return subprocess.CompletedProcess(argv, 0, "88\n", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    budget_backend = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=slow_spawn_runner)
+    opened_budget = budget_backend.open_pane(argv=["echo"], tab_title="late", timeout_s=0.25)
+    assert opened_budget["pane_id"] == 88
+    assert opened_budget["title_applied"] is False
+    assert "budget" in str(opened_budget.get("title_error") or "")
+    assert len(stage_calls) == 1
+

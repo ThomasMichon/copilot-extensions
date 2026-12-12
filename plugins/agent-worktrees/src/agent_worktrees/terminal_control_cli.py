@@ -48,6 +48,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_open.add_argument("--workspace", default=None, help="Workspace name (requires --new-window)")
     p_open.add_argument("--tab-title", default=None, help="Tab title to apply after spawn")
     p_open.add_argument("--worktree-id", default=None, help="Worktree ID metadata/default title")
+    p_open.add_argument("--operation-key", default=None, help="Idempotency key to coalesce retried opens")
     p_open.add_argument("argv", nargs=argparse.REMAINDER, help="Command argv to execute (prefix with --)")
     p_open.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
@@ -102,6 +103,8 @@ def _build_payload(args: argparse.Namespace) -> dict[str, Any]:
             payload["tab_title"] = args.tab_title
         if args.worktree_id is not None:
             payload["worktree_id"] = args.worktree_id
+        if args.operation_key is not None:
+            payload["operation_key"] = args.operation_key
         return payload
     if cmd in {"focus", "close"}:
         payload = {"op": cmd}

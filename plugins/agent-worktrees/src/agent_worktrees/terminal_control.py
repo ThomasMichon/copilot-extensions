@@ -10,6 +10,7 @@ terminal tabs/panes without terminal-specific coupling.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -18,7 +19,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import unquote, urlparse
@@ -64,7 +65,12 @@ _OPEN_FIELDS = frozenset({
     "workspace",
     "tab_title",
     "worktree_id",
+    "operation_key",
+    "timeout_s",
 })
+_OPEN_RECEIPT_TTL_S = 300.0
+_MAX_OPEN_RECEIPTS = 256
+_MIN_OPTIONAL_STAGE_BUDGET_S = 0.15
 _TARGET_FIELDS = frozenset({"contract_version", "op", "pane_id", "worktree_id"})
 _SET_TITLE_FIELDS = frozenset({"contract_version", "op", "pane_id", "worktree_id", "title"})
 
@@ -236,6 +242,7 @@ class TerminalBackend(Protocol):
         new_window: bool = False,
         workspace: str | None = None,
         tab_title: str | None = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]: ...
 
     def focus_pane(self, pane_id: int) -> None: ...
@@ -310,10 +317,21 @@ def _validate_argv(value: Any) -> list[str]:
     if not isinstance(value, list) or not value or len(value) > MAX_ARGV_LEN:
         raise TerminalControlError(f"invalid argv: expected 1..{MAX_ARGV_LEN} string arguments")
     out: list[str] = []
-    for item in value:
-        if not isinstance(item, str) or not item or "\x00" in item:
-            raise TerminalControlError("invalid argv: every element must be a non-empty string without NUL")
+    for index, item in enumerate(value):
+        if not isinstance(item, str) or "\x00" in item:
+            raise TerminalControlError("invalid argv: every element must be a string without NUL")
+        if index == 0 and not item:
+            raise TerminalControlError("invalid argv: executable at index 0 must be non-empty")
         out.append(item)
+    return out
+
+
+def _validate_timeout_s(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TerminalControlError("invalid timeout_s: expected positive number")
+    out = float(value)
+    if not math.isfinite(out) or out < 0.2 or out > 60.0:
+        raise TerminalControlError("invalid timeout_s: must be finite between 0.2 and 60.0")
     return out
 
 
@@ -341,14 +359,22 @@ class WezTermCliBackend:
     def is_available(self) -> bool:
         return self.executable_path() is not None
 
-    def _run_cli(self, subargs: Sequence[str]) -> str:
+    def _run_cli(
+        self,
+        subargs: Sequence[str],
+        *,
+        no_auto_start: bool = True,
+        timeout_s: float | None = None,
+    ) -> str:
         binary = self.executable_path()
         if not binary:
             raise TerminalControlError(
                 "wezterm CLI executable not found on PATH or standard install locations",
                 code="backend-unavailable",
             )
-        argv = [binary, "cli", *subargs]
+        effective_timeout = self._timeout_s if timeout_s is None else max(0.05, float(timeout_s))
+        prefix = [binary, "cli", "--no-auto-start"] if no_auto_start else [binary, "cli"]
+        argv = [*prefix, *subargs]
         try:
             proc = self._runner(
                 argv,
@@ -357,12 +383,12 @@ class WezTermCliBackend:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=self._timeout_s,
+                timeout=effective_timeout,
                 **no_window_kwargs(),
             )
         except subprocess.TimeoutExpired as exc:
             raise TerminalControlError(
-                f"wezterm cli timed out after {self._timeout_s:.1f}s",
+                f"wezterm cli timed out after {effective_timeout:.1f}s",
                 code="timeout",
             ) from exc
         except OSError as exc:
@@ -379,8 +405,8 @@ class WezTermCliBackend:
             )
         return proc.stdout or ""
 
-    def list_panes(self) -> list[TerminalPane]:
-        raw_out = self._run_cli(["list", "--format", "json"])
+    def list_panes(self, *, timeout_s: float | None = None) -> list[TerminalPane]:
+        raw_out = self._run_cli(["list", "--format", "json"], no_auto_start=True, timeout_s=timeout_s)
         try:
             parsed = json.loads(raw_out) if raw_out.strip() else []
         except ValueError as exc:
@@ -432,7 +458,10 @@ class WezTermCliBackend:
         new_window: bool = False,
         workspace: str | None = None,
         tab_title: str | None = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
+        budget = self._timeout_s if timeout_s is None else max(0.2, float(timeout_s))
+        deadline = time.monotonic() + budget
         subargs: list[str] = ["spawn"]
         if new_window:
             subargs.append("--new-window")
@@ -446,7 +475,11 @@ class WezTermCliBackend:
             subargs.append("--")
             subargs.extend(argv)
 
-        raw_out = self._run_cli(subargs).strip()
+        raw_out = self._run_cli(
+            subargs,
+            no_auto_start=False,
+            timeout_s=max(0.1, deadline - time.monotonic()),
+        ).strip()
         try:
             pane_id = int(raw_out.splitlines()[-1].strip())
         except (IndexError, ValueError) as exc:
@@ -463,22 +496,32 @@ class WezTermCliBackend:
         title_applied = False
         title_error: str | None = None
         if tab_title:
-            try:
-                self.set_tab_title(pane_id, tab_title)
-                title_applied = True
-            except TerminalControlError as exc:
-                title_error = str(exc)
+            remaining = deadline - time.monotonic()
+            if remaining < _MIN_OPTIONAL_STAGE_BUDGET_S:
+                title_error = "operation budget exhausted after pane creation"
+            else:
+                try:
+                    self._run_cli(
+                        ["set-tab-title", "--pane-id", str(pane_id), "--", tab_title],
+                        no_auto_start=True,
+                        timeout_s=remaining,
+                    )
+                    title_applied = True
+                except TerminalControlError as exc:
+                    title_error = str(exc)
 
         tab_id: int | None = None
         resolved_window_id: int | None = window_id
-        try:
-            for pane in self.list_panes():
-                if pane.pane_id == pane_id:
-                    tab_id = pane.tab_id
-                    resolved_window_id = pane.window_id
-                    break
-        except TerminalControlError:
-            pass
+        remaining = deadline - time.monotonic()
+        if remaining >= _MIN_OPTIONAL_STAGE_BUDGET_S:
+            try:
+                for pane in self.list_panes(timeout_s=remaining):
+                    if pane.pane_id == pane_id:
+                        tab_id = pane.tab_id
+                        resolved_window_id = pane.window_id
+                        break
+            except TerminalControlError:
+                pass
 
         result: dict[str, Any] = {
             "pane_id": pane_id,
@@ -491,22 +534,38 @@ class WezTermCliBackend:
         return result
 
     def focus_pane(self, pane_id: int) -> None:
-        self._run_cli(["activate-pane", "--pane-id", str(pane_id)])
+        self._run_cli(["activate-pane", "--pane-id", str(pane_id)], no_auto_start=True)
 
     def close_pane(self, pane_id: int) -> None:
-        self._run_cli(["kill-pane", "--pane-id", str(pane_id)])
+        self._run_cli(["kill-pane", "--pane-id", str(pane_id)], no_auto_start=True)
 
     def set_tab_title(self, pane_id: int, title: str) -> None:
-        self._run_cli(["set-tab-title", "--pane-id", str(pane_id), "--", title])
+        self._run_cli(["set-tab-title", "--pane-id", str(pane_id), "--", title], no_auto_start=True)
+
+
+class _InflightOpen:
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: dict[str, Any] | None = None
+        self.ok = False
 
 
 class TerminalControlRuntime:
     """Resident ``terminal-control-v1`` dispatcher owned by ``WorktreesRuntime``."""
 
-    def __init__(self, backend: TerminalBackend | None = None) -> None:
+    def __init__(
+        self,
+        backend: TerminalBackend | None = None,
+        *,
+        admitted: Callable[[], bool] | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._backend: TerminalBackend = backend if backend is not None else WezTermCliBackend()
+        self._admitted = admitted
         self._closed: str | None = "unready"
+        self._pane_worktrees: dict[int, str] = {}
+        self._open_receipts: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._open_inflight: dict[str, _InflightOpen] = {}
 
     def set_backend(self, backend: TerminalBackend) -> None:
         with self._lock:
@@ -523,6 +582,42 @@ class TerminalControlRuntime:
     def counts(self, server: ControlServer) -> dict[str, int]:
         return {ACTION: server.current_read_count(ACTION)}
 
+    def _check_admitted(self) -> tuple[TerminalBackend, dict[str, Any] | None]:
+        with self._lock:
+            closed = self._closed
+            backend = self._backend
+            admitted = self._admitted
+        if closed is not None:
+            return backend, error_envelope("unavailable", f"terminal control is {closed}")
+        if admitted is not None and not admitted():
+            return backend, error_envelope("unavailable", "terminal control owner is superseded")
+        return backend, None
+
+    def _list_panes_with_associations(self, backend: TerminalBackend) -> list[TerminalPane]:
+        panes = backend.list_panes()
+        live_ids = {p.pane_id for p in panes}
+        with self._lock:
+            stale = [pid for pid in self._pane_worktrees if pid not in live_ids]
+            for pid in stale:
+                self._pane_worktrees.pop(pid, None)
+            associations = dict(self._pane_worktrees)
+        enriched: list[TerminalPane] = []
+        for pane in panes:
+            explicit_wt = associations.get(pane.pane_id)
+            if explicit_wt is not None and pane.worktree_id != explicit_wt:
+                enriched.append(replace(pane, worktree_id=explicit_wt))
+            else:
+                enriched.append(pane)
+        return enriched
+
+    def _prune_receipts_locked(self, now: float) -> None:
+        expired = [key for key, (ts, _) in self._open_receipts.items() if now - ts > _OPEN_RECEIPT_TTL_S]
+        for key in expired:
+            self._open_receipts.pop(key, None)
+        while len(self._open_receipts) > _MAX_OPEN_RECEIPTS:
+            oldest = next(iter(self._open_receipts))
+            self._open_receipts.pop(oldest, None)
+
     def _resolve_target_pane_id(
         self,
         backend: TerminalBackend,
@@ -537,7 +632,7 @@ class TerminalControlRuntime:
         if has_pane:
             return _require_nonneg_int(pane_id, "pane_id"), None
         wt = _validate_single_line_str(worktree_id, "worktree_id", max_len=128)
-        matches = [pane for pane in backend.list_panes() if pane.worktree_id == wt]
+        matches = [pane for pane in self._list_panes_with_associations(backend) if pane.worktree_id == wt]
         if not matches:
             raise TerminalControlError(
                 f"no terminal pane found for worktree_id {wt!r}",
@@ -551,12 +646,125 @@ class TerminalControlRuntime:
             )
         return matches[0].pane_id, wt
 
+    def _handle_open(self, backend: TerminalBackend, payload: dict[str, Any]) -> dict[str, Any]:
+        if set(payload) - _OPEN_FIELDS:
+            raise TerminalControlError("unexpected fields for open")
+        argv = _validate_argv(payload["argv"]) if payload.get("argv") is not None else None
+        cwd = (
+            _validate_single_line_str(payload["cwd"], "cwd", max_len=1024)
+            if payload.get("cwd") is not None else None
+        )
+        window_id = (
+            _require_nonneg_int(payload["window_id"], "window_id")
+            if payload.get("window_id") is not None else None
+        )
+        raw_new_window = payload.get("new_window", False)
+        if type(raw_new_window) is not bool:
+            raise TerminalControlError("invalid new_window: expected boolean")
+        if raw_new_window and window_id is not None:
+            raise TerminalControlError("pass either new_window or window_id, not both")
+        workspace = (
+            _validate_single_line_str(payload["workspace"], "workspace", max_len=128)
+            if payload.get("workspace") is not None else None
+        )
+        if workspace is not None and not raw_new_window:
+            raise TerminalControlError("workspace requires new_window=true")
+        tab_title = (
+            _validate_single_line_str(payload["tab_title"], "tab_title")
+            if payload.get("tab_title") is not None else None
+        )
+        worktree_id = (
+            _validate_single_line_str(payload["worktree_id"], "worktree_id", max_len=128)
+            if payload.get("worktree_id") is not None else None
+        )
+        operation_key = (
+            _validate_single_line_str(payload["operation_key"], "operation_key", max_len=128)
+            if payload.get("operation_key") is not None else None
+        )
+        timeout_s = (
+            _validate_timeout_s(payload["timeout_s"])
+            if payload.get("timeout_s") is not None else None
+        )
+        if tab_title is None and worktree_id is not None:
+            tab_title = worktree_id
+
+        inflight: _InflightOpen | None = None
+        if operation_key is not None:
+            wait_target: _InflightOpen | None = None
+            with self._lock:
+                self._prune_receipts_locked(time.monotonic())
+                cached = self._open_receipts.get(operation_key)
+                if cached is not None:
+                    return {**cached[1], "replayed": True}
+                existing = self._open_inflight.get(operation_key)
+                if existing is not None:
+                    wait_target = existing
+                else:
+                    inflight = _InflightOpen()
+                    self._open_inflight[operation_key] = inflight
+            if wait_target is not None:
+                wait_budget = timeout_s if timeout_s is not None else DEFAULT_COMMAND_TIMEOUT_S
+                if not wait_target.done.wait(timeout=wait_budget):
+                    raise TerminalControlError(
+                        "concurrent open with matching operation_key timed out",
+                        code="timeout",
+                    )
+                if wait_target.ok and wait_target.result is not None:
+                    return {**wait_target.result, "replayed": True}
+                if wait_target.result is not None:
+                    return dict(wait_target.result)
+                raise TerminalControlError("concurrent open failed", code="command-failed")
+
+        try:
+            _, gate_err = self._check_admitted()
+            if gate_err is not None:
+                if inflight is not None:
+                    inflight.result = gate_err
+                return gate_err
+            opened = backend.open_pane(
+                argv=argv,
+                cwd=cwd,
+                window_id=window_id,
+                new_window=raw_new_window,
+                workspace=workspace,
+                tab_title=tab_title,
+                timeout_s=timeout_s,
+            )
+            pane_id = _opt_int(opened.get("pane_id"))
+            if worktree_id is not None and pane_id is not None:
+                with self._lock:
+                    self._pane_worktrees[pane_id] = worktree_id
+            result: dict[str, Any] = {
+                "ok": True,
+                "contract_version": CONTRACT_VERSION,
+                "backend": backend.name,
+                **opened,
+                **({"worktree_id": worktree_id} if worktree_id is not None else {}),
+                **({"operation_key": operation_key, "replayed": False} if operation_key is not None else {}),
+            }
+            if inflight is not None and operation_key is not None:
+                with self._lock:
+                    self._prune_receipts_locked(time.monotonic())
+                    self._open_receipts[operation_key] = (time.monotonic(), dict(result))
+                inflight.result = result
+                inflight.ok = True
+            return result
+        except TerminalControlError as exc:
+            err = error_envelope(exc.code, str(exc))
+            if inflight is not None:
+                inflight.result = err
+            return err
+        finally:
+            if inflight is not None and operation_key is not None:
+                with self._lock:
+                    if self._open_inflight.get(operation_key) is inflight:
+                        self._open_inflight.pop(operation_key, None)
+                inflight.done.set()
+
     def handle(self, payload: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
-            closed = self._closed
-            backend = self._backend
-        if closed is not None:
-            return error_envelope("unavailable", f"terminal control is {closed}")
+        backend, gate_err = self._check_admitted()
+        if gate_err is not None:
+            return gate_err
 
         try:
             cv = payload.get("contract_version", CONTRACT_VERSION)
@@ -594,7 +802,7 @@ class TerminalControlRuntime:
                     _require_nonneg_int(payload["window_id"], "window_id")
                     if payload.get("window_id") is not None else None
                 )
-                panes = backend.list_panes()
+                panes = self._list_panes_with_associations(backend)
                 if wt_filter is not None:
                     panes = [p for p in panes if p.worktree_id == wt_filter]
                 if ws_filter is not None:
@@ -609,52 +817,7 @@ class TerminalControlRuntime:
                 }
 
             if op == "open":
-                if set(payload) - _OPEN_FIELDS:
-                    raise TerminalControlError("unexpected fields for open")
-                argv = _validate_argv(payload["argv"]) if payload.get("argv") is not None else None
-                cwd = (
-                    _validate_single_line_str(payload["cwd"], "cwd", max_len=1024)
-                    if payload.get("cwd") is not None else None
-                )
-                window_id = (
-                    _require_nonneg_int(payload["window_id"], "window_id")
-                    if payload.get("window_id") is not None else None
-                )
-                raw_new_window = payload.get("new_window", False)
-                if type(raw_new_window) is not bool:
-                    raise TerminalControlError("invalid new_window: expected boolean")
-                if raw_new_window and window_id is not None:
-                    raise TerminalControlError("pass either new_window or window_id, not both")
-                workspace = (
-                    _validate_single_line_str(payload["workspace"], "workspace", max_len=128)
-                    if payload.get("workspace") is not None else None
-                )
-                if workspace is not None and not raw_new_window:
-                    raise TerminalControlError("workspace requires new_window=true")
-                tab_title = (
-                    _validate_single_line_str(payload["tab_title"], "tab_title")
-                    if payload.get("tab_title") is not None else None
-                )
-                worktree_id = (
-                    _validate_single_line_str(payload["worktree_id"], "worktree_id", max_len=128)
-                    if payload.get("worktree_id") is not None else None
-                )
-                if tab_title is None and worktree_id is not None:
-                    tab_title = worktree_id
-                opened = backend.open_pane(
-                    argv=argv,
-                    cwd=cwd,
-                    window_id=window_id,
-                    new_window=raw_new_window,
-                    workspace=workspace,
-                    tab_title=tab_title,
-                )
-                return {
-                    "ok": True,
-                    "contract_version": CONTRACT_VERSION,
-                    "backend": backend.name,
-                    **opened,
-                }
+                return self._handle_open(backend, payload)
 
             if op == "focus":
                 if set(payload) - _TARGET_FIELDS:
@@ -662,6 +825,9 @@ class TerminalControlRuntime:
                 pane_id, resolved_wt = self._resolve_target_pane_id(
                     backend, pane_id=payload.get("pane_id"), worktree_id=payload.get("worktree_id"),
                 )
+                _, recheck_err = self._check_admitted()
+                if recheck_err is not None:
+                    return recheck_err
                 backend.focus_pane(pane_id)
                 return {
                     "ok": True,
@@ -677,7 +843,12 @@ class TerminalControlRuntime:
                 pane_id, resolved_wt = self._resolve_target_pane_id(
                     backend, pane_id=payload.get("pane_id"), worktree_id=payload.get("worktree_id"),
                 )
+                _, recheck_err = self._check_admitted()
+                if recheck_err is not None:
+                    return recheck_err
                 backend.close_pane(pane_id)
+                with self._lock:
+                    self._pane_worktrees.pop(pane_id, None)
                 return {
                     "ok": True,
                     "contract_version": CONTRACT_VERSION,
@@ -692,6 +863,9 @@ class TerminalControlRuntime:
             pane_id, resolved_wt = self._resolve_target_pane_id(
                 backend, pane_id=payload.get("pane_id"), worktree_id=payload.get("worktree_id"),
             )
+            _, recheck_err = self._check_admitted()
+            if recheck_err is not None:
+                return recheck_err
             backend.set_tab_title(pane_id, title)
             return {
                 "ok": True,
@@ -726,12 +900,17 @@ def call_terminal_control(
     if not token:
         return error_envelope("monitor-unavailable", "resident status-monitor token is unavailable")
 
-    deadline = time.monotonic() + max(0.5, float(timeout))
+    effective_timeout = max(0.5, float(timeout))
+    wire_payload: dict[str, Any] = {"contract_version": CONTRACT_VERSION, **payload}
+    if wire_payload.get("op") == "open" and "timeout_s" not in wire_payload:
+        wire_payload["timeout_s"] = round(max(0.2, min(effective_timeout * 0.85, effective_timeout - 0.2)), 3)
+
+    deadline = time.monotonic() + effective_timeout
     request_bytes = encode_frame({
         "version": 1,
         "token": token,
         "action": ACTION,
-        "payload": {"contract_version": CONTRACT_VERSION, **payload},
+        "payload": wire_payload,
     })
     try:
         with socket.create_connection(
