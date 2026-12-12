@@ -4,7 +4,7 @@
   Copilot agent's work across a context-window boundary
 - **Scope:** leaf (child of [`agent-fabric`](../../agent-fabric/README.md))
 - **Status:** Active
-- **Last revised:** 2026-10-10
+- **Last revised:** 2026-12-12
 - **Reality docs:** [plugin README](../../../plugins/context-handoff/README.md),
   [continuation skill](../../../plugins/context-handoff/skills/context-handoff/SKILL.md),
   `plugins/context-handoff/skills/diagnosing-handoff-cutover/`, and the active
@@ -40,10 +40,19 @@ no host at all — is driving the process underneath it.
   effective settings or otherwise detected, continuity policy enhances native
   checkpoint/recovery and keeps a stable session rather than creating another
   session solely for context refresh. Operational pressure handling backs off
-  competing custom cutover when native support is viable; explicit handoff and
-  unsupported-venue recovery remain available. Settings select behavior, not
-  permission to invent unavailable tools or bypass policy. Compaction remains
-  emergency recovery rather than the planned continuity path.
+  competing custom cutover when native support is viable, keeping the plugin
+  thin (policy guidance, optional multi-model phase guardrail, and explicit
+  on-demand session transfer when a new owner or process is genuinely needed);
+  explicit handoff and unsupported-venue recovery remain available. Settings
+  select behavior, not permission to invent unavailable tools or bypass policy.
+  Compaction remains emergency recovery rather than the planned continuity
+  path.
+- **Ephemeral observability vs. durable handoff state** — only the handoff
+  baton and its worktree-owned lineage are durable state that must survive
+  process exit. Ephemeral observability signals (utilization samples, turn-1
+  seed-arrival hints, transient host probes) remain in-memory, best-effort,
+  and bounded to their relevance window — never persisted across session
+  resumes as a multi-phase commit or reconciliation ledger.
 
 - **Pressure monitor** — continuously tracks context utilization for the
   running session and classifies it into an escalating series of tiers as it
@@ -164,6 +173,12 @@ recipe — something a human can copy and act on themselves in a fresh session
 — is always produced alongside any automatic attempt, so a broken or absent
 automatic path never leaves the operator without a way forward.
 
+The interactive transcript is reserved for actionable continuity events
+(pressure thresholds, handoff initiation, manual fallback recipes, and genuine
+pickup failures), never recurring internal transport or telemetry retry noise.
+Any operator-visible warning is deduplicated and emitted at most once per
+distinct condition rather than repeated across turns or tool calls.
+
 ### Auditable succession
 
 The full chain of which session handed off to which successor, for a given
@@ -184,6 +199,12 @@ picked up, two would-be successors racing), the mechanism includes ongoing
 health-checking and recovery, not just a happy-path handoff — a stuck or
 failed handoff is something the system can detect and someone can diagnose,
 not a silent dead end.
+
+Turn-1 seed-arrival observation is a bounded, non-blocking, best-effort hint
+that lets a waiting predecessor finish sooner; explicit baton consumption,
+worktree head binding, and durable task claims remain the authoritative proof
+of pickup. Once the launch window passes or the handoff is consumed, stale
+launch-arrival hints settle without ongoing reconciliation.
 
 ## Behaviors
 
@@ -254,6 +275,25 @@ forced — the operator-visible surface says so plainly, in language a human
 reading the transcript live would understand without needing to know the
 mechanism's internals.
 
+### Self-healing, bounded failure with zero transcript spam
+
+Observation and signaling failures never trap a session in an infinite retry
+or warning loop. Transient retries are strictly bounded by time and relevance
+window; permanent or unrecoverable observation errors either self-repair or
+latch terminal immediately rather than deadlocking across session resumes.
+When an optional provider capability is absent or reports unavailable, the
+plugin degrades silently without persisting partial state or emitting repeated
+chat warnings.
+
+### Proportionate simplicity
+
+The policy plugin stays lean and single-responsibility: passive utilization
+and phase-window observation, durable baton storage/consumption/triggering/
+cancellation, and best-effort host signaling. Any persistent state or retry
+loop must prevent a concrete failure mode that existing authoritative owners
+(`agent-worktrees`, `agent-dispatch`, or the host SDK) cannot already answer,
+and must never strand a session in broken local state requiring manual cleanup.
+
 ## Non-Goals / Boundaries
 
 - `context-handoff` does not launch, terminate, or otherwise manage Copilot
@@ -263,6 +303,11 @@ mechanism's internals.
   head, succession storage, claims) — that ownership sits with
   `agent-worktrees` per [`plugins/agent-worktrees`](../agent-worktrees/README.md);
   `context-handoff` is a client of that durable state, not a second copy of it.
+- `context-handoff` does not maintain parallel durability ledgers, shadow
+  caches, or multi-phase commit protocols for ephemeral observability signals
+  (such as turn-1 seed-arrival hints), and does not run active client-side
+  persistence or retry loops against optional provider capabilities that are
+  unavailable or disabled.
 - `context-handoff` does not require any particular hosting mechanism to exist
   or be reachable — it degrades to a manual recipe rather than hard-depending
   on one.
@@ -307,3 +352,9 @@ mechanism's internals.
   evidence-faithful completeness checks, and safe transfer of background work.
   These guarantees preserve the policy/hosting boundary: runtime owners supply
   execution mechanics, while the baton carries responsibility and uncertainty.
+
+- **2026-12-12** — Tightened the durable-vs-ephemeral state boundary,
+  native-first thinness, best-effort turn-1 seed-arrival hints (distinct from
+  authoritative pickup proof), self-healing bounded failure with deduplicated
+  operator communication, silent degradation on unavailable optional provider
+  capabilities, and proportionate simplicity as a standing design constraint.
