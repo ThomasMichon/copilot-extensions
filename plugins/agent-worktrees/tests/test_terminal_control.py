@@ -23,10 +23,10 @@ from agent_worktrees import (
 class _FakeTerminalBackend:
     """In-memory TerminalBackend for runtime, control-server, and CLI tests."""
 
-    def __init__(self, panes: list[terminal_control.TerminalPane] | None = None, *, incarnation_id: str = "fake-inc-1") -> None:
+    def __init__(self, panes: list[terminal_control.TerminalPane] | None = None, *, incarnation_id: str | None = "fake-inc-1") -> None:
         self.panes: list[terminal_control.TerminalPane] = list(panes or [])
         self.available = True
-        self._incarnation = incarnation_id
+        self._incarnation: str | None = incarnation_id
         self.focused: list[int] = []
         self.closed: list[int] = []
         self.titles: list[tuple[int, str]] = []
@@ -43,7 +43,7 @@ class _FakeTerminalBackend:
     def executable_path(self) -> str | None:
         return "/fake/bin/terminal" if self.available else None
 
-    def incarnation(self) -> str:
+    def incarnation(self) -> str | None:
         return self._incarnation
 
     def list_panes(self, *, timeout_s: float | None = None) -> list[terminal_control.TerminalPane]:
@@ -590,7 +590,15 @@ def test_review_round2_persistence_concurrency_timeout_reconcile_legacy_and_main
     assert opened1["ok"] is True
     created_pane_id = opened1["pane_id"]
 
-    # Second runtime replays the persisted receipt without spawning again
+    # Second runtime replays the persisted receipt even after the pane title is renamed
+    shared_backend.panes = [
+        terminal_control.TerminalPane(
+            pane_id=p.pane_id, tab_id=p.tab_id, window_id=p.window_id,
+            title="renamed", tab_title="renamed", cwd=p.cwd,
+            is_active=p.is_active, workspace=p.workspace, worktree_id=None, machine=None,
+        )
+        for p in shared_backend.panes
+    ]
     replayed = rt2.handle({
         "contract_version": 1,
         "op": "open",
@@ -603,17 +611,18 @@ def test_review_round2_persistence_concurrency_timeout_reconcile_legacy_and_main
     assert replayed["replayed"] is True
     assert len(shared_backend.opened) == 1
 
-    # After mux restart (incarnation change or replaced pane), stale receipt is rejected
-    shared_backend._incarnation = "mux-inc-2"
-    stale_replay = rt2.handle({
-        "contract_version": 1,
-        "op": "open",
-        "argv": ["echo", "hi"],
-        "worktree_id": "persist-wt-77aa",
-        "operation_key": "persist-key-1",
-    })
-    assert stale_replay["ok"] is False
-    assert stale_replay["error"]["code"] == "stale-receipt"
+    # After mux restart (incarnation change) OR unobservable mux identity (None), stale receipt is rejected
+    for new_inc in ("mux-inc-2", None):
+        shared_backend._incarnation = new_inc
+        stale_replay = rt2.handle({
+            "contract_version": 1,
+            "op": "open",
+            "argv": ["echo", "hi"],
+            "worktree_id": "persist-wt-77aa",
+            "operation_key": "persist-key-1",
+        })
+        assert stale_replay["ok"] is False
+        assert stale_replay["error"]["code"] == "stale-receipt"
     shared_backend._incarnation = "mux-inc-1"
 
     # Relative --cwd on CLI is resolved to an absolute client path before dispatch

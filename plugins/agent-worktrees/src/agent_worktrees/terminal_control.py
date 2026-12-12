@@ -381,24 +381,25 @@ class TerminalControlRuntime:
                         stored_inc = existing_rec.get("incarnation")
                         current_inc = backend.incarnation()
                         cached_pid = cached_res.get("pane_id")
-                        cached_title = existing_rec.get("tab_title")
-                        cached_wt = existing_rec.get("worktree_id")
-                        stale = stored_inc != current_inc or type(cached_pid) is not int
+                        # Validate replay strictly by stable mux incarnation + live pane_id
+                        # (never mutable tab titles) so renames or partial title failures still replay,
+                        # while mux restarts or unobservable mux identity fail closed.
+                        stale = (
+                            not isinstance(stored_inc, str)
+                            or not stored_inc
+                            or not isinstance(current_inc, str)
+                            or not current_inc
+                            or stored_inc != current_inc
+                            or type(cached_pid) is not int
+                        )
                         if not stale:
                             try:
                                 live_panes = backend.list_panes()
                             except TerminalControlError:
                                 stale = True
                             else:
-                                live_match = [p for p in live_panes if p.pane_id == cached_pid]
-                                if len(live_match) != 1:
+                                if not any(p.pane_id == cached_pid for p in live_panes):
                                     stale = True
-                                else:
-                                    pane = live_match[0]
-                                    if isinstance(cached_wt, str) and cached_wt and pane.worktree_id != cached_wt:
-                                        stale = True
-                                    if isinstance(cached_title, str) and cached_title and pane.tab_title != cached_title:
-                                        stale = True
                         if stale:
                             stale_err = error_envelope(
                                 "stale-receipt",

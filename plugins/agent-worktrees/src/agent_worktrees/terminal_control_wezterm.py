@@ -140,7 +140,7 @@ class TerminalBackend(Protocol):
 
     def executable_path(self) -> str | None: ...
 
-    def incarnation(self) -> str: ...
+    def incarnation(self) -> str | None: ...
 
     def list_panes(self, *, timeout_s: float | None = None) -> list[TerminalPane]: ...
 
@@ -231,17 +231,38 @@ class WezTermCliBackend:
     def is_available(self) -> bool:
         return self.executable_path() is not None
 
-    def incarnation(self) -> str:
-        """Identify the active WezTerm mux socket incarnation so restarts invalidate old pane IDs."""
+    def incarnation(self) -> str | None:
+        """Identify the active WezTerm mux socket incarnation; return ``None`` if unobservable."""
         sock_env = os.environ.get("WEZTERM_UNIX_SOCKET", "").strip()
         if sock_env:
             sock_path = Path(sock_env)
             try:
                 st = sock_path.stat()
-                return f"wezterm:{sock_env}:{st.st_ino}:{st.st_ctime_ns}"
+                return f"wezterm:sock:{sock_env}:{st.st_ino}:{st.st_ctime_ns}"
             except OSError:
-                return f"wezterm:{sock_env}"
-        return f"wezterm:default:{self.executable_path() or 'missing'}"
+                return None
+        candidate_dirs: list[Path] = []
+        xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        if xdg:
+            candidate_dirs.append(Path(xdg) / "wezterm")
+        candidate_dirs.append(Path.home() / ".local" / "share" / "wezterm")
+        for directory in candidate_dirs:
+            if not directory.is_dir():
+                continue
+            try:
+                socks = sorted(
+                    p for p in directory.iterdir()
+                    if p.name.startswith(("gui-sock-", "wezterm-mux-"))
+                )
+            except OSError:
+                continue
+            if len(socks) == 1:
+                try:
+                    st = socks[0].stat()
+                    return f"wezterm:sock:{socks[0].name}:{st.st_ino}:{st.st_ctime_ns}"
+                except OSError:
+                    continue
+        return None
 
     def _run_cli(
         self,
