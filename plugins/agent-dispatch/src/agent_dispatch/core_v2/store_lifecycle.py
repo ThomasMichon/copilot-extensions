@@ -653,6 +653,7 @@ class _StoreLifecycleMixin:
         max_attempts: int | None = None,
         retry_after: float = 30.0,
         enqueue_session_cleanup: bool = True,
+        enqueue_workspace_key_cleanup: bool = True,
         now: float | None = None,
     ) -> bool:
         """Atomically tear down a timed-out or attempt-exhausted unattached launch."""
@@ -708,7 +709,7 @@ class _StoreLifecycleMixin:
                             " blocks_claim, request_json) VALUES (?, ?, NULL, ?, ?, ?, 1, ?)",
                             (task.pending_dedup_key, task_id, task.repo, task.target, ts, req_json),
                         )
-                    if not task.pending_worktree_id:
+                    if not task.pending_worktree_id and enqueue_workspace_key_cleanup:
                         store._conn.execute(
                             "INSERT OR IGNORE INTO v2_workspace_key_cleanups "
                             "(dedup_key, task_id, repo, target, created_at) "
@@ -848,11 +849,14 @@ class _StoreLifecycleMixin:
         now: float | None = None,
     ) -> bool:
         """Clear a stale ``parked_at`` marker when a parked submitted session is observed live again."""
+        _ = now
         store = cast("TaskStoreV2", self)
-        ts = time.time() if now is None else float(now)
         with store._lock:
+            # Preserve tasks.updated_at (as mark_submitted_parked and
+            # reconcile_lost_submitted_attachment do) so transport bookkeeping
+            # never invalidates an in-flight evaluator confirm/reject lock.
             cur = store._conn.execute(
-                "UPDATE tasks SET parked_at = NULL, updated_at = ? "
+                "UPDATE tasks SET parked_at = NULL "
                 "WHERE id = ? AND status = 'submitted' AND require_verification = 1 "
                 "AND attempt = ? AND parked_at IS NOT NULL "
                 "AND EXISTS ("
@@ -860,7 +864,7 @@ class _StoreLifecycleMixin:
                 "  WHERE a.id = ? AND a.task_id = tasks.id "
                 "    AND a.bridge_session_id = ? AND a.detached_at IS NULL"
                 ")",
-                (ts, task_id, expected_attempt, expected_attachment_id, expected_bridge_session_id),
+                (task_id, expected_attempt, expected_attachment_id, expected_bridge_session_id),
             )
             return cur.rowcount > 0
 

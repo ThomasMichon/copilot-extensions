@@ -5,9 +5,20 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, cast
 
-from .models import BridgeDeliveryTerminalError, BridgeSessionNotFoundError
+from .models import (
+    BridgeAdapterError,
+    BridgeDeliveryTerminalError,
+    BridgePreAdmissionError,
+    BridgeSessionNotFoundError,
+)
 from .store import LeaseOwnershipError, TaskRecordV2, TaskStatusV2
-from .supervisor_types import BridgeSessionStatus, CycleReport, format_inbox_prompt, park_dedup_key_for
+from .supervisor_types import (
+    BridgeSessionStatus,
+    CycleReport,
+    format_inbox_prompt,
+    park_dedup_key_for,
+    session_dedup_key_for,
+)
 
 if TYPE_CHECKING:
     from .supervisor import SupervisorV2
@@ -545,3 +556,82 @@ class _SupervisorSubmittedMixin:
             # successful nudge count so persistent Bridge failures back off cleanly.
             sup._idle_nudge_last[task.id] = ts
             report.errors.append(f"idle_nudge:{task.id}:{exc}")
+
+    def _handle_launch_failure(
+        self,
+        claimed: TaskRecordV2,
+        exc: Exception,
+        *,
+        dedup_key: str,
+        exec_project: str | None,
+        freshly_allocated_wt: str | None,
+        workspace_attempted: bool,
+        launch_attempted: bool,
+        consumes_new_slot: bool,
+        ts: float,
+        report: CycleReport,
+    ) -> bool:
+        """Reconcile a failed keyed launch (reclaim on exhaustion/deadline or yield with backoff).
+
+        Returns ``True`` when the failed launch still holds an active execution slot.
+        """
+        sup = cast("SupervisorV2", self)
+        log.warning("Keyed dispatch failed for task %s: %s", claimed.id, exc)
+        report.errors.append(f"dispatch:{claimed.id}:{exc}")
+        if freshly_allocated_wt is not None:
+            sup._store.enqueue_unadopted_workspace_cleanup(
+                freshly_allocated_wt,
+                task_id=claimed.id,
+                repo=exec_project or claimed.repo,
+                target=claimed.target or sup._target,
+                now=ts,
+            )
+        pre_admission = isinstance(exc, BridgePreAdmissionError)
+        uncertain_remote = bool(claimed.pending_launch_attempted) or (
+            launch_attempted and not pre_admission
+        )
+        deadline_reason = sup._resume_deadline_reason(claimed, ts=ts)
+        exhausted = (
+            sup._max_attempts is not None
+            and (claimed.failure_count + 1) >= sup._max_attempts
+        )
+        launched = launch_attempted or bool(claimed.pending_launch_attempted)
+        if (launched and (deadline_reason is not None or exhausted)) or (
+            not launched and exhausted and not isinstance(exc, BridgeAdapterError)
+        ):
+            ws_key_cleanup = sup._workspaces is not None and (
+                workspace_attempted
+                or bool(claimed.pending_launch_attempted)
+                or dedup_key != session_dedup_key_for(claimed)
+            )
+            reclaimed = sup._store.reclaim_timed_out_unattached_launch(
+                claimed.id,
+                supervisor_id=sup._supervisor_id,
+                expected_attempt=claimed.attempt,
+                reason=deadline_reason or "launch_max_attempts",
+                max_attempts=sup._max_attempts,
+                enqueue_session_cleanup=uncertain_remote,
+                enqueue_workspace_key_cleanup=ws_key_cleanup,
+                now=ts,
+            )
+            if reclaimed:
+                report.timed_out_rounds.append(claimed.id)
+                return bool(uncertain_remote and consumes_new_slot)
+            return False
+        backoff = min(300.0, 15.0 * (2 ** min(max(claimed.failure_count, 0), 5)))
+        preserve_key = (
+            uncertain_remote or workspace_attempted or bool(claimed.pending_worktree_id)
+        )
+        yielded = sup._store.yield_claimed_attempt(
+            claimed.id,
+            sup._supervisor_id,
+            expected_attempt=claimed.attempt,
+            note=f"dispatch_error:{type(exc).__name__}",
+            retry_after=backoff,
+            preserve_pending=preserve_key,
+            launch_attempted=uncertain_remote,
+            clear_launch_attempted=pre_admission and not uncertain_remote,
+            count_failure=True,
+            now=ts,
+        )
+        return bool(yielded and uncertain_remote and consumes_new_slot)

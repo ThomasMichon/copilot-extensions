@@ -22,7 +22,6 @@ from typing import Any
 
 from .models import (
     BridgeDeliveryTerminalError,
-    BridgePreAdmissionError,
     BridgeSessionNotFoundError,
     TaskStoreError,
     normalize_labels,
@@ -942,51 +941,18 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                     )
                 continue
             except Exception as exc:
-                log.warning("Keyed dispatch failed for task %s: %s", claimed.id, exc)
-                report.errors.append(f"dispatch:{claimed.id}:{exc}")
-                pre_admission = isinstance(exc, BridgePreAdmissionError)
-                uncertain_remote = bool(claimed.pending_launch_attempted) or (
-                    launch_attempted and not pre_admission
-                )
-                deadline_reason = self._resume_deadline_reason(claimed, ts=ts)
-                exhausted = (
-                    self._max_attempts is not None
-                    and (claimed.failure_count + 1) >= self._max_attempts
-                )
-                if (launch_attempted or claimed.pending_launch_attempted) and (
-                    deadline_reason is not None or exhausted
+                if self._handle_launch_failure(
+                    claimed,
+                    exc,
+                    dedup_key=dedup_key,
+                    exec_project=exec_project,
+                    freshly_allocated_wt=freshly_allocated_wt,
+                    workspace_attempted=workspace_attempted,
+                    launch_attempted=launch_attempted,
+                    consumes_new_slot=consumes_new_slot,
+                    ts=ts,
+                    report=report,
                 ):
-                    reclaimed = self._store.reclaim_timed_out_unattached_launch(
-                        claimed.id,
-                        supervisor_id=self._supervisor_id,
-                        expected_attempt=claimed.attempt,
-                        reason=deadline_reason or "launch_max_attempts",
-                        max_attempts=self._max_attempts,
-                        enqueue_session_cleanup=uncertain_remote,
-                        now=ts,
-                    )
-                    if reclaimed:
-                        report.timed_out_rounds.append(claimed.id)
-                        if uncertain_remote and consumes_new_slot:
-                            active_count += 1
-                    continue
-                backoff = min(300.0, 15.0 * (2 ** min(max(claimed.failure_count, 0), 5)))
-                preserve_key = (
-                    uncertain_remote or workspace_attempted or bool(claimed.pending_worktree_id)
-                )
-                yielded = self._store.yield_claimed_attempt(
-                    claimed.id,
-                    self._supervisor_id,
-                    expected_attempt=claimed.attempt,
-                    note=f"dispatch_error:{type(exc).__name__}",
-                    retry_after=backoff,
-                    preserve_pending=preserve_key,
-                    launch_attempted=uncertain_remote,
-                    clear_launch_attempted=pre_admission and not uncertain_remote,
-                    count_failure=True,
-                    now=ts,
-                )
-                if yielded and uncertain_remote and consumes_new_slot:
                     active_count += 1
                 continue
 

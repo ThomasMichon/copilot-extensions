@@ -4362,3 +4362,93 @@ def test_round29_reject_handoff_s1_to_s2_session_loss_preserves_workspace(tmp_pa
     s.close()
 
 
+def test_round30_clear_submitted_parked_preserves_updated_at_and_pre_launch_respects_max_attempts(
+    tmp_path: Path,
+) -> None:
+    """Round 29 Findings: clear_submitted_parked preserves tasks.updated_at; pre-Bridge failures respect max_attempts."""
+    repo = "forge.example/org/app"
+
+    # --- Finding [1]: Clearing parked_at on externally resumed submitted task preserves tasks.updated_at ---
+    db1 = tmp_path / "r30-updated-at.db"
+    q1 = TaskQueue(db1)
+    s1 = TaskStoreV2(db1)
+    b1 = _FakeBridge()
+    w1 = _FakeWorkspaces()
+    sup1 = SupervisorV2(
+        store=s1, bridge=b1, workspaces=w1, supervisor_id="lane:r30-ts",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+        suspended_probe_interval_seconds=30.0,
+    )
+    t1 = q1.create(
+        "Submitted TS", repo=repo, prompt="work", labels=["pr-review"],
+        require_verification=True, evaluator_ref="eval-1", now=10.0,
+    )
+    assert isinstance(t1, Task)
+    assert sup1.run_cycle(now=12.0).dispatched == [t1.id]
+    att1 = s1.active_attachment(t1.id)
+    assert att1 is not None
+    sub1 = q1.complete(t1.id, "lane:r30-ts", result={"ok": True}, now=14.0)
+    orig_updated_at = sub1.updated_at
+    b1.sessions[att1.bridge_session_id] = "idle"
+    assert sup1.run_cycle(now=16.0).parked_sessions == [t1.id]
+    # External resume brings session back to running -> clear_submitted_parked runs at ts=60.0.
+    b1.sessions[att1.bridge_session_id] = "running"
+    sup1.run_cycle(now=60.0)
+    rec1 = q1.get(t1.id)
+    assert rec1 is not None and rec1.updated_at == orig_updated_at
+    # In-flight verifier holding the original submission timestamp succeeds cleanly!
+    confirmed = q1.confirm(
+        t1.id,
+        actor="eval-1",
+        expected_generation=sub1.generation,
+        expected_owner_session_id=sub1.owner_session_id,
+        expected_updated_at=orig_updated_at,
+        now=62.0,
+    )
+    assert confirmed.status == "completed"
+    s1.close()
+
+    # --- Finding [2]: Venue-resolution and workspace-allocation failures respect --max-attempts ---
+    db2 = tmp_path / "r30-max-attempts.db"
+    s2 = TaskStoreV2(db2)
+    b2 = _FakeBridge()
+    w2 = _FakeWorkspaces()
+
+    def _broken_resolver(_r: str | None, _t: str | None) -> str | None:
+        raise RuntimeError("venue unavailable")
+
+    sup_venue = SupervisorV2(
+        store=s2, bridge=b2, workspaces=w2, supervisor_id="lane:r30-venue",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+        max_attempts=2, execution_project_resolver=_broken_resolver,
+    )
+    tv = s2.create_task(repo=repo, prompt="venue fail", labels=["pr-review"], now=10.0).task
+    sup_venue.run_cycle(now=12.0)
+    rv1 = s2.get_task(tv.id)
+    assert rv1 is not None and rv1.status.value == "queued" and rv1.failure_count == 1
+    sup_venue.run_cycle(now=60.0)
+    rv2 = s2.get_task(tv.id)
+    assert rv2 is not None and rv2.status.value == "dead_letter" and rv2.failure_count == 2
+    assert s2.list_workspace_key_cleanups(repo=repo) == []
+
+    class _BrokenWorkspaces(_FakeWorkspaces):
+        def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
+            raise RuntimeError("worktree alloc failed")
+
+    w3 = _BrokenWorkspaces()
+    sup_ws = SupervisorV2(
+        store=s2, bridge=b2, workspaces=w3, supervisor_id="lane:r30-ws",
+        repo=repo, target="pr-reviewer", labels=["ws-fail"],
+        max_attempts=2,
+    )
+    tw = s2.create_task(repo=repo, prompt="ws fail", labels=["ws-fail"], now=70.0).task
+    sup_ws.run_cycle(now=72.0)
+    rw1 = s2.get_task(tw.id)
+    assert rw1 is not None and rw1.status.value == "queued" and rw1.failure_count == 1
+    sup_ws.run_cycle(now=120.0)
+    rw2 = s2.get_task(tw.id)
+    assert rw2 is not None and rw2.status.value == "dead_letter" and rw2.failure_count == 2
+    assert len(s2.list_workspace_key_cleanups(repo=repo)) == 1
+    s2.close()
+
+
