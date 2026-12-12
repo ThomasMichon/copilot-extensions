@@ -262,11 +262,7 @@ def test_complete_application_portfolio_builds_once_and_publishes_only_after_rea
             assert calls[-1] == "readback:worktree-manager"
         else:
             assert not any(call.startswith("readback:") for call in calls)
-    assert preparation_permissions[:3] == [
-        ("check", output.parent, {"ancestor": True}),
-        ("ancestors", output.parent, {}),
-        ("check", Path(cast(Callable[[Path], str], getattr(local, "native_retained_path"))(output)), {"private": True}),
-    ]
+    assert preparation_permissions == []
 
 
 @pytest.mark.parametrize("absolute_deadline", [False, True])
@@ -621,7 +617,7 @@ def test_profile_worker_only_reports_a_miss_for_explicit_reuse(tmp_path: Path, m
         )
 
     monkeypatch.setattr(preparation_process, "run", run)
-    args: tuple[Path, dict[str, Any], Path, tuple[str, ...], dict[str, Any], SimpleNamespace] = (tmp_path, {}, tmp_path / "incoming", ("agent-worktrees",), {},
+    args: tuple[Path, dict[str, Any], Path, tuple[str, ...], dict[str, Any], Any] = (tmp_path, {}, tmp_path / "incoming", ("agent-worktrees",), {},
             SimpleNamespace(venv_python=Path("python"), record={}))
     options: _ReuseOptions = dict(uv="uv", deadline=deadline, reuse_source=previous)
     if outcome in {"failed", "wrong-snapshot"}:
@@ -720,7 +716,7 @@ def test_explicit_standalone_identity_preserves_plugin_names(record: dict[str, A
 ], ids=["traversal", "path", "unregistered", "invalid-type", "plugin-alias"])
 def test_unknown_or_masquerading_components_refuse(record: dict[str, Any]) -> None:
     with pytest.raises(PromotionArtifactError, match="identity"):
-        artifacts._artifact_label(record)
+        getattr(artifacts, "_artifact_label")(record)
 
 
 def test_candidate_inventory_keeps_same_name_plugin_and_standalone_distinct(tmp_path: Path) -> None:

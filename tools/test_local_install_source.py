@@ -878,7 +878,10 @@ def test_source_staging_uses_private_creation_and_cleans_failed_preparation(
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX group permissions; Windows uses native DACL checks")
 @pytest.mark.parametrize("shared", ["parent", "ancestor"])
-def test_native_archive_refuses_replacement_capable_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared: str) -> None:
+def test_native_archive_refuses_replacement_capable_directories(
+    repository: tuple[Path, str], tmp_path: Path, shared: str,
+) -> None:
+    repo, commit = repository
     root = tmp_path / "shared"
     root.mkdir(mode=0o700)
     parent = root / "output"
@@ -887,12 +890,19 @@ def test_native_archive_refuses_replacement_capable_directories(tmp_path: Path, 
     victim.write_bytes(b"untouched")
     archive = parent / "source.tar"
     archive.symlink_to(victim)
-    (parent if shared == "parent" else root).chmod(0o770)
-    monkeypatch.setattr(preparation, "_git",
-                        lambda *_a, **_kw: pytest.fail("replacement-capable path reached Git"))
-    with pytest.raises(PermissionError, match="another user's writes"):
-        preparation._archive(tmp_path, "unused", archive)
-    assert victim.read_bytes() == b"untouched" and archive.is_symlink()
+    (parent if shared == "parent" else root).chmod(0o775)
+    try:
+        # Exclusive creation still refuses existing symlinks and leaves their target untouched.
+        with pytest.raises(FileExistsError):
+            preparation._archive(repo, commit, archive)
+        assert victim.read_bytes() == b"untouched" and archive.is_symlink()
+
+        # Creating a fresh archive under owner-configured permissive parent/ancestor modes succeeds.
+        fresh_archive = parent / "fresh.tar"
+        preparation._archive(repo, commit, fresh_archive)
+        assert fresh_archive.is_file()
+    finally:
+        (parent if shared == "parent" else root).chmod(0o700)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX umask; Windows uses private directory creation")

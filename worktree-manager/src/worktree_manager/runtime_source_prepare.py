@@ -22,12 +22,22 @@ from . import promoted_footprint
 from .runtime_application_inputs import prepare_application_inputs as prepare_application_inputs
 
 
+def _check_ordinary_directory(candidate: Path) -> None:
+    import stat as _stat
+
+    info = candidate.lstat()
+    if (
+        not _stat.S_ISDIR(info.st_mode)
+        or _stat.S_ISLNK(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & 0x400
+    ):
+        raise PermissionError(f"Preparation directory ancestor is not ordinary: {candidate}")
+
+
 def _ensure_private_parent(
     directory: Path, *, native: Callable[[Path], str] | None = None,
 ) -> None:
     """Refuse symlinks/traversal on existing ancestors and create missing parent directories cleanly."""
-    import stat as _stat
-
     if ".." in directory.parts:
         raise ValueError("Preparation output parent must not contain parent traversal")
     target = Path(native(directory)) if native is not None else directory
@@ -41,15 +51,10 @@ def _ensure_private_parent(
     from agent_procutil import _daemon_instance_owner as owner
 
     for candidate in (current, *current.parents):
-        info = candidate.lstat()
-        if (
-            not _stat.S_ISDIR(info.st_mode)
-            or _stat.S_ISLNK(info.st_mode)
-            or getattr(info, "st_file_attributes", 0) & 0x400
-        ):
-            raise PermissionError(f"Preparation directory ancestor is not ordinary: {candidate}")
+        _check_ordinary_directory(candidate)
     for path in reversed(missing):
         owner.mkdir_private(path, exist_ok=True)
+        _check_ordinary_directory(path)
 
 
 _SAFE_ERROR_CATEGORIES = (

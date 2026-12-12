@@ -13,7 +13,7 @@ import time
 from contextlib import contextmanager
 from collections.abc import Iterator
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -46,7 +46,7 @@ def test_profile_worker_starts_in_preparer_runtime_not_build_only_environment(
     monkeypatch.setattr(preparation_process, "run", start_worker)
     assert local._prepare_profiles(
         tmp_path, {}, output, ("demo",), {},
-        SimpleNamespace(venv_python=tmp_path / "build-only-python", record={}),
+        cast(Any, SimpleNamespace(venv_python=tmp_path / "build-only-python", record={})),
         uv="unused", deadline=deadline,
     ) == expected
     assert len(calls) == 1 and calls[0][0] == sys.executable
@@ -313,7 +313,7 @@ def reusable_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     wheel = previous / "wheels/demo/demo-1.0.0-py3-none-any.whl"
     wheel.parent.mkdir(parents=True)
     wheel.write_bytes(_wheel_bytes("demo", "1.0.0", payload=body))
-    trusted = local._load_module(Path(builder.__file__), "_local_reuse_fixture_builder")
+    trusted: Any = local._load_module(Path(builder.__file__), "_local_reuse_fixture_builder")
     trusted.REPO, trusted.PLUGINS_DIR, trusted.LIBS_DIR = source, source / "plugins", source / "libs"
     manifest = _complete_manifest({
         "schema": "copilot-extensions.python-artifact-manifest", "schema_version": 3,

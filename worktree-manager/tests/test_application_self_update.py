@@ -1105,3 +1105,46 @@ def test_real_footprints_produce_routes_local_promoted_override_to_local_prepare
     refusals = receivers.RealFootprints().preflight(home, prepared=False)
     assert any(item["reason"] == "stage-promoted-footprint-override-invalid" for item in refusals)
 
+
+@pytest.mark.parametrize("mode", [0o775, 0o777])
+def test_manager_preparation_helpers_accept_owner_modes_and_refuse_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int,
+) -> None:
+    ancestor = tmp_path / f"anc-{mode:o}"
+    parent = ancestor / "parent"
+    parent.mkdir(parents=True)
+    if os.name != "nt":
+        ancestor.chmod(mode)
+        parent.chmod(mode)
+    try:
+        nested = parent / "missing-a" / "missing-b"
+        preparation._ensure_private_parent(nested)
+        assert nested.is_dir()
+
+        monkeypatch.setattr(
+            "worktree_manager.runtime_application_update.tempfile.gettempdir",
+            lambda: str(parent),
+        )
+        with update._acquisition_root(tmp_path / "app-root", disposable=True) as cache:
+            assert cache.is_dir() and cache.parent == parent
+        assert not cache.exists()
+    finally:
+        if os.name != "nt":
+            parent.chmod(0o700)
+            ancestor.chmod(0o700)
+
+    # Symlink / junction ancestor is still refused by _ensure_private_parent.
+    real_target = tmp_path / "real-target"
+    real_target.mkdir()
+    link = tmp_path / "linked-parent"
+    if os.name == "nt":
+        subprocess.run(
+            [os.environ["COMSPEC"], "/c", "mklink", "/J", str(link), str(real_target)],
+            check=True, capture_output=True, **no_window_kwargs(),
+        )
+    else:
+        link.symlink_to(real_target, target_is_directory=True)
+    with pytest.raises(PermissionError, match="not ordinary"):
+        preparation._ensure_private_parent(link / "child")
+    assert not (real_target / "child").exists()
+
