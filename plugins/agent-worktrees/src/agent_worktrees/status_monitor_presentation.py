@@ -13,14 +13,13 @@ from typing import Any
 
 from agent_remote_driver.mux_creation import is_psmux
 
-from . import config as cfg, config_cache, push_timeout, sessions
+from . import config as cfg, config_cache, push_timeout
 from . import status_bar_cli, status_monitor_native, status_monitor_runtime
 from .closure_descriptor import interpret_descriptor_payload
 from .monitor_projection_cache import ProjectedSegments, SegmentOwner
 from .mux_state_projection import render_projected_segment
 from .observation_progress import inventory_scope
 
-_DEFAULT_HAS_MUX_SESSION = sessions.has_mux_session
 _PRESENTATION_CACHE_MAX = 64
 _presentation_cache_lock = threading.Lock()
 _presentation_cache: collections.OrderedDict[tuple[str, str, int, str | None], _ComputedProject] = (

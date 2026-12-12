@@ -3456,8 +3456,7 @@ def _monitor_sweep(
     # set" (served can miss a genuinely live session for reasons unrelated to
     # whether it is safe to act -- e.g. a stale project scope on this tick).
     if mux_bin:
-        from .status_monitor_presentation import _DEFAULT_HAS_MUX_SESSION
-        use_live_mux = sessions.has_mux_session is _DEFAULT_HAS_MUX_SESSION
+        use_live_mux = getattr(sessions.has_mux_session, "__module__", "").endswith(".sessions")
         scan_projects = [] if (use_live_mux and not any(n.startswith("wt-") for n in live)) else list(warm_projects)
         active_project = cfg.active_project()
         if scan_projects or not use_live_mux or any(n.startswith("wt-") for n in live):
