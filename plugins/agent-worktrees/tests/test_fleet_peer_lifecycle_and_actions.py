@@ -117,6 +117,20 @@ def test_parse_peer_spec_payload_validation() -> None:
             "ssh_alias": "node-b",
             "platform": "plan9",
         })
+    with pytest.raises(FleetMirrorError, match="NUL"):
+        parse_peer_spec_payload({
+            "origin_env_id": "node-b:linux",
+            "project": "demo",
+            "ssh_alias": "node-b",
+            "remote_command": ["agent-worktrees", "bad\x00arg"],
+        })
+    with pytest.raises(FleetMirrorError, match="invalid peer remote_command"):
+        PeerSpec(
+            origin_env_id="node-b:linux",
+            project="demo",
+            ssh_alias="node-b",
+            remote_command=("agent-worktrees", "bad\x00arg"),
+        )
 
 
 def test_fleet_mirror_runtime_peer_lifecycle_and_shutdown(tmp_path: Path) -> None:
@@ -171,10 +185,66 @@ def test_fleet_mirror_runtime_peer_lifecycle_and_shutdown(tmp_path: Path) -> Non
     remaining = runtime.handle(READ_ACTION, {"contract_version": 1, "project": "demo"})
     assert [entry["wt"]["id"] for entry in remaining["worktrees"]] == ["wt-b1"]
 
-    # Closing runtime tears down all remaining subscribers cleanly.
+    # Closing runtime signals stop non-blockingly; wait_closed joins workers cleanly.
     runtime.close("shutdown")
+    assert runtime.wait_closed(timeout=3.0) is True
     assert "node-b:linux" in adapter.closed
     assert runtime.peer_controller.status()["active"] is False
+
+
+def test_fleet_mirror_runtime_close_is_nonblocking_and_serialized_with_activate(tmp_path: Path) -> None:
+    release_stream = threading.Event()
+    entered_stream = threading.Event()
+
+    class _SlowStopAdapter:
+        def open_stream(
+            self,
+            peer: PeerSpec,
+            *,
+            after_generation: str | None,
+            after_revision: int | None,
+            stop_event: threading.Event,
+        ) -> Iterator[dict[str, Any]]:
+            del peer, after_generation, after_revision
+            entered_stream.set()
+            stop_event.wait(timeout=2.0)
+            release_stream.wait(timeout=2.0)
+            return iter(())
+
+    runtime = FleetMirrorRuntime(tmp_path / "fleet-slow.sqlite3", peer_adapter=_SlowStopAdapter())
+    assert runtime.activate(generation="host-gen-slow") is True
+    runtime.handle(
+        APPLY_ACTION,
+        {
+            "contract_version": 1,
+            "op": "reconcile_peers",
+            "peers": [{"origin_env_id": "node-b:linux", "project": "demo", "ssh_alias": "node-b"}],
+        },
+    )
+    assert entered_stream.wait(timeout=2.0)
+
+    # close() must return immediately without joining the slow worker thread.
+    t0 = time.monotonic()
+    runtime.close("shutdown")
+    assert time.monotonic() - t0 < 0.25
+    assert runtime.peer_controller.status()["active"] is False
+
+    release_stream.set()
+    assert runtime.wait_closed(timeout=3.0) is True
+
+    # Interleaving activate() and close() across threads must never leave active peers after close.
+    for idx in range(5):
+        threads = [
+            threading.Thread(target=runtime.activate, kwargs={"generation": f"gen-{idx}"}),
+            threading.Thread(target=runtime.close, args=("shutdown",)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=2.0)
+        runtime.close("final-shutdown")
+        assert runtime.wait_closed(timeout=2.0) is True
+        assert runtime.peer_controller.status()["active"] is False
 
 
 def test_reconcile_from_machines_excludes_local_and_starts_remote(tmp_path: Path) -> None:
@@ -238,7 +308,7 @@ def test_remote_action_validation_and_command_building() -> None:
 
     stop_req = RemoteActionRequest(peer=linux_peer, action="stop", worktree_id="wt-1", grace_seconds=15)
     assert build_remote_action_parts(stop_req) == [
-        "agent-worktrees", "--project", "demo", "stop", "--worktree-id", "wt-1", "--json", "--grace", "15",
+        "agent-worktrees", "--project", "demo", "restart", "wt-1", "--json", "--settle-timeout", "15",
     ]
 
     policy_req = RemoteActionRequest(

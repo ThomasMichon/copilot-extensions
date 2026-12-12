@@ -55,8 +55,10 @@ def parse_peer_spec_payload(raw: object) -> PeerSpec:
     if not isinstance(shell, str):
         raise FleetMirrorError("invalid peer shell")
     raw_cmd = raw.get("remote_command", [])
-    if not isinstance(raw_cmd, list) or not all(isinstance(part, str) and part for part in raw_cmd):
-        raise FleetMirrorError("peer remote_command must be a list of non-empty strings")
+    if not isinstance(raw_cmd, list) or not all(
+        isinstance(part, str) and part and "\x00" not in part for part in raw_cmd
+    ):
+        raise FleetMirrorError("peer remote_command must be a list of non-empty strings without NUL bytes")
     forward_port = raw.get("forward_port")
     if forward_port is not None and type(forward_port) is not int:
         raise FleetMirrorError("peer forward_port must be an integer or null")
@@ -156,8 +158,17 @@ class FleetPeerController:
                 "peers": peers,
             }
 
-    def stop(self, *, timeout: float = 5.0) -> None:
-        """Stop all active peer subscribers cleanly on monitor shutdown or demotion."""
+    def request_stop(self) -> None:
+        """Signal all peer subscribers to stop without blocking or touching SQLite."""
         with self._lock:
             self._active = False
-            self._manager.stop(timeout=timeout)
+            self._manager.request_stop()
+
+    def wait_stopped(self, *, timeout: float = 5.0) -> bool:
+        """Join stopped peer workers and settle their mirror connection states."""
+        return self._manager.wait_stopped(timeout=timeout)
+
+    def stop(self, *, timeout: float = 5.0) -> None:
+        """Stop all active peer subscribers cleanly on monitor shutdown or demotion."""
+        self.request_stop()
+        self.wait_stopped(timeout=timeout)

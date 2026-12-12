@@ -152,9 +152,9 @@ def build_remote_action_parts(request: RemoteActionRequest) -> list[str]:
     if request.action == "resume":
         return [*base, "embody", "--worktree-id", request.worktree_id, "--resume-head", "--json"]
     if request.action == "stop":
-        parts = [*base, "stop", "--worktree-id", request.worktree_id, "--json"]
+        parts = [*base, "restart", request.worktree_id, "--json"]
         if request.grace_seconds is not None:
-            parts.extend(["--grace", str(request.grace_seconds)])
+            parts.extend(["--settle-timeout", str(request.grace_seconds)])
         return parts
     assert request.startup_policy is not None
     return [

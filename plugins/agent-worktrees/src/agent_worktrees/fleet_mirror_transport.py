@@ -6,6 +6,7 @@ import json
 import math
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -142,6 +143,7 @@ class FleetMirrorRuntime:
         read_elected: Callable[[], bool] | None = None,
         peer_adapter: FleetTransportAdapter | None = None,
     ) -> None:
+        self._lifecycle_lock = threading.Lock()
         self._condition = threading.Condition()
         self._subscribers: dict[object, dict[str, Any]] = {}
         self._closed: str | None = "unready"
@@ -161,39 +163,47 @@ class FleetMirrorRuntime:
         authority_check: Callable[[], bool] | None = None,
     ) -> bool:
         """Activate mirror admission; isolate DB errors so monitor startup never aborts."""
-        try:
-            if generation is not None:
-                self.store.activate(generation=generation, authority_check=authority_check)
-        except (sqlite3.Error, OSError, FleetMirrorError) as exc:
+        with self._lifecycle_lock:
+            try:
+                if generation is not None:
+                    self.store.activate(generation=generation, authority_check=authority_check)
+            except (sqlite3.Error, OSError, FleetMirrorError) as exc:
+                with self._condition:
+                    self._closed = "unavailable"
+                    self._init_error = str(exc)
+                    for subscriber in self._subscribers.values():
+                        subscriber["closed"] = "unavailable"
+                    self._condition.notify_all()
+                self.peer_controller.request_stop()
+                return False
             with self._condition:
-                self._closed = "unavailable"
-                self._init_error = str(exc)
-                for subscriber in self._subscribers.values():
-                    subscriber["closed"] = "unavailable"
+                self._closed = None
+                self._init_error = None
                 self._condition.notify_all()
-            return False
-        with self._condition:
-            self._closed = None
-            self._init_error = None
-            self._condition.notify_all()
-        self.peer_controller.activate()
-        return True
+            self.peer_controller.activate()
+            return True
 
     def close(self, reason: str) -> None:
-        with self._condition:
-            self._closed = reason
-            for subscriber in self._subscribers.values():
-                subscriber["closed"] = reason
-            self._condition.notify_all()
-        self.peer_controller.stop()
+        """Close admission and signal peer workers non-blockingly (safe under monitor state_lock)."""
+        with self._lifecycle_lock:
+            with self._condition:
+                self._closed = reason
+                for subscriber in self._subscribers.values():
+                    subscriber["closed"] = reason
+                self._condition.notify_all()
+            self.peer_controller.request_stop()
 
     def active_count(self) -> int:
         with self._condition:
             return len(self._subscribers)
 
     def wait_closed(self, timeout: float) -> bool:
+        """Wait for feed subscribers and peer subscription workers to settle outside state_lock."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
         with self._condition:
-            return self._condition.wait_for(lambda: not self._subscribers, timeout=timeout)
+            subs_closed = self._condition.wait_for(lambda: not self._subscribers, timeout=max(0.0, deadline - time.monotonic()))
+        peers_stopped = self.peer_controller.wait_stopped(timeout=max(0.05, deadline - time.monotonic()))
+        return subs_closed and peers_stopped
 
     def counts(self, server: ControlServer) -> dict[str, int]:
         return {
