@@ -130,6 +130,9 @@ class SupervisorCycleReconciliation:
                     if unit.proc.poll() is None:
                         continue
             if unit.proc.poll() is None:
+                if (now - unit.started_at) >= 60.0 and (unit.rapid_crashes or unit.restart_after):
+                    unit.rapid_crashes = 0
+                    unit.restart_after = 0.0
                 continue  # still running
             # crashed
             if unit.kind == RegistrationKind.PLUGIN_COMPANION:
@@ -164,9 +167,26 @@ class SupervisorCycleReconciliation:
                 unit.proc = None
                 summary.skipped.append(rid)
                 continue
+            if unit.crashed_at is None:
+                unit.crashed_at = now
+            uptime = unit.crashed_at - unit.started_at
+            if uptime >= 60.0:
+                unit.rapid_crashes = 0
+                unit.restart_after = 0.0
             if unit.restart_after and now < unit.restart_after:
                 continue  # still in backoff
             unit.restarts += 1
+            rapid_crashes = (
+                1 if uptime >= 60.0 else unit.rapid_crashes + 1
+            )
+            backoff_delay = (
+                self.restart_backoff
+                if rapid_crashes <= 1 or self.restart_backoff <= 0
+                else min(
+                    self.restart_backoff * (2 ** min(rapid_crashes - 1, 6)),
+                    max(self.restart_backoff, 300.0),
+                )
+            )
             self._units.pop(rid, None)
             # Any in-flight health probe belonged to the crashed process;
             # never let it linger and have its (stale) result silently
@@ -177,7 +197,8 @@ class SupervisorCycleReconciliation:
             revived = self._units.get(rid)
             if revived is not None:
                 revived.restarts = unit.restarts
-                revived.restart_after = now + self.restart_backoff
+                revived.rapid_crashes = rapid_crashes
+                revived.restart_after = now + backoff_delay
 
         # 4. start newly-registered units
         for rid, reg in desired.items():

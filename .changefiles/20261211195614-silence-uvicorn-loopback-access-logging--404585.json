@@ -1,0 +1,9 @@
+{
+  "comment": "Silence uvicorn loopback access logging by default, add exponential crash-loop backoff for rapid child exits, and reuse pool-metadata desired registrations within the same reconcile cycle",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
