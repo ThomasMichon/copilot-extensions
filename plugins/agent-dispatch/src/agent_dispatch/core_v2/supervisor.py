@@ -85,6 +85,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
         heartbeat: bool = True,
         reconcile_any_target: bool = False,
         active_slots_fn: Callable[[], int] | None = None,
+        execution_project_resolver: Callable[[str | None, str | None], str | None] | None = None,
         suspended_probe_interval_seconds: float = 300.0,
         park_retry_base_seconds: float = 15.0,
         steer_retry_base_seconds: float = 15.0,
@@ -122,6 +123,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
         self._reconcile_any_target = bool(reconcile_any_target)
         self._scope_target: str | None = None if self._reconcile_any_target else target
         self._active_slots_fn = active_slots_fn
+        self._execution_project_resolver = execution_project_resolver
         self._suspended_probe_interval_seconds = max(0.0, float(suspended_probe_interval_seconds))
         self._park_retry_base_seconds = max(0.0, float(park_retry_base_seconds))
         self._steer_retry_base_seconds = max(0.0, float(steer_retry_base_seconds))
@@ -231,7 +233,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         released = self._release_workspace_scoped(
                             att.worktree_id,
                             task_id=task.id,
-                            repo=task.repo,
+                            repo=task.execution_project or task.repo,
                         )
                         if not released:
                             continue
@@ -777,15 +779,21 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     active_count += 1
                 continue
             dedup_key = claimed.pending_dedup_key or session_dedup_key_for(claimed)
+            eff_target = claimed.target or self._target
             freshly_allocated_wt: str | None = None
             workspace_attempted = False
             launch_attempted = bool(claimed.pending_launch_attempted)
+            exec_project: str | None = claimed.execution_project
             try:
+                if exec_project is None and self._execution_project_resolver is not None:
+                    resolved = self._execution_project_resolver(claimed.repo, eff_target)
+                    exec_project = resolved.strip() if isinstance(resolved, str) and resolved.strip() else None
+                exec_repo = exec_project or claimed.repo
                 worktree_id = claimed.pending_worktree_id
                 if worktree_id is None and self._workspaces is not None:
                     workspace_attempted = True
                     worktree_id = self._workspaces.ensure_workspace(
-                        repo=claimed.repo,
+                        repo=exec_repo,
                         task_id=claimed.id,
                         dedup_key=dedup_key,
                     )
@@ -797,6 +805,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         self._supervisor_id,
                         expected_attempt=claimed.attempt,
                         worktree_id=worktree_id,
+                        execution_project=exec_project,
                         now=ts,
                     )
                     freshly_allocated_wt = None
@@ -817,7 +826,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                 if self._workspaces is not None:
                     resolve_fn = getattr(self._workspaces, "resolve_project", None)
                     if callable(resolve_fn):
-                        workspace_project = str(resolve_fn(claimed.repo))
+                        workspace_project = str(resolve_fn(exec_repo))
                 ensure_params = inspect.signature(self._bridge.ensure_session).parameters
                 ensure_kwargs: dict[str, Any] = {}
                 if "project" in ensure_params:
@@ -831,7 +840,6 @@ class SupervisorV2(_SupervisorRoundsMixin):
                 # Negotiate Bridge protocol / capability support BEFORE marking a potentially
                 # accepted launch so definitive pre-effect rejections (e.g. old protocol version
                 # or unsupported directory creation) never reserve cleanup capacity or slots.
-                eff_target = claimed.target or self._target
                 is_remote = bool(eff_target and eff_target != "local")
                 check_ws = getattr(self._bridge, "require_workspace_creation_support", None)
                 if callable(check_ws):
@@ -879,6 +887,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     expected_attempt=claimed.attempt,
                     included_inbox_ids=pre_launch_inbox_ids,
                     launch_prompt=launch_prompt,
+                    execution_project=exec_project,
                     now=ts,
                 )
                 launch_attempted = True
@@ -908,7 +917,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     self._store.enqueue_unadopted_workspace_cleanup(
                         freshly_allocated_wt,
                         task_id=claimed.id,
-                        repo=claimed.repo,
+                        repo=exec_project or claimed.repo,
                         target=claimed.target or self._target,
                         now=ts,
                     )

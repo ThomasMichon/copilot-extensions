@@ -88,11 +88,12 @@ class _StoreCleanupsMixin:
         )
         with store._lock:
             rows = store._conn.execute(
-                "SELECT wc.worktree_id, wc.task_id, COALESCE(wc.repo, t.repo) AS eff_repo, "
+                "SELECT wc.worktree_id, wc.task_id, "
+                "COALESCE(t.execution_project, wc.repo, t.repo) AS eff_repo, "
                 "t.target_machine AS target_machine "
                 "FROM v2_workspace_cleanups wc "
                 "LEFT JOIN tasks t ON t.id = wc.task_id "
-                "WHERE (? IS NULL OR COALESCE(wc.repo, t.repo) = ?) "
+                "WHERE (? IS NULL OR COALESCE(t.repo, wc.repo) = ?) "
                 "AND (? IS NULL OR COALESCE(wc.target, t.target) IS NULL "
                 "     OR COALESCE(wc.target, t.target) = ?) "
                 "AND NOT EXISTS ("
@@ -127,11 +128,12 @@ class _StoreCleanupsMixin:
         )
         with store._lock:
             rows = store._conn.execute(
-                "SELECT wc.dedup_key, wc.task_id, COALESCE(wc.repo, t.repo) AS eff_repo, "
+                "SELECT wc.dedup_key, wc.task_id, "
+                "COALESCE(t.execution_project, wc.repo, t.repo) AS eff_repo, "
                 "t.target_machine AS target_machine "
                 "FROM v2_workspace_key_cleanups wc "
                 "LEFT JOIN tasks t ON t.id = wc.task_id "
-                "WHERE (? IS NULL OR COALESCE(wc.repo, t.repo) = ?) "
+                "WHERE (? IS NULL OR COALESCE(t.repo, wc.repo) = ?) "
                 "AND (? IS NULL OR COALESCE(wc.target, t.target) IS NULL "
                 "     OR COALESCE(wc.target, t.target) = ?) "
                 "AND NOT EXISTS ("
@@ -260,7 +262,10 @@ class _StoreCleanupsMixin:
         store = cast("TaskStoreV2", self)
         with store._lock:
             row = store._conn.execute(
-                "SELECT request_json, repo, created_at FROM v2_session_cleanups WHERE dedup_key = ?",
+                "SELECT sc.request_json, sc.repo, sc.created_at, t.execution_project "
+                "FROM v2_session_cleanups sc "
+                "LEFT JOIN tasks t ON t.id = sc.task_id "
+                "WHERE sc.dedup_key = ?",
                 (dedup_key,),
             ).fetchone()
             if row is None:
@@ -273,7 +278,9 @@ class _StoreCleanupsMixin:
                         parsed = loaded
                 except ValueError:
                     parsed = {}
-            if row["repo"] and "repo" not in parsed:
+            if row["execution_project"]:
+                parsed["repo"] = str(row["execution_project"])
+            elif row["repo"] and "repo" not in parsed:
                 parsed["repo"] = str(row["repo"])
             parsed["_created_at"] = float(row["created_at"] or 0.0)
             return parsed

@@ -103,6 +103,7 @@ class TaskRecordV2:
     pending_worktree_id: str | None = None
     pending_launch_attempted: bool = False
     pending_launch_prompt: str | None = None
+    execution_project: str | None = None
     execution_key: str | None = None
     title: str = ""
     labels: tuple[str, ...] = ()

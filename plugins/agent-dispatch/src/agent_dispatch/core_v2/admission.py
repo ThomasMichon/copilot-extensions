@@ -306,6 +306,18 @@ def _extract_kind(task_or_row: TaskRecordV2 | sqlite3.Row) -> str:
     return "finite"
 
 
+def _extract_target(task_or_row: TaskRecordV2 | sqlite3.Row) -> str | None:
+    if isinstance(task_or_row, TaskRecordV2):
+        raw: object = task_or_row.target
+    elif "target" in task_or_row.keys():
+        raw = task_or_row["target"]
+    else:
+        return None
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
 def make_lane_paused_predicate(
     supervisor_id: str,
     *,
@@ -382,12 +394,18 @@ class _TaskAdmissionFilter:
         agent_tuple = self._agents
 
         def _check_cached(task_or_row: Any) -> bool:
+            task_target = _extract_target(task_or_row)
+            eff_agents = (
+                tuple(dict.fromkeys((*agent_tuple, task_target)))
+                if task_target and task_target not in agent_tuple
+                else agent_tuple
+            )
             return not scoped_hold_inhibited(
                 pool=sup_id,
                 instance=inst,
                 labels=_extract_labels(task_or_row),
                 kind=_extract_kind(task_or_row),
-                agents=agent_tuple,
+                agents=eff_agents,
                 holds=holds,
             )
 

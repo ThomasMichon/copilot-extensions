@@ -62,6 +62,7 @@ def create_supervisor_v2(
     heartbeat: bool = True,
     reconcile_any_target: bool = False,
     active_slots_fn: Callable[[], int] | None = None,
+    execution_project_resolver: Callable[[str | None, str | None], str | None] | None = None,
     bridge: KeyedBridgeClient | None = None,
     workspaces: WorkspaceAuthority | None = None,
     with_workspaces: bool = True,
@@ -87,6 +88,17 @@ def create_supervisor_v2(
         if workspaces is not None
         else (WorktreesWorkspaceAuthority() if with_workspaces else None)
     )
+    eff_project_resolver = execution_project_resolver
+    if eff_project_resolver is None and bridge is None:
+        def _resolve_venue_project(_repo: str | None, target_agent: str | None) -> str | None:
+            if not target_agent:
+                return None
+            from ..bridge_agent_registry import registered_agent_project
+
+            return registered_agent_project(target_agent, strict=True)
+
+        eff_project_resolver = _resolve_venue_project
+
     supervisor = SupervisorV2(
         store=store,
         bridge=eff_bridge,
@@ -112,6 +124,7 @@ def create_supervisor_v2(
         heartbeat=heartbeat,
         reconcile_any_target=reconcile_any_target,
         active_slots_fn=active_slots_fn,
+        execution_project_resolver=eff_project_resolver,
     )
     return store, supervisor
 

@@ -30,6 +30,7 @@ _REQUIRED_TASK_COLUMNS: tuple[tuple[str, str], ...] = (
     ("pending_worktree_id", "TEXT"),
     ("pending_launch_attempted", "INTEGER NOT NULL DEFAULT 0"),
     ("pending_launch_prompt", "TEXT"),
+    ("execution_project", "TEXT"),
     ("execution_key", "TEXT"),
     ("title", "TEXT NOT NULL DEFAULT ''"),
     ("labels", "TEXT NOT NULL DEFAULT '[]'"),
@@ -105,6 +106,7 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 pending_worktree_id TEXT,
                 pending_launch_attempted INTEGER NOT NULL DEFAULT 0,
                 pending_launch_prompt TEXT,
+                execution_project TEXT,
                 execution_key TEXT,
                 title TEXT NOT NULL DEFAULT '',
                 labels TEXT NOT NULL DEFAULT '[]',
@@ -337,17 +339,6 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 "EXISTS (SELECT 1 FROM task_inbox ti WHERE ti.task_id = tasks.id)",
                 "EXISTS (SELECT 1 FROM v2_session_cleanups sc WHERE sc.task_id = tasks.id)",
             ]
-            if "bridge_session_id" in att_cols:
-                machine_guard = (
-                    " AND (a.machine IS NULL OR a.machine = '')"
-                    if "machine" in att_cols
-                    else ""
-                )
-                v2_signals.append(
-                    "EXISTS (SELECT 1 FROM task_attachments a "
-                    " WHERE a.task_id = tasks.id "
-                    f"  AND a.bridge_session_id IS NOT NULL AND a.bridge_session_id != ''{machine_guard})"
-                )
             conn.execute(
                 "UPDATE tasks SET core_v2_managed = 1 "  # noqa: S608
                 "WHERE COALESCE(core_v2_managed, 0) = 0 "

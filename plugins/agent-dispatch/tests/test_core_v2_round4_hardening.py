@@ -2420,3 +2420,181 @@ def test_round13_pre_marker_startup_probe_target_change_and_deduped_lane_budget(
         args4, repo=repo, db_path=db4, override_file=tmp_path / "ov6.json", machine="host-a", environ={}
     ) as (_v2_tick, cap_gate4):
         assert cap_gate4 is not None and cap_gate4({"id": "second-slot"}) is True
+
+
+def test_round14_legacy_att_migration_releasing_capacity_venue_project_and_persisted_agent_hold(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Covers all 4 Round 13 review findings end-to-end."""
+    import sqlite3
+    from agent_dispatch.core_v2 import bridge_sync
+    from agent_dispatch.core_v2.admission import has_retained_legacy_work
+
+    repo = "forge.example/org/source-only"
+
+    # --- Finding [1]: Pre-marker shared DB migration must NOT classify legacy attachment as V2 ---
+    db1 = tmp_path / "r14-legacy-att.db"
+    q1 = TaskQueue(db1)
+    t_leg = q1.create("Legacy attached", repo=repo, prompt="leg", labels=["pr-review"], now=10.0)
+    t_v2 = q1.create("True V2", repo=repo, prompt="v2", labels=["pr-review"], now=11.0)
+    assert isinstance(t_leg, Task) and isinstance(t_v2, Task)
+    with sqlite3.connect(str(db1)) as conn:
+        conn.execute("ALTER TABLE tasks ADD COLUMN lease_until REAL")
+        conn.execute("ALTER TABLE tasks ADD COLUMN execution_key TEXT")
+        conn.execute(
+            "UPDATE tasks SET status = 'started', owner = 'leg-worker', owner_session_id = 'native-1' WHERE id = ?",
+            (t_leg.id,),
+        )
+        conn.execute(
+            "INSERT INTO task_attachments (task_id, session_id, attached_at) VALUES (?, 'native-1', 12.0)",
+            (t_leg.id,),
+        )
+        conn.execute(
+            "UPDATE tasks SET status = 'started', owner = 'sup-v2', execution_key = 'ek-v2', lease_until = 999.0 WHERE id = ?",
+            (t_v2.id,),
+        )
+        conn.commit()
+    assert has_retained_legacy_work(db1, repo=repo, labels=["pr-review"], machine="host-a") is True
+    with q1._connect() as conn:
+        assert bridge_sync.is_core_v2_managed_task(conn, t_leg.id) is False
+        assert bridge_sync.is_core_v2_managed_task(conn, t_v2.id) is True
+
+    # --- Finding [2]: count_active_slots counts releasing & native_release_pending legacy reservations ---
+    db2 = tmp_path / "r14-releasing.db"
+    q2 = TaskQueue(db2)
+    s2 = TaskStoreV2(db2)
+    t_rel = q2.create("Releasing legacy", repo=repo, prompt="rel", labels=["pr-review"], now=10.0)
+    t_pend = q2.create("Pending release legacy", repo=repo, prompt="pend", labels=["pr-review"], now=11.0)
+    assert isinstance(t_rel, Task) and isinstance(t_pend, Task)
+    r_rel, _ = q2.reserve_spawn(t_rel.id, reserved_by="leg-sup", now=12.0)
+    r_pend, _ = q2.reserve_spawn(t_pend.id, reserved_by="leg-sup", now=13.0)
+    with sqlite3.connect(str(db2)) as conn:
+        conn.execute("UPDATE spawn_reservations SET state = 'releasing' WHERE key = ?", (r_rel.key,))
+        conn.execute(
+            "UPDATE spawn_reservations SET state = 'settled', native_release_pending = 1 WHERE key = ?",
+            (r_pend.key,),
+        )
+        conn.commit()
+    assert (
+        s2.count_active_slots(owner="lane:r14", repo=repo, target=None, machine="host-a", labels=["pr-review"])
+        == 2
+    )
+    s2.close()
+
+    # --- Finding [3]: Bridge venue's registered execution project is resolved, retained & used for cleanup ---
+    db3 = tmp_path / "r14-venue.db"
+    q3 = TaskQueue(db3)
+    s3 = TaskStoreV2(db3)
+    t_ven = q3.create("Separate harness PR", repo=repo, prompt="fix", labels=["pr-review"], now=10.0)
+    assert isinstance(t_ven, Task)
+
+    class _ProjectTrackingBridge(_FakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.projects: list[str | None] = []
+
+        def ensure_session(
+            self,
+            *,
+            dedup_key: str,
+            target: str | None,
+            worktree_id: str | None,
+            prompt: str,
+            task_id: str,
+            project: str | None = None,
+        ) -> BridgeSessionRef:
+            self.projects.append(project)
+            return super().ensure_session(
+                dedup_key=dedup_key, target=target, worktree_id=worktree_id, prompt=prompt, task_id=task_id
+            )
+
+    class _ProjectTrackingWorkspaces(_FakeWorkspaces):
+        def __init__(self) -> None:
+            super().__init__()
+            self.allocated_repos: list[str] = []
+            self.release_repos: list[str | None] = []
+
+        def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
+            self.allocated_repos.append(repo)
+            return super().ensure_workspace(repo=repo, task_id=task_id, dedup_key=dedup_key)
+
+        def resolve_project(self, repo: str | None) -> str:
+            return str(repo or "")
+
+        def release_workspace(self, worktree_id: str, *, task_id: str, repo: str | None = None) -> bool:
+            self.release_repos.append(repo)
+            return super().release_workspace(worktree_id, task_id=task_id)
+
+    b3 = _ProjectTrackingBridge()
+    w3 = _ProjectTrackingWorkspaces()
+    sup3 = SupervisorV2(
+        store=s3,
+        bridge=b3,
+        workspaces=w3,
+        supervisor_id="lane:venue",
+        repo=repo,
+        target="separate-harness-venue",
+        machine="host-a",
+        labels=["pr-review"],
+        max_concurrent=2,
+        execution_project_resolver=lambda _r, ag: "harness-project" if ag == "separate-harness-venue" else None,
+    )
+    assert sup3.run_cycle(now=12.0).dispatched == [t_ven.id]
+    assert w3.allocated_repos == ["harness-project"]
+    assert b3.projects == ["harness-project"]
+    rec_ven = s3.get_task(t_ven.id)
+    assert rec_ven is not None and rec_ven.execution_project == "harness-project"
+    q3.complete(t_ven.id, "lane:venue", result={"ok": True}, now=14.0)
+    assert sup3.run_cycle(now=16.0).cleaned_attachments == [t_ven.id]
+    assert w3.release_repos == ["harness-project"]
+    s3.close()
+
+    # --- Finding [4]: Persisted task target honors agent holds even after lane restarts on agent-b ---
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path / "policy-r14"))
+    db4 = tmp_path / "r14-hold.db"
+    q4 = TaskQueue(db4)
+    s4 = TaskStoreV2(db4)
+    b4 = _FakeBridge()
+    w4 = _FakeWorkspaces()
+    t_h = q4.create("Parked on agent-a", repo=repo, prompt="h", labels=["pr-review"], now=10.0)
+    assert isinstance(t_h, Task)
+    sup_a = SupervisorV2(
+        store=s4,
+        bridge=b4,
+        workspaces=w4,
+        supervisor_id="lane:r14-hold",
+        repo=repo,
+        target="agent-a",
+        machine="host-a",
+        labels=["pr-review"],
+        max_concurrent=2,
+        reconcile_any_target=True,
+        task_admission_check=make_task_admission_filter("lane:r14-hold", agents=("acp", "agent-a")),
+    )
+    assert sup_a.run_cycle(now=12.0).dispatched == [t_h.id]
+    q4.suspend(t_h.id, "lane:r14-hold", reason="wait", now=14.0)
+    sup_a.run_cycle(now=15.0)
+    q4.submit_steer(t_h.id, fields={"r": 2}, wake_requested=True, wake_message="wake", now=16.0)
+    # Hold agent-a, then restart lane configured on agent-b: MUST NOT resume agent-a's task!
+    assert early_cli.dispatch(["actions", "hold", "--agent", "agent-a", "--reason", "hold a"]) == 0
+    sup_b = SupervisorV2(
+        store=s4,
+        bridge=b4,
+        workspaces=w4,
+        supervisor_id="lane:r14-hold",
+        repo=repo,
+        target="agent-b",
+        machine="host-a",
+        labels=["pr-review"],
+        max_concurrent=2,
+        reconcile_any_target=True,
+        task_admission_check=make_task_admission_filter("lane:r14-hold", agents=("acp", "agent-b")),
+    )
+    r_held = sup_b.run_cycle(now=20.0)
+    assert r_held.resumed_tasks == [] and r_held.dispatched == []
+    # Resuming agent-a allows the persisted task to resume!
+    assert early_cli.dispatch(["actions", "resume", "--agent", "agent-a"]) == 0
+    r_ok = sup_b.run_cycle(now=25.0)
+    assert r_ok.resumed_tasks == [t_h.id]
+    s4.close()

@@ -91,7 +91,7 @@ _TASK_SELECT_COLS = (
     "id, repo, dedup_key, status, prompt, payload, result, target, "
     "owner, lease_until, require_verification, attempt, created_at, updated_at, "
     "not_before, pending_dedup_key, pending_worktree_id, pending_launch_attempted, "
-    "pending_launch_prompt, execution_key, "
+    "pending_launch_prompt, execution_project, execution_key, "
     "title, labels, source, exclusive_key, evaluator_ref, suspended_at, round_started_at, "
     "suspend_reason, claimed_at, pending_delivery_key, pending_delivery_prompt, "
     "pending_delivery_inbox_ids, parked_at, recovery_prompt, resume_started_at, "
@@ -257,6 +257,11 @@ class TaskStoreV2(
             pending_launch_prompt=(
                 str(row["pending_launch_prompt"])
                 if row["pending_launch_prompt"] is not None
+                else None
+            ),
+            execution_project=(
+                str(row["execution_project"])
+                if row["execution_project"] is not None
                 else None
             ),
             execution_key=(
@@ -649,7 +654,7 @@ class TaskStoreV2(
                     if col in cur_task_cols
                 ]
                 select_cols = (
-                    "id, status, repo, source, labels, attempt, pending_dedup_key, target_machine"
+                    "id, status, repo, target, source, labels, attempt, pending_dedup_key, target_machine"
                     + (f", {', '.join(extra_cols)}" if extra_cols else "")
                 )
                 cursor = self._conn.execute(

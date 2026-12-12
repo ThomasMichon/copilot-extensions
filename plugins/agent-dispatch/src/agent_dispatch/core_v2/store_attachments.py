@@ -33,6 +33,7 @@ class _StoreAttachmentsMixin:
         *,
         expected_attempt: int,
         worktree_id: str,
+        execution_project: str | None = None,
         now: float | None = None,
     ) -> TaskRecordV2:
         """Durably record an allocated workspace before invoking ``bridge.ensure_session()``."""
@@ -49,8 +50,10 @@ class _StoreAttachmentsMixin:
                         f"Task {task_id!r} ownership changed before workspace persistence"
                     )
                 store._conn.execute(
-                    "UPDATE tasks SET pending_worktree_id = ?, updated_at = ? WHERE id = ?",
-                    (worktree_id, ts, task_id),
+                    "UPDATE tasks SET pending_worktree_id = ?, "
+                    "execution_project = COALESCE(execution_project, ?), "
+                    "updated_at = ? WHERE id = ?",
+                    (worktree_id, execution_project, ts, task_id),
                 )
                 updated = store._select_task(task_id)
                 store._conn.execute("COMMIT")
@@ -70,6 +73,7 @@ class _StoreAttachmentsMixin:
         expected_attempt: int,
         included_inbox_ids: Sequence[int] = (),
         launch_prompt: str | None = None,
+        execution_project: str | None = None,
         now: float | None = None,
     ) -> TaskRecordV2:
         """Durably mark that ``bridge.ensure_session()`` is about to be invoked for this attempt."""
@@ -96,16 +100,18 @@ class _StoreAttachmentsMixin:
                     store._conn.execute(
                         "UPDATE tasks SET pending_launch_attempted = 1, "
                         "pending_launch_prompt = COALESCE(pending_launch_prompt, ?), "
+                        "execution_project = COALESCE(execution_project, ?), "
                         "pending_delivery_inbox_ids = COALESCE(pending_delivery_inbox_ids, ?), "
                         "updated_at = ? WHERE id = ?",
-                        (launch_prompt, ids_json, ts, task_id),
+                        (launch_prompt, execution_project, ids_json, ts, task_id),
                     )
                 else:
                     store._conn.execute(
                         "UPDATE tasks SET pending_launch_attempted = 1, "
                         "pending_launch_prompt = COALESCE(pending_launch_prompt, ?), "
+                        "execution_project = COALESCE(execution_project, ?), "
                         "updated_at = ? WHERE id = ?",
-                        (launch_prompt, ts, task_id),
+                        (launch_prompt, execution_project, ts, task_id),
                     )
                 updated = store._select_task(task_id)
                 store._conn.execute("COMMIT")
@@ -195,12 +201,27 @@ class _StoreAttachmentsMixin:
             cleanup_slots = sum(
                 1 for r in cleanup_rows if row_machine_matches(r["target_machine"], machine)
             )
+            has_sr = has_table(store._conn, "spawn_reservations")
+            sr_cols = (
+                {
+                    str(r["name"])
+                    for r in store._conn.execute("PRAGMA table_info(spawn_reservations)")
+                }
+                if has_sr
+                else set()
+            )
+            pending_rel = (
+                " OR COALESCE(sr.native_release_pending, 0) != 0"
+                if "native_release_pending" in sr_cols
+                else ""
+            )
             legacy_res_clause = (
                 "  OR EXISTS ("
                 "    SELECT 1 FROM spawn_reservations sr "
-                "    WHERE sr.task_id = tasks.id AND sr.state IN ('reserving', 'spawned')"
+                "    WHERE sr.task_id = tasks.id "
+                f"     AND (sr.state IN ('reserving', 'spawned', 'releasing'){pending_rel})"
                 "  )"
-                if has_table(store._conn, "spawn_reservations")
+                if has_sr
                 else ""
             )
             legacy_rows = store._conn.execute(
