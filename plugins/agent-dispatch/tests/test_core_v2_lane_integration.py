@@ -28,6 +28,7 @@ class _SharedDbFakeBridge:
 
     def __init__(self) -> None:
         self.sessions: dict[str, str] = {}
+        self.keyed_sessions: dict[str, str] = {}
         self.ensure_calls: list[tuple[str, str | None, str]] = []
         self.park_calls: list[str] = []
         self.resume_calls: list[str] = []
@@ -104,7 +105,10 @@ class _SharedDbFakeBridge:
         stop_dedup_key: str,
         allow_settled_absent: bool = False,
     ) -> bool:
-        _ = (dedup_key, stop_dedup_key, allow_settled_absent)
+        _ = (stop_dedup_key, allow_settled_absent)
+        sid = self.keyed_sessions.get(dedup_key)
+        if sid is not None:
+            self.stop_session(sid, dedup_key=stop_dedup_key)
         return True
 
 
@@ -1104,4 +1108,254 @@ def test_active_handoff_mirrors_owner_session_submitted_closeout_and_delayed_rej
     assert "PR merged externally" in bridge.message_calls[-1][1]
     remaining = store.peek_unconsumed_inbox(t_obs.id)
     assert [e.kind for e in remaining] == ["steer"]
+    store.close()
+
+
+def test_round7_legacy_claim_excludes_retained_v2_tasks(tmp_path: Path) -> None:
+    """Woken/retained V2 tasks cannot be stolen by polling or targeted legacy claim_one()."""
+    import pytest
+    from agent_dispatch.queue_records import TaskError
+
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    bridge = _SharedDbFakeBridge()
+    workspaces = _FakeWorkspaces()
+    repo = "forge.example/org/app"
+    sup_id = "lane:r7-claim"
+
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id=sup_id,
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=1,
+    )
+
+    t_v2 = queue.create("Retained V2 PR", repo=repo, prompt="review 1", labels=["pr-review"], now=10.0)
+    t_other = queue.create("Other V2 PR", repo=repo, prompt="review 2", labels=["pr-review"], now=11.0)
+    assert isinstance(t_v2, Task) and isinstance(t_other, Task)
+
+    assert sup.run_cycle(now=12.0).dispatched == [t_v2.id]
+    att = store.active_attachment(t_v2.id)
+    assert att is not None
+
+    # Suspend t_v2 and fill V2 capacity with t_other, then wake t_v2 back to queued.
+    queue.suspend(t_v2.id, sup_id, reason="awaiting author", now=13.0)
+    assert sup.run_cycle(now=14.0).dispatched == [t_other.id]
+    queue.submit_steer(t_v2.id, fields={"round": 2}, wake_requested=True, wake_message="New push", now=15.0)
+    queued_v2 = queue.get(t_v2.id)
+    assert queued_v2 is not None and queued_v2.status == "queued"
+    orig_gen = queued_v2.generation
+
+    # Polling legacy worker skips retained V2 task completely; targeted claim raises TaskError.
+    assert queue.claim_one("legacy-poller", now=16.0) is None
+    with pytest.raises(TaskError, match="core_v2"):
+        queue.claim_one("legacy-manual", task_id=t_v2.id, now=16.5)
+
+    # An unrelated non-V2 legacy task is still claimable normally.
+    t_legacy = queue.create("Plain legacy", repo=repo, prompt="legacy", labels=["other"], now=17.0)
+    assert isinstance(t_legacy, Task)
+    claimed = queue.claim_one("legacy-poller", now=18.0)
+    assert isinstance(claimed, Task) and claimed.id == t_legacy.id
+
+    # Retained V2 task stays untouched with original attachment intact.
+    still_v2 = queue.get(t_v2.id)
+    assert still_v2 is not None and still_v2.status == "queued" and still_v2.generation == orig_gen
+    assert store.active_attachment(t_v2.id) is not None
+    store.close()
+
+
+def test_round7_pre_attachment_abandon_records_pending_cleanups(tmp_path: Path) -> None:
+    """Coordinator abandon while ensure_session() is in flight atomically retains pending cleanups."""
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    bridge = _SharedDbFakeBridge()
+    workspaces = _FakeWorkspaces()
+    repo = "forge.example/org/app"
+    sup_id = "lane:r7-abandon"
+
+    t = queue.create("In-flight launch PR", repo=repo, prompt="review", labels=["pr-review"], now=10.0)
+    assert isinstance(t, Task)
+    claimed = store.claim_next(sup_id, repo=repo, target="pr-reviewer", labels=["pr-review"], now=11.0)
+    assert claimed is not None and claimed.id == t.id
+    assert claimed.pending_dedup_key is not None
+    dk = claimed.pending_dedup_key
+    store.record_pending_workspace(
+        t.id, sup_id, expected_attempt=claimed.attempt, worktree_id="wt-inflight-1", now=12.0
+    )
+    store.record_pending_launch_attempted(t.id, sup_id, expected_attempt=claimed.attempt, now=12.5)
+
+    # Coordinator abandons before bind_attachment() runs.
+    queue.abandon(t.id, reason="PR closed mid-launch", permitted=True, now=13.0)
+    after = store.get_task(t.id)
+    assert after is not None and after.status is TaskStatusV2.ABANDONED
+    assert after.pending_dedup_key is None and after.pending_worktree_id is None
+    assert not after.pending_launch_attempted
+
+    # Pending session cleanup + workspace cleanup were atomically retained by the trigger.
+    assert any(row[0] == dk and row[1] == t.id for row in store.list_session_cleanups(repo=repo))
+    assert any(wt == "wt-inflight-1" and tid == t.id for wt, tid in store.list_workspace_cleanups(repo=repo))
+
+    # Next supervisor cycle drains the keyed session cleanup and releases the workspace.
+    bridge.keyed_sessions[dk] = "sess-late-1"
+    bridge.sessions["sess-late-1"] = "running"
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id=sup_id,
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=2,
+    )
+    sup.run_cycle(now=15.0)
+    assert "sess-late-1" in bridge.stop_calls
+    assert "wt-inflight-1" in workspaces.released
+    assert store.list_session_cleanups(repo=repo) == []
+    assert store.list_workspace_cleanups(repo=repo) == []
+    store.close()
+
+
+def test_round7_preserve_pending_yield_survives_shared_db_while_coordinator_yield_cleans(
+    tmp_path: Path,
+) -> None:
+    """V2 yield(preserve_pending=True) keeps pending resources; coordinator yield records cleanups."""
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    bridge = _SharedDbFakeBridge()
+    workspaces = _FakeWorkspaces()
+    repo = "forge.example/org/app"
+    sup_id = "lane:r7-yield"
+
+    # Case A: V2 preserve_pending=True retry on shared DB preserves creation key & workspace.
+    t_retry = queue.create("Uncertain create", repo=repo, prompt="retry", labels=["pr-review"], now=10.0)
+    assert isinstance(t_retry, Task)
+    claimed = store.claim_next(sup_id, repo=repo, target="pr-reviewer", labels=["pr-review"], now=11.0)
+    assert claimed is not None and claimed.pending_dedup_key is not None
+    dk = claimed.pending_dedup_key
+    store.record_pending_workspace(
+        t_retry.id, sup_id, expected_attempt=claimed.attempt, worktree_id="wt-keep-1", now=12.0
+    )
+    store.record_pending_launch_attempted(t_retry.id, sup_id, expected_attempt=claimed.attempt, now=12.5)
+
+    yielded = store.yield_task(t_retry.id, sup_id, preserve_pending=True, now=13.0)
+    assert yielded.status is TaskStatusV2.QUEUED
+    assert yielded.pending_dedup_key == dk
+    assert yielded.pending_worktree_id == "wt-keep-1"
+    assert yielded.pending_launch_attempted is True
+    assert store.list_session_cleanups(repo=repo) == []
+    assert store.list_workspace_cleanups(repo=repo) == []
+
+    # Case B: Coordinator yield_task() on an attached V2 task records blocking cleanups and detaches.
+    t_coord = queue.create("Coord yield", repo=repo, prompt="yield", labels=["pr-review"], now=20.0)
+    assert isinstance(t_coord, Task)
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id=sup_id,
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=2,
+    )
+    # Abandon t_retry first so sup focuses on t_coord.
+    store.abandon_task(t_retry.id, note="done case A", now=21.0)
+    bridge.keyed_sessions[dk] = "sess-case-a"
+    bridge.sessions["sess-case-a"] = "running"
+    sup.run_cycle(now=22.0)
+    att = store.active_attachment(t_coord.id)
+    assert att is not None
+
+    queue.yield_task(t_coord.id, sup_id, note="coordinator yield", now=25.0)
+    assert store.active_attachment(t_coord.id) is None
+    assert any(
+        tid == t_coord.id and sid == att.bridge_session_id
+        for _, tid, sid in store.list_session_cleanups(repo=repo)
+    )
+    assert any(
+        wt == att.worktree_id and tid == t_coord.id
+        for wt, tid in store.list_workspace_cleanups(repo=repo)
+    )
+    store.close()
+
+
+def test_round7_v2_submit_task_retains_attached_session_while_awaiting_verification(
+    tmp_path: Path,
+) -> None:
+    """TaskStoreV2.submit_task() with require_verification=True must not stop the Bridge session."""
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    bridge = _SharedDbFakeBridge()
+    workspaces = _FakeWorkspaces()
+    repo = "forge.example/org/app"
+    sup_id = "lane:r7-submit"
+
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id=sup_id,
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=2,
+    )
+    t = queue.create(
+        "Verified V2 submit",
+        repo=repo,
+        prompt="review pr 42",
+        labels=["pr-review"],
+        require_verification=True,
+        evaluator_ref="eval-1",
+        now=10.0,
+    )
+    assert isinstance(t, Task)
+    assert sup.run_cycle(now=12.0).dispatched == [t.id]
+    att = store.active_attachment(t.id)
+    assert att is not None
+
+    # Submit via public TaskStoreV2.submit_task() API.
+    submitted = store.submit_task(t.id, sup_id, result={"verdict": "approve"}, now=15.0)
+    assert submitted.status is TaskStatusV2.SUBMITTED
+    assert store.list_session_cleanups(repo=repo) == []
+
+    # Supervisor cycle must retain session & workspace while awaiting verification.
+    sup.run_cycle(now=18.0)
+    assert att.bridge_session_id not in bridge.stop_calls
+    assert att.worktree_id not in workspaces.released
+    assert store.active_attachment(t.id) is not None
+
+    # Verification rejection recovers in the exact same conversation!
+    sub_row = queue.get(t.id)
+    assert sub_row is not None
+    queue.reject_submission(
+        t.id,
+        reason="Need one more check",
+        expected_generation=sub_row.generation,
+        expected_owner_session_id=sub_row.owner_session_id,
+        expected_completed_by=sub_row.completed_by,
+        expected_updated_at=sub_row.updated_at,
+        now=20.0,
+    )
+    bridge.sessions[att.bridge_session_id] = "idle"
+    r_rej = sup.run_cycle(now=22.0)
+    assert r_rej.delivered_steers == [t.id]
+    assert bridge.message_calls[-1][0] == att.bridge_session_id
+    assert "Need one more check" in bridge.message_calls[-1][1]
+
+    # Once finally completed, session and workspace are cleanly torn down.
+    store.complete_task(t.id, worker=sup_id, result={"verdict": "approve"}, now=25.0)
+    sup.run_cycle(now=28.0)
+    assert att.bridge_session_id in bridge.stop_calls
+    assert att.worktree_id in workspaces.released
+    assert store.active_attachment(t.id) is None
     store.close()

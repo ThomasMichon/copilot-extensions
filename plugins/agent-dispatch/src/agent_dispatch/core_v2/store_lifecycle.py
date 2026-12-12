@@ -474,22 +474,23 @@ class _StoreLifecycleMixin:
                     (task_id,),
                 ).fetchone()
                 if active_att is not None:
-                    att_sid = str(active_att["bridge_session_id"] or "")
-                    if att_sid:
-                        store._conn.execute(
-                            "INSERT OR IGNORE INTO v2_session_cleanups "
-                            "(dedup_key, task_id, bridge_session_id, repo, target, created_at, blocks_claim) "
-                            "VALUES (?, ?, ?, ?, ?, ?, 1)",
-                            (
-                                f"conclude-stop:{task_id}:{att_sid}",
-                                task_id,
-                                att_sid,
-                                task.repo,
-                                task.target,
-                                ts,
-                            ),
-                        )
-                elif task.pending_dedup_key:
+                    if not awaiting_verification:
+                        att_sid = str(active_att["bridge_session_id"] or "")
+                        if att_sid:
+                            store._conn.execute(
+                                "INSERT OR IGNORE INTO v2_session_cleanups "
+                                "(dedup_key, task_id, bridge_session_id, repo, target, created_at, blocks_claim) "
+                                "VALUES (?, ?, ?, ?, ?, ?, 1)",
+                                (
+                                    f"conclude-stop:{task_id}:{att_sid}",
+                                    task_id,
+                                    att_sid,
+                                    task.repo,
+                                    task.target,
+                                    ts,
+                                ),
+                            )
+                elif task.pending_dedup_key and not awaiting_verification:
                     if task.pending_launch_attempted:
                         req_json = json.dumps(
                             {
@@ -509,7 +510,7 @@ class _StoreLifecycleMixin:
                             " blocks_claim, request_json) VALUES (?, ?, NULL, ?, ?, ?, 1, ?)",
                             (task.pending_dedup_key, task_id, task.repo, task.target, ts, req_json),
                         )
-                    if not task.pending_worktree_id and not awaiting_verification:
+                    if not task.pending_worktree_id:
                         store._conn.execute(
                             "INSERT OR IGNORE INTO v2_workspace_key_cleanups "
                             "(dedup_key, task_id, repo, target, created_at) "
@@ -517,22 +518,45 @@ class _StoreLifecycleMixin:
                             (task.pending_dedup_key, task_id, task.repo, task.target, ts),
                         )
                 next_pending_wt = task.pending_worktree_id if awaiting_verification else None
+                next_pending_dk = task.pending_dedup_key if awaiting_verification else None
+                next_pending_la = (
+                    int(task.pending_launch_attempted) if awaiting_verification else 0
+                )
                 store._conn.execute(
-                    "UPDATE tasks SET status = ?, result = ?, lease_until = NULL, "
+                    "UPDATE tasks SET status = ?, owner = NULL, result = ?, lease_until = NULL, "
                     "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
                     "suspended_at = NULL, parked_at = NULL, pickup_confirmed_at = NULL, "
                     "suspend_reason = NULL, "
-                    "recovery_prompt = NULL, not_before = 0.0, pending_dedup_key = NULL, "
-                    "pending_worktree_id = ?, pending_launch_attempted = 0, "
+                    "recovery_prompt = NULL, not_before = 0.0, pending_dedup_key = ?, "
+                    "pending_worktree_id = ?, pending_launch_attempted = ?, "
                     "pending_delivery_key = NULL, pending_delivery_prompt = NULL, "
                     "pending_delivery_inbox_ids = NULL, updated_at = ? WHERE id = ?",
-                    (target_status.value, result_json, next_pending_wt, ts, task_id),
+                    (
+                        target_status.value,
+                        result_json,
+                        next_pending_dk,
+                        next_pending_wt,
+                        next_pending_la,
+                        ts,
+                        task_id,
+                    ),
                 )
                 if awaiting_verification:
-                    store._sync_legacy_task_fields_locked(task_id, lease_expires_at=None)
+                    store._sync_legacy_task_fields_locked(
+                        task_id,
+                        lease_expires_at=None,
+                        completed_by=worker or task.owner,
+                    )
                 else:
                     store._sync_legacy_task_fields_locked(
-                        task_id, lease_expires_at=None, owner_session_id=None
+                        task_id,
+                        lease_expires_at=None,
+                        owner_session_id=None,
+                        completed_by=(
+                            worker or task.owner
+                            if target_status in (TaskStatusV2.SUBMITTED, TaskStatusV2.COMPLETED)
+                            else None
+                        ),
                     )
                 store._audit(
                     task_id,

@@ -308,9 +308,10 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
             )
             """
         )
+        conn.execute("DROP TRIGGER IF EXISTS trg_v2_terminal_session_cleanup")
         conn.execute(
             """
-            CREATE TRIGGER IF NOT EXISTS trg_v2_terminal_session_cleanup
+            CREATE TRIGGER trg_v2_terminal_session_cleanup
             AFTER UPDATE OF status ON tasks
             WHEN NEW.core_v2_managed = 1
               AND (
@@ -333,14 +334,74 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 AND a.detached_at IS NULL
                 AND a.bridge_session_id IS NOT NULL
                 AND a.bridge_session_id != '';
+              INSERT OR IGNORE INTO v2_workspace_cleanups
+                (worktree_id, task_id, repo, target, created_at)
+              SELECT
+                NEW.pending_worktree_id,
+                NEW.id,
+                NEW.repo,
+                NEW.target,
+                NEW.updated_at
+              WHERE NEW.pending_worktree_id IS NOT NULL
+                AND NEW.pending_worktree_id != '';
+              INSERT OR IGNORE INTO v2_session_cleanups
+                (dedup_key, task_id, bridge_session_id, repo, target, created_at,
+                 blocks_claim, request_json)
+              SELECT
+                NEW.pending_dedup_key,
+                NEW.id,
+                NULL,
+                NEW.repo,
+                NEW.target,
+                NEW.updated_at,
+                1,
+                json_object(
+                  'task_id', NEW.id,
+                  'repo', NEW.repo,
+                  'target', NEW.target,
+                  'worktree_id', NEW.pending_worktree_id
+                )
+              WHERE NEW.pending_dedup_key IS NOT NULL
+                AND NEW.pending_dedup_key != ''
+                AND COALESCE(NEW.pending_launch_attempted, 0) != 0
+                AND NOT EXISTS (
+                  SELECT 1 FROM task_attachments a
+                  WHERE a.task_id = NEW.id AND a.detached_at IS NULL
+                );
+              INSERT OR IGNORE INTO v2_workspace_key_cleanups
+                (dedup_key, task_id, repo, target, created_at)
+              SELECT
+                NEW.pending_dedup_key,
+                NEW.id,
+                NEW.repo,
+                NEW.target,
+                NEW.updated_at
+              WHERE NEW.pending_dedup_key IS NOT NULL
+                AND NEW.pending_dedup_key != ''
+                AND (NEW.pending_worktree_id IS NULL OR NEW.pending_worktree_id = '')
+                AND NOT EXISTS (
+                  SELECT 1 FROM task_attachments a
+                  WHERE a.task_id = NEW.id AND a.detached_at IS NULL
+                );
+              UPDATE tasks
+              SET pending_dedup_key = NULL,
+                  pending_worktree_id = NULL,
+                  pending_launch_attempted = 0
+              WHERE id = NEW.id
+                AND (
+                  pending_dedup_key IS NOT NULL
+                  OR pending_worktree_id IS NOT NULL
+                  OR COALESCE(pending_launch_attempted, 0) != 0
+                );
             END
             """
         )
         if "owner_session_id" in existing_cols:
+            conn.execute("DROP TRIGGER IF EXISTS trg_v2_coordinator_yield_cleanup")
             conn.execute(
                 """
-                CREATE TRIGGER IF NOT EXISTS trg_v2_coordinator_yield_cleanup
-                AFTER UPDATE OF status ON tasks
+                CREATE TRIGGER trg_v2_coordinator_yield_cleanup
+                AFTER UPDATE OF owner_session_id ON tasks
                 WHEN OLD.core_v2_managed = 1
                   AND OLD.status IN ('claimed', 'started')
                   AND NEW.status = 'queued'
@@ -375,6 +436,63 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                     AND a.detached_at IS NULL
                     AND a.worktree_id IS NOT NULL
                     AND a.worktree_id != '';
+                  INSERT OR IGNORE INTO v2_workspace_cleanups
+                    (worktree_id, task_id, repo, target, created_at)
+                  SELECT
+                    NEW.pending_worktree_id,
+                    NEW.id,
+                    NEW.repo,
+                    NEW.target,
+                    NEW.updated_at
+                  WHERE NEW.pending_worktree_id IS NOT NULL
+                    AND NEW.pending_worktree_id != ''
+                    AND NOT EXISTS (
+                      SELECT 1 FROM task_attachments a
+                      WHERE a.task_id = NEW.id AND a.detached_at IS NULL
+                    );
+                  INSERT OR IGNORE INTO v2_session_cleanups
+                    (dedup_key, task_id, bridge_session_id, repo, target, created_at,
+                     blocks_claim, request_json)
+                  SELECT
+                    NEW.pending_dedup_key,
+                    NEW.id,
+                    NULL,
+                    NEW.repo,
+                    NEW.target,
+                    NEW.updated_at,
+                    CASE WHEN COALESCE(NEW.pending_launch_attempted, 0) != 0 THEN 1 ELSE 0 END,
+                    json_object(
+                      'task_id', NEW.id,
+                      'repo', NEW.repo,
+                      'target', NEW.target,
+                      'worktree_id', NEW.pending_worktree_id
+                    )
+                  WHERE NEW.pending_dedup_key IS NOT NULL
+                    AND NEW.pending_dedup_key != ''
+                    AND NOT EXISTS (
+                      SELECT 1 FROM task_attachments a
+                      WHERE a.task_id = NEW.id AND a.detached_at IS NULL
+                    );
+                  INSERT OR IGNORE INTO v2_workspace_key_cleanups
+                    (dedup_key, task_id, repo, target, created_at)
+                  SELECT
+                    NEW.pending_dedup_key,
+                    NEW.id,
+                    NEW.repo,
+                    NEW.target,
+                    NEW.updated_at
+                  WHERE NEW.pending_dedup_key IS NOT NULL
+                    AND NEW.pending_dedup_key != ''
+                    AND (NEW.pending_worktree_id IS NULL OR NEW.pending_worktree_id = '')
+                    AND NOT EXISTS (
+                      SELECT 1 FROM task_attachments a
+                      WHERE a.task_id = NEW.id AND a.detached_at IS NULL
+                    );
+                  UPDATE task_attachments
+                  SET detached_at = NEW.updated_at,
+                      detach_reason = 'yielded'
+                  WHERE task_id = NEW.id
+                    AND detached_at IS NULL;
                   UPDATE tasks
                   SET lease_until = NULL,
                       claimed_at = NULL,

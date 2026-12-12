@@ -147,7 +147,8 @@ class TaskStoreV2(
                 str(r["name"]) for r in self._conn.execute("PRAGMA table_info(tasks)")
             }
             self._legacy_task_cols: frozenset[str] = frozenset(
-                task_cols & {"owner_session_id", "attempts", "lease_expires_at", "generation"}
+                task_cols
+                & {"owner_session_id", "attempts", "lease_expires_at", "generation", "completed_by"}
             )
             self._admission_cols: frozenset[str] = frozenset(
                 task_cols
@@ -189,6 +190,7 @@ class TaskStoreV2(
         owner_session_id: object = _UNSET,
         attempts: object = _UNSET,
         lease_expires_at: object = _UNSET,
+        completed_by: object = _UNSET,
         bump_generation: bool = False,
     ) -> None:
         """Mirror core_v2 state onto optional legacy coordinator columns when sharing tasks.db."""
@@ -205,6 +207,9 @@ class TaskStoreV2(
         if lease_expires_at is not _UNSET and "lease_expires_at" in self._legacy_task_cols:
             clauses.append("lease_expires_at = ?")
             params.append(lease_expires_at)
+        if completed_by is not _UNSET and "completed_by" in self._legacy_task_cols:
+            clauses.append("completed_by = ?")
+            params.append(completed_by)
         if bump_generation and "generation" in self._legacy_task_cols:
             clauses.append("generation = COALESCE(generation, 0) + 1")
         if clauses:
