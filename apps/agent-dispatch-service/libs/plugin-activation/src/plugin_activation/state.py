@@ -163,16 +163,17 @@ def _open_state_text(path: Path) -> TextIO:
     return io.TextIOWrapper(open_binary_shared(path), encoding="utf-8")
 
 
-def read_json_object(
+def read_json_object_with_stat(
     path: Path,
     *,
     jsonc_header: bool = False,
-) -> tuple[str, dict[str, Any]]:
-    """Read one JSON object, rejecting malformed input and duplicate keys."""
+) -> tuple[str, dict[str, Any], os.stat_result | None]:
+    """Read one JSON object and return ``os.fstat`` from the exact handle read."""
     if not path.exists():
-        return "", {}
+        return "", {}, None
     try:
         with _open_state_text(path) as stream:
+            st = os.fstat(stream.fileno())
             raw = stream.read()
         header, body = _split_jsonc_header(raw) if jsonc_header else ("", raw)
         value = json.loads(body, object_pairs_hook=_reject_duplicates)
@@ -180,6 +181,16 @@ def read_json_object(
         raise PluginStateError(f"cannot read {path}: {exc}") from exc
     if not isinstance(value, dict):
         raise PluginStateError(f"{path} must contain a JSON object")
+    return header, value, st
+
+
+def read_json_object(
+    path: Path,
+    *,
+    jsonc_header: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """Read one JSON object, rejecting malformed input and duplicate keys."""
+    header, value, _st = read_json_object_with_stat(path, jsonc_header=jsonc_header)
     return header, value
 
 

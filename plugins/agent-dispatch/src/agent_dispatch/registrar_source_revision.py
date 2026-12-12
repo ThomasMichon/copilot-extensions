@@ -8,7 +8,7 @@ import hashlib
 from pathlib import Path, PurePosixPath
 import re
 import time
-from typing import Literal
+from typing import Any, Literal
 
 from .procutil import OutputLimitExceeded, run_background_capture
 from .registrar_lane_aliases import _scrubbed_git_env
@@ -38,7 +38,7 @@ class SourceRevision:
     revision: str | None = None
 
 
-def _git(root: Path, *args: str, timeout: float = 5.0):
+def _git(root: Path, *args: str, timeout: float = 5.0) -> Any:
     try:
         return run_background_capture(
             ["git", "--no-replace-objects", "--no-optional-locks", "--literal-pathspecs",
@@ -72,12 +72,19 @@ def begin_source_revision(root: Path) -> SourceRevision:
             return SourceRevision()
         if not _has_git_ancestor(root):
             return SourceRevision("unordered")
-        toplevel = _git_text(root, "rev-parse", "--show-toplevel")
-        if not toplevel or Path(toplevel.strip()).resolve() != root:
+        combined = _git_text(root, "rev-parse", "--show-toplevel", "--verify", "HEAD")
+        if not combined:
             return SourceRevision()
-        revision = _git_text(root, "rev-parse", "--verify", "HEAD")
-        if revision is not None and _OBJECT_ID.fullmatch(revision.strip()):
-            return SourceRevision("ordered", revision.strip())
+        trimmed = combined.rstrip("\r\n")
+        if "\n" not in trimmed:
+            return SourceRevision()
+        toplevel, revision = trimmed.rsplit("\n", 1)
+        toplevel = toplevel.rstrip("\r")
+        revision = revision.strip()
+        if not toplevel or Path(toplevel).resolve() != root:
+            return SourceRevision()
+        if _OBJECT_ID.fullmatch(revision):
+            return SourceRevision("ordered", revision)
     except (OSError, RuntimeError):
         pass
     return SourceRevision()
@@ -106,6 +113,8 @@ def finish_source_revision(
             return SourceRevision()
         if started.state == "unordered":
             return started
+        if started.revision is None:
+            return SourceRevision()
         paths = sorted(directories)
         if _git_text(
             root, "status", "--porcelain=v1", "-z", "--untracked-files=all",
