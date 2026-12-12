@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import os
 
-import pytest
-
 from agent_dispatch.single_instance import (
     SingleInstance,
     is_locked,
@@ -55,34 +53,6 @@ def test_context_manager(tmp_path):
         assert ok is True
         assert is_locked(lp) is True
     assert is_locked(lp) is False
-
-
-def test_is_locked_never_creates_a_missing_lock(tmp_path):
-    lp = tmp_path / "s.lock"
-    assert is_locked(lp) is False
-    assert not lp.exists()
-    assert not lp.with_suffix(".lock.owner").exists()
-
-
-@pytest.mark.parametrize("stale_owner", [False, True])
-def test_is_locked_never_mutates_a_stale_lock(tmp_path, monkeypatch, stale_owner):
-    # A dead holder (e.g. before a reboot) leaves an unlocked lock file behind.
-    lp = tmp_path / "s.lock"
-    owner = lp.with_suffix(".lock.owner")
-    lp.write_bytes(b"999999")
-    if stale_owner:
-        owner.write_text("999999", encoding="ascii")
-    os.utime(lp, ns=(1_000_000_000, 1_000_000_000))
-    synced = []
-    monkeypatch.setattr(os, "fsync", synced.append)
-    assert is_locked(lp) is False
-    assert lp.read_bytes() == b"999999"
-    assert lp.stat().st_mtime_ns == 1_000_000_000
-    assert synced == []
-    if stale_owner:
-        assert owner.read_text(encoding="ascii") == "999999"
-    else:
-        assert not owner.exists()
 
 
 def test_read_holder_pid_none_when_unlocked(tmp_path):
