@@ -1586,6 +1586,9 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] == "launch-attempts":
         from .launch_history_cli import main as launch_history
         return launch_history(args[1:])
+    if args and args[0] == "terminal":
+        from .terminal_bridge_cli import main as terminal_bridge
+        return terminal_bridge(args[1:])
     if args and args[0] == "terminal-fragment":
         return _cmd_terminal_fragment(args[1:])
     if args and args[0] == "profiles":
@@ -1611,11 +1614,9 @@ def main(argv: list[str] | None = None) -> int:
         return historical_cleanup(args[1:])
     if args and args[0] == "doctor":
         from . import doctor_cli
-
         return doctor_cli.cmd_doctor(args[1:])
     if args and args[0] in ("setup", "register"):
         from .setup_cli import cmd_setup
-
         return cmd_setup(args[1:], banner=_BANNER, register=args[0] == "register")
     if args and args[0] == "self-install":
         return _cmd_self_install(args[1:])
@@ -1623,11 +1624,9 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_source(args[1:])
     if args and args[0] == "runtime-source":
         from .runtime_source_cli import main as runtime_source
-
         return runtime_source(args[1:])
     if args and args[0] == "automatic-updates":
         from .automatic_updates_observation_cli import main as automatic_updates
-
         return automatic_updates(args[1:])
     if args and args[0] == "update":
         from .update_driver_cli import cmd_update_request

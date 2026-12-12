@@ -1,0 +1,426 @@
+"""CLI entry point for ``worktree-manager terminal`` (WezTerm bridge & tab UX)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from . import terminal_bridge, terminal_bridge_cache, wezterm_lua
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="worktree-manager terminal",
+        description=(
+            "Warm terminal bridge over local status-monitor feeds: dynamic tab titles, "
+            "direct mux/SSH attach commands, background/recovery tab reconciliation, "
+            "and WezTerm Lua generation."
+        ),
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON output")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=2.0,
+        help="Loopback status-monitor request timeout in seconds (default: 2.0)",
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_snap = sub.add_parser("snapshot", help="Read unified local + mirrored remote worktrees warmly")
+    p_snap.add_argument("--project", required=True, help="Project name")
+    p_snap.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_argv = sub.add_parser("attach-argv", help="Print the direct attach or parked resume argv for one worktree")
+    p_argv.add_argument("--project", required=True, help="Project name")
+    p_argv.add_argument("--worktree-id", required=True, help="Target worktree ID")
+    p_argv.add_argument("--origin-env-id", default=None, help="Origin environment ID (<machine>:<env>) to disambiguate")
+    p_argv.add_argument("--parked", action="store_true", help="Return the safe parked recovery prompt argv")
+    p_argv.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_jump = sub.add_parser("jump", help="Focus an open tab for a worktree or open it directly")
+    p_jump.add_argument("--project", required=True, help="Project name")
+    p_jump.add_argument("--worktree-id", required=True, help="Target worktree ID")
+    p_jump.add_argument("--origin-env-id", default=None, help="Origin environment ID (<machine>:<env>) to disambiguate")
+    p_jump.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_rec = sub.add_parser(
+        "reconcile",
+        help="Surface headless background mux sessions, restore parked recovery tabs, and sync tab titles",
+    )
+    p_rec.add_argument("--project", required=True, help="Project name")
+    p_rec.add_argument("--include-remote", action="store_true", help="Include remote mirrored worktrees")
+    p_rec.add_argument("--startup", action="store_true", help="Restore only parked recovery/reopen-tab worktrees")
+    p_rec.add_argument("--apply", action="store_true", help="Execute via terminal-control-v1 (default: dry-run)")
+    p_rec.add_argument("--dry-run", action="store_true", help="Preview plan without mutating terminal state")
+    p_rec.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_lua = sub.add_parser("emit-lua", help="Emit the self-contained WezTerm bridge Lua module")
+    p_lua.add_argument("--project", required=True, help="Default project name for the Lua bridge")
+    p_lua.add_argument("--manager-cmd", default="worktree-manager", help="worktree-manager executable name/path")
+    p_lua.add_argument("--jump-key", default="K", help="Fuzzy jump key (default: K)")
+    p_lua.add_argument("--jump-mods", default="CTRL|SHIFT", help="Fuzzy jump modifiers (default: CTRL|SHIFT)")
+    p_lua.add_argument("--sync-key", default="R", help="Tab sync key (default: R)")
+    p_lua.add_argument("--sync-mods", default="CTRL|SHIFT", help="Tab sync modifiers (default: CTRL|SHIFT)")
+    p_lua.add_argument(
+        "--restore-on-startup",
+        action="store_true",
+        help="Enable gui-startup restoration of parked recovery/reopen-tab worktrees",
+    )
+    p_lua.add_argument("--cache-file", default=None, help="Snapshot title-cache JSON path for cache-only status refresh")
+    p_lua.add_argument("--out", default=None, help="Optional destination path for worktree_manager_bridge.lua")
+    p_lua.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_watch = sub.add_parser(
+        "watch-cache",
+        help="Run the single reusable feed publisher that keeps the WezTerm title cache fresh",
+    )
+    p_watch.add_argument("--project", required=True, help="Project name")
+    p_watch.add_argument("--out", default=None, help="Destination title-cache JSON path")
+    p_watch.add_argument("--interval", type=float, default=5.0, help="Backstop refresh interval in seconds (default: 5.0)")
+    p_watch.add_argument("--once", action="store_true", help="Publish once and exit")
+    p_watch.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_parked = sub.add_parser(
+        "parked-prompt",
+        help="Interactive one-key Resume / Shell / Close prompt for a parked recovery tab",
+    )
+    p_parked.add_argument("--project", required=True, help="Project name")
+    p_parked.add_argument("--worktree-id", required=True, help="Worktree ID")
+    p_parked.add_argument("--machine", default="", help="Machine label")
+    p_parked.add_argument("--origin-env-id", default="", help="Origin environment ID")
+    p_parked.add_argument("--ssh-alias", default=None, help="Remote SSH alias for parked remote recovery")
+    p_parked.add_argument("--ssh-shell", default=None, help="Remote SSH shell for parked remote recovery")
+    p_parked.add_argument("--title", default="", help="Worktree title/codename")
+
+    return parser
+
+
+def _emit(payload: dict[str, Any], *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False))
+        return
+    if not payload.get("ok"):
+        raw_err = payload.get("error")
+        err: dict[str, Any] = raw_err if isinstance(raw_err, dict) else {}
+        print(f"error [{err.get('code', 'error')}]: {err.get('message', 'request failed')}", file=sys.stderr)
+        return
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+def _find_entry(
+    snapshot: dict[str, Any],
+    worktree_id: str,
+    *,
+    origin_env_id: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    raw_entries = snapshot.get("entries")
+    if not isinstance(raw_entries, list):
+        return None, None
+    norm_origin = origin_env_id.strip().lower() if origin_env_id else None
+    matches: list[dict[str, Any]] = []
+    for entry in raw_entries:
+        if not isinstance(entry, dict) or entry.get("worktree_id") != worktree_id:
+            continue
+        if norm_origin is not None:
+            if str(entry.get("origin_env_id") or "").strip().lower() == norm_origin:
+                return entry, None
+            continue
+        matches.append(entry)
+    if norm_origin is not None:
+        return None, None
+    if len(matches) == 1:
+        return matches[0], None
+    if len(matches) > 1:
+        origins = ", ".join(str(m.get("origin_env_id") or "?") for m in matches)
+        return None, f"ambiguous worktree_id {worktree_id!r} across origins ({origins}); pass --origin-env-id"
+    return None, None
+
+
+def _run_jump(
+    project: str,
+    worktree_id: str,
+    *,
+    origin_env_id: str | None = None,
+    timeout: float,
+) -> dict[str, Any]:
+    snap = terminal_bridge.read_warm_snapshot(project, timeout=timeout)
+    entry, ambig_err = _find_entry(snap, worktree_id, origin_env_id=origin_env_id)
+    if ambig_err is not None:
+        return {"ok": False, "error": {"code": "ambiguous-target", "message": ambig_err}}
+    if entry is None:
+        return {
+            "ok": False,
+            "error": {"code": "not-found", "message": f"worktree {worktree_id!r} not in warm snapshot"},
+        }
+    panes_resp = terminal_bridge.call_resident_terminal_control(
+        {"op": "list", "worktree_id": worktree_id}, timeout=max(timeout, 5.0),
+    )
+    if panes_resp.get("ok") is not True:
+        return {"ok": False, "action": "focus-failed", "worktree_id": worktree_id, "error": panes_resp.get("error")}
+
+    raw_entries = snap.get("entries")
+    all_entries: list[Any] = raw_entries if isinstance(raw_entries, list) else []
+    duplicate_wt_ids, duplicate_tags = terminal_bridge._origin_collision_sets(
+        [e for e in all_entries if isinstance(e, dict)]
+    )
+    raw_panes_val = panes_resp.get("panes")
+    raw_panes: list[Any] = raw_panes_val if isinstance(raw_panes_val, list) else []
+    matching_panes = [
+        p for p in raw_panes
+        if isinstance(p, dict)
+        and terminal_bridge.pane_matches_entry(
+            p,
+            entry,
+            duplicate_wt_ids=duplicate_wt_ids,
+            duplicate_tags_for_wt=duplicate_tags,
+            explicit_origin=origin_env_id is not None,
+        )
+    ]
+    if matching_panes and type(matching_panes[0].get("pane_id")) is int:
+        pane_id = matching_panes[0]["pane_id"]
+        focused = terminal_bridge.call_resident_terminal_control(
+            {"op": "focus", "pane_id": pane_id}, timeout=max(timeout, 5.0),
+        )
+        if focused.get("ok") is True:
+            return {"ok": True, "action": "focused", "worktree_id": worktree_id, "result": focused}
+        return {"ok": False, "action": "focus-failed", "worktree_id": worktree_id, "error": focused.get("error")}
+
+    # Never fall back to automatic resume for parked recovery/reopen-tab entries.
+    is_parked_target = not entry.get("mux_live") and (
+        bool(entry.get("recovery_candidate"))
+        or str(entry.get("startup_policy") or "").strip().lower() == "reopen-tab"
+    )
+    parked_argv = entry.get("parked_resume_argv")
+    if is_parked_target:
+        if not isinstance(parked_argv, list) or not parked_argv:
+            return {
+                "ok": False,
+                "error": {
+                    "code": "unavailable",
+                    "message": f"parked recovery resume is unavailable for {worktree_id!r} (refusing automatic resume)",
+                },
+            }
+        argv: Any = parked_argv
+    else:
+        argv = entry.get("attach_argv")
+    if not isinstance(argv, list) or not argv:
+        return {
+            "ok": False,
+            "error": {"code": "unavailable", "message": f"no usable attach command for {worktree_id!r}"},
+        }
+    opened = terminal_bridge.open_tab_idempotent(
+        project=project,
+        origin_env_id=str(entry.get("origin_env_id") or ""),
+        worktree_id=worktree_id,
+        argv=argv,
+        tab_title=str(entry.get("tab_title") or worktree_id),
+        terminal_caller=lambda payload: terminal_bridge.call_resident_terminal_control(
+            payload, timeout=max(timeout, 5.0),
+        ),
+        entry=entry,
+        duplicate_wt_ids=duplicate_wt_ids,
+        duplicate_tags_for_wt=duplicate_tags,
+        explicit_origin=origin_env_id is not None,
+    )
+    if opened.get("ok") is True:
+        return {"ok": True, "action": "opened", "worktree_id": worktree_id, "result": opened}
+    out_err: dict[str, Any] = {"ok": False, "action": "open-failed", "worktree_id": worktree_id, "error": opened.get("error")}
+    if type(opened.get("pane_id")) is int:
+        out_err["pane_id"] = opened["pane_id"]
+    return out_err
+
+
+def _run_parked_prompt(args: argparse.Namespace) -> int:
+    has_alias = args.ssh_alias is not None
+    has_shell = args.ssh_shell is not None
+    if has_alias != has_shell:
+        print("error: --ssh-alias and --ssh-shell must both be provided for remote parked recovery", file=sys.stderr)
+        return 2
+    if has_alias and (not str(args.ssh_alias).strip() or not str(args.ssh_shell).strip()):
+        print("error: --ssh-alias and --ssh-shell must be non-empty", file=sys.stderr)
+        return 2
+    label = f"{args.worktree_id}" + (f" ({args.title})" if args.title else "")
+    host = f" on {args.machine}" if args.machine else ""
+    print()
+    print(f"  Parked recovery tab: {label}{host}")
+    print(f"  Project: {args.project}")
+    print("  [Enter / r] Resume session   [s] Open shell   [q] Close tab")
+    print()
+    try:
+        choice = input("  Choice [r]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return 0
+    if choice in {"q", "quit", "exit"}:
+        return 0
+    if choice in {"s", "shell"}:
+        shell_cmd = os.environ.get("SHELL") or ("pwsh" if os.name == "nt" else "/bin/sh")
+        return subprocess.call([shell_cmd])
+    if choice in {"", "r", "resume"}:
+        is_remote = bool(args.ssh_alias and args.ssh_shell)
+        argv = terminal_bridge.build_direct_attach_argv(
+            project=args.project,
+            worktree_id=args.worktree_id,
+            is_local=not is_remote,
+            env="windows" if os.name == "nt" else "linux",
+            mux_session=None,
+            mux_live=False,
+            ssh_alias=args.ssh_alias if is_remote else None,
+            ssh_shell=args.ssh_shell if is_remote else None,
+        )
+        if not argv:
+            print("error: no usable resume command for parked worktree", file=sys.stderr)
+            return 1
+        return subprocess.call(argv)
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
+
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        print("error: --timeout must be a positive finite number", file=sys.stderr)
+        return 2
+
+    cmd = str(args.subcommand)
+    as_json = bool(getattr(args, "json", False))
+
+    if cmd == "parked-prompt":
+        return _run_parked_prompt(args)
+
+    if cmd == "watch-cache":
+        if not math.isfinite(args.interval) or args.interval <= 0:
+            _emit({"ok": False, "error": {"code": "invalid-request", "message": "--interval must be positive"}}, as_json=as_json)
+            return 2
+        try:
+            out_path = Path(args.out).expanduser() if args.out else None
+            res = terminal_bridge_cache.watch_title_cache(
+                args.project,
+                out_path=out_path,
+                interval_s=args.interval,
+                once=bool(args.once),
+            )
+        except ValueError as exc:
+            _emit({"ok": False, "error": {"code": "invalid-request", "message": str(exc)}}, as_json=as_json)
+            return 2
+        _emit(res, as_json=as_json)
+        return 0 if res.get("ok") else 1
+
+    if cmd == "emit-lua":
+        try:
+            lua = wezterm_lua.render_wezterm_bridge_lua(
+                args.project,
+                manager_cmd=args.manager_cmd,
+                jump_key=args.jump_key,
+                jump_mods=args.jump_mods,
+                sync_key=args.sync_key,
+                sync_mods=args.sync_mods,
+                restore_on_startup=bool(args.restore_on_startup),
+                cache_file=args.cache_file,
+            )
+        except ValueError as exc:
+            _emit({"ok": False, "error": {"code": "invalid-request", "message": str(exc)}}, as_json=as_json)
+            return 2
+        if args.out:
+            out_path = Path(args.out).expanduser()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(lua, encoding="utf-8", newline="\n")
+            _emit({"ok": True, "path": str(out_path), "bytes": len(lua)}, as_json=as_json)
+        elif as_json:
+            _emit({"ok": True, "lua": lua}, as_json=True)
+        else:
+            sys.stdout.write(lua)
+        return 0
+
+    if cmd == "snapshot":
+        try:
+            snap = terminal_bridge.read_warm_snapshot(args.project, timeout=args.timeout)
+        except ValueError as exc:
+            _emit({"ok": False, "error": {"code": "invalid-request", "message": str(exc)}}, as_json=as_json)
+            return 2
+        _emit(snap, as_json=as_json)
+        return 0 if snap.get("ok") else 1
+
+    if cmd == "attach-argv":
+        try:
+            snap = terminal_bridge.read_warm_snapshot(args.project, timeout=args.timeout)
+        except ValueError as exc:
+            _emit({"ok": False, "error": {"code": "invalid-request", "message": str(exc)}}, as_json=as_json)
+            return 2
+        entry, ambig_err = _find_entry(snap, args.worktree_id, origin_env_id=args.origin_env_id)
+        if ambig_err is not None:
+            _emit({"ok": False, "error": {"code": "ambiguous-target", "message": ambig_err}}, as_json=as_json)
+            return 1
+        if entry is None:
+            _emit(
+                {"ok": False, "error": {"code": "not-found", "message": f"worktree {args.worktree_id!r} not found"}},
+                as_json=as_json,
+            )
+            return 1
+        argv_val = entry.get("parked_resume_argv") if args.parked else entry.get("attach_argv")
+        if not isinstance(argv_val, list) or not argv_val:
+            _emit(
+                {"ok": False, "error": {"code": "unavailable", "message": "requested command is not available"}},
+                as_json=as_json,
+            )
+            return 1
+        _emit({"ok": True, "worktree_id": args.worktree_id, "origin_env_id": entry.get("origin_env_id"), "tab_title": entry.get("tab_title"), "argv": argv_val}, as_json=as_json)
+        return 0
+
+    if cmd == "jump":
+        try:
+            result = _run_jump(
+                args.project,
+                args.worktree_id,
+                origin_env_id=args.origin_env_id,
+                timeout=args.timeout,
+            )
+        except ValueError as exc:
+            _emit({"ok": False, "error": {"code": "invalid-request", "message": str(exc)}}, as_json=as_json)
+            return 2
+        _emit(result, as_json=as_json)
+        return 0 if result.get("ok") else 1
+
+    # reconcile
+    if args.apply and args.dry_run:
+        print("error: pass either --apply or --dry-run, not both", file=sys.stderr)
+        return 2
+    dry_run = not args.apply
+    try:
+        snap = terminal_bridge.read_warm_snapshot(args.project, timeout=args.timeout)
+    except ValueError as exc:
+        _emit({"ok": False, "error": {"code": "invalid-request", "message": str(exc)}}, as_json=as_json)
+        return 2
+    if not snap.get("ok"):
+        _emit(
+            {"ok": False, "error": {"code": "monitor-unavailable", "message": "warm status-monitor snapshot unavailable"}},
+            as_json=as_json,
+        )
+        return 1
+    panes_resp = terminal_bridge.call_resident_terminal_control({"op": "list"}, timeout=max(args.timeout, 5.0))
+    if panes_resp.get("ok") is True and isinstance(panes_resp.get("panes"), list):
+        panes = panes_resp["panes"]
+    elif not dry_run:
+        _emit(panes_resp, as_json=as_json)
+        return 1
+    else:
+        panes = []
+
+    plan = terminal_bridge.plan_tab_reconcile(
+        snap.get("entries") or [],
+        panes,
+        include_remote=bool(args.include_remote),
+        startup_only=bool(args.startup),
+    )
+    outcome = terminal_bridge.apply_tab_reconcile(plan, project=args.project, dry_run=dry_run)
+    _emit(outcome, as_json=as_json)
+    return 0 if outcome.get("ok") else 1
