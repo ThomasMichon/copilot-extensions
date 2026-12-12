@@ -389,7 +389,13 @@ class _StatusSegmentCache:
             cached = self._entries.get(key)
             if cached and now - cached[0] < self.ttl:
                 return cached[1]
-        record = core._self_override("_find_record_for_path", status_bar_cli._find_record_for_path)(path)
+        finder = core._self_override("_find_record_for_path", status_bar_cli._find_record_for_path)
+        default_finder = getattr(status_bar_cli, "_DEFAULT_FIND_RECORD_FOR_PATH", None)
+        record = (
+            status_bar_cli._find_record_for_path(path, copy_result=False)
+            if default_finder is not None and finder is default_finder
+            else finder(path)
+        )
         target = record.worktree_path if record and record.worktree_path else path
         key = self._key(target)
         with self._lock:

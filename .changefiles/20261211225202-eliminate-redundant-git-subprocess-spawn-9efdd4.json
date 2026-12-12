@@ -1,0 +1,9 @@
+{
+  "comment": "Eliminate redundant git subprocess spawns and packed-refs/deepcopy churn in resident worktree classification and status-segment rendering",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
