@@ -270,7 +270,7 @@ class _SessionResumeMixin:
                 await self._drain_pending_prompts(resumed)
             return resumed
 
-        async with lifecycle_lock(session._lifecycle_lock):
+        async with lifecycle_lock(session._lifecycle_lock), contextlib.AsyncExitStack() as resume_guards:
             require_resume_epoch(session)
             if recovery_operation is not None:
                 recovery_operation.require_current()
@@ -381,6 +381,8 @@ class _SessionResumeMixin:
             # providers finish loading, or for a legacy session that predates
             # request-override provenance -- even though a perfectly
             # reattachable Session Host was waiting on the other end.
+            from .placement_admission import resume_placement_guard
+            resume_guards.enter_context(resume_placement_guard(self, session))
             with phase("session-host-reattach"):
                 # Rule 3 before any reattach or respawn: a strict fresh read of
                 # the stored launch, and any interrupted retirement finished.
@@ -438,9 +440,7 @@ class _SessionResumeMixin:
                 })
 
             publish(session, status=SessionStatus.STARTING)
-            self._db.update_session_status(
-                session_id, SessionStatus.STARTING.value, time.time()
-            )
+            self._db.update_session_status(session_id, SessionStatus.STARTING.value, time.time())
 
             def on_acp_event(event_type: str, data: dict[str, Any]) -> None:
                 self._route_acp_event(session, event_type, data)

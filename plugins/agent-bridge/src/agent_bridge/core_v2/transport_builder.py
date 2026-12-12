@@ -23,6 +23,7 @@ _LEGACY_ONLY_START_KWARGS = frozenset({
     "parity_fault",
     "prepared_local_launch",
     "acquisition_launch",
+    "placement_anchor_dir",
 })
 
 
@@ -46,6 +47,8 @@ def supports_core_v2_target(
         for key in _LEGACY_ONLY_START_KWARGS:
             if extra_kwargs.get(key) is not None:
                 return False
+        if extra_kwargs.get("allow_additional_anchor") or extra_kwargs.get("placement_guarded"):
+            return False
     if target is None:
         return eff_platform.startswith("linux")
     if target.type == "remote-acp" or target.elevated:

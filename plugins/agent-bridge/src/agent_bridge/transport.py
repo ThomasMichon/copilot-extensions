@@ -519,20 +519,11 @@ exit 1
 
 
 async def resolve_local_launch(
-    target: SpawnTarget,
-    *,
-    tracker: ConnectTracker | None = None,
-    session_id: str = "",
-    prepare_plugins: bool = True,
+    target: SpawnTarget, *, tracker: ConnectTracker | None = None,
+    session_id: str = "", prepare_plugins: bool = True,
+    before_plugin_preparation: Any = None,
 ) -> tuple[list[str], str | None, dict[str, str]]:
-    """Resolve a local spawn into a concrete launch plan ``(args, cwd, env)``.
-
-    Extracted from :func:`spawn_local` so the same worktree-resolve + arg-building
-    logic can feed either a directly-owned child (``spawn_local``) or a
-    **Session-Host-owned** child (the session_host launcher). Returns the argv
-    (already batch-wrapped on Windows), the working directory, and the full child
-    environment.
-    """
+    """Resolve a local spawn into a concrete launch plan ``(args, cwd, env)``."""
     from .hosting_policy import require_path_hosting, require_target_hosting
 
     await require_target_hosting(target)
@@ -577,6 +568,8 @@ async def resolve_local_launch(
         work_dir = target.cwd
 
     require_path_hosting(work_dir)
+    if before_plugin_preparation is not None:
+        before_plugin_preparation(target, work_dir)
     native_args = target.copilot_args
     if (
         prepare_plugins and target.type == "local" and target.local_plugin_preparation

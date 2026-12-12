@@ -448,10 +448,10 @@ class _SessionHandoffMixin:
             if successor.status == SessionStatus.STOPPED and successor.acp_session_id:
                 successor = await self.resume_session(successor.session_id, drain=False)
         else:
-            start_options = {}
+            from .placement_resume import handoff_anchor_kwargs
+
             if retained is not None:
                 handoff_state(self._db, session_id, stage="spawning")
-                start_options["creation_session_id"] = retained["successor_id"]
             successor = await self.start_session(
                 session.target,
                 agent_name=session.agent_name,
@@ -460,7 +460,9 @@ class _SessionHandoffMixin:
                 mcp_servers=[dict(server) for server in session.mcp_servers],
                 model=session.model_override,
                 effort=session.effort_override,
-                **start_options,
+                replace_session_id=session_id,
+                creation_session_id=retained["successor_id"] if retained is not None else None,
+                **handoff_anchor_kwargs(self._db, session),
             )
         if successor.status != SessionStatus.IDLE:
             # Spawn failed -- retain the predecessor and surface the failure so
@@ -489,6 +491,7 @@ class _SessionHandoffMixin:
         # 3. Persist the two-way succession link.
         now = time.time()
         self._db.link_succession(session_id, successor.session_id, now)
+        session.successor_id = successor.session_id
 
         # 3b. Phase 4b (worktree-self-knowledge): write the succession into the
         #     agent-worktrees GROUND LAYER -- the authoritative, single-owner

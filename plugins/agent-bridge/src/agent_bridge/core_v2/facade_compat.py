@@ -119,6 +119,9 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         if callable(update_status):
             with contextlib.suppress(Exception):
                 update_status(session_id, status, now)
+        if status == "stopped" and callable(getattr(db, "release_worktree_ownership", None)):
+            with contextlib.suppress(Exception):
+                db.release_worktree_ownership(session_id=session_id)
         eff_native = acp_session_id or (record.acp_session_id if record is not None else None)
         if eff_native:
             with contextlib.suppress(Exception):
@@ -765,6 +768,8 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         caller_owner_ref: str | None = None,
         model: str | None = None,
         effort: str | None = None,
+        placement_anchor_dir: str | None = None,
+        allow_additional_anchor: bool = False,
     ) -> tuple[Any, dict[str, Any]]:
         """Idempotently create/reuse a ``core_v2`` session for ``/sessions/workspace-creations``."""
         from agent_bridge.acquisition_contract import AcquisitionRefused
@@ -856,53 +861,40 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 }
             # Prior creation attempt failed before launching a Host: retry reconciliation under the original key.
             if existing_rec is not None:
+                from agent_bridge.placement_resume import v2_resume_placement_guard
+
                 actor = await facade._ensure_actor_for_record(existing_rec)
-                snap = await actor.ensure(dedup_key=creation_key, retry_failed=True)
-                acp_sid = await facade._connect_driver_if_supported(
-                    actor, adopt=bool(actor.reattached_host)
-                )
-                if actor.reattached_host:
-                    facade._adopted_hosts.add(existing_rec.session_id)
-                facade._sync_record(snap, acp_session_id=acp_sid, background_recovery_enabled=True)
+                with v2_resume_placement_guard(facade, existing_rec, actor=actor):
+                    snap = await actor.ensure(dedup_key=creation_key, retry_failed=True)
+                    acp_sid = await facade._connect_driver_if_supported(
+                        actor, adopt=bool(actor.reattached_host)
+                    )
+                    if actor.reattached_host:
+                        facade._adopted_hosts.add(existing_rec.session_id)
+                    facade._sync_record(snap, acp_session_id=acp_sid, background_recovery_enabled=True)
                 session = facade._view_from_record(facade._require_record(existing_rec.session_id), snapshot=snap)
             else:
-                try:
-                    session = await facade.start_session(
-                        target,
-                        agent_name=agent_name,
-                        caller_id=effective_caller,
-                        caller_session_id=caller_session_id,
-                        mcp_servers=mcp_servers,
-                        copilot_args=copilot_args,
-                        env_overrides=env_overrides,
-                        caller_owner_ref=caller_owner_ref,
-                        model=model,
-                        effort=effort,
-                        creation_key=creation_key,
-                        use_core_v2=True,
-                        metadata=prompt_meta,
-                    )
-                except (ValueError, OperationConflictError) as exc:
-                    raise AcquisitionRefused("creation_conflict", str(exc)) from exc
-        else:
-            try:
-                session = await facade.start_session(
-                    target,
-                    agent_name=agent_name,
-                    caller_id=effective_caller,
-                    caller_session_id=caller_session_id,
-                    mcp_servers=mcp_servers,
-                    copilot_args=copilot_args,
-                    env_overrides=env_overrides,
-                    caller_owner_ref=caller_owner_ref,
-                    model=model,
-                    effort=effort,
-                    creation_key=creation_key,
-                    use_core_v2=True,
-                    metadata=prompt_meta,
+                from agent_bridge.placement_resume import start_v2_session_guarded
+
+                session = await start_v2_session_guarded(
+                    facade, target, creation_key=creation_key, effective_caller=effective_caller,
+                    agent_name=agent_name, caller_session_id=caller_session_id,
+                    mcp_servers=mcp_servers, copilot_args=copilot_args, env_overrides=env_overrides,
+                    caller_owner_ref=caller_owner_ref, model=model, effort=effort,
+                    prompt_meta=prompt_meta, placement_anchor_dir=placement_anchor_dir,
+                    allow_additional_anchor=allow_additional_anchor, existing_session_id=existing_id,
                 )
-            except (ValueError, OperationConflictError) as exc:
-                raise AcquisitionRefused("creation_conflict", str(exc)) from exc
+        else:
+            from agent_bridge.placement_resume import start_v2_session_guarded
+
+            session = await start_v2_session_guarded(
+                facade, target, creation_key=creation_key, effective_caller=effective_caller,
+                agent_name=agent_name, caller_session_id=caller_session_id,
+                mcp_servers=mcp_servers, copilot_args=copilot_args, env_overrides=env_overrides,
+                caller_owner_ref=caller_owner_ref, model=model, effort=effort,
+                prompt_meta=prompt_meta, placement_anchor_dir=placement_anchor_dir,
+                allow_additional_anchor=allow_additional_anchor,
+            )
 
         sid = session.session_id
         turn_index = None

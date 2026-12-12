@@ -411,26 +411,29 @@ class _FacadeOpsMixin:
 
             # Capture authoritative replay separately, then atomically rebuild the existing
             # DB-backed EventLog ONLY after load succeeds so DB binding & SSE subscribers survive.
+            from agent_bridge.placement_resume import v2_resume_placement_guard
+
             existing_log = facade._event_log_for(sid)
             captured: list[tuple[str, dict[str, Any]]] = []
             facade._replay_capture[sid] = captured
             try:
-                await actor.detach(cancel_turn=False)
-                await actor.ensure()
-                driver = actor.driver
-                connect_fn = getattr(driver, "connect", None) if driver is not None else None
-                if callable(connect_fn):
-                    params = inspect.signature(connect_fn).parameters
-                    kw: dict[str, Any] = {}
-                    if "adopt" in params:
-                        kw["adopt"] = False
-                    if "suppress_replay" in params:
-                        kw["suppress_replay"] = False
-                    await connect_fn(**kw)
+                with v2_resume_placement_guard(facade, fresh, actor=actor):
+                    await actor.detach(cancel_turn=False)
+                    await actor.ensure()
+                    driver = actor.driver
+                    connect_fn = getattr(driver, "connect", None) if driver is not None else None
+                    if callable(connect_fn):
+                        params = inspect.signature(connect_fn).parameters
+                        kw: dict[str, Any] = {}
+                        if "adopt" in params:
+                            kw["adopt"] = False
+                        if "suppress_replay" in params:
+                            kw["suppress_replay"] = False
+                        await connect_fn(**kw)
+                    facade._sync_record(actor.snapshot(), background_recovery_enabled=True)
             finally:
                 facade._replay_capture.pop(sid, None)
             rebuilt_count = existing_log.rebuild(captured)
-            facade._sync_record(actor.snapshot(), background_recovery_enabled=True)
             return rebuilt_count
 
     def _synthesize_handoff_brief(self, session_id: str, reason: str | None) -> str:

@@ -517,12 +517,18 @@ class BridgeAgent(Agent):
                 "effort": context.effort,
             }
 
-        session = await self._sm.start_session(
-            target,
-            agent_name=agent_name,
-            permission_callback=permission_cb,
-            **context_options,
-        )
+        from .placement_admission import PlacementAdmissionError
+
+        try:
+            session = await self._sm.start_session(
+                target,
+                agent_name=agent_name,
+                permission_callback=permission_cb,
+                placement_guarded=target.type == "local",
+                **context_options,
+            )
+        except PlacementAdmissionError as exc:
+            raise RequestError.invalid_params(exc.detail()) from exc
 
         if session.status == SessionStatus.FAILED:
             raise RequestError.internal_error(
@@ -596,7 +602,7 @@ class BridgeAgent(Agent):
         if agent_name and self._resolver:
             return await self._resolver.resolve_async(agent_name)
         # Fallback: local agent with upstream cwd
-        return SpawnTarget(type="local", cwd=cwd)
+        return SpawnTarget(type="local", cwd=cwd, explicit_cwd=bool(cwd))
 
     def _make_permission_callback(self) -> _PermissionCallback:
         """Create a permission callback that forwards to upstream client."""

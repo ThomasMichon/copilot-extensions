@@ -523,14 +523,17 @@ class _FacadePromptsMixin:
                         f"{SessionNotRunningError.code}: Session {sid} has no running client"
                     )
                 if snap.state is SessionState.STOPPED:
+                    from agent_bridge.placement_resume import v2_resume_placement_guard
+
                     await facade._check_hosting_policy(fresh, operation="resume")
-                    snap = await actor.ensure()
-                    facade._sync_record(snap, background_recovery_enabled=True)
-                    await facade._adopt_if_reattached(
-                        sid,
-                        actor,
-                        acp_session_id=fresh.acp_session_id,
-                    )
+                    with v2_resume_placement_guard(facade, fresh, actor=actor):
+                        snap = await actor.ensure()
+                        facade._sync_record(snap, background_recovery_enabled=True)
+                        await facade._adopt_if_reattached(
+                            sid,
+                            actor,
+                            acp_session_id=fresh.acp_session_id,
+                        )
                     if await facade._is_adopted_turn_live(sid, actor):
                         from agent_bridge.adopted_turn import AdoptedTurnBusyError
 
@@ -620,12 +623,15 @@ class _FacadePromptsMixin:
                         dedup_key=dedup_key,
                     )
                     if snap.state is SessionState.STOPPED and has_managed_backlog and not no_resume and not facade._is_draining():
+                        from agent_bridge.placement_resume import v2_resume_placement_guard
+
                         await facade._check_hosting_policy(fresh, operation="resume")
-                        snap = await actor.ensure()
-                        facade._sync_record(snap, background_recovery_enabled=True)
-                        await facade._adopt_if_reattached(
-                            sid, actor, acp_session_id=fresh.acp_session_id
-                        )
+                        with v2_resume_placement_guard(facade, fresh, actor=actor):
+                            snap = await actor.ensure()
+                            facade._sync_record(snap, background_recovery_enabled=True)
+                            await facade._adopt_if_reattached(
+                                sid, actor, acp_session_id=fresh.acp_session_id
+                            )
                         facade._schedule_managed_message_drain(sid)
                     elif disconnected_unverified:
                         facade._schedule_pending_drain(sid)
@@ -643,14 +649,17 @@ class _FacadePromptsMixin:
                         f"{SessionNotRunningError.code}: Session {sid} has no running client"
                     )
                 if snap.state is SessionState.STOPPED:
+                    from agent_bridge.placement_resume import v2_resume_placement_guard
+
                     await facade._check_hosting_policy(fresh, operation="resume")
-                    snap = await actor.ensure()
-                    facade._sync_record(snap, background_recovery_enabled=True)
-                    await facade._adopt_if_reattached(
-                        sid,
-                        actor,
-                        acp_session_id=fresh.acp_session_id,
-                    )
+                    with v2_resume_placement_guard(facade, fresh, actor=actor):
+                        snap = await actor.ensure()
+                        facade._sync_record(snap, background_recovery_enabled=True)
+                        await facade._adopt_if_reattached(
+                            sid,
+                            actor,
+                            acp_session_id=fresh.acp_session_id,
+                        )
                     if await facade._is_adopted_turn_live(sid, actor):
                         qid, pos = facade._registry.enqueue_pending_prompt(
                             sid,

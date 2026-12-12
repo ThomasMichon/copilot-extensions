@@ -49,7 +49,8 @@ async def resume_session(
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
     except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
+        detail = exc.detail() if hasattr(exc, "detail") and callable(exc.detail) else str(exc)
+        raise HTTPException(status_code=409, detail=detail) from exc
     except ProviderTargetRefreshError as exc:
         raise HTTPException(
             status_code=502,

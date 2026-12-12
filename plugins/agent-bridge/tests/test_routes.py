@@ -57,7 +57,11 @@ def _route_local_start_via_classic(monkeypatch: Any) -> Any:
     from agent_bridge import hosting_policy, local_launch_preparation
     import agent_bridge.session_manager as sm
 
-    async def resolve(target: Any, *, session_id: Any = "") -> Any:
+    async def resolve(
+        target: Any, *, session_id: Any = "", before_plugin_preparation: Any = None,
+    ) -> Any:
+        if callable(before_plugin_preparation):
+            before_plugin_preparation(target, target.cwd)
         return ["copilot", *target.copilot_args], target.cwd, dict(target.env)
 
     monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
@@ -1173,10 +1177,18 @@ class TestSessionRoutes:
         assert first.status_code == 201
         first_id = first.json()["session_id"]
 
+        # Same directory is refused by placement admission even with force_new=True.
+        same_dir = client.post(
+            "/api/v1/sessions",
+            json={"target_dir": "/tmp/test", "caller_id": "wt-guid-2", "force_new": True},
+        )
+        assert same_dir.status_code == 409
+
+        # Distinct directory with matching caller_id creates a fresh session when force_new=True.
         second = client.post(
             "/api/v1/sessions",
             json={
-                "target_dir": "/tmp/test",
+                "target_dir": "/tmp/test-2",
                 "caller_id": "wt-guid-2",
                 "force_new": True,
             },

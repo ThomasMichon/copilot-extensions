@@ -67,6 +67,12 @@ class _SessionsMixin:
         background_recovery_enabled: bool = True,
         runtime_admission: RuntimeAdmission | None = None,
         _on_create: Callable[[sqlite3.Connection], None] | None = None,
+        placement_worktree_id: str | None = None,
+        placement_explicit_dir: str | None = None,
+        placement_anchor_dir: str | None = None,
+        allow_additional_anchor: bool = False,
+        exclude_session_ids: tuple[str, ...] = (),
+        local_machine: str | None = None,
     ) -> None:
         self = cast("Database", self)
         statement = (
@@ -82,9 +88,144 @@ class _SessionsMixin:
              status, config_json, target_json,
              int(background_recovery_enabled and runtime_admission is None),
              now, now, acp_session_id, admission_document(runtime_admission))
+        if _on_create is not None and runtime_admission is not None:
+            raise ValueError("Ordinary native import cannot borrow runtime admission")
+        if (
+            placement_worktree_id is not None
+            or placement_explicit_dir is not None
+            or placement_anchor_dir is not None
+        ):
+            import json as _json
+
+            from .placement_admission import (
+                assert_placement_free_in_tx,
+                canonical_placement_dir,
+                dir_ownership_key,
+                local_machine_key,
+                norm_path,
+                prepare_live_session_canonical_cwds,
+                prepare_managed_session_canonical_dirs,
+                _dir_keys,
+            )
+
+            explicit_keys = _dir_keys(placement_explicit_dir) if placement_explicit_dir else frozenset()
+            anchor_keys = _dir_keys(placement_anchor_dir) if placement_anchor_dir else frozenset()
+            target_keys = explicit_keys | anchor_keys
+            canonical_owner_dir = canonical_placement_dir(placement_anchor_dir or placement_explicit_dir)
+            local_host = (
+                local_machine
+                if isinstance(local_machine, str) and local_machine.strip()
+                else local_machine_key(fallback_machine=getattr(self, "_local_machine", None))
+            )
+            foreign_hosts = frozenset(getattr(self, "_foreign_machine_keys", frozenset()))
+            live_overrides = prepare_live_session_canonical_cwds(
+                self,
+                local_machine=local_host,
+                foreign_machines=foreign_hosts,
+                target_keys=target_keys,
+            )
+            session_overrides = prepare_managed_session_canonical_dirs(
+                self, target_keys=target_keys,
+            )
+            try:
+                cfg_obj = _json.loads(config_json) if config_json else {}
+                if not isinstance(cfg_obj, dict):
+                    cfg_obj = {}
+            except ValueError:
+                cfg_obj = {}
+            cfg_obj["placement_assigned"] = True
+            if placement_anchor_dir:
+                cfg_obj["placement_anchor_dir"] = norm_path(placement_anchor_dir)
+            if allow_additional_anchor:
+                cfg_obj["allow_additional_anchor"] = True
+            if canonical_owner_dir:
+                cfg_obj["placement_dir"] = canonical_owner_dir
+            replaces = [sid for sid in exclude_session_ids if sid]
+            if replaces and not allow_additional_anchor:
+                cfg_obj["placement_replaces"] = replaces
+            config_json = _json.dumps(cfg_obj)
+            parameters = (session_id, name, agent_name, caller_id, caller_session_id,
+                 target_dir, target_type,
+                 status, config_json, target_json,
+                 int(background_recovery_enabled and runtime_admission is None),
+                 now, now, acp_session_id, admission_document(runtime_admission))
+
+            canonical_dir_owner = (
+                dir_ownership_key(canonical_owner_dir)
+                if canonical_owner_dir and not allow_additional_anchor
+                else None
+            )
+            with self._runtime_transaction(
+                write=True,
+                full_sync=runtime_admission is not None or _on_create is not None,
+                membership=True,
+            ) as conn:
+                assert_placement_free_in_tx(
+                    conn,
+                    worktree_id=placement_worktree_id,
+                    explicit_dir=placement_explicit_dir,
+                    explicit_dir_keys=explicit_keys,
+                    anchor_dir=placement_anchor_dir,
+                    anchor_dir_keys=anchor_keys,
+                    allow_additional_anchor=allow_additional_anchor,
+                    is_handoff_replacement=bool(replaces),
+                    require_no_anchor_custody=bool(anchor_keys),
+                    exclude_session_ids=(session_id, *exclude_session_ids),
+                    now=now,
+                    retained_recovery_predicate=self._retained_recovery_held_predicate(conn),
+                    local_machine=local_host,
+                    foreign_machines=foreign_hosts,
+                    live_canonical_overrides=live_overrides,
+                    session_canonical_overrides=session_overrides,
+                )
+                conn.execute(statement, parameters)
+                # Handoff replacement preserves the active predecessor's ownership
+                # reservation until link_succession commits, so a failed successor
+                # spawn never exposes the live predecessor's worktree to CLI races.
+                if not exclude_session_ids:
+                    if not allow_additional_anchor:
+                        from .placement_resume import fence_stale_live_sessions_in_tx
+
+                        fence_stale_live_sessions_in_tx(
+                            conn,
+                            worktree_id=placement_worktree_id,
+                            dir_keys=explicit_keys | anchor_keys,
+                            exclude={session_id, *exclude_session_ids},
+                            local_machine=local_host,
+                            foreign_machines=foreign_hosts,
+                            live_canonical_overrides=live_overrides,
+                        )
+                    if placement_worktree_id is not None and not allow_additional_anchor:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO worktree_ownership "
+                            "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
+                            (placement_worktree_id, session_id, now, now),
+                        )
+                    if canonical_dir_owner is not None:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO worktree_ownership "
+                            "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
+                            (canonical_dir_owner, session_id, now, now),
+                        )
+                elif not allow_additional_anchor:
+                    # Preserve an active predecessor's row untouched on launch failure,
+                    # while acquiring any already-free reservation immediately.
+                    if placement_worktree_id is not None:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO worktree_ownership "
+                            "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
+                            (placement_worktree_id, session_id, now, now),
+                        )
+                    if canonical_dir_owner is not None:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO worktree_ownership "
+                            "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
+                            (canonical_dir_owner, session_id, now, now),
+                        )
+                if _on_create is not None:
+                    _on_create(conn)
+            return
         if _on_create is not None:
-            if runtime_admission is not None:
-                raise ValueError("Ordinary native import cannot borrow runtime admission")
             with self._runtime_transaction(write=True, full_sync=True, membership=True) as conn:
                 conn.execute(statement, parameters)
                 _on_create(conn)
@@ -348,20 +489,30 @@ class _SessionsMixin:
         """Record a two-way handoff link between a predecessor and its successor.
 
         Stamps ``successor_id``/``handoff_at`` on the retiring predecessor and
-        ``predecessor_id`` on the fresh successor, so the worktree's session
-        lineage is traversable in either direction after the changeover (and
-        survives a daemon restart).
+        ``predecessor_id`` on the fresh successor, clears ``placement_replaces``
+        on the successor, and transfers ``worktree_ownership`` in one atomic
+        transaction so a partial failure can never strand the placement.
         """
         self = cast("Database", self)
-        self.execute_write(
-            "UPDATE sessions SET successor_id=?, handoff_at=?, updated_at=? "
-            "WHERE id=?",
-            (successor_id, now, now, predecessor_id),
-        )
-        self.execute_write(
-            "UPDATE sessions SET predecessor_id=?, updated_at=? WHERE id=?",
-            (predecessor_id, now, successor_id),
-        )
+        with self._runtime_transaction(write=True) as conn:
+            conn.execute(
+                "UPDATE sessions SET successor_id=?, handoff_at=?, "
+                "config_json=CASE WHEN json_valid(config_json)=1 "
+                "THEN json_remove(config_json, '$.placement_reactivated') ELSE config_json END, "
+                "updated_at=? WHERE id=?",
+                (successor_id, now, now, predecessor_id),
+            )
+            conn.execute(
+                "UPDATE sessions SET predecessor_id=?, "
+                "config_json=CASE WHEN json_valid(config_json)=1 "
+                "THEN json_remove(config_json, '$.placement_replaces') ELSE config_json END, "
+                "updated_at=? WHERE id=?",
+                (predecessor_id, now, successor_id),
+            )
+            conn.execute(
+                "UPDATE worktree_ownership SET session_id=?, updated_at=? WHERE session_id=?",
+                (successor_id, now, predecessor_id),
+            )
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:
         self = cast("Database", self)
@@ -420,9 +571,9 @@ class _SessionsMixin:
                 removed(conn, session_id)
                 conn.execute("DELETE FROM pending_prompts WHERE session_id=?", (session_id,))
                 if release_ownership:
-                    conn.execute(
-                        "DELETE FROM worktree_ownership WHERE session_id=?", (session_id,),
-                    )
+                    from .placement_resume import release_or_transfer_worktree_ownership_in_tx
+
+                    release_or_transfer_worktree_ownership_in_tx(conn, session_id=session_id)
                 conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
                 conn.commit()
             except BaseException:

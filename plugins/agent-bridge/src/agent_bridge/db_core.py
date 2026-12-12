@@ -257,6 +257,7 @@ CREATE TABLE IF NOT EXISTS live_sessions (
     session_id TEXT PRIMARY KEY,
     machine TEXT,
     cwd TEXT,
+    canonical_cwd TEXT,
     worktree_id TEXT,
     repo TEXT,
     branch TEXT,
@@ -355,6 +356,8 @@ class _CoreMixin:
         self._writer_state_lock = threading.Lock()
         self._writer_thread: threading.Thread | None = None
         self._writer_error: BaseException | None = None
+        self._local_machine: str | None = None
+        self._foreign_machine_keys: frozenset[str] = frozenset()
         self._read_only_file_id: tuple[int, int] | None = None
         if read_only:
             try:
