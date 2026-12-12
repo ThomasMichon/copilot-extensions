@@ -313,7 +313,7 @@ def _resolve_local_identity(
         config = cfg.load_config()
         if resolved_machine is None:
             resolved_machine = (config.machine or "").strip() or cfg.detect_machine(
-                config.repo_dir, config=config
+                config.default_repo, config=config
             )
         if resolved_platform is None:
             resolved_platform = (config.platform or "").strip() or cfg.detect_platform()
