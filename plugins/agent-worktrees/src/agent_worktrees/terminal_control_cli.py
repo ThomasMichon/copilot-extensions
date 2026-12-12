@@ -125,7 +125,10 @@ def _dispatch_direct(payload: dict[str, Any], *, timeout: float) -> dict[str, An
     backend = terminal_control.WezTermCliBackend(timeout_s=timeout)
     runtime = terminal_control.TerminalControlRuntime(backend=backend)
     runtime.activate()
-    return runtime.handle({"contract_version": terminal_control.CONTRACT_VERSION, **payload})
+    wire: dict[str, Any] = {"contract_version": terminal_control.CONTRACT_VERSION, **payload}
+    if wire.get("op") == "open" and "timeout_s" not in wire:
+        wire["timeout_s"] = round(min(60.0, max(0.2, float(timeout))), 3)
+    return runtime.handle(wire)
 
 
 def _print_human(subcommand: str, result: dict[str, Any]) -> None:

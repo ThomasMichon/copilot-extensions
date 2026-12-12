@@ -445,11 +445,23 @@ def test_review_regressions_election_empty_args_association_coalescing_and_budge
     runtime.activate()
 
     # 2. Empty arguments after executable are accepted; empty executable still rejected
+    #    Custom tab_title without worktree_id is rejected fail-closed; ID-bearing title succeeds
+    bad_combo = runtime.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["echo"],
+        "tab_title": "shell",
+        "cwd": "/tmp",
+        "worktree_id": "calm-otter-1a2b",
+    })
+    assert bad_combo["ok"] is False
+    assert bad_combo["error"]["code"] == "invalid-request"
+
     res_empty_arg = runtime.handle({
         "contract_version": 1,
         "op": "open",
         "argv": ["git", "commit", "--allow-empty-message", "-m", ""],
-        "tab_title": "shell",
+        "tab_title": "[WIN] calm-otter-1a2b",
         "cwd": "/tmp",
         "worktree_id": "calm-otter-1a2b",
     })
@@ -457,7 +469,7 @@ def test_review_regressions_election_empty_args_association_coalescing_and_budge
     assert backend.opened[-1]["argv"] == ["git", "commit", "--allow-empty-message", "-m", ""]
     assert runtime.handle({"contract_version": 1, "op": "open", "argv": ["", "arg"]})["error"]["code"] == "invalid-request"
 
-    # 3. Explicit worktree_id association survives custom non-ID tab_title and cwd
+    # 3. Addressable worktree_id survives through live pane metadata
     listed = runtime.handle({"contract_version": 1, "op": "list", "worktree_id": "calm-otter-1a2b"})
     assert listed["ok"] is True
     assert [p["pane_id"] for p in listed["panes"]] == [res_empty_arg["pane_id"]]
@@ -558,10 +570,9 @@ def test_review_round2_persistence_concurrency_timeout_reconcile_legacy_and_main
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import threading
     from agent_worktrees import __main__ as main_mod, invocation_project, project_routing
 
-    # 1. Cross-generation transactional SQLite persistence + backend incarnation fencing
+    # 1. Atomic cross-runtime SQLite claim_open prevents duplicate spawns across overlapping generations
     state_file = tmp_path / "terminal-control-state.sqlite3"
     shared_backend = _FakeTerminalBackend(incarnation_id="mux-inc-1")
     rt1 = terminal_control.TerminalControlRuntime(backend=shared_backend, state_path=state_file)
@@ -569,152 +580,93 @@ def test_review_round2_persistence_concurrency_timeout_reconcile_legacy_and_main
     rt2 = terminal_control.TerminalControlRuntime(backend=shared_backend, state_path=state_file)
     rt2.activate()
 
-    # Overlapping generations write concurrently without overwriting each other's records
     opened1 = rt1.handle({
         "contract_version": 1,
         "op": "open",
         "argv": ["echo", "hi"],
-        "tab_title": "shell",
-        "cwd": "/tmp",
         "worktree_id": "persist-wt-77aa",
         "operation_key": "persist-key-1",
     })
-    opened2 = rt2.handle({
-        "contract_version": 1,
-        "op": "open",
-        "argv": ["echo", "two"],
-        "tab_title": "shell",
-        "cwd": "/tmp",
-        "worktree_id": "persist-wt-88bb",
-        "operation_key": "persist-key-2",
-    })
-    assert opened1["ok"] is True and opened2["ok"] is True
+    assert opened1["ok"] is True
     created_pane_id = opened1["pane_id"]
 
-    # Both records survive and replay across a fresh third runtime
-    rt3 = terminal_control.TerminalControlRuntime(backend=shared_backend, state_path=state_file)
-    rt3.activate()
-    assert [p["pane_id"] for p in rt3.handle({"contract_version": 1, "op": "list", "worktree_id": "persist-wt-77aa"})["panes"]] == [created_pane_id]
-    assert [p["pane_id"] for p in rt3.handle({"contract_version": 1, "op": "list", "worktree_id": "persist-wt-88bb"})["panes"]] == [opened2["pane_id"]]
-    replayed = rt3.handle({
+    # Second runtime replays the persisted receipt without spawning again
+    replayed = rt2.handle({
         "contract_version": 1,
         "op": "open",
         "argv": ["echo", "hi"],
+        "worktree_id": "persist-wt-77aa",
         "operation_key": "persist-key-1",
     })
+    assert replayed["ok"] is True
     assert replayed["pane_id"] == created_pane_id
     assert replayed["replayed"] is True
+    assert len(shared_backend.opened) == 1
 
-    # Backend restart (new incarnation reusing the same numeric pane_id) must NOT inherit stale worktree_id
-    shared_backend._incarnation = "mux-inc-2"
-    stale_check = rt3.handle({"contract_version": 1, "op": "list", "worktree_id": "persist-wt-77aa"})
-    assert stale_check["panes"] == []
-
-    # 2. Concurrent list snapshotting before open does NOT prune the newly recorded association
-    list_entered = threading.Event()
-    list_release = threading.Event()
-
-    class _SlowListBackend(_FakeTerminalBackend):
-        def list_panes(self, *, timeout_s: float | None = None) -> list[terminal_control.TerminalPane]:
-            snap = list(self.panes)
-            if not list_entered.is_set():
-                list_entered.set()
-                list_release.wait(timeout=2.0)
-            return snap
-
-    conc_backend = _SlowListBackend()
-    conc_rt = terminal_control.TerminalControlRuntime(backend=conc_backend)
-    conc_rt.activate()
-    list_thread = threading.Thread(target=lambda: conc_rt.handle({"contract_version": 1, "op": "list"}))
-    list_thread.start()
-    assert list_entered.wait(timeout=2.0)
-    open_during_list = conc_rt.handle({
+    # 2. Pre-effect admission failure clears pending claim so a later valid owner can retry
+    allow_rt = {"ok": False}
+    rt_gated = terminal_control.TerminalControlRuntime(
+        backend=shared_backend,
+        state_path=state_file,
+        admitted=lambda: allow_rt["ok"],
+    )
+    rt_gated.activate()
+    refused = rt_gated.handle({
         "contract_version": 1,
         "op": "open",
         "argv": ["echo"],
-        "tab_title": "shell",
-        "worktree_id": "race-wt-55cc",
+        "operation_key": "clear-on-refusal",
     })
-    list_release.set()
-    list_thread.join(timeout=2.0)
-    after_list = conc_rt.handle({"contract_version": 1, "op": "list", "worktree_id": "race-wt-55cc"})
-    assert [p["pane_id"] for p in after_list["panes"]] == [open_during_list["pane_id"]]
+    assert refused["ok"] is False
+    assert refused["error"]["code"] == "unavailable"
+    allow_rt["ok"] = True
+    retried = rt_gated.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["echo"],
+        "operation_key": "clear-on-refusal",
+    })
+    assert retried["ok"] is True
 
-    # 3. Post-timeout spawn reconciliation requires operation-key correlation; generic title fails closed
+    # 3. Post-timeout spawn fails closed with outcome-unknown (never guesses or duplicates)
     class _TimeoutAfterCreateBackend(_FakeTerminalBackend):
         def open_pane(self, **kwargs: Any) -> dict[str, Any]:
             super().open_pane(**kwargs)
             raise terminal_control.TerminalControlError("timed out after spawn", code="timeout")
 
     to_backend = _TimeoutAfterCreateBackend()
-    to_rt = terminal_control.TerminalControlRuntime(backend=to_backend)
+    to_rt = terminal_control.TerminalControlRuntime(backend=to_backend, state_path=state_file)
     to_rt.activate()
-    # Generic title without operation_key correlation -> outcome-unknown (never guesses!)
-    first_generic = to_rt.handle({
+    first_to = to_rt.handle({
         "contract_version": 1,
         "op": "open",
         "argv": ["echo"],
-        "tab_title": "generic-shell",
-        "worktree_id": "timeout-wt-88dd",
-        "operation_key": "to-key-generic",
+        "operation_key": "to-key-1",
     })
-    assert first_generic["error"]["code"] == "timeout"
-    retry_generic = to_rt.handle({
+    assert first_to["error"]["code"] == "timeout"
+    retry_to = to_rt.handle({
         "contract_version": 1,
         "op": "open",
         "argv": ["echo"],
-        "tab_title": "generic-shell",
-        "worktree_id": "timeout-wt-88dd",
-        "operation_key": "to-key-generic",
+        "operation_key": "to-key-1",
     })
-    assert retry_generic["ok"] is False
-    assert retry_generic["error"]["code"] == "outcome-unknown"
+    assert retry_to["ok"] is False
+    assert retry_to["error"]["code"] == "outcome-unknown"
     assert len(to_backend.opened) == 1
 
-    # Operation-key-correlated title adopts uniquely without spawning a duplicate
-    first_corr = to_rt.handle({
+    # 3b. Unwritable receipt store fails keyed opens closed with unavailable
+    bad_store_path = tmp_path / "dir-as-db"
+    bad_store_path.mkdir()
+    bad_rt = terminal_control.TerminalControlRuntime(backend=shared_backend, state_path=bad_store_path)
+    bad_rt.activate()
+    bad_open = bad_rt.handle({
         "contract_version": 1,
         "op": "open",
         "argv": ["echo"],
-        "tab_title": "tab [to-key-corr]",
-        "worktree_id": "timeout-wt-99ee",
-        "operation_key": "to-key-corr",
+        "operation_key": "cannot-persist",
     })
-    assert first_corr["error"]["code"] == "timeout"
-    retry_corr = to_rt.handle({
-        "contract_version": 1,
-        "op": "open",
-        "argv": ["echo"],
-        "tab_title": "tab [to-key-corr]",
-        "worktree_id": "timeout-wt-99ee",
-        "operation_key": "to-key-corr",
-    })
-    assert retry_corr["ok"] is True
-    assert retry_corr["reconciled"] is True
-    assert retry_corr["replayed"] is True
-    assert len(to_backend.opened) == 2
-
-    # 3b. Single deadline across baseline discovery and spawn refuses spawn when budget exhausted
-    import time
-
-    class _SlowDiscoveryBackend(_FakeTerminalBackend):
-        def list_panes(self, *, timeout_s: float | None = None) -> list[terminal_control.TerminalPane]:
-            time.sleep(0.25)
-            return super().list_panes(timeout_s=timeout_s)
-
-    slow_disc = _SlowDiscoveryBackend()
-    sd_rt = terminal_control.TerminalControlRuntime(backend=slow_disc)
-    sd_rt.activate()
-    exhausted = sd_rt.handle({
-        "contract_version": 1,
-        "op": "open",
-        "argv": ["echo"],
-        "operation_key": "slow-disc-key",
-        "timeout_s": 0.25,
-    })
-    assert exhausted["ok"] is False
-    assert exhausted["error"]["code"] == "timeout"
-    assert len(slow_disc.opened) == 0
+    assert bad_open["ok"] is False
+    assert bad_open["error"]["code"] == "unavailable"
 
     # 4. --direct + --operation-key fails closed
     emitted: list[str] = []
