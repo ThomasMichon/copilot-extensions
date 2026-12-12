@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from pathlib import Path
 import subprocess
+import time
 from typing import TypedDict, cast
 
 ProcessResult = subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]
@@ -29,7 +30,16 @@ class _BoundedOptions(TypedDict, total=False):
 def current_branch(
     cwd: str | Path, *, timeout: float | None, kill_tree: bool,
     observation_deadline: float | None, run: TextRunner,
+    use_file_probe: bool = False,
 ) -> str | None:
+    if use_file_probe and (
+        observation_deadline is None or time.monotonic() < observation_deadline
+    ):
+        from . import git_classification_memo
+
+        resolved, branch = git_classification_memo.read_current_branch(Path(cwd))
+        if resolved:
+            return branch
     options: GitProbeOptions = {}
     if timeout is not None:
         options["timeout"] = timeout
