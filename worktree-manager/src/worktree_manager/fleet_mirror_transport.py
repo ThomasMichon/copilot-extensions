@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .worktree_feed_contract import FeedUnavailable
+from .worktree_reporting_contract import RECEIVER_FIELD, parse_reporting_context
 
 _MAX_HEALTH_BYTES = 80 * 1024
 _MAX_MIRROR_FRAME_BYTES = 256 * 1024
@@ -157,6 +158,74 @@ def fleet_mirror_frames(
         raise FeedUnavailable("resident fleet-mirror response timed out", retry=False) from error
 
 
+def probe_mirror_peer(
+    root: Path,
+    project: str,
+    *,
+    origin_env_id: str,
+    timeout: float = 0.5,
+) -> dict[str, Any] | None:
+    """Fast loopback point read checking whether the local mirror carries ``origin_env_id``.
+
+    Returns the peer metadata dictionary when present (and capable of serving
+    identity-equivalent rows), or ``None`` when unsubscribed, unsupported, or
+    unreachable. Never raises.
+    """
+    from zdd import routing
+
+    try:
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        endpoint = routing.read_active_endpoint(root / "status-monitor-routing")
+        if endpoint is None or endpoint.client_host not in {"127.0.0.1", "::1"}:
+            return None
+        token = (root / "status-monitor-control.token").read_text(encoding="utf-8").strip()
+        if not token:
+            return None
+        with socket.create_connection(
+            (endpoint.client_host, endpoint.port), timeout=min(timeout, 0.25),
+        ) as health:
+            health.sendall(_request(token, "health", {}))
+            health_raw = _health_line(health, alive=lambda: True, deadline=deadline)
+        if health_raw is None:
+            return None
+        health_resp = json.loads(health_raw)
+        state = health_resp.get("result") if isinstance(health_resp, dict) else None
+        if (
+            not isinstance(state, dict)
+            or not isinstance(state.get("capabilities"), list)
+            or "fleet-mirror-v1" not in state["capabilities"]
+        ):
+            return None
+        payload: dict[str, Any] = {
+            "contract_version": 1,
+            "project": project,
+            "origin_env_id": origin_env_id,
+        }
+        with socket.create_connection(
+            (endpoint.client_host, endpoint.port), timeout=min(timeout, 0.25),
+        ) as sock:
+            sock.sendall(_request(token, "fleet-mirror-read", payload))
+            raw = _health_line(sock, alive=lambda: True, deadline=deadline)
+        if raw is None:
+            return None
+        decoded = json.loads(raw)
+        result = decoded.get("result") if isinstance(decoded, dict) else None
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            return None
+        peers = result.get("peers")
+        if not isinstance(peers, list) or not peers or not isinstance(peers[0], dict):
+            return None
+        peer: dict[str, Any] = peers[0]
+        worktrees = result.get("worktrees")
+        has_rows = isinstance(worktrees, list) and len(worktrees) > 0
+        reporter = parse_reporting_context(peer) or parse_reporting_context(result)
+        if has_rows and reporter is None:
+            return None
+        return peer
+    except Exception:
+        return None
+
+
 def consume_peer_feed(
     root: Path,
     project: str,
@@ -185,16 +254,28 @@ def consume_peer_feed(
                 if not isinstance(peers, list) or not peers:
                     return "fleet-mirror peer removed" if committed else None
                 peer = peers[0] if isinstance(peers[0], dict) else {}
+                raw_rows = [
+                    entry["wt"]
+                    for entry in (frame.get("worktrees") or [])
+                    if isinstance(entry, dict) and isinstance(entry.get("wt"), dict)
+                ]
+                reporter = parse_reporting_context(peer) or parse_reporting_context(frame)
+                if raw_rows and reporter is None:
+                    # Without reporter metadata, bare wire rows would lose renamed-host
+                    # or unavailable-reporter identity semantics; retain direct SSH.
+                    return "fleet-mirror lacks reporting_context" if committed else None
                 conn_state = str(peer.get("conn_state", "") or "").strip().lower()
                 if conn_state == "live":
                     availability: dict[str, Any] = {"status": "current"}
                 else:
                     reason = str(peer.get("last_error") or f"Peer mirror {conn_state or 'unavailable'}")
                     availability = {"status": "stale", "reason": reason}
-                rows = [
-                    entry["wt"]
-                    for entry in (frame.get("worktrees") or [])
-                    if isinstance(entry, dict) and isinstance(entry.get("wt"), dict)
+                rows: list[dict[str, Any]] = [
+                    {
+                        **{k: v for k, v in row.items() if k != RECEIVER_FIELD},
+                        **({RECEIVER_FIELD: dict(reporter)} if reporter is not None else {}),
+                    }
+                    for row in raw_rows
                 ]
                 on_snapshot(rows, availability)
                 committed = True

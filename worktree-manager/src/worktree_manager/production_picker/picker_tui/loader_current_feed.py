@@ -250,6 +250,13 @@ class CurrentFeedMixin:
             )
             root = resident_picker.root_for(_project()) if origin_env_id is not None else None
             if root is not None and origin_env_id is not None:
+                mirror_committed = False
+
+                def _on_mirror_snapshot(rows: list[dict[str, Any]], availability: dict[str, Any]) -> None:
+                    nonlocal mirror_committed
+                    self._feed_commit(source, gen, rows, availability=availability)
+                    mirror_committed = True
+
                 try:
                     result = fleet_mirror_transport.consume_peer_feed(
                         root,
@@ -257,11 +264,16 @@ class CurrentFeedMixin:
                         origin_env_id=origin_env_id,
                         alive=lambda: self._feed_current(source, gen),
                         startup_timeout=min(float(source.timeout), INITIAL_TIMEOUT),
-                        on_snapshot=lambda rows, availability: self._feed_commit(
-                            source, gen, rows, availability=availability
-                        ),
+                        on_snapshot=_on_mirror_snapshot,
                     )
-                except (FeedUnavailable, OSError, ValueError):
+                except (FeedUnavailable, OSError, ValueError) as mirror_exc:
+                    if mirror_committed:
+                        self._feed_error(
+                            source,
+                            gen,
+                            str(mirror_exc) or type(mirror_exc).__name__,
+                            kind="connection",
+                        )
                     result = None
                 if result is not None:
                     return result

@@ -12,8 +12,20 @@ from typing import Any
 import pytest
 
 from worktree_manager import fleet_mirror_transport, resident_picker
-from worktree_manager.production_picker.picker_tui import data_ssh, loader_current_feed
+from worktree_manager.production_picker.picker_tui import data_ssh, loader_current_feed, loader_lazy
 from worktree_manager.worktree_feed_contract import FeedUnavailable
+from worktree_manager.worktree_reporting_contract import RECEIVER_FIELD
+
+
+def _sample_reporter(name: str = "node-b", env: str = "linux") -> dict[str, Any]:
+    return {
+        "version": 1,
+        "status": "resolved",
+        "hostname": name,
+        "machine": name,
+        "environment": env,
+        "execution_machine": name,
+    }
 
 
 def _start_mock_monitor(
@@ -199,9 +211,17 @@ def test_loader_consumes_local_fleet_mirror_without_spawning_ssh(
     ) -> Any:
         del alive, startup_timeout
         assert origin_env_id == "node-b:linux"
+        reporter = _sample_reporter("node-b-renamed", "linux")
         yield {
             "type": "snapshot",
-            "peers": [{"origin_env_id": "node-b:linux", "project": "demo", "conn_state": "live"}],
+            "peers": [
+                {
+                    "origin_env_id": "node-b:linux",
+                    "project": "demo",
+                    "conn_state": "live",
+                    "reporting_context": reporter,
+                }
+            ],
             "worktrees": [{"origin_env_id": "node-b:linux", "project": "demo", "wt": sample_wt}],
         }
         yield {
@@ -212,6 +232,7 @@ def test_loader_consumes_local_fleet_mirror_without_spawning_ssh(
                     "project": "demo",
                     "conn_state": "disconnected",
                     "last_error": "ssh timeout",
+                    "reporting_context": reporter,
                 }
             ],
             "worktrees": [{"origin_env_id": "node-b:linux", "project": "demo", "wt": sample_wt}],
@@ -224,6 +245,7 @@ def test_loader_consumes_local_fleet_mirror_without_spawning_ssh(
     assert loader.spawned_ssh is False
     assert loader._state[source.cache_key] == "ready"
     assert [r["id"] for r in loader._records[source.cache_key]] == ["wt-b1"]
+    assert loader._records[source.cache_key][0]["raw"][RECEIVER_FIELD]["machine"] == "node-b-renamed"
     assert "ssh timeout" in str(loader._error[source.cache_key])
 
 
@@ -298,4 +320,172 @@ def test_loader_falls_back_to_direct_ssh_on_mirror_io_or_framing_error(
     with pytest.raises(FeedUnavailable, match="fallback-ssh-invoked"):
         loader._feed_once(source, 1)
     assert loader.spawned_ssh is True
+
+
+def test_loader_retains_direct_ssh_when_mirror_rows_lack_reporting_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _remote_source()
+    loader = _DummyLoader(source)
+    monkeypatch.setattr(data_ssh, "_project", lambda: "demo")
+    monkeypatch.setattr(resident_picker, "root_for", lambda _proj: tmp_path)
+
+    def _bare_mirror_frames(
+        _root: Path, _project: str, *, origin_env_id: str, alive: Any, startup_timeout: float
+    ) -> Any:
+        del origin_env_id, alive, startup_timeout
+        yield {
+            "type": "snapshot",
+            "peers": [{"origin_env_id": "node-b:linux", "project": "demo", "conn_state": "live"}],
+            "worktrees": [{"origin_env_id": "node-b:linux", "project": "demo", "wt": {"id": "wt-bare"}}],
+        }
+
+    monkeypatch.setattr(fleet_mirror_transport, "fleet_mirror_frames", _bare_mirror_frames)
+    with pytest.raises(FeedUnavailable, match="fallback-ssh-invoked"):
+        loader._feed_once(source, 1)
+    assert loader.spawned_ssh is True
+
+
+def test_loader_marks_retained_rows_stale_before_ssh_fallback_after_live_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _remote_source()
+    observed_before_ssh: list[tuple[str, dict[str, Any]]] = []
+
+    class _ObservingLoader(_DummyLoader):
+        def _spawn_stream(self, _argv: list[str]) -> Any:
+            self.spawned_ssh = True
+            row = self._records[source.cache_key][0]
+            observed_before_ssh.append((str(self._error[source.cache_key]), dict(row["raw"]["_availability"])))
+            raise FeedUnavailable("ssh-stalled", retry=False)
+
+    loader = _ObservingLoader(source)
+    monkeypatch.setattr(data_ssh, "_project", lambda: "demo")
+    monkeypatch.setattr(resident_picker, "root_for", lambda _proj: tmp_path)
+    sample_wt = {
+        "id": "wt-live-1",
+        "branch": "worktree/wt-live-1",
+        "path": "/srv/demo/wt-live-1",
+        "repo": "demo",
+        "machine": "node-b",
+        "platform": "linux",
+        "status": "active",
+        "title": "Live worktree",
+        "codename": "wt-live-1",
+    }
+
+    def _disconnect_after_live(
+        _root: Path, _project: str, *, origin_env_id: str, alive: Any, startup_timeout: float
+    ) -> Any:
+        del origin_env_id, alive, startup_timeout
+        yield {
+            "type": "snapshot",
+            "peers": [
+                {
+                    "origin_env_id": "node-b:linux",
+                    "project": "demo",
+                    "conn_state": "live",
+                    "reporting_context": _sample_reporter(),
+                }
+            ],
+            "worktrees": [{"origin_env_id": "node-b:linux", "project": "demo", "wt": sample_wt}],
+        }
+        raise FeedUnavailable("mirror heartbeat missed", connected=True)
+
+    monkeypatch.setattr(fleet_mirror_transport, "fleet_mirror_frames", _disconnect_after_live)
+    with pytest.raises(FeedUnavailable, match="ssh-stalled"):
+        loader._feed_once(source, 1)
+    assert loader.spawned_ssh is True
+    assert len(observed_before_ssh) == 1
+    err_text, avail = observed_before_ssh[0]
+    assert "mirror heartbeat missed" in err_text
+    assert avail["status"] == "stale"
+    assert "mirror heartbeat missed" in avail["reason"]
+
+
+def test_lazy_ping_consults_local_mirror_for_offline_peer_without_spawning_ssh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _remote_source()
+    loaded_event = threading.Event()
+
+    class _LazyAndFeedLoader(_DummyLoader, loader_lazy.LazyLoadMixin):
+        def __init__(self, src: Any) -> None:
+            super().__init__(src)
+            self._sources = [src]
+            self._pinged_only = {src.cache_key}
+            self._procs_by_source: dict[str, Any] = {}
+            self._procs_lock = threading.Lock()
+            self._active_source = threading.local()
+            self.ssh_ping_spawned = False
+
+        def _spawn(self, _argv: list[str], _timeout: float) -> Any:
+            self.ssh_ping_spawned = True
+            raise AssertionError("SSH ping should not spawn for a mirrored peer")
+
+        def _load_one(self, src: Any, gen: int) -> None:
+            self._feed_once(src, gen)
+            loaded_event.set()
+
+    loader = _LazyAndFeedLoader(source)
+    monkeypatch.setattr(data_ssh, "_project", lambda: "demo")
+    monkeypatch.setattr(resident_picker, "root_for", lambda _proj: tmp_path)
+    monkeypatch.setattr(resident_picker, "wait_for_local", lambda _proj, _cancel: True)
+    monkeypatch.setattr(
+        fleet_mirror_transport,
+        "probe_mirror_peer",
+        lambda _root, _proj, *, origin_env_id, timeout=0.5: {
+            "origin_env_id": origin_env_id,
+            "conn_state": "disconnected",
+            "last_error": "host offline",
+            "reporting_context": _sample_reporter(),
+        },
+    )
+
+    sample_wt = {
+        "id": "wt-cached-1",
+        "branch": "worktree/wt-cached-1",
+        "path": "/srv/demo/wt-cached-1",
+        "repo": "demo",
+        "machine": "node-b",
+        "platform": "linux",
+        "status": "active",
+        "title": "Cached worktree",
+        "codename": "wt-cached-1",
+    }
+
+    def _offline_cached_frames(
+        _root: Path, _project: str, *, origin_env_id: str, alive: Any, startup_timeout: float
+    ) -> Any:
+        del origin_env_id, alive, startup_timeout
+        yield {
+            "type": "snapshot",
+            "peers": [
+                {
+                    "origin_env_id": "node-b:linux",
+                    "project": "demo",
+                    "conn_state": "disconnected",
+                    "last_error": "host offline",
+                    "reporting_context": _sample_reporter(),
+                }
+            ],
+            "worktrees": [{"origin_env_id": "node-b:linux", "project": "demo", "wt": sample_wt}],
+        }
+        yield {"type": "going-away", "reason": "done"}
+
+    monkeypatch.setattr(fleet_mirror_transport, "fleet_mirror_frames", _offline_cached_frames)
+
+    # 1. Lazy ping uses local mirror without spawning SSH and keeps the peer promotable.
+    loader._ping_one(source, gen=1)
+    assert loader.ssh_ping_spawned is False
+    assert source.cache_key in loader._pinged_only
+    assert loader._state[source.cache_key] == "ready"
+
+    # 2. Navigating onto the tab promotes directly to the local mirror and surfaces cached stale rows.
+    assert loader.ensure_loaded(source.key) is True
+    assert loaded_event.wait(timeout=3.0)
+    assert loader.spawned_ssh is False
+    assert [r["id"] for r in loader._records[source.cache_key]] == ["wt-cached-1"]
+    assert "host offline" in str(loader._error[source.cache_key])
+
 
