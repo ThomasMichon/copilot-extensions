@@ -297,6 +297,16 @@ class TerminalControlRuntime:
             self._prune_memory_receipts_locked(now)
         return None
 
+    @staticmethod
+    def _list_panes_snapshot(
+        backend: TerminalBackend, *, timeout_s: float | None = None,
+    ) -> tuple[list[TerminalPane], str | None]:
+        with_inc = getattr(backend, "list_panes_with_incarnation", None)
+        if callable(with_inc):
+            result: tuple[list[TerminalPane], str | None] = with_inc(timeout_s=timeout_s)
+            return result
+        return backend.list_panes(timeout_s=timeout_s), backend.incarnation()
+
     def _resolve_target_pane_id(
         self,
         backend: TerminalBackend,
@@ -321,8 +331,8 @@ class TerminalControlRuntime:
                     code="timeout",
                 )
             list_timeout = rem
-        matches = [pane for pane in backend.list_panes(timeout_s=list_timeout) if pane.worktree_id == wt]
-        lookup_inc = backend.incarnation()
+        panes, lookup_inc = self._list_panes_snapshot(backend, timeout_s=list_timeout)
+        matches = [pane for pane in panes if pane.worktree_id == wt]
         if not matches:
             raise TerminalControlError(
                 f"no terminal pane found for worktree_id {wt!r}",
@@ -466,11 +476,13 @@ class TerminalControlRuntime:
                         )
                         if not stale:
                             try:
-                                live_panes = backend.list_panes(timeout_s=max(0.1, deadline - time.monotonic()))
+                                live_panes, list_inc = self._list_panes_snapshot(
+                                    backend, timeout_s=max(0.1, deadline - time.monotonic()),
+                                )
                             except TerminalControlError:
                                 stale = True
                             else:
-                                if backend.incarnation() != stored_inc or not any(p.pane_id == cached_pid for p in live_panes):
+                                if list_inc != stored_inc or not any(p.pane_id == cached_pid for p in live_panes):
                                     stale = True
                         if stale:
                             stale_err = error_envelope(

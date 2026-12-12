@@ -164,8 +164,12 @@ def test_wezterm_cli_backend_list_open_focus_close_and_headless_kwargs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    wez_dir = tmp_path / "xdg" / "wezterm"
+    wez_dir.mkdir(parents=True)
+    sock_file = wez_dir / "gui-sock-test"
+    sock_file.write_text("", encoding="utf-8")
     monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "empty-xdg"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "xdg"))
     fake_bin = tmp_path / "wezterm"
     fake_bin.write_text("stub", encoding="utf-8")
     calls: list[tuple[list[str], dict[str, Any]]] = []
@@ -218,7 +222,15 @@ def test_wezterm_cli_backend_list_open_focus_close_and_headless_kwargs(
         workspace="work",
         tab_title="-leading-dash-title",
     )
-    assert opened == {"pane_id": 12, "tab_id": 4, "window_id": 1, "title_applied": True}
+    assert opened == {
+        "pane_id": 12,
+        "tab_id": 4,
+        "window_id": 1,
+        "title_applied": True,
+        "_incarnation": backend.incarnation(),
+    }
+    # Discovered socket without WEZTERM_UNIX_SOCKET is explicitly exported on list_panes too
+    assert calls[0][1]["env"]["WEZTERM_UNIX_SOCKET"] == str(sock_file.resolve())
     spawn_argv = calls[1][0]
     assert spawn_argv == [
         str(fake_bin),
@@ -437,7 +449,10 @@ def test_control_server_loopback_roundtrip_and_cli(tmp_path: Path, monkeypatch: 
         runtime.shutdown()
 
 
-def test_review_regressions_election_empty_args_association_coalescing_and_budget(tmp_path: Path) -> None:
+def test_review_regressions_election_empty_args_association_coalescing_and_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import threading
     import time
 
@@ -569,6 +584,11 @@ def test_review_regressions_election_empty_args_association_coalescing_and_budge
             return subprocess.CompletedProcess(argv, 0, "88\n", "")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
+    budget_sock_dir = tmp_path / "budget-xdg" / "wezterm"
+    budget_sock_dir.mkdir(parents=True)
+    (budget_sock_dir / "gui-sock-budget").write_text("", encoding="utf-8")
+    monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "budget-xdg"))
     budget_backend = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=slow_spawn_runner)
     opened_budget = budget_backend.open_pane(argv=["echo"], tab_title="late", timeout_s=0.25)
     assert opened_budget["pane_id"] == 88

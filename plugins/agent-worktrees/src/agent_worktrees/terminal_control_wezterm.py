@@ -313,14 +313,15 @@ class WezTermCliBackend:
 
     def _build_subprocess_env(self) -> tuple[dict[str, str] | None, str | None]:
         sock_path, sock_key, env_stale = self._select_socket()
-        if not env_stale:
-            return None, sock_key
-        env = dict(os.environ)
         if sock_path is not None:
+            env = dict(os.environ)
             env["WEZTERM_UNIX_SOCKET"] = str(sock_path.resolve())
-        else:
+            return env, sock_key
+        if env_stale:
+            env = dict(os.environ)
             env.pop("WEZTERM_UNIX_SOCKET", None)
-        return env, sock_key
+            return env, None
+        return None, None
 
     def incarnation(self) -> str | None:
         """Identify the active WezTerm mux socket incarnation; return ``None`` if unobservable."""
@@ -376,7 +377,7 @@ class WezTermCliBackend:
             )
         )
 
-    def _run_cli(
+    def _run_cli_with_incarnation(
         self,
         subargs: Sequence[str],
         *,
@@ -386,7 +387,7 @@ class WezTermCliBackend:
         pinned_env: dict[str, str] | None = None,
         use_pinned_env: bool = False,
         expected_incarnation: str | None = None,
-    ) -> str:
+    ) -> tuple[str, str | None]:
         binary = self.executable_path()
         if not binary:
             raise TerminalControlError(
@@ -407,16 +408,19 @@ class WezTermCliBackend:
             env_bound = dict(os.environ)
             env_bound["WEZTERM_UNIX_SOCKET"] = str(sock_path.resolve())
             child_env: dict[str, str] | None = env_bound
-            active_key: str | None = None
+            active_key: str | None = expected_incarnation
+            serving_inc: str | None = expected_incarnation
         elif use_pinned_env:
-            child_env, active_key = pinned_env, None
+            child_env, active_key, serving_inc = pinned_env, None, None
         else:
             child_env, active_key = self._build_subprocess_env()
+            serving_inc = active_key
         proc = self._invoke_cli_once(argv, effective_timeout=effective_timeout, env=child_env)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
             if (
                 active_key is not None
+                and expected_incarnation is None
                 and os.environ.get("WEZTERM_UNIX_SOCKET", "").strip()
                 and self._is_socket_connection_error(detail)
             ):
@@ -429,6 +433,7 @@ class WezTermCliBackend:
                     retry_env, retry_key = self._build_subprocess_env()
                     if retry_key != active_key and retry_env is not None and retry_timeout >= 0.05:
                         proc = self._invoke_cli_once(argv, effective_timeout=retry_timeout, env=retry_env)
+                        serving_inc = retry_key
                     else:
                         self._dead_sockets.discard(active_key)
         if proc.returncode != 0:
@@ -438,7 +443,29 @@ class WezTermCliBackend:
                 f"wezterm cli failed: {snippet}",
                 code="command-failed",
             )
-        return proc.stdout or ""
+        return proc.stdout or "", serving_inc
+
+    def _run_cli(
+        self,
+        subargs: Sequence[str],
+        *,
+        no_auto_start: bool = True,
+        timeout_s: float | None = None,
+        allow_socket_rediscovery: bool = True,
+        pinned_env: dict[str, str] | None = None,
+        use_pinned_env: bool = False,
+        expected_incarnation: str | None = None,
+    ) -> str:
+        out, _ = self._run_cli_with_incarnation(
+            subargs,
+            no_auto_start=no_auto_start,
+            timeout_s=timeout_s,
+            allow_socket_rediscovery=allow_socket_rediscovery,
+            pinned_env=pinned_env,
+            use_pinned_env=use_pinned_env,
+            expected_incarnation=expected_incarnation,
+        )
+        return out
 
     def _list_panes_raw(
         self,
@@ -447,8 +474,8 @@ class WezTermCliBackend:
         allow_socket_rediscovery: bool = True,
         pinned_env: dict[str, str] | None = None,
         use_pinned_env: bool = False,
-    ) -> list[TerminalPane]:
-        raw_out = self._run_cli(
+    ) -> tuple[list[TerminalPane], str | None]:
+        raw_out, serving_inc = self._run_cli_with_incarnation(
             ["list", "--format", "json"],
             no_auto_start=True,
             timeout_s=timeout_s,
@@ -496,10 +523,17 @@ class WezTermCliBackend:
                 )
             )
         panes.sort(key=lambda p: (p.window_id or 0, p.tab_id or 0, p.pane_id))
-        return panes
+        return panes, serving_inc
+
+    def list_panes_with_incarnation(
+        self, *, timeout_s: float | None = None,
+    ) -> tuple[list[TerminalPane], str | None]:
+        """List panes together with the exact mux incarnation that served the listing."""
+        return self._list_panes_raw(timeout_s=timeout_s)
 
     def list_panes(self, *, timeout_s: float | None = None) -> list[TerminalPane]:
-        return self._list_panes_raw(timeout_s=timeout_s)
+        panes, _ = self._list_panes_raw(timeout_s=timeout_s)
+        return panes
 
     def open_pane(
         self,
@@ -562,34 +596,41 @@ class WezTermCliBackend:
         title_applied = False
         title_error: str | None = None
         if tab_title:
-            remaining = deadline - time.monotonic()
-            if remaining < _MIN_OPTIONAL_STAGE_BUDGET_S:
-                title_error = "operation budget exhausted after pane creation"
+            if creating_inc is None:
+                title_error = (
+                    "creating mux identity is unpinned; skipped post-spawn title update "
+                    "to avoid cross-mux pane collision"
+                )
             else:
-                try:
-                    self._run_cli(
-                        ["set-tab-title", "--pane-id", str(pane_id), "--", tab_title],
-                        no_auto_start=True,
-                        timeout_s=remaining,
-                        allow_socket_rediscovery=False,
-                        pinned_env=pinned_env,
-                        use_pinned_env=True,
-                    )
-                    title_applied = True
-                except TerminalControlError as exc:
-                    title_error = str(exc)
+                remaining = deadline - time.monotonic()
+                if remaining < _MIN_OPTIONAL_STAGE_BUDGET_S:
+                    title_error = "operation budget exhausted after pane creation"
+                else:
+                    try:
+                        self._run_cli(
+                            ["set-tab-title", "--pane-id", str(pane_id), "--", tab_title],
+                            no_auto_start=True,
+                            timeout_s=remaining,
+                            allow_socket_rediscovery=False,
+                            pinned_env=pinned_env,
+                            use_pinned_env=True,
+                        )
+                        title_applied = True
+                    except TerminalControlError as exc:
+                        title_error = str(exc)
 
         tab_id: int | None = None
         resolved_window_id: int | None = window_id
         remaining = deadline - time.monotonic()
-        if remaining >= _MIN_OPTIONAL_STAGE_BUDGET_S:
+        if creating_inc is not None and remaining >= _MIN_OPTIONAL_STAGE_BUDGET_S:
             try:
-                for pane in self._list_panes_raw(
+                listed, _ = self._list_panes_raw(
                     timeout_s=remaining,
                     allow_socket_rediscovery=False,
                     pinned_env=pinned_env,
                     use_pinned_env=True,
-                ):
+                )
+                for pane in listed:
                     if pane.pane_id == pane_id:
                         tab_id = pane.tab_id
                         resolved_window_id = pane.window_id

@@ -557,7 +557,40 @@ def test_pane_mutations_fail_closed_if_lookup_mux_disappears(
     with pytest.raises(terminal_control.TerminalControlError) as exc3:
         backend.set_tab_title(42, "new", expected_incarnation=inc_a)
     assert exc3.value.code == "unavailable"
+    # End-to-end through TerminalControlRuntime.handle(): mux A disappears during/after list_panes(),
+    # so close/focus/set_title refuse instead of killing/focusing/renaming pane 42 on mux B!
+    mux_a.write_text("", encoding="utf-8")
+    rt = terminal_control.TerminalControlRuntime(backend=backend)
+    rt.activate()
+    for req in (
+        {"contract_version": 1, "op": "close", "worktree_id": "calm-otter-1a2b"},
+        {"contract_version": 1, "op": "focus", "worktree_id": "calm-otter-1a2b"},
+        {"contract_version": 1, "op": "set_title", "worktree_id": "calm-otter-1a2b", "title": "new"},
+    ):
+        mux_a.write_text("", encoding="utf-8")
+        res = rt.handle(req)
+        assert res["ok"] is False
+        assert res["error"]["code"] == "unavailable"
     assert mutated == []
+
+    # With multiple sockets and no WEZTERM_UNIX_SOCKET, open_pane skips unpinned post-spawn follow-ups
+    mux_a.write_text("", encoding="utf-8")
+    monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
+    follow_calls: list[list[str]] = []
+
+    def multi_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        follow_calls.append(list(argv))
+        if "spawn" in argv:
+            return subprocess.CompletedProcess(argv, 0, "77\n", "")
+        return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+    b_multi = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=multi_runner)
+    opened_unpinned = b_multi.open_pane(argv=["echo"], tab_title="unpinned-title")
+    assert opened_unpinned["pane_id"] == 77
+    assert opened_unpinned["title_applied"] is False
+    assert "unpinned" in str(opened_unpinned.get("title_error") or "")
+    assert len(follow_calls) == 1
+
 
 
 
