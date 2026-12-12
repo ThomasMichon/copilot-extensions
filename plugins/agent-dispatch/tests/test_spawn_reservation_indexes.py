@@ -228,7 +228,8 @@ def test_task_list_queries_use_created_at_indexes_without_temp_sort(tmp_path: Pa
     from agent_dispatch.core_v2 import schema as v2_schema
 
     v2_conn = sqlite3.connect(":memory:")
-    v2_schema.init_schema(v2_conn)
+    v2_conn.row_factory = sqlite3.Row
+    v2_schema.migrate_core_v2_schema(v2_conn)
     v2_indexes = {
         str(row[0])
         for row in v2_conn.execute(
