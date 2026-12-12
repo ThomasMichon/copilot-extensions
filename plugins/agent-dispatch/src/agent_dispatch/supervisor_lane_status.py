@@ -99,10 +99,6 @@ def require_selected_runtime(root: Path) -> None:
         raise RuntimeError("classic readiness requires its physical selected runtime")
 
 
-_STARTUP_LOCK_WAIT_SECONDS = 1.0
-_STARTUP_LOCK_POLL_SECONDS = 0.02
-
-
 class LaneSuperseded(KeyboardInterrupt):
     """Leave the classic loop at a cycle boundary, without touching workers."""
 
@@ -140,13 +136,10 @@ class LaneStatus:
                 raise RuntimeError("classic native status directory is redirected")
         if hashlib.sha256(self.profile.read_bytes()).hexdigest() != self.profile_generation:
             raise RuntimeError("classic profile changed before admission")
-        # A readiness probe may hold the OS lock for a moment; only a holder
-        # that persists for the whole startup window supersedes this lane.
-        deadline = time.monotonic() + _STARTUP_LOCK_WAIT_SECONDS
-        while not self.lock.acquire():
-            if time.monotonic() >= deadline:
-                raise LaneSuperseded()
-            time.sleep(_STARTUP_LOCK_POLL_SECONDS)
+        from .single_instance import acquire_with_startup_wait
+
+        if not acquire_with_startup_wait(self.lock.acquire):
+            raise LaneSuperseded()
         return self
 
     def start(self) -> None:

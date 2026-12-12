@@ -11,7 +11,7 @@ from typing import Any, NoReturn
 
 import pytest
 
-from agent_dispatch import supervisor_daemon
+from agent_dispatch import single_instance
 from agent_dispatch.single_instance import SingleInstance, is_locked, read_holder_pid
 from agent_dispatch.supervisor_daemon import SupervisorDaemon
 
@@ -98,7 +98,7 @@ def test_is_locked_never_mutates_a_stale_lock(
 def test_serve_stands_down_when_scope_already_held(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setattr(supervisor_daemon, "_STARTUP_LOCK_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(single_instance, "_STARTUP_LOCK_WAIT_SECONDS", 0.05)
     launcher = _FakeLauncher()
     registration: dict[str, Any] = {"id": "a", "kind": "supervised-lane", "spec": {},
                                     "machine": "anomalous-potato", "env": "default",

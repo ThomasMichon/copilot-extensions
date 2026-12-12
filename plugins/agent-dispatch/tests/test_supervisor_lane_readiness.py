@@ -793,10 +793,11 @@ def test_lane_startup_waits_out_a_momentary_lock_holder(native: Any) -> None:
 def test_lane_startup_is_superseded_by_a_persistent_holder(
     native: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from agent_dispatch import single_instance
     from agent_dispatch.single_instance import SingleInstance
 
     lane, root, profile, argv, guard, _, _ = native
-    monkeypatch.setattr(lane, "_STARTUP_LOCK_WAIT_SECONDS", 0.1)
+    monkeypatch.setattr(single_instance, "_STARTUP_LOCK_WAIT_SECONDS", 0.1)
     status = lane.LaneStatus(root, profile, argv, guard)
     holder = SingleInstance(status.lock.lock_path)
     assert holder.acquire()

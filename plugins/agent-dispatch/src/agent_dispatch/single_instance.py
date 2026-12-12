@@ -22,10 +22,27 @@ import re
 import sys
 import time
 from _thread import RLock
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
+
+_STARTUP_LOCK_WAIT_SECONDS = 1.0
+_STARTUP_LOCK_POLL_SECONDS = 0.02
+
+
+def acquire_with_startup_wait(acquire: Callable[[], bool]) -> bool:
+    """Retry a one-shot startup lock acquisition across momentary probes.
+
+    A readiness probe may hold the OS lock for a moment; only a holder that
+    persists for the whole startup window wins the election.
+    """
+    deadline = time.monotonic() + _STARTUP_LOCK_WAIT_SECONDS
+    while not acquire():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(_STARTUP_LOCK_POLL_SECONDS)
+    return True
 
 
 class SingletonAdmissionError(RuntimeError):
