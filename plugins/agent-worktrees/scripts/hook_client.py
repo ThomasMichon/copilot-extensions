@@ -855,6 +855,8 @@ def decide(
         return {"_stderr": _POST_UNCONFIRMED}
     if remote is not None:
         return remote
+    if kind == "preToolUse" and not contextual and (runtime := _selected_runtime_root(home)):
+        getattr(_RUNTIME, "ensure_absent_resident", bool)(runtime)  # claimed, bounded, never raises
     if kind == "sessionStart" and not contextual and _resident_started(payload, home):
         return {}
     if kind == "preToolUse":
@@ -871,6 +873,8 @@ def decide(
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     kind = argv[0] if argv else ""
+    if kind == "residentEnsure":  # The native PowerShell tool path found its resident absent.
+        return cast(int, getattr(_RUNTIME, "ensure_absent_resident_entry", lambda _argv: 0)(argv[1:]))
     if kind == "preToolUseStrict":
         kind = "preToolUse"
         argv.append("--require-policy")

@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import socketserver
 import subprocess
 import sys
@@ -2704,6 +2705,122 @@ def test_real_shell_json_values_and_legacy_metadata_compatibility(tmp_path: Path
         assert seen == expected_requests
     finally:
         server.close()
+
+
+@pytest.mark.portfolio_tier("T2")
+@pytest.mark.effect("process")
+@pytest.mark.effect("network")
+@pytest.mark.effect("filesystem")
+@pytest.mark.skipif(os.name != "nt", reason="native Windows tool-hook path")
+def test_native_tool_hook_requests_ensure_for_absent_resident(
+    tmp_path: Path, admitted_protocol_script: Path,
+) -> None:
+    from agent_procutil import no_window_kwargs
+
+    shell = shutil.which("powershell") or shutil.which("pwsh")
+    if shell is None:
+        pytest.skip("PowerShell unavailable")
+    root = tmp_path / ".agent-worktrees"
+    root.mkdir()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    stale = json.dumps({
+        "hook_transport": "tcp", "hook_endpoint": f"127.0.0.1:{port}", "hook_token": "fixture",
+        "hook_generation": "fixture-generation", "hook_capabilities": ["native-tool-policy-v1"],
+    }).replace("'", "''")
+    escaped = str(admitted_protocol_script).replace("'", "''")
+    marker = str(root / "status-monitor-ensure.requested").replace("'", "''")
+    lock = str(root / "status-monitor.lock").replace("'", "''")
+    slot_python = root / "versions" / "1.0.0" / "Scripts" / "python.exe"
+    contract = root / "versions" / "1.0.0" / "Lib/site-packages/agent_worktrees/_runtime_assets/scripts"
+    contract.mkdir(parents=True)
+    (contract / "hook-runtime-contract.json").write_text(json.dumps({
+        "schema": "agent-worktrees.hook-runtime", "version": 1, "capabilities": ["resident-ensure-v1"],
+    }), encoding="utf-8")
+    harness = tmp_path / "ensure.ps1"
+    harness.write_text(
+        f". '{str(admitted_protocol_script.with_name('managed-session.ps1')).replace(chr(39), chr(39) * 2)}'\n"
+        f". '{escaped}'\n"
+        "$script:launches = [Collections.Generic.List[string]]::new()\n"
+        "$script:python = 'C:\\elsewhere\\python.exe'\n"
+        "$script:startFails = $false\n"
+        "function Get-ManagedWorktreesPython { $script:python }\n"
+        "function Start-SelectedResidentEnsure { param([string]$Python, [string]$Arguments)\n"
+        "  if ($script:startFails) { throw 'start failed' }\n"
+        "  $script:launches.Add('\"' + $Python + '\" ' + $Arguments) }\n"
+        "function Invoke-Case([string]$Kind = 'preToolUse') {\n"
+        "  try { $null = Invoke-SelectedResidentToolHook -Kind $Kind -Raw '{}' } catch {}\n"
+        "  $script:launches.Count }\n"
+        "$foreign = Invoke-Case\n"
+        f"$script:python = '{str(slot_python).replace(chr(39), chr(39) * 2)}'\n"
+        "$post = Invoke-Case 'postToolUse'\n"
+        "$missing = Invoke-Case\n"
+        f"[IO.File]::WriteAllText('{marker}', '')\n"
+        "$limited = Invoke-Case\n"
+        f"[IO.File]::Delete('{marker}')\n"
+        f"[IO.File]::WriteAllText('{lock}', '{stale}')\n"
+        "$stale = Invoke-Case\n"
+        f"[IO.File]::Delete('{marker}')\n"
+        "$script:startFails = $true\n"
+        "$null = Invoke-Case\n"
+        f"$failedThrottled = [IO.File]::Exists('{marker}')\n"
+        "[Console]::Out.Write((ConvertTo-Json @{foreign=$foreign; post=$post; missing=$missing;"
+        " limited=$limited; stale=$stale; failedThrottled=$failedThrottled;"
+        " commands=@($script:launches)} -Compress))\n",
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env["USERPROFILE"] = str(tmp_path)
+    env["AGENT_HOME"] = str(tmp_path)
+    env.pop("COPILOT_EXTENSIONS_CONTEXT", None)
+    result = subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-File", str(harness)],
+        capture_output=True, text=True, env=env, timeout=30, **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stderr
+    observed = json.loads(result.stdout)
+    # Only pre-tool events ask, only the selected slot's declared runtime, once per interval.
+    assert (observed["foreign"], observed["post"], observed["missing"], observed["limited"],
+            observed["stale"], observed["failedThrottled"]) == (0, 0, 1, 1, 2, True)
+    client = admitted_protocol_script.with_name("hook_client.py")
+    for command in observed["commands"]:
+        assert command.startswith(f'"{slot_python}" -I -S -B ')
+        assert command.endswith(f'"{client}" residentEnsure "{root}"')
+
+
+@pytest.mark.portfolio_tier("T2")
+@pytest.mark.effect("process")
+@pytest.mark.effect("filesystem")
+@pytest.mark.skipif(os.name != "nt", reason="native Windows tool-hook path")
+def test_native_ensure_request_returns_without_waiting(tmp_path: Path, admitted_protocol_script: Path) -> None:
+    from agent_procutil import no_window_kwargs
+
+    shell = shutil.which("powershell") or shutil.which("pwsh")
+    if shell is None:
+        pytest.skip("PowerShell unavailable")
+    done = tmp_path / "done.txt"
+    child = tmp_path / "child.py"
+    child.write_text(f"import time\ntime.sleep(3)\nopen({str(done)!r}, 'w').write('x')\n", encoding="utf-8")
+    harness = tmp_path / "start.ps1"
+    harness.write_text(
+        f". '{str(admitted_protocol_script).replace(chr(39), chr(39) * 2)}'\n"
+        "$timer = [Diagnostics.Stopwatch]::StartNew()\n"
+        f"Start-SelectedResidentEnsure -Python '{sys.executable}' -Arguments '\"{child}\"'\n"
+        f"[Console]::Out.Write(($timer.Elapsed.TotalSeconds -lt 2) -and -not [IO.File]::Exists('{done}'))\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-File", str(harness)],
+        capture_output=True, text=True, timeout=30, **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stderr
+    # The hook returned at once and its output carries nothing from the request.
+    assert result.stdout == "True"
+    deadline = time.monotonic() + 15
+    while not done.exists() and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert done.exists()  # the request still ran to completion on its own
 
 
 @pytest.mark.portfolio_tier("T2")

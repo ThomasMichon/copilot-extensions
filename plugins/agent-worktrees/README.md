@@ -1088,7 +1088,10 @@ decision or mutation invalidation is lost. Advisory signals change fidelity:
 - The time threshold, the late-guidance notice and the binding reminder are
   delivered at the next write/shell call instead of the next tool call.
 - Read-only stretches no longer renew the resident monitor's idle grace; an
-  idle-exited monitor restarts on the next demand.
+  idle-exited monitor restarts on the next demand. A write/shell pre-tool
+  hook that finds no resident (missing `status-monitor.lock`, or nothing accepting
+  on its published endpoint) asks the selected runtime to start one; see
+  [Absent-resident ensure from tool hooks](docs/architecture.md#absent-resident-ensure-from-tool-hooks).
 - Contextual-installation diagnostics appear on write/shell calls only.
 
 The opt-in resident pre-tool and post-tool implementations register through

@@ -3357,6 +3357,128 @@ def test_nested_hook_uses_installed_contract_not_payload_version(
         assert "does not declare" in result["_stderr"]
 
 
+def _selected_slot(tmp_path: Path, capabilities: None | list[str]) -> tuple[Path, Path]:
+    root = tmp_path / ".agent-worktrees"
+    version = "1.0.0+source." + "b" * 40
+    slot = root / "versions" / version
+    environment = slot / ".venv"
+    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python.parent.mkdir(parents=True)
+    python.touch()
+    (slot / ".install-complete.json").write_text(json.dumps({
+        "version": version, "completed_at": "2026-11-04T00:00:00Z", "pid": 1,
+    }), encoding="utf-8")
+    (root / "current-version").write_text(version, encoding="utf-8")
+    if capabilities is not None:
+        site = environment / ("Lib/site-packages" if os.name == "nt" else "lib/python3.12/site-packages")
+        descriptor = site / "agent_worktrees/_runtime_assets/scripts/hook-runtime-contract.json"
+        descriptor.parent.mkdir(parents=True)
+        descriptor.write_text(json.dumps({
+            "schema": "agent-worktrees.hook-runtime", "version": 1, "capabilities": capabilities,
+        }), encoding="utf-8")
+    return root, python
+
+
+@pytest.mark.parametrize("endpoint", ["missing", "stale"])
+@pytest.mark.parametrize("capabilities", [None, ["session-lifecycle-v1"], ["resident-ensure-v1"]])
+def test_absent_resident_tool_hook_requests_runtime_ensure_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capabilities: None | list[str], endpoint: str,
+) -> None:
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    root, python = _selected_slot(tmp_path, capabilities)
+    if endpoint == "stale":
+        # A rendezvous left by a monitor that exited: nothing listens on its port.
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        (root / "status-monitor.lock").write_text(json.dumps({
+            "hook_transport": "tcp", "hook_endpoint": f"127.0.0.1:{port}", "hook_token": "t",
+            "hook_generation": "g", "hook_capabilities": ["native-tool-policy-v1"],
+        }), encoding="utf-8")
+    launches: list[tuple[list[str], dict[str, Any]]] = []
+
+    def popen(argv: list[str], **kwargs: Any) -> SimpleNamespace:
+        launches.append((argv, kwargs))
+        return SimpleNamespace(wait=lambda *_a, **_k: pytest.fail("the hook must not wait for the request"))
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(hook_client, "_fallback_pre", lambda *_args, **_kwargs: {})
+    event = {"sessionId": "plain-cli", "cwd": str(tmp_path), "toolName": "edit", "toolArgs": {}}
+    assert hook_client.decide("preToolUse", event, home=tmp_path) == {}
+    assert hook_client.decide("preToolUse", event, home=tmp_path) == {}
+    # One attempt per interval, whatever the number of tool events or runtime support.
+    assert (root / "status-monitor-ensure.requested").exists()
+    if capabilities and "resident-ensure-v1" in capabilities:
+        assert len(launches) == 1
+        argv, kwargs = launches[0]
+        assert argv == [str(python), "-m", "agent_worktrees", "status-monitor-ensure"]
+        assert kwargs["cwd"] != str(root)  # never hold the runtime directory open
+        assert kwargs["stdin"] == kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
+        # Fire-and-forget inside the hook's own containment: detached, never breakaway.
+        if os.name == "nt":
+            assert kwargs["creationflags"] & 0x00000208 == 0x00000208
+            assert not kwargs["creationflags"] & 0x01000000
+        else:
+            assert kwargs["start_new_session"]
+    else:
+        assert not launches
+
+
+def test_resident_ensure_request_rate_limit_expires(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    root, _python = _selected_slot(tmp_path, ["resident-ensure-v1"])
+    launches: list[list[str]] = []
+
+    def popen(argv: list[str], **_kwargs: Any) -> SimpleNamespace:
+        launches.append(argv)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    request = hook_client._RUNTIME.request_resident_ensure
+    clock = time.time()
+    lock = open(root / "status-monitor-ensure.requested.lock", "a+b")  # an overlapping hook's claim
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert not request(root, now=lambda: clock)
+        assert not (root / "status-monitor-ensure.requested").exists()
+    finally:
+        lock.close()
+    assert request(root, now=lambda: clock)
+    assert not request(root, now=lambda: clock + 29)
+    assert request(root, now=lambda: clock + 31)
+    assert len(launches) == 2
+
+
+def test_live_resident_tool_hook_requests_no_ensure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(
+        hook_client._RUNTIME, "request_resident_ensure",
+        lambda _runtime: pytest.fail("a live resident needs no ensure"),
+    )
+    def decline(_kind: str, _payload: dict[str, Any], _deadline: float) -> dict[str, Any]:
+        raise HookUnavailable
+
+    server = HookIpcServer(decline)
+    server.start()
+    try:
+        runtime = tmp_path / ".agent-worktrees"
+        runtime.mkdir()
+        (runtime / "status-monitor.lock").write_text(json.dumps(server.rendezvous()), encoding="utf-8")
+        monkeypatch.setattr(hook_client, "_native_tool_transport", lambda: False)
+        # Even a resident that declines the event is present, so no ensure is requested.
+        monkeypatch.setattr(hook_client, "_fallback_pre", lambda *_args, **_kwargs: {"local": True})
+        result = hook_client.decide("preToolUse", {"toolName": "edit", "toolArgs": {}}, home=tmp_path)
+        assert result == {"local": True}
+    finally:
+        server.close()
+
+
 def test_hook_runtime_refuses_unordered_source_recovery(tmp_path: Path) -> None:
     root = tmp_path / "runtime"
     version = "1.0.0+source." + "a" * 40

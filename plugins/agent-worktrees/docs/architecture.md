@@ -2623,6 +2623,44 @@ attempt fails. Disabled and already-current cases still return zero, as does a
 successful spawn; this exit status does not prove acquired monitor ownership or
 serving readiness. The installer's separate cutover result handling is unchanged.
 
+### Absent-resident ensure from tool hooks
+
+The monitor idle-exits (`idle-no-demand`) when no mux session, Picker, list
+consumer or recent tool hook needs it. A plain, non-mux Copilot session has no
+other demand, so after a quiet period its next write/shell tool hook used to
+find no resident and stay without one until something else called
+`_ensure_status_monitor()`. On the native Windows PowerShell path, every such
+hook then reported that it could not evaluate policy.
+
+Both pre-tool hook paths now ask the selected runtime to start an absent
+resident. The Python client does it when its request got no answer and
+`hook_runtime.ensure_absent_resident` finds no `status-monitor.lock`, or a
+loopback endpoint that refuses a 0.2-second connect. A live resident that
+declines an event is not absent. The native PowerShell path does the same,
+but only with the resolved interpreter of the selected `versions\` slot and
+only when that slot's packaged contract declares the capability.
+
+`hook_runtime.request_resident_ensure` first takes this interval's single
+attempt: a non-blocking OS lock on `status-monitor-ensure.requested.lock`
+guards the check and update of
+`~/.agent-worktrees/status-monitor-ensure.requested`, so overlapping hooks
+start at most one request per 30 seconds. The OS releases the lock when its
+holder exits, so there is no stale claim to recover. Unsupported
+runtimes and failed starts spend the attempt too. When the selected runtime's
+packaged `hook-runtime-contract.json` declares `resident-ensure-v1`, it submits
+`status-monitor-ensure` fire-and-forget, as the
+[hook architecture](../../../docs/patterns/hook-architecture.md#rules) (rule 4)
+requires: detached and hidden, with no inherited output, inside the hook's own
+containment, and never waited on, read or supervised. The native PowerShell
+path starts its `hook_client.py residentEnsure` request the same way. That
+command calls the ordinary `_ensure_status_monitor()` boundary: enablement,
+resident-recovery holds, single-active ownership and the monitor's durable,
+attributed launch stay with the runtime, and it never reaps. Older runtimes
+that do not declare the capability are left unchanged. The current event is
+still answered by its existing path (local fallback or the unavailable
+notice) without delay; later events reach the restarted resident. Post-tool
+events and contextual installations (`COPILOT_EXTENSIONS_CONTEXT`) do not ask.
+
 A version bump publishes a fresh `~/.agent-worktrees/versions/<v>` slot and
 calls `status-monitor-restart` (`_restart_status_monitor`) from that new
 slot's interpreter. Alongside reaping the singleton status-monitor's own

@@ -429,6 +429,115 @@ def resident_started(runtime: Path, launch_key: str) -> bool:
     )
 
 
+RESIDENT_ENSURE_CAPABILITY = "resident-ensure-v1"
+_RESIDENT_ENSURE_MARKER = "status-monitor-ensure.requested"
+_RESIDENT_ENSURE_INTERVAL_S = 30.0
+
+
+def _claim_resident_ensure(runtime: Path, now: Callable[[], float]) -> bool:
+    """Atomically take this interval's single attempt, supported or not.
+
+    A non-blocking OS lock serializes the marker check and update; the OS
+    releases it when the holder exits, so no stale claim needs recovery.
+    """
+    marker = runtime / _RESIDENT_ENSURE_MARKER
+    if sys.platform == "win32":
+        import msvcrt
+    else:
+        import fcntl
+    with open(runtime / (_RESIDENT_ENSURE_MARKER + ".lock"), "a+b") as handle:
+        try:
+            if sys.platform == "win32":
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False  # an overlapping hook holds this interval's claim
+        try:
+            try:
+                if 0 <= now() - marker.stat().st_mtime < _RESIDENT_ENSURE_INTERVAL_S:
+                    return False
+            except FileNotFoundError:
+                pass
+            marker.touch()
+            os.utime(marker, (now(), now()))
+            return True
+        finally:
+            if sys.platform == "win32":
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def request_resident_ensure(runtime: Path, *, now: Callable[[], float] = time.time) -> bool:
+    """Submit the selected runtime's ``status-monitor-ensure`` and return at once.
+
+    That command keeps enablement, recovery holds, single-active ownership and the
+    monitor's durable, attributed launch. This side takes at most one attempt per
+    interval across processes, only runs it when the selected runtime declares
+    support, and never waits for, reads from or supervises it (hook rule 4).
+    """
+    try:
+        if not _claim_resident_ensure(runtime, now):
+            return False
+    except OSError:
+        return False
+    python = runtime_python(runtime)
+    if python is None or RESIDENT_ENSURE_CAPABILITY not in (lifecycle_capabilities(python) or []):
+        return False
+    import subprocess
+
+    try:
+        subprocess.Popen(
+            [str(python), "-m", "agent_worktrees", "status-monitor-ensure"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cwd=os.environ.get("SystemRoot", "C:\\Windows") if os.name == "nt" else "/",
+            creationflags=(
+                getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            ),
+            start_new_session=os.name != "nt",
+        )
+    except OSError:
+        return False
+    return True
+
+
+def _resident_absent(runtime: Path) -> bool:
+    """No rendezvous, or a published loopback endpoint nothing accepts on."""
+    try:
+        endpoint = json.loads(read_bounded_text(runtime / "status-monitor.lock", limit=16384) or "")
+    except (OSError, ValueError):
+        return True
+    if not isinstance(endpoint, dict):
+        return True
+    host, _sep, port = str(endpoint.get("hook_endpoint") or "").rpartition(":")
+    if host != "127.0.0.1" or not port.isdigit():
+        return False
+    import socket
+
+    try:
+        socket.create_connection((host, int(port)), timeout=0.2).close()
+    except OSError:
+        return True
+    return False
+
+
+def ensure_absent_resident(runtime: Path) -> bool:
+    """Request an ensure when the selected resident is absent; never raises."""
+    try:
+        return _resident_absent(runtime) and request_resident_ensure(runtime)
+    except Exception:
+        return False
+
+
+def ensure_absent_resident_entry(argv: list[str]) -> int:
+    """``hook_client.py residentEnsure <runtime-root>`` from the native PowerShell path."""
+    runtime = Path(argv[0]) if len(argv) == 1 else None
+    if runtime is not None and runtime.is_absolute() and runtime.is_dir():
+        ensure_absent_resident(runtime)
+    return 0
+
+
 def _load_runtime_file(path: Path, name: str) -> ModuleType:
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:

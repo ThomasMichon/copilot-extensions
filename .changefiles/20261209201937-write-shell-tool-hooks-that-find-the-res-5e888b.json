@@ -1,0 +1,9 @@
+{
+  "comment": "Write/shell tool hooks that find the resident monitor absent (missing or stale status-monitor.lock) ask the selected runtime to start it through a rate-limited, detached status-monitor-ensure request, so a plain non-mux session no longer stays without policy evaluation after an idle exit (ThomasMichon/copilot-extensions#8388)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
