@@ -495,6 +495,7 @@ class HttpKeyedBridgeClient:
         task_id: str,
         project: str | None = None,
         target_dir: str | None = None,
+        worktree_dir: str | None = None,
         replay_only: bool = False,
         copilot_args: Sequence[str] | None = None,
     ) -> BridgeSessionRef:
@@ -505,6 +506,11 @@ class HttpKeyedBridgeClient:
                 f"(task={task_id}): anonymous agent-bridge sessions ignore worktree_id"
             )
         effective_dir = target_dir if (target_dir and not worktree_id) else None
+        resolved_wt_dir = (
+            worktree_dir.strip()
+            if (worktree_id and isinstance(worktree_dir, str) and worktree_dir.strip())
+            else None
+        )
         is_remote = bool(target and target != "local")
         self._require_workspace_creation_protocol(
             require_directory_creation=bool(effective_dir),
@@ -523,6 +529,11 @@ class HttpKeyedBridgeClient:
             payload["agent"] = qualified_target
         if effective_dir:
             payload["target_dir"] = effective_dir
+        elif resolved_wt_dir:
+            # Supply the allocated worktree's concrete directory alongside worktree_id so
+            # agent-bridge sets explicit_cwd=True and stays on native core_v2 rather than
+            # falling back to legacy worktree-owner resolution.
+            payload["target_dir"] = resolved_wt_dir
         if worktree_id:
             payload["worktree_id"] = worktree_id
         if prompt and prompt.strip():

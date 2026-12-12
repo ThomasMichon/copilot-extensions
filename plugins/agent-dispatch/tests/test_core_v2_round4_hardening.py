@@ -4576,3 +4576,126 @@ def test_explicit_core_v2_runs_on_retired_pool_cohort_db_while_protecting_active
     s.close()
 
 
+def test_worktree_backed_launch_forwards_resolved_worktree_dir_to_bridge_core_v2(
+    tmp_path: Path,
+) -> None:
+    """Worktree-backed launches forward worktree_dir as target_dir alongside worktree_id for native core_v2."""
+    import json
+    import subprocess
+    import urllib.request
+
+    from collections.abc import Sequence
+
+    import pytest
+
+    from agent_dispatch.core_v2.bridge_adapter import HttpKeyedBridgeClient
+    from agent_dispatch.core_v2.worktree_adapter import WorkspaceAdapterError, WorktreesWorkspaceAuthority
+
+    wt_path = str(tmp_path / "wt-native-v2")
+    calls: list[list[str]] = []
+    fail_list = [False]
+
+    def _runner(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        if "create" in argv:
+            return subprocess.CompletedProcess(
+                list(argv),
+                0,
+                stdout=json.dumps({"worktree": {"id": "wt-v2-1", "path": wt_path}}),
+                stderr="",
+            )
+        if "list" in argv:
+            if fail_list[0]:
+                return subprocess.CompletedProcess(list(argv), 1, stdout="", stderr="transient list fail")
+            return subprocess.CompletedProcess(
+                list(argv),
+                0,
+                stdout=json.dumps({"worktrees": [{"id": "wt-v2-1", "path": wt_path}]}),
+                stderr="",
+            )
+        if "finalize" in argv:
+            return subprocess.CompletedProcess(
+                list(argv), 0, stdout=json.dumps({"success": True, "status": "finalized"}), stderr=""
+            )
+        raise AssertionError(f"unexpected argv: {argv}")
+
+    # 1. ensure_workspace caches path; resolve_workspace_path hits cache without spawning list.
+    ws = WorktreesWorkspaceAuthority(
+        launch_prefix=["agent-worktrees"],
+        runner=_runner,
+        project_map={"forge.example/org/app": "app"},
+    )
+    wt_id = ws.ensure_workspace(repo="forge.example/org/app", task_id="t1", dedup_key="dk-1")
+    assert wt_id == "wt-v2-1"
+    assert ws.resolve_workspace_path(wt_id, repo="forge.example/org/app") == wt_path
+    assert len(calls) == 1
+
+    # 2. Fresh instance (restart) falls back to list --json, caches result, and raises on CLI error.
+    ws_restart = WorktreesWorkspaceAuthority(
+        launch_prefix=["agent-worktrees"],
+        runner=_runner,
+        project_map={"forge.example/org/app": "app"},
+    )
+    fail_list[0] = True
+    with pytest.raises(WorkspaceAdapterError, match="agent-worktrees list failed"):
+        ws_restart.resolve_workspace_path(wt_id, repo="forge.example/org/app")
+    fail_list[0] = False
+    assert ws_restart.resolve_workspace_path(wt_id, repo="forge.example/org/app") == wt_path
+
+    # 3. SupervisorV2 + HttpKeyedBridgeClient sends BOTH worktree_id and target_dir=wt_path
+    # without requiring directory_keyed_creation capability.
+    captured_bodies: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, status: int, body: bytes) -> None:
+            self.status = status
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def close(self) -> None:
+            return None
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    def _opener(req: urllib.request.Request, _timeout: float) -> _FakeResp:
+        if req.full_url.endswith("/health"):
+            return _FakeResp(200, json.dumps({"protocol_version": 34, "min_protocol_version": 1}).encode())
+        if req.get_method() == "POST" and req.full_url.endswith("/workspace-creations"):
+            assert isinstance(req.data, bytes)
+            captured_bodies.append(json.loads(req.data.decode("utf-8")))
+            return _FakeResp(200, json.dumps({"session_id": "v2-wt-native-1"}).encode())
+        raise AssertionError(f"unexpected request: {req.get_method()} {req.full_url}")
+
+    bridge = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:45865", token="tok", http_opener=_opener
+    )
+    db = tmp_path / "wt-dir-forward.db"
+    store = TaskStoreV2(db)
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=ws,
+        supervisor_id="lane:wt-v2",
+        repo="forge.example/org/app",
+        target="pr-reviewer",
+        labels=["pr-review"],
+    )
+    t = store.create_task(repo="forge.example/org/app", prompt="review", labels=["pr-review"], now=10.0).task
+    assert sup.run_cycle(now=12.0).dispatched == [t.id]
+    assert len(captured_bodies) == 1
+    assert captured_bodies[0]["agent"] == "app@pr-reviewer"
+    assert captured_bodies[0]["worktree_id"] == "wt-v2-1"
+    assert captured_bodies[0]["target_dir"] == wt_path
+
+    # 4. release_workspace evicts cached path entry.
+    assert ws.release_workspace(wt_id, task_id="t1", repo="forge.example/org/app") is True
+    assert ("app", wt_id) not in ws._path_map
+    store.close()
+
+

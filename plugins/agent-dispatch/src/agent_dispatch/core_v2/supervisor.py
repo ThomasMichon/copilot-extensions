@@ -845,6 +845,16 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                     if isinstance(raw_dir, str) and raw_dir.strip():
                         target_dir_override = raw_dir.strip()
                         ensure_kwargs["target_dir"] = target_dir_override
+                elif (
+                    worktree_id is not None
+                    and "worktree_dir" in ensure_params
+                    and self._workspaces is not None
+                ):
+                    resolve_wt_path = getattr(self._workspaces, "resolve_workspace_path", None)
+                    if callable(resolve_wt_path):
+                        raw_wt_path = resolve_wt_path(worktree_id, repo=exec_repo)
+                        if isinstance(raw_wt_path, str) and raw_wt_path.strip():
+                            ensure_kwargs["worktree_dir"] = raw_wt_path.strip()
                 # Negotiate Bridge protocol / capability support BEFORE marking a potentially
                 # accepted launch so definitive pre-effect rejections (e.g. old protocol version
                 # or unsupported directory creation) never reserve cleanup capacity or slots.
