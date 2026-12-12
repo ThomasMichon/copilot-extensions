@@ -381,7 +381,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
         reconcile's stop-not-desired step."""
         if self.pool_publication_enabled:
             self.reconcile_pool_metadata()
-        desired = self._consume_pool_desired()
+        desired = self._effective_registrations()
         self._resolve_companion_desired(desired)
         self._materialize_managed_runtime_desired(desired)
         return desired

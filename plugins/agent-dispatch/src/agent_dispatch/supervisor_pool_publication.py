@@ -29,40 +29,29 @@ class SupervisorPoolPublication(SupervisorPoolSender):
         env: str
         client: Any
         declared_source: Callable[[], Iterable[Any]] | None
-        overrides_source: Callable[[], Mapping[str, dict[str, Any]]] | None
+        overrides_source: Callable[[], Mapping[str, dict]] | None
         _lock: Any
         _reconcile_deadline: float | None
-        _reconcile_token: object | None
         _pool_capture_deadline: ContextVar[float | None]
         _reconcile_call_budget: float
         _source_collection_lock: Any
-        _source_observations: dict[str, Any]
+        _source_observations: dict
         _pool_source_snapshot: Any
-        _effective_registrations: Callable[[], dict[str, dict[str, Any]]]
-        _bounded_read: Callable[[str, Callable[..., Any]], Any]
+        _effective_registrations: Callable[[], dict[str, dict]]
+        _bounded_read: Callable[[str, Callable], Any]
         _prune_probe_inflight: Callable[[], None]
         _read_source_declarations: Callable[[Callable[[], Iterable[Any]]], Iterable[Any]]
-        _read_source_overrides: Callable[[], Mapping[str, dict[str, Any]]]
+        _read_source_overrides: Callable[[], Mapping[str, dict]]
 
     def _init_pool_publication(self) -> None:
         self._pool_publisher_custody: PoolPublisherCustody | None = None
-        self._pool_cycle_desired: tuple[object, dict[str, dict[str, Any]]] | None = None
         self._init_pool_sender()
 
-    def _consume_pool_desired(self) -> dict[str, dict[str, Any]]:
-        """Reuse desired registrations collected by ``reconcile_pool_metadata`` in this cycle."""
-        cached = getattr(self, "_pool_cycle_desired", None)
-        self._pool_cycle_desired = None
-        token = getattr(self, "_reconcile_token", None)
-        if cached is not None and token is not None and cached[0] is token:
-            return copy.deepcopy(cached[1])
-        return self._effective_registrations()
-
     def _build_lock(self) -> SingleInstance:
-        from . import supervisor_daemon as _supervisor_daemon
         from .config import run_dir
+        from .supervisor_daemon import supervisor_lease_scope
 
-        scope = getattr(_supervisor_daemon, "supervisor_lease_scope")(self.machine, self.env)
+        scope = supervisor_lease_scope(self.machine, self.env)
         return SingleInstance(lock_path_for(run_dir(), scope))
 
     def acquire_singleton(self) -> bool:
@@ -130,7 +119,6 @@ class SupervisorPoolPublication(SupervisorPoolSender):
         own integration before any production caller can use these inputs.
         """
         with self._pool_preparation_boundary() as (lock, acquisition):
-            self._pool_cycle_desired = None
             client = self.client
             target = getattr(client, "base_url", None)
             reasons = []
@@ -145,7 +133,7 @@ class SupervisorPoolPublication(SupervisorPoolSender):
                     raise PoolPublicationError("pool metadata requires a fresh initial queue observation")
                 self._require_pool_metadata_target(client, before)
                 try:
-                    collected_desired = self._effective_registrations()
+                    self._effective_registrations()
                     snapshot = self._pool_source_snapshot
                     revision, complete = self._bounded_read("pool-local-recheck", self._read_pool_local_inputs)
                     if self._source_observations["pool-local-recheck"].state == "fresh":
@@ -155,7 +143,6 @@ class SupervisorPoolPublication(SupervisorPoolSender):
                     if revision != snapshot.observation_revision:
                         reasons.append("local-inputs-changed")
                 except Exception as exc:
-                    collected_desired = None
                     log.warning("pool local input capture unavailable: error_type=%s", type(exc).__name__)
                     reasons.append("local-input-capture-unavailable")
                 after = self._bounded_read("pool-catalog-after", self.client.pool_catalog_metadata)
@@ -169,14 +156,6 @@ class SupervisorPoolPublication(SupervisorPoolSender):
                 if not catalog.permits_scope(self.machine or "", self.env):
                     reasons.append("coordinator-configured-cohort-unavailable-or-excluded")
                 reasons.extend(self._pool_source_snapshot.reasons)
-                token = getattr(self, "_reconcile_token", None)
-                if (
-                    collected_desired is not None
-                    and token is not None
-                    and "local-inputs-changed" not in reasons
-                    and "coordinator-inputs-changed" not in reasons
-                ):
-                    self._pool_cycle_desired = (token, copy.deepcopy(collected_desired))
             except Exception as exc:
                 # This observation authorizes no effects; failures remain explicit.
                 log.warning("pool publication input capture unavailable: error_type=%s", type(exc).__name__)

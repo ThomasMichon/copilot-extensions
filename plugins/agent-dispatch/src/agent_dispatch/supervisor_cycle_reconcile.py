@@ -179,14 +179,16 @@ class SupervisorCycleReconciliation:
             rapid_crashes = (
                 1 if uptime >= 60.0 else unit.rapid_crashes + 1
             )
-            backoff_delay = (
-                self.restart_backoff
-                if rapid_crashes <= 1 or self.restart_backoff <= 0
-                else min(
-                    self.restart_backoff * (2 ** min(rapid_crashes - 1, 6)),
-                    max(self.restart_backoff, 300.0),
-                )
-            )
+            max_backoff = max(self.restart_backoff, 300.0)
+            if rapid_crashes <= 1 or self.restart_backoff <= 0:
+                backoff_delay = self.restart_backoff
+            else:
+                delay = self.restart_backoff
+                for _ in range(rapid_crashes - 1):
+                    if delay >= max_backoff:
+                        break
+                    delay *= 2.0
+                backoff_delay = min(delay, max_backoff)
             self._units.pop(rid, None)
             # Any in-flight health probe belonged to the crashed process;
             # never let it linger and have its (stale) result silently

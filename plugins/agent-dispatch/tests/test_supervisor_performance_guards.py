@@ -147,7 +147,8 @@ def test_rapid_crash_loop_applies_exponential_backoff_and_resets_after_healthy_u
     assert daemon._units["a"].restart_after == pytest.approx(980.0 + 5.0)
 
 
-def test_consume_pool_desired_reuses_same_cycle_snapshot_without_re_collecting() -> None:
+def test_rapid_crash_loop_reaches_300s_ceiling_for_sub_default_base() -> None:
+    clock = _Clock(0.0)
     client = _Client([_reg("a")])
     launcher = _Launcher()
     daemon = SupervisorDaemon(
@@ -155,19 +156,24 @@ def test_consume_pool_desired_reuses_same_cycle_snapshot_without_re_collecting()
         launcher=launcher,  # type: ignore[arg-type]
         machine="host",
         env="default",
+        clock=clock,
+        restart_backoff=1.0,
+        max_restarts=None,
     )
-    token = object()
-    daemon._reconcile_token = token
-    daemon._pool_cycle_desired = (token, {"a": _reg("a")})
+    assert daemon.reconcile_once().started == ["a"]
+    launcher.latest("a").crash()
 
-    reused = daemon._consume_pool_desired()
-    assert list(reused) == ["a"]
-    assert client.list_calls == 0
-
-    # Second consume or mismatched token falls back to _effective_registrations().
-    fallback = daemon._consume_pool_desired()
-    assert list(fallback) == ["a"]
-    assert client.list_calls == 1
+    expected_delays = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 300.0, 300.0]
+    t = 0.0
+    for expected_delay in expected_delays:
+        clock.t = t
+        assert daemon.reconcile_once().revived == ["a"]
+        unit = daemon._units["a"]
+        assert unit.restart_after == pytest.approx(t + expected_delay)
+        launcher.latest("a").crash()
+        clock.t = t + 0.5
+        assert daemon.reconcile_once().revived == []
+        t += expected_delay
 
 
 def test_uvicorn_access_log_defaults_off_and_honors_env_opt_in(
