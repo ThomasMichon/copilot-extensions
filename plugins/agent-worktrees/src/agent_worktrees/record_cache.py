@@ -65,6 +65,10 @@ _TRANSIENT_PROJECTION_ATTRS = (
 )
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def list_yaml_entries(tracking_path: Path) -> list[tuple[Path, os.stat_result | None]]:
     """Return sorted ``(path, stat_or_none)`` pairs for ``*.yaml`` files via ``os.scandir``.
 
@@ -73,15 +77,15 @@ def list_yaml_entries(tracking_path: Path) -> list[tuple[Path, os.stat_result | 
     NTFS, ``stat_result`` is left ``None`` so :func:`cached_load` issues direct ``os.stat``.
     """
     entries: list[tuple[str, Path, os.stat_result | None]] = []
-    posix = os.name != "nt"
+    windows = _is_windows()
     try:
         with os.scandir(tracking_path) as it:
             for item in it:
                 name = item.name
-                if not name.endswith(".yaml"):
+                if not (name.lower().endswith(".yaml") if windows else name.endswith(".yaml")):
                     continue
                 st: os.stat_result | None = None
-                if posix:
+                if not windows:
                     try:
                         st = item.stat(follow_symlinks=True)
                     except OSError:

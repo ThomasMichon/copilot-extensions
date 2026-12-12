@@ -204,3 +204,21 @@ def test_repos_registry_reader_strict_duplicate_key_with_fast_loader(tmp_path: P
     valid_yaml.write_text("schema_version: 1\nrepos:\n  demo:\n    url: https://example.com/demo\n", encoding="utf-8")
     reg = repos_registry_reader.read_registry(valid_yaml, strict=False)
     assert "demo" in reg.repos
+
+
+def test_list_yaml_entries_case_sensitivity_by_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "a.yaml").write_text("worktree_id: a\n", encoding="utf-8")
+    (tmp_path / "b.YAML").write_text("worktree_id: b\n", encoding="utf-8")
+    (tmp_path / "c.Yaml").write_text("worktree_id: c\n", encoding="utf-8")
+    (tmp_path / "ignore.txt").write_text("x\n", encoding="utf-8")
+
+    monkeypatch.setattr(record_cache, "_is_windows", lambda: False)
+    posix_names = [p.name for p, _st in record_cache.list_yaml_entries(tmp_path)]
+    assert posix_names == ["a.yaml"]
+
+    monkeypatch.setattr(record_cache, "_is_windows", lambda: True)
+    nt_entries = record_cache.list_yaml_entries(tmp_path)
+    assert [p.name for p, _st in nt_entries] == ["a.yaml", "b.YAML", "c.Yaml"]
+    assert all(st is None for _p, st in nt_entries)
