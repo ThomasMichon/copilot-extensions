@@ -435,9 +435,10 @@ def test_gateway_review_regressions_redirects_empty_sse_bound_and_idle_cancel() 
         mc_httpd.server_close()
         mc_thread.join(timeout=2.0)
 
-    # 3. Persistent idle close-delimited stream cancels promptly (<2s) despite 45s read_timeout_s
+    # 3. Healthy quiet gaps > 250ms survive without disconnecting, AND idle close-delimited stream cancels promptly (<2s)
     release_server = threading.Event()
-    first_frame_received = threading.Event()
+    frames_received: list[dict[str, Any]] = []
+    two_frames_received = threading.Event()
 
     class _IdleHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -448,7 +449,10 @@ def test_gateway_review_regressions_redirects_empty_sse_bound_and_idle_cancel() 
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(b'data: {"type":"heartbeat"}\n\n')
+            self.wfile.write(b'data: {"type":"heartbeat","seq":1}\n\n')
+            self.wfile.flush()
+            time.sleep(0.45)
+            self.wfile.write(b'data: {"type":"heartbeat","seq":2}\n\n')
             self.wfile.flush()
             release_server.wait(timeout=10.0)
 
@@ -468,12 +472,15 @@ def test_gateway_review_regressions_redirects_empty_sse_bound_and_idle_cancel() 
         stop = threading.Event()
 
         def _consume() -> None:
-            for _frame in adapter.open_stream(peer, after_generation=None, after_revision=None, stop_event=stop):
-                first_frame_received.set()
+            for frame in adapter.open_stream(peer, after_generation=None, after_revision=None, stop_event=stop):
+                frames_received.append(frame)
+                if len(frames_received) >= 2:
+                    two_frames_received.set()
 
         consumer = threading.Thread(target=_consume)
         consumer.start()
-        assert first_frame_received.wait(timeout=2.0)
+        assert two_frames_received.wait(timeout=3.0)
+        assert [f["seq"] for f in frames_received] == [1, 2]
         time.sleep(0.05)
         t0 = time.monotonic()
         stop.set()

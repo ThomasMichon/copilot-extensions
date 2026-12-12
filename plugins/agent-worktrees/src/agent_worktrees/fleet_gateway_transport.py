@@ -10,6 +10,7 @@ federation without an N x N SSH mesh.
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import math
 import ssl
@@ -160,31 +161,98 @@ def _decode_json_object(text: str, *, context: str) -> dict[str, Any]:
     return parsed
 
 
+class _CancellableSocketIO(io.RawIOBase):
+    """Timeout-safe RawIOBase wrapping a live socket with cooperative cancellation.
+
+    Unlike ``socket.SocketIO`` (which permanently poisons itself after a single
+    socket timeout), this reader slices reads into short intervals so
+    ``stop_event`` cancels idle streams promptly on every OS while preserving
+    the full ``read_timeout_s`` idle budget across quiet gaps between frames.
+    """
+
+    def __init__(
+        self,
+        sock: Any,
+        *,
+        stop_event: threading.Event,
+        read_timeout_s: float,
+    ) -> None:
+        super().__init__()
+        self._sock = sock
+        self._stop_event = stop_event
+        self._read_timeout_s = max(0.05, float(read_timeout_s))
+        self._slice_s = min(0.25, self._read_timeout_s)
+        self._last_activity = time.monotonic()
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        while not self._stop_event.is_set():
+            remaining = self._read_timeout_s - (time.monotonic() - self._last_activity)
+            if remaining <= 0:
+                raise TimeoutError("gateway stream read timed out")
+            try:
+                self._sock.settimeout(min(self._slice_s, remaining))
+                n = int(self._sock.recv_into(b))
+            except TimeoutError:
+                if self._stop_event.is_set():
+                    return 0
+                if time.monotonic() - self._last_activity >= self._read_timeout_s:
+                    raise TimeoutError("gateway stream read timed out")
+                continue
+            if n > 0:
+                self._last_activity = time.monotonic()
+            return n
+        return 0
+
+
+def _make_cancellable_response_class(
+    *,
+    stop_event: threading.Event,
+    read_timeout_s: float,
+) -> type[http.client.HTTPResponse]:
+    class _CancellableHTTPResponse(http.client.HTTPResponse):
+        def __init__(self, sock: Any, debuglevel: int = 0, method: str | None = None, url: str | None = None) -> None:
+            super().__init__(sock, debuglevel=debuglevel, method=method, url=url)
+            self._orig_fp: Any = self.fp
+            self.fp = io.BufferedReader(
+                _CancellableSocketIO(
+                    sock,
+                    stop_event=stop_event,
+                    read_timeout_s=read_timeout_s,
+                )
+            )
+
+        def close(self) -> None:
+            try:
+                super().close()
+            finally:
+                if self._orig_fp is not None:
+                    try:
+                        self._orig_fp.close()
+                    except Exception:
+                        pass
+                    self._orig_fp = None
+
+    return _CancellableHTTPResponse
+
+
 def _iter_sse_or_ndjson_frames(
     response: Any,
     *,
     stop_event: threading.Event,
     content_type: str,
-    read_timeout_s: float = DEFAULT_READ_TIMEOUT_S,
 ) -> Iterator[dict[str, Any]]:
     """Yield JSON-object frames from either SSE (``text/event-stream``) or NDJSON."""
     is_sse = "text/event-stream" in content_type.lower()
     sse_data_lines: list[str] = []
     sse_bytes = 0
-    last_activity = time.monotonic()
 
     while not stop_event.is_set():
-        try:
-            raw_line: bytes = response.readline(MAX_LINE_BYTES + 1)
-        except TimeoutError as exc:
-            if stop_event.is_set():
-                return
-            if time.monotonic() - last_activity >= read_timeout_s:
-                raise PeerTransportError("gateway stream read timed out") from exc
-            continue
+        raw_line: bytes = response.readline(MAX_LINE_BYTES + 1)
         if not raw_line:
             break
-        last_activity = time.monotonic()
         if len(raw_line) > MAX_LINE_BYTES:
             raise PeerTransportError("gateway stream frame exceeded 256 KiB bound")
         line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -308,12 +376,13 @@ class GatewayHubAdapter:
             params["after_revision"] = str(after_revision)
         headers = self._headers({"Accept": "text/event-stream, application/x-ndjson"})
         conn, base_path = self._open_connection(timeout_s=self.config.connect_timeout_s)
+        conn.response_class = _make_cancellable_response_class(
+            stop_event=stop_event,
+            read_timeout_s=self.config.read_timeout_s,
+        )
         target = f"{base_path}{self.config.stream_path}?{urllib.parse.urlencode(params)}"
         try:
             conn.request("GET", target, headers=headers)
-            # Capture the live socket BEFORE getresponse(), which clears conn.sock
-            # on close-delimited HTTP/1.0 or HTTP/1.1 responses.
-            live_sock = conn.sock
             response = conn.getresponse()
         except (OSError, http.client.HTTPException) as exc:
             conn.close()
@@ -326,27 +395,21 @@ class GatewayHubAdapter:
             conn.close()
             raise
 
-        sock_ref = conn.sock or live_sock
-        if sock_ref is not None:
-            try:
-                # Short poll slice guarantees prompt cooperative cancellation on
-                # Windows, POSIX, TLS, and close-delimited responses while
-                # enforcing the full read_timeout_s idle budget in the loop.
-                sock_ref.settimeout(min(0.25, self.config.read_timeout_s))
-            except OSError:
-                pass
-
         try:
             content_type = str(response.getheader("Content-Type") or "")
             yield from _iter_sse_or_ndjson_frames(
                 response,
                 stop_event=stop_event,
                 content_type=content_type,
-                read_timeout_s=self.config.read_timeout_s,
             )
         except PeerTransportError:
             if not stop_event.is_set():
                 raise
+        except TimeoutError as exc:
+            if not stop_event.is_set():
+                raise PeerTransportError(
+                    f"gateway stream timed out for {peer.origin_env_id}: {exc}"
+                ) from exc
         except (OSError, http.client.HTTPException, ValueError) as exc:
             if not stop_event.is_set():
                 raise PeerTransportError(
