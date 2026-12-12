@@ -31,12 +31,19 @@ def _acquisition_root(root: Path, *, disposable: bool = False) -> Iterator[Path]
     if os.name != "nt" and not disposable:
         yield root
         return
-    from agent_procutil import _daemon_instance_owner, python_cache_permissions, scratch
+    import stat as _stat
+    from agent_procutil import _daemon_instance_owner, scratch
 
     # Git's worktree metadata still needs ordinary-path headroom on Windows.
     parent = Path(tempfile.gettempdir()).resolve(strict=True)
-    python_cache_permissions.check(parent, ancestor=True)
-    python_cache_permissions.check_ancestors(parent)
+    for candidate in (parent, *parent.parents):
+        info = candidate.lstat()
+        if (
+            not _stat.S_ISDIR(info.st_mode)
+            or _stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & 0x400
+        ):
+            raise PermissionError(f"Temporary acquisition directory is not ordinary: {candidate}")
     temporary = parent / (".s-" + uuid.uuid4().hex[:8])
     _daemon_instance_owner.mkdir_private(temporary)
     identity = temporary.stat()

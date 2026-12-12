@@ -138,34 +138,24 @@ def test_fresh_application_accepts_trusted_sticky_parent_without_reusing_sibling
     assert state.builds == 2
 
 
-@pytest.mark.parametrize("where", ["parent", "ancestor", "foreign-parent"])
-@pytest.mark.skipif(os.name == "nt", reason="POSIX access bits and ownership")
-def test_fresh_application_refuses_replaceable_parent_chain(application_portfolio: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, where: str) -> None:
+@pytest.mark.parametrize("mode", [0o775, 0o777])
+@pytest.mark.parametrize("where", ["parent", "ancestor"])
+@pytest.mark.skipif(os.name == "nt", reason="POSIX access bits")
+def test_fresh_application_allows_owner_configured_parent_modes_without_lockdown(
+    application_portfolio: SimpleNamespace, where: str, mode: int,
+) -> None:
     state = application_portfolio
     target = state.parent.parent if where == "ancestor" else state.parent
     original = target.stat().st_mode
-    if where == "foreign-parent":
-        lstat = Path.lstat
-
-        def foreign(path: Path, *args: Any, **options: Any) -> Any:
-            info = lstat(path, *args, **options)
-            if path == target:
-                values = list(info)
-                values[4] = vars(os)["getuid"]() + 1
-                return os.stat_result(values)
-            return info
-
-        monkeypatch.setattr(Path, "lstat", foreign)
-    else:
-        target.chmod(0o777)
+    target.chmod(mode)
+    old_umask = os.umask(0o002)
     try:
-        with pytest.raises(PermissionError):
-            state.prepare(state.parent / "refused")
-        assert state.compositions == 0
-        assert not (state.parent / "refused").exists()
+        out = state.parent / f"allowed-{where}-{mode:o}"
+        assert state.prepare(out)
+        assert (out / "applications.json").is_file()
     finally:
-        if where != "foreign-parent":
-            target.chmod(original)
+        os.umask(old_umask)
+        target.chmod(original)
 
 
 @pytest.mark.parametrize("where", ["leaf", "parent", "ancestor"])

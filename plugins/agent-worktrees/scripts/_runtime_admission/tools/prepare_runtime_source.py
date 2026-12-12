@@ -115,18 +115,32 @@ def _git(
     return result.stdout.strip() if result.stdout is not None else ""
 
 
+def _check_ordinary_directory_chain(path: Path) -> None:
+    """Refuse symlinks, reparse points, and non-directory ancestors without enforcing owner-hostile mode locks."""
+    import stat
+
+    for candidate in (path, *path.parents):
+        info = candidate.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & 0x400
+        ):
+            raise PermissionError(f"directory path is not ordinary: {candidate}")
+
+
 def _private_output_directory(path: Path) -> None:
     from source_preparation_process import procutil_module
 
-    permissions = procutil_module("python_cache_permissions")
     owner = procutil_module("_daemon_instance_owner")
     missing = []
     current = path
-    while not current.exists():
+    while not current.exists() and not current.is_symlink():
         missing.append(current)
+        if current.parent == current:
+            break
         current = current.parent
-    permissions.check(current, ancestor=True)
-    permissions.check_ancestors(current)
+    _check_ordinary_directory_chain(current)
     for directory in reversed(missing):
         owner.mkdir_private(directory)
 
@@ -135,9 +149,7 @@ def _archive(source: Path, commit: str, archive: Path, *, deadline: float | None
     from source_preparation_process import procutil_module
 
     archive = archive.absolute()
-    permissions = procutil_module("python_cache_permissions")
-    permissions.check(archive.parent)
-    permissions.check_ancestors(archive.parent)
+    _check_ordinary_directory_chain(archive.parent)
     file_owner = procutil_module("_daemon_instance_owner")
     descriptor = file_owner.open_private(archive, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
     git_path = _normalize_windows_extended_path(str(archive)) if os.name == "nt" else str(archive)

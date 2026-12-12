@@ -25,7 +25,9 @@ from .runtime_application_inputs import prepare_application_inputs as prepare_ap
 def _ensure_private_parent(
     directory: Path, *, native: Callable[[Path], str] | None = None,
 ) -> None:
-    """Validate existing ancestors and create missing private parent directories."""
+    """Refuse symlinks/traversal on existing ancestors and create missing parent directories cleanly."""
+    import stat as _stat
+
     if ".." in directory.parts:
         raise ValueError("Preparation output parent must not contain parent traversal")
     target = Path(native(directory)) if native is not None else directory
@@ -37,13 +39,17 @@ def _ensure_private_parent(
             break
         current = current.parent
     from agent_procutil import _daemon_instance_owner as owner
-    from agent_procutil import python_cache_permissions as permissions
 
-    permissions.check(current, ancestor=True)
-    permissions.check_ancestors(current)
+    for candidate in (current, *current.parents):
+        info = candidate.lstat()
+        if (
+            not _stat.S_ISDIR(info.st_mode)
+            or _stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & 0x400
+        ):
+            raise PermissionError(f"Preparation directory ancestor is not ordinary: {candidate}")
     for path in reversed(missing):
         owner.mkdir_private(path, exist_ok=True)
-        permissions.check(path, private=True)
 
 
 _SAFE_ERROR_CATEGORIES = (
