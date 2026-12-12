@@ -797,10 +797,10 @@ def test_parked_wake_respects_max_concurrent_and_submitted_session_retains_slot(
     assert att_v1 is not None
     bridge.sessions[att_v1.bridge_session_id] = "idle"
     sub1 = queue.complete(t_v1.id, sup_id, result={"ok": True}, now=70.0)
-    assert store.count_active_slots(owner=sup_id, repo=repo, target="pr-reviewer", labels=["pr-review"]) == 0
+    assert store.count_active_slots(owner=sup_id, repo=repo, target="pr-reviewer", labels=["pr-review"]) == 1
     r_sub = sup.run_cycle(now=75.0)
     assert r_sub.parked_sessions == [t_v1.id]
-    assert r_sub.dispatched == [t_v2.id]  # Lane is NOT stalled while t_v1 awaits review!
+    assert r_sub.dispatched == [t_v2.id]  # Lane is NOT stalled once t_v1 parks cold!
 
     # Reject t_v1 while t_v2 is actively occupying the 1 slot -> t_v1 waits for capacity!
     queue.reject_submission(
@@ -3214,5 +3214,268 @@ def test_round18_no_default_review_cutoff_park_race_uncertain_rejection_backoff_
         conn.commit()
     q5.reserve_spawn(t5.id, reserved_by="legacy-sup", now=12.0)
     assert s5.count_active_slots(owner=None, repo=repo, labels=["pr-review"]) == 1
+    s5.close()
+
+
+def test_round19_local_flag_unparked_slot_terminal_closeout_rej_budget_held_closeout_and_backoff(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Round 18 Findings [1]-[6]: unconditional --local, unparked submitted slot, terminal closeout, rejection retry budget, deferred held closeout, closeout probe backoff."""
+    from agent_dispatch.core_v2 import lane_runner, runtime as runtime_mod
+    from agent_dispatch.core_v2.models import BridgeDeliveryTerminalError
+
+    repo = "forge.example/org/app"
+
+    # --- Finding [1]: Local-DB runner emits --local unconditionally even with AUTHORITY env unset ---
+    monkeypatch.delenv("AGENT_DISPATCH_TASK_AUTHORITY", raising=False)
+    db1 = tmp_path / "r19-local.db"
+    q1 = TaskQueue(db1)
+    t1 = q1.create("Local default", repo=repo, prompt="work", labels=["pr-review"], now=10.0)
+    assert isinstance(t1, Task)
+    b1 = _FakeBridge()
+    w1 = _FakeWorkspaces()
+    real_create = runtime_mod.create_supervisor_v2
+
+    def _inject1(**kwargs: Any) -> tuple[TaskStoreV2, SupervisorV2]:
+        kwargs["bridge"] = b1
+        kwargs["workspaces"] = w1
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(lane_runner, "create_supervisor_v2", _inject1)
+    args1 = argparse.Namespace(
+        label=["pr-review"], idle_nudge_exempt_label=[], disposable_cli_label=[],
+        supervisor_id="lane:r19-loc", headless_agent="pr-reviewer", max_concurrent=1,
+        max_attempts=3, once=True, no_pair=False, charter=None,
+    )
+    assert run_local_headless_lane_v2(
+        args1, repo=repo, emit=lambda _o: 0, db_path=db1,
+        override_file=tmp_path / "ov1.json", machine="host-a",
+    ) == 0
+    assert len(b1.ensure_calls) == 1
+    assert "`agent-dispatch --local`" in b1.ensure_calls[0][2]
+    monkeypatch.setattr(lane_runner, "create_supervisor_v2", real_create)
+
+    # --- Finding [2]: Failed park on submitted task keeps slot occupied so max_concurrent=1 blocks overlapping worker ---
+    db2 = tmp_path / "r19-park-fail.db"
+    q2 = TaskQueue(db2)
+    s2 = TaskStoreV2(db2)
+
+    class _FailParkBridge(_FakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_park = True
+
+        def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+            if self.fail_park:
+                raise RuntimeError("bridge park 503")
+            super().park_session(bridge_session_id, dedup_key=dedup_key)
+
+    b2 = _FailParkBridge()
+    w2 = _FakeWorkspaces()
+    sup2 = SupervisorV2(
+        store=s2, bridge=b2, workspaces=w2, supervisor_id="lane:pf",
+        repo=repo, target="pr-reviewer", labels=["pr-review"], max_concurrent=1,
+    )
+    t2a = q2.create(
+        "Sub A", repo=repo, prompt="a", labels=["pr-review"],
+        require_verification=True, evaluator_ref="eval-1", now=10.0,
+    )
+    t2b = q2.create("Queued B", repo=repo, prompt="b", labels=["pr-review"], now=11.0)
+    assert isinstance(t2a, Task) and isinstance(t2b, Task)
+    assert sup2.run_cycle(now=12.0).dispatched == [t2a.id]
+    att2 = s2.active_attachment(t2a.id)
+    assert att2 is not None
+    b2.sessions[att2.bridge_session_id] = "idle"
+    q2.complete(t2a.id, "lane:pf", result={"ok": True}, now=14.0)
+    # Park fails -> slot stays occupied -> t2b MUST NOT launch!
+    r_pf = sup2.run_cycle(now=15.0)
+    assert r_pf.parked_sessions == []
+    assert r_pf.dispatched == []
+    # Once park succeeds (after backoff expires), slot frees and t2b launches!
+    b2.fail_park = False
+    r_ok = sup2.run_cycle(now=60.0)
+    assert r_ok.parked_sessions == [t2a.id]
+    assert r_ok.dispatched == [t2b.id]
+    s2.close()
+
+    # --- Finding [3] + Finding [6]: Terminal undelivered closeout terminates cleanly & probe error backs off even with closeout ---
+    db3 = tmp_path / "r19-closeout-term.db"
+    q3 = TaskQueue(db3)
+    s3 = TaskStoreV2(db3)
+
+    class _CloseoutProbeAndTerminalBridge(_FakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_probe = True
+            self.probe_calls = 0
+
+        def get_session_status(self, bridge_session_id: str) -> Any:
+            self.probe_calls += 1
+            if self.fail_probe:
+                raise RuntimeError("bridge unavailable")
+            return super().get_session_status(bridge_session_id)
+
+        def submit_prompt(
+            self,
+            bridge_session_id: str,
+            prompt: str,
+            *,
+            queue: bool = True,
+            caller_id: str | None = None,
+            idempotency_key: str | None = None,
+        ) -> dict[str, Any]:
+            raise BridgeDeliveryTerminalError("delivery removed")
+
+    b3 = _CloseoutProbeAndTerminalBridge()
+    w3 = _FakeWorkspaces()
+    sup3 = SupervisorV2(
+        store=s3, bridge=b3, workspaces=w3, supervisor_id="lane:ct",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+    )
+    t3 = q3.create(
+        "Sub Obs", repo=repo, prompt="rev", labels=["pr-review"],
+        require_verification=True, evaluator_ref="eval-1",
+        source="recipe", origin_ref="review-emitter", now=10.0,
+    )
+    assert isinstance(t3, Task)
+    b3.fail_probe = False
+    assert sup3.run_cycle(now=12.0).dispatched == [t3.id]
+    att3 = s3.active_attachment(t3.id)
+    assert att3 is not None
+    q3.complete(t3.id, "lane:ct", result={"ok": True}, now=14.0)
+    snap3 = q3.relevance_snapshot(t3.id)
+    q3.reconcile_task_relevance(
+        t3.id,
+        request_id="rel-ct",
+        scope=RelevanceScope(repo=repo, source="recipe", origin_ref="review-emitter"),
+        expected_generation=snap3["generation"],
+        expected_revision=snap3["revision"],
+        verdict="obsolete",
+        reason="PR closed",
+        observation_ref="pr:3:closed",
+        reporter="review-emitter",
+        now=15.0,
+    )
+    # Finding [6]: Probe failure sets backoff even while closeout is pending!
+    b3.fail_probe = True
+    b3.probe_calls = 0
+    sup3.run_cycle(now=20.0)
+    assert b3.probe_calls == 1
+    sup3.run_cycle(now=21.0)
+    assert b3.probe_calls == 1
+    # Finding [3]: Once Bridge returns, terminal undelivered closeout transitions cleanly to dead_letter without discarding workspace!
+    b3.fail_probe = False
+    sup3.run_cycle(now=60.0)
+    rec3 = s3.get_task(t3.id)
+    assert rec3 is not None and rec3.status.value == "dead_letter"
+    assert s3.active_attachment(t3.id) is None
+    assert att3.worktree_id not in w3.released
+    s3.close()
+
+    # --- Finding [4]: Rejected submission retry budget/deadline enforced durably across restarts ---
+    db4 = tmp_path / "r19-rej-budget.db"
+    q4 = TaskQueue(db4)
+    s4 = TaskStoreV2(db4)
+
+    class _AlwaysFailSubmitBridge(_FakeBridge):
+        def submit_prompt(
+            self,
+            bridge_session_id: str,
+            prompt: str,
+            *,
+            queue: bool = True,
+            caller_id: str | None = None,
+            idempotency_key: str | None = None,
+        ) -> dict[str, Any]:
+            raise RuntimeError("bridge delivery 503")
+
+    b4 = _AlwaysFailSubmitBridge()
+    w4 = _FakeWorkspaces()
+    sup4 = SupervisorV2(
+        store=s4, bridge=b4, workspaces=w4, supervisor_id="lane:rb",
+        repo=repo, target="pr-reviewer", labels=["pr-review"], max_concurrent=1, max_attempts=2,
+    )
+    t4 = q4.create(
+        "Rej Budget", repo=repo, prompt="rev", labels=["pr-review"],
+        require_verification=True, evaluator_ref="eval-1", now=10.0,
+    )
+    assert isinstance(t4, Task)
+    assert sup4.run_cycle(now=12.0).dispatched == [t4.id]
+    att4 = s4.active_attachment(t4.id)
+    assert att4 is not None
+    b4.sessions[att4.bridge_session_id] = "idle"
+    sub4 = q4.complete(t4.id, "lane:rb", result={"ok": True}, now=14.0)
+    assert sup4.run_cycle(now=15.0).parked_sessions == [t4.id]
+    q4.reject_submission(
+        t4.id,
+        reason="Retry",
+        expected_generation=sub4.generation,
+        expected_owner_session_id=sub4.owner_session_id,
+        expected_completed_by="lane:rb",
+        expected_updated_at=sub4.updated_at,
+        now=18.0,
+    )
+    # Attempt 1 fails -> durable failure_count=1 and resume_started_at persisted!
+    sup4.run_cycle(now=20.0)
+    r4_mid = s4.get_task(t4.id)
+    assert r4_mid is not None and r4_mid.failure_count == 1 and r4_mid.resume_started_at == 20.0
+    # Restart a fresh supervisor instance -> attempt 2 exhausts max_attempts=2 and reclaims via deferred cleanup!
+    sup4_restarted = SupervisorV2(
+        store=s4, bridge=b4, workspaces=w4, supervisor_id="lane:rb",
+        repo=repo, target="pr-reviewer", labels=["pr-review"], max_concurrent=1, max_attempts=2,
+    )
+    r4_dead = sup4_restarted.run_cycle(now=60.0)
+    assert r4_dead.timed_out_rounds == [t4.id]
+    r4_final = s4.get_task(t4.id)
+    assert r4_final is not None and r4_final.status.value == "dead_letter"
+    s4.close()
+
+    # --- Finding [5]: Deferred V2 closeout on held auto-suspended task flushes & wakes on clear_hold() ---
+    db5 = tmp_path / "r19-held-closeout.db"
+    q5 = TaskQueue(db5)
+    s5 = TaskStoreV2(db5)
+    b5 = _FakeBridge()
+    w5 = _FakeWorkspaces()
+    sup5 = SupervisorV2(
+        store=s5, bridge=b5, workspaces=w5, supervisor_id="lane:hc",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+        auto_suspend_on_idle=True, idle_suspend_grace_seconds=0.0,
+    )
+    t5 = q5.create(
+        "Held Suspend Obs", repo=repo, prompt="rev", labels=["pr-review"],
+        source="recipe", origin_ref="review-emitter", now=10.0,
+    )
+    assert isinstance(t5, Task)
+    assert sup5.run_cycle(now=12.0).dispatched == [t5.id]
+    att5 = s5.active_attachment(t5.id)
+    assert att5 is not None
+    b5.sessions[att5.bridge_session_id] = "idle"
+    assert sup5.run_cycle(now=15.0).auto_suspended == [t5.id]
+    q5.set_hold(t5.id, reason="operator pause", actor="operator", now=18.0)
+    snap5 = q5.relevance_snapshot(t5.id)
+    rel_res = q5.reconcile_task_relevance(
+        t5.id,
+        request_id="rel-held-5",
+        scope=RelevanceScope(repo=repo, source="recipe", origin_ref="review-emitter"),
+        expected_generation=snap5["generation"],
+        expected_revision=snap5["revision"],
+        verdict="obsolete",
+        reason="PR merged while held",
+        observation_ref="pr:5:merged",
+        reporter="review-emitter",
+        now=20.0,
+    )
+    assert rel_res["delivery"] == "held"
+    assert s5.peek_unconsumed_inbox(t5.id) == []
+    rec5_held = s5.get_task(t5.id)
+    assert rec5_held is not None and rec5_held.status.value == "suspended"
+    # Clearing hold MUST enqueue the deferred V2 closeout and wake the task to queued!
+    q5.clear_hold(t5.id, actor="operator", now=25.0)
+    rec5_unheld = s5.get_task(t5.id)
+    assert rec5_unheld is not None and rec5_unheld.status.value == "queued"
+    inbox5 = s5.peek_unconsumed_inbox(t5.id)
+    assert len(inbox5) == 1 and inbox5[0].kind == "closeout"
+    assert sup5.run_cycle(now=30.0).resumed_tasks == [t5.id]
     s5.close()
 

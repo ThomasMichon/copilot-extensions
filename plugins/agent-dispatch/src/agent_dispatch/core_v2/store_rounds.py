@@ -156,8 +156,10 @@ class _StoreRoundsMixin:
                 if task.pending_delivery_key is not None:
                     if mark_launch_attempted and not task.pending_launch_attempted:
                         store._conn.execute(
-                            "UPDATE tasks SET pending_launch_attempted = 1, updated_at = ? WHERE id = ?",
-                            (ts, task_id),
+                            "UPDATE tasks SET pending_launch_attempted = 1, "
+                            "resume_started_at = COALESCE(resume_started_at, ?), "
+                            "updated_at = ? WHERE id = ?",
+                            (ts, ts, task_id),
                         )
                         task = store._select_task(task_id)
                         if task is None:
@@ -168,12 +170,15 @@ class _StoreRoundsMixin:
                     "UPDATE tasks SET pending_delivery_key = ?, pending_delivery_prompt = ?, "
                     "pending_delivery_inbox_ids = ?, "
                     "pending_launch_attempted = CASE WHEN ? THEN 1 ELSE pending_launch_attempted END, "
+                    "resume_started_at = CASE WHEN ? THEN COALESCE(resume_started_at, ?) ELSE resume_started_at END, "
                     "updated_at = ? WHERE id = ?",
                     (
                         delivery_key,
                         delivery_prompt,
                         ids_json,
                         1 if mark_launch_attempted else 0,
+                        1 if mark_launch_attempted else 0,
+                        ts,
                         ts,
                         task_id,
                     ),
@@ -267,6 +272,7 @@ class _StoreRoundsMixin:
                 else:
                     store._conn.execute(
                         "UPDATE tasks SET round_started_at = ?, parked_at = NULL, "
+                        "resume_started_at = NULL, not_before = 0.0, "
                         "pending_launch_attempted = 0, "
                         "pending_delivery_key = NULL, "
                         "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
@@ -413,7 +419,7 @@ class _StoreRoundsMixin:
                         [ts, worker, task_id, *ids],
                     )
                 store._conn.execute(
-                    "UPDATE tasks SET pending_closeout_delivery_key = NULL, "
+                    "UPDATE tasks SET parked_at = NULL, pending_closeout_delivery_key = NULL, "
                     "pending_closeout_delivery_prompt = NULL, "
                     "pending_closeout_delivery_inbox_ids = NULL, updated_at = ? WHERE id = ?",
                     (ts, task_id),

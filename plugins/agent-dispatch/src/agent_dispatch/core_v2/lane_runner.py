@@ -351,9 +351,7 @@ def run_local_headless_lane_v2(
     charter_name = charter.strip() if isinstance(charter, str) and charter.strip() else None
     copilot_args = ["--agent", charter_name] if charter_name is not None else None
     lane_agents = tuple(dict.fromkeys(a for a in ("acp", target_agent, charter_name) if a))
-    explicit_local = bool(getattr(args, "local", False))
-    raw_auth = os.environ.get(AUTHORITY_ENV, "").strip().lower()
-    cli_authority_flag = "--local" if (explicit_local or raw_auth in {"local", "central"}) else None
+    cli_authority_flag = "--local"
     eff_governance = governance if governance is not None else LoopGovernance()
     # Initialize the full coordinator schema before opening TaskStoreV2 so a
     # supervisor-first cold start on a fresh database creates legacy columns
@@ -575,9 +573,7 @@ def mixed_v2_reconciler(
     charter_name = charter.strip() if isinstance(charter, str) and charter.strip() else None
     copilot_args = ["--agent", charter_name] if charter_name is not None else None
     lane_agents = tuple(dict.fromkeys(a for a in ("acp", target_agent, charter_name) if a))
-    explicit_local = bool(getattr(args, "local", False))
-    raw_auth = env.get(AUTHORITY_ENV, "").strip().lower()
-    cli_authority_flag = "--local" if (explicit_local or raw_auth in {"local", "central"}) else None
+    cli_authority_flag = "--local"
     eff_governance = governance if governance is not None else LoopGovernance()
     heartbeat = not bool(getattr(args, "no_heartbeat", False))
 

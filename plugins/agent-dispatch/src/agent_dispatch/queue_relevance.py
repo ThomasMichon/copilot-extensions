@@ -351,31 +351,32 @@ class QueueRelevanceMixin:
                     format_closeout_inbox_body,
                     is_core_v2_managed_task,
                 )
-                if task.hold_reason is None and is_core_v2_managed_task(conn, task_id):
-                    closeout_owner = task.owner or (
-                        task.completed_by if task.status == Status.SUBMITTED else None
-                    )
-                    core_v2_closeout_enqueued = (
-                        enqueue_core_v2_inbox_and_wake(
-                            conn,
-                            task_id,
-                            body=format_closeout_inbox_body(
-                                task_id,
-                                owner=closeout_owner,
-                                reason=reason,
-                                observation_ref=observation_ref,
-                                task_status=task.status,
-                            ),
-                            kind="closeout",
-                            sender=reporter,
-                            ts=ts,
-                            wake_suspended=True,
-                            update_recovery_prompt=True,
+                if is_core_v2_managed_task(conn, task_id):
+                    if task.hold_reason is None:
+                        closeout_owner = task.owner or (
+                            task.completed_by if task.status == Status.SUBMITTED else None
                         )
-                        is not None
-                    )
-                    if core_v2_closeout_enqueued and task.status == Status.SUSPENDED:
-                        to_status = Status.QUEUED
+                        core_v2_closeout_enqueued = (
+                            enqueue_core_v2_inbox_and_wake(
+                                conn,
+                                task_id,
+                                body=format_closeout_inbox_body(
+                                    task_id,
+                                    owner=closeout_owner,
+                                    reason=reason,
+                                    observation_ref=observation_ref,
+                                    task_status=task.status,
+                                ),
+                                kind="closeout",
+                                sender=reporter,
+                                ts=ts,
+                                wake_suspended=True,
+                                update_recovery_prompt=True,
+                            )
+                            is not None
+                        )
+                        if core_v2_closeout_enqueued and task.status == Status.SUSPENDED:
+                            to_status = Status.QUEUED
                 else:
                     from .queue_relevance_delivery import enqueue_closeout
                     pending = closeout_request(conn, task_id)

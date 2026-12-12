@@ -349,9 +349,10 @@ class _StoreReclaimMixin:
         supervisor_id: str,
         expected_attachment_id: int | None = None,
         expected_bridge_session_id: str | None = None,
+        reason: str = "obsolete_submitted_session_gone",
         now: float | None = None,
     ) -> bool:
-        """Close out an obsolete submitted task whose retained session is gone without discarding its workspace."""
+        """Close out an obsolete submitted task whose retained session is gone or closeout is undeliverable without discarding its workspace."""
         store = cast("TaskStoreV2", self)
         ts = time.time() if now is None else float(now)
         with store._lock:
@@ -390,10 +391,24 @@ class _StoreReclaimMixin:
                     else task.pending_worktree_id
                 )
                 if active is not None:
+                    if reason == "closeout_delivery_terminal" and active["bridge_session_id"]:
+                        store._conn.execute(
+                            "INSERT OR IGNORE INTO v2_session_cleanups "
+                            "(dedup_key, task_id, bridge_session_id, repo, target, created_at, blocks_claim) "
+                            "VALUES (?, ?, ?, ?, ?, ?, 1)",
+                            (
+                                f"closeout-terminal-stop:{task_id}:{active['bridge_session_id']}",
+                                task_id,
+                                str(active["bridge_session_id"]),
+                                task.repo,
+                                task.target,
+                                ts,
+                            ),
+                        )
                     store._conn.execute(
                         "UPDATE task_attachments SET detached_at = ?, detach_reason = ? "
                         "WHERE id = ? AND detached_at IS NULL",
-                        (ts, "obsolete_submitted_session_gone", int(active["id"])),
+                        (ts, reason, int(active["id"])),
                     )
                 store._conn.execute(
                     "UPDATE task_inbox SET consumed_at = ?, consumed_by = ? "
@@ -420,9 +435,9 @@ class _StoreReclaimMixin:
                     task_id, owner_session_id=None, lease_expires_at=None
                 )
                 note = (
-                    f"obsolete_submitted_session_gone:retained_worktree={retained_wt}"
+                    f"{reason}:retained_worktree={retained_wt}"
                     if retained_wt
-                    else "obsolete_submitted_session_gone"
+                    else reason
                 )
                 store._audit(
                     task_id,
@@ -438,6 +453,30 @@ class _StoreReclaimMixin:
                 if store._conn.in_transaction:
                     store._conn.execute("ROLLBACK")
                 raise
+
+    def record_parked_delivery_failure(
+        self,
+        task_id: str,
+        worker: str,
+        *,
+        expected_attempt: int,
+        retry_after: float,
+        now: float | None = None,
+    ) -> bool:
+        """Durably record a retryable resume/delivery failure on a parked started task."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        not_before = ts + max(0.0, float(retry_after))
+        with store._lock:
+            cur = store._conn.execute(
+                "UPDATE tasks SET failure_count = COALESCE(failure_count, 0) + 1, "
+                "not_before = ?, resume_started_at = COALESCE(resume_started_at, ?), "
+                "updated_at = ? "
+                "WHERE id = ? AND status = 'started' AND parked_at IS NOT NULL "
+                "AND owner = ? AND attempt = ?",
+                (not_before, ts, ts, task_id, worker, expected_attempt),
+            )
+            return cur.rowcount > 0
 
     def list_unattached_obsolete_submitted(
         self,

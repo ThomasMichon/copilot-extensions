@@ -288,6 +288,70 @@ def enqueue_core_v2_inbox_and_wake(
     return inbox_id
 
 
+def flush_deferred_core_v2_closeout(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    ts: float,
+) -> int | None:
+    """Enqueue and wake a V2 closeout that arrived while ``task_id`` was held."""
+    if not is_core_v2_managed_task(conn, task_id):
+        return None
+    if not _table_exists(conn, "task_relevance_closeouts") or not _table_exists(conn, "task_inbox"):
+        return None
+    existing = conn.execute(
+        "SELECT 1 FROM task_inbox WHERE task_id = ? AND kind = 'closeout' LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if existing is not None:
+        return None
+    row = conn.execute(
+        "SELECT c.owner, s.sender, s.fields, t.status, t.completed_by "
+        "FROM task_relevance_closeouts c "
+        "JOIN tasks t ON t.id = c.task_id "
+        "LEFT JOIN task_steer s ON s.id = c.steer_id "
+        "WHERE c.task_id = ? "
+        "ORDER BY c.created_at DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    status = str(row["status"] or "")
+    if status in ("completed", "abandoned", "dead_letter"):
+        return None
+    reason = "obsolete"
+    obs_ref = "relevance-closeout"
+    raw_fields = row["fields"]
+    if isinstance(raw_fields, str) and raw_fields.strip():
+        try:
+            parsed = json.loads(raw_fields)
+            rel = parsed.get("relevance") if isinstance(parsed, dict) else None
+            if isinstance(rel, dict):
+                if isinstance(rel.get("reason"), str) and rel["reason"].strip():
+                    reason = rel["reason"].strip()
+                if isinstance(rel.get("observation_ref"), str) and rel["observation_ref"].strip():
+                    obs_ref = rel["observation_ref"].strip()
+        except ValueError:
+            pass
+    closeout_owner = row["owner"] or (row["completed_by"] if status == "submitted" else None)
+    return enqueue_core_v2_inbox_and_wake(
+        conn,
+        task_id,
+        body=format_closeout_inbox_body(
+            task_id,
+            owner=str(closeout_owner) if closeout_owner else None,
+            reason=reason,
+            observation_ref=obs_ref,
+            task_status=status,
+        ),
+        kind="closeout",
+        sender=str(row["sender"]) if row["sender"] is not None else "relevance",
+        ts=ts,
+        wake_suspended=True,
+        update_recovery_prompt=True,
+    )
+
+
 def read_core_v2_inbox_wake_status(
     conn: sqlite3.Connection,
     task_id: str,

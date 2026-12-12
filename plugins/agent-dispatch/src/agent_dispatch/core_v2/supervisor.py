@@ -36,6 +36,7 @@ from .store import (
     TaskStoreV2,
 )
 from .supervisor_rounds import _SupervisorRoundsMixin
+from .supervisor_submitted import _SupervisorSubmittedMixin
 from .supervisor_types import (
     BridgeSessionRef as BridgeSessionRef,
     BridgeSessionStatus as BridgeSessionStatus,
@@ -55,7 +56,7 @@ _STARTING_SESSION_STATES = frozenset({"created", "starting"})
 _TERMINAL_BRIDGE_STATES = frozenset({"ended", "failed"})
 
 
-class SupervisorV2(_SupervisorRoundsMixin):
+class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
     """Minimal poll-and-reconcile supervisor delegating sessions to ``agent-bridge``."""
 
     def __init__(
