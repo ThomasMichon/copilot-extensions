@@ -704,6 +704,20 @@ def run_queue_schema_migrations(
         "CREATE INDEX IF NOT EXISTS idx_spawn_res_task_creation"
         " ON spawn_reservations(task_id, creation_key)"
     )
+    # Latest-attempt lookups (latest_reservation, list_reservations latest_only)
+    # and newest-first reservation scans avoid O(N^2) table lookups and temp sorts.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_spawn_res_task_attempt"
+        " ON spawn_reservations(task_id, attempt DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_spawn_res_reserved_at"
+        " ON spawn_reservations(reserved_at DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_spawn_res_state_reserved_at"
+        " ON spawn_reservations(state, reserved_at DESC)"
+    )
     conn.execute("BEGIN IMMEDIATE")
     try:
         conn.execute("DROP INDEX IF EXISTS idx_spawn_res_exclusive_active")
