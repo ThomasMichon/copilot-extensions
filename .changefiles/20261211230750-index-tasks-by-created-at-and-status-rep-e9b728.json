@@ -1,0 +1,9 @@
+{
+  "comment": "Index tasks by created_at (and status/repo composites) to eliminate full-table scans and temp B-tree sorts on task listing queries",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

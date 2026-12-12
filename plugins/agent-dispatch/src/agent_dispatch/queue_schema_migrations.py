@@ -109,6 +109,19 @@ def run_queue_schema_migrations(
                      "WHERE status='queued' AND kind='finite'")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_repo ON tasks(repo)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_category_created ON tasks(category, created_at)")
+    # Newest-first and oldest-first task listing / claim scans avoid full-table
+    # scans and temp B-tree sorts on historical abandoned/completed rows.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at DESC)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_status_created_at ON tasks(status, created_at DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_repo_created_at ON tasks(repo, created_at DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_repo_status_created_at"
+        " ON tasks(repo, status, created_at DESC)"
+    )
     # Sentinel-backfill rows created before ``repo`` became required so a
     # legacy task never leaks into a real repo's default-scoped views.
     # Idempotent: after the first run there are no NULL-repo rows (create
