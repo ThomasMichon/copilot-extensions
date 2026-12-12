@@ -627,7 +627,11 @@ class ManagedUnit:
     companion_resolution: CompanionResolution | None = None
     proc: ProcHandle | None = None
     started_at: float = 0.0
+    #: Timestamp when this unit's process was first observed exited (for rapid-crash detection).
+    crashed_at: float | None = None
     restarts: int = 0
+    #: Consecutive crashes occurring within the rapid-crash window (for exponential backoff).
+    rapid_crashes: int = 0
     #: When set, the earliest time a crashed unit may be restarted (backoff).
     restart_after: float = 0.0
     #: True once the unit exceeded ``max_restarts`` -- retained (so it is not
