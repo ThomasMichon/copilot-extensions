@@ -1817,7 +1817,7 @@ test("storeHandoff never notes the worktree record itself (save_handoff_prompt m
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "extensions", "context-handoff", "baton-store.mjs",
     ),
     "utf-8",
   );

@@ -78,13 +78,13 @@ test("handoff mechanism awareness carries perpetuation + fresh-session awareness
   assert.match(HANDOFF_MECHANISM_AWARENESS, /chain many handoffs in\s*\n?\s*succession/);
 });
 
-test("handoff-core threads the mechanism-awareness constant into every delivered brief", () => {
-  const core = readFileSync(
-    join(plugin, "extensions", "context-handoff", "handoff-core.mjs"),
+test("handoff-consume threads the mechanism-awareness constant into every delivered brief", () => {
+  const consume = readFileSync(
+    join(plugin, "extensions", "context-handoff", "handoff-consume.mjs"),
     "utf8",
   );
-  assert.match(core, /HANDOFF_MECHANISM_AWARENESS,\s*\n\s*leadFrom/);
-  assert.match(core, /CONTINUATION_DIRECTIVE,\s*\n\s*""[,\s]*\n\s*HANDOFF_MECHANISM_AWARENESS/);
+  assert.match(consume, /HANDOFF_MECHANISM_AWARENESS,/);
+  assert.match(consume, /CONTINUATION_DIRECTIVE,\s*\n\s*""[,\s]*\n\s*HANDOFF_MECHANISM_AWARENESS/);
 });
 
 test("extension no longer re-delivers the awareness nudge from in-memory module state", () => {
@@ -128,17 +128,17 @@ test("skill and README distinguish context-pressure auto-trigger from follow-up 
 });
 
 test("extension guidance no longer exposes live-cutover tools", () => {
-  const extension = readFileSync(
-    join(plugin, "extensions", "context-handoff", "extension.mjs"),
+  const extensionTools = readFileSync(
+    join(plugin, "extensions", "context-handoff", "extension-tools.mjs"),
     "utf8",
   );
-  assert.match(extension, /name: "save_handoff_prompt"/);
-  assert.match(extension, /name: "trigger_handoff"/);
-  assert.match(extension, /name: "consume_handoff"/);
-  assert.doesNotMatch(extension, /name: "continue_handoff"/);
-  assert.doesNotMatch(extension, /name: "retry_handoff_cutover"/);
-  assert.match(extension, /It NEVER checks panes or PIDs/);
-  assert.match(extension, /Final short handoff prompt\/seed/);
+  assert.match(extensionTools, /name: "save_handoff_prompt"/);
+  assert.match(extensionTools, /name: "trigger_handoff"/);
+  assert.match(extensionTools, /name: "consume_handoff"/);
+  assert.doesNotMatch(extensionTools, /name: "continue_handoff"/);
+  assert.doesNotMatch(extensionTools, /name: "retry_handoff_cutover"/);
+  assert.match(extensionTools, /It NEVER checks panes or PIDs/);
+  assert.match(extensionTools, /Final short handoff prompt\/seed/);
 });
 
 test("extension and CLI share the SDK-free handoff implementation", () => {
@@ -191,7 +191,7 @@ test("outstanding background flows/external state is a standing schema class, no
     "utf8",
   );
   const extension = readFileSync(
-    join(plugin, "extensions", "context-handoff", "extension.mjs"),
+    join(plugin, "extensions", "context-handoff", "extension-tools.mjs"),
     "utf8",
   );
   for (const source of [skill, template]) {
@@ -280,14 +280,14 @@ test("skill and README agree on the last-resort write-the-file-yourself fallback
 });
 
 test("consume command remains the canonical resume surface", () => {
-  const extension = readFileSync(
-    join(plugin, "extensions", "context-handoff", "extension.mjs"),
+  const commands = readFileSync(
+    join(plugin, "extensions", "context-handoff", "extension-commands.mjs"),
     "utf8",
   );
-  const start = extension.indexOf('name: "consume-handoff"');
-  const end = extension.indexOf('name: "resume-handoff"', start);
+  const start = commands.indexOf('name: "consume-handoff"');
+  const end = commands.indexOf('name: "resume-handoff"', start);
   assert.ok(start >= 0 && end > start);
-  const handler = extension.slice(start, end);
+  const handler = commands.slice(start, end);
   assert.match(handler, /findTaskDeliveryCheckpoint/);
   assert.match(handler, /markDeliveryPromptInjected/);
   assert.match(handler, /task remains owned and the durable delivery checkpoint can retry it/);
@@ -300,10 +300,16 @@ test("quiescing owned background work is required before composing, in every sur
     "utf8",
   );
   const readme = readFileSync(join(plugin, "README.md"), "utf8");
-  const extension = readFileSync(
-    join(plugin, "extensions", "context-handoff", "extension.mjs"),
-    "utf8",
-  );
+  const extension =
+    readFileSync(
+      join(plugin, "extensions", "context-handoff", "extension-tools.mjs"),
+      "utf8",
+    ) +
+    "\n" +
+    readFileSync(
+      join(plugin, "extensions", "context-handoff", "extension-commands.mjs"),
+      "utf8",
+    );
 
   // The dedicated skill section exists and is unconditional about schedules.
   assert.match(skill, /## Quiesce owned background work before triggering/);
