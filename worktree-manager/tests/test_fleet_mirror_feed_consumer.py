@@ -563,4 +563,87 @@ def test_probe_mirror_peer_accepts_large_mirror_response_above_80kib(tmp_path: P
     assert peer["origin_env_id"] == "node-b:linux"
 
 
+def test_fleet_mirror_transport_accepts_large_snapshot_over_256kib(tmp_path: Path) -> None:
+    from zdd import routing
+
+    root = tmp_path / "monitor-very-large"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "status-monitor-control.token").write_text("tok-very-large\n", encoding="utf-8")
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    port = int(srv.getsockname()[1])
+    routing.publish_active(root / "status-monitor-routing", bind="127.0.0.1", port=port, pid=os.getpid())
+
+    # Build a >300 KiB mirrored peer snapshot (above 256 KiB, within 16 MiB bound).
+    large_rows = [
+        {"origin_env_id": "node-b:linux", "project": "demo", "wt": {"id": f"wt-{i:04d}", "summary": "x" * 2400}}
+        for i in range(140)
+    ]
+    peer_meta = {
+        "origin_env_id": "node-b:linux",
+        "project": "demo",
+        "conn_state": "live",
+        "reporting_context": _sample_reporter(),
+    }
+    read_reply = (
+        json.dumps({"version": 1, "result": {"ok": True, "peers": [peer_meta], "worktrees": large_rows}}) + "\n"
+    ).encode("utf-8")
+    feed_snapshot = (
+        json.dumps({"type": "snapshot", "contract_version": 1, "mirror_seq": 9, "peers": [peer_meta], "worktrees": large_rows}) + "\n"
+    ).encode("utf-8")
+    feed_bye = (json.dumps({"type": "going-away", "reason": "done"}) + "\n").encode("utf-8")
+    assert len(read_reply) > 256 * 1024
+    assert len(feed_snapshot) > 256 * 1024
+
+    def _serve() -> None:
+        srv.settimeout(3.0)
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(3.0)
+                raw = b""
+                while b"\n" not in raw:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    raw += chunk
+                if not raw:
+                    continue
+                req = json.loads(raw.decode("utf-8"))
+                action = req.get("action")
+                if action == "health":
+                    conn.sendall((json.dumps({"version": 1, "result": {"status": "ready", "capabilities": ["fleet-mirror-v1"]}}) + "\n").encode("utf-8"))
+                elif action == "fleet-mirror-read":
+                    conn.sendall(read_reply)
+                elif action == "fleet-mirror-feed":
+                    conn.sendall(feed_snapshot)
+                    conn.sendall(feed_bye)
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    try:
+        peer = fleet_mirror_transport.probe_mirror_peer(
+            root, "demo", origin_env_id="node-b:linux", timeout=3.0
+        )
+        frames = list(
+            fleet_mirror_transport.fleet_mirror_frames(
+                root, "demo", origin_env_id="node-b:linux", alive=lambda: True, startup_timeout=3.0
+            )
+        )
+    finally:
+        srv.close()
+        thread.join(timeout=3.0)
+
+    assert peer is not None and peer["origin_env_id"] == "node-b:linux"
+    assert len(frames) == 2
+    assert frames[0]["type"] == "snapshot"
+    assert len(frames[0]["worktrees"]) == 140
+
+
+
 

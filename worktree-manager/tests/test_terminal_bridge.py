@@ -1137,6 +1137,115 @@ def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeat
     assert partial["error"]["code"] == "command-failed"
 
 
+def test_resident_call_accepts_large_snapshot_over_256kib_and_caps_control_frames(
+    tmp_path: Path,
+) -> None:
+    import os as _os
+    import socket as _socket
+    import threading as _threading
+    from zdd import routing as _routing
+
+    mon_home = tmp_path / "mon-large-snap"
+    mon_home.mkdir()
+    (mon_home / "status-monitor-control.token").write_text("tok-snap", encoding="utf-8")
+
+    # Build >300 KiB local and mirror snapshots (above 256 KiB control bound, within 16 MiB snapshot bound).
+    large_worktrees = [
+        {
+            "id": f"large-wt-{i:04d}",
+            "status": "active",
+            "state": "clean",
+            "machine": "dev-box",
+            "environment": "windows",
+            "mux_session": False,
+            "title": "x" * 2400,
+        }
+        for i in range(140)
+    ]
+    large_local_reply = (
+        json.dumps({"version": 1, "result": {"ok": True, "worktrees": large_worktrees}}) + "\n"
+    ).encode("utf-8")
+    large_mirror_reply = (
+        json.dumps({
+            "version": 1,
+            "result": {
+                "ok": True,
+                "peers": [{"origin_env_id": "node-b:linux", "conn_state": "live"}],
+                "worktrees": [
+                    {"origin_env_id": "node-b:linux", "wt": {"id": f"rem-wt-{i:04d}", "title": "y" * 2400}}
+                    for i in range(140)
+                ],
+            },
+        })
+        + "\n"
+    ).encode("utf-8")
+    oversized_health_reply = (
+        json.dumps({"version": 1, "result": {"status": "ready", "pad": "z" * (270 * 1024)}}) + "\n"
+    ).encode("utf-8")
+    assert len(large_local_reply) > terminal_bridge._MAX_FRAME_BYTES
+    assert len(large_mirror_reply) > terminal_bridge._MAX_FRAME_BYTES
+    assert len(oversized_health_reply) > terminal_bridge._MAX_FRAME_BYTES
+
+    srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    port = srv.getsockname()[1]
+
+    def _serve() -> None:
+        srv.settimeout(3.0)
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(3.0)
+                raw = b""
+                while b"\n" not in raw:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    raw += chunk
+                if not raw:
+                    continue
+                req = json.loads(raw.decode("utf-8"))
+                action = req.get("action")
+                if action == "worktrees-read":
+                    conn.sendall(large_local_reply)
+                elif action == "fleet-mirror-read":
+                    conn.sendall(large_mirror_reply)
+                elif action == "health":
+                    try:
+                        conn.sendall(oversized_health_reply)
+                    except OSError:
+                        pass
+
+    thread = _threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    _routing.publish_active(
+        mon_home / "status-monitor-routing",
+        bind="127.0.0.1",
+        port=port,
+        pid=_os.getpid(),
+        version=None,
+        demote_existing=True,
+    )
+    try:
+        snap = terminal_bridge.read_warm_snapshot("demo-proj", runtime_home=mon_home, timeout=3.0)
+        health = terminal_bridge._resident_call("health", {}, runtime_home=mon_home, timeout=3.0)
+    finally:
+        srv.close()
+        thread.join(timeout=3.0)
+
+    assert snap["ok"] is True
+    assert snap["local_available"] is True
+    assert snap["mirror_available"] is True
+    assert len(snap["entries"]) == 280
+    # Non-snapshot control responses still reject frames exceeding _MAX_FRAME_BYTES.
+    assert health is None
+
+
+
 
 
 
