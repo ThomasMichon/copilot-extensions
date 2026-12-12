@@ -9,6 +9,7 @@ import re
 import stat
 import subprocess
 import sys
+from base64 import b64encode
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -24,6 +25,8 @@ from .legacy_fleet_definitions import (
 from .automatic_update_ownership import read_update_ownership
 
 _Snapshot = TypeVar("_Snapshot")
+WINDOWS_MUTATION_MARKER = "copilot-extensions.scheduler-mutation-started.v1"
+WINDOWS_BUSY_MARKER = "copilot-extensions.scheduler-busy.v1"
 _WINDOWS_INTEGER_FIELDS = (
     "trigger_value", "action_count", "trigger_count", "repetition_seconds",
     "execution_limit_seconds", "random_delay_seconds",
@@ -70,6 +73,46 @@ class RetirementPartialMutation(RetirementRefused):
     """A later refusal must not claim that earlier effects were absent."""
 
     changed = True
+
+
+def _windows_output_lines(output: str | bytes | None) -> list[str]:
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    return (output or "").splitlines()
+
+
+def _windows_busy(output: str | bytes | None) -> bool:
+    lines = _windows_output_lines(output)
+    return WINDOWS_BUSY_MARKER in lines and WINDOWS_MUTATION_MARKER not in lines
+
+
+def _windows_mutation_timeout(output: str | bytes | None) -> RetirementPartialMutation:
+    receipt = WINDOWS_MUTATION_MARKER in _windows_output_lines(output)
+    observed = "after its start receipt" if receipt else "without a complete start receipt"
+    return RetirementPartialMutation(
+        f"Scheduled Task mutation timed out {observed}; effect outcome is unknown; inspect before retry"
+    )
+
+
+def run_windows_scheduler_command(
+    argv: list[str], *, runner: SchedulerRunner, timeout: int, mutation: bool = False,
+) -> CommandOutcome:
+    """Keep mutation timeouts uncertain even when captured output is incomplete."""
+    from .self_update_types import TIMEOUT_RETURNCODE
+
+    try:
+        result = runner(argv, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        if not mutation:
+            raise
+        if _windows_busy(exc.stdout):
+            raise RetirementBusy("legacy update tier is busy; no scheduler mutation") from exc
+        raise _windows_mutation_timeout(exc.stdout) from exc
+    if mutation and _windows_busy(result.stdout):
+        raise RetirementBusy("legacy update tier is busy; no scheduler mutation")
+    if mutation and result.returncode == TIMEOUT_RETURNCODE:
+        raise _windows_mutation_timeout(result.stdout)
+    return result
 
 
 def _unit_identity(info: os.stat_result) -> tuple[int, ...]:
@@ -552,7 +595,11 @@ def owned_windows_arguments(
     )
     if kind != "fleet":
         return (current,)
-    return (current, *historical_windows_arguments(tasks, home=home))
+    quoted_auto = (
+        (current.removesuffix(" --auto") + ' "--auto"',)
+        if current.endswith(" --auto") else ()
+    )
+    return (current, *quoted_auto, *historical_windows_arguments(tasks, home=home))
 
 
 def windows_task_snapshot(
@@ -710,7 +757,7 @@ def require_windows_retirement(
     """Check supplied definition/activity evidence and a recorded lock, without mutation.
 
     The caller still owns lifecycle serialization, fresh scheduler observation
-    and mutation-time admission. This helper is not called by an entrypoint.
+    and mutation-time admission.
     """
     tasks = _retirement_tasks(kind)
     _require_idle_tier_lock(kind, tier, home)
@@ -740,3 +787,139 @@ def require_windows_retirement(
     if state not in ("Ready", "Disabled") or type(getattr(snapshot, "enabled", None)) is not bool:
         raise RetirementRefused("legacy task inactivity cannot be verified")
     _require_idle_tier_lock(kind, tier, home)
+
+
+def windows_mutation_guard_script(
+    kind: str,
+    tasks: Any,
+    tier: str,
+    snapshot: Any,
+    *,
+    home: Path | None,
+    machine: str | None = None,
+) -> str:
+    from . import fleet_update_state, self_update_state
+    from .windows_scheduler_guard import windows_present_task_guard_script
+    from .windows_scheduler_query import _ps_literal, windows_root_task_presence_script
+
+    expected_user = getattr(snapshot, "observed_user", None)
+    if not isinstance(expected_user, str) or not expected_user.strip():
+        raise RetirementRefused("current scheduler principal cannot be verified")
+    require_windows_retirement(
+        kind, snapshot, tier, home=home, machine=machine, expected_user=expected_user,
+    )
+    state = fleet_update_state if kind == "fleet" else self_update_state
+    path = state.lock_path(tier, home)
+    lock = _unit_file_snapshot(path)
+    _require_idle_tier_lock(kind, tier, home)
+    if _unit_file_snapshot(path) != lock:
+        raise RetirementRefused("legacy update lock changed before scheduler mutation")
+    expected_lock = (
+        "$null" if lock.contents is None
+        else _ps_literal(b64encode(lock.contents).decode("ascii"))
+    )
+    presence = windows_root_task_presence_script(snapshot.task_name)
+    definition_guard = (
+        windows_present_task_guard_script(
+            kind, snapshot, tier, home=home, machine=machine, expected_user=expected_user,
+        )
+        if snapshot.present else ""
+    )
+    return f"""
+$ErrorActionPreference = 'Stop'
+$currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+if (-not [string]::Equals($currentUser, {_ps_literal(expected_user)},
+                         [StringComparison]::OrdinalIgnoreCase)) {{
+  throw 'Current scheduler principal changed; no scheduler mutation'
+}}
+$expectedLock = {expected_lock}
+$observedLock = $null
+try {{
+  $attributes = [IO.File]::GetAttributes({_ps_literal(str(path))})
+  if (($attributes -band [IO.FileAttributes]::ReparsePoint) -or
+      ($attributes -band [IO.FileAttributes]::Directory)) {{
+    throw 'Legacy update lock is not an ordinary file'
+  }}
+  $lockStream = [IO.File]::Open({_ps_literal(str(path))},
+    [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+  $lockBytes = [IO.MemoryStream]::new()
+  try {{
+    $lockStream.CopyTo($lockBytes)
+    $observedLock = [Convert]::ToBase64String($lockBytes.ToArray())
+  }} finally {{
+    $lockBytes.Dispose()
+  }}
+}} catch [IO.FileNotFoundException] {{
+  $observedLock = $null
+}} catch [IO.DirectoryNotFoundException] {{
+  $observedLock = $null
+}}
+if ($observedLock -cne $expectedLock) {{
+  throw 'Legacy update lock changed; no scheduler mutation'
+}}
+$presence = & {{
+{presence}
+}} | ConvertFrom-Json
+if ($presence.present -ne {'$true' if snapshot.present else '$false'}) {{
+  throw 'Scheduled Task presence changed; no scheduler mutation'
+}}
+{definition_guard}
+""".strip()
+
+
+def windows_mutation_script(kind: str, tier: str, body: str) -> str:
+    """Serialize a native guard and mutation with the updater's own tier mutex."""
+    from . import fleet_update_state, self_update_state
+    from .windows_scheduler_query import _ps_literal
+
+    state = fleet_update_state if kind == "fleet" else self_update_state
+    return f"""
+$ErrorActionPreference = 'Stop'
+$mutex = [Threading.Mutex]::new($false, {_ps_literal(state.mutex_name(tier))})
+$acquired = $false
+$lockStream = $null
+try {{
+  try {{
+    $acquired = $mutex.WaitOne(0)
+  }} catch [Threading.AbandonedMutexException] {{
+    $acquired = $true
+  }}
+  if (-not $acquired) {{
+    Write-Output '{WINDOWS_BUSY_MARKER}'
+    throw 'Legacy update tier is busy; no scheduler mutation'
+  }}
+{body}
+}} finally {{
+  if ($null -ne $lockStream) {{ $lockStream.Dispose() }}
+  if ($acquired) {{ $mutex.ReleaseMutex() }}
+  $mutex.Dispose()
+}}
+""".strip()
+
+
+def windows_retirement_script(
+    kind: str,
+    tasks: Any,
+    tier: str,
+    snapshot: Any,
+    *,
+    home: Path | None,
+    machine: str | None = None,
+) -> str:
+    guard = windows_mutation_guard_script(
+        kind, tasks, tier, snapshot, home=home, machine=machine,
+    )
+    return windows_mutation_script(
+        kind, tier,
+        guard
+        + "\n"
+        + f"""
+if (-not $presence.present) {{ return }}
+Write-Output '{WINDOWS_MUTATION_MARKER}'
+Unregister-ScheduledTask `
+  -TaskName {tasks._ps_literal(tasks.TIER_SPECS[tier].task_name)} `
+  -TaskPath '\\' `
+  -Confirm:$false `
+  -ErrorAction Stop | Out-Null
+""".strip()
+    )
