@@ -226,6 +226,7 @@ class _StoreAttachmentsMixin:
                         "execution_key = NULL, updated_at = ? WHERE id = ?",
                         (not_before, ts, task_id),
                     )
+                store._sync_legacy_task_fields_locked(task_id, lease_expires_at=None)
                 store._audit(
                     task_id,
                     ts=ts,
@@ -497,6 +498,11 @@ class _StoreAttachmentsMixin:
                         "pending_delivery_inbox_ids = NULL, updated_at = ? WHERE id = ?",
                         (ts, task_id),
                     )
+                store._sync_legacy_task_fields_locked(
+                    task_id,
+                    owner_session_id=att.bridge_session_id,
+                    lease_expires_at=task.lease_until,
+                )
                 updated = store._select_task(task_id)
                 store._conn.execute("COMMIT")
                 if updated is None:

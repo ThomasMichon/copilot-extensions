@@ -1,4 +1,4 @@
-"""Opt-in runtime wiring for ``agent-dispatch`` ``core_v2`` (``AGENT_DISPATCH_CORE_V2``)."""
+"""Default-on runtime wiring for ``agent-dispatch`` ``core_v2`` (``AGENT_DISPATCH_CORE_V2``)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from .bridge_adapter import HttpKeyedBridgeClient
+from .models import TaskRecordV2
 from .store import TaskStoreV2
 from .supervisor import CycleReport, KeyedBridgeClient, SupervisorV2, WorkspaceAuthority
 from .worktree_adapter import WorktreesWorkspaceAuthority
@@ -17,14 +18,23 @@ from .worktree_adapter import WorktreesWorkspaceAuthority
 log = logging.getLogger("agent-dispatch.core-v2.runtime")
 
 CORE_V2_ENV = "AGENT_DISPATCH_CORE_V2"
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
 
 
 def core_v2_enabled_from_env(environ: Mapping[str, str] | None = None) -> bool:
-    """Return whether ``AGENT_DISPATCH_CORE_V2`` opts into ``core_v2`` supervisor wiring."""
+    """Return whether ``AGENT_DISPATCH_CORE_V2`` enables ``core_v2`` supervisor wiring.
+
+    Default-on when unset or blank; set ``AGENT_DISPATCH_CORE_V2`` to ``0``,
+    ``false``, ``no``, or ``off`` to opt back into the legacy supervisor loop.
+    """
     env = os.environ if environ is None else environ
     raw = env.get(CORE_V2_ENV, "")
-    return isinstance(raw, str) and raw.strip().lower() in _TRUTHY
+    if not isinstance(raw, str):
+        return True
+    val = raw.strip().lower()
+    if not val:
+        return True
+    return val not in _FALSY
 
 
 def create_supervisor_v2(
@@ -42,6 +52,7 @@ def create_supervisor_v2(
     pickup_timeout_seconds: float | None = None,
     review_timeout_seconds: float | None = None,
     max_attempts: int | None = None,
+    prompt_builder: Callable[[TaskRecordV2], str] | None = None,
     bridge: KeyedBridgeClient | None = None,
     workspaces: WorkspaceAuthority | None = None,
     with_workspaces: bool = True,
@@ -81,6 +92,7 @@ def create_supervisor_v2(
         pickup_timeout_seconds=pickup_timeout_seconds,
         review_timeout_seconds=review_timeout_seconds,
         max_attempts=max_attempts,
+        prompt_builder=prompt_builder,
     )
     return store, supervisor
 

@@ -30,6 +30,7 @@ from .store import (
     CONCLUDED_STATUSES,
     HELD_STATUSES,
     LeaseOwnershipError,
+    TaskRecordV2,
     TaskStatusV2,
     TaskStoreV2,
 )
@@ -74,6 +75,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
         pickup_timeout_seconds: float | None = None,
         review_timeout_seconds: float | None = None,
         max_attempts: int | None = None,
+        prompt_builder: Callable[[TaskRecordV2], str] | None = None,
         suspended_probe_interval_seconds: float = 300.0,
         park_retry_base_seconds: float = 15.0,
         steer_retry_base_seconds: float = 15.0,
@@ -101,6 +103,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
             float(review_timeout_seconds) if review_timeout_seconds is not None else None
         )
         self._max_attempts = int(max_attempts) if max_attempts is not None else None
+        self._prompt_builder = prompt_builder
         self._suspended_probe_interval_seconds = max(0.0, float(suspended_probe_interval_seconds))
         self._park_retry_base_seconds = max(0.0, float(park_retry_base_seconds))
         self._steer_retry_base_seconds = max(0.0, float(steer_retry_base_seconds))
@@ -817,11 +820,16 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     now=ts,
                 )
                 launch_attempted = True
+                launch_prompt = (
+                    self._prompt_builder(claimed)
+                    if self._prompt_builder is not None
+                    else claimed.prompt
+                )
                 ref = self._bridge.ensure_session(
                     dedup_key=dedup_key,
                     target=claimed.target or self._target,
                     worktree_id=worktree_id,
-                    prompt=claimed.prompt,
+                    prompt=launch_prompt,
                     task_id=claimed.id,
                     **ensure_kwargs,
                 )

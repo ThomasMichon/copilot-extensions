@@ -1,0 +1,9 @@
+{
+  "comment": "Wire agent-dispatch core_v2 as default-on for local headless supervisor lanes with shared-DB coordinator steer/relevance/rejection inbox sync and overrides KillSwitch",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

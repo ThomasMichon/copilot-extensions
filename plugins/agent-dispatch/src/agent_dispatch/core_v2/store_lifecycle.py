@@ -254,6 +254,7 @@ class _StoreLifecycleMixin:
                     "updated_at = ? WHERE id = ?",
                     (ts, reason, ts, task_id),
                 )
+                store._sync_legacy_task_fields_locked(task_id, lease_expires_at=None)
                 store._audit(
                     task_id,
                     ts=ts,
@@ -521,6 +522,12 @@ class _StoreLifecycleMixin:
                     "pending_delivery_inbox_ids = NULL, updated_at = ? WHERE id = ?",
                     (target_status.value, result_json, next_pending_wt, ts, task_id),
                 )
+                if awaiting_verification:
+                    store._sync_legacy_task_fields_locked(task_id, lease_expires_at=None)
+                else:
+                    store._sync_legacy_task_fields_locked(
+                        task_id, lease_expires_at=None, owner_session_id=None
+                    )
                 store._audit(
                     task_id,
                     ts=ts,

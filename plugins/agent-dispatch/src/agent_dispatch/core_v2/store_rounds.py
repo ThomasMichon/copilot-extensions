@@ -332,6 +332,11 @@ class _StoreRoundsMixin:
                         worker=worker,
                         note="resume_start",
                     )
+                store._sync_legacy_task_fields_locked(
+                    task_id,
+                    owner_session_id=att.bridge_session_id,
+                    lease_expires_at=task.lease_until,
+                )
                 updated = store._select_task(task_id)
                 store._conn.execute("COMMIT")
                 if updated is None:
@@ -859,6 +864,9 @@ class _StoreRoundsMixin:
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                     "execution_key = NULL, updated_at = ? WHERE id = ?",
                     (not_before, ts, task_id),
+                )
+                store._sync_legacy_task_fields_locked(
+                    task_id, owner_session_id=None, lease_expires_at=None
                 )
                 store._audit(
                     task_id,

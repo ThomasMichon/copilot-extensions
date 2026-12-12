@@ -82,6 +82,7 @@ _TASK_SELECT_COLS = (
     "suspend_reason, claimed_at, pending_delivery_key, pending_delivery_prompt, "
     "pending_delivery_inbox_ids, parked_at, recovery_prompt, resume_started_at, pickup_confirmed_at"
 )
+_UNSET = object()
 
 
 class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixin):
@@ -123,6 +124,12 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                 str(r["name"]) for r in self._conn.execute("PRAGMA table_info(task_attachments)")
             }
             self._attachments_has_legacy_session_id = "session_id" in att_cols
+            task_cols = {
+                str(r["name"]) for r in self._conn.execute("PRAGMA table_info(tasks)")
+            }
+            self._legacy_task_cols: frozenset[str] = frozenset(
+                task_cols & {"owner_session_id", "attempts", "lease_expires_at", "generation"}
+            )
         if sys.platform != "win32":
             for path_item in (
                 self._db_path,
@@ -135,6 +142,38 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def _sync_legacy_task_fields_locked(
+        self,
+        task_id: str,
+        *,
+        owner_session_id: object = _UNSET,
+        attempts: object = _UNSET,
+        lease_expires_at: object = _UNSET,
+        bump_generation: bool = False,
+    ) -> None:
+        """Mirror core_v2 state onto optional legacy coordinator columns when sharing tasks.db."""
+        if not self._legacy_task_cols:
+            return
+        clauses: list[str] = []
+        params: list[Any] = []
+        if owner_session_id is not _UNSET and "owner_session_id" in self._legacy_task_cols:
+            clauses.append("owner_session_id = ?")
+            params.append(owner_session_id)
+        if attempts is not _UNSET and "attempts" in self._legacy_task_cols:
+            clauses.append("attempts = ?")
+            params.append(attempts)
+        if lease_expires_at is not _UNSET and "lease_expires_at" in self._legacy_task_cols:
+            clauses.append("lease_expires_at = ?")
+            params.append(lease_expires_at)
+        if bump_generation and "generation" in self._legacy_task_cols:
+            clauses.append("generation = COALESCE(generation, 0) + 1")
+        if clauses:
+            params.append(task_id)
+            self._conn.execute(
+                f"UPDATE tasks SET {', '.join(clauses)} WHERE id = ?",  # noqa: S608
+                params,
+            )
 
     def _row_to_task(self, row: sqlite3.Row) -> TaskRecordV2:
         try:
@@ -537,6 +576,20 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                         task_id,
                     ),
                 )
+                has_active_att = (
+                    self._conn.execute(
+                        "SELECT 1 FROM task_attachments "
+                        "WHERE task_id = ? AND detached_at IS NULL LIMIT 1",
+                        (task_id,),
+                    ).fetchone()
+                    is not None
+                )
+                self._sync_legacy_task_fields_locked(
+                    task_id,
+                    attempts=next_attempt,
+                    lease_expires_at=lease_until,
+                    bump_generation=not has_active_att,
+                )
                 self._audit(
                     task_id,
                     ts=ts,
@@ -604,6 +657,7 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                     "UPDATE tasks SET owner = ?, lease_until = ?, updated_at = ? WHERE id = ?",
                     (worker, lease_until, ts, task_id),
                 )
+                self._sync_legacy_task_fields_locked(task_id, lease_expires_at=lease_until)
                 updated = self._select_task(task_id)
                 self._conn.execute("COMMIT")
                 if updated is None:

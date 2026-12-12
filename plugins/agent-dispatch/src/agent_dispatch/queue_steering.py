@@ -288,8 +288,19 @@ class QueueSteeringMixin:
             resumed = task.status == Status.SUSPENDED
             held = task.hold_reason is not None
             from .queue_pool_recovery import recovery_assignment, request_recovery
+            from .core_v2.bridge_sync import (
+                enqueue_core_v2_inbox_and_wake,
+                format_steer_inbox_body,
+                is_core_v2_managed_task,
+            )
             pool_recovery = resumed and recovery_assignment(conn, task_id) is not None
             cold_headless = bool(resumed and self._has_headless_reservation(conn, task_id))
+            core_v2_managed = (
+                not held
+                and not pool_recovery
+                and not cold_headless
+                and is_core_v2_managed_task(conn, task_id)
+            )
             notify_owned_transition = resumed and not held
             if pool_recovery:
                 conn.execute(
@@ -306,6 +317,16 @@ class QueueSteeringMixin:
                     "UPDATE tasks SET awaiting_steer = 0, card_draft = NULL,"
                     " updated_at = ? WHERE id = ?",
                     (ts, task_id),
+                )
+            elif core_v2_managed:
+                enqueue_core_v2_inbox_and_wake(
+                    conn,
+                    task_id,
+                    body=format_steer_inbox_body(fields, message=wake_message),
+                    kind="steer",
+                    sender=sender,
+                    ts=ts,
+                    wake_suspended=True,
                 )
             elif cold_headless:
                 conn.execute(
@@ -342,8 +363,10 @@ class QueueSteeringMixin:
                 ts=ts,
                 from_status=task.status,
                 to_status=(
-                    Status.STARTED
-                    if resumed and not held and not cold_headless and not pool_recovery
+                    Status.QUEUED
+                    if core_v2_managed and resumed
+                    else Status.STARTED
+                    if resumed and not held and not cold_headless and not pool_recovery and not core_v2_managed
                     else task.status
                 ),
                 worker=sender,
@@ -352,8 +375,9 @@ class QueueSteeringMixin:
                     f"{'; recovery held' if pool_recovery and held else ''}"
                     f"{'; recovery requested' if pool_recovery and not held else ''}"
                     f"{'; held' if held and not pool_recovery else ''}"
+                    f"{'; core_v2 inbox enqueued' if core_v2_managed else ''}"
                     f"{'; resume requested for cold body' if cold_headless and not held else ''}"
-                    f"{'; resumed' if resumed and not held and not cold_headless and not pool_recovery else ''}"
+                    f"{'; resumed' if resumed and not held and not cold_headless and not pool_recovery and not core_v2_managed else ''}"
                 ),
             )
             result = self._fetch(conn, task_id)
@@ -369,7 +393,7 @@ class QueueSteeringMixin:
             if (
                 wake_requested
                 and not held
-                and not cold_headless and not pool_recovery
+                and not cold_headless and not pool_recovery and not core_v2_managed
                 and result is not None
                 and result.owner
                 and result.owner_session_id is not None

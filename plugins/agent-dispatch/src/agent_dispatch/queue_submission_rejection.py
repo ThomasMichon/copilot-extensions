@@ -135,16 +135,37 @@ class QueueSubmissionRejectionMixin:
             )
             recovered = queue._fetch(conn, task_id)
             assert recovered is not None
-            queue._enqueue_wake(
-                conn, recovered, ts=ts,
-                message=(
-                    f"Task {task_id}'s completion claim was rejected: {decision.reason}\n"
-                    "Read the task and take its verification_rejection steer for the "
-                    "inspected submission and structured feedback. Continue the same goal "
-                    "in this session; suspend for intermediate waits, and submit only "
-                    "when the whole goal is satisfied."
-                ),
+            rejection_msg = (
+                f"Task {task_id}'s completion claim was rejected: {decision.reason}\n"
+                "Read the task and take its verification_rejection steer for the "
+                "inspected submission and structured feedback. Continue the same goal "
+                "in this session; suspend for intermediate waits, and submit only "
+                "when the whole goal is satisfied."
             )
+            from .core_v2.bridge_sync import enqueue_core_v2_inbox_and_wake
+
+            if enqueue_core_v2_inbox_and_wake(
+                conn,
+                task_id,
+                body=rejection_msg,
+                kind="rejection",
+                sender="evaluator",
+                ts=ts,
+                wake_suspended=False,
+            ):
+                if any(
+                    str(r["name"]) == "lease_until"
+                    for r in conn.execute("PRAGMA table_info(tasks)")
+                ):
+                    conn.execute(
+                        "UPDATE tasks SET lease_until = ? WHERE id = ?",
+                        (ts + queue.lease_seconds, task_id),
+                    )
+            else:
+                queue._enqueue_wake(
+                    conn, recovered, ts=ts,
+                    message=rejection_msg,
+                )
             recovered = queue._fetch(conn, task_id)
             assert recovered is not None
             conn.execute("COMMIT")

@@ -761,6 +761,10 @@ def _run_supervise(args: argparse.Namespace) -> int:
     if getattr(args, "placement_provider", None) and not pool:
         print("agent-dispatch supervise: --placement-provider requires --pool", file=sys.stderr)
         return 2
+    from .core_v2.lane_runner import can_run_local_headless_lane_v2, run_local_headless_lane_v2
+
+    if can_run_local_headless_lane_v2(args):
+        return run_local_headless_lane_v2(args, repo=repo, emit=_emit)
     capacity_gate = None
     redrive_fn = None
     spawn_fn: SpawnFn
