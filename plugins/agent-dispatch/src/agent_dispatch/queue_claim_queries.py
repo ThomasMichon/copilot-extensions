@@ -147,6 +147,14 @@ class QueueClaimQueriesMixin:
                     if task_id is not None:
                         require_execution_admission(conn, row["id"])
                     continue
+                from .core_v2.bridge_sync import has_retained_core_v2_resources
+                if has_retained_core_v2_resources(conn, row["id"]):
+                    if task_id is not None:
+                        raise TaskError(
+                            "task retains an active core_v2 session or pending cleanup and "
+                            "cannot be claimed by a legacy worker"
+                        )
+                    continue
                 if row["source"] == "ci-repair":
                     task = self._fetch(conn, row["id"])
                     if task is None or ci_admissions.get(task.id) != authority_snapshot(conn, task):
@@ -229,6 +237,14 @@ class QueueClaimQueriesMixin:
                 " attempts = attempts + 1 WHERE id = ? AND status = ?",
                 (Status.CLAIMED, worker_id, ts, ts, ts + lease, ts, chosen["id"], Status.QUEUED),
             )
+            if any(
+                str(r["name"]) == "core_v2_managed"
+                for r in conn.execute("PRAGMA table_info(tasks)")
+            ):
+                conn.execute(
+                    "UPDATE tasks SET core_v2_managed = 0 WHERE id = ?",
+                    (chosen["id"],),
+                )
             if relationship_event is None:
                 self._audit(
                     conn,

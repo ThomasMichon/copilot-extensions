@@ -19,9 +19,20 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+from .admission import (
+    _cohort_revision_active_conn,
+    has_table,
+    no_active_legacy_reservation_sql,
+    no_governed_relationship_sql,
+    normalized_machine_pin,
+    or_active_legacy_reservation_sql,
+    row_machine_matches,
+    task_row_claim_rejected,
+)
 
 from .models import (
     ACTIVE_DEDUP_STATUSES,
@@ -50,7 +61,9 @@ from .models import (
 )
 from .schema import migrate_core_v2_schema
 from .store_attachments import _StoreAttachmentsMixin
+from .store_cleanups import _StoreCleanupsMixin
 from .store_lifecycle import _StoreLifecycleMixin
+from .store_reclaim import _StoreReclaimMixin
 from .store_rounds import _StoreRoundsMixin
 
 __all__ = [
@@ -77,14 +90,25 @@ __all__ = [
 _TASK_SELECT_COLS = (
     "id, repo, dedup_key, status, prompt, payload, result, target, "
     "owner, lease_until, require_verification, attempt, created_at, updated_at, "
-    "not_before, pending_dedup_key, pending_worktree_id, pending_launch_attempted, execution_key, "
+    "not_before, pending_dedup_key, pending_worktree_id, pending_launch_attempted, "
+    "pending_launch_prompt, pending_launch_copilot_args, failure_count, "
+    "execution_project, execution_key, "
     "title, labels, source, exclusive_key, evaluator_ref, suspended_at, round_started_at, "
     "suspend_reason, claimed_at, pending_delivery_key, pending_delivery_prompt, "
-    "pending_delivery_inbox_ids, parked_at, recovery_prompt, resume_started_at, pickup_confirmed_at"
+    "pending_delivery_inbox_ids, parked_at, recovery_prompt, resume_started_at, "
+    "pickup_confirmed_at, target_machine, pending_closeout_delivery_key, "
+    "pending_closeout_delivery_prompt, pending_closeout_delivery_inbox_ids, hold_reason"
 )
+_UNSET = object()
 
 
-class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixin):
+class TaskStoreV2(
+    _StoreReclaimMixin,
+    _StoreRoundsMixin,
+    _StoreLifecycleMixin,
+    _StoreCleanupsMixin,
+    _StoreAttachmentsMixin,
+):
     """Thread-safe SQLite store implementing ``agent-dispatch`` core_v2."""
 
     def __init__(self, db_path: Path | str) -> None:
@@ -123,6 +147,33 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                 str(r["name"]) for r in self._conn.execute("PRAGMA table_info(task_attachments)")
             }
             self._attachments_has_legacy_session_id = "session_id" in att_cols
+            task_cols = {
+                str(r["name"]) for r in self._conn.execute("PRAGMA table_info(tasks)")
+            }
+            self._legacy_task_cols: frozenset[str] = frozenset(
+                task_cols
+                & {"owner_session_id", "attempts", "lease_expires_at", "generation", "completed_by"}
+            )
+            self._admission_cols: frozenset[str] = frozenset(
+                task_cols
+                & {
+                    "hold_reason",
+                    "awaiting_steer",
+                    "kind",
+                    "execution_mode",
+                    "requires",
+                    "excludes",
+                    "target_worktree",
+                    "target_session_id",
+                }
+            )
+            self._has_relevance_closeouts_table = (
+                self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'task_relevance_closeouts' LIMIT 1"
+                ).fetchone()
+                is not None
+            )
         if sys.platform != "win32":
             for path_item in (
                 self._db_path,
@@ -135,6 +186,42 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def _sync_legacy_task_fields_locked(
+        self,
+        task_id: str,
+        *,
+        owner_session_id: object = _UNSET,
+        attempts: object = _UNSET,
+        lease_expires_at: object = _UNSET,
+        completed_by: object = _UNSET,
+        bump_generation: bool = False,
+    ) -> None:
+        """Mirror core_v2 state onto optional legacy coordinator columns when sharing tasks.db."""
+        if not self._legacy_task_cols:
+            return
+        clauses: list[str] = []
+        params: list[Any] = []
+        if owner_session_id is not _UNSET and "owner_session_id" in self._legacy_task_cols:
+            clauses.append("owner_session_id = ?")
+            params.append(owner_session_id)
+        if attempts is not _UNSET and "attempts" in self._legacy_task_cols:
+            clauses.append("attempts = ?")
+            params.append(attempts)
+        if lease_expires_at is not _UNSET and "lease_expires_at" in self._legacy_task_cols:
+            clauses.append("lease_expires_at = ?")
+            params.append(lease_expires_at)
+        if completed_by is not _UNSET and "completed_by" in self._legacy_task_cols:
+            clauses.append("completed_by = ?")
+            params.append(completed_by)
+        if bump_generation and "generation" in self._legacy_task_cols:
+            clauses.append("generation = COALESCE(generation, 0) + 1")
+        if clauses:
+            params.append(task_id)
+            self._conn.execute(
+                f"UPDATE tasks SET {', '.join(clauses)} WHERE id = ?",  # noqa: S608
+                params,
+            )
 
     def _row_to_task(self, row: sqlite3.Row) -> TaskRecordV2:
         try:
@@ -168,9 +255,15 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                 str(row["pending_worktree_id"]) if row["pending_worktree_id"] is not None else None
             ),
             pending_launch_attempted=bool(row["pending_launch_attempted"]),
-            execution_key=(
-                str(row["execution_key"]) if row["execution_key"] is not None else None
+            pending_launch_prompt=str(row["pending_launch_prompt"]) if row["pending_launch_prompt"] is not None else None,
+            pending_launch_copilot_args=(
+                parse_json_str_tuple(row["pending_launch_copilot_args"])
+                if row["pending_launch_copilot_args"] is not None
+                else None
             ),
+            failure_count=int(row["failure_count"] or 0),
+            execution_project=str(row["execution_project"]) if row["execution_project"] is not None else None,
+            execution_key=str(row["execution_key"]) if row["execution_key"] is not None else None,
             title=str(row["title"] or ""),
             labels=parse_json_str_tuple(row["labels"]),
             source=str(row["source"]) if row["source"] is not None else None,
@@ -215,6 +308,21 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
             pickup_confirmed_at=(
                 float(row["pickup_confirmed_at"]) if row["pickup_confirmed_at"] is not None else None
             ),
+            target_machine=normalized_machine_pin(row["target_machine"]),
+            pending_closeout_delivery_key=(
+                str(row["pending_closeout_delivery_key"])
+                if row["pending_closeout_delivery_key"] is not None
+                else None
+            ),
+            pending_closeout_delivery_prompt=(
+                str(row["pending_closeout_delivery_prompt"])
+                if row["pending_closeout_delivery_prompt"] is not None
+                else None
+            ),
+            pending_closeout_delivery_inbox_ids=parse_json_int_tuple(
+                row["pending_closeout_delivery_inbox_ids"]
+            ),
+            hold_reason=str(row["hold_reason"]) if row["hold_reason"] is not None else None,
         )
 
     def _select_task(self, task_id: str) -> TaskRecordV2 | None:
@@ -270,6 +378,7 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
         request_id: str | None = None,
         payload: Mapping[str, Any] | None = None,
         target: str | None = None,
+        target_machine: str | None = None,
         require_verification: bool = False,
         status: TaskStatusV2 = TaskStatusV2.QUEUED,
         title: str = "",
@@ -287,6 +396,7 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
         ts = time.time() if now is None else float(now)
         payload_dict = dict(payload or {})
         norm_labels = normalize_labels(labels)
+        norm_target_machine = normalized_machine_pin(target_machine)
         hash_payload: dict[str, Any] = {
             "repo": repo,
             "prompt": prompt,
@@ -306,6 +416,8 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
             hash_payload["exclusive_key"] = exclusive_key
         if evaluator_ref is not None:
             hash_payload["evaluator_ref"] = evaluator_ref
+        if norm_target_machine is not None:
+            hash_payload["target_machine"] = norm_target_machine
         req_hash = payload_hash(hash_payload)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -353,12 +465,14 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                 task_id = uuid.uuid4().hex
                 payload_json = json.dumps(payload_dict, sort_keys=True, separators=(",", ":"))
                 labels_json = json.dumps(list(norm_labels), separators=(",", ":"))
+                norm_machine = normalized_machine_pin(target_machine)
                 self._conn.execute(
                     "INSERT INTO tasks ("
                     "  id, repo, dedup_key, status, prompt, payload, result, target, "
                     "  owner, lease_until, require_verification, attempt, created_at, updated_at, "
-                    "  title, labels, source, exclusive_key, evaluator_ref"
-                    ") VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
+                    "  title, labels, source, exclusive_key, evaluator_ref, "
+                    "  core_v2_managed, target_machine"
+                    ") VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, 0, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
                     (
                         task_id,
                         repo,
@@ -375,6 +489,7 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                         source,
                         exclusive_key,
                         evaluator_ref,
+                        norm_machine,
                     ),
                 )
                 self._audit(task_id, ts=ts, from_status=None, to_status=status.value, note="create")
@@ -445,10 +560,14 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
         *,
         repo: str | None = None,
         target: str | None = None,
+        default_target: str | None = None,
+        machine: str | None = None,
         labels: Sequence[str] | None = None,
         lease_seconds: float = 900.0,
         pending_only: bool = False,
+        only_v2_managed: bool = False,
         exclude_pending_cleanups: bool = False,
+        task_filter: Callable[[sqlite3.Row], bool] | None = None,
         now: float | None = None,
     ) -> TaskRecordV2 | None:
         """Atomically claim the oldest eligible queued task (honoring ``not_before``, labels, exclusive_key)."""
@@ -474,16 +593,75 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
             else ""
         )
         label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+        snap_fn = getattr(task_filter, "snapshot", None)
+        effective_filter = snap_fn() if callable(snap_fn) else task_filter
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                row = self._conn.execute(
-                    "SELECT id, attempt, pending_dedup_key FROM tasks "
+                cohort_active = _cohort_revision_active_conn(self._conn)
+                cur_task_cols = {
+                    str(r["name"]) for r in self._conn.execute("PRAGMA table_info(tasks)")
+                }
+                admission_clauses: list[str] = [
+                    "AND NOT (COALESCE(core_v2_managed, 0) = 0 AND EXISTS ("
+                    "  SELECT 1 FROM task_attachments a "
+                    "  WHERE a.task_id = tasks.id AND a.detached_at IS NULL"
+                    ")) ",
+                    no_active_legacy_reservation_sql(self._conn, "tasks"),
+                    no_governed_relationship_sql(self._conn, "tasks"),
+                ]
+                if only_v2_managed:
+                    admission_clauses.append("AND COALESCE(core_v2_managed, 0) = 1 ")
+                if "hold_reason" in cur_task_cols:
+                    admission_clauses.append("AND hold_reason IS NULL ")
+                if "awaiting_steer" in cur_task_cols:
+                    admission_clauses.append("AND COALESCE(awaiting_steer, 0) = 0 ")
+                if "kind" in cur_task_cols:
+                    admission_clauses.append("AND COALESCE(kind, 'finite') = 'finite' ")
+                if "execution_mode" in cur_task_cols:
+                    admission_clauses.append(
+                        "AND COALESCE(execution_mode, 'legacy') IN ('legacy', 'delegated') "
+                    )
+                if "target_worktree" in cur_task_cols:
+                    admission_clauses.append(
+                        "AND (target_worktree IS NULL OR target_worktree = '') "
+                    )
+                if "target_session_id" in cur_task_cols:
+                    admission_clauses.append(
+                        "AND (target_session_id IS NULL OR target_session_id = '') "
+                    )
+                if has_table(self._conn, "task_relevance_closeouts"):
+                    admission_clauses.append(
+                        "AND (EXISTS ("
+                        "  SELECT 1 FROM task_attachments a "
+                        "  WHERE a.task_id = tasks.id AND a.detached_at IS NULL"
+                        ") OR (COALESCE(core_v2_managed, 0) = 1 AND ("
+                        "  recovery_prompt IS NOT NULL "
+                        "  OR EXISTS (SELECT 1 FROM task_inbox ti "
+                        "    WHERE ti.task_id = tasks.id AND ti.kind = 'closeout')"
+                        ")) OR NOT EXISTS ("
+                        "  SELECT 1 FROM task_relevance_closeouts rc "
+                        "  WHERE rc.task_id = tasks.id AND rc.acknowledgement IS NULL"
+                        ")) "
+                    )
+                admission_sql = "".join(admission_clauses)
+                extra_cols = [
+                    col
+                    for col in ("producer_fence", "producer_request_hash", "kind", "requires", "excludes")
+                    if col in cur_task_cols
+                ]
+                select_cols = (
+                    "id, status, repo, target, source, labels, attempt, pending_dedup_key, target_machine"
+                    + (f", {', '.join(extra_cols)}" if extra_cols else "")
+                )
+                cursor = self._conn.execute(
+                    f"SELECT {select_cols} FROM tasks "  # noqa: S608
                     "WHERE status = 'queued' "
                     "AND (not_before IS NULL OR not_before <= ?) "
                     "AND (? IS NULL OR repo = ?) "
                     "AND (? IS NULL OR target IS NULL OR target = ?) "
                     f"{cleanup_clause}"
+                    f"{admission_sql}"
                     "AND (exclusive_key IS NULL OR NOT EXISTS ("
                     "  SELECT 1 FROM tasks other "
                     "  WHERE other.id != tasks.id "
@@ -497,17 +675,44 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                     "            SELECT 1 FROM task_attachments a "
                     "            WHERE a.task_id = other.id AND a.detached_at IS NULL"
                     "          )) "
+                    "      OR (other.status = 'submitted' AND other.require_verification = 1 "
+                    "          AND EXISTS ("
+                    "            SELECT 1 FROM task_attachments a "
+                    "            WHERE a.task_id = other.id AND a.detached_at IS NULL"
+                    "          )) "
                     "      OR EXISTS ("
                     "        SELECT 1 FROM v2_session_cleanups sc "
                     "        WHERE sc.task_id = other.id AND sc.blocks_claim = 1"
                     "      )"
+                    f"{or_active_legacy_reservation_sql(self._conn, 'other')}"
                     "    )"
                     ")) "
                     f"{pending_clause}"
                     f"{label_sql} "
-                    "ORDER BY created_at ASC, id ASC LIMIT 1",
+                    "ORDER BY created_at ASC, id ASC",
                     (ts, repo, repo, target, target, *label_params),
-                ).fetchone()
+                )
+                row: sqlite3.Row | None = None
+                try:
+                    while True:
+                        batch = cursor.fetchmany(16)
+                        if not batch:
+                            break
+                        for candidate in batch:
+                            if not task_row_claim_rejected(
+                                self._conn,
+                                candidate,
+                                machine=machine,
+                                repo=repo,
+                                task_filter=effective_filter,
+                                cohort_active=cohort_active,
+                            ):
+                                row = candidate
+                                break
+                        if row is not None:
+                            break
+                finally:
+                    cursor.close()
                 if row is None:
                     self._conn.execute("COMMIT")
                     return None
@@ -523,7 +728,8 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                     "UPDATE tasks SET status = 'claimed', owner = ?, lease_until = ?, "
                     "claimed_at = ?, resume_started_at = COALESCE(resume_started_at, ?), "
                     "attempt = ?, pending_dedup_key = ?, execution_key = ?, "
-                    "target = COALESCE(target, ?), not_before = 0.0, updated_at = ? WHERE id = ?",
+                    "target = COALESCE(target, ?), not_before = 0.0, core_v2_managed = 1, "
+                    "updated_at = ? WHERE id = ?",
                     (
                         worker,
                         lease_until,
@@ -532,10 +738,30 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                         next_attempt,
                         dedup_key,
                         dedup_key,
-                        target,
+                        target if target is not None else default_target,
                         ts,
                         task_id,
                     ),
+                )
+                has_active_att = (
+                    self._conn.execute(
+                        "SELECT 1 FROM task_attachments "
+                        "WHERE task_id = ? AND detached_at IS NULL LIMIT 1",
+                        (task_id,),
+                    ).fetchone()
+                    is not None
+                )
+                if not has_active_att:
+                    self._conn.execute(
+                        "UPDATE tasks SET prompt = COALESCE(recovery_prompt, prompt), "
+                        "recovery_prompt = NULL WHERE id = ? AND recovery_prompt IS NOT NULL",
+                        (task_id,),
+                    )
+                self._sync_legacy_task_fields_locked(
+                    task_id,
+                    attempts=next_attempt,
+                    lease_expires_at=lease_until,
+                    bump_generation=not has_active_att,
                 )
                 self._audit(
                     task_id,
@@ -604,6 +830,7 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                     "UPDATE tasks SET owner = ?, lease_until = ?, updated_at = ? WHERE id = ?",
                     (worker, lease_until, ts, task_id),
                 )
+                self._sync_legacy_task_fields_locked(task_id, lease_expires_at=lease_until)
                 updated = self._select_task(task_id)
                 self._conn.execute("COMMIT")
                 if updated is None:
@@ -657,8 +884,10 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
         *,
         repo: str | None = None,
         target: str | None = None,
+        machine: str | None = None,
         labels: Sequence[str] | None = None,
         exclude_attached: bool = False,
+        only_v2_managed: bool = False,
         now: float | None = None,
     ) -> list[str]:
         """Return expired ``claimed``/``started`` tasks in scope to ``queued`` atomically."""
@@ -675,24 +904,33 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                     if exclude_attached
                     else ""
                 )
+                v2_filter = "AND core_v2_managed = 1 " if only_v2_managed else ""
+                legacy_res_filter = no_active_legacy_reservation_sql(self._conn, "tasks")
                 rows = self._conn.execute(
-                    "SELECT id, status, owner FROM tasks "
+                    "SELECT id, status, owner, target_machine FROM tasks "
                     "WHERE status IN ('claimed', 'started') "
                     "AND lease_until IS NOT NULL AND lease_until <= ? "
                     "AND (? IS NULL OR repo = ?) "
                     "AND (? IS NULL OR target IS NULL OR target = ?) "
+                    f"{v2_filter}"
+                    f"{legacy_res_filter}"
                     f"{att_filter}"
                     f"{label_sql}",
                     (ts, repo, repo, target, target, *label_params),
                 ).fetchall()
                 released: list[str] = []
                 for row in rows:
+                    if not row_machine_matches(row["target_machine"], machine):
+                        continue
                     tid = str(row["id"])
                     self._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, "
                         "lease_until = NULL, claimed_at = NULL, round_started_at = NULL, "
                         "pickup_confirmed_at = NULL, updated_at = ? WHERE id = ?",
                         (ts, tid),
+                    )
+                    self._sync_legacy_task_fields_locked(
+                        tid, owner_session_id=None, lease_expires_at=None
                     )
                     self._audit(
                         tid,

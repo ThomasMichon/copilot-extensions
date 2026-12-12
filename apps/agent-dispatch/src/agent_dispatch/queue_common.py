@@ -244,6 +244,7 @@ class Task:
     standing_parent_id: str | None = None
     handoff_claim: dict[str, Any] | None = None
     execution_mode: str = "legacy"
+    execution_project: str | None = None
 
     @property
     def card_draft_revision(self) -> str:
@@ -281,6 +282,9 @@ class Task:
             prompt=row["prompt"],
             status=row["status"],
             execution_mode=row["execution_mode"] if "execution_mode" in columns else "legacy",
+            execution_project=(
+                row["execution_project"] if "execution_project" in columns else None
+            ),
             repo=row["repo"],
             category=row["category"] if "category" in columns else "work",
             kind=row["kind"] if "kind" in columns else "finite",
@@ -508,6 +512,7 @@ _COLUMNS: dict[str, str] = {
     "repo": "TEXT",
     "category": "TEXT NOT NULL DEFAULT 'work' CHECK(category IN ('work','maintenance'))",
     "execution_mode": "TEXT NOT NULL DEFAULT 'legacy' CHECK(execution_mode IN ('legacy','coordination','delegated'))",
+    "execution_project": "TEXT",
     "kind": "TEXT NOT NULL DEFAULT 'finite' CHECK(kind IN ('finite','standing-charter'))",
     "standing_charter": "TEXT",
     "standing_revision": "INTEGER NOT NULL DEFAULT 0 CHECK(standing_revision >= 0)",

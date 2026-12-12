@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import inspect
 import logging
+import re
 from typing import TYPE_CHECKING, Any, cast
 
 from .models import (
@@ -24,6 +25,7 @@ from .supervisor_types import (
     bridge_supports_idempotent_delivery,
     format_inbox_prompt,
     park_dedup_key_for,
+    stop_dedup_key_for,
 )
 
 if TYPE_CHECKING:
@@ -35,10 +37,115 @@ _LIVE_SESSION_STATES = frozenset({"created", "starting", "idle", "running", "dis
 _NEEDS_RESUME_STATES = frozenset({"stopped", "disconnected"})
 _TERMINAL_BRIDGE_STATES = frozenset({"ended", "failed"})
 _TERMINAL_DELIVERY_STATES = frozenset({"removed", "target_changed"})
+_BARE_CLI_CMD_RE = re.compile(r"`agent-dispatch\s+(?!--(?:local|shared|url)\b)")
 
 
 class _SupervisorRoundsMixin:
     """Multi-round parking, resume, idempotent delivery, and receiver-queue inspection helpers."""
+
+    def set_governance_recheck_fn(
+        self,
+        fn: Callable[[str], dict[str, Any]] | None,
+    ) -> None:
+        """Override the loop-governance recheck callback (tests)."""
+        sup = cast("SupervisorV2", self)
+        if sup._governance is not None:
+            sup._governance.set_recheck_fn(fn)
+
+    def _governance_ready(self, checkpoint: str) -> bool:
+        sup = cast("SupervisorV2", self)
+        if sup._governance is None:
+            return True
+        decision = sup._governance.recheck(checkpoint)
+        if decision is not None and decision.get("status") != "ready":
+            log.warning(
+                "core_v2 supervisor backing off at %s: %s (%s)",
+                decision.get("checkpoint", checkpoint),
+                decision.get("reason"),
+                decision.get("status"),
+            )
+            return False
+        return True
+
+    def _apply_cli_authority_flag(self, prompt: str) -> str:
+        sup = cast("SupervisorV2", self)
+        flag = sup._cli_authority_flag
+        if not flag:
+            return prompt
+        return _BARE_CLI_CMD_RE.sub(f"`agent-dispatch {flag} ", prompt)
+
+    def _drain_deferred_cleanups(self, *, ts: float, report: CycleReport) -> None:
+        """Drain deferred session-teardown obligations first, then workspace cleanups."""
+        sup = cast("SupervisorV2", self)
+        stop_key_params = inspect.signature(sup._bridge.stop_session_by_dedup_key).parameters
+        for pending_dk, tid, known_sid in sup._store.list_session_cleanups(
+            repo=sup._repo, target=sup._scope_target, machine=sup._machine, labels=sup._labels
+        ):
+            try:
+                if known_sid is not None:
+                    sup._bridge.stop_session(
+                        known_sid,
+                        dedup_key=stop_dedup_key_for(tid, known_sid),
+                    )
+                    sup._store.complete_session_cleanup(pending_dk)
+                else:
+                    stop_kwargs: dict[str, Any] = {}
+                    req_data = sup._store.get_session_cleanup_request(pending_dk)
+                    if "creation_request" in stop_key_params and req_data is not None:
+                        stop_kwargs["creation_request"] = req_data
+                    if "project" in stop_key_params and sup._workspaces is not None:
+                        resolve_fn = getattr(sup._workspaces, "resolve_project", None)
+                        req_repo = (
+                            str(req_data["repo"])
+                            if isinstance(req_data, dict) and req_data.get("repo")
+                            else sup._repo
+                        )
+                        if callable(resolve_fn) and req_repo:
+                            stop_kwargs["project"] = str(resolve_fn(req_repo))
+                    if "allow_settled_absent" in stop_key_params and isinstance(req_data, dict):
+                        created_at = float(req_data.get("_created_at") or 0.0)
+                        misses = sup._uncertain_cleanup_misses.get(pending_dk, 0)
+                        if (
+                            misses >= 1
+                            and (ts - created_at) >= sup._uncertain_cleanup_settle_seconds
+                        ):
+                            stop_kwargs["allow_settled_absent"] = True
+                    if sup._bridge.stop_session_by_dedup_key(
+                        pending_dk,
+                        stop_dedup_key=stop_dedup_key_for(tid, pending_dk),
+                        **stop_kwargs,
+                    ):
+                        sup._uncertain_cleanup_misses.pop(pending_dk, None)
+                        sup._store.complete_session_cleanup(pending_dk)
+                    else:
+                        sup._uncertain_cleanup_misses[pending_dk] = (
+                            sup._uncertain_cleanup_misses.get(pending_dk, 0) + 1
+                        )
+            except Exception as exc:
+                log.warning("Deferred session teardown failed for %s: %s", pending_dk, exc)
+                report.errors.append(f"session_cleanup:{tid}:{exc}")
+
+        if sup._workspaces is not None:
+            for wt_id, tid, cleanup_repo in sup._store.list_workspace_cleanups_with_repo(
+                repo=sup._repo, target=sup._scope_target, machine=sup._machine, labels=sup._labels
+            ):
+                try:
+                    if sup._release_workspace_scoped(wt_id, task_id=tid, repo=cleanup_repo):
+                        sup._store.complete_workspace_cleanup(wt_id)
+                        report.cleaned_attachments.append(tid)
+                except Exception as exc:
+                    log.warning("Deferred workspace release failed for %s: %s", wt_id, exc)
+                    report.errors.append(f"workspace_cleanup:{tid}:{exc}")
+            for ws_dk, tid, cleanup_repo in sup._store.list_workspace_key_cleanups_with_repo(
+                repo=sup._repo, target=sup._scope_target, machine=sup._machine, labels=sup._labels
+            ):
+                try:
+                    if sup._release_workspace_by_key_scoped(ws_dk, task_id=tid, repo=cleanup_repo):
+                        sup._store.complete_workspace_key_cleanup(ws_dk)
+                        report.cleaned_attachments.append(tid)
+                except Exception as exc:
+                    log.warning("Deferred keyed workspace release failed for %s: %s", ws_dk, exc)
+                    report.errors.append(f"workspace_key_cleanup:{tid}:{exc}")
 
     def _require_idempotent_delivery_support(self) -> None:
         """Fail closed before resuming or marking delivery if receiver-side deduplication is unavailable."""
@@ -232,6 +339,19 @@ class _SupervisorRoundsMixin:
                     sup._park_failures.pop(att_id, None)
                     sup._suspended_next_probe.pop(att_id, None)
                 return
+            if task.parked_at is not None:
+                if not sup._store.clear_suspended_parked(
+                    task.id,
+                    expected_attempt=task.attempt,
+                    expected_attachment_id=att_id,
+                    expected_bridge_session_id=bridge_session_id,
+                    now=ts,
+                ):
+                    sup._park_failures.pop(att_id, None)
+                    sup._suspended_next_probe.pop(att_id, None)
+                    return
+                sup._park_failures.pop(att_id, None)
+                sup._suspended_next_probe.pop(att_id, None)
             if queue_state is None:
                 fails = sup._park_failures.get(att_id, 0) + 1
                 sup._park_failures[att_id] = fails
@@ -319,7 +439,9 @@ class _SupervisorRoundsMixin:
                 delivery_inbox_ids = claimed.pending_delivery_inbox_ids
             else:
                 pending_inbox = sup._store.peek_unconsumed_inbox(claimed.id)
-                wake_prompt = format_inbox_prompt(pending_inbox, claimed.prompt)
+                wake_prompt = self._apply_cli_authority_flag(
+                    format_inbox_prompt(pending_inbox, claimed.prompt)
+                )
                 delivery_inbox_ids = tuple(entry.id for entry in pending_inbox)
                 inbox_sig = (
                     f"{delivery_inbox_ids[0]}-{delivery_inbox_ids[-1]}"
@@ -398,7 +520,9 @@ class _SupervisorRoundsMixin:
             log.warning("Resume failed for task %s on %s: %s", claimed.id, bridge_session_id, exc)
             report.errors.append(f"resume:{claimed.id}:{exc}")
             deadline_reason = self._resume_deadline_reason(claimed, ts=ts)
-            exhausted = sup._max_attempts is not None and claimed.attempt >= sup._max_attempts
+            exhausted = (
+                sup._max_attempts is not None and (claimed.failure_count + 1) >= sup._max_attempts
+            )
             if deadline_reason is not None or (delivery_attempted and exhausted):
                 reclaimed = sup._store.reclaim_timed_out_round(
                     claimed.id,
@@ -414,7 +538,7 @@ class _SupervisorRoundsMixin:
                 if reclaimed:
                     report.timed_out_rounds.append(claimed.id)
                 return False, bool(reclaimed)
-            backoff = min(300.0, 15.0 * (2 ** min(max(claimed.attempt - 1, 0), 5)))
+            backoff = min(300.0, 15.0 * (2 ** min(max(claimed.failure_count, 0), 5)))
             yielded = sup._store.yield_claimed_attempt(
                 claimed.id,
                 sup._supervisor_id,
@@ -423,6 +547,158 @@ class _SupervisorRoundsMixin:
                 retry_after=backoff,
                 preserve_pending=delivery_attempted,
                 launch_attempted=delivery_attempted,
+                count_failure=True,
                 now=ts,
             )
             return False, bool(yielded and delivery_attempted)
+
+    def _deliver_closeout_only_inbox(
+        self,
+        task: TaskRecordV2,
+        att_id: int,
+        bridge_session_id: str,
+        *,
+        ts: float,
+        report: CycleReport,
+        bridge_status: BridgeSessionStatus | None = None,
+    ) -> bool:
+        """Deliver ONLY ``kind='closeout'`` inbox entries via isolated ``pending_closeout_delivery_*`` state.
+
+        Never touches, overwrites, or replays an ordinary ``pending_delivery_key`` steer, and
+        never consumes non-closeout inbox entries. Returns ``True`` when a closeout was delivered.
+        """
+        sup = cast("SupervisorV2", self)
+        if task.hold_reason is not None:
+            return False
+        if not self._governance_ready("pre-mutation:closeout-deliver"):
+            return False
+        submit_fn = getattr(sup._bridge, "submit_prompt", None)
+        if not callable(submit_fn):
+            return False
+        has_persisted_closeout = (
+            task.pending_closeout_delivery_key is not None
+            and task.pending_closeout_delivery_prompt is not None
+        )
+        pending_closeout = [
+            entry
+            for entry in sup._store.peek_unconsumed_inbox(task.id)
+            if entry.kind == "closeout"
+        ]
+        if not has_persisted_closeout and not pending_closeout:
+            return False
+        if has_persisted_closeout:
+            assert task.pending_closeout_delivery_key is not None
+            assert task.pending_closeout_delivery_prompt is not None
+            closeout_key = task.pending_closeout_delivery_key
+            closeout_text = task.pending_closeout_delivery_prompt
+            closeout_ids = task.pending_closeout_delivery_inbox_ids
+        else:
+            closeout_text = self._apply_cli_authority_flag(
+                format_inbox_prompt(pending_closeout, "")
+            )
+            closeout_ids = tuple(entry.id for entry in pending_closeout)
+            closeout_key = f"dispatch-closeout:{task.id}:{closeout_ids[0]}-{closeout_ids[-1]}"
+        if not closeout_key or not closeout_text:
+            return False
+        if ts < sup._steer_next_retry.get(closeout_key, 0.0):
+            return False
+        eff_key = closeout_key
+        try:
+            status = (
+                bridge_status
+                if bridge_status is not None
+                else sup._bridge.get_session_status(bridge_session_id)
+            )
+            if status is None or status.state.lower() in _TERMINAL_BRIDGE_STATES:
+                return False
+            self._require_idempotent_delivery_support()
+            self._require_resume_support(status.state)
+            persisted = sup._store.record_pending_closeout_delivery(
+                task.id,
+                sup._supervisor_id,
+                expected_attempt=task.attempt,
+                delivery_key=closeout_key,
+                delivery_prompt=closeout_text,
+                inbox_ids=closeout_ids,
+                expected_attachment_id=att_id,
+                now=ts,
+            )
+            eff_key = persisted.pending_closeout_delivery_key or closeout_key
+            eff_text = persisted.pending_closeout_delivery_prompt or closeout_text
+            effective_sid = self._ensure_live_transport_for_delivery(
+                bridge_session_id, status.state
+            )
+            returned_sid = self._submit_idempotent_prompt(
+                effective_sid,
+                eff_text,
+                delivery_key=eff_key,
+                caller_id=eff_key,
+            )
+            sup._store.complete_pending_closeout_delivery(
+                task.id,
+                sup._supervisor_id,
+                expected_attempt=task.attempt,
+                expected_delivery_key=eff_key,
+                expected_attachment_id=att_id,
+                next_bridge_session_id=returned_sid or effective_sid,
+                now=ts,
+            )
+            sup._steer_failures.pop(eff_key, None)
+            sup._steer_next_retry.pop(eff_key, None)
+            report.delivered_steers.append(task.id)
+            return True
+        except BridgeSessionNotFoundError:
+            sup._steer_failures.pop(eff_key, None)
+            sup._steer_next_retry.pop(eff_key, None)
+            if task.status is TaskStatusV2.SUBMITTED and task.require_verification:
+                sup._store.reconcile_lost_submitted_closeout(
+                    task.id,
+                    supervisor_id=sup._supervisor_id,
+                    expected_attachment_id=att_id,
+                    expected_bridge_session_id=bridge_session_id,
+                    now=ts,
+                )
+            return False
+        except BridgeDeliveryTerminalError as exc:
+            sup._steer_failures.pop(eff_key, None)
+            sup._steer_next_retry.pop(eff_key, None)
+            log.warning("Terminal undelivered closeout for %s: %s", task.id, exc)
+            report.errors.append(f"closeout_terminal:{task.id}:{exc}")
+            if task.status is TaskStatusV2.SUBMITTED and task.require_verification:
+                sup._store.reconcile_lost_submitted_closeout(
+                    task.id,
+                    supervisor_id=sup._supervisor_id,
+                    expected_attachment_id=att_id,
+                    expected_bridge_session_id=bridge_session_id,
+                    reason="closeout_delivery_terminal",
+                    now=ts,
+                )
+            else:
+                sup._store.reclaim_timed_out_round(
+                    task.id,
+                    supervisor_id=sup._supervisor_id,
+                    expected_attachment_id=att_id,
+                    expected_bridge_session_id=bridge_session_id,
+                    expected_attempt=task.attempt,
+                    expected_owner=task.owner,
+                    reason="closeout_delivery_terminal",
+                    max_attempts=sup._max_attempts,
+                    now=ts,
+                )
+            return False
+        except LeaseOwnershipError:
+            return False
+        except Exception as exc:
+            fails = sup._steer_failures.get(eff_key, 0) + 1
+            sup._steer_failures[eff_key] = fails
+            backoff = min(300.0, sup._steer_retry_base_seconds * (2 ** min(fails - 1, 5)))
+            sup._steer_next_retry[eff_key] = ts + backoff
+            log.warning(
+                "Closeout-only delivery failed for %s (attempt %d, backoff %.1fs): %s",
+                task.id,
+                fails,
+                backoff,
+                exc,
+            )
+            report.errors.append(f"closeout:{task.id}:{exc}")
+            return False
