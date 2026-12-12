@@ -7,6 +7,7 @@ import time
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, cast
 
+from .admission import row_machine_matches
 from .models import build_label_filter_sql
 
 if TYPE_CHECKING:
@@ -78,6 +79,7 @@ class _StoreCleanupsMixin:
         *,
         repo: str | None = None,
         target: str | None = None,
+        machine: str | None = None,
         labels: Sequence[str] | None = None,
     ) -> list[tuple[str, str, str | None]]:
         store = cast("TaskStoreV2", self)
@@ -86,7 +88,8 @@ class _StoreCleanupsMixin:
         )
         with store._lock:
             rows = store._conn.execute(
-                "SELECT wc.worktree_id, wc.task_id, COALESCE(wc.repo, t.repo) AS eff_repo "
+                "SELECT wc.worktree_id, wc.task_id, COALESCE(wc.repo, t.repo) AS eff_repo, "
+                "t.target_machine AS target_machine "
                 "FROM v2_workspace_cleanups wc "
                 "LEFT JOIN tasks t ON t.id = wc.task_id "
                 "WHERE (? IS NULL OR COALESCE(wc.repo, t.repo) = ?) "
@@ -107,6 +110,7 @@ class _StoreCleanupsMixin:
                     str(r["eff_repo"]) if r["eff_repo"] is not None else None,
                 )
                 for r in rows
+                if machine is None or row_machine_matches(r["target_machine"], machine)
             ]
 
     def list_workspace_key_cleanups_with_repo(
@@ -114,6 +118,7 @@ class _StoreCleanupsMixin:
         *,
         repo: str | None = None,
         target: str | None = None,
+        machine: str | None = None,
         labels: Sequence[str] | None = None,
     ) -> list[tuple[str, str, str | None]]:
         store = cast("TaskStoreV2", self)
@@ -122,7 +127,8 @@ class _StoreCleanupsMixin:
         )
         with store._lock:
             rows = store._conn.execute(
-                "SELECT wc.dedup_key, wc.task_id, COALESCE(wc.repo, t.repo) AS eff_repo "
+                "SELECT wc.dedup_key, wc.task_id, COALESCE(wc.repo, t.repo) AS eff_repo, "
+                "t.target_machine AS target_machine "
                 "FROM v2_workspace_key_cleanups wc "
                 "LEFT JOIN tasks t ON t.id = wc.task_id "
                 "WHERE (? IS NULL OR COALESCE(wc.repo, t.repo) = ?) "
@@ -143,6 +149,7 @@ class _StoreCleanupsMixin:
                     str(r["eff_repo"]) if r["eff_repo"] is not None else None,
                 )
                 for r in rows
+                if machine is None or row_machine_matches(r["target_machine"], machine)
             ]
 
     def list_workspace_cleanups(
@@ -199,6 +206,7 @@ class _StoreCleanupsMixin:
         *,
         repo: str | None = None,
         target: str | None = None,
+        machine: str | None = None,
         labels: Sequence[str] | None = None,
     ) -> list[tuple[str, str, str | None]]:
         store = cast("TaskStoreV2", self)
@@ -207,7 +215,8 @@ class _StoreCleanupsMixin:
         )
         with store._lock:
             rows = store._conn.execute(
-                "SELECT sc.dedup_key, sc.task_id, sc.bridge_session_id "
+                "SELECT sc.dedup_key, sc.task_id, sc.bridge_session_id, "
+                "t.target_machine AS target_machine "
                 "FROM v2_session_cleanups sc "
                 "LEFT JOIN tasks t ON t.id = sc.task_id "
                 "WHERE (? IS NULL OR COALESCE(sc.repo, t.repo) = ?) "
@@ -224,6 +233,7 @@ class _StoreCleanupsMixin:
                     str(r["bridge_session_id"]) if r["bridge_session_id"] is not None else None,
                 )
                 for r in rows
+                if machine is None or row_machine_matches(r["target_machine"], machine)
             ]
 
     def complete_session_cleanup(self, dedup_key: str) -> bool:

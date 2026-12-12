@@ -1929,3 +1929,120 @@ def test_round10_governed_fallback_mixed_governance_target_machine_idem_and_excl
     assert rep.paused is True
     assert rep.resumed_tasks == []
     assert rep.dispatched == []
+
+
+def test_round11_v2_excludes_legacy_exclusive_holders_and_scopes_cleanups_by_machine(
+    tmp_path: Path,
+) -> None:
+    """Covers both Round 10 review findings end-to-end."""
+    repo = "forge.example/org/app"
+
+    # --- Finding [1]: V2 claim_next() skips task when an older queued task holds a legacy reservation for same exclusive_key ---
+    db1 = tmp_path / "r11-excl.db"
+    q1 = TaskQueue(db1)
+    s1 = TaskStoreV2(db1)
+    b1 = _FakeBridge()
+    w1 = _FakeWorkspaces()
+    t_leg = q1.create(
+        "Legacy holder",
+        repo=repo,
+        prompt="legacy",
+        labels=["legacy-lane"],
+        exclusive_key="shared-pr:77",
+        now=10.0,
+    )
+    t_v2 = q1.create(
+        "V2 contender",
+        repo=repo,
+        prompt="v2",
+        labels=["pr-review"],
+        exclusive_key="shared-pr:77",
+        now=11.0,
+    )
+    assert isinstance(t_leg, Task) and isinstance(t_v2, Task)
+    res, _ = q1.reserve_spawn(t_leg.id, reserved_by="legacy-sup", now=12.0)
+    sup1 = SupervisorV2(
+        store=s1,
+        bridge=b1,
+        workspaces=w1,
+        supervisor_id="lane:r11-excl",
+        repo=repo,
+        target="pr-reviewer",
+        machine="host-a",
+        labels=["pr-review"],
+        max_concurrent=2,
+    )
+    assert sup1.run_cycle(now=14.0).dispatched == []
+    # Once legacy reservation releases, V2 contender claims cleanly!
+    q1.settle_spawn(res.key, detail="done", now=16.0)
+    assert sup1.run_cycle(now=18.0).dispatched == [t_v2.id]
+    s1.close()
+
+    # --- Finding [2]: Deferred session & workspace cleanups respect machine scope ---
+    db2 = tmp_path / "r11-machine-cleanup.db"
+    q2 = TaskQueue(db2)
+    s2 = TaskStoreV2(db2)
+    t_host_b = q2.create(
+        "Host-B task",
+        repo=repo,
+        prompt="on b",
+        labels=["pr-review"],
+        target_machine="host-b",
+        now=10.0,
+    )
+    assert isinstance(t_host_b, Task)
+    s2.enqueue_session_cleanup(
+        "conclude-stop:host-b:sess-b",
+        task_id=t_host_b.id,
+        bridge_session_id="sess-b",
+        repo=repo,
+        target="pr-reviewer",
+        now=12.0,
+    )
+    s2.enqueue_workspace_cleanup(
+        "wt-host-b",
+        task_id=t_host_b.id,
+        repo=repo,
+        target="pr-reviewer",
+        now=12.0,
+    )
+    b_a = _FakeBridge()
+    w_a = _FakeWorkspaces()
+    sup_a = SupervisorV2(
+        store=s2,
+        bridge=b_a,
+        workspaces=w_a,
+        supervisor_id="lane:host-a",
+        repo=repo,
+        target="pr-reviewer",
+        machine="host-a",
+        labels=["pr-review"],
+        max_concurrent=2,
+    )
+    # host-a supervisor MUST NOT touch host-b's deferred session or workspace cleanups!
+    sup_a.run_cycle(now=15.0)
+    assert b_a.stop_calls == []
+    assert w_a.released == []
+    assert len(s2.list_session_cleanups(repo=repo, target="pr-reviewer")) == 1
+    assert len(s2.list_workspace_cleanups(repo=repo, target="pr-reviewer")) == 1
+
+    # host-b supervisor drains them cleanly!
+    b_b = _FakeBridge()
+    w_b = _FakeWorkspaces()
+    sup_b = SupervisorV2(
+        store=s2,
+        bridge=b_b,
+        workspaces=w_b,
+        supervisor_id="lane:host-b",
+        repo=repo,
+        target="pr-reviewer",
+        machine="host-b",
+        labels=["pr-review"],
+        max_concurrent=2,
+    )
+    sup_b.run_cycle(now=20.0)
+    assert "sess-b" in b_b.stop_calls
+    assert "wt-host-b" in w_b.released
+    assert s2.list_session_cleanups(repo=repo, target="pr-reviewer") == []
+    assert s2.list_workspace_cleanups(repo=repo, target="pr-reviewer") == []
+    s2.close()

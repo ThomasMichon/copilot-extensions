@@ -50,6 +50,19 @@ def no_active_legacy_reservation_sql(conn: sqlite3.Connection, table_alias: str 
     )
 
 
+def or_active_legacy_reservation_sql(conn: sqlite3.Connection, table_alias: str = "other") -> str:
+    """Return a SQL OR-clause matching rows with active legacy ``spawn_reservations``."""
+    if not has_table(conn, "spawn_reservations"):
+        return ""
+    return (
+        " OR EXISTS ("
+        "  SELECT 1 FROM spawn_reservations sr "
+        f"  WHERE sr.task_id = {table_alias}.id "
+        f"    AND sr.state IN {ACTIVE_LEGACY_RESERVATION_STATES_SQL}"
+        ")"
+    )
+
+
 def no_governed_relationship_sql(conn: sqlite3.Connection, table_alias: str = "tasks") -> str:
     """Return a SQL AND-clause excluding tasks guarded by ``task_relationship_execution_guard_v6``."""
     parts: list[str] = []

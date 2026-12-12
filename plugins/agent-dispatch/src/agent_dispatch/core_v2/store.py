@@ -29,6 +29,7 @@ from .admission import (
     no_active_legacy_reservation_sql,
     no_governed_relationship_sql,
     normalized_machine_pin,
+    or_active_legacy_reservation_sql,
     row_machine_matches,
     task_row_claim_rejected,
 )
@@ -680,6 +681,7 @@ class TaskStoreV2(
                     "        SELECT 1 FROM v2_session_cleanups sc "
                     "        WHERE sc.task_id = other.id AND sc.blocks_claim = 1"
                     "      )"
+                    f"{or_active_legacy_reservation_sql(self._conn, 'other')}"
                     "    )"
                     ")) "
                     f"{pending_clause}"
