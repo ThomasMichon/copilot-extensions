@@ -3682,10 +3682,13 @@ Persisted owner launch outcomes are independent of Manager process lifetime;
 `frozen` in the Manager database is historical candidate state, not evidence
 that no native invocation has occurred.
 
-Native Linux and WSL have evidence-epoch readers; WSL includes its init-process
-incarnation because a distro can restart without restarting the shared kernel.
-Native Windows, macOS and container epochs are explicitly unqualified, not
-silently treated as Linux. Qualified native shutdown notification, automatic admission,
+Native Linux, WSL, and Windows have evidence-epoch readers: WSL includes its
+init-process incarnation because a distro can restart without restarting the
+shared kernel, and Windows uses its canonical 64-bit HKLM `MachineGuid` plus
+`BootId` (with signed-bias-compensated boot-time fallback) while failing closed
+inside Windows containers. Native macOS and container epochs remain explicitly
+unqualified, not silently treated as Linux. Qualified native shutdown
+notification, automatic admission,
 qualified exact-conversation Resume and acknowledged restart-seed delivery remain tracked
 under [#4564](https://github.com/ThomasMichon/copilot-extensions/issues/4564).
 An evidence report is not completed restoration or installed-release proof.

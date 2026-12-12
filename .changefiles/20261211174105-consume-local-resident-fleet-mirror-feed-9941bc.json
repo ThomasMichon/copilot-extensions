@@ -1,0 +1,9 @@
+{
+  "comment": "Consume local resident fleet-mirror-feed in Picker LiveLoader for subscribed remote peers and update Windows native HostEpoch documentation.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "minor"
+    }
+  ]
+}
