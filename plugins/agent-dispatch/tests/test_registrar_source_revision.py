@@ -27,8 +27,7 @@ def source(tmp_path, monkeypatch):
     document.write_text(text, encoding="utf-8")
     relative = document.relative_to(root).as_posix()
     replies = {
-        ("rev-parse", "--show-toplevel"): str(root) + "\n",
-        ("rev-parse", "--verify", "HEAD"): REVISION + "\n",
+        ("rev-parse", "--show-toplevel", "--verify", "HEAD"): f"{root}\n{REVISION}\n",
         ("status",): "",
         ("ls-tree",): f"100644 blob {BLOB}\t{relative}\0",
         ("cat-file", "blob", BLOB): text,
@@ -98,10 +97,10 @@ def test_failed_proof_preserves_finite_discovery_but_never_orders_it(source, fai
         # Status sees a restored clean file, but the parser consumed different bytes.
         document.write_text('{"name": "edited"}', encoding="utf-8")
     elif failure == "head-changed":
-        heads = iter([REVISION + "\n", "c" * 40 + "\n"])
-        replies[("rev-parse", "--verify", "HEAD")] = lambda: next(heads)
+        heads = iter([f"{root}\n{REVISION}\n", f"{root}\n{'c' * 40}\n"])
+        replies[("rev-parse", "--show-toplevel", "--verify", "HEAD")] = lambda: next(heads)
     elif failure == "foreign-root":
-        replies[("rev-parse", "--show-toplevel")] = str(root.parent) + "\n"
+        replies[("rev-parse", "--show-toplevel", "--verify", "HEAD")] = f"{root.parent}\n{REVISION}\n"
     else:
         replies[("ls-tree",)] = replies[("ls-tree",)].replace("100644", "120000")
     result, observation = _observe(root)
@@ -111,8 +110,8 @@ def test_failed_proof_preserves_finite_discovery_but_never_orders_it(source, fai
 
 def test_head_change_during_blob_comparison_is_refused(source):
     root, _, _, replies, _ = source
-    heads = iter([REVISION + "\n", REVISION + "\n", "c" * 40 + "\n"])
-    replies[("rev-parse", "--verify", "HEAD")] = lambda: next(heads)
+    heads = iter([f"{root}\n{REVISION}\n", f"{root}\n{REVISION}\n", f"{root}\n{'c' * 40}\n"])
+    replies[("rev-parse", "--show-toplevel", "--verify", "HEAD")] = lambda: next(heads)
     assert _observe(root)[1].revision_state == "unavailable"
 
 
@@ -149,7 +148,7 @@ def test_external_overlay_is_not_covered_by_repository_revision(source, tmp_path
 
 def test_non_git_source_is_unordered_but_probe_failure_is_not(source):
     root, _, _, replies, _ = source
-    replies[("rev-parse", "--verify", "HEAD")] = OSError("git unavailable")
+    replies[("rev-parse", "--show-toplevel", "--verify", "HEAD")] = OSError("git unavailable")
     assert _observe(root)[1].revision_state == "unavailable"
     (root / ".git").rmdir()
     assert _observe(root)[1].revision_state == "unordered"

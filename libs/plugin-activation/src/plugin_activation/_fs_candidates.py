@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import collections
 import os
 import stat
+import threading
+import time
 from pathlib import Path
 
 from dropin_registry import ScanAuthority
@@ -12,6 +15,18 @@ from plugin_resolve import PLUGIN_MANIFEST_RELS
 from ._config_io import _load_json_object
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_MANIFEST_CACHE_MAX = 256
+_MANIFEST_SETTLE_NS = 1_000_000_000
+_manifest_cache_lock = threading.Lock()
+_manifest_cache: collections.OrderedDict[
+    str, tuple[tuple[int, int, int, int, int], str]
+] = collections.OrderedDict()
+
+
+def _manifest_stat_key(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    if os.name == "nt":
+        return (0, 0, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+    return (info.st_ino, info.st_dev, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
 
 
 def _is_reparse(info: os.stat_result) -> bool:
@@ -53,13 +68,38 @@ def _manifest_name(root: Path) -> tuple[str | None, str | None, bool]:
             or _is_reparse(info)
         ):
             return None, "plugin manifest must be a regular non-reparse file", False
+        cache_key = str(path)
+        stat_key = _manifest_stat_key(info)
+        settled = (time.time_ns() - info.st_mtime_ns) >= _MANIFEST_SETTLE_NS
+        if settled:
+            with _manifest_cache_lock:
+                cached = _manifest_cache.get(cache_key)
+                if cached is not None and cached[0] == stat_key:
+                    _manifest_cache.move_to_end(cache_key)
+                    return cached[1], None, False
         authority, data, findings = _load_json_object(path)
         if authority is ScanAuthority.INDETERMINATE:
+            with _manifest_cache_lock:
+                _manifest_cache.pop(cache_key, None)
             indeterminate = findings[0].reason == "entry-indeterminate"
             return None, findings[0].detail or findings[0].reason, indeterminate
         name = data.get("name")
         if isinstance(name, str) and name.strip():
-            return name.strip(), None, False
+            stripped = name.strip()
+            if settled:
+                try:
+                    info_after = path.lstat()
+                except OSError:
+                    info_after = None
+                if info_after is not None and _manifest_stat_key(info_after) == stat_key:
+                    with _manifest_cache_lock:
+                        _manifest_cache[cache_key] = (stat_key, stripped)
+                        _manifest_cache.move_to_end(cache_key)
+                        while len(_manifest_cache) > _MANIFEST_CACHE_MAX:
+                            _manifest_cache.popitem(last=False)
+            return stripped, None, False
+        with _manifest_cache_lock:
+            _manifest_cache.pop(cache_key, None)
         return None, "plugin manifest requires a non-empty name", False
     return None, "plugin manifest is missing", False
 

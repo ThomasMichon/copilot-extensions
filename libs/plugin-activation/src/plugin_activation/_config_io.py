@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import collections
+import copy
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
+import threading
+import time
 from typing import Any
 
 import yaml
@@ -12,6 +17,20 @@ from plugin_resolve import RepoPluginSettings, split_source
 
 from ._findings import _combine_authority, _finding
 from .state import PluginStateError, read_json_object
+
+_FastSafeLoader: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_CACHE_MAX = 64
+_YAML_SETTLE_NS = 1_000_000_000
+_yaml_cache_lock = threading.Lock()
+_yaml_cache: collections.OrderedDict[
+    str, tuple[tuple[int, int, int, int, int], dict[object, Any]]
+] = collections.OrderedDict()
+
+
+def _yaml_stat_key(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    if os.name == "nt":
+        return (0, 0, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    return (st.st_ino, st.st_dev, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
 
 
 @dataclass
@@ -158,11 +177,46 @@ def _user_settings(
 
 
 def _load_yaml_object(path: Path) -> tuple[ScanAuthority, dict[object, Any], list[Finding]]:
+    cache_key = str(path)
+    st: os.stat_result | None = None
     try:
-        text = path.read_text(encoding="utf-8")
+        st = path.stat()
     except FileNotFoundError:
+        with _yaml_cache_lock:
+            _yaml_cache.pop(cache_key, None)
+        return ScanAuthority.ABSENT, {}, []
+    except OSError as exc:
+        return (
+            ScanAuthority.INDETERMINATE,
+            {},
+            [
+                _finding(
+                    path,
+                    "registry-indeterminate",
+                    status="indeterminate",
+                    detail=str(exc),
+                )
+            ],
+        )
+    stat_key = _yaml_stat_key(st)
+    now_ns = time.time_ns()
+    if now_ns - st.st_mtime_ns >= _YAML_SETTLE_NS:
+        with _yaml_cache_lock:
+            cached = _yaml_cache.get(cache_key)
+            if cached is not None and cached[0] == stat_key:
+                _yaml_cache.move_to_end(cache_key)
+                return ScanAuthority.COMPLETE, copy.deepcopy(cached[1]), []
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            st_read = os.fstat(handle.fileno())
+            text = handle.read()
+    except FileNotFoundError:
+        with _yaml_cache_lock:
+            _yaml_cache.pop(cache_key, None)
         return ScanAuthority.ABSENT, {}, []
     except (OSError, UnicodeDecodeError) as exc:
+        with _yaml_cache_lock:
+            _yaml_cache.pop(cache_key, None)
         return (
             ScanAuthority.INDETERMINATE,
             {},
@@ -176,8 +230,10 @@ def _load_yaml_object(path: Path) -> tuple[ScanAuthority, dict[object, Any], lis
             ],
         )
     try:
-        data = yaml.safe_load(text)
+        data = yaml.load(text, Loader=_FastSafeLoader)
     except yaml.YAMLError as exc:
+        with _yaml_cache_lock:
+            _yaml_cache.pop(cache_key, None)
         return (
             ScanAuthority.INDETERMINATE,
             {},
@@ -191,6 +247,8 @@ def _load_yaml_object(path: Path) -> tuple[ScanAuthority, dict[object, Any], lis
             ],
         )
     if not isinstance(data, dict):
+        with _yaml_cache_lock:
+            _yaml_cache.pop(cache_key, None)
         return (
             ScanAuthority.INDETERMINATE,
             {},
@@ -203,4 +261,11 @@ def _load_yaml_object(path: Path) -> tuple[ScanAuthority, dict[object, Any], lis
                 )
             ],
         )
+    read_key = _yaml_stat_key(st_read)
+    if read_key == stat_key and (time.time_ns() - st_read.st_mtime_ns) >= _YAML_SETTLE_NS:
+        with _yaml_cache_lock:
+            _yaml_cache[cache_key] = (read_key, copy.deepcopy(data))
+            _yaml_cache.move_to_end(cache_key)
+            while len(_yaml_cache) > _YAML_CACHE_MAX:
+                _yaml_cache.popitem(last=False)
     return ScanAuthority.COMPLETE, data, []
