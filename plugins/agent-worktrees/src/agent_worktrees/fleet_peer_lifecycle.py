@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -104,7 +105,7 @@ class FleetPeerController:
             join_timeout_s=join_timeout_s,
         )
         self._state_lock = threading.Lock()
-        self._reconcile_lock = threading.RLock()
+        self._reconcile_lock = threading.Lock()
         self._active = False
         self._generation = 0
         self._desired: list[PeerSpec] = []
@@ -210,8 +211,17 @@ class FleetPeerController:
         self._manager.request_stop()
 
     def wait_stopped(self, *, timeout: float = 5.0) -> bool:
-        """Join stopped peer workers and settle their mirror connection states."""
-        return self._manager.wait_stopped(timeout=timeout)
+        """Wait for any in-flight startup/reconciliation, then join stopped peer workers."""
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        acquired = self._reconcile_lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+        if not acquired:
+            return False
+        try:
+            self._manager.request_stop()
+            remaining = max(0.05, deadline - time.monotonic())
+            return self._manager.wait_stopped(timeout=remaining)
+        finally:
+            self._reconcile_lock.release()
 
     def stop(self, *, timeout: float = 5.0) -> None:
         """Stop all active peer subscribers cleanly on monitor shutdown or demotion."""

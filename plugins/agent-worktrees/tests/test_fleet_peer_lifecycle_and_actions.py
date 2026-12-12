@@ -519,3 +519,37 @@ def test_request_stop_does_not_block_on_concurrent_reconcile(tmp_path: Path) -> 
     reconcile_thread.join(timeout=3.0)
     assert runtime.wait_closed(timeout=3.0) is True
 
+
+def test_wait_stopped_does_not_report_true_while_start_if_generation_is_in_flight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = _FakeStreamAdapter({"node-b:linux": []})
+    runtime = FleetMirrorRuntime(tmp_path / "fleet-start-boundary.sqlite3", peer_adapter=adapter)
+    peer = PeerSpec(origin_env_id="node-b:linux", project="demo", ssh_alias="node-b")
+    runtime.peer_controller.reconcile_peers([peer])
+
+    entered_start = threading.Event()
+    release_start = threading.Event()
+    real_start = runtime.peer_controller._manager.start
+
+    def _paused_start(peers: Any = None) -> None:
+        entered_start.set()
+        release_start.wait(timeout=3.0)
+        real_start(peers)
+
+    monkeypatch.setattr(runtime.peer_controller._manager, "start", _paused_start)
+    assert runtime.activate(generation="host-gen-pause") is True
+    assert entered_start.wait(timeout=2.0)
+
+    # close() is non-blocking, but wait_closed() must NOT report True while start_if_generation is paused.
+    t0 = time.monotonic()
+    runtime.close("shutdown")
+    assert time.monotonic() - t0 < 0.25
+    assert runtime.wait_closed(timeout=0.08) is False
+
+    # Releasing start_if_generation allows settlement to complete with zero active workers remaining.
+    release_start.set()
+    assert runtime.wait_closed(timeout=3.0) is True
+    assert all(p["state"] == "stopped" for p in runtime.peer_controller.status()["peers"])
+
+
