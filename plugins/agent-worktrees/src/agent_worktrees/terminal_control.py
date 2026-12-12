@@ -63,9 +63,10 @@ _OPEN_FIELDS = frozenset({
     "operation_key",
     "timeout_s",
 })
-_OPEN_RECEIPT_TTL_S = 300.0
-_MAX_OPEN_RECEIPTS = 256
+_RECEIPT_TTL_S = 300.0
+_MAX_RECEIPTS = 256
 _TARGET_FIELDS = frozenset({"contract_version", "op", "pane_id", "worktree_id"})
+_CLOSE_FIELDS = frozenset({"contract_version", "op", "pane_id", "worktree_id", "operation_key"})
 _SET_TITLE_FIELDS = frozenset({"contract_version", "op", "pane_id", "worktree_id", "title"})
 
 
@@ -153,7 +154,7 @@ def _validate_timeout_s(value: Any) -> float:
     return out
 
 
-class _InflightOpen:
+class _InflightOp:
     def __init__(self) -> None:
         self.done = threading.Event()
         self.result: dict[str, Any] | None = None
@@ -176,11 +177,11 @@ class TerminalControlRuntime:
         self._closed: str | None = "unready"
         self._state_store = TerminalControlStateStore(
             state_path,
-            receipt_ttl_s=_OPEN_RECEIPT_TTL_S,
-            max_receipts=_MAX_OPEN_RECEIPTS,
+            receipt_ttl_s=_RECEIPT_TTL_S,
+            max_receipts=_MAX_RECEIPTS,
         )
-        self._open_receipts: dict[str, dict[str, Any]] = {}
-        self._open_inflight: dict[str, _InflightOpen] = {}
+        self._receipts: dict[str, dict[str, Any]] = {}
+        self._inflight: dict[str, _InflightOp] = {}
 
     def set_backend(self, backend: TerminalBackend) -> None:
         with self._lock:
@@ -211,57 +212,57 @@ class TerminalControlRuntime:
     def _prune_memory_receipts_locked(self, now_wall: float) -> None:
         # Only expire/evict resolved receipts; never drop pending/unknown rows.
         expired = [
-            key for key, entry in self._open_receipts.items()
+            key for key, entry in self._receipts.items()
             if entry.get("status") == "resolved"
-            and now_wall - float(entry.get("ts") or 0.0) > _OPEN_RECEIPT_TTL_S
+            and now_wall - float(entry.get("ts") or 0.0) > _RECEIPT_TTL_S
         ]
         for key in expired:
-            self._open_receipts.pop(key, None)
-        resolved_keys = [k for k, v in self._open_receipts.items() if v.get("status") == "resolved"]
-        while len(resolved_keys) > _MAX_OPEN_RECEIPTS:
+            self._receipts.pop(key, None)
+        resolved_keys = [k for k, v in self._receipts.items() if v.get("status") == "resolved"]
+        while len(resolved_keys) > _MAX_RECEIPTS:
             oldest = resolved_keys.pop(0)
-            self._open_receipts.pop(oldest, None)
+            self._receipts.pop(oldest, None)
 
-    def _claim_open_key(self, operation_key: str) -> tuple[bool, dict[str, Any] | None]:
+    def _claim_key(self, scoped_key: str) -> tuple[bool, dict[str, Any] | None]:
         if self._state_store.path is not None:
             try:
-                return self._state_store.claim_open(operation_key)
+                return self._state_store.claim_key(scoped_key)
             except ReceiptStoreUnavailable as exc:
                 raise TerminalControlError(str(exc), code="unavailable") from exc
         with self._lock:
             now = time.time()
             self._prune_memory_receipts_locked(now)
-            existing = self._open_receipts.get(operation_key)
+            existing = self._receipts.get(scoped_key)
             if existing is not None:
                 return False, dict(existing)
-            self._open_receipts[operation_key] = {"ts": now, "status": "pending"}
+            self._receipts[scoped_key] = {"ts": now, "status": "pending"}
             return True, None
 
-    def _release_unattempted_key(self, operation_key: str) -> None:
+    def _release_unattempted_key(self, scoped_key: str) -> None:
         if self._state_store.path is not None:
-            self._state_store.release_unattempted(operation_key)
+            self._state_store.release_unattempted(scoped_key)
             return
         with self._lock:
-            existing = self._open_receipts.get(operation_key)
+            existing = self._receipts.get(scoped_key)
             if existing is not None and existing.get("status") == "pending":
-                self._open_receipts.pop(operation_key, None)
+                self._receipts.pop(scoped_key, None)
 
-    def _finalize_open_key(
+    def _finalize_key(
         self,
-        operation_key: str,
+        scoped_key: str,
         *,
         status: str,
         payload: dict[str, Any],
     ) -> None:
         if self._state_store.path is not None:
             try:
-                self._state_store.finalize_open(operation_key, status=status, payload=payload)
+                self._state_store.finalize_key(scoped_key, status=status, payload=payload)
             except ReceiptStoreUnavailable:
                 pass
             return
         with self._lock:
             now = time.time()
-            self._open_receipts[operation_key] = {"ts": now, "status": status, **payload}
+            self._receipts[scoped_key] = {"ts": now, "status": status, **payload}
             self._prune_memory_receipts_locked(now)
 
     def _resolve_target_pane_id(
@@ -343,17 +344,18 @@ class TerminalControlRuntime:
         total_budget = timeout_s if timeout_s is not None else DEFAULT_COMMAND_TIMEOUT_S
         deadline = time.monotonic() + total_budget
 
-        inflight: _InflightOpen | None = None
+        scoped_key = f"open:{operation_key}" if operation_key is not None else None
+        inflight: _InflightOp | None = None
         claimed_key = False
-        if operation_key is not None:
-            wait_target: _InflightOpen | None = None
+        if scoped_key is not None:
+            wait_target: _InflightOp | None = None
             with self._lock:
-                existing_inflight = self._open_inflight.get(operation_key)
+                existing_inflight = self._inflight.get(scoped_key)
                 if existing_inflight is not None:
                     wait_target = existing_inflight
                 else:
-                    inflight = _InflightOpen()
-                    self._open_inflight[operation_key] = inflight
+                    inflight = _InflightOp()
+                    self._inflight[scoped_key] = inflight
             if wait_target is not None:
                 wait_rem = max(0.05, deadline - time.monotonic())
                 if not wait_target.done.wait(timeout=wait_rem):
@@ -369,8 +371,8 @@ class TerminalControlRuntime:
 
         attempted_spawn = False
         try:
-            if operation_key is not None:
-                won, existing_rec = self._claim_open_key(operation_key)
+            if scoped_key is not None:
+                won, existing_rec = self._claim_key(scoped_key)
                 if not won:
                     if (
                         existing_rec is not None
@@ -424,8 +426,8 @@ class TerminalControlRuntime:
 
             _, gate_err = self._check_admitted()
             if gate_err is not None:
-                if claimed_key and operation_key is not None:
-                    self._release_unattempted_key(operation_key)
+                if claimed_key and scoped_key is not None:
+                    self._release_unattempted_key(scoped_key)
                     claimed_key = False
                 if inflight is not None:
                     inflight.result = gate_err
@@ -433,8 +435,8 @@ class TerminalControlRuntime:
 
             spawn_rem = deadline - time.monotonic()
             if spawn_rem < 0.1:
-                if claimed_key and operation_key is not None:
-                    self._release_unattempted_key(operation_key)
+                if claimed_key and scoped_key is not None:
+                    self._release_unattempted_key(scoped_key)
                     claimed_key = False
                 raise TerminalControlError(
                     "open operation budget exhausted before pane creation",
@@ -459,9 +461,9 @@ class TerminalControlRuntime:
                 **({"worktree_id": worktree_id} if worktree_id is not None else {}),
                 **({"operation_key": operation_key, "replayed": False} if operation_key is not None else {}),
             }
-            if claimed_key and operation_key is not None:
-                self._finalize_open_key(
-                    operation_key,
+            if claimed_key and scoped_key is not None:
+                self._finalize_key(
+                    scoped_key,
                     status="resolved",
                     payload={
                         "result": result,
@@ -477,20 +479,166 @@ class TerminalControlRuntime:
             return result
         except TerminalControlError as exc:
             err = error_envelope(exc.code, str(exc))
-            if claimed_key and operation_key is not None:
+            if claimed_key and scoped_key is not None:
                 if not attempted_spawn or exc.code == "backend-unavailable":
-                    self._release_unattempted_key(operation_key)
+                    self._release_unattempted_key(scoped_key)
                 else:
-                    self._finalize_open_key(operation_key, status="unknown", payload={"error": err["error"]})
+                    self._finalize_key(scoped_key, status="unknown", payload={"error": err["error"]})
                 claimed_key = False
             if inflight is not None:
                 inflight.result = err
             return err
         finally:
-            if inflight is not None and operation_key is not None:
+            if inflight is not None and scoped_key is not None:
                 with self._lock:
-                    if self._open_inflight.get(operation_key) is inflight:
-                        self._open_inflight.pop(operation_key, None)
+                    if self._inflight.get(scoped_key) is inflight:
+                        self._inflight.pop(scoped_key, None)
+                inflight.done.set()
+
+    def _handle_close(self, backend: TerminalBackend, payload: dict[str, Any]) -> dict[str, Any]:
+        if set(payload) - _CLOSE_FIELDS:
+            raise TerminalControlError("unexpected fields for close")
+        raw_pane_id = payload.get("pane_id")
+        raw_worktree_id = payload.get("worktree_id")
+        if (raw_pane_id is not None) == (raw_worktree_id is not None):
+            raise TerminalControlError("specify exactly one of pane_id or worktree_id")
+        req_pane_id = _require_nonneg_int(raw_pane_id, "pane_id") if raw_pane_id is not None else None
+        req_wt = (
+            _validate_single_line_str(raw_worktree_id, "worktree_id", max_len=128)
+            if raw_worktree_id is not None else None
+        )
+        operation_key = (
+            _validate_single_line_str(payload["operation_key"], "operation_key", max_len=128)
+            if payload.get("operation_key") is not None else None
+        )
+        request_target = {"pane_id": req_pane_id, "worktree_id": req_wt}
+        scoped_key = f"close:{operation_key}" if operation_key is not None else None
+
+        inflight: _InflightOp | None = None
+        claimed_key = False
+        if scoped_key is not None:
+            wait_target: _InflightOp | None = None
+            with self._lock:
+                existing_inflight = self._inflight.get(scoped_key)
+                if existing_inflight is not None:
+                    wait_target = existing_inflight
+                else:
+                    inflight = _InflightOp()
+                    self._inflight[scoped_key] = inflight
+            if wait_target is not None:
+                if not wait_target.done.wait(timeout=DEFAULT_COMMAND_TIMEOUT_S):
+                    raise TerminalControlError(
+                        "concurrent close with matching operation_key timed out",
+                        code="timeout",
+                    )
+                if wait_target.ok and wait_target.result is not None:
+                    return {**wait_target.result, "replayed": True}
+                if wait_target.result is not None:
+                    return dict(wait_target.result)
+                raise TerminalControlError("concurrent close failed", code="command-failed")
+
+        attempted_close = False
+        resolved_pane_id: int | None = None
+        resolved_wt: str | None = None
+        try:
+            if scoped_key is not None:
+                won, existing_rec = self._claim_key(scoped_key)
+                if not won:
+                    stored_target = existing_rec.get("request_target") if existing_rec else None
+                    if isinstance(stored_target, dict) and stored_target != request_target:
+                        mismatch = error_envelope(
+                            "invalid-request",
+                            f"operation_key {operation_key!r} is already bound to a different close target",
+                        )
+                        if inflight is not None:
+                            inflight.result = mismatch
+                        return mismatch
+                    if (
+                        existing_rec is not None
+                        and existing_rec.get("status") == "resolved"
+                        and isinstance(existing_rec.get("result"), dict)
+                    ):
+                        replayed = {**existing_rec["result"], "replayed": True}
+                        if inflight is not None:
+                            inflight.result = replayed
+                            inflight.ok = True
+                        return replayed
+                    prior_pid = existing_rec.get("pane_id") if existing_rec else None
+                    pid_note = f" (resolved pane_id={prior_pid})" if type(prior_pid) is int else ""
+                    unk_err = error_envelope(
+                        "outcome-unknown",
+                        f"close operation_key {operation_key!r}{pid_note} is pending or its outcome is unknown; inspect terminal.list before retrying with a new key",
+                    )
+                    if inflight is not None:
+                        inflight.result = unk_err
+                    return unk_err
+                claimed_key = True
+
+            resolved_pane_id, resolved_wt = self._resolve_target_pane_id(
+                backend, pane_id=req_pane_id, worktree_id=req_wt,
+            )
+            _, recheck_err = self._check_admitted()
+            if recheck_err is not None:
+                if claimed_key and scoped_key is not None:
+                    self._release_unattempted_key(scoped_key)
+                    claimed_key = False
+                if inflight is not None:
+                    inflight.result = recheck_err
+                return recheck_err
+
+            attempted_close = True
+            backend.close_pane(resolved_pane_id)
+            result: dict[str, Any] = {
+                "ok": True,
+                "contract_version": CONTRACT_VERSION,
+                "backend": backend.name,
+                "pane_id": resolved_pane_id,
+                "worktree_id": resolved_wt,
+                **({"operation_key": operation_key, "replayed": False} if operation_key is not None else {}),
+            }
+            if claimed_key and scoped_key is not None:
+                self._finalize_key(
+                    scoped_key,
+                    status="resolved",
+                    payload={
+                        "result": result,
+                        "request_target": request_target,
+                        "pane_id": resolved_pane_id,
+                        "worktree_id": resolved_wt,
+                        "incarnation": backend.incarnation(),
+                    },
+                )
+                claimed_key = False
+            if inflight is not None:
+                inflight.result = result
+                inflight.ok = True
+            return result
+        except TerminalControlError as exc:
+            err = error_envelope(exc.code, str(exc))
+            if claimed_key and scoped_key is not None:
+                if not attempted_close or exc.code == "backend-unavailable":
+                    self._release_unattempted_key(scoped_key)
+                else:
+                    self._finalize_key(
+                        scoped_key,
+                        status="unknown",
+                        payload={
+                            "error": err["error"],
+                            "request_target": request_target,
+                            "pane_id": resolved_pane_id,
+                            "worktree_id": resolved_wt,
+                            "incarnation": backend.incarnation(),
+                        },
+                    )
+                claimed_key = False
+            if inflight is not None:
+                inflight.result = err
+            return err
+        finally:
+            if inflight is not None and scoped_key is not None:
+                with self._lock:
+                    if self._inflight.get(scoped_key) is inflight:
+                        self._inflight.pop(scoped_key, None)
                 inflight.done.set()
 
     def handle(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -570,22 +718,7 @@ class TerminalControlRuntime:
                 }
 
             if op == "close":
-                if set(payload) - _TARGET_FIELDS:
-                    raise TerminalControlError("unexpected fields for close")
-                pane_id, resolved_wt = self._resolve_target_pane_id(
-                    backend, pane_id=payload.get("pane_id"), worktree_id=payload.get("worktree_id"),
-                )
-                _, recheck_err = self._check_admitted()
-                if recheck_err is not None:
-                    return recheck_err
-                backend.close_pane(pane_id)
-                return {
-                    "ok": True,
-                    "contract_version": CONTRACT_VERSION,
-                    "backend": backend.name,
-                    "pane_id": pane_id,
-                    "worktree_id": resolved_wt,
-                }
+                return self._handle_close(backend, payload)
 
             if set(payload) - _SET_TITLE_FIELDS:
                 raise TerminalControlError("unexpected fields for set_title")

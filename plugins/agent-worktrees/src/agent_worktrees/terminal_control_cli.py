@@ -61,6 +61,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_close = sub.add_parser("close", help="Close a terminal pane by --pane-id or --worktree-id")
     p_close.add_argument("--pane-id", type=int, default=None, help="Target pane ID")
     p_close.add_argument("--worktree-id", default=None, help="Target unambiguous worktree ID")
+    p_close.add_argument("--operation-key", default=None, help="Idempotency key to prevent duplicate closes on retry")
     p_close.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     p_title = sub.add_parser("set-title", help="Update a tab title by --pane-id or --worktree-id")
@@ -113,6 +114,8 @@ def _build_payload(args: argparse.Namespace) -> dict[str, Any]:
             payload["pane_id"] = args.pane_id
         if args.worktree_id is not None:
             payload["worktree_id"] = args.worktree_id
+        if cmd == "close" and args.operation_key is not None:
+            payload["operation_key"] = args.operation_key
         return payload
     payload = {"op": "set_title", "title": args.title}
     if args.pane_id is not None:
@@ -182,7 +185,7 @@ def run_terminal_control(argv: list[str]) -> int:
 
     payload = _build_payload(args)
     if args.direct:
-        if payload.get("op") == "open" and payload.get("operation_key") is not None:
+        if payload.get("op") in {"open", "close"} and payload.get("operation_key") is not None:
             err = terminal_control.error_envelope(
                 "invalid-request",
                 "--operation-key requires the resident status-monitor and cannot be used with --direct",

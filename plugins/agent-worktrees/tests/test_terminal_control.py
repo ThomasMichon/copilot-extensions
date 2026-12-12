@@ -780,3 +780,194 @@ def test_review_round2_persistence_concurrency_timeout_reconcile_legacy_and_main
     assert captured_calls[-1]["argv"] == ["ssh", "-p", "2222", "host"]
 
 
+def test_review_round3_keyed_close_knowledge_sibling_and_incarnation_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_file = tmp_path / "terminal-control-state.sqlite3"
+    backend = _FakeTerminalBackend(incarnation_id="mux-inc-1")
+    rt1 = terminal_control.TerminalControlRuntime(backend=backend, state_path=state_file)
+    rt1.activate()
+    rt2 = terminal_control.TerminalControlRuntime(backend=backend, state_path=state_file)
+    rt2.activate()
+
+    # 1. Keyed close survives lost-reply retry after replacement pane opens for same worktree_id
+    open1 = rt1.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["echo", "first"],
+        "worktree_id": "calm-otter-1a2b",
+    })
+    assert open1["ok"] is True
+    first_pane = open1["pane_id"]
+
+    closed1 = rt1.handle({
+        "contract_version": 1,
+        "op": "close",
+        "worktree_id": "calm-otter-1a2b",
+        "operation_key": "close-key-1",
+    })
+    assert closed1["ok"] is True
+    assert closed1["pane_id"] == first_pane
+    assert closed1["replayed"] is False
+
+    # Replacement pane opens for the same worktree before the caller retries the lost close reply
+    open2 = rt1.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["echo", "replacement"],
+        "worktree_id": "calm-otter-1a2b",
+    })
+    assert open2["ok"] is True
+    replacement_pane = open2["pane_id"]
+    assert replacement_pane != first_pane
+
+    replayed_close = rt2.handle({
+        "contract_version": 1,
+        "op": "close",
+        "worktree_id": "calm-otter-1a2b",
+        "operation_key": "close-key-1",
+    })
+    assert replayed_close["ok"] is True
+    assert replayed_close["pane_id"] == first_pane
+    assert replayed_close["replayed"] is True
+    assert [p.pane_id for p in backend.list_panes()] == [replacement_pane]
+    assert backend.closed == [first_pane]
+
+    # Reusing the same close operation_key with a different target is rejected
+    wrong_target = rt2.handle({
+        "contract_version": 1,
+        "op": "close",
+        "worktree_id": "other-wt-9999",
+        "operation_key": "close-key-1",
+    })
+    assert wrong_target["ok"] is False
+    assert wrong_target["error"]["code"] == "invalid-request"
+
+    # Timed-out close persists outcome-unknown so retry never kills a replacement pane
+    class _TimeoutCloseBackend(_FakeTerminalBackend):
+        def close_pane(self, pane_id: int) -> None:
+            super().close_pane(pane_id)
+            raise terminal_control.TerminalControlError("close timed out", code="timeout")
+
+    to_backend = _TimeoutCloseBackend()
+    to_rt = terminal_control.TerminalControlRuntime(backend=to_backend, state_path=state_file)
+    to_rt.activate()
+    p_orig = to_rt.handle({"contract_version": 1, "op": "open", "argv": ["echo"], "worktree_id": "to-wt-1111"})["pane_id"]
+    err1 = to_rt.handle({
+        "contract_version": 1, "op": "close", "worktree_id": "to-wt-1111", "operation_key": "close-to-1",
+    })
+    assert err1["ok"] is False
+    assert err1["error"]["code"] == "timeout"
+    p_new = to_rt.handle({"contract_version": 1, "op": "open", "argv": ["echo"], "worktree_id": "to-wt-1111"})["pane_id"]
+    err2 = to_rt.handle({
+        "contract_version": 1, "op": "close", "worktree_id": "to-wt-1111", "operation_key": "close-to-1",
+    })
+    assert err2["ok"] is False
+    assert err2["error"]["code"] == "outcome-unknown"
+    assert [p.pane_id for p in to_backend.list_panes()] == [p_new]
+    assert to_backend.closed == [p_orig]
+
+    # CLI --direct rejects close --operation-key
+    emitted: list[str] = []
+    monkeypatch.setattr(output, "write_real_stdout", emitted.append)
+    rc_direct_close = terminal_control_cli.run_terminal_control([
+        "--direct", "--json", "close", "--worktree-id", "calm-otter-1a2b", "--operation-key", "ck",
+    ])
+    assert rc_direct_close == 2
+    assert json.loads(emitted.pop())["error"]["code"] == "invalid-request"
+
+    # 2. Knowledge-sibling -k suffix is preserved and never collides with parent worktree_id
+    assert terminal_control.infer_worktree_id(
+        tab_title="[WIN] calm-otter-1a2b-k",
+        cwd="/src/.worktrees/kb/calm-otter-1a2b-k",
+    ) == "calm-otter-1a2b-k"
+    assert terminal_control.infer_worktree_id(
+        tab_title="[WIN] calm-otter-1a2b",
+    ) == "calm-otter-1a2b"
+
+    sib_backend = _FakeTerminalBackend()
+    sib_backend.panes = [
+        terminal_control.TerminalPane(
+            pane_id=20, tab_id=20, window_id=0, title="pwsh",
+            tab_title="[WIN] calm-otter-1a2b-k", cwd="/src/.worktrees/kb/calm-otter-1a2b-k",
+            is_active=False, workspace="default",
+            worktree_id=terminal_control.infer_worktree_id(
+                tab_title="[WIN] calm-otter-1a2b-k", cwd="/src/.worktrees/kb/calm-otter-1a2b-k",
+            ),
+            machine="WIN",
+        ),
+    ]
+    sib_rt = terminal_control.TerminalControlRuntime(backend=sib_backend)
+    sib_rt.activate()
+
+    # Closing parent when only -k sibling exists must return not-found and spare sibling
+    parent_missing = sib_rt.handle({"contract_version": 1, "op": "close", "worktree_id": "calm-otter-1a2b"})
+    assert parent_missing["ok"] is False
+    assert parent_missing["error"]["code"] == "not-found"
+    assert sib_backend.closed == []
+
+    # When both parent and -k sibling exist, closing parent targets ONLY parent (no ambiguity)
+    sib_backend.panes.append(
+        terminal_control.TerminalPane(
+            pane_id=21, tab_id=21, window_id=0, title="pwsh",
+            tab_title="[WIN] calm-otter-1a2b", cwd="/src/.worktrees/demo/calm-otter-1a2b",
+            is_active=True, workspace="default",
+            worktree_id=terminal_control.infer_worktree_id(
+                tab_title="[WIN] calm-otter-1a2b", cwd="/src/.worktrees/demo/calm-otter-1a2b",
+            ),
+            machine="WIN",
+        ),
+    )
+    close_parent = sib_rt.handle({"contract_version": 1, "op": "close", "worktree_id": "calm-otter-1a2b"})
+    assert close_parent["ok"] is True
+    assert close_parent["pane_id"] == 21
+    assert [p.pane_id for p in sib_backend.list_panes()] == [20]
+
+    # 3. WezTermCliBackend.incarnation() returns the exact same identity with or without WEZTERM_UNIX_SOCKET
+    wez_dir = tmp_path / "xdg" / "wezterm"
+    wez_dir.mkdir(parents=True)
+    sock_file = wez_dir / "gui-sock-4242"
+    sock_file.write_text("", encoding="utf-8")
+    fake_bin = tmp_path / "wezterm"
+    fake_bin.write_text("stub", encoding="utf-8")
+
+    def _inc_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if argv[1:3] == ["cli", "spawn"]:
+            return subprocess.CompletedProcess(argv, 0, "55\n", "")
+        if "list" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps([{"pane_id": 55, "tab_id": 5, "window_id": 0, "title": "sh", "tab_title": "sh"}]), "",
+            )
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    wez_backend = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=_inc_runner)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "xdg"))
+    monkeypatch.setenv("WEZTERM_UNIX_SOCKET", str(sock_file))
+    inc_from_env = wez_backend.incarnation()
+    assert inc_from_env is not None
+
+    rt_env = terminal_control.TerminalControlRuntime(backend=wez_backend, state_path=state_file)
+    rt_env.activate()
+    opened_env = rt_env.handle({
+        "contract_version": 1, "op": "open", "argv": ["echo", "env"], "operation_key": "inc-parity-1",
+    })
+    assert opened_env["ok"] is True
+    assert opened_env["pane_id"] == 55
+
+    # Replacement monitor starts without WEZTERM_UNIX_SOCKET and discovers socket from XDG_RUNTIME_DIR
+    monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
+    inc_from_dir = wez_backend.incarnation()
+    assert inc_from_dir == inc_from_env
+
+    rt_dir = terminal_control.TerminalControlRuntime(backend=wez_backend, state_path=state_file)
+    rt_dir.activate()
+    replayed_dir = rt_dir.handle({
+        "contract_version": 1, "op": "open", "argv": ["echo", "env"], "operation_key": "inc-parity-1",
+    })
+    assert replayed_dir["ok"] is True
+    assert replayed_dir["pane_id"] == 55
+    assert replayed_dir["replayed"] is True
+
+
+

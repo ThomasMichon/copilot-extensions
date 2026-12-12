@@ -20,7 +20,9 @@ DEFAULT_COMMAND_TIMEOUT_S = 5.0
 ENV_WEZTERM_BIN = "AGENT_WORKTREES_WEZTERM_BIN"
 _MIN_OPTIONAL_STAGE_BUDGET_S = 0.15
 
-_WORKTREE_ID_RE = re.compile(r"\b([a-z][a-z0-9]*-[a-z][a-z0-9]*-[0-9a-f]{4})\b")
+_WORKTREE_ID_RE = re.compile(
+    r"(?<![a-z0-9-])([a-z][a-z0-9]*-[a-z][a-z0-9]*-[0-9a-f]{4}(?:-k)?)(?![a-z0-9-])"
+)
 _MUX_SESSION_RE = re.compile(r"\bwt-([a-z0-9][a-z0-9._-]{2,63})\b")
 _WORKTREES_PATH_RE = re.compile(
     r"(?:^|[\\/])(?:\.worktrees[\\/][^\\/]+[\\/]|[^\\/]+\.worktrees[\\/])"
@@ -237,8 +239,9 @@ class WezTermCliBackend:
         if sock_env:
             sock_path = Path(sock_env)
             try:
+                resolved = str(sock_path.resolve())
                 st = sock_path.stat()
-                return f"wezterm:sock:{sock_env}:{st.st_ino}:{st.st_ctime_ns}"
+                return f"wezterm:sock:{resolved}:{st.st_ino}:{st.st_ctime_ns}"
             except OSError:
                 return None
         candidate_dirs: list[Path] = []
@@ -258,8 +261,9 @@ class WezTermCliBackend:
                 continue
             if len(socks) == 1:
                 try:
+                    resolved = str(socks[0].resolve())
                     st = socks[0].stat()
-                    return f"wezterm:sock:{socks[0].name}:{st.st_ino}:{st.st_ctime_ns}"
+                    return f"wezterm:sock:{resolved}:{st.st_ino}:{st.st_ctime_ns}"
                 except OSError:
                     continue
         return None
