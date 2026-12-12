@@ -1,0 +1,9 @@
+{
+  "comment": "Raise resident worktrees-read and fleet-mirror snapshot frame bounds to 16 MiB while keeping 256 KiB caps on control and non-snapshot frames",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
