@@ -1,0 +1,715 @@
+"""Regression tests covering Round 3 review findings for default-on ``core_v2``."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shlex
+from pathlib import Path
+from typing import Any
+
+from agent_dispatch import early_cli
+from agent_dispatch.core_v2 import (
+    BridgeSessionRef,
+    BridgeSessionStatus,
+    SupervisorV2,
+    TaskStoreV2,
+    can_run_local_headless_lane_v2,
+    run_local_headless_lane_v2,
+)
+from agent_dispatch.core_v2.admission import (
+    make_lane_paused_predicate,
+    make_task_admission_filter,
+)
+from agent_dispatch.queue import TaskQueue
+from agent_dispatch.queue_common import Task
+from agent_dispatch.queue_relevance import RelevanceScope
+
+
+class _FakeBridge:
+    def __init__(self) -> None:
+        self.sessions: dict[str, str] = {}
+        self.ensure_calls: list[tuple[str, str | None, str]] = []
+        self.resume_calls: list[str] = []
+        self.message_calls: list[tuple[str, str, str | None]] = []
+        self.stop_calls: list[str] = []
+        self._seq = 0
+
+    def ensure_session(
+        self,
+        *,
+        dedup_key: str,
+        target: str | None,
+        worktree_id: str | None,
+        prompt: str,
+        task_id: str,
+    ) -> BridgeSessionRef:
+        _ = (target, task_id)
+        self.ensure_calls.append((dedup_key, worktree_id, prompt))
+        self._seq += 1
+        sid = f"v2-r4-{self._seq}"
+        self.sessions[sid] = "running"
+        return BridgeSessionRef(session_id=sid, worktree_id=worktree_id)
+
+    def get_session_status(self, bridge_session_id: str) -> BridgeSessionStatus | None:
+        st = self.sessions.get(bridge_session_id)
+        if st is None:
+            return None
+        return BridgeSessionStatus(
+            session_id=bridge_session_id,
+            state=st,
+            pending_queue_count=0,
+        )
+
+    def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+        _ = dedup_key
+        if bridge_session_id in self.sessions:
+            self.sessions[bridge_session_id] = "stopped"
+
+    def resume_session(
+        self,
+        bridge_session_id: str,
+        *,
+        allow_already_active: bool = False,
+    ) -> BridgeSessionRef:
+        _ = allow_already_active
+        self.resume_calls.append(bridge_session_id)
+        self.sessions[bridge_session_id] = "idle"
+        return BridgeSessionRef(session_id=bridge_session_id)
+
+    def submit_prompt(
+        self,
+        bridge_session_id: str,
+        prompt: str,
+        *,
+        queue: bool = True,
+        caller_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        _ = (queue, caller_id)
+        self.message_calls.append((bridge_session_id, prompt, idempotency_key))
+        self.sessions[bridge_session_id] = "running"
+        return {"session_id": bridge_session_id, "delivery_state": "accepted"}
+
+    def stop_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+        _ = dedup_key
+        self.stop_calls.append(bridge_session_id)
+        self.sessions[bridge_session_id] = "ended"
+
+    def stop_session_by_dedup_key(
+        self,
+        dedup_key: str,
+        *,
+        stop_dedup_key: str,
+        allow_settled_absent: bool = False,
+    ) -> bool:
+        _ = (dedup_key, stop_dedup_key, allow_settled_absent)
+        return True
+
+
+class _FakeWorkspaces:
+    def __init__(self) -> None:
+        self.released: list[str] = []
+        self._seq = 0
+
+    def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
+        _ = (repo, task_id, dedup_key)
+        self._seq += 1
+        return f"wt-r4-{self._seq}"
+
+    def release_workspace(
+        self, worktree_id: str, *, task_id: str, repo: str | None = None
+    ) -> bool:
+        _ = (task_id, repo)
+        self.released.append(worktree_id)
+        return True
+
+    def release_workspace_by_dedup_key(
+        self, dedup_key: str, *, task_id: str, repo: str | None = None
+    ) -> bool:
+        _ = (dedup_key, task_id, repo)
+        return True
+
+
+def test_detached_suspended_v2_task_steer_recovers_via_replacement_launch(
+    tmp_path: Path,
+) -> None:
+    """Finding [1]: detach -> coordinator steer -> queued V2 recovery -> replacement session."""
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    bridge = _FakeBridge()
+    workspaces = _FakeWorkspaces()
+    repo = "forge.example/org/app"
+
+    t = queue.create("PR 1", repo=repo, prompt="review", labels=["pr-review"], now=10.0)
+    assert isinstance(t, Task)
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id="lane:1",
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        auto_suspend_on_idle=True,
+        idle_suspend_grace_seconds=0.0,
+    )
+    assert sup.run_cycle(now=15.0).dispatched == [t.id]
+    first_att = store.active_attachment(t.id)
+    assert first_att is not None
+
+    # Session goes idle -> auto-suspended -> permanently disappears from Bridge (404).
+    bridge.sessions[first_att.bridge_session_id] = "idle"
+    assert sup.run_cycle(now=20.0).auto_suspended == [t.id]
+    del bridge.sessions[first_att.bridge_session_id]
+    sup.run_cycle(now=400.0)
+    assert store.active_attachment(t.id) is None
+    assert queue.get(t.id).owner_session_id is None  # type: ignore[union-attr]
+
+    # Coordinator steer on attachment-less V2 task must wake to QUEUED, NOT owner-less STARTED!
+    steered = queue.submit_steer(
+        t.id,
+        fields={"head_sha": "abc123"},
+        sender="emitter",
+        wake_requested=True,
+        wake_message="New commit pushed.",
+        now=410.0,
+    )
+    assert steered.status == "queued"
+    assert steered.owner is None
+    assert len(store.peek_unconsumed_inbox(t.id)) == 1
+
+    # Supervisor claims and launches a replacement Bridge session!
+    r_replace = sup.run_cycle(now=420.0)
+    assert r_replace.dispatched == [t.id]
+    new_att = store.active_attachment(t.id)
+    assert new_att is not None and new_att.bridge_session_id != first_att.bridge_session_id
+    store.close()
+
+
+def test_submitted_obsolete_closeout_executes_valid_abandon_and_preserves_ordinary_delivery(
+    tmp_path: Path,
+) -> None:
+    """Findings [2] and [7]: submitted closeout command executes cleanly & isolates ordinary delivery."""
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    bridge = _FakeBridge()
+    workspaces = _FakeWorkspaces()
+    repo = "forge.example/org/app"
+    sup_id = "lane:closeout"
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id=sup_id,
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+    )
+
+    t = queue.create(
+        "PR 2",
+        repo=repo,
+        prompt="review pr 2",
+        labels=["pr-review"],
+        source="recipe",
+        origin_ref="review-emitter",
+        require_verification=True,
+        evaluator_ref="eval-1",
+        now=10.0,
+    )
+    assert isinstance(t, Task)
+    assert sup.run_cycle(now=15.0).dispatched == [t.id]
+    att = store.active_attachment(t.id)
+    assert att is not None
+
+    # Simulate an ordinary steer whose pending_delivery_key survived submission!
+    ord_entry = store.post_inbox(t.id, body="ordinary goal steer", kind="steer", sender="op", now=18.0)
+    store.record_pending_delivery(
+        t.id,
+        sup_id,
+        expected_attempt=1,
+        delivery_key="dispatch-steer:ord:1",
+        delivery_prompt="DO NOT REPLAY AS CLOSEOUT",
+        inbox_ids=(ord_entry.id,),
+        now=19.0,
+    )
+
+    queue.complete(t.id, sup_id, result={"verdict": "ok"}, now=20.0)
+    snap = queue.relevance_snapshot(t.id)
+    rel = queue.reconcile_task_relevance(
+        t.id,
+        request_id="rel-obs-sub-2",
+        scope=RelevanceScope(repo=repo, source="recipe", origin_ref="review-emitter"),
+        expected_generation=snap["generation"],
+        expected_revision=snap["revision"],
+        verdict="obsolete",
+        reason="PR merged",
+        observation_ref="pr:2:merged",
+        reporter="review-emitter",
+        now=25.0,
+    )
+    assert rel["decision"] == "closeout_pending"
+
+    r_close = sup.run_cycle(now=30.0)
+    assert r_close.delivered_steers == [t.id]
+    delivered_sid, delivered_text, _ = bridge.message_calls[-1]
+    assert delivered_sid == att.bridge_session_id
+    assert "DO NOT REPLAY AS CLOSEOUT" not in delivered_text
+    assert f"agent-dispatch abandon {t.id} --permit" in delivered_text
+    # Uncertain ordinary pending_delivery_key is preserved untouched!
+    rec = store.get_task(t.id)
+    assert rec is not None and rec.pending_delivery_key == "dispatch-steer:ord:1"
+
+    # Actually parse and execute the generated abandon command against TaskQueue!
+    match = re.search(r"`(agent-dispatch abandon [^`]+)`", delivered_text)
+    assert match is not None
+    argv = shlex.split(match.group(1))
+    assert argv[:3] == ["agent-dispatch", "abandon", t.id]
+    assert "--permit" in argv
+    worker_idx = argv.index("--worker-id")
+    reason_idx = argv.index("--reason")
+    abandoned = queue.abandon(
+        t.id,
+        worker_id=argv[worker_idx + 1],
+        permitted=True,
+        reason=argv[reason_idx + 1],
+        now=35.0,
+    )
+    assert abandoned.status == "abandoned"
+
+    # Next supervisor cycle tears down the Bridge session and releases the workspace!
+    r_clean = sup.run_cycle(now=40.0)
+    assert r_clean.cleaned_attachments == [t.id]
+    assert att.bridge_session_id in bridge.stop_calls
+    assert att.worktree_id is not None and att.worktree_id in workspaces.released
+    store.close()
+
+
+def test_paused_started_closeout_does_not_leak_ordinary_steers_or_persisted_delivery(
+    tmp_path: Path,
+) -> None:
+    """Finding [6]: closeout-only bypass under pause/hold leaves ordinary steers untouched."""
+    db_path = tmp_path / "tasks.db"
+    store = TaskStoreV2(db_path)
+    bridge = _FakeBridge()
+    workspaces = _FakeWorkspaces()
+    repo = "forge.example/org/app"
+    paused_flag = [False]
+    sup_id = "lane:paused-closeout"
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id=sup_id,
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        paused=lambda: paused_flag[0],
+    )
+    created = store.create_task(repo=repo, prompt="work", labels=["pr-review"], now=10.0)
+    tid = created.task.id
+    assert sup.run_cycle(now=15.0).dispatched == [tid]
+
+    # Persist an ordinary steer delivery AND enqueue another ordinary steer + a closeout, then pause!
+    ord1 = store.post_inbox(tid, body="ordinary-1", kind="steer", sender="op", now=20.0)
+    store.record_pending_delivery(
+        tid,
+        sup_id,
+        expected_attempt=1,
+        delivery_key="dispatch-steer:ord-hold:1",
+        delivery_prompt="ORDINARY HELD PAYLOAD",
+        inbox_ids=(ord1.id,),
+        now=21.0,
+    )
+    store.post_inbox(tid, body="ordinary-2", kind="steer", sender="op", now=22.0)
+    store.post_inbox(tid, body="STOP NOW: obsolete", kind="closeout", sender="emitter", now=23.0)
+    # Mark session idle so persisted ordinary delivery must NOT settle while paused.
+    att = store.active_attachment(tid)
+    assert att is not None
+    bridge.sessions[att.bridge_session_id] = "idle"
+    paused_flag[0] = True
+
+    r = sup.run_cycle(now=25.0)
+    assert r.delivered_steers == [tid]
+    assert len(bridge.message_calls) == 1
+    assert "STOP NOW: obsolete" in bridge.message_calls[0][1]
+    assert "ordinary-1" not in bridge.message_calls[0][1]
+    assert "ordinary-2" not in bridge.message_calls[0][1]
+    assert "ORDINARY HELD PAYLOAD" not in bridge.message_calls[0][1]
+    remaining = store.peek_unconsumed_inbox(tid)
+    assert [e.kind for e in remaining] == ["steer", "steer"]
+    after = store.get_task(tid)
+    assert after is not None and after.pending_delivery_key == "dispatch-steer:ord-hold:1"
+    store.close()
+
+
+def test_reclaim_timed_out_round_clears_legacy_custody_and_unblocks_obsolete_abandon(
+    tmp_path: Path,
+) -> None:
+    """Finding [5]: reclaim_timed_out_round clears owner_session_id & lease_expires_at."""
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    bridge = _FakeBridge()
+    workspaces = _FakeWorkspaces()
+    repo = "forge.example/org/app"
+
+    t = queue.create(
+        "PR 5",
+        repo=repo,
+        prompt="review",
+        labels=["pr-review"],
+        source="recipe",
+        origin_ref="review-emitter",
+        now=10.0,
+    )
+    assert isinstance(t, Task)
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id="lane:reclaim",
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        review_timeout_seconds=60.0,
+    )
+    assert sup.run_cycle(now=15.0).dispatched == [t.id]
+    assert queue.get(t.id).owner_session_id is not None  # type: ignore[union-attr]
+
+    # Round times out -> reclaimed cleanly; legacy owner_session_id & lease_expires_at cleared!
+    r_to = sup.run_cycle(now=200.0)
+    assert r_to.timed_out_rounds == [t.id]
+    after = queue.get(t.id)
+    assert after is not None
+    assert after.status == "queued"
+    assert after.owner_session_id is None
+    assert after.lease_expires_at is None
+
+    # Becoming obsolete during retry abandons cleanly instead of stranding in closeout_pending!
+    snap = queue.relevance_snapshot(t.id)
+    rel = queue.reconcile_task_relevance(
+        t.id,
+        request_id="rel-retry-obs-5",
+        scope=RelevanceScope(repo=repo, source="recipe", origin_ref="review-emitter"),
+        expected_generation=snap["generation"],
+        expected_revision=snap["revision"],
+        verdict="obsolete",
+        reason="PR closed",
+        observation_ref="pr:5:closed",
+        reporter="review-emitter",
+        now=205.0,
+    )
+    assert rel["decision"] == "abandoned"
+    assert queue.get(t.id).status == "abandoned"  # type: ignore[union-attr]
+    store.close()
+
+
+def test_rejection_resumes_stopped_retained_submitting_session(tmp_path: Path) -> None:
+    """Finding [8]: rejection against a stopped retained submitting session resumes same conversation."""
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    bridge = _FakeBridge()
+    workspaces = _FakeWorkspaces()
+    repo = "forge.example/org/app"
+    sup_id = "lane:stopped-rej"
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id=sup_id,
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        review_timeout_seconds=1800.0,
+    )
+    t = queue.create(
+        "PR 8",
+        repo=repo,
+        prompt="review pr 8",
+        labels=["pr-review"],
+        require_verification=True,
+        evaluator_ref="eval-1",
+        now=10.0,
+    )
+    assert isinstance(t, Task)
+    assert sup.run_cycle(now=15.0).dispatched == [t.id]
+    att = store.active_attachment(t.id)
+    assert att is not None
+    orig_sid = att.bridge_session_id
+
+    sub = queue.complete(t.id, sup_id, result={"ok": True}, now=20.0)
+    # Retained submitting session becomes stopped while awaiting verification!
+    bridge.sessions[orig_sid] = "stopped"
+    queue.reject_submission(
+        t.id,
+        reason="Need fresh check",
+        expected_generation=sub.generation,
+        expected_owner_session_id=orig_sid,
+        expected_completed_by=sup_id,
+        expected_updated_at=sub.updated_at,
+        now=500.0,
+    )
+
+    r_rec = sup.run_cycle(now=505.0)
+    assert r_rec.requeued_lost_sessions == []
+    assert r_rec.delivered_steers == [t.id]
+    assert orig_sid in bridge.resume_calls
+    assert len(bridge.ensure_calls) == 1  # No replacement session created!
+    assert bridge.message_calls[-1][0] == orig_sid
+    assert "Need fresh check" in bridge.message_calls[-1][1]
+    store.close()
+
+
+def test_authority_managed_scope_retained_legacy_work_and_paged_claim(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Findings [3], [4], [9], and [11]: authority, retained legacy fallback, managed scope, paged claim."""
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+    repo = "forge.example/org/app"
+
+    args = argparse.Namespace(
+        label=["pr-review"],
+        idle_nudge_exempt_label=[],
+        disposable_cli_label=[],
+        supervisor_id="declared:test:reviewers",
+        headless_agent="pr-reviewer",
+        max_concurrent=2,
+        max_attempts=3,
+        once=True,
+        charter=None,
+    )
+
+    # Finding [3]: AGENT_DISPATCH_TASK_AUTHORITY=central disables local V2 runner.
+    assert (
+        can_run_local_headless_lane_v2(
+            args,
+            environ={"AGENT_DISPATCH_TASK_AUTHORITY": "central"},
+            repo=repo,
+            db_path=db_path,
+        )
+        is False
+    )
+    assert (
+        can_run_local_headless_lane_v2(
+            args,
+            environ={"AGENT_DISPATCH_URL": "http://remote.example:9847"},
+            repo=repo,
+            db_path=db_path,
+        )
+        is False
+    )
+    args_local = argparse.Namespace(**{**args.__dict__, "local": True})
+    assert (
+        can_run_local_headless_lane_v2(
+            args_local,
+            environ={"AGENT_DISPATCH_TASK_AUTHORITY": "central"},
+            repo=repo,
+            db_path=db_path,
+        )
+        is True
+    )
+
+    # Finding [4]: retained legacy cold/suspended task keeps default-on lane on legacy,
+    # while an unrelated label lane is unaffected.
+    leg = queue.create("Legacy cold", repo=repo, prompt="leg", labels=["pr-review"], now=10.0)
+    assert isinstance(leg, Task)
+    queue.claim_one("legacy-w", repo=repo, task_id=leg.id, now=12.0)
+    queue.start(leg.id, "legacy-w", owner_session_id="leg-s1", now=13.0)
+    queue.suspend(leg.id, "legacy-w", reason="cold", now=14.0)
+
+    assert (
+        can_run_local_headless_lane_v2(
+            args, environ={}, repo=repo, db_path=db_path, machine="host-a"
+        )
+        is False
+    )
+    other_args = argparse.Namespace(**{**args.__dict__, "label": ["other-lane"]})
+    assert (
+        can_run_local_headless_lane_v2(
+            other_args, environ={}, repo=repo, db_path=db_path, machine="host-a"
+        )
+        is True
+    )
+
+    # Finding [9]: managed local lane honors --instance holds and AGENT_DISPATCH_POOL_ALLOCATION=0,
+    # and stays on legacy when a configured pool cohort is published in DB.
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path / "policy"))
+    clean_db = tmp_path / "managed.db"
+    clean_queue = TaskQueue(clean_db)
+    t_m = clean_queue.create(
+        "Managed task", repo=repo, prompt="m", labels=["pr-review"], target_machine="host-a", now=10.0
+    )
+    assert isinstance(t_m, Task)
+    managed_scope = ("host-a", "linux")
+    inst = ("declared:test:reviewers", "host-a", "linux")
+    assert (
+        can_run_local_headless_lane_v2(
+            args, environ={}, repo=repo, db_path=clean_db, managed_scope=managed_scope
+        )
+        is True
+    )
+
+    assert early_cli.dispatch(["actions", "hold", "--instance", *inst, "--reason", "drain"]) == 0
+    paused_pred = make_lane_paused_predicate(
+        inst[0], override_file=tmp_path / "overrides.json", agents=("acp", "pr-reviewer"), instance=inst
+    )
+    task_pred = make_task_admission_filter(inst[0], agents=("acp", "pr-reviewer"), instance=inst)
+    clean_store = TaskStoreV2(clean_db)
+    t_m_v2 = clean_store.get_task(t_m.id)
+    assert t_m_v2 is not None
+    assert paused_pred() is True
+    assert task_pred(t_m_v2) is False
+
+    assert early_cli.dispatch(["actions", "resume", "--instance", *inst]) == 0
+    assert paused_pred() is False
+    monkeypatch.setenv("AGENT_DISPATCH_POOL_ALLOCATION", "0")
+    assert paused_pred() is True
+    assert task_pred(t_m_v2) is False
+    monkeypatch.delenv("AGENT_DISPATCH_POOL_ALLOCATION", raising=False)
+    clean_store.close()
+
+    # Verify managed_scope flows through run_local_headless_lane_v2 cleanly.
+    from agent_dispatch.core_v2 import lane_runner
+    from agent_dispatch.core_v2.runtime import create_supervisor_v2 as real_create
+
+    bridge = _FakeBridge()
+    workspaces = _FakeWorkspaces()
+
+    def _inject(**kwargs: Any) -> tuple[TaskStoreV2, SupervisorV2]:
+        kwargs["bridge"] = bridge
+        kwargs["workspaces"] = workspaces
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(lane_runner, "create_supervisor_v2", _inject)
+    emitted: list[object] = []
+
+    def _cap(obj: object) -> int:
+        emitted.append(obj)
+        return 0
+
+    assert (
+        run_local_headless_lane_v2(
+            args,
+            repo=repo,
+            emit=_cap,
+            db_path=clean_db,
+            override_file=tmp_path / "overrides.json",
+            managed_scope=managed_scope,
+        )
+        == 0
+    )
+    assert isinstance(emitted[0], dict) and emitted[0]["spawned"] == [t_m.id]
+
+    # Published configured cohort keeps managed lane on legacy allocator path.
+    with clean_queue._connect() as conn:
+        conn.execute("UPDATE pool_catalog_clock SET cohort_revision = 1 WHERE singleton = 1")
+        conn.commit()
+    assert (
+        can_run_local_headless_lane_v2(
+            args, environ={}, repo=repo, db_path=clean_db, managed_scope=managed_scope
+        )
+        is False
+    )
+
+    # Finding [11]: Paged lazy claim skips >16 mismatched-machine tasks and claims the 20th!
+    paged_db = tmp_path / "paged.db"
+    paged_store = TaskStoreV2(paged_db)
+    for idx in range(19):
+        paged_store.create_task(
+            repo=repo,
+            prompt=f"other-{idx}",
+            labels=["pr-review"],
+            target_machine="other-host",
+            now=100.0 + idx,
+        )
+    wanted = paged_store.create_task(
+        repo=repo,
+        prompt="local-20",
+        labels=["pr-review"],
+        target_machine="host-a",
+        now=150.0,
+    ).task
+    got = paged_store.claim_next(
+        "sup-paged", repo=repo, labels=["pr-review"], machine="host-a", now=200.0
+    )
+    assert got is not None and got.id == wanted.id
+    paged_store.close()
+
+
+def test_coordinator_resume_and_cooldown_reconcile_route_through_v2_queued_resume(
+    tmp_path: Path,
+) -> None:
+    """Finding [10]: explicit queue.resume() and cooldown wakes resume V2 sessions with fresh round_started_at."""
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    bridge = _FakeBridge()
+    workspaces = _FakeWorkspaces()
+    repo = "forge.example/org/app"
+    sup_id = "lane:resume"
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id=sup_id,
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        auto_suspend_on_idle=True,
+        idle_suspend_grace_seconds=0.0,
+        review_timeout_seconds=1800.0,
+    )
+
+    # Case A: Auto-suspended V2 task (owner=None) resumed explicitly via queue.resume().
+    t_auto = queue.create("Auto susp", repo=repo, prompt="a", labels=["pr-review"], now=10.0)
+    assert isinstance(t_auto, Task)
+    assert sup.run_cycle(now=15.0).dispatched == [t_auto.id]
+    att_a = store.active_attachment(t_auto.id)
+    assert att_a is not None
+    bridge.sessions[att_a.bridge_session_id] = "idle"
+    assert sup.run_cycle(now=20.0).auto_suspended == [t_auto.id]
+
+    resumed_a = queue.resume(
+        t_auto.id, sup_id, wake_requested=True, wake_message="Explicit resume.", now=5000.0
+    )
+    assert resumed_a.status == "queued"
+    assert store.active_attachment(t_auto.id) is not None
+    r_a = sup.run_cycle(now=5005.0)
+    assert r_a.resumed_tasks == [t_auto.id]
+    assert r_a.timed_out_rounds == []
+    assert att_a.bridge_session_id in bridge.resume_calls
+    rec_a = store.get_task(t_auto.id)
+    assert rec_a is not None and rec_a.round_started_at == 5005.0
+    queue.complete(t_auto.id, sup_id, result={"ok": True}, now=5010.0)
+    sup.run_cycle(now=5015.0)
+
+    # Case B: Worker-suspended V2 task with cooldown monitor elapsed -> reconcile_cooldowns() wakes it
+    # and clears old round_started_at so a long suspension does NOT trip review_timeout!
+    t_cd = queue.create("Cooldown susp", repo=repo, prompt="b", labels=["pr-review"], now=100.0)
+    assert isinstance(t_cd, Task)
+    assert sup.run_cycle(now=105.0).dispatched == [t_cd.id]
+    att_b = store.active_attachment(t_cd.id)
+    assert att_b is not None
+    queue.suspend(t_cd.id, sup_id, reason="wait-ci", cooldown_seconds=60.0, now=110.0)
+    bridge.sessions[att_b.bridge_session_id] = "stopped"
+
+    woken = queue.reconcile_cooldowns(now=9000.0)
+    assert woken == 1
+    assert queue.get(t_cd.id).status == "queued"  # type: ignore[union-attr]
+    rec_b_queued = store.get_task(t_cd.id)
+    assert rec_b_queued is not None and rec_b_queued.round_started_at is None
+
+    r_b = sup.run_cycle(now=9005.0)
+    assert r_b.resumed_tasks == [t_cd.id]
+    assert r_b.timed_out_rounds == []
+    assert att_b.bridge_session_id in bridge.resume_calls
+    rec_b = store.get_task(t_cd.id)
+    assert rec_b is not None and rec_b.round_started_at == 9005.0
+    store.close()

@@ -35,7 +35,14 @@ def _column_exists(conn: sqlite3.Connection, table_name: str, col_name: str) -> 
 
 
 def is_core_v2_managed_task(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Return ``True`` when ``task_id`` is explicitly V2-managed with a live attachment and no active legacy spawn."""
+    """Return ``True`` when ``task_id`` is V2-owned without an active legacy spawn reservation.
+
+    Engine ownership (``core_v2_managed = 1``) is distinct from whether a Bridge
+    attachment is currently present: a V2-owned task whose suspended Bridge session
+    was detached by ``reconcile_lost_suspended_attachment()`` remains V2-managed so
+    the next steer or resume routes through queued V2 recovery rather than legacy
+    owner-less ``started`` writes.
+    """
     if not _table_exists(conn, "task_inbox"):
         return False
     if not _column_exists(conn, "tasks", "core_v2_managed"):
@@ -45,18 +52,6 @@ def is_core_v2_managed_task(conn: sqlite3.Connection, task_id: str) -> bool:
         (task_id,),
     ).fetchone()
     if owner_row is None or not int(owner_row["core_v2_managed"] or 0):
-        return False
-    if not _table_exists(conn, "task_attachments"):
-        return False
-    if not _column_exists(conn, "task_attachments", "bridge_session_id"):
-        return False
-    att = conn.execute(
-        "SELECT 1 FROM task_attachments "
-        "WHERE task_id = ? AND detached_at IS NULL "
-        "AND bridge_session_id IS NOT NULL AND bridge_session_id != '' LIMIT 1",
-        (task_id,),
-    ).fetchone()
-    if att is None:
         return False
     if _table_exists(conn, "spawn_reservations"):
         legacy = conn.execute(
@@ -94,8 +89,19 @@ def format_closeout_inbox_body(
     owner: str | None,
     reason: str,
     observation_ref: str,
+    task_status: str | None = None,
 ) -> str:
-    """Build the closeout wake prompt delivered to a ``core_v2`` worker when a task becomes obsolete."""
+    """Build a state-valid closeout prompt delivered to a ``core_v2`` worker when a task is obsolete."""
+    if task_status == "submitted":
+        worker_flag = f" --worker-id {owner}" if owner else ""
+        safe_reason = f"obsolete: {reason}".replace('"', "'")
+        cmd = f'`agent-dispatch abandon {task_id} --permit{worker_flag} --reason "{safe_reason}"`'
+        return (
+            f"Task {task_id} is now obsolete ({reason}; ref: {observation_ref}) while "
+            "awaiting verification. Stop pursuing the original goal and do not post new "
+            f"review verdicts. Preserve existing work and obligations, then close the "
+            f"submitted task with {cmd} so the supervisor retires this session and workspace."
+        )
     if owner:
         cmd = f"`agent-dispatch complete {task_id} {owner}`"
     else:
@@ -147,34 +153,41 @@ def enqueue_core_v2_inbox_and_wake(
         (task_id, kind, sender, body, ts),
     )
     inbox_id = int(cur.lastrowid or 0)
-    has_recovery_prompt = _column_exists(conn, "tasks", "recovery_prompt")
-    has_lease_until = _column_exists(conn, "tasks", "lease_until")
-    has_not_before = _column_exists(conn, "tasks", "not_before")
-    has_awaiting_steer = _column_exists(conn, "tasks", "awaiting_steer")
-    has_card_draft = _column_exists(conn, "tasks", "card_draft")
-    has_resume_requested = _column_exists(conn, "tasks", "resume_requested")
-    has_lease_expires = _column_exists(conn, "tasks", "lease_expires_at")
+    task_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)")}
 
     updates: list[str] = ["updated_at = ?"]
     params: list[Any] = [ts]
-    if update_recovery_prompt and has_recovery_prompt:
+    if update_recovery_prompt and "recovery_prompt" in task_cols:
         updates.append("recovery_prompt = ?")
         params.append(body)
-    if has_awaiting_steer:
+    if "awaiting_steer" in task_cols:
         updates.append("awaiting_steer = 0")
-    if has_card_draft:
+    if "card_draft" in task_cols:
         updates.append("card_draft = NULL")
-    if has_resume_requested:
+    if "resume_requested" in task_cols:
         updates.append("resume_requested = 0")
     if wake_suspended and status == "suspended":
         updates.append("status = 'queued'")
         updates.append("owner = NULL")
-        if has_lease_until:
-            updates.append("lease_until = NULL")
-        if has_lease_expires:
-            updates.append("lease_expires_at = NULL")
-        if has_not_before:
+        for col in (
+            "lease_until",
+            "lease_expires_at",
+            "suspended_at",
+            "suspend_reason",
+            "parked_at",
+            "round_started_at",
+            "claimed_at",
+            "resume_started_at",
+            "pickup_confirmed_at",
+            "monitor_kind",
+            "monitor_not_before",
+        ):
+            if col in task_cols:
+                updates.append(f"{col} = NULL")
+        if "not_before" in task_cols:
             updates.append("not_before = 0.0")
+    elif wake_suspended and status == "queued" and "not_before" in task_cols:
+        updates.append("not_before = 0.0")
     params.append(task_id)
     conn.execute(f"UPDATE tasks SET {', '.join(updates)} WHERE id = ?", params)
     return inbox_id

@@ -48,6 +48,9 @@ _REQUIRED_TASK_COLUMNS: tuple[tuple[str, str], ...] = (
     ("pickup_confirmed_at", "REAL"),
     ("core_v2_managed", "INTEGER NOT NULL DEFAULT 0"),
     ("target_machine", "TEXT"),
+    ("pending_closeout_delivery_key", "TEXT"),
+    ("pending_closeout_delivery_prompt", "TEXT"),
+    ("pending_closeout_delivery_inbox_ids", "TEXT"),
 )
 
 
@@ -117,7 +120,10 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 resume_started_at REAL,
                 pickup_confirmed_at REAL,
                 core_v2_managed INTEGER NOT NULL DEFAULT 0,
-                target_machine TEXT
+                target_machine TEXT,
+                pending_closeout_delivery_key TEXT,
+                pending_closeout_delivery_prompt TEXT,
+                pending_closeout_delivery_inbox_ids TEXT
             )
             """
         )

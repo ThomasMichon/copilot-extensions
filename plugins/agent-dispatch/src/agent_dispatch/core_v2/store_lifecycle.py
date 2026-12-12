@@ -152,8 +152,13 @@ class _StoreLifecycleMixin:
                         "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                         "pending_launch_attempted = 0, pending_delivery_key = NULL, "
                         "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
+                        "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "
+                        "pending_closeout_delivery_inbox_ids = NULL, "
                         "execution_key = NULL, updated_at = ? WHERE id = ?",
                         (not_before, ts, task_id),
+                    )
+                    store._sync_legacy_task_fields_locked(
+                        task_id, owner_session_id=None, lease_expires_at=None
                     )
                 store._audit(
                     task_id,
@@ -684,8 +689,13 @@ class _StoreLifecycleMixin:
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_delivery_key = NULL, "
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
+                    "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "
+                    "pending_closeout_delivery_inbox_ids = NULL, "
                     "execution_key = NULL, updated_at = ? WHERE id = ?",
                     (next_status.value, not_before, ts, task_id),
+                )
+                store._sync_legacy_task_fields_locked(
+                    task_id, owner_session_id=None, lease_expires_at=None
                 )
                 store._audit(
                     task_id,

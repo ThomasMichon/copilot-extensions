@@ -91,7 +91,8 @@ _TASK_SELECT_COLS = (
     "title, labels, source, exclusive_key, evaluator_ref, suspended_at, round_started_at, "
     "suspend_reason, claimed_at, pending_delivery_key, pending_delivery_prompt, "
     "pending_delivery_inbox_ids, parked_at, recovery_prompt, resume_started_at, "
-    "pickup_confirmed_at, target_machine"
+    "pickup_confirmed_at, target_machine, pending_closeout_delivery_key, "
+    "pending_closeout_delivery_prompt, pending_closeout_delivery_inbox_ids"
 )
 _UNSET = object()
 
@@ -292,6 +293,19 @@ class TaskStoreV2(
                 float(row["pickup_confirmed_at"]) if row["pickup_confirmed_at"] is not None else None
             ),
             target_machine=normalized_machine_pin(row["target_machine"]),
+            pending_closeout_delivery_key=(
+                str(row["pending_closeout_delivery_key"])
+                if row["pending_closeout_delivery_key"] is not None
+                else None
+            ),
+            pending_closeout_delivery_prompt=(
+                str(row["pending_closeout_delivery_prompt"])
+                if row["pending_closeout_delivery_prompt"] is not None
+                else None
+            ),
+            pending_closeout_delivery_inbox_ids=parse_json_int_tuple(
+                row["pending_closeout_delivery_inbox_ids"]
+            ),
         )
 
     def _select_task(self, task_id: str) -> TaskRecordV2 | None:
@@ -612,7 +626,7 @@ class TaskStoreV2(
                     "id, status, repo, source, labels, attempt, pending_dedup_key, target_machine"
                     + (f", {', '.join(extra_cols)}" if extra_cols else "")
                 )
-                candidates = self._conn.execute(
+                cursor = self._conn.execute(
                     f"SELECT {select_cols} FROM tasks "  # noqa: S608
                     "WHERE status = 'queued' "
                     "AND (not_before IS NULL OR not_before <= ?) "
@@ -643,17 +657,26 @@ class TaskStoreV2(
                     f"{label_sql} "
                     "ORDER BY created_at ASC, id ASC",
                     (ts, repo, repo, target, target, *label_params),
-                ).fetchall()
+                )
                 row: sqlite3.Row | None = None
-                for candidate in candidates:
-                    if not task_row_claim_rejected(
-                        self._conn,
-                        candidate,
-                        machine=machine,
-                        task_filter=task_filter,
-                    ):
-                        row = candidate
-                        break
+                try:
+                    while True:
+                        batch = cursor.fetchmany(16)
+                        if not batch:
+                            break
+                        for candidate in batch:
+                            if not task_row_claim_rejected(
+                                self._conn,
+                                candidate,
+                                machine=machine,
+                                task_filter=task_filter,
+                            ):
+                                row = candidate
+                                break
+                        if row is not None:
+                            break
+                finally:
+                    cursor.close()
                 if row is None:
                     self._conn.execute("COMMIT")
                     return None
@@ -863,6 +886,9 @@ class TaskStoreV2(
                         "lease_until = NULL, claimed_at = NULL, round_started_at = NULL, "
                         "pickup_confirmed_at = NULL, updated_at = ? WHERE id = ?",
                         (ts, tid),
+                    )
+                    self._sync_legacy_task_fields_locked(
+                        tid, owner_session_id=None, lease_expires_at=None
                     )
                     self._audit(
                         tid,

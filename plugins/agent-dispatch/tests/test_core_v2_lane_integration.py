@@ -928,7 +928,8 @@ def test_v2_reconciliation_ignores_legacy_owned_tasks_and_reservations(tmp_path:
     assert bridge.stop_calls == []
     assert workspaces.released == []
     assert store.list_active_attachments(repo=repo, labels=["pr-review"]) == []
-    assert store.count_active_slots(owner="v2-sup", repo=repo, labels=["pr-review"]) == 0
+    # Active legacy workers (legacy_held started + legacy_reserved reserving) count against capacity.
+    assert store.count_active_slots(owner="v2-sup", repo=repo, labels=["pr-review"]) == 2
     susp_row = queue.get(legacy_susp.id)
     held_row = queue.get(legacy_held.id)
     res_row = queue.get(legacy_reserved.id)

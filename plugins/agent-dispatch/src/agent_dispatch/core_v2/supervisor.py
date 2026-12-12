@@ -23,6 +23,7 @@ from typing import Any
 from .models import (
     BridgeDeliveryTerminalError,
     BridgePreAdmissionError,
+    BridgeSessionNotFoundError,
     TaskStoreError,
     normalize_labels,
 )
@@ -269,7 +270,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     # Retain session, workspace, and attachment until verification resolves
                     # (a rejection resumes the exact submitting conversation), while still
                     # delivering closeout-only notices if the task becomes obsolete.
-                    self._deliver_submitted_closeout_inbox(
+                    self._deliver_closeout_only_inbox(
                         task, att.id, att.bridge_session_id, ts=ts, report=report
                     )
                     continue
@@ -451,7 +452,22 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     report.errors.append(f"probe:{task.id}:{exc}")
                     continue
 
-                if status is None or status.state.lower() not in _LIVE_SESSION_STATES:
+                stopped_with_recovery = (
+                    status is not None
+                    and status.state.lower() == "stopped"
+                    and (
+                        task.pending_closeout_delivery_key is not None
+                        or task.pending_delivery_key is not None
+                        or any(
+                            entry.kind in ("rejection", "closeout")
+                            for entry in self._store.peek_unconsumed_inbox(task.id)
+                        )
+                    )
+                )
+                if status is None or (
+                    status.state.lower() not in _LIVE_SESSION_STATES
+                    and not stopped_with_recovery
+                ):
                     reconciled = self._store.reconcile_lost_attachment(
                         task.id,
                         supervisor_id=self._supervisor_id,
@@ -469,6 +485,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     bridge_state = status.state.lower()
                     if (
                         bridge_state not in _STARTING_SESSION_STATES
+                        and bridge_state != "stopped"
                         and task.pickup_confirmed_at is None
                     ):
                         self._store.mark_pickup_confirmed(
@@ -517,14 +534,36 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         )
 
                     pending_inbox = self._store.peek_unconsumed_inbox(task.id)
+                    paused_now = self._is_paused()
+                    admitted_now = not paused_now and self._can_admit_task(task)
+                    has_closeout = task.pending_closeout_delivery_key is not None or any(
+                        entry.kind == "closeout" for entry in pending_inbox
+                    )
+                    if has_closeout and (not admitted_now or task.pending_closeout_delivery_key is not None):
+                        # Closeout-only exception: deliver ONLY closeout entries via
+                        # isolated pending_closeout_delivery_* state, leaving ordinary
+                        # steers unconsumed and any persisted ordinary delivery untouched.
+                        if self._deliver_closeout_only_inbox(
+                            task,
+                            att.id,
+                            att.bridge_session_id,
+                            ts=ts,
+                            report=report,
+                            bridge_status=status,
+                        ):
+                            fresh_after_closeout = self._store.get_task(task.id)
+                            if fresh_after_closeout is not None:
+                                task = fresh_after_closeout
+                            fresh_att = self._store.active_attachment(task.id)
+                            if fresh_att is not None:
+                                att = fresh_att
+                            pending_inbox = self._store.peek_unconsumed_inbox(task.id)
+
                     if task.pending_delivery_key is not None or pending_inbox:
-                        paused_now = self._is_paused()
-                        has_closeout = any(entry.kind == "closeout" for entry in pending_inbox)
-                        admitted_now = not paused_now and self._can_admit_task(task)
-                        # While paused/held, never admit fresh steers or issue
-                        # pool-initiated session resumes; still allow closeout notices and
-                        # settling an already-admitted delivery key on a live child.
-                        can_deliver = admitted_now or has_closeout or (
+                        # While paused/held, never admit fresh ordinary steers or issue
+                        # pool-initiated session resumes; still allow settling an already-
+                        # admitted ordinary delivery key on a live non-idle/non-stopped child.
+                        can_deliver = admitted_now or (
                             task.pending_delivery_key is not None
                             and bridge_state not in {"stopped", "disconnected", "idle"}
                         )
@@ -549,6 +588,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                                 eff_key = steer_key
                                 try:
                                     self._require_idempotent_delivery_support()
+                                    self._require_resume_support(bridge_state)
                                     persisted = self._store.record_pending_delivery(
                                         task.id,
                                         self._supervisor_id,
@@ -582,6 +622,22 @@ class SupervisorV2(_SupervisorRoundsMixin):
                                     self._steer_failures.pop(eff_key, None)
                                     self._steer_next_retry.pop(eff_key, None)
                                     report.delivered_steers.append(task.id)
+                                except BridgeSessionNotFoundError:
+                                    self._steer_failures.pop(eff_key, None)
+                                    self._steer_next_retry.pop(eff_key, None)
+                                    reconciled = self._store.reconcile_lost_attachment(
+                                        task.id,
+                                        supervisor_id=self._supervisor_id,
+                                        expected_attachment_id=att.id,
+                                        expected_bridge_session_id=att.bridge_session_id,
+                                        expected_attempt=task.attempt,
+                                        expected_owner=task.owner,
+                                        detach_reason="session_gone",
+                                        note="bridge_session_gone",
+                                        now=ts,
+                                    )
+                                    if reconciled:
+                                        report.requeued_lost_sessions.append(task.id)
                                 except BridgeDeliveryTerminalError as exc:
                                     self._steer_failures.pop(eff_key, None)
                                     self._steer_next_retry.pop(eff_key, None)

@@ -364,6 +364,7 @@ class QueueRelevanceMixin:
                                 owner=closeout_owner,
                                 reason=reason,
                                 observation_ref=observation_ref,
+                                task_status=task.status,
                             ),
                             kind="closeout",
                             sender=reporter,

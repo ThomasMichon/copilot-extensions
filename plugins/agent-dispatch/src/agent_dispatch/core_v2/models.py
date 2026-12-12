@@ -120,6 +120,9 @@ class TaskRecordV2:
     resume_started_at: float | None = None
     pickup_confirmed_at: float | None = None
     target_machine: str | None = None
+    pending_closeout_delivery_key: str | None = None
+    pending_closeout_delivery_prompt: str | None = None
+    pending_closeout_delivery_inbox_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)

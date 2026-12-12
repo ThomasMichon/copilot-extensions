@@ -29,7 +29,15 @@ from __future__ import annotations
 
 import math
 import logging
-from collections.abc import Iterator
+import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from .queue import TaskQueue
+    from .queue_common import WakeOperation
 
 from .monitors import DEFAULT_SUSPEND_COOLDOWN_SECONDS, MonitorKind, suspend_monitor_columns
 from .queue_common import (
@@ -54,6 +62,20 @@ log = logging.getLogger("agent-dispatch.queue-suspend")
 
 class QueueSuspendMixin:
     """Suspend, resume, and cooldown-monitor reconciliation for :class:`TaskQueue`."""
+
+    if TYPE_CHECKING:
+        db_path: Path
+        lease_seconds: int
+        _now: Callable[[float | None], float]
+        _connect: Callable[[], AbstractContextManager[sqlite3.Connection]]
+        _fetch: Callable[[sqlite3.Connection, str], Task | None]
+        _audit: Callable[..., None]
+        _transition: Callable[..., Task]
+        _notify_wake: Callable[[], None]
+        _notify_owned_transition: Callable[[], None]
+        read_payload: Callable[[Task], str]
+        list_run_waiter_wakes: Callable[[str], list[WakeOperation]]
+        supersede_run_waiter_with_wake: Callable[..., Any]
 
     def suspend(
         self,
@@ -121,7 +143,8 @@ class QueueSuspendMixin:
                 )
                 result = self._fetch(conn, task_id)
                 conn.execute("COMMIT")
-                return result  # type: ignore[return-value]
+                assert result is not None
+                return result
             conn.execute("COMMIT")
         allowed, to = _task_transition_spec("suspend")
         return self._transition(
@@ -152,6 +175,11 @@ class QueueSuspendMixin:
     ) -> Task:
         """Request pool recovery, or resume a legacy non-pool owner."""
         ts = self._now(now)
+        from .core_v2.bridge_sync import (
+            enqueue_core_v2_inbox_and_wake,
+            is_core_v2_managed_task,
+        )
+        from .queue_execution_handoff import require_execution_admission
         from .queue_pool_recovery import recovery_assignment, request_recovery
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -165,13 +193,64 @@ class QueueSuspendMixin:
                 ) or adopt_owner_session_id not in (None, current.owner_session_id):
                     raise TaskError("pool recovery cannot replace its owner or native incarnation")
                 result = request_recovery(
-                    self, conn, current, ts=ts, wake_requested=wake_requested,
+                    cast("TaskQueue", self), conn, current, ts=ts, wake_requested=wake_requested,
                     message=wake_message,
                 )
                 conn.commit()
                 self._notify_wake()
                 self._notify_owned_transition()
+                assert result is not None
                 return result
+            if (
+                current is not None
+                and current.status == Status.SUSPENDED
+                and adopt_owner_session_id is None
+                and is_core_v2_managed_task(conn, task_id)
+            ):
+                if current.owner not in (None, worker_id):
+                    raise TaskError(
+                        f"task {task_id!r} owned by {current.owner!r}, not {worker_id!r}"
+                    )
+                if expected_generation is not None and current.generation != expected_generation:
+                    raise TaskError(
+                        f"task {task_id!r} generation changed "
+                        f"(expected {expected_generation}, got {current.generation})"
+                    )
+                if (
+                    expected_owner_session_id is not None
+                    and current.owner_session_id != expected_owner_session_id
+                ):
+                    raise TaskError(
+                        f"task {task_id!r} owner_session_id changed "
+                        f"(expected {expected_owner_session_id!r}, got {current.owner_session_id!r})"
+                    )
+                if current.hold_reason is not None:
+                    raise TaskError(f"task {task_id!r} is held: {current.hold_reason}")
+                require_execution_admission(conn, task_id)
+                v2_inbox_id = enqueue_core_v2_inbox_and_wake(
+                    conn,
+                    task_id,
+                    body=wake_message or f"Task {task_id} resumed.",
+                    kind="resume",
+                    sender=worker_id,
+                    ts=ts,
+                    wake_suspended=True,
+                )
+                if v2_inbox_id is not None:
+                    self._audit(
+                        conn,
+                        task_id,
+                        ts=ts,
+                        from_status=Status.SUSPENDED,
+                        to_status=Status.QUEUED,
+                        worker=worker_id,
+                        note="resume",
+                    )
+                    resumed_v2 = self._fetch(conn, task_id)
+                    assert resumed_v2 is not None
+                    conn.commit()
+                    self._notify_owned_transition()
+                    return resumed_v2
             conn.commit()
         extra: dict[str, object] = {
             "lease_expires_at": ts + self.lease_seconds,
@@ -184,7 +263,11 @@ class QueueSuspendMixin:
         if adopt_owner_session_id is not None:
             extra["owner_session_id"] = adopt_owner_session_id
         from .acquisition_receipts import start_authority
-        authority = start_authority(self, task_id) if adopt_owner_session_id is not None else None
+        authority = (
+            start_authority(cast("TaskQueue", self), task_id)
+            if adopt_owner_session_id is not None
+            else None
+        )
         allowed, to = _task_transition_spec("resume")
         result = self._transition(
             task_id,
@@ -220,8 +303,13 @@ class QueueSuspendMixin:
         """
         ts = self._now(now)
         with self._connect() as conn:
+            has_v2_col = any(
+                str(r["name"]) == "core_v2_managed"
+                for r in conn.execute("PRAGMA table_info(tasks)")
+            )
+            select_cols = "id, owner, core_v2_managed" if has_v2_col else "id, owner"
             rows = conn.execute(
-                "SELECT id, owner FROM tasks WHERE status = ? AND monitor_kind = ?"
+                f"SELECT {select_cols} FROM tasks WHERE status = ? AND monitor_kind = ?"  # noqa: S608
                 " AND monitor_not_before IS NOT NULL AND monitor_not_before <= ?"
                 " AND resume_requested=0",
                 (Status.SUSPENDED, MonitorKind.COOLDOWN.value, ts),
@@ -229,12 +317,14 @@ class QueueSuspendMixin:
         resumed = 0
         for row in rows:
             task_id, owner = row["id"], row["owner"]
-            if not owner:
+            is_v2 = has_v2_col and bool(row["core_v2_managed"])
+            if not owner and not is_v2:
                 continue
+            effective_worker = owner or "cooldown-reconciler"
             try:
                 self.resume(
                     task_id,
-                    owner,
+                    effective_worker,
                     wake_requested=True,
                     wake_message=(
                         f"Task {task_id}'s cooldown elapsed while it was "

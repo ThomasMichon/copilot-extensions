@@ -283,6 +283,151 @@ class _StoreRoundsMixin:
                     store._conn.execute("ROLLBACK")
                 raise
 
+    def record_pending_closeout_delivery(
+        self,
+        task_id: str,
+        worker: str,
+        *,
+        expected_attempt: int,
+        delivery_key: str,
+        delivery_prompt: str,
+        inbox_ids: Sequence[int] = (),
+        expected_attachment_id: int | None = None,
+        now: float | None = None,
+    ) -> TaskRecordV2:
+        """Persist a closeout-only delivery key/prompt independently of ordinary ``pending_delivery_*``."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        ids_json = json.dumps([int(eid) for eid in inbox_ids], separators=(",", ":"))
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                if task is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                self._check_delivery_fence(
+                    task,
+                    worker,
+                    expected_attempt=expected_attempt,
+                    allow_submitted_closeout=True,
+                    phase="closeout delivery persistence",
+                )
+                if expected_attachment_id is not None:
+                    att_ok = store._conn.execute(
+                        "SELECT 1 FROM task_attachments "
+                        "WHERE id = ? AND task_id = ? AND detached_at IS NULL LIMIT 1",
+                        (expected_attachment_id, task_id),
+                    ).fetchone()
+                    if att_ok is None:
+                        raise LeaseOwnershipError(
+                            f"Active attachment {expected_attachment_id} missing for task {task_id!r}"
+                        )
+                if task.pending_closeout_delivery_key is not None:
+                    store._conn.execute("COMMIT")
+                    return task
+                store._conn.execute(
+                    "UPDATE tasks SET pending_closeout_delivery_key = ?, "
+                    "pending_closeout_delivery_prompt = ?, "
+                    "pending_closeout_delivery_inbox_ids = ?, updated_at = ? WHERE id = ?",
+                    (delivery_key, delivery_prompt, ids_json, ts, task_id),
+                )
+                updated = store._select_task(task_id)
+                store._conn.execute("COMMIT")
+                if updated is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                return updated
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
+    def complete_pending_closeout_delivery(
+        self,
+        task_id: str,
+        worker: str,
+        *,
+        expected_attempt: int,
+        expected_delivery_key: str,
+        expected_attachment_id: int | None = None,
+        next_bridge_session_id: str | None = None,
+        now: float | None = None,
+    ) -> TaskRecordV2:
+        """Consume only the persisted closeout inbox IDs without disturbing ordinary ``pending_delivery_*``."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                if task is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                self._check_delivery_fence(
+                    task,
+                    worker,
+                    expected_attempt=expected_attempt,
+                    allow_submitted_closeout=True,
+                    phase="completing closeout delivery",
+                )
+                if task.pending_closeout_delivery_key != expected_delivery_key:
+                    raise LeaseOwnershipError(
+                        f"Closeout delivery key mismatch for task {task_id!r}: "
+                        f"{task.pending_closeout_delivery_key!r} != {expected_delivery_key!r}"
+                    )
+                effective_sid: str | None = None
+                if expected_attachment_id is not None:
+                    att_row = store._conn.execute(
+                        "SELECT id, bridge_session_id, worktree_id FROM task_attachments "
+                        "WHERE id = ? AND task_id = ? AND detached_at IS NULL",
+                        (expected_attachment_id, task_id),
+                    ).fetchone()
+                    if att_row is None:
+                        raise LeaseOwnershipError(
+                            f"Active attachment {expected_attachment_id} missing for task {task_id!r}"
+                        )
+                    effective_sid = str(att_row["bridge_session_id"] or "") or None
+                    if (
+                        next_bridge_session_id
+                        and next_bridge_session_id != str(att_row["bridge_session_id"] or "")
+                    ):
+                        store._insert_attachment_locked(
+                            task_id,
+                            bridge_session_id=next_bridge_session_id,
+                            worktree_id=(
+                                str(att_row["worktree_id"])
+                                if att_row["worktree_id"] is not None
+                                else None
+                            ),
+                            detach_reason="handoff_successor",
+                            ts=ts,
+                        )
+                        effective_sid = next_bridge_session_id
+                ids = list(task.pending_closeout_delivery_inbox_ids)
+                if ids:
+                    placeholders = ",".join("?" for _ in ids)
+                    store._conn.execute(
+                        f"UPDATE task_inbox SET consumed_at = ?, consumed_by = ? "  # noqa: S608
+                        f"WHERE task_id = ? AND kind = 'closeout' AND consumed_at IS NULL "
+                        f"AND id IN ({placeholders})",
+                        [ts, worker, task_id, *ids],
+                    )
+                store._conn.execute(
+                    "UPDATE tasks SET pending_closeout_delivery_key = NULL, "
+                    "pending_closeout_delivery_prompt = NULL, "
+                    "pending_closeout_delivery_inbox_ids = NULL, updated_at = ? WHERE id = ?",
+                    (ts, task_id),
+                )
+                if effective_sid:
+                    store._sync_legacy_task_fields_locked(task_id, owner_session_id=effective_sid)
+                updated = store._select_task(task_id)
+                store._conn.execute("COMMIT")
+                if updated is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                return updated
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
     def start_resumed_task(
         self,
         task_id: str,

@@ -7,7 +7,7 @@ import time
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, cast
 
-from .admission import no_active_legacy_reservation_sql, row_machine_matches
+from .admission import has_table, no_active_legacy_reservation_sql, row_machine_matches
 from .models import (
     HELD_STATUSES,
     AttachmentV2,
@@ -178,7 +178,29 @@ class _StoreAttachmentsMixin:
             cleanup_slots = sum(
                 1 for r in cleanup_rows if row_machine_matches(r["target_machine"], machine)
             )
-            return task_slots + cleanup_slots
+            legacy_res_clause = (
+                "  OR EXISTS ("
+                "    SELECT 1 FROM spawn_reservations sr "
+                "    WHERE sr.task_id = tasks.id AND sr.state IN ('reserving', 'spawned')"
+                "  )"
+                if has_table(store._conn, "spawn_reservations")
+                else ""
+            )
+            legacy_rows = store._conn.execute(
+                "SELECT target_machine FROM tasks "
+                "WHERE COALESCE(core_v2_managed, 0) = 0 "
+                "AND (? IS NULL OR repo = ?) "
+                "AND ("
+                "  status IN ('claimed', 'started') "
+                f"{legacy_res_clause}"
+                ")"
+                f"{label_sql}",
+                (repo, repo, *label_params),
+            ).fetchall()
+            legacy_slots = sum(
+                1 for r in legacy_rows if row_machine_matches(r["target_machine"], machine)
+            )
+            return task_slots + cleanup_slots + legacy_slots
 
     def yield_claimed_attempt(
         self,
@@ -618,8 +640,13 @@ class _StoreAttachmentsMixin:
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_delivery_key = NULL, "
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
+                    "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "
+                    "pending_closeout_delivery_inbox_ids = NULL, "
                     "execution_key = NULL, updated_at = ? WHERE id = ?",
                     (ts, task_id),
+                )
+                store._sync_legacy_task_fields_locked(
+                    task_id, owner_session_id=None, lease_expires_at=None
                 )
                 store._audit(
                     task_id,

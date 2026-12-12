@@ -763,8 +763,10 @@ def _run_supervise(args: argparse.Namespace) -> int:
         return 2
     from .core_v2.lane_runner import can_run_local_headless_lane_v2, run_local_headless_lane_v2
 
-    if can_run_local_headless_lane_v2(args):
-        return run_local_headless_lane_v2(args, repo=repo, emit=_emit)
+    if can_run_local_headless_lane_v2(args, repo=repo, managed_scope=managed_scope):
+        return run_local_headless_lane_v2(
+            args, repo=repo, emit=_emit, managed_scope=managed_scope
+        )
     capacity_gate = None
     redrive_fn = None
     spawn_fn: SpawnFn

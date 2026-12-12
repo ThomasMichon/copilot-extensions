@@ -12,11 +12,17 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from ..config import load_config, overrides_path
+from ..client_authority import AUTHORITY_ENV
+from ..config import WSL_WINDOWS_CLIENT_ENV, load_config, overrides_path
 from ..identity import canonicalize_remote, resolve_machine
-from .admission import make_lane_paused_predicate, make_task_admission_filter
+from .admission import (
+    has_configured_pool_cohort,
+    has_retained_legacy_work,
+    make_lane_paused_predicate,
+    make_task_admission_filter,
+)
 from .models import TaskRecordV2
-from .runtime import core_v2_enabled_from_env, create_supervisor_v2, run_supervisor_v2_loop
+from .runtime import CORE_V2_ENV, core_v2_enabled_from_env, create_supervisor_v2, run_supervisor_v2_loop
 from .supervisor import CycleReport
 
 log = logging.getLogger("agent-dispatch.core-v2.lane")
@@ -39,10 +45,42 @@ def format_lane_launch_prompt(task: TaskRecordV2, *, supervisor_id: str) -> str:
     )
 
 
+def _is_explicitly_forced_v2(environ: dict[str, str] | None = None) -> bool:
+    env = os.environ if environ is None else environ
+    raw = env.get(CORE_V2_ENV, "")
+    return isinstance(raw, str) and raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _effective_authority_is_local(
+    args: argparse.Namespace,
+    *,
+    environ: dict[str, str] | None = None,
+) -> bool:
+    """Return whether ``args`` + environment target the local SQLite coordinator."""
+    env = os.environ if environ is None else environ
+    if getattr(args, "url", None) or getattr(args, "shared", None):
+        return False
+    explicit_local = bool(getattr(args, "local", False))
+    if not explicit_local:
+        raw_auth = str(env.get(AUTHORITY_ENV, "") or "").strip().lower()
+        if raw_auth and raw_auth != "local":
+            return False
+        if raw_auth == "" and str(env.get("AGENT_DISPATCH_URL", "") or "").strip():
+            return False
+        raw_wsl = str(env.get(WSL_WINDOWS_CLIENT_ENV, "") or "").strip().lower()
+        if raw_wsl in {"1", "true", "yes", "on"}:
+            return False
+    return True
+
+
 def can_run_local_headless_lane_v2(
     args: argparse.Namespace,
     *,
     environ: dict[str, str] | None = None,
+    repo: str | None = None,
+    db_path: Path | None = None,
+    managed_scope: tuple[str, str] | None = None,
+    machine: str | None = None,
 ) -> bool:
     """Return whether ``args`` describes a local headless lane eligible for ``SupervisorV2``."""
     if not core_v2_enabled_from_env(environ):
@@ -63,8 +101,36 @@ def can_run_local_headless_lane_v2(
     labels = [label for label in (getattr(args, "label", None) or []) if label]
     if len(labels) > 1:
         return False
-    if getattr(args, "url", None) or getattr(args, "shared", None):
+    if not _effective_authority_is_local(args, environ=environ):
         return False
+
+    env = os.environ if environ is None else environ
+    raw_db = env.get("AGENT_DISPATCH_DB")
+    eff_db = (
+        db_path
+        if db_path is not None
+        else (Path(raw_db).expanduser() if raw_db else Path(load_config().db_path).expanduser())
+    )
+    if managed_scope is not None and has_configured_pool_cohort(eff_db):
+        return False
+    if not _is_explicitly_forced_v2(environ):
+        canonical_repo = canonicalize_remote(repo) if repo else None
+        eff_machine = (
+            machine
+            if machine is not None
+            else (
+                managed_scope[0]
+                if managed_scope is not None
+                else (getattr(args, "machine", None) or resolve_machine())
+            )
+        )
+        if has_retained_legacy_work(
+            eff_db,
+            repo=canonical_repo,
+            labels=labels or None,
+            machine=eff_machine,
+        ):
+            return False
     return True
 
 
@@ -73,12 +139,14 @@ def _make_killswitch_predicate(
     *,
     override_file: Path,
     agents: Sequence[str] = (),
+    instance: tuple[str, str, str] | None = None,
 ) -> Callable[[], bool]:
-    """Return a live predicate honoring overrides, global ``worker-admission``, and lane holds."""
+    """Return a live predicate honoring overrides, global ``worker-admission``, and lane/instance holds."""
     return make_lane_paused_predicate(
         supervisor_id,
         override_file=override_file,
         agents=agents,
+        instance=instance,
     )
 
 
@@ -160,6 +228,7 @@ def run_local_headless_lane_v2(
     db_path: Path | None = None,
     override_file: Path | None = None,
     machine: str | None = None,
+    managed_scope: tuple[str, str] | None = None,
 ) -> int:
     """Run a local headless supervisor lane on ``core_v2`` (one-shot or steady loop)."""
     raw_labels = [label for label in (getattr(args, "label", None) or []) if label]
@@ -201,7 +270,16 @@ def run_local_headless_lane_v2(
     eff_machine = (
         machine
         if machine is not None
-        else (getattr(args, "machine", None) or resolve_machine())
+        else (
+            managed_scope[0]
+            if managed_scope is not None
+            else (getattr(args, "machine", None) or resolve_machine())
+        )
+    )
+    pool_instance = (
+        (supervisor_id, managed_scope[0], managed_scope[1])
+        if managed_scope is not None
+        else None
     )
 
     charter = getattr(args, "charter", None)
@@ -217,9 +295,14 @@ def run_local_headless_lane_v2(
         labels=raw_labels or None,
         max_concurrent=max_concurrent,
         paused=_make_killswitch_predicate(
-            supervisor_id, override_file=eff_overrides, agents=lane_agents
+            supervisor_id,
+            override_file=eff_overrides,
+            agents=lane_agents,
+            instance=pool_instance,
         ),
-        task_admission_check=make_task_admission_filter(supervisor_id, agents=lane_agents),
+        task_admission_check=make_task_admission_filter(
+            supervisor_id, agents=lane_agents, instance=pool_instance
+        ),
         auto_suspend_on_idle=auto_suspend_on_idle,
         idle_suspend_grace_seconds=DEFAULT_IDLE_SUSPEND_GRACE_SECONDS,
         pickup_timeout_seconds=DEFAULT_PICKUP_TIMEOUT_SECONDS,

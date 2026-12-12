@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -15,7 +16,8 @@ from ..overrides import load_overrides, overridden_off_ids
 from ..queue_common import machine_matches
 from ..queue_execution_handoff import closed_execution
 from ..queue_producer_fences import ProducerFenceMixin
-from .models import TaskRecordV2
+from ..supervisor_pool_allocator import allocation_enabled, instance_allocation_enabled
+from .models import TaskRecordV2, build_label_filter_sql
 
 log = logging.getLogger("agent-dispatch.core-v2.admission")
 
@@ -115,8 +117,9 @@ def make_lane_paused_predicate(
     *,
     override_file: Path,
     agents: Sequence[str] = (),
+    instance: tuple[str, str, str] | None = None,
 ) -> Callable[[], bool]:
-    """Return a live predicate honoring overrides, global ``worker-admission``, and lane holds."""
+    """Return a live predicate honoring overrides, global ``worker-admission``, and lane/instance holds."""
     agent_tuple = tuple(dict.fromkeys(a for a in agents if a))
 
     def _is_paused() -> bool:
@@ -128,9 +131,15 @@ def make_lane_paused_predicate(
             pass
         if action_inhibited("worker-admission", logger=log):
             return True
+        if (
+            instance is not None
+            and os.environ.get("AGENT_DISPATCH_POOL_ALLOCATION") is not None
+            and not instance_allocation_enabled(instance, broad_enabled=allocation_enabled())
+        ):
+            return True
         if scoped_hold_inhibited(
             pool=supervisor_id,
-            instance=None,
+            instance=instance,
             labels=(),
             kind="finite",
             agents=agent_tuple,
@@ -145,21 +154,127 @@ def make_task_admission_filter(
     supervisor_id: str,
     *,
     agents: Sequence[str] = (),
+    instance: tuple[str, str, str] | None = None,
 ) -> Callable[[Any], bool]:
-    """Return a per-task predicate enforcing global ``worker-admission`` and scoped label/agent holds."""
+    """Return a per-task predicate enforcing global ``worker-admission`` and scoped label/agent/instance holds."""
     agent_tuple = tuple(dict.fromkeys(a for a in agents if a))
 
     def _can_admit(task_or_row: Any) -> bool:
         if action_inhibited("worker-admission", logger=log):
             return False
+        if (
+            instance is not None
+            and os.environ.get("AGENT_DISPATCH_POOL_ALLOCATION") is not None
+            and not instance_allocation_enabled(instance, broad_enabled=allocation_enabled())
+        ):
+            return False
         labels = _extract_labels(task_or_row)
         kind = _extract_kind(task_or_row)
         return not scoped_hold_inhibited(
             pool=supervisor_id,
-            instance=None,
+            instance=instance,
             labels=labels,
             kind=kind,
             agents=agent_tuple,
         )
 
     return _can_admit
+
+
+def has_configured_pool_cohort(db_path: Path | str) -> bool:
+    """Return ``True`` when ``db_path`` has a published configured pool cohort requiring allocator custody."""
+    path = Path(db_path)
+    if not path.exists():
+        return False
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    try:
+        if has_table(conn, "pool_catalog_clock"):
+            clock_row = conn.execute(
+                "SELECT cohort_revision FROM pool_catalog_clock WHERE singleton = 1"
+            ).fetchone()
+            if (
+                clock_row is not None
+                and clock_row["cohort_revision"] is not None
+                and int(clock_row["cohort_revision"]) > 0
+            ):
+                return True
+        if has_table(conn, "pool_catalog_cohort_history"):
+            row = conn.execute(
+                "SELECT MAX(revision) AS rev FROM pool_catalog_cohort_history"
+            ).fetchone()
+            if row is not None and row["rev"] is not None and int(row["rev"]) > 0:
+                return True
+        return False
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+def has_retained_legacy_work(
+    db_path: Path | str,
+    *,
+    repo: str | None = None,
+    labels: Sequence[str] | None = None,
+    machine: str | None = None,
+) -> bool:
+    """Return ``True`` when ``db_path`` holds retained legacy-owned work in this lane's scope."""
+    path = Path(db_path)
+    if not path.exists():
+        return False
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    try:
+        if not has_table(conn, "tasks"):
+            return False
+        task_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)")}
+        if "status" not in task_cols:
+            return False
+        has_v2_col = "core_v2_managed" in task_cols
+        has_target_machine = "target_machine" in task_cols
+        has_req_ver = "require_verification" in task_cols
+        has_att = has_table(conn, "task_attachments")
+        has_res = has_table(conn, "spawn_reservations")
+
+        v2_clause = "COALESCE(tasks.core_v2_managed, 0) = 0" if has_v2_col else "1 = 1"
+        label_sql, label_params = (
+            build_label_filter_sql(labels, table_alias="tasks")
+            if "labels" in task_cols
+            else ("", ())
+        )
+        repo_sql = "AND (? IS NULL OR tasks.repo = ?) " if "repo" in task_cols else ""
+        repo_params: tuple[object, ...] = (repo, repo) if "repo" in task_cols else ()
+
+        legacy_signals = ["tasks.status IN ('claimed', 'started', 'suspended')"]
+        if has_att:
+            legacy_signals.append(
+                "EXISTS (SELECT 1 FROM task_attachments a "
+                "WHERE a.task_id = tasks.id AND a.detached_at IS NULL)"
+            )
+        if has_res:
+            legacy_signals.append(
+                "EXISTS (SELECT 1 FROM spawn_reservations sr "
+                "WHERE sr.task_id = tasks.id "
+                f"AND sr.state IN {ACTIVE_LEGACY_RESERVATION_STATES_SQL})"
+            )
+        submitted_clause = (
+            "OR (tasks.status = 'submitted' AND COALESCE(tasks.require_verification, 0) = 1)"
+            if has_req_ver
+            else ""
+        )
+        select_tm = "tasks.target_machine" if has_target_machine else "NULL AS target_machine"
+        rows = conn.execute(
+            f"SELECT tasks.id, {select_tm} FROM tasks "  # noqa: S608
+            f"WHERE ({v2_clause}) "
+            f"AND (tasks.status IN ('queued', 'claimed', 'started', 'suspended') {submitted_clause}) "
+            f"AND ({' OR '.join(legacy_signals)}) "
+            f"{repo_sql}"
+            f"{label_sql}",
+            (*repo_params, *label_params),
+        ).fetchall()
+        return any(row_machine_matches(r["target_machine"], machine) for r in rows)
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
