@@ -270,9 +270,6 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
         )
         _add_column_if_missing(conn, "v2_session_cleanups", "request_json", "TEXT", sc_cols)
         conn.execute(
-            "UPDATE v2_session_cleanups SET blocks_claim = 1 WHERE blocks_claim = 0"
-        )
-        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS v2_workspace_key_cleanups (
                 dedup_key TEXT PRIMARY KEY,

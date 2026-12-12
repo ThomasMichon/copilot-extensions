@@ -1061,8 +1061,8 @@ def test_concluded_task_failed_stop_holds_slot_and_exclusive_key_until_stopped(
     store.close()
 
 
-def test_http_cleanup_resolves_hashed_caller_or_replays_retained_request_to_stop() -> None:
-    """Covers Round 4 Finding [2]: default HTTP adapter resolves hashed project caller IDs or replays creation."""
+def test_http_cleanup_resolves_hashed_caller_and_never_creates_on_miss() -> None:
+    """Covers Round 5 Finding [1]: teardown resolves hashed project/dir caller IDs without creating a child."""
     from agent_dispatch.core_v2.bridge_adapter import workspace_creation_caller_id
 
     dk = "dispatch:t-99:attempt:1"
@@ -1090,25 +1090,14 @@ def test_http_cleanup_resolves_hashed_caller_or_replays_retained_request_to_stop
     assert client1.stop_session_by_dedup_key(dk, stop_dedup_key="stop-1", project="my-proj") is True
     assert stopped == ["v2-hashed-1"]
 
-    # When GET /sessions misses (e.g. cold/unlisted) and retained creation_request exists, replay resolves & stops!
-    replayed_stop: list[str] = []
-
-    def opener_replay(req: urllib.request.Request, _timeout: float) -> _FakeHttpResponse:
-        if req.full_url.endswith("/health"):
-            return _FakeHttpResponse(
-                200, json.dumps({"protocol_version": 34, "min_protocol_version": 1}).encode()
-            )
+    # When GET /sessions finds no match, teardown MUST fail closed and NEVER call POST /workspace-creations!
+    def opener_miss(req: urllib.request.Request, _timeout: float) -> _FakeHttpResponse:
         if req.get_method() == "GET" and req.full_url.endswith("/api/v1/sessions"):
             return _FakeHttpResponse(200, json.dumps({"sessions": []}).encode())
-        if req.get_method() == "POST" and req.full_url.endswith("/workspace-creations"):
-            return _FakeHttpResponse(200, json.dumps({"session_id": "v2-replayed-2"}).encode())
-        if req.get_method() == "DELETE" and "v2-replayed-2" in req.full_url:
-            replayed_stop.append("v2-replayed-2")
-            return _FakeHttpResponse(204, b"")
-        raise AssertionError(f"unexpected {req.get_method()} {req.full_url}")
+        raise AssertionError(f"teardown must not issue {req.get_method()} {req.full_url}")
 
     client2 = HttpKeyedBridgeClient(
-        base_url="http://127.0.0.1:45865", token="tok", http_opener=opener_replay
+        base_url="http://127.0.0.1:45865", token="tok", http_opener=opener_miss
     )
     assert (
         client2.stop_session_by_dedup_key(
@@ -1117,9 +1106,8 @@ def test_http_cleanup_resolves_hashed_caller_or_replays_retained_request_to_stop
             project="my-proj",
             creation_request={"task_id": "t-99", "target": "rev", "prompt": "p1", "payload": {}},
         )
-        is True
+        is False
     )
-    assert replayed_stop == ["v2-replayed-2"]
 
 
 def test_obsolete_uncertain_launch_steers_closeout_instead_of_abandoning(tmp_path: Path) -> None:
@@ -1240,4 +1228,72 @@ def test_review_timeout_enforced_during_probe_outage_and_claimed_unattached_rest
     r_cl = sup2.run_cycle(now=2040.0)
     assert r_cl.timed_out_rounds == [t2.id]
     assert store.get_task(t2.id).status is TaskStatusV2.DEAD_LETTER  # type: ignore[union-attr]
+    store.close()
+
+
+def test_unlaunched_claim_skips_session_cleanup_and_guards_relabeling_target_dir_and_explicit_suspend(
+    tmp_path: Path,
+) -> None:
+    """Covers Round 5 Findings [2], [3], [4], and [5]."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+
+    # Finding [2]: yielding an unlaunched claim (pending_launch_attempted=False) enqueues
+    # workspace cleanup only, NEVER a blocking session cleanup!
+    t_unlaunched = store.create_task(
+        repo="org/repo",
+        dedup_key="pr:unlaunched",
+        prompt="p",
+        payload={"target_dir": "/tmp/orig"},
+        labels=("pool-a",),
+        now=10.0,
+    ).task
+    cl = store.claim_next("sup-1", repo="org/repo", now=11.0)
+    assert cl is not None
+    store.record_pending_workspace(
+        t_unlaunched.id, "sup-1", expected_attempt=cl.attempt, worktree_id="wt-pre", now=12.0
+    )
+    # Finding [3] & [4]: relabeling active task and changing target_dir during in-flight launch refused!
+    with pytest.raises(TaskStoreError, match="Cannot change labels"):
+        store.update_or_wake_task(
+            repo="org/repo", dedup_key="pr:unlaunched", labels=("pool-b",), now=13.0
+        )
+    with pytest.raises(TaskStoreError, match="Cannot change payload target_dir"):
+        store.update_or_wake_task(
+            repo="org/repo",
+            dedup_key="pr:unlaunched",
+            payload={"target_dir": "/tmp/other"},
+            now=13.5,
+        )
+    store.yield_task(t_unlaunched.id, "sup-1", preserve_pending=False, now=14.0)
+    # Non-blocking cleanup never holds capacity, never blocks workspace release, and never blocks redispatch!
+    assert store.count_active_slots(owner="sup-1", repo="org/repo") == 0
+    assert store.list_workspace_cleanups_with_repo(repo="org/repo") == [
+        ("wt-pre", t_unlaunched.id, "org/repo")
+    ]
+
+    # Finding [5]: explicit suspension while Bridge has receiver-queued work restores STARTED
+    # instead of parking and stranding the accepted steer!
+    class _QueuedReceiverBridge(_HardeningFakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.receiver_queued = False
+
+        def has_pending_receiver_work(self, bridge_session_id: str) -> bool:
+            _ = bridge_session_id
+            return self.receiver_queued
+
+    bridge = _QueuedReceiverBridge()
+    sup = SupervisorV2(
+        store=store, bridge=bridge, supervisor_id="sup-1", repo="org/repo", labels=("pool-a",)
+    )
+    sup.run_cycle(now=20.0)
+    assert store.get_task(t_unlaunched.id).status is TaskStatusV2.STARTED  # type: ignore[union-attr]
+
+    # Worker explicitly suspends while Bridge still holds an accepted queued steer!
+    store.suspend_task(t_unlaunched.id, "sup-1", reason="worker_suspend", now=25.0)
+    bridge.receiver_queued = True
+    r_restore = sup.run_cycle(now=30.0)
+    assert r_restore.parked_sessions == []
+    assert bridge.park_calls == []
+    assert store.get_task(t_unlaunched.id).status is TaskStatusV2.STARTED  # type: ignore[union-attr]
     store.close()

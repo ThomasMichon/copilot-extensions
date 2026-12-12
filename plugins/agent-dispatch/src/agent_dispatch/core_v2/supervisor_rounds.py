@@ -163,6 +163,17 @@ class _SupervisorRoundsMixin:
                 or sup._store.peek_unconsumed_inbox(task.id)
             ):
                 return
+            if self._has_pending_receiver_work(bridge_session_id, status):
+                if sup._store.restore_suspended_to_started(
+                    task.id,
+                    sup._supervisor_id,
+                    expected_attempt=task.attempt,
+                    lease_seconds=sup._lease_seconds,
+                    now=ts,
+                ):
+                    sup._park_failures.pop(att_id, None)
+                    sup._suspended_next_probe.pop(att_id, None)
+                return
             park_fn = getattr(sup._bridge, "park_session", None)
             if callable(park_fn):
                 try:

@@ -549,7 +549,8 @@ class _StoreAttachmentsMixin:
                 "AND (? IS NULL OR COALESCE(wc.target, t.target) IS NULL "
                 "     OR COALESCE(wc.target, t.target) = ?) "
                 "AND NOT EXISTS ("
-                "  SELECT 1 FROM v2_session_cleanups sc WHERE sc.task_id = wc.task_id"
+                "  SELECT 1 FROM v2_session_cleanups sc "
+                "  WHERE sc.task_id = wc.task_id AND sc.blocks_claim = 1"
                 ") "
                 f"{label_sql} "
                 "ORDER BY wc.created_at ASC",
@@ -584,7 +585,8 @@ class _StoreAttachmentsMixin:
                 "AND (? IS NULL OR COALESCE(wc.target, t.target) IS NULL "
                 "     OR COALESCE(wc.target, t.target) = ?) "
                 "AND NOT EXISTS ("
-                "  SELECT 1 FROM v2_session_cleanups sc WHERE sc.task_id = wc.task_id"
+                "  SELECT 1 FROM v2_session_cleanups sc "
+                "  WHERE sc.task_id = wc.task_id AND sc.blocks_claim = 1"
                 ") "
                 f"{label_sql} "
                 "ORDER BY wc.created_at ASC",

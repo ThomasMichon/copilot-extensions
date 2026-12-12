@@ -401,13 +401,14 @@ class _StoreRoundsMixin:
                     and task.parked_at is None
                     and att_sid is not None
                 )
-                if (
-                    exclusive_key is not None
-                    and exclusive_key != task.exclusive_key
-                    and (in_flight_active or has_pending_cleanup or unparked_suspended)
-                ):
+                restricted = in_flight_active or has_pending_cleanup or unparked_suspended
+                if exclusive_key is not None and exclusive_key != task.exclusive_key and restricted:
                     raise TaskStoreError(
                         f"Cannot change exclusive_key on active, unparked, or teardown-pending task {task.id!r}"
+                    )
+                if labels is not None and normalize_labels(labels) != task.labels and restricted:
+                    raise TaskStoreError(
+                        f"Cannot change labels on active, unparked, or teardown-pending task {task.id!r}"
                     )
 
                 # Preserve the immutable creation_prompt while an unattached keyed
@@ -419,6 +420,14 @@ class _StoreRoundsMixin:
                     and task.pending_dedup_key is not None
                     and (task.status in HELD_STATUSES or task.pending_launch_attempted)
                 )
+                if (
+                    preserve_creation_prompt
+                    and payload is not None
+                    and payload.get("target_dir") != task.payload.get("target_dir")
+                ):
+                    raise TaskStoreError(
+                        f"Cannot change payload target_dir on task {task.id!r} while keyed launch is pending"
+                    )
                 next_prompt = (
                     task.prompt
                     if preserve_creation_prompt
@@ -638,20 +647,13 @@ class _StoreRoundsMixin:
                             "VALUES (?, ?, ?, ?, ?)",
                             (task.pending_worktree_id, task_id, task.repo, task.target, ts),
                         )
-                    if task.pending_dedup_key:
+                    elif task.pending_dedup_key:
                         store._conn.execute(
-                            "INSERT OR IGNORE INTO v2_session_cleanups "
-                            "(dedup_key, task_id, bridge_session_id, repo, target, created_at) "
-                            "VALUES (?, ?, NULL, ?, ?, ?)",
+                            "INSERT OR IGNORE INTO v2_workspace_key_cleanups "
+                            "(dedup_key, task_id, repo, target, created_at) "
+                            "VALUES (?, ?, ?, ?, ?)",
                             (task.pending_dedup_key, task_id, task.repo, task.target, ts),
                         )
-                        if not task.pending_worktree_id:
-                            store._conn.execute(
-                                "INSERT OR IGNORE INTO v2_workspace_key_cleanups "
-                                "(dedup_key, task_id, repo, target, created_at) "
-                                "VALUES (?, ?, ?, ?, ?)",
-                                (task.pending_dedup_key, task_id, task.repo, task.target, ts),
-                            )
                     store._conn.execute(
                         "UPDATE tasks SET status = 'abandoned', owner = NULL, lease_until = NULL, "
                         "round_started_at = NULL, suspended_at = NULL, suspend_reason = NULL, "
@@ -743,24 +745,6 @@ class _StoreRoundsMixin:
                 if store._conn.in_transaction:
                     store._conn.execute("ROLLBACK")
                 raise
-
-    def mark_suspended_parked(
-        self,
-        task_id: str,
-        *,
-        expected_attempt: int,
-        now: float | None = None,
-    ) -> bool:
-        """Record that a suspended task's Bridge session is parked, freeing its slot and exclusive_key."""
-        store = cast("TaskStoreV2", self)
-        ts = time.time() if now is None else float(now)
-        with store._lock:
-            cur = store._conn.execute(
-                "UPDATE tasks SET parked_at = COALESCE(parked_at, ?), updated_at = ? "
-                "WHERE id = ? AND status = 'suspended' AND attempt = ? AND parked_at IS NULL",
-                (ts, ts, task_id, expected_attempt),
-            )
-            return cur.rowcount > 0
 
     def reconcile_lost_suspended_attachment(
         self,

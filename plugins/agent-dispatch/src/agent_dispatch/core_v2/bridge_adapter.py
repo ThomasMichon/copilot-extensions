@@ -696,13 +696,14 @@ class HttpKeyedBridgeClient:
         project: str | None = None,
         creation_request: dict[str, Any] | None = None,
     ) -> bool:
-        """Stop any session created for ``dedup_key`` via owner-supported lookup or keyed replay.
+        """Stop any session created for ``dedup_key`` via non-creating lookup, failing closed.
 
         Keyed workspace creation stamps ``caller_id = acquisition:creation:<digest>``
         rather than the raw ``dedup_key``, so an empty ``GET /api/v1/sessions``
-        match is NOT proof of absence. Checks ``session_key_lookup``, hashed
-        project caller IDs, and — when original ``creation_request`` metadata is
-        retained — idempotent replay followed by immediate stop before returning ``True``.
+        match is NOT proof of absence. Never invokes ``ensure_session`` during
+        teardown (which could spawn a child for a cancelled task that never
+        reached Bridge). Checks ``session_key_lookup`` and hashed project /
+        directory caller IDs via ``GET /api/v1/sessions``.
         """
         if self._session_key_lookup is not None:
             resolved_sid = self._session_key_lookup(dedup_key)
@@ -719,6 +720,11 @@ class HttpKeyedBridgeClient:
         expected_callers = {dedup_key}
         if project:
             expected_callers.add(workspace_creation_caller_id(project, dedup_key))
+        if isinstance(creation_request, dict):
+            req_payload = creation_request.get("payload")
+            raw_dir = req_payload.get("target_dir") if isinstance(req_payload, dict) else None
+            if isinstance(raw_dir, str) and raw_dir.strip():
+                expected_callers.add(workspace_creation_caller_id(raw_dir.strip(), dedup_key))
         matched = False
         for item in body["sessions"]:
             if not isinstance(item, dict):
@@ -732,29 +738,7 @@ class HttpKeyedBridgeClient:
             status = str(item.get("status") or "").lower()
             if sid and status != "ended":
                 self.stop_session(sid, dedup_key=stop_dedup_key)
-        if matched:
-            return True
-        if isinstance(creation_request, dict):
-            req_target = creation_request.get("target")
-            req_wt = creation_request.get("worktree_id")
-            req_prompt = str(creation_request.get("prompt") or "")
-            req_task_id = str(creation_request.get("task_id") or "")
-            req_payload = creation_request.get("payload")
-            raw_dir = req_payload.get("target_dir") if isinstance(req_payload, dict) else None
-            target_dir = raw_dir.strip() if isinstance(raw_dir, str) and raw_dir.strip() else None
-            ref = self.ensure_session(
-                dedup_key=dedup_key,
-                target=str(req_target) if isinstance(req_target, str) and req_target else None,
-                worktree_id=str(req_wt) if isinstance(req_wt, str) and req_wt else None,
-                prompt=req_prompt,
-                task_id=req_task_id,
-                project=project,
-                target_dir=target_dir,
-                replay_only=bool(target_dir and not req_wt),
-            )
-            self.stop_session(ref.session_id, dedup_key=stop_dedup_key)
-            return True
-        return False
+        return matched
 
 
 def _extract_created_worktree_id(created: dict[str, Any]) -> str | None:
