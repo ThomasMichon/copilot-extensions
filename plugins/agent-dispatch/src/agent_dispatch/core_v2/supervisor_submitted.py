@@ -80,13 +80,32 @@ class _SupervisorSubmittedMixin:
                     now=ts,
                 )
             return
+        state = status.state.lower()
+        is_parked = task.parked_at is not None
+        if is_parked and state != "stopped":
+            # A parked submitted session was resumed directly through Bridge:
+            # clear stale parked_at before admission so count_active_slots()
+            # accounts for this live worker and an idle session can re-park.
+            if not sup._store.clear_submitted_parked(
+                task.id,
+                expected_attempt=task.attempt,
+                expected_attachment_id=att_id,
+                expected_bridge_session_id=bridge_session_id,
+                now=ts,
+            ):
+                sup._park_failures.pop(att_id, None)
+                sup._suspended_next_probe.pop(att_id, None)
+                return
+            sup._park_failures.pop(att_id, None)
+            sup._suspended_next_probe.pop(att_id, None)
+            is_parked = False
         if has_closeout:
             sup._park_failures.pop(att_id, None)
             # Capacity-gate a NEW closeout resume on a parked submitted task so
             # resuming it never exceeds max_concurrent; allow an already-persisted
             # closeout delivery (already counted in count_active_slots) to settle.
             if (
-                task.parked_at is not None
+                is_parked
                 and task.pending_closeout_delivery_key is None
                 and sup._active_held_count() >= sup._max_concurrent
             ):
@@ -95,14 +114,13 @@ class _SupervisorSubmittedMixin:
                 task, att_id, bridge_session_id, ts=ts, report=report, bridge_status=status
             )
             return
-        state = status.state.lower()
         if state == "stopped":
             sup._park_failures.pop(att_id, None)
             sup._suspended_next_probe[att_id] = ts + sup._suspended_probe_interval_seconds
-            if task.parked_at is None:
+            if not is_parked:
                 sup._store.mark_submitted_parked(task.id, expected_attempt=task.attempt, now=ts)
             return
-        if state == "idle" and task.parked_at is None:
+        if state == "idle":
             queue_state = sup._has_pending_receiver_work(bridge_session_id, status)
             # Recheck current DB state AFTER both Bridge probes so a concurrent
             # evaluator rejection/resume or closeout is never force-parked.

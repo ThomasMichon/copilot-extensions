@@ -794,6 +794,31 @@ class _StoreLifecycleMixin:
             )
             return cur.rowcount > 0
 
+    def clear_suspended_parked(
+        self,
+        task_id: str,
+        *,
+        expected_attempt: int,
+        expected_attachment_id: int,
+        expected_bridge_session_id: str,
+        now: float | None = None,
+    ) -> bool:
+        """Clear a stale ``parked_at`` marker when a parked suspended session is observed live again."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            cur = store._conn.execute(
+                "UPDATE tasks SET parked_at = NULL, updated_at = ? "
+                "WHERE id = ? AND status = 'suspended' AND attempt = ? AND parked_at IS NOT NULL "
+                "AND EXISTS ("
+                "  SELECT 1 FROM task_attachments a "
+                "  WHERE a.id = ? AND a.task_id = tasks.id "
+                "    AND a.bridge_session_id = ? AND a.detached_at IS NULL"
+                ")",
+                (ts, task_id, expected_attempt, expected_attachment_id, expected_bridge_session_id),
+            )
+            return cur.rowcount > 0
+
     def mark_submitted_parked(
         self,
         task_id: str,
@@ -810,6 +835,32 @@ class _StoreLifecycleMixin:
                 "WHERE id = ? AND status = 'submitted' AND require_verification = 1 "
                 "AND attempt = ? AND parked_at IS NULL",
                 (ts, task_id, expected_attempt),
+            )
+            return cur.rowcount > 0
+
+    def clear_submitted_parked(
+        self,
+        task_id: str,
+        *,
+        expected_attempt: int,
+        expected_attachment_id: int,
+        expected_bridge_session_id: str,
+        now: float | None = None,
+    ) -> bool:
+        """Clear a stale ``parked_at`` marker when a parked submitted session is observed live again."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            cur = store._conn.execute(
+                "UPDATE tasks SET parked_at = NULL, updated_at = ? "
+                "WHERE id = ? AND status = 'submitted' AND require_verification = 1 "
+                "AND attempt = ? AND parked_at IS NOT NULL "
+                "AND EXISTS ("
+                "  SELECT 1 FROM task_attachments a "
+                "  WHERE a.id = ? AND a.task_id = tasks.id "
+                "    AND a.bridge_session_id = ? AND a.detached_at IS NULL"
+                ")",
+                (ts, task_id, expected_attempt, expected_attachment_id, expected_bridge_session_id),
             )
             return cur.rowcount > 0
 

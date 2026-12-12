@@ -4002,3 +4002,118 @@ def test_round25_pre_alloc_project_persistence_and_ownerless_retained_v2_namespa
     _assert_resolved_project("submitted")
     s2.close()
 
+
+def test_round26_external_resume_clears_stale_submitted_parked_at_and_reparks(tmp_path: Path) -> None:
+    """Externally resuming a parked submitted session clears parked_at before admission and allows re-parking."""
+    repo = "forge.example/org/app"
+
+    class _FailParkOnceBridge(_FakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_next_park = False
+
+        def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+            if self.fail_next_park:
+                self.fail_next_park = False
+                raise RuntimeError("transient park failure")
+            super().park_session(bridge_session_id, dedup_key=dedup_key)
+
+    # Case 1: Parked submitted session externally resumed to running -> blocks admission past max_concurrent,
+    # then once it turns idle on the next cycle, re-parks promptly and allows the queued task to admit.
+    db1 = tmp_path / "r26-ext-running.db"
+    q1 = TaskQueue(db1)
+    s1 = TaskStoreV2(db1)
+    b1 = _FailParkOnceBridge()
+    w1 = _FakeWorkspaces()
+    sup1 = SupervisorV2(
+        store=s1, bridge=b1, workspaces=w1, supervisor_id="lane:r26",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+        max_concurrent=1, suspended_probe_interval_seconds=60.0,
+    )
+    t1 = q1.create(
+        "Submitted 1", repo=repo, prompt="p1", labels=["pr-review"],
+        require_verification=True, evaluator_ref="eval-1", now=10.0,
+    )
+    assert isinstance(t1, Task)
+    assert sup1.run_cycle(now=12.0).dispatched == [t1.id]
+    att1 = s1.active_attachment(t1.id)
+    assert att1 is not None
+    q1.complete(t1.id, "lane:r26", result={"ok": True}, now=14.0)
+    b1.sessions[att1.bridge_session_id] = "idle"
+    rep_park = sup1.run_cycle(now=16.0)
+    assert rep_park.parked_sessions == [t1.id]
+    rec1 = s1.get_task(t1.id)
+    assert rec1 is not None and rec1.parked_at is not None
+    assert s1.count_active_slots(owner="lane:r26", repo=repo, target="pr-reviewer", labels=["pr-review"]) == 0
+
+    # External Bridge resume brings the parked session back to running while a second task waits in queue.
+    b1.sessions[att1.bridge_session_id] = "running"
+    t2 = s1.create_task(repo=repo, prompt="p2", labels=["pr-review"], now=70.0).task
+    rep_running = sup1.run_cycle(now=80.0)
+    assert rep_running.dispatched == []  # stale parked_at cleared BEFORE admission -> slot held!
+    rec1_live = s1.get_task(t1.id)
+    assert rec1_live is not None and rec1_live.parked_at is None
+    assert s1.count_active_slots(owner="lane:r26", repo=repo, target="pr-reviewer", labels=["pr-review"]) == 1
+
+    # On the very next cycle (no 60s wait because probe timer was cleared), session turns idle -> re-parks & t2 admits!
+    b1.sessions[att1.bridge_session_id] = "idle"
+    rep_repark = sup1.run_cycle(now=82.0)
+    assert rep_repark.parked_sessions == [t1.id]
+    assert rep_repark.dispatched == [t2.id]
+    rec1_reparked = s1.get_task(t1.id)
+    assert rec1_reparked is not None and rec1_reparked.parked_at is not None
+
+    # Case 2: Parked submitted session externally resumed directly to idle -> clears stale parked_at and re-parks;
+    # if park_session fails, parked_at remains cleared so count_active_slots() blocks over-admission.
+    s1.complete_task(t2.id, worker="lane:r26", result={"ok": True}, now=90.0)
+    sup1.run_cycle(now=92.0)  # cleans up t2
+    b1.sessions[att1.bridge_session_id] = "idle"
+    b1.fail_next_park = True
+    t3 = s1.create_task(repo=repo, prompt="p3", labels=["pr-review"], now=150.0).task
+    rep_fail = sup1.run_cycle(now=160.0)
+    assert rep_fail.dispatched == []  # park failed, parked_at stayed cleared -> slot held!
+    rec1_after_fail = s1.get_task(t1.id)
+    assert rec1_after_fail is not None and rec1_after_fail.parked_at is None
+    assert s1.count_active_slots(owner="lane:r26", repo=repo, target="pr-reviewer", labels=["pr-review"]) == 1
+
+    # After backoff, re-park succeeds and t3 admits.
+    rep_ok = sup1.run_cycle(now=200.0)
+    assert rep_ok.parked_sessions == [t1.id]
+    assert rep_ok.dispatched == [t3.id]
+    rec1_final = s1.get_task(t1.id)
+    assert rec1_final is not None and rec1_final.parked_at is not None
+
+    # Case 3: Attachment/attempt/status guard on clear_submitted_parked.
+    assert not s1.clear_submitted_parked(
+        t1.id, expected_attempt=rec1_final.attempt + 1,
+        expected_attachment_id=att1.id, expected_bridge_session_id=att1.bridge_session_id, now=205.0,
+    )
+    assert not s1.clear_submitted_parked(
+        t1.id, expected_attempt=rec1_final.attempt,
+        expected_attachment_id=att1.id + 999, expected_bridge_session_id=att1.bridge_session_id, now=205.0,
+    )
+    assert not s1.clear_submitted_parked(
+        t1.id, expected_attempt=rec1_final.attempt,
+        expected_attachment_id=att1.id, expected_bridge_session_id="wrong-sid", now=205.0,
+    )
+    # Concurrent evaluator rejection (status='started' with parked_at retained) must NOT be cleared.
+    sub_row = q1.get(t1.id)
+    assert sub_row is not None
+    q1.reject_submission(
+        t1.id,
+        reason="rework",
+        expected_generation=sub_row.generation,
+        expected_owner_session_id=sub_row.owner_session_id,
+        expected_completed_by=sub_row.completed_by,
+        expected_updated_at=sub_row.updated_at,
+        now=206.0,
+    )
+    assert not s1.clear_submitted_parked(
+        t1.id, expected_attempt=rec1_final.attempt,
+        expected_attachment_id=att1.id, expected_bridge_session_id=att1.bridge_session_id, now=207.0,
+    )
+    rec1_rej = s1.get_task(t1.id)
+    assert rec1_rej is not None and rec1_rej.status.value == "started" and rec1_rej.parked_at is not None
+    s1.close()
+
+

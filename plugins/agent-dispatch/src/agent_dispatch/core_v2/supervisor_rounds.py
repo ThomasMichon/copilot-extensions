@@ -339,6 +339,19 @@ class _SupervisorRoundsMixin:
                     sup._park_failures.pop(att_id, None)
                     sup._suspended_next_probe.pop(att_id, None)
                 return
+            if task.parked_at is not None:
+                if not sup._store.clear_suspended_parked(
+                    task.id,
+                    expected_attempt=task.attempt,
+                    expected_attachment_id=att_id,
+                    expected_bridge_session_id=bridge_session_id,
+                    now=ts,
+                ):
+                    sup._park_failures.pop(att_id, None)
+                    sup._suspended_next_probe.pop(att_id, None)
+                    return
+                sup._park_failures.pop(att_id, None)
+                sup._suspended_next_probe.pop(att_id, None)
             if queue_state is None:
                 fails = sup._park_failures.get(att_id, 0) + 1
                 sup._park_failures[att_id] = fails
