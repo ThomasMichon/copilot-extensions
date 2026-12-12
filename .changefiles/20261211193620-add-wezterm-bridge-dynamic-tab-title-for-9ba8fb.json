@@ -1,0 +1,9 @@
+{
+  "comment": "Add WezTerm bridge, dynamic tab title formatter, direct mux/SSH attach, parked recovery tab restore, and Lua bridge generator (#16200)",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "minor"
+    }
+  ]
+}

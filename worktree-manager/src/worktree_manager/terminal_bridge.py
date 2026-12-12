@@ -1,0 +1,737 @@
+"""WezTerm + Worktree Manager terminal bridge over local ``status-monitor`` feeds.
+
+Reads local ``worktrees-read`` and mirrored ``fleet-mirror-read`` state from
+the resident ``status-monitor`` loopback endpoint (<10 ms warm read, zero SSH),
+formats compact tab titles, builds direct ``psmux``/``tmux``/``ssh -t`` attach
+and safe parked recovery-resume commands, and plans/applies tab reconciliation
+through ``terminal-control-v1``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import select
+import shlex
+import socket
+import sys
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from machine_transport import resolve_machine_selection, resolve_ssh_target
+
+from . import machine_roster, remote_terminal_launch
+
+_MAX_FRAME_BYTES = 256 * 1024
+_DEFAULT_TIMEOUT_S = 2.0
+_MAX_TAB_TITLE_LEN = 96
+
+_SAFE_MUX_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SAFE_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_SAFE_WORKTREE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+_TERMINAL_STATES = frozenset({"completed", "finalized", "archived", "removed", "merged", "closed"})
+_ATTENTION_STATES = frozenset({"attention", "needs_attention", "blocked", "conflict", "error", "failed"})
+_ACTIVE_STATES = frozenset({"active", "working", "in_progress", "running", "dirty"})
+
+# Unicode status glyphs matching the terminal UX spec.
+GLYPH_DIRTY = "\u271a"    # ✚ active / uncommitted changes
+GLYPH_CLEAN = "\u2713"    # ✓ clean / idle
+GLYPH_ATTN = "\u26a0"     # ⚠ needs attention / conflict / error
+GLYPH_PARKED = "\u23f8"   # ⏸ parked recovery candidate
+GLYPH_PULSE = "\u27f3"    # ⟳ live pulse (agent actively running)
+
+
+def _request_bytes(token: str, action: str, payload: dict[str, Any]) -> bytes:
+    return (
+        json.dumps(
+            {"version": 1, "token": token, "action": action, "payload": payload},
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        + b"\n"
+    )
+
+
+def _read_line(
+    sock: socket.socket,
+    *,
+    deadline: float,
+    max_bytes: int = _MAX_FRAME_BYTES,
+) -> bytes | None:
+    pending = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("resident control response timed out")
+        readable, _, _ = select.select([sock], [], [], min(remaining, 0.1))
+        if not readable:
+            continue
+        chunk = sock.recv(65536)
+        if not chunk:
+            return bytes(pending) if pending else None
+        pending.extend(chunk)
+        if len(pending) > max_bytes:
+            raise ValueError("resident control response exceeded frame bound")
+        if b"\n" in pending:
+            return bytes(pending.partition(b"\n")[0])
+
+
+def _default_runtime_home() -> Path:
+    override = os.environ.get("AGENT_WORKTREES_HOME", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".agent-worktrees"
+
+
+def _resident_call(
+    action: str,
+    payload: dict[str, Any],
+    *,
+    runtime_home: Path | None = None,
+    timeout: float = _DEFAULT_TIMEOUT_S,
+) -> dict[str, Any] | None:
+    """Send one authenticated point request to the local loopback ``status-monitor``."""
+    from zdd import routing
+
+    root = runtime_home if runtime_home is not None else _default_runtime_home()
+    deadline = time.monotonic() + max(0.2, float(timeout))
+    try:
+        endpoint = routing.read_active_endpoint(root / "status-monitor-routing")
+        if endpoint is None or endpoint.client_host not in {"127.0.0.1", "::1"}:
+            return None
+        token_path = root / "status-monitor-control.token"
+        if not token_path.is_file():
+            return None
+        token = token_path.read_text(encoding="utf-8").strip()
+        if not token:
+            return None
+        with socket.create_connection(
+            (endpoint.client_host, endpoint.port),
+            timeout=min(timeout, 0.5),
+        ) as sock:
+            sock.sendall(_request_bytes(token, action, payload))
+            raw = _read_line(sock, deadline=deadline)
+        if not raw:
+            return None
+        decoded = json.loads(raw.decode("utf-8"))
+        result = decoded.get("result") if isinstance(decoded, dict) else None
+        return result if isinstance(result, dict) else None
+    except Exception:
+        return None
+
+
+def call_resident_terminal_control(
+    payload: dict[str, Any],
+    *,
+    runtime_home: Path | None = None,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Invoke ``terminal-control-v1`` on the local resident ``status-monitor``."""
+    result = _resident_call(
+        "terminal-control",
+        {"contract_version": 1, **payload},
+        runtime_home=runtime_home,
+        timeout=timeout,
+    )
+    if result is None:
+        return {
+            "ok": False,
+            "contract_version": 1,
+            "error": {
+                "code": "monitor-unavailable",
+                "message": "resident status-monitor is unavailable or lacks terminal-control-v1",
+            },
+        }
+    return result
+
+
+def format_machine_tag(machine: str, env: str = "") -> str:
+    """Render a compact, readable machine/environment badge for tab titles."""
+    clean_machine = re.sub(r"[^A-Za-z0-9._-]+", "", (machine or "").strip()) or "local"
+    clean_env = (env or "").strip().lower()
+    if len(clean_machine) > 12:
+        clean_machine = clean_machine[:12]
+    if clean_env == "wsl" and not clean_machine.lower().endswith("wsl"):
+        return f"[{clean_machine}/WSL]"
+    return f"[{clean_machine}]"
+
+
+def derive_codename_and_id4(worktree_id: str, codename: str = "") -> tuple[str, str]:
+    """Split a canonical ``<slug>-<hex4>`` worktree ID into ``(codename, id4)``."""
+    wt = (worktree_id or "").strip()
+    parts = wt.rsplit("-", 1)
+    if len(parts) == 2 and len(parts[1]) == 4 and all(c in "0123456789abcdefABCDEF" for c in parts[1]):
+        derived_codename = codename.strip() or parts[0]
+        return derived_codename, parts[1].lower()
+    return (codename.strip() or wt), wt[-4:] if len(wt) >= 4 else wt
+
+
+def disposition_glyph(
+    *,
+    state: str,
+    dirty: bool,
+    recovery_candidate: bool,
+    mux_live: bool,
+) -> str:
+    """Choose the single-character disposition indicator for a tab title."""
+    norm_state = (state or "").strip().lower()
+    if recovery_candidate and not mux_live:
+        return GLYPH_PARKED
+    if norm_state in _ATTENTION_STATES:
+        return GLYPH_ATTN
+    if dirty or norm_state in _ACTIVE_STATES:
+        return GLYPH_DIRTY
+    return GLYPH_CLEAN
+
+
+def format_tab_title(
+    *,
+    machine: str,
+    env: str,
+    worktree_id: str,
+    codename: str = "",
+    state: str = "",
+    dirty: bool = False,
+    live_pulse: bool = False,
+    recovery_candidate: bool = False,
+    mux_live: bool = False,
+) -> str:
+    """Format a compact, single-line dynamic tab title for WezTerm/terminal UIs.
+
+    Encodes machine tag, codename, 4-char worktree ID, disposition glyph, and
+    optional live pulse indicator while staying well within tab width bounds.
+    """
+    tag = format_machine_tag(machine, env)
+    slug, id4 = derive_codename_and_id4(worktree_id, codename)
+    # Remove any accidental control characters from labels.
+    slug = re.sub(r"[\r\n\t\x00]+", " ", slug).strip()
+    glyph = disposition_glyph(
+        state=state,
+        dirty=dirty,
+        recovery_candidate=recovery_candidate,
+        mux_live=mux_live,
+    )
+    tail = f" {glyph} {GLYPH_PULSE}" if live_pulse else f" {glyph}"
+    identity = f"{slug}-{id4}" if slug and not slug.endswith(f"-{id4}") and id4 else (slug or worktree_id)
+    title = f"{tag} {identity}{tail}".strip()
+    if len(title) > _MAX_TAB_TITLE_LEN:
+        budget = max(8, _MAX_TAB_TITLE_LEN - len(tag) - len(tail) - len(id4) - 4)
+        short_slug = slug[:budget].rstrip("-")
+        identity = f"{short_slug}-{id4}" if short_slug else id4
+        title = f"{tag} {identity}{tail}".strip()
+    return title
+
+
+@dataclass(frozen=True)
+class TerminalWorktreeEntry:
+    """Unified local + mirrored remote worktree descriptor for terminal bridges."""
+
+    project: str
+    worktree_id: str
+    id4: str
+    codename: str
+    title: str
+    machine: str
+    env: str
+    is_local: bool
+    state: str
+    dirty: bool
+    live_pulse: bool
+    mux_session: str | None
+    mux_live: bool
+    recovery_candidate: bool
+    startup_policy: str
+    path: str
+    ssh_alias: str | None
+    ssh_shell: str | None
+    tab_title: str
+    attach_argv: tuple[str, ...]
+    parked_resume_argv: tuple[str, ...] | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "project": self.project,
+            "worktree_id": self.worktree_id,
+            "id4": self.id4,
+            "codename": self.codename,
+            "title": self.title,
+            "machine": self.machine,
+            "env": self.env,
+            "is_local": self.is_local,
+            "state": self.state,
+            "dirty": self.dirty,
+            "live_pulse": self.live_pulse,
+            "mux_session": self.mux_session,
+            "mux_live": self.mux_live,
+            "recovery_candidate": self.recovery_candidate,
+            "startup_policy": self.startup_policy,
+            "path": self.path,
+            "ssh_alias": self.ssh_alias,
+            "ssh_shell": self.ssh_shell,
+            "tab_title": self.tab_title,
+            "attach_argv": list(self.attach_argv),
+            "parked_resume_argv": (
+                list(self.parked_resume_argv) if self.parked_resume_argv is not None else None
+            ),
+        }
+
+
+def _validate_safe_token(value: str, pattern: re.Pattern[str], label: str) -> str:
+    text = (value or "").strip()
+    if not pattern.fullmatch(text):
+        raise ValueError(f"invalid {label}: {value!r}")
+    return text
+
+
+def build_direct_attach_argv(
+    *,
+    project: str,
+    worktree_id: str,
+    is_local: bool,
+    env: str,
+    mux_session: str | None,
+    mux_live: bool,
+    ssh_alias: str | None = None,
+    ssh_shell: str | None = None,
+    local_mux_bin: str | None = None,
+    project_command: str | None = None,
+) -> list[str]:
+    """Build a direct zero-Picker attach command for a local or remote worktree."""
+    safe_project = _validate_safe_token(project, _SAFE_PROJECT_RE, "project")
+    safe_wt = _validate_safe_token(worktree_id, _SAFE_WORKTREE_ID_RE, "worktree_id")
+    norm_env = (env or "").strip().lower()
+    is_windows = norm_env in {"win", "windows"} or (not norm_env and os.name == "nt")
+
+    if mux_live and mux_session:
+        safe_session = _validate_safe_token(mux_session, _SAFE_MUX_SESSION_RE, "mux_session")
+        if is_local:
+            mux_bin = local_mux_bin or ("psmux" if is_windows else "tmux")
+            return [mux_bin, "attach-session", "-t", f"={safe_session}"]
+        alias = (ssh_alias or "").strip()
+        if alias and not alias.startswith("-") and not any(ch.isspace() for ch in alias):
+            shell = (ssh_shell or ("pwsh" if is_windows else "bash")).strip().lower()
+            if shell in {"pwsh", "powershell", "pwsh.exe", "powershell.exe"}:
+                remote_cmd = remote_terminal_launch.shell_command(
+                    shell, ["psmux", "attach-session", "-t", f"={safe_session}"],
+                )
+            else:
+                remote_cmd = f"tmux attach-session -t ={shlex.quote(safe_session)}"
+            return ["ssh", "-t", alias, remote_cmd]
+
+    if is_local:
+        cmd = (project_command or safe_project).strip()
+        return [cmd, "--worktree-id", safe_wt]
+
+    alias = (ssh_alias or "").strip()
+    if alias and not alias.startswith("-") and not any(ch.isspace() for ch in alias):
+        shell = (ssh_shell or ("pwsh" if is_windows else "bash")).strip().lower()
+        remote_cmd = remote_terminal_launch.shell_command(
+            shell, [safe_project, "--worktree-id", safe_wt],
+        )
+        return ["ssh", "-t", alias, remote_cmd]
+
+    cmd = (project_command or safe_project).strip()
+    return [cmd, "--worktree-id", safe_wt]
+
+
+def build_parked_resume_argv(
+    *,
+    project: str,
+    worktree_id: str,
+    machine: str = "",
+    title: str = "",
+    manager_command: Sequence[str] | None = None,
+) -> list[str]:
+    """Build a safe parked-tab prompt command that waits for explicit one-key Resume."""
+    safe_project = _validate_safe_token(project, _SAFE_PROJECT_RE, "project")
+    safe_wt = _validate_safe_token(worktree_id, _SAFE_WORKTREE_ID_RE, "worktree_id")
+    base = list(manager_command) if manager_command else [sys.executable, "-m", "worktree_manager"]
+    argv = [
+        *base,
+        "terminal",
+        "parked-prompt",
+        "--project",
+        safe_project,
+        "--worktree-id",
+        safe_wt,
+    ]
+    if machine.strip():
+        argv.extend(["--machine", machine.strip()])
+    clean_title = re.sub(r"[\r\n\t\x00]+", " ", title or "").strip()
+    if clean_title:
+        argv.extend(["--title", clean_title[:120]])
+    return argv
+
+
+def _entry_from_row(
+    row: Mapping[str, Any],
+    *,
+    project: str,
+    is_local: bool,
+    fallback_machine: str = "",
+    fallback_env: str = "",
+    ssh_alias: str | None = None,
+    ssh_shell: str | None = None,
+    manager_command: Sequence[str] | None = None,
+) -> TerminalWorktreeEntry | None:
+    wt_id = str(row.get("id") or row.get("worktree_id") or "").strip()
+    if not wt_id or not _SAFE_WORKTREE_ID_RE.fullmatch(wt_id):
+        return None
+    codename, id4 = derive_codename_and_id4(wt_id, str(row.get("codename") or ""))
+    title = str(row.get("title") or "").strip()
+    machine = str(row.get("machine") or fallback_machine or "local").strip()
+    env = str(row.get("environment") or row.get("env") or row.get("platform") or fallback_env or "").strip()
+    state = str(row.get("status") or row.get("state") or "").strip().lower()
+    dirty = bool(row.get("dirty") or row.get("has_uncommitted_changes"))
+    mux_session_raw = str(row.get("mux_session") or row.get("tmux_session") or "").strip()
+    mux_live = bool(row.get("mux_live") or row.get("tmux_live") or row.get("has_live_mux"))
+    if not mux_session_raw and mux_live:
+        mux_session_raw = f"wt-{wt_id.replace('.', '_')}"
+    mux_session = mux_session_raw if mux_session_raw and _SAFE_MUX_SESSION_RE.fullmatch(mux_session_raw) else None
+    live_pulse = bool(
+        row.get("live_pulse")
+        or row.get("agent_active")
+        or (mux_live and state in _ACTIVE_STATES)
+    )
+    recovery_candidate = bool(row.get("recovery_candidate", False))
+    startup_policy = str(row.get("startup_policy") or "manual").strip().lower()
+    if startup_policy not in {"manual", "reopen-tab", "auto-embody"}:
+        startup_policy = "manual"
+    path = str(row.get("path") or "").strip()
+
+    tab_title = format_tab_title(
+        machine=machine,
+        env=env,
+        worktree_id=wt_id,
+        codename=codename,
+        state=state,
+        dirty=dirty,
+        live_pulse=live_pulse,
+        recovery_candidate=recovery_candidate,
+        mux_live=mux_live,
+    )
+    attach_argv = tuple(
+        build_direct_attach_argv(
+            project=project,
+            worktree_id=wt_id,
+            is_local=is_local,
+            env=env,
+            mux_session=mux_session,
+            mux_live=mux_live,
+            ssh_alias=ssh_alias,
+            ssh_shell=ssh_shell,
+        )
+    )
+    needs_parked = is_local and not mux_live and (
+        recovery_candidate or startup_policy == "reopen-tab"
+    ) and state not in _TERMINAL_STATES
+    parked_argv = (
+        tuple(
+            build_parked_resume_argv(
+                project=project,
+                worktree_id=wt_id,
+                machine=machine,
+                title=title or codename,
+                manager_command=manager_command,
+            )
+        )
+        if needs_parked
+        else None
+    )
+    return TerminalWorktreeEntry(
+        project=project,
+        worktree_id=wt_id,
+        id4=id4,
+        codename=codename,
+        title=title,
+        machine=machine,
+        env=env,
+        is_local=is_local,
+        state=state,
+        dirty=dirty,
+        live_pulse=live_pulse,
+        mux_session=mux_session,
+        mux_live=mux_live,
+        recovery_candidate=recovery_candidate,
+        startup_policy=startup_policy,
+        path=path,
+        ssh_alias=ssh_alias,
+        ssh_shell=ssh_shell,
+        tab_title=tab_title,
+        attach_argv=attach_argv,
+        parked_resume_argv=parked_argv,
+    )
+
+
+def _resolve_peer_ssh(
+    roster_entries: Any,
+    machine: str,
+    env: str,
+) -> tuple[str | None, str | None]:
+    if not roster_entries or not machine:
+        return None, None
+    try:
+        selected = resolve_machine_selection(
+            roster_entries, machine, env or None, allow_physical_context=True,
+        )
+        if selected.entry is None:
+            return None, None
+        alias, shell = resolve_ssh_target(selected.entry)
+        return (alias or None), (shell or None)
+    except Exception:
+        return None, None
+
+
+def read_warm_snapshot(
+    project: str,
+    *,
+    runtime_home: Path | None = None,
+    timeout: float = _DEFAULT_TIMEOUT_S,
+    resident_caller: Callable[..., dict[str, Any] | None] | None = None,
+    manager_command: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Read unified local + mirrored remote worktrees from resident ``status-monitor``."""
+    safe_project = _validate_safe_token(project, _SAFE_PROJECT_RE, "project")
+    caller = resident_caller if resident_caller is not None else _resident_call
+
+    local_resp = caller(
+        "worktrees-read",
+        {"contract_version": 1, "project": safe_project},
+        runtime_home=runtime_home,
+        timeout=timeout,
+    )
+    local_available = bool(isinstance(local_resp, dict) and local_resp.get("ok") is True)
+    entries: list[TerminalWorktreeEntry] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    if local_available and isinstance(local_resp, dict):
+        raw_rows = local_resp.get("worktrees")
+        if isinstance(raw_rows, list):
+            for raw in raw_rows:
+                if not isinstance(raw, Mapping):
+                    continue
+                entry = _entry_from_row(
+                    raw,
+                    project=safe_project,
+                    is_local=True,
+                    manager_command=manager_command,
+                )
+                if entry is not None:
+                    seen_keys.add((entry.machine.lower(), entry.worktree_id))
+                    entries.append(entry)
+
+    mirror_resp = caller(
+        "fleet-mirror-read",
+        {"contract_version": 1, "project": safe_project},
+        runtime_home=runtime_home,
+        timeout=timeout,
+    )
+    mirror_available = bool(isinstance(mirror_resp, dict) and mirror_resp.get("ok") is True)
+    peers: list[dict[str, Any]] = []
+
+    if mirror_available and isinstance(mirror_resp, dict):
+        raw_peers = mirror_resp.get("peers")
+        if isinstance(raw_peers, list):
+            peers = [p for p in raw_peers if isinstance(p, dict)]
+        try:
+            roster_entries = machine_roster.selected_entries(safe_project)
+        except Exception:
+            roster_entries = None
+        raw_mirror_rows = mirror_resp.get("worktrees")
+        if isinstance(raw_mirror_rows, list):
+            for wrapper in raw_mirror_rows:
+                if not isinstance(wrapper, Mapping):
+                    continue
+                raw_wt = wrapper.get("wt")
+                wt_row: Mapping[str, Any] = raw_wt if isinstance(raw_wt, Mapping) else wrapper
+                origin = str(wrapper.get("origin_env_id") or "")
+                origin_machine, _, origin_env = origin.partition(":")
+                machine = str(wt_row.get("machine") or origin_machine or "").strip()
+                env = str(wt_row.get("environment") or wt_row.get("env") or origin_env or "").strip()
+                alias, shell = _resolve_peer_ssh(roster_entries, machine, env)
+                entry = _entry_from_row(
+                    wt_row,
+                    project=safe_project,
+                    is_local=False,
+                    fallback_machine=origin_machine,
+                    fallback_env=origin_env,
+                    ssh_alias=alias,
+                    ssh_shell=shell,
+                    manager_command=manager_command,
+                )
+                if entry is None:
+                    continue
+                key = (entry.machine.lower(), entry.worktree_id)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                entries.append(entry)
+
+    entries.sort(
+        key=lambda e: (
+            0 if e.is_local else 1,
+            0 if e.mux_live else (1 if e.recovery_candidate else 2),
+            e.machine.lower(),
+            e.worktree_id,
+        )
+    )
+    return {
+        "ok": local_available or mirror_available,
+        "contract_version": 1,
+        "project": safe_project,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "local_available": local_available,
+        "mirror_available": mirror_available,
+        "peers": peers,
+        "entries": [e.to_dict() for e in entries],
+    }
+
+
+@dataclass(frozen=True)
+class TabReconcilePlan:
+    """Deterministic diff between warm worktree state and live terminal panes."""
+
+    open_background_mux: tuple[dict[str, Any], ...]
+    open_parked_recovery: tuple[dict[str, Any], ...]
+    update_titles: tuple[dict[str, Any], ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "open_background_mux": list(self.open_background_mux),
+            "open_parked_recovery": list(self.open_parked_recovery),
+            "update_titles": list(self.update_titles),
+        }
+
+
+def plan_tab_reconcile(
+    entries: Sequence[Mapping[str, Any]],
+    panes: Sequence[Mapping[str, Any]],
+    *,
+    include_remote: bool = False,
+    startup_only: bool = False,
+) -> TabReconcilePlan:
+    """Compute tabs to open (background mux + parked recovery) and titles to sync."""
+    panes_by_wt: dict[str, list[Mapping[str, Any]]] = {}
+    for pane in panes:
+        wt_id = str(pane.get("worktree_id") or "").strip()
+        if wt_id:
+            panes_by_wt.setdefault(wt_id, []).append(pane)
+
+    open_bg: list[dict[str, Any]] = []
+    open_parked: list[dict[str, Any]] = []
+    update_titles: list[dict[str, Any]] = []
+
+    for entry in entries:
+        wt_id = str(entry.get("worktree_id") or "").strip()
+        if not wt_id:
+            continue
+        is_local = bool(entry.get("is_local", True))
+        if not is_local and not include_remote:
+            continue
+        state = str(entry.get("state") or "").strip().lower()
+        if state in _TERMINAL_STATES:
+            continue
+
+        desired_title = str(entry.get("tab_title") or "").strip()
+        existing = panes_by_wt.get(wt_id) or []
+        if existing:
+            for pane in existing:
+                pane_id = pane.get("pane_id")
+                current_title = str(pane.get("tab_title") or "").strip()
+                if type(pane_id) is int and desired_title and current_title != desired_title:
+                    update_titles.append({
+                        "op": "set_title",
+                        "pane_id": pane_id,
+                        "worktree_id": wt_id,
+                        "title": desired_title,
+                    })
+            continue
+
+        mux_live = bool(entry.get("mux_live", False))
+        recovery = bool(entry.get("recovery_candidate", False))
+        startup_policy = str(entry.get("startup_policy") or "manual").strip().lower()
+
+        if mux_live and not startup_only:
+            attach_argv = entry.get("attach_argv")
+            if isinstance(attach_argv, list) and attach_argv:
+                open_bg.append({
+                    "op": "open",
+                    "worktree_id": wt_id,
+                    "tab_title": desired_title or wt_id,
+                    "argv": list(attach_argv),
+                    "reason": "background-mux",
+                })
+        elif is_local and not mux_live and (recovery or startup_policy == "reopen-tab"):
+            parked_argv = entry.get("parked_resume_argv")
+            if isinstance(parked_argv, list) and parked_argv:
+                open_parked.append({
+                    "op": "open",
+                    "worktree_id": wt_id,
+                    "tab_title": desired_title or wt_id,
+                    "argv": list(parked_argv),
+                    "reason": "recovery-candidate" if recovery else "reopen-tab",
+                })
+
+    return TabReconcilePlan(
+        open_background_mux=tuple(open_bg),
+        open_parked_recovery=tuple(open_parked),
+        update_titles=tuple(update_titles),
+    )
+
+
+def apply_tab_reconcile(
+    plan: TabReconcilePlan,
+    *,
+    dry_run: bool = True,
+    terminal_caller: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Execute (or preview) a :class:`TabReconcilePlan` via ``terminal-control-v1``."""
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "plan": plan.to_dict(),
+            "applied": [],
+            "errors": [],
+        }
+    caller = terminal_caller if terminal_caller is not None else call_resident_terminal_control
+    applied: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+
+    for item in (*plan.open_background_mux, *plan.open_parked_recovery):
+        payload: dict[str, Any] = {
+            "op": "open",
+            "argv": item["argv"],
+            "tab_title": item["tab_title"],
+            "worktree_id": item["worktree_id"],
+        }
+        res = caller(payload)
+        if res.get("ok") is True:
+            applied.append({"action": item["reason"], "worktree_id": item["worktree_id"], "result": res})
+        else:
+            errors.append({"action": item["reason"], "worktree_id": item["worktree_id"], "error": res.get("error")})
+
+    for item in plan.update_titles:
+        res = caller({
+            "op": "set_title",
+            "pane_id": item["pane_id"],
+            "title": item["title"],
+        })
+        if res.get("ok") is True:
+            applied.append({"action": "set_title", "pane_id": item["pane_id"], "title": item["title"]})
+        else:
+            errors.append({"action": "set_title", "pane_id": item["pane_id"], "error": res.get("error")})
+
+    return {
+        "ok": len(errors) == 0,
+        "dry_run": False,
+        "plan": plan.to_dict(),
+        "applied": applied,
+        "errors": errors,
+    }
