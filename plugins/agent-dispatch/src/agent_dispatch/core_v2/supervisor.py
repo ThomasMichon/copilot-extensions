@@ -383,23 +383,13 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         )
                     continue
 
-                # Enforce durable review AND unconfirmed pickup deadlines BEFORE probing
-                # Bridge so persistent probe outages can never leave a round stuck indefinitely.
-                pre_probe_timeout: str | None = None
-                if task.round_started_at is not None:
-                    round_elapsed = ts - task.round_started_at
-                    if (
-                        self._pickup_timeout_seconds is not None
-                        and task.pickup_confirmed_at is None
-                        and round_elapsed >= self._pickup_timeout_seconds
-                    ):
-                        pre_probe_timeout = "pickup_timeout"
-                    elif (
-                        self._review_timeout_seconds is not None
-                        and round_elapsed >= self._review_timeout_seconds
-                    ):
-                        pre_probe_timeout = "review_timeout"
-                if pre_probe_timeout is not None:
+                # Enforce durable review deadline BEFORE probing Bridge so persistent
+                # probe outages can never extend a hung round indefinitely.
+                if (
+                    self._review_timeout_seconds is not None
+                    and task.round_started_at is not None
+                    and (ts - task.round_started_at) >= self._review_timeout_seconds
+                ):
                     reclaimed = self._store.reclaim_timed_out_round(
                         task.id,
                         supervisor_id=self._supervisor_id,
@@ -407,7 +397,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         expected_bridge_session_id=att.bridge_session_id,
                         expected_attempt=task.attempt,
                         expected_owner=task.owner,
-                        reason=pre_probe_timeout,
+                        reason="review_timeout",
                         max_attempts=self._max_attempts,
                         now=ts,
                     )
@@ -418,6 +408,26 @@ class SupervisorV2(_SupervisorRoundsMixin):
                 try:
                     status = self._bridge.get_session_status(att.bridge_session_id)
                 except Exception as exc:
+                    if (
+                        self._pickup_timeout_seconds is not None
+                        and task.pickup_confirmed_at is None
+                        and task.round_started_at is not None
+                        and (ts - task.round_started_at) >= self._pickup_timeout_seconds
+                    ):
+                        reclaimed = self._store.reclaim_timed_out_round(
+                            task.id,
+                            supervisor_id=self._supervisor_id,
+                            expected_attachment_id=att.id,
+                            expected_bridge_session_id=att.bridge_session_id,
+                            expected_attempt=task.attempt,
+                            expected_owner=task.owner,
+                            reason="pickup_timeout",
+                            max_attempts=self._max_attempts,
+                            now=ts,
+                        )
+                        if reclaimed:
+                            report.timed_out_rounds.append(task.id)
+                        continue
                     log.debug("Status probe deferred for %s: %s", task.id, exc)
                     report.errors.append(f"probe:{task.id}:{exc}")
                     continue
@@ -782,7 +792,11 @@ class SupervisorV2(_SupervisorRoundsMixin):
                 pre_launch_inbox_ids = (
                     ()
                     if launch_attempted
-                    else tuple(entry.id for entry in self._store.peek_unconsumed_inbox(claimed.id))
+                    else tuple(
+                        entry.id
+                        for entry in self._store.peek_unconsumed_inbox(claimed.id)
+                        if entry.body.strip() == claimed.prompt.strip()
+                    )
                 )
                 self._store.record_pending_launch_attempted(
                     claimed.id,
@@ -827,8 +841,8 @@ class SupervisorV2(_SupervisorRoundsMixin):
                 log.warning("Keyed dispatch failed for task %s: %s", claimed.id, exc)
                 report.errors.append(f"dispatch:{claimed.id}:{exc}")
                 pre_admission = isinstance(exc, BridgePreAdmissionError)
-                uncertain_remote = (
-                    (launch_attempted or claimed.pending_launch_attempted) and not pre_admission
+                uncertain_remote = bool(claimed.pending_launch_attempted) or (
+                    launch_attempted and not pre_admission
                 )
                 deadline_reason = self._resume_deadline_reason(claimed, ts=ts)
                 exhausted = (
