@@ -645,5 +645,30 @@ def test_fleet_mirror_transport_accepts_large_snapshot_over_256kib(tmp_path: Pat
     assert len(frames[0]["worktrees"]) == 140
 
 
+def test_fleet_mirror_frames_rejects_oversized_non_snapshot_frame(tmp_path: Path) -> None:
+    oversized_heartbeat = {
+        "type": "heartbeat",
+        "contract_version": 1,
+        "mirror_seq": 10,
+        "pad": "z" * (270 * 1024),
+    }
+    root, _received, thread, srv = _start_mock_monitor(
+        tmp_path,
+        capabilities=["fleet-mirror-v1"],
+        feed_frames=[oversized_heartbeat],
+    )
+    try:
+        with pytest.raises(ValueError, match="frame bound"):
+            list(
+                fleet_mirror_transport.fleet_mirror_frames(
+                    root, "demo", origin_env_id="node-b:linux", alive=lambda: True, startup_timeout=2.0
+                )
+            )
+    finally:
+        srv.close()
+        thread.join(timeout=2.0)
+
+
+
 
 

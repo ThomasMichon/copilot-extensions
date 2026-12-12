@@ -14,6 +14,7 @@ from .worktree_feed_contract import FeedUnavailable
 from .worktree_reporting_contract import RECEIVER_FIELD, parse_reporting_context
 
 _MAX_HEALTH_BYTES = 80 * 1024
+_MAX_MIRROR_CONTROL_FRAME_BYTES = 256 * 1024
 _MAX_MIRROR_FRAME_BYTES = 16 * 1024 * 1024
 _MIRROR_IDLE_TIMEOUT_S = 10.0
 _ENV_NAME_BY_LABEL: dict[str, str] = {"Win": "windows", "WSL": "wsl", "Linux": "linux"}
@@ -146,6 +147,8 @@ def fleet_mirror_frames(
                     if not isinstance(frame, dict):
                         raise ValueError("resident fleet-mirror feed emitted a non-object frame")
                     kind = frame.get("type")
+                    if kind != "snapshot" and len(line) > _MAX_MIRROR_CONTROL_FRAME_BYTES:
+                        raise ValueError("resident fleet-mirror non-snapshot feed frame exceeded its frame bound")
                     if kind in {"snapshot", "heartbeat"}:
                         deadline = time.monotonic() + _MIRROR_IDLE_TIMEOUT_S
                     yield frame
