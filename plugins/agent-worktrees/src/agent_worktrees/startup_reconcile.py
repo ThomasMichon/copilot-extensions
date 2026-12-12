@@ -1,0 +1,675 @@
+"""Local-only crash-candidate detection and opt-in login ``auto-embody`` reconciliation.
+
+This module implements two strictly separated responsibilities:
+
+1. :func:`detect_recovery_candidates`: **evidence-only** crash detection. Scans
+   local active worktrees whose authoritative head session never recorded a
+   graceful end and is confirmed dead with no live mux session, marking them
+   ``recovery_candidate = True`` in their ``.startup`` sidecar. Fails closed on
+   unknown liveness or unavailable mux state and **never launches processes**.
+2. :func:`reconcile_startup_policies`: **opt-in** local login reconciliation for
+   worktrees explicitly marked ``startup_policy = "auto-embody"``. Enforces
+   local-environment ownership, active/non-paused/no-pending-handoff guards,
+   single-writer liveness and mux/ACP probes, per-boot-epoch idempotency,
+   auth/vault readiness gating (``pending_auth``), launch staggering, and
+   detached CLI (``embody``) or strict ACP (``agent-bridge resume --strict``)
+   dispatch. Worktrees marked ``manual`` or ``reopen-tab`` are never launched.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+from agent_procutil import no_window_kwargs
+
+from . import config as cfg
+from . import sessions, startup_policy, tracking
+from .session_liveness import session_liveness
+from .status_monitor_reap_stale import current_runtime_python
+
+DEFAULT_STAGGER_SECONDS = 2.0
+DEFAULT_LAUNCH_TIMEOUT_SECONDS = 90.0
+_TERMINAL_STATUSES = frozenset({"complete", "completed", "finalized", "orphaned", "archived"})
+
+LivenessProbe = Callable[[str], str]
+MuxListProbe = Callable[[], set[str] | None]
+AcpLiveProbe = Callable[[tracking.WorktreeRecord], bool | None]
+AuthReadinessCheck = Callable[[], tuple[bool, str]]
+LaunchCallback = Callable[[tracking.WorktreeRecord, str | None], tuple[bool, str]]
+SleepCallback = Callable[[float], None]
+
+
+@dataclass(frozen=True)
+class CrashDetectionEntry:
+    worktree_id: str
+    action: Literal["flagged", "cleared", "skipped", "unknown"]
+    reason: str
+    head_session_id: str | None = None
+    epoch: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "worktree_id": self.worktree_id,
+            "action": self.action,
+            "reason": self.reason,
+        }
+        if self.head_session_id:
+            out["head_session_id"] = self.head_session_id
+        if self.epoch:
+            out["epoch"] = self.epoch
+        return out
+
+
+@dataclass(frozen=True)
+class CrashDetectionReport:
+    epoch: str
+    dry_run: bool
+    flagged: list[CrashDetectionEntry] = field(default_factory=list)
+    cleared: list[CrashDetectionEntry] = field(default_factory=list)
+    skipped: list[CrashDetectionEntry] = field(default_factory=list)
+    unknown: list[CrashDetectionEntry] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "epoch": self.epoch,
+            "dry_run": self.dry_run,
+            "flagged": [item.to_dict() for item in self.flagged],
+            "cleared": [item.to_dict() for item in self.cleared],
+            "skipped": [item.to_dict() for item in self.skipped],
+            "unknown": [item.to_dict() for item in self.unknown],
+        }
+
+
+@dataclass(frozen=True)
+class ReconcileOutcome:
+    worktree_id: str
+    startup_policy: startup_policy.StartupPolicy
+    interface: str
+    action: Literal["launched", "would_launch", "pending_auth", "reopen_tab", "skipped", "failed"]
+    reason: str
+    head_session_id: str | None = None
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "worktree_id": self.worktree_id,
+            "startup_policy": self.startup_policy,
+            "interface": self.interface,
+            "action": self.action,
+            "reason": self.reason,
+        }
+        if self.head_session_id:
+            out["head_session_id"] = self.head_session_id
+        if self.detail:
+            out["detail"] = self.detail
+        return out
+
+
+@dataclass(frozen=True)
+class ReconcileReport:
+    epoch: str
+    dry_run: bool
+    auth_ready: bool
+    auth_reason: str = ""
+    launched: list[ReconcileOutcome] = field(default_factory=list)
+    pending_auth: list[ReconcileOutcome] = field(default_factory=list)
+    reopen_tab_candidates: list[ReconcileOutcome] = field(default_factory=list)
+    skipped: list[ReconcileOutcome] = field(default_factory=list)
+    failed: list[ReconcileOutcome] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "epoch": self.epoch,
+            "dry_run": self.dry_run,
+            "auth_ready": self.auth_ready,
+            "auth_reason": self.auth_reason,
+            "launched": [item.to_dict() for item in self.launched],
+            "pending_auth": [item.to_dict() for item in self.pending_auth],
+            "reopen_tab_candidates": [item.to_dict() for item in self.reopen_tab_candidates],
+            "skipped": [item.to_dict() for item in self.skipped],
+            "failed": [item.to_dict() for item in self.failed],
+        }
+
+
+def is_local_record(
+    record: tracking.WorktreeRecord,
+    *,
+    local_machine: str,
+    local_platform: str,
+) -> bool:
+    """Return True only when *record* belongs to this exact local machine and platform."""
+    rec_machine = (record.execution_machine or record.machine or "").strip()
+    rec_platform = (record.platform or "").strip()
+    if not rec_machine or not rec_platform:
+        return False
+    return (
+        rec_machine.casefold() == local_machine.strip().casefold()
+        and rec_platform.casefold() == local_platform.strip().casefold()
+    )
+
+
+def _has_ungracefully_ended_head(record: tracking.WorktreeRecord) -> tuple[bool, str | None, str]:
+    """Inspect *record* for an active head session that never gracefully ended."""
+    head_id = record.resolved_head_session
+    if not head_id:
+        return False, None, "no-resumable-head"
+    entry = record.session_entry(head_id)
+    if entry is None:
+        return False, head_id, "missing-head-entry"
+    if entry.state != "active":
+        return False, head_id, f"head-state-{entry.state}"
+    if entry.ended_at is not None:
+        return False, head_id, "head-gracefully-ended"
+    if entry.activations:
+        latest = max(entry.activations, key=lambda item: item.ordinal)
+        if latest.ended_at is not None and latest.end_source != "inferred:next-start":
+            return False, head_id, "latest-activation-ended"
+    return True, head_id, "active-head-unended"
+
+
+def _default_mux_probe() -> set[str] | None:
+    raw = sessions._list_mux_sessions()
+    return set(raw) if raw is not None else None
+
+
+def _default_acp_live_probe(record: tracking.WorktreeRecord) -> bool | None:
+    """Check whether an ACP-backed worktree currently has a live session process."""
+    head_id = record.resolved_head_session or sessions.resolve_resume_target(record)
+    if not head_id:
+        return False
+    state = session_liveness(head_id)
+    if state == "live":
+        return True
+    if state == "dead":
+        return False
+    return None
+
+
+def _default_auth_readiness_check() -> tuple[bool, str]:
+    """Conservative non-interactive auth readiness check without prompting or reading secrets."""
+    copilot_home = Path.home() / ".copilot"
+    if not copilot_home.is_dir():
+        return False, "copilot-home-missing"
+    return True, ""
+
+
+def _default_cli_launcher(
+    record: tracking.WorktreeRecord,
+    head_session_id: str | None,
+    *,
+    timeout_seconds: float = DEFAULT_LAUNCH_TIMEOUT_SECONDS,
+) -> tuple[bool, str]:
+    """Launch a detached CLI mux session resuming *record*'s authoritative head."""
+    del head_session_id  # embody resolves and validates the authoritative head under lock
+    argv = [
+        current_runtime_python(),
+        "-m",
+        "agent_worktrees",
+        "--project",
+        record.repo,
+        "embody",
+        "--worktree-id",
+        record.worktree_id,
+        "--json",
+    ]
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+            **no_window_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"cli-embody-timeout ({timeout_seconds:.0f}s)"
+    except OSError as exc:
+        return False, f"cli-embody-os-error: {exc}"
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:240]
+        return False, f"cli-embody-exit-{proc.returncode}: {detail}"
+    return True, "embody-detached"
+
+
+def _default_acp_launcher(
+    record: tracking.WorktreeRecord,
+    head_session_id: str | None,
+    *,
+    timeout_seconds: float = DEFAULT_LAUNCH_TIMEOUT_SECONDS,
+) -> tuple[bool, str]:
+    """Resume an ACP worktree strictly via ``agent-bridge`` (never starting a fresh replacement)."""
+    del head_session_id  # bridge resolves and enforces exact head identity under --strict
+    bridge_bin = shutil.which("agent-bridge")
+    if not bridge_bin:
+        return False, "agent-bridge-not-found"
+    argv = [
+        bridge_bin,
+        "--json",
+        "--project",
+        record.repo,
+        "resume",
+        "--worktree-id",
+        record.worktree_id,
+        "--strict",
+    ]
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+            **no_window_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"acp-resume-timeout ({timeout_seconds:.0f}s)"
+    except OSError as exc:
+        return False, f"acp-resume-os-error: {exc}"
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:240]
+        return False, f"acp-resume-exit-{proc.returncode}: {detail}"
+    return True, "acp-resumed-strict"
+
+
+def detect_recovery_candidates(
+    tracking_dir: Path,
+    *,
+    current_epoch: str = "",
+    local_machine: str | None = None,
+    local_platform: str | None = None,
+    dry_run: bool = False,
+    liveness_probe: LivenessProbe | None = None,
+    mux_probe: MuxListProbe | None = None,
+) -> CrashDetectionReport:
+    """Scan local worktrees and flag ungracefully terminated active sessions.
+
+    Evidence-only: sets ``recovery_candidate = True`` without modifying
+    ``startup_policy`` or launching any processes. Clears stale flags when a
+    worktree becomes terminal or live again.
+    """
+    resolve_liveness = liveness_probe if liveness_probe is not None else session_liveness
+    resolve_mux = mux_probe if mux_probe is not None else _default_mux_probe
+    machine = local_machine if local_machine is not None else cfg.detect_machine()
+    platform_name = local_platform if local_platform is not None else cfg.detect_platform()
+    report = CrashDetectionReport(epoch=current_epoch, dry_run=dry_run)
+    records = tracking.list_records(tracking_dir)
+    if not records:
+        return report
+
+    mux_sessions = resolve_mux()
+    with startup_policy.startup_batch_scope():
+        for rec in records:
+            wid = rec.worktree_id
+            state = startup_policy.load_startup_state(tracking_dir, wid)
+            if not is_local_record(rec, local_machine=machine, local_platform=platform_name):
+                report.skipped.append(CrashDetectionEntry(wid, "skipped", "foreign-environment", epoch=current_epoch))
+                continue
+
+            if rec.status != "active" or rec.completed_at is not None or rec.status in _TERMINAL_STATUSES:
+                if state.recovery_candidate:
+                    if not dry_run:
+                        startup_policy.clear_recovery_candidate(tracking_dir, wid)
+                    report.cleared.append(CrashDetectionEntry(wid, "cleared", "non-active-status", epoch=current_epoch))
+                else:
+                    report.skipped.append(CrashDetectionEntry(wid, "skipped", "non-active-status", epoch=current_epoch))
+                continue
+
+            if rec.paused:
+                report.skipped.append(CrashDetectionEntry(wid, "skipped", "paused", epoch=current_epoch))
+                continue
+
+            if not Path(rec.worktree_path).is_dir():
+                report.skipped.append(CrashDetectionEntry(wid, "skipped", "missing-checkout", epoch=current_epoch))
+                continue
+
+            unended, head_id, head_reason = _has_ungracefully_ended_head(rec)
+            if not unended or not head_id:
+                report.skipped.append(
+                    CrashDetectionEntry(wid, "skipped", head_reason, head_session_id=head_id, epoch=current_epoch)
+                )
+                continue
+
+            live_state = resolve_liveness(head_id)
+            if live_state == "live":
+                if state.recovery_candidate:
+                    if not dry_run:
+                        startup_policy.clear_recovery_candidate(tracking_dir, wid)
+                    report.cleared.append(
+                        CrashDetectionEntry(wid, "cleared", "session-live", head_session_id=head_id, epoch=current_epoch)
+                    )
+                else:
+                    report.skipped.append(
+                        CrashDetectionEntry(wid, "skipped", "session-live", head_session_id=head_id, epoch=current_epoch)
+                    )
+                continue
+            if live_state != "dead":
+                report.unknown.append(
+                    CrashDetectionEntry(
+                        wid, "unknown", f"liveness-{live_state}", head_session_id=head_id, epoch=current_epoch
+                    )
+                )
+                continue
+
+            if rec.resolved_interface == "cli":
+                if mux_sessions is None:
+                    report.unknown.append(
+                        CrashDetectionEntry(
+                            wid, "unknown", "mux-state-unknown", head_session_id=head_id, epoch=current_epoch
+                        )
+                    )
+                    continue
+                if sessions.mux_session_name(wid) in mux_sessions:
+                    if state.recovery_candidate:
+                        if not dry_run:
+                            startup_policy.clear_recovery_candidate(tracking_dir, wid)
+                        report.cleared.append(
+                            CrashDetectionEntry(wid, "cleared", "mux-live", head_session_id=head_id, epoch=current_epoch)
+                        )
+                    else:
+                        report.skipped.append(
+                            CrashDetectionEntry(wid, "skipped", "mux-live", head_session_id=head_id, epoch=current_epoch)
+                        )
+                    continue
+
+            reason = "host-epoch-changed" if current_epoch else "ungraceful-session-exit"
+            if state.recovery_candidate and (not current_epoch or state.recovery_epoch == current_epoch):
+                report.skipped.append(
+                    CrashDetectionEntry(
+                        wid, "skipped", "already-flagged", head_session_id=head_id, epoch=current_epoch
+                    )
+                )
+                continue
+
+            if not dry_run:
+                startup_policy.flag_recovery_candidate(
+                    tracking_dir, wid, reason=reason, epoch=current_epoch
+                )
+            report.flagged.append(
+                CrashDetectionEntry(wid, "flagged", reason, head_session_id=head_id, epoch=current_epoch)
+            )
+    return report
+
+
+def reconcile_startup_policies(
+    tracking_dir: Path,
+    *,
+    current_epoch: str = "",
+    local_machine: str | None = None,
+    local_platform: str | None = None,
+    dry_run: bool = False,
+    force: bool = False,
+    stagger_seconds: float = DEFAULT_STAGGER_SECONDS,
+    max_launches: int | None = None,
+    liveness_probe: LivenessProbe | None = None,
+    mux_probe: MuxListProbe | None = None,
+    acp_live_probe: AcpLiveProbe | None = None,
+    auth_readiness_check: AuthReadinessCheck | None = None,
+    cli_launcher: LaunchCallback | None = None,
+    acp_launcher: LaunchCallback | None = None,
+    sleep_fn: SleepCallback | None = None,
+) -> ReconcileReport:
+    """Reconcile opt-in ``auto-embody`` worktrees locally on login/startup.
+
+    Never auto-launches ``manual`` or ``reopen-tab`` worktrees. Surfaces
+    ``reopen-tab`` and ``recovery_candidate`` worktrees in
+    ``reopen_tab_candidates`` so terminal frontends can restore parked tabs.
+    """
+    if stagger_seconds < 0:
+        raise ValueError("stagger_seconds must be non-negative")
+    if max_launches is not None and max_launches < 0:
+        raise ValueError("max_launches must be non-negative")
+
+    resolve_liveness = liveness_probe if liveness_probe is not None else session_liveness
+    resolve_mux = mux_probe if mux_probe is not None else _default_mux_probe
+    resolve_acp_live = acp_live_probe if acp_live_probe is not None else _default_acp_live_probe
+    resolve_auth = auth_readiness_check if auth_readiness_check is not None else _default_auth_readiness_check
+    resolve_cli_launcher = cli_launcher if cli_launcher is not None else _default_cli_launcher
+    resolve_acp_launcher = acp_launcher if acp_launcher is not None else _default_acp_launcher
+    resolve_sleep = sleep_fn if sleep_fn is not None else time.sleep
+
+    machine = local_machine if local_machine is not None else cfg.detect_machine()
+    platform_name = local_platform if local_platform is not None else cfg.detect_platform()
+
+    records = tracking.list_records(tracking_dir)
+    if not records:
+        return ReconcileReport(epoch=current_epoch, dry_run=dry_run, auth_ready=True)
+
+    mux_sessions = resolve_mux()
+    eligible_auto: list[tuple[tracking.WorktreeRecord, startup_policy.WorktreeStartupState, str | None]] = []
+    reopen_tabs: list[ReconcileOutcome] = []
+    skipped: list[ReconcileOutcome] = []
+
+    with startup_policy.startup_batch_scope():
+        for rec in records:
+            wid = rec.worktree_id
+            state = startup_policy.load_startup_state(tracking_dir, wid)
+            iface = rec.resolved_interface
+            head_id = rec.resolved_head_session or sessions.resolve_resume_target(rec)
+
+            if not is_local_record(rec, local_machine=machine, local_platform=platform_name):
+                skipped.append(
+                    ReconcileOutcome(wid, state.startup_policy, iface, "skipped", "foreign-environment", head_id)
+                )
+                continue
+
+            if rec.status != "active" or rec.completed_at is not None or rec.status in _TERMINAL_STATUSES:
+                skipped.append(
+                    ReconcileOutcome(wid, state.startup_policy, iface, "skipped", "non-active-status", head_id)
+                )
+                continue
+
+            if rec.paused:
+                skipped.append(
+                    ReconcileOutcome(wid, state.startup_policy, iface, "skipped", "paused", head_id)
+                )
+                continue
+
+            if not Path(rec.worktree_path).is_dir():
+                skipped.append(
+                    ReconcileOutcome(wid, state.startup_policy, iface, "skipped", "missing-checkout", head_id)
+                )
+                continue
+
+            if state.startup_policy != "auto-embody":
+                if state.startup_policy == "reopen-tab" or state.recovery_candidate:
+                    reason = (
+                        "policy-reopen-tab"
+                        if state.startup_policy == "reopen-tab"
+                        else "recovery-candidate"
+                    )
+                    reopen_tabs.append(
+                        ReconcileOutcome(wid, state.startup_policy, iface, "reopen_tab", reason, head_id)
+                    )
+                else:
+                    skipped.append(
+                        ReconcileOutcome(wid, state.startup_policy, iface, "skipped", "policy-manual", head_id)
+                    )
+                continue
+
+            if rec.pending_handoffs:
+                skipped.append(
+                    ReconcileOutcome(wid, state.startup_policy, iface, "skipped", "pending-handoff", head_id)
+                )
+                continue
+
+            if (
+                not force
+                and current_epoch
+                and state.last_reconciled_epoch == current_epoch
+                and not state.pending_auth
+            ):
+                skipped.append(
+                    ReconcileOutcome(
+                        wid, state.startup_policy, iface, "skipped", "already-reconciled-this-epoch", head_id
+                    )
+                )
+                continue
+
+            if head_id:
+                live_state = resolve_liveness(head_id)
+                if live_state == "live":
+                    skipped.append(
+                        ReconcileOutcome(wid, state.startup_policy, iface, "skipped", "already-live", head_id)
+                    )
+                    continue
+                if live_state != "dead":
+                    skipped.append(
+                        ReconcileOutcome(
+                            wid,
+                            state.startup_policy,
+                            iface,
+                            "skipped",
+                            "liveness-unknown",
+                            head_id,
+                            detail=f"session_liveness={live_state}",
+                        )
+                    )
+                    continue
+
+            if iface == "cli":
+                if mux_sessions is None:
+                    skipped.append(
+                        ReconcileOutcome(wid, state.startup_policy, iface, "skipped", "mux-state-unknown", head_id)
+                    )
+                    continue
+                if sessions.mux_session_name(wid) in mux_sessions:
+                    skipped.append(
+                        ReconcileOutcome(wid, state.startup_policy, iface, "skipped", "mux-already-live", head_id)
+                    )
+                    continue
+            else:
+                acp_live = resolve_acp_live(rec)
+                if acp_live is True:
+                    skipped.append(
+                        ReconcileOutcome(wid, state.startup_policy, iface, "skipped", "acp-already-live", head_id)
+                    )
+                    continue
+                if acp_live is None:
+                    skipped.append(
+                        ReconcileOutcome(wid, state.startup_policy, iface, "skipped", "acp-liveness-unknown", head_id)
+                    )
+                    continue
+
+            eligible_auto.append((rec, state, head_id))
+
+    if not eligible_auto:
+        return ReconcileReport(
+            epoch=current_epoch,
+            dry_run=dry_run,
+            auth_ready=True,
+            reopen_tab_candidates=reopen_tabs,
+            skipped=skipped,
+        )
+
+    auth_ready, auth_reason = resolve_auth()
+    if not auth_ready:
+        pending_outcomes: list[ReconcileOutcome] = []
+        reason_detail = auth_reason or "auth-not-ready"
+        for rec, state, head_id in eligible_auto:
+            if not dry_run:
+                startup_policy.record_reconcile_outcome(
+                    tracking_dir,
+                    rec.worktree_id,
+                    epoch=current_epoch,
+                    pending_auth=True,
+                    pending_auth_reason=reason_detail,
+                )
+            pending_outcomes.append(
+                ReconcileOutcome(
+                    rec.worktree_id,
+                    state.startup_policy,
+                    rec.resolved_interface,
+                    "pending_auth",
+                    "auth-unavailable",
+                    head_id,
+                    detail=reason_detail,
+                )
+            )
+        return ReconcileReport(
+            epoch=current_epoch,
+            dry_run=dry_run,
+            auth_ready=False,
+            auth_reason=reason_detail,
+            pending_auth=pending_outcomes,
+            reopen_tab_candidates=reopen_tabs,
+            skipped=skipped,
+        )
+
+    launched: list[ReconcileOutcome] = []
+    failed: list[ReconcileOutcome] = []
+    launch_index = 0
+    for rec, state, head_id in eligible_auto:
+        iface = rec.resolved_interface
+        if max_launches is not None and launch_index >= max_launches:
+            skipped.append(
+                ReconcileOutcome(rec.worktree_id, state.startup_policy, iface, "skipped", "max-launches-reached", head_id)
+            )
+            continue
+
+        if dry_run:
+            launched.append(
+                ReconcileOutcome(
+                    rec.worktree_id,
+                    state.startup_policy,
+                    iface,
+                    "would_launch",
+                    "eligible-auto-embody",
+                    head_id,
+                )
+            )
+            launch_index += 1
+            continue
+
+        if launch_index > 0 and stagger_seconds > 0:
+            resolve_sleep(stagger_seconds)
+
+        launcher = resolve_cli_launcher if iface == "cli" else resolve_acp_launcher
+        ok, detail = launcher(rec, head_id)
+        launch_index += 1
+        if ok:
+            startup_policy.record_reconcile_outcome(
+                tracking_dir,
+                rec.worktree_id,
+                epoch=current_epoch,
+                pending_auth=False,
+                clear_recovery=True,
+            )
+            launched.append(
+                ReconcileOutcome(
+                    rec.worktree_id,
+                    state.startup_policy,
+                    iface,
+                    "launched",
+                    "auto-embodied",
+                    head_id,
+                    detail=detail,
+                )
+            )
+        else:
+            failed.append(
+                ReconcileOutcome(
+                    rec.worktree_id,
+                    state.startup_policy,
+                    iface,
+                    "failed",
+                    "launch-failed",
+                    head_id,
+                    detail=detail,
+                )
+            )
+
+    return ReconcileReport(
+        epoch=current_epoch,
+        dry_run=dry_run,
+        auth_ready=True,
+        launched=launched,
+        reopen_tab_candidates=reopen_tabs,
+        skipped=skipped,
+        failed=failed,
+    )
