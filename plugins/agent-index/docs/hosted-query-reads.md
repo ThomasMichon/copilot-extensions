@@ -29,6 +29,23 @@ error or an incompatible response; that remains a failure, not an empty
 successful query. Legacy receivers' GET handlers can ignore unknown parameters,
 which is why richer semantics use a distinct, strictly parsed method.
 
+## In-process detailed search
+
+`SearchEngine.search_detailed()` supports explicit `vector`, `fts` and
+`hybrid` modes and returns hits with the executed mode, score type, degradation
+and engine availability. Vector-only fusion uses the existing finite ranked
+window without requiring FTS readiness; FTS and hybrid retain source-aware
+coverage checks. Detailed searches propagate FTS, vector and content-hydration
+backend errors rather than reporting empty matches. The existing list-returning `search()`
+keeps its legacy behavior.
+
+For reopened legacy stores, detailed reads can discover an existing FTS index
+from durable table metadata without rebuilding it. Hybrid fusion reuses the
+hydrated lexical results rather than hydrating them a second time.
+
+This is an in-process interface: hosted query version 1 does not advertise or
+accept mode selection or execution-quality metadata.
+
 ## Version-1 requests
 
 Both operations require a JSON integer `query_contract_version: 1`.

@@ -428,23 +428,30 @@ class MultiModelStore(_ItemRepresentationMixin):
         labels: list[str] | None = None,
         camera: list[str] | None = None,
         voice: list[str] | None = None,
+        deduplicate: bool = False,
+        strict_vector: bool = False,
     ) -> list[SearchResult]:
         """Pure vector search using one model, hydrated from content store."""
         vt = self.get_vector_table(model_id)
         candidate_limit = max(limit * 3, 30)
         if source or repo or labels or camera or voice:
             candidate_limit *= _FILTER_CANDIDATE_BOOST
-        hits = vt.search(vector, limit=candidate_limit)
+        if strict_vector:
+            hits = vt.search(vector, limit=candidate_limit, strict=True)
+        else:
+            hits = vt.search(vector, limit=candidate_limit)
 
         if not hits:
             return []
 
-        results = self._hydrate_hits(hits)
+        results = self._hydrate_hits(hits, strict=strict_vector)
         results = _apply_filters(
             results, source=source, language=language,
             file_path_glob=file_path_glob, repo=repo, labels=labels,
             camera=camera, voice=voice, repo_matcher=self._repo_matcher,
         )
+        if deduplicate:
+            results = _deduplicate_by_content(results)
         return results[:limit]
 
     def _vector_table_for_chunk(
@@ -619,7 +626,7 @@ class MultiModelStore(_ItemRepresentationMixin):
         normalized = _normalize_scores(deduped)
         return normalized[:limit]
 
-    @source_fts_read
+    @source_read
     def search_all(
         self,
         vectors_by_model: dict[str, np.ndarray[Any, Any]],
@@ -635,13 +642,21 @@ class MultiModelStore(_ItemRepresentationMixin):
         voice: list[str] | None = None,
         vector_weight: float = _DEFAULT_VECTOR_WEIGHT,
         fts_weight: float = _DEFAULT_FTS_WEIGHT,
+        fts_hits: list[tuple[str, float]] | None = None,
+        fts_results: list[SearchResult] | None = None,
+        strict_vector: bool = False,
     ) -> list[SearchResult]:
         """Cross-model search: fan out to all models, fuse with RRF.
 
         Embeds the query with each model's engine (done upstream), runs
         vector search on each model's table, adds FTS if available, and
         fuses all ranked lists with weighted RRF.
+
+        An explicitly empty ``fts_hits`` selects vector-only fusion. Other
+        calls retain the source-aware FTS coverage gate.
         """
+        if (fts_hits != [] or fts_results) and self._source_domain is not None:
+            self._source_domain.require_fts(self._content)
         candidate_limit = max(limit * 5, 50)
         if source or repo or labels or camera or voice:
             candidate_limit *= _FILTER_CANDIDATE_BOOST
@@ -651,8 +666,11 @@ class MultiModelStore(_ItemRepresentationMixin):
         # Vector search per model
         for model_id, vector in vectors_by_model.items():
             vt = self.get_vector_table(model_id)
-            hits = vt.search(vector, limit=candidate_limit)
-            results = self._hydrate_hits(hits)
+            if strict_vector:
+                hits = vt.search(vector, limit=candidate_limit, strict=True)
+            else:
+                hits = vt.search(vector, limit=candidate_limit)
+            results = self._hydrate_hits(hits, strict=strict_vector)
             # Post-filter by metadata if requested
             results = _apply_filters(
                 results, source=source, language=language,
@@ -663,16 +681,23 @@ class MultiModelStore(_ItemRepresentationMixin):
             weights.append(vector_weight)
 
         # FTS if available
-        if self.fts_available:
-            fts_hits = self._content.fts_search(
-                query_text, limit=candidate_limit,
-                source=source, language=language,
-                file_path_glob=file_path_glob, repo=repo,
-            )
-            if fts_hits:
-                records = self._content.get_by_ids(
-                    [cid for cid, _ in fts_hits]
+        if fts_results is not None:
+            if fts_results:
+                result_lists.append(_apply_filters(
+                    fts_results, source=source, language=language, file_path_glob=file_path_glob,
+                    repo=repo, labels=labels, camera=camera, voice=voice, repo_matcher=self._repo_matcher))
+                weights.append(fts_weight)
+        elif fts_hits or (fts_hits is None and self.fts_available):
+            if fts_hits is None:
+                fts_hits = self._content.fts_search(
+                    query_text, limit=candidate_limit,
+                    source=source, language=language,
+                    file_path_glob=file_path_glob, repo=repo,
                 )
+            if fts_hits:
+                ids = [cid for cid, _ in fts_hits]
+                records = (self._content.get_by_ids(ids, strict=True) if strict_vector
+                           else self._content.get_by_ids(ids))
                 # FTS SQL filters don't cover post-filter-only facets
                 # (e.g. labels), so re-apply the full filter set here too.
                 fts_results = _apply_filters(
@@ -714,16 +739,20 @@ class MultiModelStore(_ItemRepresentationMixin):
         labels: list[str] | None = None,
         camera: list[str] | None = None,
         voice: list[str] | None = None,
+        strict: bool = False,
     ) -> list[SearchResult]:
         """Pure BM25 full-text search via the shared content store."""
         fts_hits = self._content.fts_search(
             query_text, limit=limit,
             source=source, language=language,
             file_path_glob=file_path_glob, repo=repo,
+            strict=strict,
         )
         if not fts_hits:
             return []
-        records = self._content.get_by_ids([cid for cid, _ in fts_hits])
+        ids = [cid for cid, _ in fts_hits]
+        records = (self._content.get_by_ids(ids, strict=True) if strict
+                   else self._content.get_by_ids(ids))
         results = _fts_to_results(fts_hits, records)
         if labels or camera or voice:
             results = _apply_filters(
@@ -798,32 +827,16 @@ class MultiModelStore(_ItemRepresentationMixin):
         hits: list[VectorHit],
         *,
         limit: int | None = None,
+        strict: bool = False,
     ) -> list[SearchResult]:
         """Join VectorHits with content from ContentStore."""
         if not hits:
             return []
 
         chunk_ids = [h.chunk_id for h in hits]
-        records = self._content.get_by_ids(chunk_ids)
-
-        results = []
-        for h in hits:
-            rec = records.get(h.chunk_id)
-            if rec is None:
-                continue
-            results.append(SearchResult(
-                chunk_id=h.chunk_id,
-                score=h.score,
-                source=rec.source,
-                file_path=rec.file_path,
-                chunk_type=rec.chunk_type,
-                language=rec.language,
-                content=rec.content,
-                content_hash=rec.content_hash,
-                line_start=rec.line_start,
-                line_end=rec.line_end,
-                metadata=rec.metadata,
-            ))
+        records = (self._content.get_by_ids(chunk_ids, strict=True) if strict
+                   else self._content.get_by_ids(chunk_ids))
+        results = _hits_to_results(hits, records)
 
         if limit is not None:
             results = results[:limit]
