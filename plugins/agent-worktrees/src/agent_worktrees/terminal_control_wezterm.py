@@ -371,6 +371,8 @@ class WezTermCliBackend:
         no_auto_start: bool = True,
         timeout_s: float | None = None,
         allow_socket_rediscovery: bool = True,
+        pinned_env: dict[str, str] | None = None,
+        use_pinned_env: bool = False,
     ) -> str:
         binary = self.executable_path()
         if not binary:
@@ -379,9 +381,13 @@ class WezTermCliBackend:
                 code="backend-unavailable",
             )
         effective_timeout = self._timeout_s if timeout_s is None else max(0.05, float(timeout_s))
+        call_deadline = time.monotonic() + effective_timeout
         prefix = [binary, "cli", "--no-auto-start"] if no_auto_start else [binary, "cli"]
         argv = [*prefix, *subargs]
-        child_env, active_key = self._build_subprocess_env()
+        if use_pinned_env:
+            child_env, active_key = pinned_env, None
+        else:
+            child_env, active_key = self._build_subprocess_env()
         proc = self._invoke_cli_once(argv, effective_timeout=effective_timeout, env=child_env)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
@@ -392,12 +398,13 @@ class WezTermCliBackend:
             ):
                 # Inherited WEZTERM_UNIX_SOCKET points at a dead socket left behind
                 # after the original GUI/mux exited. Only retry on a newly discovered
-                # mux when the operation is not bound to a mux-local pane_id.
+                # mux when the operation is read-only and budget remains.
                 self._dead_sockets.add(active_key)
                 if allow_socket_rediscovery:
+                    retry_timeout = call_deadline - time.monotonic()
                     retry_env, retry_key = self._build_subprocess_env()
-                    if retry_key != active_key and retry_env is not None:
-                        proc = self._invoke_cli_once(argv, effective_timeout=effective_timeout, env=retry_env)
+                    if retry_key != active_key and retry_env is not None and retry_timeout >= 0.05:
+                        proc = self._invoke_cli_once(argv, effective_timeout=retry_timeout, env=retry_env)
                     else:
                         self._dead_sockets.discard(active_key)
         if proc.returncode != 0:
@@ -409,8 +416,22 @@ class WezTermCliBackend:
             )
         return proc.stdout or ""
 
-    def list_panes(self, *, timeout_s: float | None = None) -> list[TerminalPane]:
-        raw_out = self._run_cli(["list", "--format", "json"], no_auto_start=True, timeout_s=timeout_s)
+    def _list_panes_raw(
+        self,
+        *,
+        timeout_s: float | None = None,
+        allow_socket_rediscovery: bool = True,
+        pinned_env: dict[str, str] | None = None,
+        use_pinned_env: bool = False,
+    ) -> list[TerminalPane]:
+        raw_out = self._run_cli(
+            ["list", "--format", "json"],
+            no_auto_start=True,
+            timeout_s=timeout_s,
+            allow_socket_rediscovery=allow_socket_rediscovery,
+            pinned_env=pinned_env,
+            use_pinned_env=use_pinned_env,
+        )
         try:
             parsed = json.loads(raw_out) if raw_out.strip() else []
         except ValueError as exc:
@@ -453,6 +474,9 @@ class WezTermCliBackend:
         panes.sort(key=lambda p: (p.window_id or 0, p.tab_id or 0, p.pane_id))
         return panes
 
+    def list_panes(self, *, timeout_s: float | None = None) -> list[TerminalPane]:
+        return self._list_panes_raw(timeout_s=timeout_s)
+
     def open_pane(
         self,
         *,
@@ -479,10 +503,24 @@ class WezTermCliBackend:
             subargs.append("--")
             subargs.extend(argv)
 
+        # Pin spawn, post-spawn set-tab-title, post-spawn list lookup, and receipt
+        # incarnation to one mux socket so pane IDs never leak across mux restarts.
+        sock_path, creating_inc, env_stale = self._select_socket()
+        pinned_env: dict[str, str] | None = None
+        if sock_path is not None:
+            pinned_env = dict(os.environ)
+            pinned_env["WEZTERM_UNIX_SOCKET"] = str(sock_path.resolve())
+        elif env_stale:
+            pinned_env = dict(os.environ)
+            pinned_env.pop("WEZTERM_UNIX_SOCKET", None)
+
         raw_out = self._run_cli(
             subargs,
             no_auto_start=False,
             timeout_s=max(0.1, deadline - time.monotonic()),
+            allow_socket_rediscovery=False,
+            pinned_env=pinned_env,
+            use_pinned_env=True,
         ).strip()
         try:
             pane_id = int(raw_out.splitlines()[-1].strip())
@@ -509,6 +547,9 @@ class WezTermCliBackend:
                         ["set-tab-title", "--pane-id", str(pane_id), "--", tab_title],
                         no_auto_start=True,
                         timeout_s=remaining,
+                        allow_socket_rediscovery=False,
+                        pinned_env=pinned_env,
+                        use_pinned_env=True,
                     )
                     title_applied = True
                 except TerminalControlError as exc:
@@ -519,7 +560,12 @@ class WezTermCliBackend:
         remaining = deadline - time.monotonic()
         if remaining >= _MIN_OPTIONAL_STAGE_BUDGET_S:
             try:
-                for pane in self.list_panes(timeout_s=remaining):
+                for pane in self._list_panes_raw(
+                    timeout_s=remaining,
+                    allow_socket_rediscovery=False,
+                    pinned_env=pinned_env,
+                    use_pinned_env=True,
+                ):
                     if pane.pane_id == pane_id:
                         tab_id = pane.tab_id
                         resolved_window_id = pane.window_id
@@ -533,6 +579,8 @@ class WezTermCliBackend:
             "window_id": resolved_window_id,
             "title_applied": title_applied,
         }
+        if creating_inc is not None:
+            result["_incarnation"] = creating_inc
         if title_error is not None:
             result["title_error"] = title_error
         return result

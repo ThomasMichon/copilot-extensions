@@ -469,7 +469,7 @@ class TerminalControlRuntime:
                             except TerminalControlError:
                                 stale = True
                             else:
-                                if not any(p.pane_id == cached_pid for p in live_panes):
+                                if backend.incarnation() != stored_inc or not any(p.pane_id == cached_pid for p in live_panes):
                                     stale = True
                         if stale:
                             stale_err = error_envelope(
@@ -514,15 +514,18 @@ class TerminalControlRuntime:
                 )
 
             attempted_spawn = True
-            opened = backend.open_pane(
-                argv=argv,
-                cwd=cwd,
-                window_id=window_id,
-                new_window=raw_new_window,
-                workspace=workspace,
-                tab_title=tab_title,
-                timeout_s=spawn_rem,
+            opened = dict(
+                backend.open_pane(
+                    argv=argv,
+                    cwd=cwd,
+                    window_id=window_id,
+                    new_window=raw_new_window,
+                    workspace=workspace,
+                    tab_title=tab_title,
+                    timeout_s=spawn_rem,
+                )
             )
+            created_inc = opened.pop("_incarnation", None)
             result: dict[str, Any] = {
                 "ok": True,
                 "contract_version": CONTRACT_VERSION,
@@ -538,7 +541,7 @@ class TerminalControlRuntime:
                     payload={
                         "result": result,
                         "request_fingerprint": request_fingerprint,
-                        "incarnation": backend.incarnation(),
+                        "incarnation": created_inc if created_inc is not None else backend.incarnation(),
                         "tab_title": tab_title,
                         "worktree_id": worktree_id,
                     },
@@ -889,20 +892,9 @@ class TerminalControlRuntime:
 
 
 def _loopback_rpc(
-    host: str,
-    port: int,
-    token: str,
-    action: str,
-    payload: dict[str, Any],
-    *,
-    deadline: float,
+    host: str, port: int, token: str, action: str, payload: dict[str, Any], *, deadline: float,
 ) -> dict[str, Any]:
-    request_bytes = encode_frame({
-        "version": 1,
-        "token": token,
-        "action": action,
-        "payload": payload,
-    })
+    request_bytes = encode_frame({"version": 1, "token": token, "action": action, "payload": payload})
     remaining = max(0.1, deadline - time.monotonic())
     with socket.create_connection((host, port), timeout=min(remaining, 1.0)) as sock:
         sock.settimeout(max(0.1, deadline - time.monotonic()))
@@ -934,10 +926,7 @@ def _loopback_rpc(
 
 
 def call_terminal_control(
-    payload: dict[str, Any],
-    *,
-    runtime_home: Path | None = None,
-    timeout: float = DEFAULT_COMMAND_TIMEOUT_S,
+    payload: dict[str, Any], *, runtime_home: Path | None = None, timeout: float = DEFAULT_COMMAND_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Send one ``terminal-control`` request to the local resident ``status-monitor``."""
     from zdd import routing
@@ -958,11 +947,7 @@ def call_terminal_control(
     deadline = time.monotonic() + effective_timeout
     try:
         health = _loopback_rpc(
-            endpoint.client_host,
-            endpoint.port,
-            token,
-            "health",
-            {},
+            endpoint.client_host, endpoint.port, token, "health", {},
             deadline=min(deadline, time.monotonic() + 1.5),
         )
     except TimeoutError:
@@ -984,14 +969,7 @@ def call_terminal_control(
         wire_payload["timeout_s"] = round(budget, 3)
 
     try:
-        return _loopback_rpc(
-            endpoint.client_host,
-            endpoint.port,
-            token,
-            ACTION,
-            wire_payload,
-            deadline=deadline,
-        )
+        return _loopback_rpc(endpoint.client_host, endpoint.port, token, ACTION, wire_payload, deadline=deadline)
     except TimeoutError:
         return error_envelope("timeout", "status-monitor terminal-control request timed out")
     except ValueError as exc:

@@ -404,3 +404,93 @@ def test_finalize_persistence_failure_reports_error_and_preserves_pane_id(
     assert close_res["pane_id"] == 10
     assert close_res["operation_key"] == "persist-fail-close"
 
+
+def test_open_replay_rejects_mux_switch_during_list_and_pins_post_spawn_and_retry_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wez_dir = tmp_path / "xdg" / "wezterm"
+    wez_dir.mkdir(parents=True)
+    mux_a = wez_dir / "gui-sock-a"
+    mux_b = wez_dir / "gui-sock-b"
+    mux_a.write_text("", encoding="utf-8")
+    mux_b.write_text("", encoding="utf-8")
+    fake_bin = tmp_path / "wezterm"
+    fake_bin.write_text("stub", encoding="utf-8")
+
+    # 1. Spawn never auto-replays on broken pipe (prevents duplicate pane on mux B)
+    spawn_calls: list[str | None] = []
+
+    def broken_spawn_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        env = kwargs.get("env")
+        sock = env.get("WEZTERM_UNIX_SOCKET") if isinstance(env, dict) else None
+        spawn_calls.append(sock)
+        return subprocess.CompletedProcess(argv, 1, "", "broken pipe")
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "xdg"))
+    monkeypatch.setenv("WEZTERM_UNIX_SOCKET", str(mux_a))
+    b_spawn = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=broken_spawn_runner)
+    with pytest.raises(terminal_control.TerminalControlError):
+        b_spawn.open_pane(argv=["echo", "hi"], window_id=1)
+    assert len(spawn_calls) == 1
+
+    # 2. Post-spawn set-tab-title & list stay pinned to mux A even if mux A dies after spawn
+    seen_post_spawn: list[tuple[list[str], str | None]] = []
+
+    def post_spawn_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        env = kwargs.get("env")
+        sock = env.get("WEZTERM_UNIX_SOCKET") if isinstance(env, dict) else None
+        seen_post_spawn.append((list(argv), sock))
+        if "spawn" in argv:
+            return subprocess.CompletedProcess(argv, 0, "42\n", "")
+        return subprocess.CompletedProcess(argv, 1, "", "connection refused")
+
+    b_pin = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=post_spawn_runner)
+    inc_a = b_pin.incarnation()
+    rt_pin = terminal_control.TerminalControlRuntime(backend=b_pin, state_path=tmp_path / "pin.sqlite3")
+    rt_pin.activate()
+    opened_a = rt_pin.handle({
+        "contract_version": 1, "op": "open", "argv": ["echo"], "tab_title": "title-a", "operation_key": "pin-1",
+    })
+    assert opened_a["ok"] is True
+    assert opened_a["pane_id"] == 42
+    assert opened_a["title_applied"] is False
+    # Every call (spawn, set-tab-title, list) stayed pinned to mux A and never touched mux B
+    assert all(sock == str(mux_a.resolve()) for _, sock in seen_post_spawn)
+
+    # 3. Replay detects mux switch during list_panes() and returns stale-receipt even if mux B has pane 42
+    def switch_on_list_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        env = kwargs.get("env")
+        sock = env.get("WEZTERM_UNIX_SOCKET") if isinstance(env, dict) else None
+        if sock is None or Path(sock).name == "gui-sock-a":
+            return subprocess.CompletedProcess(argv, 1, "", "connection refused")
+        return subprocess.CompletedProcess(
+            argv, 0, json.dumps([{"pane_id": 42, "tab_id": 1, "window_id": 0, "title": "other", "tab_title": "other"}]), "",
+        )
+
+    b_switch = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=switch_on_list_runner)
+    assert b_switch.incarnation() == inc_a
+    rt_switch = terminal_control.TerminalControlRuntime(backend=b_switch, state_path=tmp_path / "pin.sqlite3")
+    rt_switch.activate()
+    replay_switched = rt_switch.handle({
+        "contract_version": 1, "op": "open", "argv": ["echo"], "tab_title": "title-a", "operation_key": "pin-1",
+    })
+    assert replay_switched["ok"] is False
+    assert replay_switched["error"]["code"] == "stale-receipt"
+
+    # 4. Read-only list retry uses only remaining budget (never full original timeout)
+    seen_timeouts: list[float] = []
+
+    def slow_fail_then_ok_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_timeouts.append(float(kwargs["timeout"]))
+        if len(seen_timeouts) == 1:
+            time.sleep(0.12)
+            return subprocess.CompletedProcess(argv, 1, "", "connection refused")
+        return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+    b_budget = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=slow_fail_then_ok_runner)
+    b_budget.list_panes(timeout_s=0.35)
+    assert len(seen_timeouts) == 2
+    assert seen_timeouts[1] < seen_timeouts[0] - 0.08
+
+
