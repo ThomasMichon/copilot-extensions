@@ -1,0 +1,9 @@
+{
+  "comment": "Replace 2s idle retained-inbox/controls HTTP polling and SQLite write-lock transactions with event-driven long-poll wakeup, read-first idle fast paths, 60s health caching, and sdk_accepted recovery cooldown",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

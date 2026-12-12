@@ -179,7 +179,10 @@ export async function activateBridgeExtension({
   let inboxSelection = null;
   let inboxHealthUntil = 0;
   let legacyControlsActive = false;
-  const HEALTH_CACHE_MS = 30_000;
+  const HEALTH_CACHE_MS = 60_000;
+  const CONTROLS_BACKSTOP_MS = 30_000;
+  let lastControlsPollAt = 0;
+  const shutdownController = typeof AbortController === "function" ? new AbortController() : null;
   let healthCache = null; // { base, fetchedAt, data }
   let healthInFlight = null;
 
@@ -220,9 +223,9 @@ export async function activateBridgeExtension({
     state.token = endpoint.ep.token;
   }
 
-  async function fetchBridge(method, path, body) {
+  async function fetchBridge(method, path, body, options) {
     ensureBridgeEndpoint();
-    const res = await endpoint.call(method, path, body);
+    const res = await endpoint.call(method, path, body, options);
     state.base = endpoint.ep.base;
     state.token = endpoint.ep.token;
     return res;
@@ -272,8 +275,8 @@ export async function activateBridgeExtension({
     return inboxSelection;
   }
 
-  async function retainedBridgeRequest(method, path, body) {
-    const response = await fetchBridge(method, path, body);
+  async function retainedBridgeRequest(method, path, body, options) {
+    const response = await fetchBridge(method, path, body, options);
     if (!response.ok) {
       const error = new Error(`bridge ${method} ${path} refused (HTTP ${response.status})`);
       error.status = response.status;
@@ -453,7 +456,8 @@ export async function activateBridgeExtension({
     try {
       if (!await selectInbox(true)) return;
       if (RETAINED_INBOX) {
-        await retainedInbox.tick(sid, { allowSend: state.deliveryEnabled && state.registered });
+        const outcome = await retainedInbox.tick(sid, { allowSend: state.deliveryEnabled && state.registered });
+        if (outcome === "delivered" && retainedInbox.isLongPolling()) state.inboxAgain = true;
         return;
       }
       await drainInbox(sid, {
@@ -478,6 +482,7 @@ export async function activateBridgeExtension({
     if (state.controlling) return;
     if (!state.sessionId || !state.registered) return;
     state.controlling = true;
+    lastControlsPollAt = Date.now();
     const sid = state.sessionId;
     try {
       if (!await selectInbox()) return;
@@ -609,6 +614,8 @@ export async function activateBridgeExtension({
     onSubmitted: (sid, id) => state.pendingInput.confirmed(sid, id),
     onConsumed: (sid, id) => state.pendingInput.confirmed(sid, id),
     onObservation: observeDelivery,
+    onReadinessControlsPending: () => { pollControls().catch(() => {}); },
+    longPollSignal: shutdownController?.signal ?? null,
     sourceAllowed: (source) => source === "agent-bridge" || isRemoteDriverSource(source),
     ...(process.env.AGENT_BRIDGE_RECEIVING_PLUGIN_ROOT
       ? {
@@ -722,7 +729,10 @@ export async function activateBridgeExtension({
     // best-effort.
     state.inboxPoll = setInterval(() => {
       pollInbox().catch(() => {});
-      pollControls().catch(() => {});
+      const longPolling = RETAINED_INBOX && retainedInbox?.isLongPolling?.();
+      if (!longPolling || Date.now() - lastControlsPollAt >= CONTROLS_BACKSTOP_MS) {
+        pollControls().catch(() => {});
+      }
       pollQuestionAnswers().catch(() => {});
       if (!state.observingDelivery && state.registered) {
         state.observingDelivery = true;
@@ -744,6 +754,7 @@ export async function activateBridgeExtension({
   function shutdown() {
     try {
       state.closing = true;
+      shutdownController?.abort();
       if (state.inboxWake !== null) {
         clearTimeout(state.inboxWake);
         state.inboxWake = null;

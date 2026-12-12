@@ -1812,3 +1812,36 @@ test("evicted history evidence never authorizes a duplicate submission", async (
   assert.equal(original.handoff_stage, "consumed");
   assert.equal(f.sends.filter((send) => /msg-id="1"/.test(send.prompt)).length, 0);
 });
+
+test("long-poll sends wait_ms, fires readiness callback, and cools down sdk_accepted recovery", async () => {
+  const f = managedFixture();
+  f.capabilities.retained_inbox_long_poll = 1;
+  const accepted = f.started("sdk_accepted");
+  let readinessWakes = 0;
+  f.after = (_method, path, _body, result) => {
+    if (path.endsWith("/poll")) result.readiness_controls_pending = true;
+  };
+  const inbox = f.managed("consumer-lp", {
+    longPollMs: 12_000,
+    onReadinessControlsPending: () => { readinessWakes++; },
+  });
+  f.run();
+  await inbox.tick(sid);
+  assert.equal(inbox.isLongPolling(), true);
+  assert.equal(readinessWakes, 1);
+  const pollCall = f.calls.find((c) => c.path.endsWith("/poll"));
+  assert.equal(pollCall.body.wait_ms, 12_000);
+
+  // Subsequent ticks inside the history cooldown must skip /recovery instead of hammering every 2s.
+  const recoveryBefore = f.calls.filter((c) => c.path.includes("/recovery?")).length;
+  f.clock += 2_000;
+  await inbox.tick(sid);
+  f.clock += 2_000;
+  await inbox.tick(sid);
+  assert.equal(f.calls.filter((c) => c.path.includes("/recovery?")).length, recoveryBefore);
+
+  // Live consumption observation immediately clears the cooldown and settles the receipt.
+  inbox.observe(sid, f.history(accepted));
+  await inbox.tick(sid);
+  assert.equal(accepted.handoff_stage, "consumed");
+});

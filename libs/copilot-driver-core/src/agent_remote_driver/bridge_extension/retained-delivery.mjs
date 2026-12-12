@@ -132,11 +132,14 @@ export function createRetainedInbox({
   onSubmitted = () => {},
   onConsumed = () => {},
   onObservation = () => {},
+  onReadinessControlsPending = () => {},
   receivingApi,
   validateSendContext,
   replayHistory,
   mainTurn,
   getHealth = null,
+  longPollMs = 15_000,
+  longPollSignal = null,
 }) {
   if (receivingApi !== undefined && receivingApi !== "native-sdk-v1") {
     throw new Error("unsupported native receiving API");
@@ -152,6 +155,7 @@ export function createRetainedInbox({
   let healthUntil = 0;
   let recoveryIdleUntil = 0;
   let nativeConsumptionInbox = false;
+  let longPollSupported = false;
   let historyAt = 0;
   let after = 0;
   let retryAt = 0;
@@ -296,9 +300,11 @@ export function createRetainedInbox({
     await report(receipt, outcome);
   }
 
-  async function currentRequest(sid, action, body) {
+  async function currentRequest(sid, action, body, options) {
     try {
-      return await request("POST", `${base(sid)}/${action}`, body);
+      return options !== undefined
+        ? await request("POST", `${base(sid)}/${action}`, body, options)
+        : await request("POST", `${base(sid)}/${action}`, body);
     } catch (error) {
       if (error?.status === 409) frontendStale = true;
       throw error;
@@ -590,11 +596,17 @@ export function createRetainedInbox({
     }
     if (managed) {
       const heldManaged = await recoverManaged(sid, response, attempts);
+      const onlyAcceptedCooldown = !heldManaged && response.next_after === null
+        && liveIds.length === 0 && !sweepUnsettled && verified.size === 0
+        && attempts.length > 0 && attempts.every((row) => row.stage === "sdk_accepted")
+        && now() < historyAt;
       if (
         !heldManaged && receipts.length === 0 && response.next_after === null
         && liveIds.length === 0 && !sweepUnsettled && verified.size === 0 && deferred.size === 0
       ) {
         recoveryIdleUntil = now() + RECHECK_MS;
+      } else if (onlyAcceptedCooldown) {
+        recoveryIdleUntil = historyAt;
       } else {
         recoveryIdleUntil = 0;
       }
@@ -669,6 +681,7 @@ export function createRetainedInbox({
         throw new Error("portable inbox and readonly plugin controls are required; legacy downgrade refused");
       }
       nativeConsumptionInbox = compatible && health?.capabilities?.native_consumption_inbox === 1;
+      longPollSupported = health?.capabilities?.retained_inbox_long_poll === 1;
       healthUntil = now() + RECHECK_MS;
       reattemptSupported = health?.capabilities?.retained_delivery_reattempt === 1;
     }
@@ -758,19 +771,22 @@ export function createRetainedInbox({
     const canReattempt = reattemptSupported && context.consumer.message_base === 1;
     const reattempt = idleAt === null || !canReattempt ? []
       : [...verified].filter(([, at]) => at === idleAt).map(([id]) => id).slice(0, 100);
+    const useLongPoll = longPollSupported && longPollMs > 0 && reattempt.length === 0;
     const poll = await currentRequest(sid, "poll", {
       ...owner, binding: negotiation.binding, limit: 1,
       ...(reattempt.length ? { reattempt } : {}),
-    });
+      ...(useLongPoll ? { wait_ms: longPollMs } : {}),
+    }, useLongPoll ? { timeoutMs: longPollMs + 5_000, signal: longPollSignal } : undefined);
     if (poll?.contract !== CONTRACT || !sameBinding(poll.binding, negotiation.binding)
         || !sameConsumer(poll.consumer, context.consumer)
         || !Array.isArray(poll.messages) || poll.messages.length > 1) {
       throw new Error("retained poll observations changed");
     }
+    if (poll.readiness_controls_pending === true) onReadinessControlsPending(sid);
     const [msg] = poll.messages;
     if (!msg) {
       await nudge(sid, allowSend);
-      return;
+      return "idle";
     }
     recoveryIdleUntil = 0;
     if (context.consumer.message_base === 1) {
@@ -988,9 +1004,10 @@ export function createRetainedInbox({
     }
     if (redundant) {
       await settleRedundant();
-      return;
+      return "delivered";
     }
     await report(receipt, "sdk_accepted");
+    return "delivered";
   }
 
   // One plain resume prompt, only when this idle episode began with queued
@@ -1032,15 +1049,18 @@ export function createRetainedInbox({
     consumerIncarnation(sid) {
       return current(sid) && context?.sid === sid ? context.consumer.incarnation : null;
     },
+    isLongPolling() { return !stopped && enrolled && !frontendStale && longPollSupported && longPollMs > 0; },
     async tick(sid, { allowSend = true } = {}) {
-      if (stopped || busy || !nonblank(sid) || now() < retryAt) return;
+      if (stopped || busy || !nonblank(sid) || now() < retryAt) return "idle";
       busy = true;
       try {
-        await drain(sid, allowSend);
+        const result = await drain(sid, allowSend);
         retryAt = 0;
+        return result === "delivered" ? "delivered" : "idle";
       } catch (error) {
         note(`${errorText(error)}; original work retained`);
         retryAt = now() + RECHECK_MS;
+        return "error";
       } finally {
         busy = false;
       }

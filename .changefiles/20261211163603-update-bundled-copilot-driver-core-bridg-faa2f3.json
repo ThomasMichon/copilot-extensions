@@ -1,0 +1,9 @@
+{
+  "comment": "Update bundled copilot-driver-core bridge_extension for retained-inbox long-poll, 60s health caching, and sdk_accepted recovery cooldown",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
