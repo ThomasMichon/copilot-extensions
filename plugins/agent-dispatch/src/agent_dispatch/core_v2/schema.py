@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 
 DESIRED_DEDUP_INDEX_SQL = (
     "CREATE UNIQUE INDEX idx_tasks_dedup ON tasks(repo, dedup_key) "
@@ -29,6 +30,22 @@ _REQUIRED_TASK_COLUMNS: tuple[tuple[str, str], ...] = (
     ("pending_worktree_id", "TEXT"),
     ("pending_launch_attempted", "INTEGER NOT NULL DEFAULT 0"),
     ("execution_key", "TEXT"),
+    ("title", "TEXT NOT NULL DEFAULT ''"),
+    ("labels", "TEXT NOT NULL DEFAULT '[]'"),
+    ("source", "TEXT"),
+    ("exclusive_key", "TEXT"),
+    ("evaluator_ref", "TEXT"),
+    ("suspended_at", "REAL"),
+    ("round_started_at", "REAL"),
+    ("suspend_reason", "TEXT"),
+    ("claimed_at", "REAL"),
+    ("pending_delivery_key", "TEXT"),
+    ("pending_delivery_prompt", "TEXT"),
+    ("pending_delivery_inbox_ids", "TEXT"),
+    ("parked_at", "REAL"),
+    ("recovery_prompt", "TEXT"),
+    ("resume_started_at", "REAL"),
+    ("pickup_confirmed_at", "REAL"),
 )
 
 
@@ -80,7 +97,23 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 pending_dedup_key TEXT,
                 pending_worktree_id TEXT,
                 pending_launch_attempted INTEGER NOT NULL DEFAULT 0,
-                execution_key TEXT
+                execution_key TEXT,
+                title TEXT NOT NULL DEFAULT '',
+                labels TEXT NOT NULL DEFAULT '[]',
+                source TEXT,
+                exclusive_key TEXT,
+                evaluator_ref TEXT,
+                suspended_at REAL,
+                round_started_at REAL,
+                suspend_reason TEXT,
+                claimed_at REAL,
+                pending_delivery_key TEXT,
+                pending_delivery_prompt TEXT,
+                pending_delivery_inbox_ids TEXT,
+                parked_at REAL,
+                recovery_prompt TEXT,
+                resume_started_at REAL,
+                pickup_confirmed_at REAL
             )
             """
         )
@@ -103,6 +136,25 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 "UPDATE tasks SET target = target_machine "
                 "WHERE target IS NULL AND target_machine IS NOT NULL AND target_machine != ''"
             )
+        # Backfill durable round/claim timestamps for pre-upgrade active tasks so
+        # timeout enforcement applies immediately after schema migration.
+        now_ts = time.time()
+        conn.execute(
+            "UPDATE tasks SET round_started_at = CASE "
+            "  WHEN updated_at > 0 THEN updated_at "
+            "  WHEN created_at > 0 THEN created_at "
+            "  ELSE ? END "
+            "WHERE status = 'started' AND round_started_at IS NULL",
+            (now_ts,),
+        )
+        conn.execute(
+            "UPDATE tasks SET claimed_at = CASE "
+            "  WHEN updated_at > 0 THEN updated_at "
+            "  WHEN created_at > 0 THEN created_at "
+            "  ELSE ? END "
+            "WHERE status = 'claimed' AND claimed_at IS NULL",
+            (now_ts,),
+        )
 
         cur_idx = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_tasks_dedup'"
@@ -113,6 +165,10 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
             conn.execute(DESIRED_DEDUP_INDEX_SQL)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_repo ON tasks(repo)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_exclusive ON tasks(exclusive_key) "
+            "WHERE exclusive_key IS NOT NULL"
+        )
 
         conn.execute(
             """
@@ -201,7 +257,9 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 bridge_session_id TEXT,
                 repo TEXT,
                 target TEXT,
-                created_at REAL NOT NULL
+                created_at REAL NOT NULL,
+                blocks_claim INTEGER NOT NULL DEFAULT 1,
+                request_json TEXT
             )
             """
         )
@@ -209,6 +267,10 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
             str(row["name"]) for row in conn.execute("PRAGMA table_info(v2_session_cleanups)")
         }
         _add_column_if_missing(conn, "v2_session_cleanups", "bridge_session_id", "TEXT", sc_cols)
+        _add_column_if_missing(
+            conn, "v2_session_cleanups", "blocks_claim", "INTEGER NOT NULL DEFAULT 1", sc_cols
+        )
+        _add_column_if_missing(conn, "v2_session_cleanups", "request_json", "TEXT", sc_cols)
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS v2_workspace_key_cleanups (
