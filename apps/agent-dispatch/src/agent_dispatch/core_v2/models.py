@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -24,6 +24,22 @@ class DedupConflictError(TaskStoreError):
 
 class IdempotencyConflictError(ValueError):
     """Raised when a ``request_id`` is reused with a different request payload."""
+
+
+class BridgeAdapterError(RuntimeError):
+    """Raised when ``agent-bridge`` HTTP discovery, auth, or an RPC fails."""
+
+
+class BridgeSessionNotFoundError(BridgeAdapterError):
+    """Raised when ``agent-bridge`` confirms a target session ID no longer exists (404)."""
+
+
+class BridgeDeliveryTerminalError(BridgeAdapterError):
+    """Raised when a Bridge managed-message receipt reports a terminal-undelivered state."""
+
+
+class BridgePreAdmissionError(BridgeAdapterError):
+    """Raised when Bridge definitively rejected or never received a creation request before spawning."""
 
 
 class TaskStatusV2(str, Enum):
@@ -87,6 +103,22 @@ class TaskRecordV2:
     pending_worktree_id: str | None = None
     pending_launch_attempted: bool = False
     execution_key: str | None = None
+    title: str = ""
+    labels: tuple[str, ...] = ()
+    source: str | None = None
+    exclusive_key: str | None = None
+    evaluator_ref: str | None = None
+    suspended_at: float | None = None
+    round_started_at: float | None = None
+    suspend_reason: str | None = None
+    claimed_at: float | None = None
+    pending_delivery_key: str | None = None
+    pending_delivery_prompt: str | None = None
+    pending_delivery_inbox_ids: tuple[int, ...] = ()
+    parked_at: float | None = None
+    recovery_prompt: str | None = None
+    resume_started_at: float | None = None
+    pickup_confirmed_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -138,10 +170,107 @@ class CreateTaskOutcome:
     deduplicated_by: str | None  # None | "active_work" | "request_idempotency"
 
 
+@dataclass(frozen=True)
+class WakeOrUpdateOutcome:
+    """Result of ``TaskStoreV2.update_or_wake_task()``."""
+
+    task: TaskRecordV2
+    action: str  # "updated_queued" | "woke_suspended" | "steered_active" | "unchanged"
+    inbox_entry: InboxEntryV2 | None = None
+    bridge_session_id: str | None = None
+
+
+@dataclass(frozen=True)
+class CloseoutOutcome:
+    """Result of ``TaskStoreV2.wake_or_abandon_obsolete()``."""
+
+    task: TaskRecordV2
+    action: str  # "abandoned_untouched" | "woke_for_closeout" | "steered_for_closeout" | "already_concluded"
+    inbox_entry: InboxEntryV2 | None = None
+    bridge_session_id: str | None = None
+
+
 def payload_hash(data: Mapping[str, Any]) -> str:
     """Deterministic SHA-256 digest of a JSON-serializable payload."""
     encoded = json.dumps(data, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def normalize_labels(labels: Sequence[str] | None) -> tuple[str, ...]:
+    """Return deduplicated, stripped non-empty label strings preserving order."""
+    if not labels:
+        return ()
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in labels:
+        if isinstance(item, str):
+            cleaned = item.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                result.append(cleaned)
+    return tuple(result)
+
+
+def parse_json_str_tuple(raw: Any) -> tuple[str, ...]:
+    """Parse a JSON list column or sequence of strings into a normalized tuple."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return ()
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return ()
+        if not isinstance(parsed, list):
+            return ()
+        return normalize_labels([str(item) for item in parsed if isinstance(item, str)])
+    if isinstance(raw, (list, tuple)):
+        return normalize_labels([item for item in raw if isinstance(item, str)])
+    return ()
+
+
+def parse_json_int_tuple(raw: Any) -> tuple[int, ...]:
+    """Parse a JSON list column or sequence of ints into a tuple of ints."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return ()
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return ()
+        if not isinstance(parsed, list):
+            return ()
+        return tuple(int(item) for item in parsed if isinstance(item, int) and not isinstance(item, bool))
+    if isinstance(raw, (list, tuple)):
+        return tuple(int(item) for item in raw if isinstance(item, int) and not isinstance(item, bool))
+    return ()
+
+
+def build_label_filter_sql(
+    labels: Sequence[str] | None,
+    *,
+    table_alias: str = "tasks",
+    require_task_row: bool = False,
+) -> tuple[str, list[Any]]:
+    """Build parameterized SQL ``AND`` clauses matching tasks that contain every label."""
+    norm = normalize_labels(labels)
+    if not norm:
+        return "", []
+    clauses: list[str] = []
+    if require_task_row:
+        clauses.append(f"{table_alias}.id IS NOT NULL")
+    for label in norm:
+        clauses.append(
+            f"EXISTS (SELECT 1 FROM json_each("
+            f"CASE WHEN json_valid({table_alias}.labels) THEN {table_alias}.labels ELSE '[]' END"
+            f") WHERE json_each.value = ?)"
+        )
+    return " AND " + " AND ".join(clauses), list(norm)
 
 
 def parse_json_dict(raw: Any) -> dict[str, Any]:

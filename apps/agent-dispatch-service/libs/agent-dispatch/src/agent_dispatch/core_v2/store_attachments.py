@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from typing import TYPE_CHECKING, cast
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, cast
 
 from .models import (
     HELD_STATUSES,
@@ -14,6 +15,7 @@ from .models import (
     TaskEventV2,
     TaskRecordV2,
     TaskStatusV2,
+    build_label_filter_sql,
 )
 
 if TYPE_CHECKING:
@@ -65,9 +67,12 @@ class _StoreAttachmentsMixin:
         worker: str,
         *,
         expected_attempt: int,
+        included_inbox_ids: Sequence[int] = (),
         now: float | None = None,
     ) -> TaskRecordV2:
         """Durably mark that ``bridge.ensure_session()`` is about to be invoked for this attempt."""
+        import json
+
         store = cast("TaskStoreV2", self)
         ts = time.time() if now is None else float(now)
         with store._lock:
@@ -80,10 +85,23 @@ class _StoreAttachmentsMixin:
                     raise LeaseOwnershipError(
                         f"Task {task_id!r} ownership changed before launch persistence"
                     )
-                store._conn.execute(
-                    "UPDATE tasks SET pending_launch_attempted = 1, updated_at = ? WHERE id = ?",
-                    (ts, task_id),
-                )
+                if not task.pending_launch_attempted:
+                    ids_json = (
+                        json.dumps([int(eid) for eid in included_inbox_ids], separators=(",", ":"))
+                        if included_inbox_ids
+                        else None
+                    )
+                    store._conn.execute(
+                        "UPDATE tasks SET pending_launch_attempted = 1, "
+                        "pending_delivery_inbox_ids = COALESCE(pending_delivery_inbox_ids, ?), "
+                        "updated_at = ? WHERE id = ?",
+                        (ids_json, ts, task_id),
+                    )
+                else:
+                    store._conn.execute(
+                        "UPDATE tasks SET pending_launch_attempted = 1, updated_at = ? WHERE id = ?",
+                        (ts, task_id),
+                    )
                 updated = store._select_task(task_id)
                 store._conn.execute("COMMIT")
                 if updated is None:
@@ -100,9 +118,14 @@ class _StoreAttachmentsMixin:
         owner: str,
         repo: str | None = None,
         target: str | None = None,
+        labels: Sequence[str] | None = None,
     ) -> int:
-        """Exact SQL count of held tasks owned by ``owner`` plus unresolved queued launches in scope."""
+        """Exact SQL count of held tasks, unresolved queued launches, and pending session teardowns."""
         store = cast("TaskStoreV2", self)
+        label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+        cleanup_label_sql, cleanup_label_params = build_label_filter_sql(
+            labels, table_alias="t", require_task_row=True
+        )
         with store._lock:
             row = store._conn.execute(
                 "SELECT COUNT(*) AS cnt FROM tasks "
@@ -110,11 +133,41 @@ class _StoreAttachmentsMixin:
                 "AND (? IS NULL OR target IS NULL OR target = ?) "
                 "AND ("
                 "  (status IN ('claimed', 'started') AND owner = ?) "
-                "  OR (status = 'queued' AND pending_dedup_key IS NOT NULL AND pending_launch_attempted = 1)"
-                ")",
-                (repo, repo, target, target, owner),
+                "  OR (status = 'queued' AND pending_dedup_key IS NOT NULL AND pending_launch_attempted = 1) "
+                "  OR (status IN ('suspended', 'queued') AND parked_at IS NULL "
+                "      AND EXISTS ("
+                "        SELECT 1 FROM task_attachments a "
+                "        WHERE a.task_id = tasks.id AND a.detached_at IS NULL"
+                "      ))"
+                ")"
+                f"{label_sql}",
+                (repo, repo, target, target, owner, *label_params),
             ).fetchone()
-            return int(row["cnt"]) if row is not None else 0
+            task_slots = int(row["cnt"]) if row is not None else 0
+            cleanup_row = store._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM v2_session_cleanups sc "
+                "LEFT JOIN tasks t ON t.id = sc.task_id "
+                "WHERE sc.blocks_claim = 1 "
+                "AND (? IS NULL OR COALESCE(sc.repo, t.repo) = ?) "
+                "AND (? IS NULL OR COALESCE(sc.target, t.target) IS NULL "
+                "     OR COALESCE(sc.target, t.target) = ?) "
+                "AND ("
+                "  t.id IS NULL OR NOT ("
+                "    (t.status IN ('claimed', 'started') AND t.owner = ?) "
+                "    OR (t.status = 'queued' AND t.pending_dedup_key IS NOT NULL "
+                "        AND t.pending_launch_attempted = 1) "
+                "    OR (t.status IN ('suspended', 'queued') AND t.parked_at IS NULL "
+                "        AND EXISTS ("
+                "          SELECT 1 FROM task_attachments a "
+                "          WHERE a.task_id = t.id AND a.detached_at IS NULL"
+                "        ))"
+                "  )"
+                ")"
+                f"{cleanup_label_sql}",
+                (repo, repo, target, target, owner, *cleanup_label_params),
+            ).fetchone()
+            cleanup_slots = int(cleanup_row["cnt"]) if cleanup_row is not None else 0
+            return task_slots + cleanup_slots
 
     def yield_claimed_attempt(
         self,
@@ -126,6 +179,7 @@ class _StoreAttachmentsMixin:
         retry_after: float,
         preserve_pending: bool,
         launch_attempted: bool = True,
+        clear_launch_attempted: bool = False,
         now: float | None = None,
     ) -> bool:
         """Atomically requeue ONLY if ``task_id`` is still CLAIMED by ``worker`` on ``expected_attempt``."""
@@ -145,18 +199,31 @@ class _StoreAttachmentsMixin:
                     store._conn.execute("COMMIT")
                     return False
                 if preserve_pending:
-                    store._conn.execute(
-                        "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                        "not_before = ?, "
-                        "pending_launch_attempted = CASE WHEN ? THEN 1 ELSE pending_launch_attempted END, "
-                        "updated_at = ? WHERE id = ?",
-                        (not_before, 1 if launch_attempted else 0, ts, task_id),
-                    )
+                    if clear_launch_attempted and not launch_attempted:
+                        store._conn.execute(
+                            "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
+                            "claimed_at = NULL, not_before = ?, "
+                            "pending_launch_attempted = 0, pending_delivery_inbox_ids = NULL, "
+                            "updated_at = ? WHERE id = ?",
+                            (not_before, ts, task_id),
+                        )
+                    else:
+                        store._conn.execute(
+                            "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
+                            "claimed_at = NULL, not_before = ?, "
+                            "pending_launch_attempted = CASE WHEN ? THEN 1 ELSE pending_launch_attempted END, "
+                            "updated_at = ? WHERE id = ?",
+                            (not_before, 1 if launch_attempted else 0, ts, task_id),
+                        )
                 else:
                     store._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                        "not_before = ?, pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                        "pending_launch_attempted = 0, execution_key = NULL, updated_at = ? WHERE id = ?",
+                        "claimed_at = NULL, not_before = ?, "
+                        "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
+                        "pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                        "pending_launch_attempted = 0, pending_delivery_key = NULL, "
+                        "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
+                        "execution_key = NULL, updated_at = ? WHERE id = ?",
                         (not_before, ts, task_id),
                     )
                 store._audit(
@@ -396,12 +463,23 @@ class _StoreAttachmentsMixin:
                     detach_reason="replaced",
                     ts=ts,
                 )
+                if task.pending_delivery_inbox_ids:
+                    placeholders = ",".join("?" for _ in task.pending_delivery_inbox_ids)
+                    store._conn.execute(
+                        f"UPDATE task_inbox SET consumed_at = ?, consumed_by = ? "  # noqa: S608
+                        f"WHERE task_id = ? AND consumed_at IS NULL AND id IN ({placeholders})",
+                        [ts, worker, task_id, *task.pending_delivery_inbox_ids],
+                    )
                 if task.status is TaskStatusV2.CLAIMED:
                     store._conn.execute(
-                        "UPDATE tasks SET status = 'started', pending_dedup_key = NULL, "
-                        "pending_worktree_id = NULL, pending_launch_attempted = 0, "
+                        "UPDATE tasks SET status = 'started', claimed_at = NULL, "
+                        "round_started_at = ?, resume_started_at = NULL, parked_at = NULL, "
+                        "pickup_confirmed_at = NULL, "
+                        "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
+                        "pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                        "pending_launch_attempted = 0, pending_delivery_inbox_ids = NULL, "
                         "updated_at = ? WHERE id = ?",
-                        (ts, task_id),
+                        (ts, ts, task_id),
                     )
                     store._audit(
                         task_id,
@@ -413,8 +491,10 @@ class _StoreAttachmentsMixin:
                     )
                 else:
                     store._conn.execute(
-                        "UPDATE tasks SET pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                        "pending_launch_attempted = 0, updated_at = ? WHERE id = ?",
+                        "UPDATE tasks SET prompt = COALESCE(recovery_prompt, prompt), "
+                        "recovery_prompt = NULL, pending_dedup_key = NULL, "
+                        "pending_worktree_id = NULL, pending_launch_attempted = 0, "
+                        "pending_delivery_inbox_ids = NULL, updated_at = ? WHERE id = ?",
                         (ts, task_id),
                     )
                 updated = store._select_task(task_id)
@@ -489,8 +569,12 @@ class _StoreAttachmentsMixin:
         *,
         repo: str | None = None,
         target: str | None = None,
+        labels: Sequence[str] | None = None,
     ) -> list[tuple[str, str, str | None]]:
         store = cast("TaskStoreV2", self)
+        label_sql, label_params = build_label_filter_sql(
+            labels, table_alias="t", require_task_row=True
+        )
         with store._lock:
             rows = store._conn.execute(
                 "SELECT wc.worktree_id, wc.task_id, COALESCE(wc.repo, t.repo) AS eff_repo "
@@ -499,8 +583,13 @@ class _StoreAttachmentsMixin:
                 "WHERE (? IS NULL OR COALESCE(wc.repo, t.repo) = ?) "
                 "AND (? IS NULL OR COALESCE(wc.target, t.target) IS NULL "
                 "     OR COALESCE(wc.target, t.target) = ?) "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM v2_session_cleanups sc "
+                "  WHERE sc.task_id = wc.task_id AND sc.blocks_claim = 1"
+                ") "
+                f"{label_sql} "
                 "ORDER BY wc.created_at ASC",
-                (repo, repo, target, target),
+                (repo, repo, target, target, *label_params),
             ).fetchall()
             return [
                 (
@@ -516,8 +605,12 @@ class _StoreAttachmentsMixin:
         *,
         repo: str | None = None,
         target: str | None = None,
+        labels: Sequence[str] | None = None,
     ) -> list[tuple[str, str, str | None]]:
         store = cast("TaskStoreV2", self)
+        label_sql, label_params = build_label_filter_sql(
+            labels, table_alias="t", require_task_row=True
+        )
         with store._lock:
             rows = store._conn.execute(
                 "SELECT wc.dedup_key, wc.task_id, COALESCE(wc.repo, t.repo) AS eff_repo "
@@ -526,8 +619,13 @@ class _StoreAttachmentsMixin:
                 "WHERE (? IS NULL OR COALESCE(wc.repo, t.repo) = ?) "
                 "AND (? IS NULL OR COALESCE(wc.target, t.target) IS NULL "
                 "     OR COALESCE(wc.target, t.target) = ?) "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM v2_session_cleanups sc "
+                "  WHERE sc.task_id = wc.task_id AND sc.blocks_claim = 1"
+                ") "
+                f"{label_sql} "
                 "ORDER BY wc.created_at ASC",
-                (repo, repo, target, target),
+                (repo, repo, target, target, *label_params),
             ).fetchall()
             return [
                 (
@@ -592,8 +690,12 @@ class _StoreAttachmentsMixin:
         *,
         repo: str | None = None,
         target: str | None = None,
+        labels: Sequence[str] | None = None,
     ) -> list[tuple[str, str, str | None]]:
         store = cast("TaskStoreV2", self)
+        label_sql, label_params = build_label_filter_sql(
+            labels, table_alias="t", require_task_row=True
+        )
         with store._lock:
             rows = store._conn.execute(
                 "SELECT sc.dedup_key, sc.task_id, sc.bridge_session_id "
@@ -602,8 +704,9 @@ class _StoreAttachmentsMixin:
                 "WHERE (? IS NULL OR COALESCE(sc.repo, t.repo) = ?) "
                 "AND (? IS NULL OR COALESCE(sc.target, t.target) IS NULL "
                 "     OR COALESCE(sc.target, t.target) = ?) "
+                f"{label_sql} "
                 "ORDER BY sc.created_at ASC",
-                (repo, repo, target, target),
+                (repo, repo, target, target, *label_params),
             ).fetchall()
             return [
                 (
@@ -622,6 +725,41 @@ class _StoreAttachmentsMixin:
                 (dedup_key,),
             )
             return cur.rowcount > 0
+
+    def complete_session_cleanup_for_session(self, task_id: str, bridge_session_id: str) -> int:
+        """Delete any pending session-cleanup obligations resolved for ``(task_id, bridge_session_id)``."""
+        store = cast("TaskStoreV2", self)
+        with store._lock:
+            cur = store._conn.execute(
+                "DELETE FROM v2_session_cleanups WHERE task_id = ? AND bridge_session_id = ?",
+                (task_id, bridge_session_id),
+            )
+            return int(cur.rowcount)
+
+    def get_session_cleanup_request(self, dedup_key: str) -> dict[str, Any] | None:
+        """Return retained creation-request metadata for a keyed session cleanup, if recorded."""
+        import json
+
+        store = cast("TaskStoreV2", self)
+        with store._lock:
+            row = store._conn.execute(
+                "SELECT request_json, repo, created_at FROM v2_session_cleanups WHERE dedup_key = ?",
+                (dedup_key,),
+            ).fetchone()
+            if row is None:
+                return None
+            parsed: dict[str, Any] = {}
+            if row["request_json"]:
+                try:
+                    loaded = json.loads(str(row["request_json"]))
+                    if isinstance(loaded, dict):
+                        parsed = loaded
+                except ValueError:
+                    parsed = {}
+            if row["repo"] and "repo" not in parsed:
+                parsed["repo"] = str(row["repo"])
+            parsed["_created_at"] = float(row["created_at"] or 0.0)
+            return parsed
 
     def list_workspace_key_cleanups(
         self,
@@ -736,7 +874,12 @@ class _StoreAttachmentsMixin:
                 )
                 store._conn.execute(
                     "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                    "not_before = 0.0, pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                    "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
+                    "parked_at = NULL, pickup_confirmed_at = NULL, not_before = 0.0, "
+                    "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
+                    "pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                    "pending_launch_attempted = 0, pending_delivery_key = NULL, "
+                    "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                     "execution_key = NULL, updated_at = ? WHERE id = ?",
                     (ts, task_id),
                 )
@@ -782,8 +925,12 @@ class _StoreAttachmentsMixin:
         *,
         repo: str | None = None,
         target: str | None = None,
+        labels: Sequence[str] | None = None,
     ) -> list[AttachmentV2]:
         store = cast("TaskStoreV2", self)
+        label_sql, label_params = build_label_filter_sql(
+            labels, table_alias="t", require_task_row=True
+        )
         with store._lock:
             rows = store._conn.execute(
                 "SELECT a.id, a.task_id, a.bridge_session_id, a.worktree_id, a.attached_at, "
@@ -793,8 +940,9 @@ class _StoreAttachmentsMixin:
                 "WHERE a.detached_at IS NULL "
                 "AND (? IS NULL OR t.repo = ?) "
                 "AND (? IS NULL OR (t.id IS NOT NULL AND (t.target IS NULL OR t.target = ?))) "
+                f"{label_sql} "
                 "ORDER BY a.attached_at ASC, a.id ASC",
-                (repo, repo, target, target),
+                (repo, repo, target, target, *label_params),
             ).fetchall()
             return [self._row_to_attachment(r) for r in rows]
 

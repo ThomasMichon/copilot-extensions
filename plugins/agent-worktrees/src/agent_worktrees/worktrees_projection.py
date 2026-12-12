@@ -43,7 +43,7 @@ id branch path repo machine platform machine_identity_version environment execut
 status started_at title resume_count
 last_resumed_at codename creation_nonce session_count last_session_id head_yielded execution_leg
 execution_leg_live completed_at kind owner interface origin checkout_managed checkout_present
-picker_hidden bound_agent dispatch_attempt active_effort charter follow_up paused
+picker_hidden bound_agent dispatch_attempt active_effort charter follow_up paused startup_policy recovery_candidate startup_pending_auth
 summary status_note_at activity activity_at caller_worktree controller_revision
 controllers controller_findings reciprocal_relation owner_ref pair_id pair_role
 pair_kind current_profile_assignment state ahead behind dirty current_branch
@@ -58,7 +58,7 @@ session_bridge_live fact_provenance mux_last_known
 mux_observation_unavailable session_lock_observation_unavailable
 """.split())
 _BOOL_FIELDS = frozenset("""
-execution_leg_live checkout_managed checkout_present picker_hidden follow_up paused
+execution_leg_live checkout_managed checkout_present picker_hidden follow_up paused recovery_candidate startup_pending_auth
 branch_drift ff_eligible mux_session mux_attached session_head_mismatch
 session_lock_live session_lock_stale live_intent_idle session_bare_orphan
 session_bound_live session_bridge_live head_yielded

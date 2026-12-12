@@ -179,10 +179,15 @@ def materialize(
             for record in records
             if hasattr(record, "machine") and hasattr(record, "repo")
         }
-    from . import charter_metadata, controller_lineage, tracking_session_registry
+    from . import charter_metadata, controller_lineage, startup_policy, tracking_session_registry
 
     charter_scope = (
         charter_metadata.charter_batch_scope()
+        if len(records) >= _CHARTER_BATCH_THRESHOLD
+        else contextlib.nullcontext()
+    )
+    startup_scope = (
+        startup_policy.startup_batch_scope()
         if len(records) >= _CHARTER_BATCH_THRESHOLD
         else contextlib.nullcontext()
     )
@@ -191,6 +196,7 @@ def materialize(
         _claim_display_scope(),
         tracking_session_registry.repo_freshness_scope(),
         charter_scope,
+        startup_scope,
     ):
         for record in records:
             wid = record.worktree_id
