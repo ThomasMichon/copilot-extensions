@@ -499,8 +499,16 @@ class SupervisorV2(_SupervisorRoundsMixin):
 
                     pending_inbox = self._store.peek_unconsumed_inbox(task.id)
                     if task.pending_delivery_key is not None or pending_inbox:
+                        paused_now = self._is_paused()
+                        # While paused (KillSwitch), never admit fresh steers or issue
+                        # pool-initiated session resumes; still allow settling an already-
+                        # admitted delivery key on a live non-idle/non-stopped child.
+                        can_deliver = not paused_now or (
+                            task.pending_delivery_key is not None
+                            and bridge_state not in {"stopped", "disconnected", "idle"}
+                        )
                         submit_fn = getattr(self._bridge, "submit_prompt", None)
-                        if callable(submit_fn):
+                        if can_deliver and callable(submit_fn):
                             if (
                                 task.pending_delivery_key is not None
                                 and task.pending_delivery_prompt is not None
@@ -869,7 +877,9 @@ class SupervisorV2(_SupervisorRoundsMixin):
                             active_count += 1
                     continue
                 backoff = min(300.0, 15.0 * (2 ** min(max(claimed.attempt - 1, 0), 5)))
-                preserve_key = uncertain_remote or workspace_attempted
+                preserve_key = (
+                    uncertain_remote or workspace_attempted or bool(claimed.pending_worktree_id)
+                )
                 yielded = self._store.yield_claimed_attempt(
                     claimed.id,
                     self._supervisor_id,

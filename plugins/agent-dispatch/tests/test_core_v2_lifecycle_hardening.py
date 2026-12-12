@@ -76,7 +76,9 @@ class _HardeningFakeBridge:
         state = self.sessions.get(bridge_session_id)
         if state is None:
             return None
-        return BridgeSessionStatus(session_id=bridge_session_id, state=state)
+        return BridgeSessionStatus(
+            session_id=bridge_session_id, state=state, pending_queue_count=0
+        )
 
     def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
         _ = dedup_key

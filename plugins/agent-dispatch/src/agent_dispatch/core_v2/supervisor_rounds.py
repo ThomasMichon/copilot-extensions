@@ -52,6 +52,17 @@ class _SupervisorRoundsMixin:
         if callable(check_mm):
             check_mm()
 
+    def _require_resume_support(self, bridge_state: str) -> None:
+        """Fail closed before recording delivery if a stopped/disconnected session cannot be resumed."""
+        sup = cast("SupervisorV2", self)
+        state = bridge_state.lower()
+        if state in _NEEDS_RESUME_STATES and not callable(
+            getattr(sup._bridge, "resume_session", None)
+        ):
+            raise BridgeAdapterError(
+                f"bridge client lacks resume_session; cannot recover {state!r} session"
+            )
+
     def _ensure_live_transport_for_delivery(
         self,
         bridge_session_id: str,
@@ -70,6 +81,7 @@ class _SupervisorRoundsMixin:
         state = bridge_state.lower()
         if state not in _NEEDS_RESUME_STATES and state != "idle":
             return bridge_session_id
+        self._require_resume_support(state)
         resume_fn = getattr(sup._bridge, "resume_session", None)
         if not callable(resume_fn):
             return bridge_session_id
@@ -139,7 +151,9 @@ class _SupervisorRoundsMixin:
             except Exception as exc:
                 log.debug("Receiver queue check deferred for %s: %s", bridge_session_id, exc)
                 return None
-        return False
+        if status.pending_queue_count == 0:
+            return False
+        return None
 
     def _reconcile_suspended_attachment(
         self,
@@ -295,9 +309,10 @@ class _SupervisorRoundsMixin:
                     now=ts,
                 )
                 return False, False
-            # Verify receiver-side deduplication support BEFORE marking the attempt
-            # or resuming the parked child so unsupported peers never launch a child.
+            # Verify receiver-side deduplication and recovery support BEFORE marking the
+            # attempt or resuming the parked child so unsupported peers never launch a child.
             self._require_idempotent_delivery_support()
+            self._require_resume_support(cur_status.state)
             if claimed.pending_delivery_key is not None and claimed.pending_delivery_prompt is not None:
                 delivery_key = claimed.pending_delivery_key
                 wake_prompt = claimed.pending_delivery_prompt

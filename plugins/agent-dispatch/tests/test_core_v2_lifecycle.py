@@ -65,7 +65,9 @@ class _MultiRoundFakeBridge:
         state = self.sessions.get(bridge_session_id)
         if state is None:
             return None
-        return BridgeSessionStatus(session_id=bridge_session_id, state=state)
+        return BridgeSessionStatus(
+            session_id=bridge_session_id, state=state, pending_queue_count=0
+        )
 
     def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
         _ = dedup_key
@@ -831,4 +833,149 @@ def test_pre_admission_rejection_clears_launch_marker_freeing_slot_during_backof
     assert t1_after.pending_launch_attempted is False
     assert t2.id in r1.dispatched
     assert store.get_task(t2.id).status is TaskStatusV2.STARTED  # type: ignore[union-attr]
+
+    # Finish t2 and retry t1 after backoff: a SECOND consecutive pre-admission rejection MUST
+    # still preserve pending_worktree_id='wt-1' without dropping it or allocating a second worktree!
+    store.complete_task(t2.id, worker="sup-1", now=20.0)
+    sup.run_cycle(now=60.0)
+    t1_after2 = store.get_task(t1.id)
+    assert t1_after2 is not None
+    assert t1_after2.status is TaskStatusV2.QUEUED
+    assert t1_after2.pending_worktree_id == "wt-1"
+    assert t1_after2.pending_launch_attempted is False
+    assert len(workspaces.allocated) == 2  # only wt-1 (t1) and wt-2 (t2), never a duplicate for t1!
+    store.close()
+
+
+def test_paused_killswitch_blocks_fresh_steers_and_pool_resumes_on_started_tasks(
+    tmp_path: Path,
+) -> None:
+    """When paused=True, fresh steers on STARTED tasks never resume idle/disconnected children or submit."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _MultiRoundFakeBridge()
+    paused_flag = False
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        paused=lambda: paused_flag,
+    )
+    t1 = store.create_task(repo="org/repo", dedup_key="pr:1", prompt="p1", now=10.0).task
+    sup.run_cycle(now=10.0)
+    bridge.sessions["v2-sess-1"] = "idle"
+    store.post_inbox(t1.id, body="fresh-steer-while-paused", now=15.0)
+
+    paused_flag = True
+    r_paused = sup.run_cycle(now=20.0)
+    assert r_paused.delivered_steers == []
+    assert bridge.resume_calls == []
+    assert bridge.prompt_calls == []
+    assert len(store.peek_unconsumed_inbox(t1.id)) == 1
+
+    # Unpausing immediately resumes and delivers the queued steer.
+    paused_flag = False
+    r_unpaused = sup.run_cycle(now=25.0)
+    assert r_unpaused.delivered_steers == [t1.id]
+    assert bridge.resume_calls == ["v2-sess-1"]
+    assert store.peek_unconsumed_inbox(t1.id) == []
+    store.close()
+
+
+def test_partial_bridge_without_resume_session_rejects_stopped_recovery_before_persisting(
+    tmp_path: Path,
+) -> None:
+    """Adapters lacking resume_session fail closed on stopped attachments before recording delivery."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+
+    class _NoResumeBridge:
+        def __init__(self) -> None:
+            self.sessions: dict[str, str] = {}
+            self.prompt_calls: list[str] = []
+
+        def ensure_session(
+            self, *, dedup_key: str, target: str | None, worktree_id: str | None, prompt: str, task_id: str
+        ) -> BridgeSessionRef:
+            _ = (dedup_key, target, worktree_id, prompt, task_id)
+            self.sessions["v2-s1"] = "running"
+            return BridgeSessionRef(session_id="v2-s1")
+
+        def get_session_status(self, bridge_session_id: str) -> BridgeSessionStatus | None:
+            st = self.sessions.get(bridge_session_id)
+            return BridgeSessionStatus(session_id=bridge_session_id, state=st, pending_queue_count=0) if st else None
+
+        def stop_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+            _ = dedup_key
+            self.sessions[bridge_session_id] = "ended"
+
+        def stop_session_by_dedup_key(
+            self, dedup_key: str, *, stop_dedup_key: str
+        ) -> bool:
+            _ = (dedup_key, stop_dedup_key)
+            return True
+
+        def submit_prompt(
+            self, bridge_session_id: str, prompt: str, *, queue: bool = True,
+            caller_id: str | None = None, idempotency_key: str | None = None,
+        ) -> dict[str, Any]:
+            _ = (queue, caller_id, idempotency_key)
+            self.prompt_calls.append(prompt)
+            return {"session_id": bridge_session_id}
+
+    bridge = _NoResumeBridge()
+    sup = SupervisorV2(store=store, bridge=bridge, supervisor_id="sup-1", repo="org/repo")
+    t1 = store.create_task(repo="org/repo", dedup_key="pr:1", prompt="p1", now=10.0).task
+    sup.run_cycle(now=10.0)
+    store.suspend_task(t1.id, "sup-1", now=15.0)
+    bridge.sessions["v2-s1"] = "stopped"
+    store.update_or_wake_task(repo="org/repo", dedup_key="pr:1", steer_body="round-2", now=20.0)
+
+    r = sup.run_cycle(now=25.0)
+    assert r.resumed_tasks == []
+    assert any("lacks resume_session" in e for e in r.errors)
+    assert bridge.prompt_calls == []
+    t_after = store.get_task(t1.id)
+    assert t_after is not None
+    assert t_after.status is TaskStatusV2.QUEUED
+    assert t_after.pending_delivery_key is None
+    assert t_after.pending_launch_attempted is False
+    assert len(store.peek_unconsumed_inbox(t1.id)) == 1
+    store.close()
+
+
+def test_unknown_receiver_queue_occupancy_refuses_auto_suspend_and_parking(
+    tmp_path: Path,
+) -> None:
+    """When pending_queue_count is None and has_pending_receiver_work is absent, never force-park."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+
+    class _UnknownQueueBridge(_MultiRoundFakeBridge):
+        def get_session_status(self, bridge_session_id: str) -> BridgeSessionStatus | None:
+            st = self.sessions.get(bridge_session_id)
+            return BridgeSessionStatus(session_id=bridge_session_id, state=st) if st else None
+
+    bridge = _UnknownQueueBridge()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        auto_suspend_on_idle=True,
+        idle_suspend_grace_seconds=0.0,
+    )
+    t1 = store.create_task(repo="org/repo", dedup_key="pr:1", prompt="p1", now=10.0).task
+    sup.run_cycle(now=10.0)
+    bridge.sessions["v2-sess-1"] = "idle"
+
+    # Auto-suspend MUST NOT fire when receiver queue occupancy is unknown.
+    r_auto = sup.run_cycle(now=30.0)
+    assert r_auto.auto_suspended == []
+    assert store.get_task(t1.id).status is TaskStatusV2.STARTED  # type: ignore[union-attr]
+
+    # Explicit suspension MUST NOT park when receiver queue occupancy is unknown.
+    store.suspend_task(t1.id, "sup-1", now=35.0)
+    r_park = sup.run_cycle(now=40.0)
+    assert r_park.parked_sessions == []
+    assert bridge.park_calls == []
+    assert any("receiver_queue_unavailable" in e for e in r_park.errors)
     store.close()
