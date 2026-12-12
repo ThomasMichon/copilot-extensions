@@ -393,6 +393,7 @@ def run_local_headless_lane_v2(
             supervisor_id=supervisor_id,
             cli_authority_flag=cli_authority_flag,
         ),
+        workspace_no_pair=bool(getattr(args, "no_pair", False)),
         bridge_copilot_args=copilot_args,
     )
     print(
@@ -588,7 +589,7 @@ def mixed_v2_reconciler(
             return 0
         return int(
             stores[0].count_active_slots(
-                owner=supervisor_id,
+                owner=None,
                 repo=canonical_repo,
                 target=None,
                 machine=eff_machine,
@@ -632,6 +633,7 @@ def mixed_v2_reconciler(
                 cli_authority_flag=cli_authority_flag,
             ),
             only_v2_managed=True,
+            workspace_no_pair=bool(getattr(args, "no_pair", False)),
             bridge_copilot_args=copilot_args,
         )
         stores.append(st)

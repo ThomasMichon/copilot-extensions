@@ -151,6 +151,7 @@ class _StoreLifecycleMixin:
                         "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                         "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                         "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                        "pending_launch_copilot_args = NULL, "
                         "pending_delivery_key = NULL, "
                         "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                         "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "
@@ -257,6 +258,7 @@ class _StoreLifecycleMixin:
                     "suspend_reason = ?, not_before = 0.0, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                    "pending_launch_copilot_args = NULL, "
                     "pending_delivery_key = NULL, "
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                     "updated_at = ? WHERE id = ?",
@@ -525,6 +527,11 @@ class _StoreLifecycleMixin:
                     int(task.pending_launch_attempted) if awaiting_verification else 0
                 )
                 next_pending_lp = task.pending_launch_prompt if awaiting_verification else None
+                next_pending_ca = (
+                    json.dumps(list(task.pending_launch_copilot_args), separators=(",", ":"))
+                    if awaiting_verification and task.pending_launch_copilot_args is not None
+                    else None
+                )
                 store._conn.execute(
                     "UPDATE tasks SET status = ?, owner = NULL, result = ?, lease_until = NULL, "
                     "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
@@ -532,7 +539,7 @@ class _StoreLifecycleMixin:
                     "suspend_reason = NULL, "
                     "recovery_prompt = NULL, not_before = 0.0, pending_dedup_key = ?, "
                     "pending_worktree_id = ?, pending_launch_attempted = ?, "
-                    "pending_launch_prompt = ?, "
+                    "pending_launch_prompt = ?, pending_launch_copilot_args = ?, "
                     "pending_delivery_key = NULL, pending_delivery_prompt = NULL, "
                     "pending_delivery_inbox_ids = NULL, updated_at = ? WHERE id = ?",
                     (
@@ -542,6 +549,7 @@ class _StoreLifecycleMixin:
                         next_pending_wt,
                         next_pending_la,
                         next_pending_lp,
+                        next_pending_ca,
                         ts,
                         task_id,
                     ),
@@ -707,22 +715,30 @@ class _StoreLifecycleMixin:
                             "VALUES (?, ?, ?, ?, ?)",
                             (task.pending_dedup_key, task_id, task.repo, task.target, ts),
                         )
-                exhausted = max_attempts is not None and task.attempt >= max_attempts
+                next_failures = (
+                    task.failure_count
+                    if reason == "launch_max_attempts"
+                    and max_attempts is not None
+                    and task.failure_count >= max_attempts
+                    else (task.failure_count + 1)
+                )
+                exhausted = max_attempts is not None and next_failures >= max_attempts
                 next_status = TaskStatusV2.DEAD_LETTER if exhausted else TaskStatusV2.QUEUED
                 not_before = 0.0 if exhausted else (ts + max(0.0, float(retry_after)))
                 store._conn.execute(
                     "UPDATE tasks SET status = ?, owner = NULL, lease_until = NULL, "
                     "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
-                    "parked_at = NULL, not_before = ?, "
+                    "parked_at = NULL, not_before = ?, failure_count = ?, "
                     "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                    "pending_launch_copilot_args = NULL, "
                     "pending_delivery_key = NULL, "
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                     "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "
                     "pending_closeout_delivery_inbox_ids = NULL, "
                     "execution_key = NULL, updated_at = ? WHERE id = ?",
-                    (next_status.value, not_before, ts, task_id),
+                    (next_status.value, not_before, next_failures, ts, task_id),
                 )
                 store._sync_legacy_task_fields_locked(
                     task_id, owner_session_id=None, lease_expires_at=None
@@ -775,6 +791,25 @@ class _StoreLifecycleMixin:
                 "UPDATE tasks SET parked_at = COALESCE(parked_at, ?), updated_at = ? "
                 "WHERE id = ? AND status = 'suspended' AND attempt = ? AND parked_at IS NULL",
                 (ts, ts, task_id, expected_attempt),
+            )
+            return cur.rowcount > 0
+
+    def mark_submitted_parked(
+        self,
+        task_id: str,
+        *,
+        expected_attempt: int,
+        now: float | None = None,
+    ) -> bool:
+        """Record that a submitted task's retained Bridge session is parked cold while awaiting review."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            cur = store._conn.execute(
+                "UPDATE tasks SET parked_at = COALESCE(parked_at, ?) "
+                "WHERE id = ? AND status = 'submitted' AND require_verification = 1 "
+                "AND attempt = ? AND parked_at IS NULL",
+                (ts, task_id, expected_attempt),
             )
             return cur.rowcount > 0
 

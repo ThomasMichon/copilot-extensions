@@ -480,6 +480,11 @@ class HttpKeyedBridgeClient:
             replay_only=replay_only,
         )
 
+    @property
+    def copilot_args(self) -> tuple[str, ...]:
+        """Configured Copilot CLI launch arguments for fresh session creations."""
+        return self._copilot_args
+
     def ensure_session(
         self,
         *,
@@ -491,6 +496,7 @@ class HttpKeyedBridgeClient:
         project: str | None = None,
         target_dir: str | None = None,
         replay_only: bool = False,
+        copilot_args: Sequence[str] | None = None,
     ) -> BridgeSessionRef:
         """Atomically create/reuse one bridge session via ``/api/v1/sessions/workspace-creations``."""
         if not target and worktree_id:
@@ -521,8 +527,13 @@ class HttpKeyedBridgeClient:
             payload["worktree_id"] = worktree_id
         if prompt and prompt.strip():
             payload["creation_prompt"] = prompt
-        if self._copilot_args:
-            payload["copilot_args"] = list(self._copilot_args)
+        eff_args = (
+            tuple(str(a) for a in copilot_args)
+            if copilot_args is not None
+            else self._copilot_args
+        )
+        if eff_args:
+            payload["copilot_args"] = list(eff_args)
 
         _status, created = self._request_json(
             "POST",

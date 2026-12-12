@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import time
 from typing import TYPE_CHECKING, cast
 
-from .models import HELD_STATUSES, TaskStatusV2
+from .admission import no_active_legacy_reservation_sql, row_machine_matches
+from .models import HELD_STATUSES, TaskRecordV2, TaskStatusV2, build_label_filter_sql
 
 if TYPE_CHECKING:
     from .store import TaskStoreV2
@@ -128,6 +130,7 @@ class _StoreReclaimMixin:
                     "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                    "pending_launch_copilot_args = NULL, "
                     "pending_delivery_key = NULL, "
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                     "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "
@@ -232,22 +235,30 @@ class _StoreReclaimMixin:
                     "WHERE id = ? AND detached_at IS NULL",
                     (ts, reason, expected_attachment_id),
                 )
-                exhausted = max_attempts is not None and task.attempt >= max_attempts
+                next_failures = (
+                    task.failure_count
+                    if reason == "resume_max_attempts"
+                    and max_attempts is not None
+                    and task.failure_count >= max_attempts
+                    else (task.failure_count + 1)
+                )
+                exhausted = max_attempts is not None and next_failures >= max_attempts
                 next_status = TaskStatusV2.DEAD_LETTER if exhausted else TaskStatusV2.QUEUED
                 not_before = 0.0 if exhausted else (ts + max(0.0, float(retry_after)))
                 store._conn.execute(
                     "UPDATE tasks SET status = ?, owner = NULL, lease_until = NULL, "
                     "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
-                    "parked_at = NULL, pickup_confirmed_at = NULL, not_before = ?, "
+                    "parked_at = NULL, pickup_confirmed_at = NULL, not_before = ?, failure_count = ?, "
                     "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                    "pending_launch_copilot_args = NULL, "
                     "pending_delivery_key = NULL, "
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                     "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "
                     "pending_closeout_delivery_inbox_ids = NULL, "
                     "execution_key = NULL, updated_at = ? WHERE id = ?",
-                    (next_status.value, not_before, ts, task_id),
+                    (next_status.value, not_before, next_failures, ts, task_id),
                 )
                 store._sync_legacy_task_fields_locked(
                     task_id, owner_session_id=None, lease_expires_at=None
@@ -266,3 +277,243 @@ class _StoreReclaimMixin:
                 if store._conn.in_transaction:
                     store._conn.execute("ROLLBACK")
                 raise
+
+    def reconcile_lost_submitted_attachment(
+        self,
+        task_id: str,
+        *,
+        expected_attachment_id: int,
+        expected_bridge_session_id: str,
+        detach_reason: str = "submitted_session_gone",
+        now: float | None = None,
+    ) -> bool:
+        """Detach a gone Bridge session from a submitted task while preserving its retained workspace."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                if (
+                    task is None
+                    or task.status is not TaskStatusV2.SUBMITTED
+                    or not task.require_verification
+                ):
+                    store._conn.execute("COMMIT")
+                    return False
+                active = store._conn.execute(
+                    "SELECT id, bridge_session_id, worktree_id FROM task_attachments "
+                    "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if (
+                    active is None
+                    or int(active["id"]) != expected_attachment_id
+                    or str(active["bridge_session_id"] or "") != expected_bridge_session_id
+                ):
+                    store._conn.execute("COMMIT")
+                    return False
+                retained_wt = (
+                    str(active["worktree_id"])
+                    if active["worktree_id"] is not None
+                    else task.pending_worktree_id
+                )
+                store._conn.execute(
+                    "UPDATE task_attachments SET detached_at = ?, detach_reason = ? "
+                    "WHERE id = ? AND detached_at IS NULL",
+                    (ts, detach_reason, expected_attachment_id),
+                )
+                store._conn.execute(
+                    "UPDATE tasks SET parked_at = COALESCE(parked_at, ?), "
+                    "pending_worktree_id = COALESCE(pending_worktree_id, ?), "
+                    "pending_closeout_delivery_key = NULL, "
+                    "pending_closeout_delivery_prompt = NULL, "
+                    "pending_closeout_delivery_inbox_ids = NULL, "
+                    "updated_at = ? WHERE id = ? AND status = 'submitted'",
+                    (ts, retained_wt, ts, task_id),
+                )
+                store._sync_legacy_task_fields_locked(
+                    task_id, owner_session_id=None, lease_expires_at=None
+                )
+                store._conn.execute("COMMIT")
+                return True
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
+    def reconcile_lost_submitted_closeout(
+        self,
+        task_id: str,
+        *,
+        supervisor_id: str,
+        expected_attachment_id: int | None = None,
+        expected_bridge_session_id: str | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Close out an obsolete submitted task whose retained session is gone without discarding its workspace."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                if (
+                    task is None
+                    or task.status is not TaskStatusV2.SUBMITTED
+                    or not task.require_verification
+                ):
+                    store._conn.execute("COMMIT")
+                    return False
+                active = store._conn.execute(
+                    "SELECT id, bridge_session_id, worktree_id FROM task_attachments "
+                    "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if expected_attachment_id is not None:
+                    if (
+                        active is None
+                        or int(active["id"]) != expected_attachment_id
+                        or (
+                            expected_bridge_session_id is not None
+                            and str(active["bridge_session_id"] or "") != expected_bridge_session_id
+                        )
+                    ):
+                        store._conn.execute("COMMIT")
+                        return False
+                elif active is not None:
+                    store._conn.execute("COMMIT")
+                    return False
+                retained_wt = (
+                    str(active["worktree_id"])
+                    if active is not None and active["worktree_id"] is not None
+                    else task.pending_worktree_id
+                )
+                if active is not None:
+                    store._conn.execute(
+                        "UPDATE task_attachments SET detached_at = ?, detach_reason = ? "
+                        "WHERE id = ? AND detached_at IS NULL",
+                        (ts, "obsolete_submitted_session_gone", int(active["id"])),
+                    )
+                store._conn.execute(
+                    "UPDATE task_inbox SET consumed_at = ?, consumed_by = ? "
+                    "WHERE task_id = ? AND kind = 'closeout' AND consumed_at IS NULL",
+                    (ts, supervisor_id, task_id),
+                )
+                # Clear pending_worktree_id BEFORE transitioning to dead_letter so the
+                # terminal trigger never enqueues destructive workspace cleanup on retained work.
+                store._conn.execute(
+                    "UPDATE tasks SET status = 'dead_letter', owner = NULL, lease_until = NULL, "
+                    "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
+                    "parked_at = NULL, pickup_confirmed_at = NULL, not_before = 0.0, "
+                    "pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                    "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                    "pending_launch_copilot_args = NULL, "
+                    "pending_delivery_key = NULL, pending_delivery_prompt = NULL, "
+                    "pending_delivery_inbox_ids = NULL, "
+                    "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "
+                    "pending_closeout_delivery_inbox_ids = NULL, "
+                    "execution_key = NULL, updated_at = ? WHERE id = ?",
+                    (ts, task_id),
+                )
+                store._sync_legacy_task_fields_locked(
+                    task_id, owner_session_id=None, lease_expires_at=None
+                )
+                note = (
+                    f"obsolete_submitted_session_gone:retained_worktree={retained_wt}"
+                    if retained_wt
+                    else "obsolete_submitted_session_gone"
+                )
+                store._audit(
+                    task_id,
+                    ts=ts,
+                    from_status=TaskStatusV2.SUBMITTED.value,
+                    to_status=TaskStatusV2.DEAD_LETTER.value,
+                    worker=supervisor_id,
+                    note=note,
+                )
+                store._conn.execute("COMMIT")
+                return True
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
+    def list_unattached_obsolete_submitted(
+        self,
+        *,
+        repo: str | None = None,
+        target: str | None = None,
+        machine: str | None = None,
+        labels: Sequence[str] | None = None,
+    ) -> list[TaskRecordV2]:
+        """List submitted tasks with pending closeout notices whose attachment is already gone."""
+        store = cast("TaskStoreV2", self)
+        from .store import _TASK_SELECT_COLS
+
+        label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+        with store._lock:
+            legacy_res_sql = no_active_legacy_reservation_sql(store._conn, "tasks")
+            rows = store._conn.execute(
+                f"SELECT {_TASK_SELECT_COLS} FROM tasks "  # noqa: S608
+                "WHERE core_v2_managed = 1 "
+                f"{legacy_res_sql}"
+                "AND status = 'submitted' AND require_verification = 1 "
+                "AND (? IS NULL OR repo = ?) "
+                "AND (? IS NULL OR target IS NULL OR target = ?) "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM task_attachments a "
+                "  WHERE a.task_id = tasks.id AND a.detached_at IS NULL"
+                ") "
+                "AND ("
+                "  pending_closeout_delivery_key IS NOT NULL "
+                "  OR EXISTS ("
+                "    SELECT 1 FROM task_inbox i "
+                "    WHERE i.task_id = tasks.id AND i.kind = 'closeout' AND i.consumed_at IS NULL"
+                "  )"
+                ") "
+                f"{label_sql} "
+                "ORDER BY updated_at ASC, id ASC",
+                (repo, repo, target, target, *label_params),
+            ).fetchall()
+            return [
+                task
+                for r in rows
+                if row_machine_matches((task := store._row_to_task(r)).target_machine, machine)
+            ]
+
+    def list_parked_started_tasks(
+        self,
+        *,
+        repo: str | None = None,
+        target: str | None = None,
+        machine: str | None = None,
+        labels: Sequence[str] | None = None,
+    ) -> list[TaskRecordV2]:
+        """List capacity-gated rejected submissions (``started`` with ``parked_at IS NOT NULL``)."""
+        store = cast("TaskStoreV2", self)
+        from .store import _TASK_SELECT_COLS
+
+        label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+        with store._lock:
+            legacy_res_sql = no_active_legacy_reservation_sql(store._conn, "tasks")
+            rows = store._conn.execute(
+                f"SELECT {_TASK_SELECT_COLS} FROM tasks "  # noqa: S608
+                "WHERE core_v2_managed = 1 "
+                f"{legacy_res_sql}"
+                "AND status = 'started' AND parked_at IS NOT NULL "
+                "AND (? IS NULL OR repo = ?) "
+                "AND (? IS NULL OR target IS NULL OR target = ?) "
+                "AND EXISTS ("
+                "  SELECT 1 FROM task_attachments a "
+                "  WHERE a.task_id = tasks.id AND a.detached_at IS NULL"
+                ") "
+                f"{label_sql} "
+                "ORDER BY updated_at ASC, id ASC",
+                (repo, repo, target, target, *label_params),
+            ).fetchall()
+            return [
+                task
+                for r in rows
+                if row_machine_matches((task := store._row_to_task(r)).target_machine, machine)
+            ]

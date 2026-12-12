@@ -73,6 +73,7 @@ class _StoreAttachmentsMixin:
         expected_attempt: int,
         included_inbox_ids: Sequence[int] = (),
         launch_prompt: str | None = None,
+        launch_copilot_args: Sequence[str] | None = None,
         execution_project: str | None = None,
         now: float | None = None,
     ) -> TaskRecordV2:
@@ -81,6 +82,11 @@ class _StoreAttachmentsMixin:
 
         store = cast("TaskStoreV2", self)
         ts = time.time() if now is None else float(now)
+        args_json = (
+            json.dumps([str(a) for a in launch_copilot_args], separators=(",", ":"))
+            if launch_copilot_args is not None
+            else None
+        )
         with store._lock:
             store._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -100,18 +106,20 @@ class _StoreAttachmentsMixin:
                     store._conn.execute(
                         "UPDATE tasks SET pending_launch_attempted = 1, "
                         "pending_launch_prompt = COALESCE(pending_launch_prompt, ?), "
+                        "pending_launch_copilot_args = COALESCE(pending_launch_copilot_args, ?), "
                         "execution_project = COALESCE(execution_project, ?), "
                         "pending_delivery_inbox_ids = COALESCE(pending_delivery_inbox_ids, ?), "
                         "updated_at = ? WHERE id = ?",
-                        (launch_prompt, execution_project, ids_json, ts, task_id),
+                        (launch_prompt, args_json, execution_project, ids_json, ts, task_id),
                     )
                 else:
                     store._conn.execute(
                         "UPDATE tasks SET pending_launch_attempted = 1, "
                         "pending_launch_prompt = COALESCE(pending_launch_prompt, ?), "
+                        "pending_launch_copilot_args = COALESCE(pending_launch_copilot_args, ?), "
                         "execution_project = COALESCE(execution_project, ?), "
                         "updated_at = ? WHERE id = ?",
-                        (launch_prompt, execution_project, ts, task_id),
+                        (launch_prompt, args_json, execution_project, ts, task_id),
                     )
                 updated = store._select_task(task_id)
                 store._conn.execute("COMMIT")
@@ -126,7 +134,7 @@ class _StoreAttachmentsMixin:
     def count_active_slots(
         self,
         *,
-        owner: str,
+        owner: str | None = None,
         repo: str | None = None,
         target: str | None = None,
         machine: str | None = None,
@@ -150,21 +158,17 @@ class _StoreAttachmentsMixin:
                 "AND (? IS NULL OR repo = ?) "
                 "AND (? IS NULL OR target IS NULL OR target = ?) "
                 "AND ("
-                "  (status IN ('claimed', 'started') AND owner = ?) "
+                "  (status IN ('claimed', 'started') AND parked_at IS NULL "
+                "   AND (? IS NULL OR owner = ?)) "
                 "  OR (status = 'queued' AND pending_dedup_key IS NOT NULL AND pending_launch_attempted = 1) "
                 "  OR (status IN ('suspended', 'queued') AND parked_at IS NULL "
-                "      AND EXISTS ("
-                "        SELECT 1 FROM task_attachments a "
-                "        WHERE a.task_id = tasks.id AND a.detached_at IS NULL"
-                "      )) "
-                "  OR (status = 'submitted' AND require_verification = 1 "
                 "      AND EXISTS ("
                 "        SELECT 1 FROM task_attachments a "
                 "        WHERE a.task_id = tasks.id AND a.detached_at IS NULL"
                 "      ))"
                 ")"
                 f"{label_sql}",
-                (repo, repo, target, target, owner, *label_params),
+                (repo, repo, target, target, owner, owner, *label_params),
             ).fetchall()
             task_slots = sum(
                 1 for r in task_rows if row_machine_matches(r["target_machine"], machine)
@@ -179,15 +183,11 @@ class _StoreAttachmentsMixin:
                 "AND ("
                 "  t.id IS NULL OR NOT ("
                 "    t.core_v2_managed = 1 AND ("
-                "      (t.status IN ('claimed', 'started') AND t.owner = ?) "
+                "      (t.status IN ('claimed', 'started') AND t.parked_at IS NULL "
+                "       AND (? IS NULL OR t.owner = ?)) "
                 "      OR (t.status = 'queued' AND t.pending_dedup_key IS NOT NULL "
                 "          AND t.pending_launch_attempted = 1) "
                 "      OR (t.status IN ('suspended', 'queued') AND t.parked_at IS NULL "
-                "          AND EXISTS ("
-                "            SELECT 1 FROM task_attachments a "
-                "            WHERE a.task_id = t.id AND a.detached_at IS NULL"
-                "          )) "
-                "      OR (t.status = 'submitted' AND t.require_verification = 1 "
                 "          AND EXISTS ("
                 "            SELECT 1 FROM task_attachments a "
                 "            WHERE a.task_id = t.id AND a.detached_at IS NULL"
@@ -196,7 +196,7 @@ class _StoreAttachmentsMixin:
                 "  )"
                 ")"
                 f"{cleanup_label_sql}",
-                (repo, repo, target, target, owner, *cleanup_label_params),
+                (repo, repo, target, target, owner, owner, *cleanup_label_params),
             ).fetchall()
             cleanup_slots = sum(
                 1 for r in cleanup_rows if row_machine_matches(r["target_machine"], machine)
@@ -251,12 +251,14 @@ class _StoreAttachmentsMixin:
         preserve_pending: bool,
         launch_attempted: bool = True,
         clear_launch_attempted: bool = False,
+        count_failure: bool = False,
         now: float | None = None,
     ) -> bool:
         """Atomically requeue ONLY if ``task_id`` is still CLAIMED by ``worker`` on ``expected_attempt``."""
         store = cast("TaskStoreV2", self)
         ts = time.time() if now is None else float(now)
         not_before = ts + max(0.0, float(retry_after))
+        fail_inc = 1 if count_failure else 0
         with store._lock:
             store._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -274,30 +276,35 @@ class _StoreAttachmentsMixin:
                         store._conn.execute(
                             "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
                             "claimed_at = NULL, not_before = ?, "
+                            "failure_count = COALESCE(failure_count, 0) + ?, "
                             "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                            "pending_launch_copilot_args = NULL, "
                             "pending_delivery_inbox_ids = NULL, "
                             "updated_at = ? WHERE id = ?",
-                            (not_before, ts, task_id),
+                            (not_before, fail_inc, ts, task_id),
                         )
                     else:
                         store._conn.execute(
                             "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
                             "claimed_at = NULL, not_before = ?, "
+                            "failure_count = COALESCE(failure_count, 0) + ?, "
                             "pending_launch_attempted = CASE WHEN ? THEN 1 ELSE pending_launch_attempted END, "
                             "updated_at = ? WHERE id = ?",
-                            (not_before, 1 if launch_attempted else 0, ts, task_id),
+                            (not_before, fail_inc, 1 if launch_attempted else 0, ts, task_id),
                         )
                 else:
                     store._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
                         "claimed_at = NULL, not_before = ?, "
+                        "failure_count = COALESCE(failure_count, 0) + ?, "
                         "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                         "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                         "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                        "pending_launch_copilot_args = NULL, "
                         "pending_delivery_key = NULL, "
                         "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                         "execution_key = NULL, updated_at = ? WHERE id = ?",
-                        (not_before, ts, task_id),
+                        (not_before, fail_inc, ts, task_id),
                     )
                 store._sync_legacy_task_fields_locked(task_id, lease_expires_at=None)
                 store._audit(
@@ -555,6 +562,7 @@ class _StoreAttachmentsMixin:
                         "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                         "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                         "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                        "pending_launch_copilot_args = NULL, "
                         "pending_delivery_inbox_ids = NULL, "
                         "updated_at = ? WHERE id = ?",
                         (ts, ts, task_id),
@@ -573,7 +581,8 @@ class _StoreAttachmentsMixin:
                         "prompt = COALESCE(recovery_prompt, prompt), "
                         "recovery_prompt = NULL, pending_dedup_key = NULL, "
                         "pending_worktree_id = NULL, pending_launch_attempted = 0, "
-                        "pending_launch_prompt = NULL, pending_delivery_inbox_ids = NULL, "
+                        "pending_launch_prompt = NULL, pending_launch_copilot_args = NULL, "
+                        "pending_delivery_inbox_ids = NULL, "
                         "updated_at = ? WHERE id = ?",
                         (ts, task_id),
                     )
@@ -681,6 +690,7 @@ class _StoreAttachmentsMixin:
                     "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                    "pending_launch_copilot_args = NULL, "
                     "pending_delivery_key = NULL, "
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                     "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "

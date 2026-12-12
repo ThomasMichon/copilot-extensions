@@ -66,6 +66,7 @@ def create_supervisor_v2(
     bridge: KeyedBridgeClient | None = None,
     workspaces: WorkspaceAuthority | None = None,
     with_workspaces: bool = True,
+    workspace_no_pair: bool = True,
     bridge_base_url: str | None = None,
     bridge_token: str | None = None,
     bridge_config_dir: Path | str | None = None,
@@ -86,7 +87,7 @@ def create_supervisor_v2(
     eff_workspaces: WorkspaceAuthority | None = (
         workspaces
         if workspaces is not None
-        else (WorktreesWorkspaceAuthority() if with_workspaces else None)
+        else (WorktreesWorkspaceAuthority(no_pair=workspace_no_pair) if with_workspaces else None)
     )
     eff_project_resolver = execution_project_resolver
     if eff_project_resolver is None and bridge is None:

@@ -507,7 +507,9 @@ class _SupervisorRoundsMixin:
             log.warning("Resume failed for task %s on %s: %s", claimed.id, bridge_session_id, exc)
             report.errors.append(f"resume:{claimed.id}:{exc}")
             deadline_reason = self._resume_deadline_reason(claimed, ts=ts)
-            exhausted = sup._max_attempts is not None and claimed.attempt >= sup._max_attempts
+            exhausted = (
+                sup._max_attempts is not None and (claimed.failure_count + 1) >= sup._max_attempts
+            )
             if deadline_reason is not None or (delivery_attempted and exhausted):
                 reclaimed = sup._store.reclaim_timed_out_round(
                     claimed.id,
@@ -523,7 +525,7 @@ class _SupervisorRoundsMixin:
                 if reclaimed:
                     report.timed_out_rounds.append(claimed.id)
                 return False, bool(reclaimed)
-            backoff = min(300.0, 15.0 * (2 ** min(max(claimed.attempt - 1, 0), 5)))
+            backoff = min(300.0, 15.0 * (2 ** min(max(claimed.failure_count, 0), 5)))
             yielded = sup._store.yield_claimed_attempt(
                 claimed.id,
                 sup._supervisor_id,
@@ -532,6 +534,7 @@ class _SupervisorRoundsMixin:
                 retry_after=backoff,
                 preserve_pending=delivery_attempted,
                 launch_attempted=delivery_attempted,
+                count_failure=True,
                 now=ts,
             )
             return False, bool(yielded and delivery_attempted)
@@ -631,6 +634,18 @@ class _SupervisorRoundsMixin:
             sup._steer_next_retry.pop(eff_key, None)
             report.delivered_steers.append(task.id)
             return True
+        except BridgeSessionNotFoundError:
+            sup._steer_failures.pop(eff_key, None)
+            sup._steer_next_retry.pop(eff_key, None)
+            if task.status is TaskStatusV2.SUBMITTED and task.require_verification:
+                sup._store.reconcile_lost_submitted_closeout(
+                    task.id,
+                    supervisor_id=sup._supervisor_id,
+                    expected_attachment_id=att_id,
+                    expected_bridge_session_id=bridge_session_id,
+                    now=ts,
+                )
+            return False
         except LeaseOwnershipError:
             return False
         except Exception as exc:
@@ -647,3 +662,278 @@ class _SupervisorRoundsMixin:
             )
             report.errors.append(f"closeout:{task.id}:{exc}")
             return False
+
+    def _reconcile_submitted_attachment(
+        self,
+        task: TaskRecordV2,
+        att_id: int,
+        bridge_session_id: str,
+        *,
+        ts: float,
+        report: CycleReport,
+    ) -> None:
+        """Reconcile a submitted task awaiting verification: park cold, deliver closeout, or recover lost session."""
+        sup = cast("SupervisorV2", self)
+        has_closeout = (
+            task.pending_closeout_delivery_key is not None
+            and task.pending_closeout_delivery_prompt is not None
+        ) or any(
+            entry.kind == "closeout" for entry in sup._store.peek_unconsumed_inbox(task.id)
+        )
+        if not has_closeout and task.parked_at is not None:
+            next_probe = sup._suspended_next_probe.get(
+                att_id, task.parked_at + sup._suspended_probe_interval_seconds
+            )
+            if ts < next_probe:
+                return
+            sup._suspended_next_probe[att_id] = ts + sup._suspended_probe_interval_seconds
+        try:
+            status = sup._bridge.get_session_status(bridge_session_id)
+        except Exception as exc:
+            log.debug("Submitted status probe deferred for %s: %s", task.id, exc)
+            report.errors.append(f"probe:{task.id}:{exc}")
+            return
+        if status is None or status.state.lower() in _TERMINAL_BRIDGE_STATES:
+            sup._park_failures.pop(att_id, None)
+            sup._suspended_next_probe.pop(att_id, None)
+            if has_closeout:
+                sup._store.reconcile_lost_submitted_closeout(
+                    task.id,
+                    supervisor_id=sup._supervisor_id,
+                    expected_attachment_id=att_id,
+                    expected_bridge_session_id=bridge_session_id,
+                    now=ts,
+                )
+            else:
+                sup._store.reconcile_lost_submitted_attachment(
+                    task.id,
+                    expected_attachment_id=att_id,
+                    expected_bridge_session_id=bridge_session_id,
+                    now=ts,
+                )
+            return
+        if has_closeout:
+            self._deliver_closeout_only_inbox(
+                task, att_id, bridge_session_id, ts=ts, report=report, bridge_status=status
+            )
+            return
+        state = status.state.lower()
+        if state == "stopped":
+            sup._park_failures.pop(att_id, None)
+            sup._suspended_next_probe[att_id] = ts + sup._suspended_probe_interval_seconds
+            if task.parked_at is None:
+                sup._store.mark_submitted_parked(task.id, expected_attempt=task.attempt, now=ts)
+            return
+        if state in _LIVE_SESSION_STATES and task.parked_at is None:
+            queue_state = self._has_pending_receiver_work(bridge_session_id, status)
+            if queue_state is not False:
+                return
+            park_fn = getattr(sup._bridge, "park_session", None)
+            if callable(park_fn):
+                try:
+                    park_fn(
+                        bridge_session_id,
+                        dedup_key=park_dedup_key_for(task.id, bridge_session_id, task.attempt),
+                    )
+                    sup._store.mark_submitted_parked(
+                        task.id, expected_attempt=task.attempt, now=ts
+                    )
+                    sup._park_failures.pop(att_id, None)
+                    sup._suspended_next_probe[att_id] = ts + sup._suspended_probe_interval_seconds
+                    report.parked_sessions.append(task.id)
+                except Exception as exc:
+                    log.warning("Failed to park submitted session %s for %s: %s", bridge_session_id, task.id, exc)
+                    report.errors.append(f"park:{task.id}:{exc}")
+
+    def _admit_parked_rejected_submissions(
+        self,
+        *,
+        active_count: int,
+        ts: float,
+        report: CycleReport,
+    ) -> int:
+        """Resume capacity-gated rejected submissions (``started`` with ``parked_at IS NOT NULL``)."""
+        sup = cast("SupervisorV2", self)
+        submit_fn = getattr(sup._bridge, "submit_prompt", None)
+        if not callable(submit_fn):
+            return active_count
+        for task in sup._store.list_parked_started_tasks(
+            repo=sup._repo,
+            target=sup._scope_target,
+            machine=sup._machine,
+            labels=sup._labels,
+        ):
+            if active_count >= sup._max_concurrent:
+                break
+            if task.hold_reason is not None or not sup._can_admit_task(task):
+                continue
+            expired = task.lease_until is not None and task.lease_until <= ts
+            if task.owner != sup._supervisor_id and not expired:
+                continue
+            if not self._governance_ready("pre-mutation:admit"):
+                report.paused = True
+                break
+            att = sup._store.active_attachment(task.id)
+            if att is None:
+                continue
+            has_persisted = (
+                task.pending_delivery_key is not None and task.pending_delivery_prompt is not None
+            )
+            pending_inbox = sup._store.peek_unconsumed_inbox(task.id)
+            if not has_persisted and not pending_inbox:
+                continue
+            if has_persisted:
+                assert task.pending_delivery_key is not None
+                assert task.pending_delivery_prompt is not None
+                steer_key = task.pending_delivery_key
+                steer_text = task.pending_delivery_prompt
+                steer_ids = task.pending_delivery_inbox_ids
+            else:
+                steer_text = self._apply_cli_authority_flag(
+                    format_inbox_prompt(pending_inbox, "")
+                )
+                steer_ids = tuple(entry.id for entry in pending_inbox)
+                steer_key = f"dispatch-steer:{task.id}:{steer_ids[0]}-{steer_ids[-1]}"
+            if not steer_key or not steer_text or ts < sup._steer_next_retry.get(steer_key, 0.0):
+                continue
+            eff_key = steer_key
+            try:
+                status = sup._bridge.get_session_status(att.bridge_session_id)
+                if status is None or status.state.lower() in _TERMINAL_BRIDGE_STATES:
+                    if sup._store.reconcile_lost_attachment(
+                        task.id,
+                        supervisor_id=sup._supervisor_id,
+                        expected_attachment_id=att.id,
+                        expected_bridge_session_id=att.bridge_session_id,
+                        expected_attempt=task.attempt,
+                        expected_owner=task.owner,
+                        detach_reason="session_gone",
+                        note="bridge_session_gone",
+                        now=ts,
+                    ):
+                        report.requeued_lost_sessions.append(task.id)
+                    continue
+                adopted = task
+                if sup._heartbeat or task.owner != sup._supervisor_id:
+                    adopted = sup._store.adopt_or_renew_lease(
+                        task.id,
+                        sup._supervisor_id,
+                        lease_seconds=sup._lease_seconds,
+                        expected_attempt=task.attempt,
+                        expected_owner=task.owner,
+                        expected_attachment_id=att.id,
+                        now=ts,
+                    )
+                self._require_idempotent_delivery_support()
+                self._require_resume_support(status.state)
+                persisted = sup._store.record_pending_delivery(
+                    adopted.id,
+                    sup._supervisor_id,
+                    expected_attempt=adopted.attempt,
+                    delivery_key=steer_key,
+                    delivery_prompt=steer_text,
+                    inbox_ids=steer_ids,
+                    mark_launch_attempted=False,
+                    now=ts,
+                )
+                eff_key = persisted.pending_delivery_key or steer_key
+                eff_text = persisted.pending_delivery_prompt or steer_text
+                effective_sid = self._ensure_live_transport_for_delivery(
+                    att.bridge_session_id, status.state.lower()
+                )
+                returned_sid = self._submit_idempotent_prompt(
+                    effective_sid,
+                    eff_text,
+                    delivery_key=eff_key,
+                    caller_id=eff_key,
+                )
+                sup._store.complete_pending_delivery(
+                    adopted.id,
+                    sup._supervisor_id,
+                    expected_attempt=adopted.attempt,
+                    expected_delivery_key=eff_key,
+                    expected_attachment_id=att.id,
+                    next_bridge_session_id=returned_sid or effective_sid,
+                    now=ts,
+                )
+                sup._steer_failures.pop(eff_key, None)
+                sup._steer_next_retry.pop(eff_key, None)
+                report.delivered_steers.append(adopted.id)
+                active_count += 1
+            except BridgeSessionNotFoundError:
+                sup._steer_failures.pop(eff_key, None)
+                sup._steer_next_retry.pop(eff_key, None)
+                if sup._store.reconcile_lost_attachment(
+                    task.id,
+                    supervisor_id=sup._supervisor_id,
+                    expected_attachment_id=att.id,
+                    expected_bridge_session_id=att.bridge_session_id,
+                    expected_attempt=task.attempt,
+                    expected_owner=task.owner,
+                    detach_reason="session_gone",
+                    note="bridge_session_gone",
+                    now=ts,
+                ):
+                    report.requeued_lost_sessions.append(task.id)
+            except BridgeDeliveryTerminalError as exc:
+                sup._steer_failures.pop(eff_key, None)
+                sup._steer_next_retry.pop(eff_key, None)
+                report.errors.append(f"delivery_terminal:{task.id}:{exc}")
+                sup._store.reclaim_timed_out_round(
+                    task.id,
+                    supervisor_id=sup._supervisor_id,
+                    expected_attachment_id=att.id,
+                    expected_bridge_session_id=att.bridge_session_id,
+                    expected_attempt=task.attempt,
+                    expected_owner=task.owner,
+                    reason="delivery_terminal_undelivered",
+                    max_attempts=sup._max_attempts,
+                    now=ts,
+                )
+            except LeaseOwnershipError:
+                continue
+            except Exception as exc:
+                fails = sup._steer_failures.get(eff_key, 0) + 1
+                sup._steer_failures[eff_key] = fails
+                backoff = min(300.0, sup._steer_retry_base_seconds * (2 ** min(fails - 1, 5)))
+                sup._steer_next_retry[eff_key] = ts + backoff
+                report.errors.append(f"steer:{task.id}:{exc}")
+        return active_count
+
+    def _reconcile_unattached_submitted_and_launches(
+        self,
+        *,
+        ts: float,
+        report: CycleReport,
+    ) -> None:
+        """Reconcile unattached obsolete submissions and timed-out/exhausted pending launches."""
+        sup = cast("SupervisorV2", self)
+        for obs_sub in sup._store.list_unattached_obsolete_submitted(
+            repo=sup._repo, target=sup._scope_target, machine=sup._machine, labels=sup._labels
+        ):
+            sup._store.reconcile_lost_submitted_closeout(
+                obs_sub.id, supervisor_id=sup._supervisor_id, now=ts
+            )
+        for pending_task in sup._store.list_pending_unattached_launches(
+            repo=sup._repo,
+            target=sup._scope_target,
+            machine=sup._machine,
+            labels=sup._labels,
+            supervisor_id=sup._supervisor_id,
+            now=ts,
+        ):
+            deadline_reason = self._resume_deadline_reason(pending_task, ts=ts)
+            exhausted = (
+                sup._max_attempts is not None and pending_task.failure_count >= sup._max_attempts
+            )
+            if deadline_reason is not None or exhausted:
+                reclaimed = sup._store.reclaim_timed_out_unattached_launch(
+                    pending_task.id,
+                    supervisor_id=sup._supervisor_id,
+                    expected_attempt=pending_task.attempt,
+                    reason=deadline_reason or "launch_max_attempts",
+                    max_attempts=sup._max_attempts,
+                    now=ts,
+                )
+                if reclaimed:
+                    report.timed_out_rounds.append(pending_task.id)

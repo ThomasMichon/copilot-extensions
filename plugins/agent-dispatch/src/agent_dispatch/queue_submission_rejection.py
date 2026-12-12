@@ -185,6 +185,9 @@ class QueueSubmissionRejectionMixin:
                 if "lease_until" in task_cols:
                     v2_updates.append("lease_until = ?")
                     v2_params.append(ts + queue.lease_seconds)
+                if "parked_at" in task_cols:
+                    v2_updates.append("parked_at = COALESCE(parked_at, ?)")
+                    v2_params.append(ts)
                 if "round_started_at" in task_cols:
                     v2_updates.append("round_started_at = ?")
                     v2_params.append(ts)

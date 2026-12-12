@@ -771,7 +771,8 @@ def test_parked_wake_respects_max_concurrent_and_submitted_session_retains_slot(
     queue.complete(t_a.id, sup_id, result={"ok": True}, now=45.0)
     sup.run_cycle(now=50.0)
 
-    # Finding [5]: Retained submitted session stays counted in max_concurrent=1 across rejection!
+    # Retained submitted session parks cold without stalling max_concurrent=1;
+    # rejection resumes through capacity-gated admission once a slot opens.
     t_v1 = queue.create(
         "Verified 1",
         repo=repo,
@@ -792,10 +793,16 @@ def test_parked_wake_respects_max_concurrent_and_submitted_session_retains_slot(
     )
     assert isinstance(t_v1, Task) and isinstance(t_v2, Task)
     assert sup.run_cycle(now=65.0).dispatched == [t_v1.id]
+    att_v1 = store.active_attachment(t_v1.id)
+    assert att_v1 is not None
+    bridge.sessions[att_v1.bridge_session_id] = "idle"
     sub1 = queue.complete(t_v1.id, sup_id, result={"ok": True}, now=70.0)
-    assert store.count_active_slots(owner=sup_id, repo=repo, target="pr-reviewer", labels=["pr-review"]) == 1
-    assert sup.run_cycle(now=75.0).dispatched == []  # t_v2 blocked while t_v1 session retained!
+    assert store.count_active_slots(owner=sup_id, repo=repo, target="pr-reviewer", labels=["pr-review"]) == 0
+    r_sub = sup.run_cycle(now=75.0)
+    assert r_sub.parked_sessions == [t_v1.id]
+    assert r_sub.dispatched == [t_v2.id]  # Lane is NOT stalled while t_v1 awaits review!
 
+    # Reject t_v1 while t_v2 is actively occupying the 1 slot -> t_v1 waits for capacity!
     queue.reject_submission(
         t_v1.id,
         reason="Retry",
@@ -805,15 +812,24 @@ def test_parked_wake_respects_max_concurrent_and_submitted_session_retains_slot(
         expected_updated_at=sub1.updated_at,
         now=80.0,
     )
-    r_rej = sup.run_cycle(now=85.0)
-    assert r_rej.delivered_steers == [t_v1.id]
-    assert r_rej.dispatched == []
+    r_wait = sup.run_cycle(now=85.0)
+    assert r_wait.delivered_steers == []
+    assert r_wait.dispatched == []
 
-    queue.complete(t_v1.id, sup_id, result={"ok": True}, now=90.0)
-    queue.confirm(t_v1.id, actor="eval-1", now=95.0)
-    r_next = sup.run_cycle(now=100.0)
-    assert r_next.cleaned_attachments == [t_v1.id]
-    assert r_next.dispatched == [t_v2.id]
+    # Once t_v2 submits and parks cold, t_v1 resumes its exact retained session via capacity-gated admission!
+    att_v2 = store.active_attachment(t_v2.id)
+    assert att_v2 is not None
+    bridge.sessions[att_v2.bridge_session_id] = "idle"
+    queue.complete(t_v2.id, sup_id, result={"ok": True}, now=90.0)
+    r_rej = sup.run_cycle(now=95.0)
+    assert r_rej.parked_sessions == [t_v2.id]
+    assert r_rej.delivered_steers == [t_v1.id]
+
+    queue.complete(t_v1.id, sup_id, result={"ok": True}, now=100.0)
+    queue.confirm(t_v1.id, actor="eval-1", now=105.0)
+    queue.confirm(t_v2.id, actor="eval-1", now=106.0)
+    r_next = sup.run_cycle(now=110.0)
+    assert set(r_next.cleaned_attachments) == {t_v1.id, t_v2.id}
     store.close()
 
 
@@ -2737,4 +2753,255 @@ def test_round16_pending_native_release_blocks_same_and_cross_task_claims(
         claimed = s.claim_next("lane:r16", repo=repo, labels=["pr-review"], now=20.0)
         assert claimed is not None and claimed.id == t_leg.id
         s.close()
+
+
+def test_round17_launch_args_replay_no_pair_failure_budget_label_restart_and_obsolete_submitted(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Round 16 Findings [1]-[6]: copilot_args replay, --no-pair, failure_count, label-change count, obsolete submitted."""
+    from collections.abc import Sequence
+
+    from agent_dispatch.core_v2 import lane_runner, runtime as runtime_mod
+    from agent_dispatch.core_v2.lane_runner import mixed_v2_reconciler
+
+    repo = "forge.example/org/app"
+
+    # --- Finding [1]: Persist & replay launch copilot_args across charter change AND removal (empty []) ---
+    class _CharterReplayBridge(_FakeBridge):
+        def __init__(self, args: Sequence[str] = ()) -> None:
+            super().__init__()
+            self._copilot_args = tuple(args)
+            self.fail_once = False
+            self.seen_args: list[tuple[str, tuple[str, ...]]] = []
+
+        @property
+        def copilot_args(self) -> tuple[str, ...]:
+            return self._copilot_args
+
+        def ensure_session(
+            self,
+            *,
+            dedup_key: str,
+            target: str | None,
+            worktree_id: str | None,
+            prompt: str,
+            task_id: str,
+            copilot_args: Sequence[str] | None = None,
+        ) -> BridgeSessionRef:
+            eff = tuple(copilot_args) if copilot_args is not None else self._copilot_args
+            self.seen_args.append((dedup_key, eff))
+            if self.fail_once:
+                self.fail_once = False
+                raise RuntimeError("response lost after Bridge accepted creation")
+            return super().ensure_session(
+                dedup_key=dedup_key, target=target, worktree_id=worktree_id, prompt=prompt, task_id=task_id
+            )
+
+    for orig_args, restart_args in (
+        (("--agent", "charter-a"), ("--agent", "charter-b")),
+        (("--agent", "charter-a"), ()),
+        ((), ("--agent", "charter-new")),
+    ):
+        db1 = tmp_path / f"r17-args-{len(orig_args)}-{len(restart_args)}.db"
+        s1 = TaskStoreV2(db1)
+        t1 = s1.create_task(repo=repo, prompt="launch", labels=["pr-review"], now=10.0).task
+        b1 = _CharterReplayBridge(orig_args)
+        b1.fail_once = True
+        w1 = _FakeWorkspaces()
+        sup1 = SupervisorV2(
+            store=s1, bridge=b1, workspaces=w1, supervisor_id="lane:args",
+            repo=repo, target="pr-reviewer", labels=["pr-review"],
+        )
+        sup1.run_cycle(now=12.0)
+        persisted = s1.get_task(t1.id)
+        assert persisted is not None and persisted.pending_launch_copilot_args == orig_args
+        # Restart with changed/removed/added --charter -> MUST replay orig_args identically!
+        b1_restarted = _CharterReplayBridge(restart_args)
+        sup1_restarted = SupervisorV2(
+            store=s1, bridge=b1_restarted, workspaces=w1, supervisor_id="lane:args",
+            repo=repo, target="pr-reviewer", labels=["pr-review"],
+        )
+        assert sup1_restarted.run_cycle(now=40.0).dispatched == [t1.id]
+        assert b1_restarted.seen_args[-1][1] == orig_args
+        s1.close()
+
+    # --- Finding [2]: --no-pair propagated to WorktreesWorkspaceAuthority in both V2 and mixed lanes ---
+    captured_no_pair: list[bool] = []
+    real_create = runtime_mod.create_supervisor_v2
+
+    def _capture_create(**kwargs: Any) -> tuple[TaskStoreV2, SupervisorV2]:
+        captured_no_pair.append(bool(kwargs.get("workspace_no_pair")))
+        kwargs["bridge"] = _FakeBridge()
+        kwargs["workspaces"] = _FakeWorkspaces()
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(lane_runner, "create_supervisor_v2", _capture_create)
+    db2 = tmp_path / "r17-nopair.db"
+    TaskQueue(db2)
+    for no_pair_flag in (False, True):
+        args_np = argparse.Namespace(
+            label=["pr-review"], idle_nudge_exempt_label=[], disposable_cli_label=[],
+            supervisor_id="lane:np", headless_agent="pr-reviewer", max_concurrent=1,
+            max_attempts=3, once=True, no_pair=no_pair_flag, charter=None,
+        )
+        assert run_local_headless_lane_v2(
+            args_np, repo=repo, emit=lambda _o: 0, db_path=db2,
+            override_file=tmp_path / "ov.json", machine="host-a",
+        ) == 0
+    assert captured_no_pair == [False, True]
+    monkeypatch.setattr(lane_runner, "create_supervisor_v2", real_create)
+
+    # --- Finding [3]: Successful rounds do not consume max_attempts retry budget ---
+    db3 = tmp_path / "r17-budget.db"
+    q3 = TaskQueue(db3)
+    s3 = TaskStoreV2(db3)
+
+    class _FailOnceResumeBridge(_FakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_resumes = 0
+
+        def submit_prompt(
+            self,
+            bridge_session_id: str,
+            prompt: str,
+            *,
+            queue: bool = True,
+            caller_id: str | None = None,
+            idempotency_key: str | None = None,
+        ) -> dict[str, Any]:
+            if self.fail_resumes > 0:
+                self.fail_resumes -= 1
+                raise RuntimeError("transient 503 during resume")
+            return super().submit_prompt(
+                bridge_session_id,
+                prompt,
+                queue=queue,
+                caller_id=caller_id,
+                idempotency_key=idempotency_key,
+            )
+
+    b3 = _FailOnceResumeBridge()
+    w3 = _FakeWorkspaces()
+    sup3 = SupervisorV2(
+        store=s3, bridge=b3, workspaces=w3, supervisor_id="lane:budget",
+        repo=repo, target="pr-reviewer", labels=["pr-review"], max_attempts=3,
+    )
+    t3 = q3.create("Multi-round PR", repo=repo, prompt="r1", labels=["pr-review"], now=10.0)
+    assert isinstance(t3, Task)
+    assert sup3.run_cycle(now=12.0).dispatched == [t3.id]
+    # Perform 3 successful suspend/resume rounds -> attempt reaches 4 (> max_attempts=3), failure_count=0!
+    for rnd in range(1, 4):
+        ts_base = 20.0 * rnd
+        q3.suspend(t3.id, "lane:budget", reason=f"r{rnd}", now=ts_base)
+        sup3.run_cycle(now=ts_base + 1.0)
+        q3.submit_steer(t3.id, fields={"r": rnd + 1}, sender="op", wake_requested=True, wake_message=f"round {rnd + 1}", now=ts_base + 2.0)
+        assert sup3.run_cycle(now=ts_base + 3.0).resumed_tasks == [t3.id]
+        q3.take_steer(t3.id, "lane:budget", now=ts_base + 4.0)
+    rec3 = s3.get_task(t3.id)
+    assert rec3 is not None and rec3.attempt >= 4 and rec3.failure_count == 0
+
+    # Now hit 1 transient resume failure -> MUST retry (NOT dead-letter!), then succeed!
+    q3.suspend(t3.id, "lane:budget", reason="r4", now=100.0)
+    sup3.run_cycle(now=101.0)
+    q3.submit_steer(t3.id, fields={"r": 5}, sender="op", wake_requested=True, wake_message="round 5", now=102.0)
+    b3.fail_resumes = 1
+    r_fail = sup3.run_cycle(now=103.0)
+    assert r_fail.timed_out_rounds == []
+    rec3_after_fail = s3.get_task(t3.id)
+    assert rec3_after_fail is not None and rec3_after_fail.status.value == "queued"
+    assert rec3_after_fail.failure_count == 1
+    assert sup3.run_cycle(now=130.0).resumed_tasks == [t3.id]
+    s3.close()
+
+    # --- Finding [4]: Label-changing restart without explicit supervisor_id counts prior V2 worker ---
+    db4 = tmp_path / "r17-label-restart.db"
+    q4 = TaskQueue(db4)
+    s4 = TaskStoreV2(db4)
+    b4 = _FakeBridge()
+    w4 = _FakeWorkspaces()
+    t_live = q4.create("Live A", repo=repo, prompt="a", labels=["label-a"], now=10.0)
+    t_leg = q4.create("Legacy B", repo=repo, prompt="b", labels=["label-b"], now=11.0)
+    assert isinstance(t_live, Task) and isinstance(t_leg, Task)
+    # Previous lane (--label label-a) had generated supervisor_id for ["label-a"] and owns t_live.
+    sup_prev = SupervisorV2(
+        store=s4, bridge=b4, workspaces=w4, supervisor_id="generated-sup-label-a",
+        repo=repo, target="pr-reviewer", machine="host-a", labels=["label-a"], max_concurrent=1,
+    )
+    assert sup_prev.run_cycle(now=12.0).dispatched == [t_live.id]
+    # Add a retained legacy task so mixed reconciler is built on restart with --label label-a --label label-b.
+    q4.reserve_spawn(t_leg.id, reserved_by="legacy-sup", now=13.0)
+    s4.close()
+    args_restarted = argparse.Namespace(
+        label=["label-a", "label-b"], idle_nudge_exempt_label=[], disposable_cli_label=[],
+        supervisor_id=None, headless_agent="pr-reviewer", max_concurrent=1,
+        max_attempts=3, once=False, no_pair=False, charter=None,
+    )
+    mixed_no_pair: list[bool] = []
+
+    def _capture_mixed(**kwargs: Any) -> tuple[TaskStoreV2, SupervisorV2]:
+        mixed_no_pair.append(bool(kwargs.get("workspace_no_pair")))
+        kwargs["bridge"] = b4
+        kwargs["workspaces"] = w4
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(lane_runner, "create_supervisor_v2", _capture_mixed)
+    with mixed_v2_reconciler(
+        args_restarted, repo=repo, db_path=db4,
+        override_file=tmp_path / "ov4.json", machine="host-a",
+    ) as (_reconcile_fn, cap_gate):
+        assert cap_gate is not None
+        # Active count MUST see t_live (1 >= max_concurrent=1) even though generated supervisor_id changed!
+        assert cap_gate(t_leg) is False
+    assert mixed_no_pair and all(v is False for v in mixed_no_pair)
+    monkeypatch.setattr(lane_runner, "create_supervisor_v2", real_create)
+
+    # --- Finding [6]: Obsolete submitted task with 404 or terminal session closes out without discarding worktree ---
+    for missing_state in (None, "ended", "failed"):
+        db6 = tmp_path / f"r17-obs-{missing_state or '404'}.db"
+        q6 = TaskQueue(db6)
+        s6 = TaskStoreV2(db6)
+        b6 = _FakeBridge()
+        w6 = _FakeWorkspaces()
+        sup6 = SupervisorV2(
+            store=s6, bridge=b6, workspaces=w6, supervisor_id="lane:obs",
+            repo=repo, target="pr-reviewer", labels=["pr-review"],
+        )
+        t6 = q6.create(
+            "Submitted obsolete", repo=repo, prompt="rev", labels=["pr-review"],
+            require_verification=True, evaluator_ref="eval-1",
+            source="recipe", origin_ref="review-emitter", now=10.0,
+        )
+        assert isinstance(t6, Task)
+        assert sup6.run_cycle(now=12.0).dispatched == [t6.id]
+        att6 = s6.active_attachment(t6.id)
+        assert att6 is not None and att6.worktree_id is not None
+        q6.complete(t6.id, "lane:obs", result={"ok": True}, now=14.0)
+        snap6 = q6.relevance_snapshot(t6.id)
+        q6.reconcile_task_relevance(
+            t6.id,
+            request_id=f"rel-obs-{missing_state or '404'}",
+            scope=RelevanceScope(repo=repo, source="recipe", origin_ref="review-emitter"),
+            expected_generation=snap6["generation"],
+            expected_revision=snap6["revision"],
+            verdict="obsolete",
+            reason="PR merged",
+            observation_ref="pr:6:merged",
+            reporter="review-emitter",
+            now=16.0,
+        )
+        if missing_state is None:
+            b6.sessions.pop(att6.bridge_session_id, None)
+        else:
+            b6.sessions[att6.bridge_session_id] = missing_state
+        sup6.run_cycle(now=20.0)
+        rec6 = s6.get_task(t6.id)
+        assert rec6 is not None and rec6.status.value == "dead_letter"
+        assert s6.active_attachment(t6.id) is None
+        assert s6.peek_unconsumed_inbox(t6.id) == []
+        # Retained workspace MUST NOT be discarded!
+        assert att6.worktree_id not in w6.released
+        assert s6.list_workspace_cleanups(repo=repo) == []
+        s6.close()
 

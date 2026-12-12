@@ -146,7 +146,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
         if self._active_slots_fn is not None:
             return int(self._active_slots_fn())
         return self._store.count_active_slots(
-            owner=self._supervisor_id,
+            owner=None if self._reconcile_any_target else self._supervisor_id,
             repo=self._repo,
             target=self._scope_target,
             machine=self._machine,
@@ -213,10 +213,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     task.status is TaskStatusV2.SUBMITTED and task.require_verification
                 )
                 if awaiting_verification:
-                    # Retain session, workspace, and attachment until verification resolves
-                    # (a rejection resumes the exact submitting conversation), while still
-                    # delivering closeout-only notices if the task becomes obsolete.
-                    self._deliver_closeout_only_inbox(
+                    self._reconcile_submitted_attachment(
                         task, att.id, att.bridge_session_id, ts=ts, report=report
                     )
                     continue
@@ -260,7 +257,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                 exhausted = (
                     self._max_attempts is not None
                     and task.pending_launch_attempted
-                    and task.attempt >= self._max_attempts
+                    and task.failure_count >= self._max_attempts
                 )
                 if deadline_reason is not None or exhausted:
                     reclaimed = self._store.reclaim_timed_out_round(
@@ -281,6 +278,17 @@ class SupervisorV2(_SupervisorRoundsMixin):
             if task.status in HELD_STATUSES:
                 expired = task.lease_until is not None and task.lease_until <= ts
                 if task.owner != self._supervisor_id and not expired:
+                    continue
+
+                if task.status is TaskStatusV2.STARTED and task.parked_at is not None:
+                    # Rejected submission awaiting capacity-gated admission in Step 4.
+                    if self._heartbeat and task.owner == self._supervisor_id:
+                        with contextlib.suppress(LeaseOwnershipError):
+                            self._store.adopt_or_renew_lease(
+                                task.id, self._supervisor_id, lease_seconds=self._lease_seconds,
+                                expected_attempt=task.attempt, expected_owner=task.owner,
+                                expected_attachment_id=att.id, now=ts,
+                            )
                     continue
 
                 if task.status is TaskStatusV2.CLAIMED:
@@ -671,32 +679,8 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         except (LeaseOwnershipError, TaskStoreError):
                             pass
 
-        # 2b. Enforce pickup/review deadlines and max_attempts for unattached pending
-        # launches backing off in queue so repeated ensure_session failures cannot
-        # retain slots or exclusive keys indefinitely.
-        for pending_task in self._store.list_pending_unattached_launches(
-            repo=self._repo,
-            target=self._scope_target,
-            machine=self._machine,
-            labels=self._labels,
-            supervisor_id=self._supervisor_id,
-            now=ts,
-        ):
-            deadline_reason = self._resume_deadline_reason(pending_task, ts=ts)
-            exhausted = (
-                self._max_attempts is not None and pending_task.attempt >= self._max_attempts
-            )
-            if deadline_reason is not None or exhausted:
-                reclaimed = self._store.reclaim_timed_out_unattached_launch(
-                    pending_task.id,
-                    supervisor_id=self._supervisor_id,
-                    expected_attempt=pending_task.attempt,
-                    reason=deadline_reason or "launch_max_attempts",
-                    max_attempts=self._max_attempts,
-                    now=ts,
-                )
-                if reclaimed:
-                    report.timed_out_rounds.append(pending_task.id)
+        # 2a/2b. Reconcile unattached obsolete submissions and timed-out/exhausted launches.
+        self._reconcile_unattached_submitted_and_launches(ts=ts, report=report)
 
         # 3. Reclaim remaining unattached expired local leases in scope (attached tasks
         # are already reconciled in step 2, so an inconclusive probe never duplicates them).
@@ -717,9 +701,11 @@ class SupervisorV2(_SupervisorRoundsMixin):
             report.paused = True
             return report
 
-        # 4a. Retry due unresolved launches first (they already hold a concurrency slot).
-        # 4b. Then dispatch fresh queued tasks (and woken suspended tasks) up to max_concurrent.
-        active_count = self._active_held_count()
+        # 4a. Retry due unresolved launches first (they already hold a concurrency slot),
+        # then resume capacity-gated rejected submissions, then dispatch fresh queued tasks.
+        active_count = self._admit_parked_rejected_submissions(
+            active_count=self._active_held_count(), ts=ts, report=report
+        )
         retrying_pending = True
         first_fresh_check = True
         while True:
@@ -881,12 +867,26 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         else claimed.prompt
                     )
                 )
+                raw_bridge_args = getattr(self._bridge, "copilot_args", None)
+                current_copilot_args: tuple[str, ...] = (
+                    tuple(str(a) for a in raw_bridge_args)
+                    if isinstance(raw_bridge_args, (list, tuple))
+                    else ()
+                )
+                launch_copilot_args = (
+                    claimed.pending_launch_copilot_args
+                    if claimed.pending_launch_copilot_args is not None
+                    else current_copilot_args
+                )
+                if "copilot_args" in ensure_params:
+                    ensure_kwargs["copilot_args"] = list(launch_copilot_args)
                 self._store.record_pending_launch_attempted(
                     claimed.id,
                     self._supervisor_id,
                     expected_attempt=claimed.attempt,
                     included_inbox_ids=pre_launch_inbox_ids,
                     launch_prompt=launch_prompt,
+                    launch_copilot_args=launch_copilot_args,
                     execution_project=exec_project,
                     now=ts,
                 )
@@ -931,7 +931,8 @@ class SupervisorV2(_SupervisorRoundsMixin):
                 )
                 deadline_reason = self._resume_deadline_reason(claimed, ts=ts)
                 exhausted = (
-                    self._max_attempts is not None and claimed.attempt >= self._max_attempts
+                    self._max_attempts is not None
+                    and (claimed.failure_count + 1) >= self._max_attempts
                 )
                 if (launch_attempted or claimed.pending_launch_attempted) and (
                     deadline_reason is not None or exhausted
@@ -950,7 +951,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         if uncertain_remote and consumes_new_slot:
                             active_count += 1
                     continue
-                backoff = min(300.0, 15.0 * (2 ** min(max(claimed.attempt - 1, 0), 5)))
+                backoff = min(300.0, 15.0 * (2 ** min(max(claimed.failure_count, 0), 5)))
                 preserve_key = (
                     uncertain_remote or workspace_attempted or bool(claimed.pending_worktree_id)
                 )
@@ -963,6 +964,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     preserve_pending=preserve_key,
                     launch_attempted=uncertain_remote,
                     clear_launch_attempted=pre_admission and not uncertain_remote,
+                    count_failure=True,
                     now=ts,
                 )
                 if yielded and uncertain_remote and consumes_new_slot:
