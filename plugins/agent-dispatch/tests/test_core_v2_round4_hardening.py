@@ -4454,6 +4454,7 @@ def test_round30_clear_submitted_parked_preserves_updated_at_and_pre_launch_resp
 
 def test_explicit_core_v2_runs_on_retired_pool_cohort_db_while_protecting_active_allocators(
     tmp_path: Path,
+    monkeypatch: Any,
 ) -> None:
     """Explicit AGENT_DISPATCH_CORE_V2=1 without V1 pool env flags admits ordinary tasks on retired cohort DBs."""
     import argparse
@@ -4534,6 +4535,44 @@ def test_explicit_core_v2_runs_on_retired_pool_cohort_db_while_protecting_active
     assert s.claim_next("sup", repo=repo, labels=["pr-review"], allow_retired_cohort=True, now=14.0) is None
     assigned_after = q.get(assigned.id)
     assert assigned_after is not None and assigned_after.status == "queued"
+
+    # Restarting with two labels routes through mixed_v2_reconciler; passing explicit
+    # AGENT_DISPATCH_CORE_V2=1 without V1 pool env flags must forward allow_retired_cohort
+    # so unattached retained V2 work still recovers on a retired-cohort DB!
+    from agent_dispatch.core_v2 import lane_runner as lr_mod
+    from agent_dispatch.core_v2.lane_runner import mixed_v2_reconciler
+    from agent_dispatch.core_v2.runtime import create_supervisor_v2 as real_create
+
+    unattached_v2 = s.create_task(
+        repo=repo, prompt="pending v2", labels=["pr-review"], now=15.0
+    ).task
+    two_label_args = argparse.Namespace(
+        label=["pr-review", "extra-label"],
+        supervisor_id="declared:id:reviewers",
+        headless_agent="pr-reviewer",
+        max_concurrent=2,
+        once=True,
+    )
+    captured_allow: list[bool] = []
+
+    def _capture_mixed_create(**kwargs: Any) -> tuple[TaskStoreV2, SupervisorV2]:
+        captured_allow.append(bool(kwargs.get("allow_retired_cohort", False)))
+        kwargs["bridge"] = _FakeBridge()
+        kwargs["workspaces"] = _FakeWorkspaces()
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(lr_mod, "create_supervisor_v2", _capture_mixed_create)
+    with mixed_v2_reconciler(
+        two_label_args,
+        repo=repo,
+        db_path=db,
+        override_file=tmp_path / "overrides.json",
+        machine="h",
+        environ={"AGENT_DISPATCH_CORE_V2": "1"},
+    ) as (reconcile_fn, _gate):
+        rep = reconcile_fn()
+        assert rep is not None and unattached_v2.id in rep.dispatched
+    assert captured_allow and all(captured_allow)
     s.close()
 
 

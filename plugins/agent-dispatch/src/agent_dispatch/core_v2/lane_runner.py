@@ -647,6 +647,9 @@ def mixed_v2_reconciler(
             governance=eff_governance,
             heartbeat=heartbeat,
             reconcile_any_target=True,
+            allow_retired_cohort=(
+                _is_explicitly_forced_v2(environ) and not _pool_cohort_env_active(environ)
+            ),
             active_slots_fn=_lane_active_slots,
             auto_suspend_on_idle=auto_suspend,
             idle_suspend_grace_seconds=DEFAULT_IDLE_SUSPEND_GRACE_SECONDS,
