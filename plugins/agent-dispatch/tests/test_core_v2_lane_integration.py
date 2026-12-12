@@ -1359,3 +1359,51 @@ def test_round7_v2_submit_task_retains_attached_session_while_awaiting_verificat
     assert att.worktree_id in workspaces.released
     assert store.active_attachment(t.id) is None
     store.close()
+
+
+def test_legacy_reconcile_liveness_excludes_core_v2_managed_workers(tmp_path: Path) -> None:
+    """Round 22 Finding [1]: legacy reconcile_liveness() never probes or suspends healthy V2 workers even with slash-containing supervisor IDs."""
+    db_path = tmp_path / "r23-liveness.db"
+    queue = TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    bridge = _SharedDbFakeBridge()
+    workspaces = _FakeWorkspaces()
+    repo = "forge.example/org/app"
+
+    # Custom slash-containing supervisor ID that would look like machine/worktree to legacy liveness!
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id="local-host/review-lane",
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=2,
+    )
+    t_v2 = queue.create("Healthy V2 task", repo=repo, prompt="rev", labels=["pr-review"], now=10.0)
+    t_leg = queue.create("Legacy dead task", repo=repo, prompt="leg", labels=["other"], now=11.0)
+    assert isinstance(t_v2, Task) and isinstance(t_leg, Task)
+
+    assert sup.run_cycle(now=12.0).dispatched == [t_v2.id]
+    queue.claim_one("local-host/missing-wt", repo=repo, task_id=t_leg.id, now=13.0)
+    queue.start(t_leg.id, "local-host/missing-wt", owner_session_id="leg-s1", now=14.0)
+
+    probed_worktrees: list[str] = []
+
+    def _always_gone(worktree: str, _machine: str | None, _sid: str | None) -> str:
+        probed_worktrees.append(worktree)
+        return queue.LIVENESS_GONE
+
+    counts = queue.reconcile_liveness(resolver=_always_gone, now=30.0)
+    assert counts["checked"] == 1
+    assert probed_worktrees == ["missing-wt"]
+    # Healthy V2 task MUST remain started with its owner and attachment completely untouched!
+    v2_after = queue.get(t_v2.id)
+    assert v2_after is not None and v2_after.status == "started"
+    assert v2_after.owner == "local-host/review-lane"
+    assert store.active_attachment(t_v2.id) is not None
+    # Legacy dead task WAS still reconciled normally.
+    leg_after = queue.get(t_leg.id)
+    assert leg_after is not None and leg_after.status != "started"
+    store.close()
