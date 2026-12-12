@@ -1,21 +1,25 @@
-"""Opt-in native Windows integration check for WezTerm default 'sock' endpoint selection."""
+"""Opt-in native Windows integration check for WezTerm default 'sock' endpoint selection.
+
+Requires a disposable Windows VM / fixture-owned profile with no live or stale host
+WezTerm endpoints because WezTerm on Windows binds its default ``sock`` under
+``FOLDERID_Profile/.local/share/wezterm`` and unlinks an existing ``sock`` before bind.
+"""
 
 from __future__ import annotations
 
-import ctypes
 import json
 import os
 import secrets
 import shutil
 import subprocess
+import sys
 import time
 import uuid
-from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
 import pytest
-from agent_procutil import no_window_kwargs
+from agent_procutil import no_window_kwargs, spawn_sync_in_kill_on_close_job
 
 from agent_worktrees import __main__ as main_mod
 from agent_worktrees import terminal_control
@@ -26,16 +30,21 @@ pytestmark = [
     pytest.mark.effect("host-state"),
     pytest.mark.timeout(90),
     pytest.mark.skipif(
-        os.name != "nt"
+        sys.platform != "win32"
         or os.environ.get("COPILOT_EXTENSIONS_ALLOW_EXPLICIT_TEST_TIERS") != "1"
-        or os.environ.get("WEZTERM_WINDOWS_DEFAULT_SOCK_E2E") != "1",
-        reason="opt-in real Windows WezTerm default-sock integration check",
+        or os.environ.get("WEZTERM_WINDOWS_DISPOSABLE_PROFILE_E2E") != "1",
+        reason="opt-in Windows WezTerm default-sock check requires a disposable profile VM",
     ),
 ]
 
 
 def _windows_known_profile_dir() -> Path:
     """Resolve Windows FOLDERID_Profile, matching WezTerm's native runtime directory."""
+    if sys.platform != "win32":
+        return Path.home()
+    import ctypes
+    from ctypes import wintypes
+
     guid_bytes = uuid.UUID("5E6C858F-0E22-4760-9AFE-EA3317B67173").bytes_le
     guid = ctypes.create_string_buffer(guid_bytes, 16)
     out = ctypes.c_void_p()
@@ -66,6 +75,22 @@ def _discover_mux_server_binary(wezterm_cli: str) -> str | None:
     return shutil.which("wezterm-mux-server.exe") or shutil.which("wezterm-mux-server")
 
 
+def _existing_host_endpoints(wez_dir: Path) -> list[str]:
+    if not wez_dir.is_dir():
+        return []
+    found: list[str] = []
+    for entry in wez_dir.iterdir():
+        name = entry.name
+        if name.endswith((".txt", ".log")):
+            continue
+        if (
+            name == "sock"
+            or name.startswith(("gui-sock-", "wezterm-mux-", "default-org.wezfurlong.wezterm"))
+        ):
+            found.append(name)
+    return sorted(found)
+
+
 def test_agent_worktrees_terminal_list_finds_windows_default_sock_pane_beside_logs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -79,9 +104,15 @@ def test_agent_worktrees_terminal_list_finds_windows_default_sock_pane_beside_lo
         pytest.skip("wezterm-mux-server.exe is not installed on this Windows host")
 
     # WezTerm on Windows always places its default 'sock' under FOLDERID_Profile/.local/share/wezterm.
+    # Require a clean, fixture-owned profile with no existing sockets/endpoints before writing anything.
     profile_home = _windows_known_profile_dir()
     wez_dir = profile_home / ".local" / "share" / "wezterm"
-    wez_dir.mkdir(parents=True, exist_ok=True)
+    existing_endpoints = _existing_host_endpoints(wez_dir)
+    if existing_endpoints:
+        pytest.skip(
+            f"profile already has host WezTerm endpoints ({', '.join(existing_endpoints)}); "
+            "run only in a disposable Windows profile VM"
+        )
 
     probe_env = {
         k: v
@@ -98,8 +129,9 @@ def test_agent_worktrees_terminal_list_finds_windows_default_sock_pane_beside_lo
         **no_window_kwargs(),
     )
     if preexisting.returncode == 0:
-        pytest.skip("a live WezTerm mux is already serving the host default socket")
+        pytest.skip("a live WezTerm mux is already serving the profile default socket")
 
+    wez_dir.mkdir(parents=True, exist_ok=True)
     fixture_cwd = tmp_path / f"wezterm-fixture-{secrets.token_hex(6)}"
     fixture_cwd.mkdir(parents=True)
     token = secrets.token_hex(4)
@@ -110,7 +142,7 @@ def test_agent_worktrees_terminal_list_finds_windows_default_sock_pane_beside_lo
     for log_path in fixture_logs:
         log_path.write_text("fixture log\n", encoding="utf-8")
 
-    mux_proc = subprocess.Popen(
+    mux_proc, job = spawn_sync_in_kill_on_close_job(
         [
             mux_bin,
             "-n",
@@ -124,14 +156,17 @@ def test_agent_worktrees_terminal_list_finds_windows_default_sock_pane_beside_lo
             "30",
             "127.0.0.1",
         ],
+        require_job=True,
+        allow_breakaway=False,
         env=probe_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         **no_window_kwargs(),
     )
+    assert job is not None
+    sock_path = wez_dir / "sock"
     try:
-        sock_path = wez_dir / "sock"
         deadline = time.monotonic() + 10.0
         ready = False
         while time.monotonic() < deadline:
@@ -183,16 +218,8 @@ def test_agent_worktrees_terminal_list_finds_windows_default_sock_pane_beside_lo
             if pane.get("cwd")
         ), f"fixture pane with cwd {fixture_cwd} not found in {panes!r}"
     finally:
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(mux_proc.pid)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=10,
-            **no_window_kwargs(),
-        )
-        try:
-            mux_proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            mux_proc.kill()
+        job.terminate_and_wait(10.0)
+        mux_proc.wait(timeout=5)
+        sock_path.unlink(missing_ok=True)
         for log_path in fixture_logs:
             log_path.unlink(missing_ok=True)

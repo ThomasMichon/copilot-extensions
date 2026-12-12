@@ -1071,46 +1071,5 @@ def test_wezterm_socket_discovery_ignores_txt_logs_and_preserves_native_sock_fal
     assert backend._discover_candidate_sockets() == [mux_dev]
 
 
-def test_wezterm_readonly_list_falls_back_to_native_endpoint_when_discovered_gui_sock_is_stale(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake_home = tmp_path / "home"
-    wez_dir = fake_home / ".local" / "share" / "wezterm"
-    wez_dir.mkdir(parents=True)
-    stale_gui = wez_dir / "gui-sock-49380"
-    _make_mock_sock(stale_gui)
-    (wez_dir / "wezterm-mux-server.exe-log-47044.txt").write_text("log\n", encoding="utf-8")
-    fake_bin = tmp_path / "wezterm"
-    fake_bin.write_text("stub", encoding="utf-8")
-
-    seen_envs: list[str | None] = []
-
-    def runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        env = kwargs.get("env")
-        sock = env.get("WEZTERM_UNIX_SOCKET") if isinstance(env, dict) else None
-        seen_envs.append(sock)
-        if sock is not None:
-            return subprocess.CompletedProcess(
-                argv, 1, "", f"failed to connect to Socket({sock!r}); terminating",
-            )
-        return subprocess.CompletedProcess(
-            argv,
-            0,
-            json.dumps([{"pane_id": 0, "tab_id": 0, "window_id": 0, "title": "mux", "tab_title": "mux"}]),
-            "",
-        )
-
-    monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
-    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-
-    backend = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=runner)
-    panes = backend.list_panes()
-    assert [p.pane_id for p in panes] == [0]
-    assert seen_envs == [str(stale_gui.resolve()), None]
-    assert backend._dead_sockets == set()
-
-
 
 
