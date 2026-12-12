@@ -135,6 +135,7 @@ def test_collect_reviewer_tasks_pages_base_path_and_steer_helper() -> None:
         "status": "suspended",
         "hold_reason": None,
         "steering_revision": "rev-4",
+        "updated_at": "2026-12-12T23:00:00Z",
         "payload_inline": tasks[0]["payload_inline"],
     }
     steer = build_retained_steer_request(newer, retained)
@@ -176,7 +177,12 @@ def test_collect_reviewer_tasks_pages_base_path_and_steer_helper() -> None:
             return subprocess.CompletedProcess(
                 args=argv, returncode=0, stdout=card_json, stderr="",
             )
-        return subprocess.CompletedProcess(args=argv, returncode=0, stdout="{}", stderr="")
+        return subprocess.CompletedProcess(
+            args=argv,
+            returncode=0,
+            stdout=json.dumps({"id": "task-1", "updated_at": "2026-12-12T23:00:00Z"}),
+            stderr="",
+        )
 
     steered = steer_retained_tasks(
         [newer, tasks[1]],
@@ -302,6 +308,59 @@ def test_collect_reviewer_tasks_pages_base_path_and_steer_helper() -> None:
             state_path=state_file,
         ) == 0
         assert len(dispatch_calls) == 1 and dispatch_calls[0][1] == "list"
+
+        # Cache-enabled A->B->A regression: external steer B advances updated_at with same
+        # steering_revision, invalidating cached A so returning to A still steers.
+        ext_state = Path(td) / "ext-steer-state.json"
+        phase = {"step": "initial_a"}
+
+        def fake_aba(argv: list[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "list":
+                ts = (
+                    "2026-12-12T23:00:00Z"
+                    if phase["step"] == "initial_a"
+                    else "2026-12-12T23:05:00Z"
+                )
+                return subprocess.CompletedProcess(
+                    args=argv,
+                    returncode=0,
+                    stdout=json.dumps([{**retained, "updated_at": ts}]),
+                    stderr="",
+                )
+            if argv[1:3] == ["card", "show"]:
+                steers = (
+                    []
+                    if phase["step"] == "initial_a"
+                    else [{"fields": {"candidate_head": "d" * 40, "candidate_base": "b" * 40}}]
+                )
+                return subprocess.CompletedProcess(
+                    args=argv,
+                    returncode=0,
+                    stdout=json.dumps(
+                        {"task_id": "task-1", "steering_revision": "rev-4", "steers": steers}
+                    ),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(
+                args=argv,
+                returncode=0,
+                stdout=json.dumps({"id": "task-1", "updated_at": "2026-12-12T23:06:00Z"}),
+                stderr="",
+            )
+
+        assert steer_retained_tasks(
+            [tasks[0]],
+            dispatch_command=Path("/usr/bin/agent-dispatch"),
+            runner=fake_aba,
+            state_path=ext_state,
+        ) == 0
+        phase["step"] = "after_external_b"
+        assert steer_retained_tasks(
+            [tasks[0]],
+            dispatch_command=Path("/usr/bin/agent-dispatch"),
+            runner=fake_aba,
+            state_path=ext_state,
+        ) == 1
 
 
 def test_author_rebase_excluded_and_all_unavailable_fails_closed() -> None:

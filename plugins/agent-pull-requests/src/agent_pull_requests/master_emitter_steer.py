@@ -180,6 +180,8 @@ def _load_steer_cache(path: Path | None) -> dict[str, dict[str, Any]]:
         if isinstance(k, str)
         and isinstance(v, dict)
         and isinstance(v.get("steering_revision"), str)
+        and isinstance(v.get("updated_at"), str)
+        and bool(v["updated_at"])
         and isinstance(v.get("candidate"), dict)
     }
 
@@ -307,10 +309,14 @@ def steer_retained_tasks(
 
             new_payload = json.loads(str(task.get("payload_inline") or "{}"))
             new_cand = new_payload.get("candidate")
+            list_updated_at = existing.get("updated_at")
+            has_updated_at = isinstance(list_updated_at, str) and bool(list_updated_at.strip())
             cached = cache.get(task_id)
             if (
-                cached is not None
+                has_updated_at
+                and cached is not None
                 and cached.get("steering_revision") == list_revision
+                and cached.get("updated_at") == list_updated_at
                 and cached.get("candidate") == new_cand
             ):
                 continue
@@ -347,9 +353,10 @@ def steer_retained_tasks(
             last_cand = _extract_last_candidate(existing, prior_steers)
             steer = build_retained_steer_request(task, existing, prior_steers=prior_steers)
             if steer is None:
-                if isinstance(last_cand, dict):
+                if has_updated_at and isinstance(last_cand, dict):
                     cache[task_id] = {
                         "steering_revision": list_revision,
+                        "updated_at": list_updated_at,
                         "candidate": last_cand,
                     }
                     cache_dirty = True
@@ -380,11 +387,23 @@ def steer_retained_tasks(
             )
             if submit_proc.returncode != 0:
                 raise MasterUnavailableError("retained_reviewer_steer_failed")
-            cache[task_id] = {
-                "steering_revision": list_revision,
-                "candidate": steer["candidate"],
-            }
-            cache_dirty = True
+            submitted_updated_at: str | None = None
+            try:
+                submit_doc = json.loads(submit_proc.stdout)
+                if isinstance(submit_doc, dict) and isinstance(submit_doc.get("updated_at"), str):
+                    submitted_updated_at = submit_doc["updated_at"]
+            except ValueError:
+                submitted_updated_at = None
+            if submitted_updated_at:
+                cache[task_id] = {
+                    "steering_revision": list_revision,
+                    "updated_at": submitted_updated_at,
+                    "candidate": steer["candidate"],
+                }
+                cache_dirty = True
+            elif task_id in cache:
+                del cache[task_id]
+                cache_dirty = True
             steered += 1
     if cache_dirty:
         _save_steer_cache(state_path, cache)
