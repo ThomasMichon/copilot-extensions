@@ -826,7 +826,7 @@ def test_config_worktree_roots_selects_only_effective_default_repo_and_snapshot_
     alpha_dir.mkdir(parents=True)
     beta_dir.mkdir(parents=True)
     (alpha_dir / "config.yaml").write_text(
-        f"repos:\n  alpha:\n    worktree_root: {alpha_wt}\n  beta:\n    anchor: {tmp_path / 'src' / 'beta'}\n    worktree_root: {beta_wt}\n",
+        f"repo_name: beta\nrepos:\n  alpha:\n    worktree_root: {alpha_wt}\n  beta:\n    anchor: {tmp_path / 'src' / 'beta'}\n    worktree_root: {beta_wt}\n",
         encoding="utf-8",
     )
     (beta_dir / "config.yaml").write_text(
@@ -863,14 +863,18 @@ def test_config_worktree_roots_selects_only_effective_default_repo_and_snapshot_
     #    under two projects must resolve to None (ambiguous), never silently favoring one project.
     shared = tmp_path / "shared" / "wt"
     shared.mkdir(parents=True)
-    symlink_wt = tmp_path / "link-wt"
-    symlink_wt.symlink_to(shared)
 
     idx = SnapshotRootIndex()
     idx.set_project("alpha", {"a1": {"workspace": str(shared)}})
     idx.set_project("beta", {"b1": {"workspace": f"{shared}/."}})
     assert idx.project_for(str(shared / "file.py")) is None
     assert idx.project_for(f"{shared}/./file.py") is None
+
+    symlink_wt = tmp_path / "link-wt"
+    try:
+        symlink_wt.symlink_to(shared, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        return
 
     idx2 = SnapshotRootIndex()
     idx2.set_project("alpha", {"a1": {"workspace": str(shared)}})

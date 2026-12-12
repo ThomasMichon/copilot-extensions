@@ -223,8 +223,7 @@ class CachedProjectResolver:
         machine_repos = raw.get("repos")
         if not isinstance(machine_repos, dict):
             machine_repos = {}
-        repo_name = raw.get("repo_name")
-        default_name = repo_name if isinstance(repo_name, str) and repo_name else project_name
+        default_name = project_name
         names = [n for n in machine_repos if isinstance(n, str) and isinstance(machine_repos[n], dict)]
         if default_name and default_name not in names:
             names.append(default_name)
