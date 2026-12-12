@@ -485,18 +485,31 @@ export function createPressureMonitor({
     const pickup = result.pickup || { via: [] };
     if (pickup.pickedUp) {
       log(`[Context Handoff] Force-tier handoff picked up (${pickup.via.join(", ")}).`, { level: "info" });
-    } else if (pickup.spawnInFlight) {
-      log(
-        "[Context Handoff] Force-tier handoff stored and successor spawn acknowledged. " +
-        `Manual seed if needed: ${result.seed}`,
-        { level: "warning" },
-      );
     } else {
-      log(
-        `[Context Handoff] Force-tier handoff stored (${result.stored?.storage}: ${result.stored?.id}), ` +
-        `no automatic pickup confirmed. Relay this exact seed to resume:\n${result.seed}`,
-        { level: "warning" },
-      );
+      if (pickup.spawnInFlight) {
+        log(
+          "[Context Handoff] Force-tier handoff stored and successor spawn acknowledged. " +
+          `Manual seed if needed: ${result.seed}`,
+          { level: "warning" },
+        );
+      } else {
+        log(
+          `[Context Handoff] Force-tier handoff stored (${result.stored?.storage}: ${result.stored?.id}), ` +
+          `no automatic pickup confirmed. Relay this exact seed to resume:\n${result.seed}`,
+          { level: "warning" },
+        );
+      }
+      if (result.manualInstructions || result.seed) {
+        const prompt = [
+          result.manualInstructions || "",
+          result.seed
+            ? "Final short handoff prompt/seed -- relay it to the user VERBATIM:\n\n" +
+              `\`\`\`text\n${result.seed}\n\`\`\``
+            : "",
+        ].filter(Boolean).join("\n\n");
+        session.send({ prompt, source: "system" }).catch((error) =>
+          warnOnce("force-fallback-send-failed", `[Context Handoff] Force-tier manual-fallback send failed: ${error.message}`));
+      }
     }
   }
 
@@ -658,6 +671,8 @@ export function createPressureMonitor({
         }
       }
       if (!pendingNudge) return;
+      revalidatePendingNudge();
+      if (!pendingNudge) return;
       if (currentOverride().paused) {
         dropPendingNudge();
         return;
@@ -671,6 +686,7 @@ export function createPressureMonitor({
         deferNativePressure();
         return;
       }
+      revalidatePendingNudge();
       if (!pendingNudge || state.handoffGenerated || currentOverride().paused) return;
       const level = pendingNudge;
       pendingNudge = null;
@@ -726,10 +742,10 @@ export function createPressureMonitor({
       };
       const prompt = fusionNewContextPrompt(usage);
       const phase = describeFusionPhaseUsage(usage);
-      log(
+      warnOnce(
+        "fusion-phase-nudge",
         `[Context Handoff] Multi-model phase prompt window at ${phase.percent} (${phase.tokens}); ` +
         "asked the agent to checkpoint and call new_context.",
-        { level: "warning" },
       );
       try {
         await session.send({ prompt, source: "system", mode: "immediate" });
@@ -844,7 +860,10 @@ export function createPressureMonitor({
   return {
     attach,
     bindConfig,
-    awaitConfig: () => handoffConfigPromise,
+    awaitConfig: async () => {
+      await handoffConfigPromise;
+      return handoffConfig;
+    },
     refreshConfig,
     getConfigStartDir: () => configStartDir,
     observeNativeContext,
