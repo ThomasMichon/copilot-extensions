@@ -594,6 +594,7 @@ class _StoreLifecycleMixin:
         reason: str = "pickup_timeout",
         max_attempts: int | None = None,
         retry_after: float = 30.0,
+        enqueue_session_cleanup: bool = True,
         now: float | None = None,
     ) -> bool:
         """Atomically tear down a timed-out or attempt-exhausted unattached launch."""
@@ -630,7 +631,7 @@ class _StoreLifecycleMixin:
                         (task.pending_worktree_id, task_id, task.repo, task.target, ts),
                     )
                 if task.pending_dedup_key:
-                    if task.pending_launch_attempted:
+                    if task.pending_launch_attempted and enqueue_session_cleanup:
                         req_json = json.dumps(
                             {
                                 "task_id": task_id,

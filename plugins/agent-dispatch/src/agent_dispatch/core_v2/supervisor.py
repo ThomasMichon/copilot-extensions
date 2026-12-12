@@ -22,6 +22,7 @@ from typing import Any
 
 from .models import (
     BridgeDeliveryTerminalError,
+    BridgePreAdmissionError,
     TaskStoreError,
     normalize_labels,
 )
@@ -76,6 +77,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
         suspended_probe_interval_seconds: float = 300.0,
         park_retry_base_seconds: float = 15.0,
         steer_retry_base_seconds: float = 15.0,
+        uncertain_cleanup_settle_seconds: float = 60.0,
     ) -> None:
         if max_concurrent < 1:
             raise ValueError("max_concurrent must be >= 1")
@@ -102,10 +104,12 @@ class SupervisorV2(_SupervisorRoundsMixin):
         self._suspended_probe_interval_seconds = max(0.0, float(suspended_probe_interval_seconds))
         self._park_retry_base_seconds = max(0.0, float(park_retry_base_seconds))
         self._steer_retry_base_seconds = max(0.0, float(steer_retry_base_seconds))
+        self._uncertain_cleanup_settle_seconds = max(0.0, float(uncertain_cleanup_settle_seconds))
         self._suspended_next_probe: dict[int, float] = {}
         self._park_failures: dict[int, int] = {}
         self._steer_next_retry: dict[str, float] = {}
         self._steer_failures: dict[str, int] = {}
+        self._uncertain_cleanup_misses: dict[str, int] = {}
 
     def _is_paused(self) -> bool:
         return bool(self._paused()) if callable(self._paused) else bool(self._paused)
@@ -176,12 +180,25 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         )
                         if callable(resolve_fn) and req_repo:
                             stop_kwargs["project"] = str(resolve_fn(req_repo))
+                    if "allow_settled_absent" in stop_key_params and isinstance(req_data, dict):
+                        created_at = float(req_data.get("_created_at") or 0.0)
+                        misses = self._uncertain_cleanup_misses.get(pending_dk, 0)
+                        if (
+                            misses >= 1
+                            and (ts - created_at) >= self._uncertain_cleanup_settle_seconds
+                        ):
+                            stop_kwargs["allow_settled_absent"] = True
                     if self._bridge.stop_session_by_dedup_key(
                         pending_dk,
                         stop_dedup_key=stop_dedup_key_for(tid, pending_dk),
                         **stop_kwargs,
                     ):
+                        self._uncertain_cleanup_misses.pop(pending_dk, None)
                         self._store.complete_session_cleanup(pending_dk)
+                    else:
+                        self._uncertain_cleanup_misses[pending_dk] = (
+                            self._uncertain_cleanup_misses.get(pending_dk, 0) + 1
+                        )
             except Exception as exc:
                 log.warning("Deferred session teardown failed for %s: %s", pending_dk, exc)
                 report.errors.append(f"session_cleanup:{tid}:{exc}")
@@ -809,6 +826,10 @@ class SupervisorV2(_SupervisorRoundsMixin):
             except Exception as exc:
                 log.warning("Keyed dispatch failed for task %s: %s", claimed.id, exc)
                 report.errors.append(f"dispatch:{claimed.id}:{exc}")
+                pre_admission = isinstance(exc, BridgePreAdmissionError)
+                uncertain_remote = (
+                    (launch_attempted or claimed.pending_launch_attempted) and not pre_admission
+                )
                 deadline_reason = self._resume_deadline_reason(claimed, ts=ts)
                 exhausted = (
                     self._max_attempts is not None and claimed.attempt >= self._max_attempts
@@ -822,15 +843,16 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         expected_attempt=claimed.attempt,
                         reason=deadline_reason or "launch_max_attempts",
                         max_attempts=self._max_attempts,
+                        enqueue_session_cleanup=uncertain_remote,
                         now=ts,
                     )
                     if reclaimed:
                         report.timed_out_rounds.append(claimed.id)
-                        if consumes_new_slot:
+                        if uncertain_remote and consumes_new_slot:
                             active_count += 1
                     continue
                 backoff = min(300.0, 15.0 * (2 ** min(max(claimed.attempt - 1, 0), 5)))
-                preserve_key = launch_attempted or workspace_attempted
+                preserve_key = uncertain_remote or workspace_attempted
                 yielded = self._store.yield_claimed_attempt(
                     claimed.id,
                     self._supervisor_id,
@@ -838,10 +860,10 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     note=f"dispatch_error:{type(exc).__name__}",
                     retry_after=backoff,
                     preserve_pending=preserve_key,
-                    launch_attempted=launch_attempted,
+                    launch_attempted=uncertain_remote,
                     now=ts,
                 )
-                if yielded and (launch_attempted or claimed.pending_launch_attempted) and consumes_new_slot:
+                if yielded and uncertain_remote and consumes_new_slot:
                     active_count += 1
                 continue
 

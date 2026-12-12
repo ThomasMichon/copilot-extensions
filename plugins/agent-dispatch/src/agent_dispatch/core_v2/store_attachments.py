@@ -733,20 +733,23 @@ class _StoreAttachmentsMixin:
         store = cast("TaskStoreV2", self)
         with store._lock:
             row = store._conn.execute(
-                "SELECT request_json, repo FROM v2_session_cleanups WHERE dedup_key = ?",
+                "SELECT request_json, repo, created_at FROM v2_session_cleanups WHERE dedup_key = ?",
                 (dedup_key,),
             ).fetchone()
-            if row is None or not row["request_json"]:
+            if row is None:
                 return None
-            try:
-                parsed = json.loads(str(row["request_json"]))
-            except ValueError:
-                return None
-            if isinstance(parsed, dict):
-                if row["repo"] and "repo" not in parsed:
-                    parsed["repo"] = str(row["repo"])
-                return parsed
-            return None
+            parsed: dict[str, Any] = {}
+            if row["request_json"]:
+                try:
+                    loaded = json.loads(str(row["request_json"]))
+                    if isinstance(loaded, dict):
+                        parsed = loaded
+                except ValueError:
+                    parsed = {}
+            if row["repo"] and "repo" not in parsed:
+                parsed["repo"] = str(row["repo"])
+            parsed["_created_at"] = float(row["created_at"] or 0.0)
+            return parsed
 
     def list_workspace_key_cleanups(
         self,

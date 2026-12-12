@@ -38,6 +38,10 @@ class BridgeDeliveryTerminalError(BridgeAdapterError):
     """Raised when a Bridge managed-message receipt reports a terminal-undelivered state."""
 
 
+class BridgePreAdmissionError(BridgeAdapterError):
+    """Raised when Bridge definitively rejected or never received a creation request before spawning."""
+
+
 class TaskStatusV2(str, Enum):
     """Task lifecycle states (string values match legacy ``agent_dispatch.Status``)."""
 

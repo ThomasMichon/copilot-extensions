@@ -28,6 +28,7 @@ from agent_dispatch import install_paths, peer_launch
 from .models import (
     BridgeAdapterError as BridgeAdapterError,
     BridgeDeliveryTerminalError as BridgeDeliveryTerminalError,
+    BridgePreAdmissionError as BridgePreAdmissionError,
     BridgeSessionNotFoundError as BridgeSessionNotFoundError,
 )
 from .supervisor import BridgeSessionRef, BridgeSessionStatus
@@ -335,6 +336,10 @@ class HttpKeyedBridgeClient:
             if code in allow_statuses:
                 return code, _decode_json_optional(raw_err)
             detail = _extract_error_detail(raw_err) or str(exc)
+            if method == "POST" and path == "/api/v1/sessions/workspace-creations" and code in {400, 401, 403, 422}:
+                raise BridgePreAdmissionError(
+                    f"agent-bridge {method} {path} rejected before admission ({code}): {detail}"
+                ) from exc
             raise BridgeAdapterError(f"agent-bridge {method} {path} failed ({code}): {detail}") from exc
         except (OSError, urllib.error.URLError) as exc:
             self._invalidate_connection()
@@ -347,6 +352,14 @@ class HttpKeyedBridgeClient:
                     retry_on_conn_refresh=False,
                     settle_404_on_discovered=settle_404_on_discovered,
                 )
+            conn_refused = isinstance(exc, ConnectionRefusedError) or (
+                isinstance(exc, urllib.error.URLError)
+                and isinstance(getattr(exc, "reason", None), ConnectionRefusedError)
+            )
+            if conn_refused and method == "POST" and path == "/api/v1/sessions/workspace-creations":
+                raise BridgePreAdmissionError(
+                    f"agent-bridge {method} {path} connection refused before admission: {exc}"
+                ) from exc
             raise BridgeAdapterError(f"agent-bridge {method} {path} unreachable: {exc}") from exc
         self._clear_settled_absent(path)
         return status, _decode_json_optional(raw)
@@ -717,15 +730,16 @@ class HttpKeyedBridgeClient:
         stop_dedup_key: str,
         project: str | None = None,
         creation_request: dict[str, Any] | None = None,
+        allow_settled_absent: bool = False,
     ) -> bool:
         """Stop any session created for ``dedup_key`` via non-creating lookup, failing closed.
 
         Keyed workspace creation stamps ``caller_id = acquisition:creation:<digest>``
         rather than the raw ``dedup_key``, so an empty ``GET /api/v1/sessions``
-        match is NOT proof of absence. Never invokes ``ensure_session`` during
-        teardown (which could spawn a child for a cancelled task that never
-        reached Bridge). Checks ``session_key_lookup`` and hashed project /
-        directory caller IDs via ``GET /api/v1/sessions``.
+        match is NOT proof of absence by default. Never invokes ``ensure_session``
+        during teardown. When ``allow_settled_absent=True`` (used by the supervisor
+        only after a bounded settle grace with healthy Bridge responses), an empty
+        match across both raw and hashed caller IDs confirms absence non-destructively.
         """
         if self._session_key_lookup is not None:
             resolved_sid = self._session_key_lookup(dedup_key)
@@ -760,7 +774,7 @@ class HttpKeyedBridgeClient:
             status = str(item.get("status") or "").lower()
             if sid and status != "ended":
                 self.stop_session(sid, dedup_key=stop_dedup_key)
-        return matched
+        return matched or bool(allow_settled_absent)
 
 
 def _extract_created_worktree_id(created: dict[str, Any]) -> str | None:

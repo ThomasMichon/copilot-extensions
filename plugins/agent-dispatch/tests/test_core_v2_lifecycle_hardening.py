@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import urllib.error
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -1492,4 +1493,89 @@ def test_replacement_launch_consumes_incorporated_wake_inbox_and_queue_probe_rac
     assert rbridge.park_calls == []
     assert r_race.resumed_tasks == [t2.id]
     assert store.get_task(t2.id).status is TaskStatusV2.STARTED  # type: ignore[union-attr]
+    store.close()
+
+
+def test_connection_refused_pre_admission_and_bounded_uncertain_cleanup_settlement(
+    tmp_path: Path,
+) -> None:
+    """Covers Round 9 Finding [1]: connection-refused with max_attempts=1 never wedges a slot,
+    and truly uncertain launches settle non-destructively after healthy Bridge absent probes."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    refuse_post = True
+
+    def opener_refused(req: urllib.request.Request, _timeout: float) -> _FakeHttpResponse:
+        if req.full_url.endswith("/health"):
+            return _FakeHttpResponse(
+                200, json.dumps({"protocol_version": 34, "min_protocol_version": 1}).encode()
+            )
+        if req.get_method() == "POST" and req.full_url.endswith("/workspace-creations"):
+            if refuse_post:
+                raise urllib.error.URLError(ConnectionRefusedError("connection refused"))
+            return _FakeHttpResponse(201, json.dumps({"session_id": "v2-recovered-1"}).encode())
+        if req.get_method() == "GET" and req.full_url.endswith("/api/v1/sessions"):
+            return _FakeHttpResponse(200, json.dumps({"sessions": []}).encode())
+        raise AssertionError(f"unexpected {req.get_method()} {req.full_url}")
+
+    http_bridge = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:45865", token="tok", http_opener=opener_refused
+    )
+    sup = SupervisorV2(
+        store=store,
+        bridge=http_bridge,
+        supervisor_id="sup-conn",
+        repo="org/repo-conn",
+        target="reviewer",
+        max_concurrent=1,
+        max_attempts=1,
+        uncertain_cleanup_settle_seconds=60.0,
+    )
+    t1 = store.create_task(repo="org/repo-conn", dedup_key="pr:c1", prompt="p1", now=100.0).task
+    sup.run_cycle(now=100.0)
+    # t1 hit connection refused with max_attempts=1 -> dead-lettered with ZERO blocking cleanup!
+    assert store.get_task(t1.id).status is TaskStatusV2.DEAD_LETTER  # type: ignore[union-attr]
+    assert store.list_session_cleanups(repo="org/repo-conn") == []
+    assert store.count_active_slots(owner="sup-conn", repo="org/repo-conn") == 0
+
+    # Once Bridge recovers, unrelated t2 immediately dispatches on max_concurrent=1!
+    refuse_post = False
+    t2 = store.create_task(repo="org/repo-conn", dedup_key="pr:c2", prompt="p2", now=105.0).task
+    r_ok = sup.run_cycle(now=110.0)
+    assert r_ok.dispatched == [t2.id]
+
+    # Now verify truly uncertain timeout (OSError TimeoutError) settles after 60s healthy absent probes!
+    def opener_timeout(req: urllib.request.Request, _timeout: float) -> _FakeHttpResponse:
+        if req.full_url.endswith("/health"):
+            return _FakeHttpResponse(
+                200, json.dumps({"protocol_version": 34, "min_protocol_version": 1}).encode()
+            )
+        if req.get_method() == "POST" and req.full_url.endswith("/workspace-creations"):
+            raise TimeoutError("socket read timed out after POST sent")
+        if req.get_method() == "GET" and req.full_url.endswith("/api/v1/sessions"):
+            return _FakeHttpResponse(200, json.dumps({"sessions": []}).encode())
+        raise AssertionError(f"unexpected {req.get_method()} {req.full_url}")
+
+    http_to = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:45865", token="tok", http_opener=opener_timeout
+    )
+    sup_to = SupervisorV2(
+        store=store,
+        bridge=http_to,
+        supervisor_id="sup-to",
+        repo="org/repo-to",
+        target="reviewer",
+        max_concurrent=1,
+        max_attempts=1,
+        uncertain_cleanup_settle_seconds=60.0,
+    )
+    store.create_task(repo="org/repo-to", dedup_key="pr:u1", prompt="p1", now=500.0)
+    sup_to.run_cycle(now=500.0)
+    assert len(store.list_session_cleanups(repo="org/repo-to")) == 1
+    # First healthy probe at t=510 (before 60s settle grace): stays blocking!
+    sup_to.run_cycle(now=510.0)
+    assert len(store.list_session_cleanups(repo="org/repo-to")) == 1
+    # Second healthy probe at t=565 (past 60s settle grace): confirms absent non-destructively!
+    sup_to.run_cycle(now=565.0)
+    assert store.list_session_cleanups(repo="org/repo-to") == []
+    assert store.count_active_slots(owner="sup-to", repo="org/repo-to") == 0
     store.close()
