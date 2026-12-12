@@ -175,7 +175,7 @@ class TerminalBackend(Protocol):
 
     def focus_pane(self, pane_id: int) -> None: ...
 
-    def close_pane(self, pane_id: int) -> None: ...
+    def close_pane(self, pane_id: int, *, timeout_s: float | None = None) -> None: ...
 
     def set_tab_title(self, pane_id: int, title: str) -> None: ...
 
@@ -346,12 +346,31 @@ class WezTermCliBackend:
                 code="backend-unavailable",
             ) from exc
 
+    @staticmethod
+    def _is_socket_connection_error(detail: str) -> bool:
+        lower = detail.lower()
+        return any(
+            marker in lower
+            for marker in (
+                "connection refused",
+                "failed to connect",
+                "unable to connect",
+                "connect to",
+                "no such file or directory",
+                "cannot find the file",
+                "broken pipe",
+                "os error 111",
+                "os error 2",
+            )
+        )
+
     def _run_cli(
         self,
         subargs: Sequence[str],
         *,
         no_auto_start: bool = True,
         timeout_s: float | None = None,
+        allow_socket_rediscovery: bool = True,
     ) -> str:
         binary = self.executable_path()
         if not binary:
@@ -364,15 +383,23 @@ class WezTermCliBackend:
         argv = [*prefix, *subargs]
         child_env, active_key = self._build_subprocess_env()
         proc = self._invoke_cli_once(argv, effective_timeout=effective_timeout, env=child_env)
-        if proc.returncode != 0 and active_key is not None and os.environ.get("WEZTERM_UNIX_SOCKET", "").strip():
-            # Inherited WEZTERM_UNIX_SOCKET may point at a dead socket left behind
-            # after the original GUI/mux exited; try rediscovering a live socket once.
-            self._dead_sockets.add(active_key)
-            retry_env, retry_key = self._build_subprocess_env()
-            if retry_key != active_key and retry_env is not None:
-                proc = self._invoke_cli_once(argv, effective_timeout=effective_timeout, env=retry_env)
-            else:
-                self._dead_sockets.discard(active_key)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            if (
+                active_key is not None
+                and os.environ.get("WEZTERM_UNIX_SOCKET", "").strip()
+                and self._is_socket_connection_error(detail)
+            ):
+                # Inherited WEZTERM_UNIX_SOCKET points at a dead socket left behind
+                # after the original GUI/mux exited. Only retry on a newly discovered
+                # mux when the operation is not bound to a mux-local pane_id.
+                self._dead_sockets.add(active_key)
+                if allow_socket_rediscovery:
+                    retry_env, retry_key = self._build_subprocess_env()
+                    if retry_key != active_key and retry_env is not None:
+                        proc = self._invoke_cli_once(argv, effective_timeout=effective_timeout, env=retry_env)
+                    else:
+                        self._dead_sockets.discard(active_key)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
             snippet = detail[:400] if detail else f"exit code {proc.returncode}"
@@ -511,10 +538,23 @@ class WezTermCliBackend:
         return result
 
     def focus_pane(self, pane_id: int) -> None:
-        self._run_cli(["activate-pane", "--pane-id", str(pane_id)], no_auto_start=True)
+        self._run_cli(
+            ["activate-pane", "--pane-id", str(pane_id)],
+            no_auto_start=True,
+            allow_socket_rediscovery=False,
+        )
 
-    def close_pane(self, pane_id: int) -> None:
-        self._run_cli(["kill-pane", "--pane-id", str(pane_id)], no_auto_start=True)
+    def close_pane(self, pane_id: int, *, timeout_s: float | None = None) -> None:
+        self._run_cli(
+            ["kill-pane", "--pane-id", str(pane_id)],
+            no_auto_start=True,
+            timeout_s=timeout_s,
+            allow_socket_rediscovery=False,
+        )
 
     def set_tab_title(self, pane_id: int, title: str) -> None:
-        self._run_cli(["set-tab-title", "--pane-id", str(pane_id), "--", title], no_auto_start=True)
+        self._run_cli(
+            ["set-tab-title", "--pane-id", str(pane_id), "--", title],
+            no_auto_start=True,
+            allow_socket_rediscovery=False,
+        )

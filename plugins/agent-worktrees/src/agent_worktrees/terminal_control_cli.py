@@ -130,7 +130,7 @@ def _dispatch_direct(payload: dict[str, Any], *, timeout: float) -> dict[str, An
     runtime = terminal_control.TerminalControlRuntime(backend=backend)
     runtime.activate()
     wire: dict[str, Any] = {"contract_version": terminal_control.CONTRACT_VERSION, **payload}
-    if wire.get("op") == "open" and "timeout_s" not in wire:
+    if wire.get("op") in {"open", "close"} and "timeout_s" not in wire:
         wire["timeout_s"] = round(min(60.0, max(0.2, float(timeout))), 3)
     return runtime.handle(wire)
 

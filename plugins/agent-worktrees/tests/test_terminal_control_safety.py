@@ -70,7 +70,7 @@ class _BlockingFakeBackend:
     def focus_pane(self, pane_id: int) -> None:
         pass
 
-    def close_pane(self, pane_id: int) -> None:
+    def close_pane(self, pane_id: int, *, timeout_s: float | None = None) -> None:
         self._entered.set()
         self._release.wait(timeout=5.0)
         self.closed.append(pane_id)
@@ -298,3 +298,109 @@ def test_operation_key_request_mismatch_rejected_inflight_and_persisted(tmp_path
     })
     assert mismatch_persisted_open["ok"] is False
     assert mismatch_persisted_open["error"]["code"] == "invalid-request"
+
+
+def test_close_budget_exhaustion_refuses_mutation_after_slow_lookup() -> None:
+    class _SlowLookupBackend(_BlockingFakeBackend):
+        def list_panes(self, *, timeout_s: float | None = None) -> list[terminal_control.TerminalPane]:
+            time.sleep(0.22)
+            return list(self.panes)
+
+        def close_pane(self, pane_id: int, *, timeout_s: float | None = None) -> None:
+            self.closed.append(pane_id)
+
+    backend = _SlowLookupBackend(entered=threading.Event(), release=threading.Event())
+    rt = terminal_control.TerminalControlRuntime(backend=backend)
+    rt.activate()
+    res = rt.handle({
+        "contract_version": 1,
+        "op": "close",
+        "worktree_id": "wt-one-1111",
+        "timeout_s": 0.25,
+    })
+    assert res["ok"] is False
+    assert res["error"]["code"] == "timeout"
+    assert backend.closed == []
+
+
+def test_two_mux_pane_not_found_never_blacklists_or_replays_kill_on_other_mux(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wez_dir = tmp_path / "xdg" / "wezterm"
+    wez_dir.mkdir(parents=True)
+    mux1 = wez_dir / "gui-sock-1111"
+    mux2 = wez_dir / "gui-sock-2222"
+    mux1.write_text("", encoding="utf-8")
+    mux2.write_text("", encoding="utf-8")
+    fake_bin = tmp_path / "wezterm"
+    fake_bin.write_text("stub", encoding="utf-8")
+
+    kill_targets: list[tuple[str | None, list[str]]] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        env = kwargs.get("env")
+        sock = env.get("WEZTERM_UNIX_SOCKET") if isinstance(env, dict) else os.environ.get("WEZTERM_UNIX_SOCKET")
+        if "kill-pane" in argv:
+            kill_targets.append((sock, list(argv)))
+            return subprocess.CompletedProcess(argv, 1, "", "pane id 42 is not valid")
+        return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+    import os
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "xdg"))
+    monkeypatch.setenv("WEZTERM_UNIX_SOCKET", str(mux1))
+    backend = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=runner)
+    inc_before = backend.incarnation()
+    with pytest.raises(terminal_control.TerminalControlError) as exc_info:
+        backend.close_pane(42)
+    assert exc_info.value.code == "command-failed"
+    assert len(kill_targets) == 1
+    assert kill_targets[0][0] == str(mux1)
+    assert backend.incarnation() == inc_before
+
+
+def test_finalize_persistence_failure_reports_error_and_preserves_pane_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FastBackend(_BlockingFakeBackend):
+        def open_pane(self, **kwargs: Any) -> dict[str, Any]:
+            pid = 77
+            self.opened.append(dict(kwargs))
+            return {"pane_id": pid, "tab_id": 7, "window_id": 0, "title_applied": True}
+
+        def close_pane(self, pane_id: int, *, timeout_s: float | None = None) -> None:
+            self.closed.append(pane_id)
+
+    backend = _FastBackend(entered=threading.Event(), release=threading.Event())
+    rt = terminal_control.TerminalControlRuntime(backend=backend, state_path=tmp_path / "state.sqlite3")
+    rt.activate()
+
+    def _boom(*args: Any, **kwargs: Any) -> None:
+        raise ReceiptStoreUnavailable("simulated sqlite write error")
+
+    monkeypatch.setattr(rt._state_store, "finalize_key", _boom)
+
+    open_res = rt.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["echo", "hi"],
+        "operation_key": "persist-fail-open",
+    })
+    assert open_res["ok"] is False
+    assert open_res["error"]["code"] == "receipt-persistence-failed"
+    assert open_res["pane_id"] == 77
+    assert open_res["operation_key"] == "persist-fail-open"
+
+    close_res = rt.handle({
+        "contract_version": 1,
+        "op": "close",
+        "pane_id": 10,
+        "operation_key": "persist-fail-close",
+    })
+    assert close_res["ok"] is False
+    assert close_res["error"]["code"] == "receipt-persistence-failed"
+    assert close_res["pane_id"] == 10
+    assert close_res["operation_key"] == "persist-fail-close"
+

@@ -65,8 +65,9 @@ _OPEN_FIELDS = frozenset({
 })
 _RECEIPT_TTL_S = 300.0
 _MAX_RECEIPTS = 256
+_FINALIZE_RESERVE_S = 0.25
 _TARGET_FIELDS = frozenset({"contract_version", "op", "pane_id", "worktree_id"})
-_CLOSE_FIELDS = frozenset({"contract_version", "op", "pane_id", "worktree_id", "operation_key"})
+_CLOSE_FIELDS = frozenset({"contract_version", "op", "pane_id", "worktree_id", "operation_key", "timeout_s"})
 _SET_TITLE_FIELDS = frozenset({"contract_version", "op", "pane_id", "worktree_id", "title"})
 
 
@@ -274,17 +275,27 @@ class TerminalControlRuntime:
         status: str,
         payload: dict[str, Any],
         deadline: float | None = None,
-    ) -> None:
+    ) -> str | None:
         if self._state_store.path is not None:
+            effective_deadline = (
+                max(deadline, time.monotonic() + _FINALIZE_RESERVE_S)
+                if deadline is not None else None
+            )
             try:
-                self._state_store.finalize_key(scoped_key, status=status, payload=payload, deadline=deadline)
-            except ReceiptStoreUnavailable:
-                pass
-            return
+                self._state_store.finalize_key(
+                    scoped_key,
+                    status=status,
+                    payload=payload,
+                    deadline=effective_deadline,
+                )
+            except ReceiptStoreUnavailable as exc:
+                return str(exc)
+            return None
         with self._lock:
             now = time.time()
             self._receipts[scoped_key] = {"ts": now, "status": status, **payload}
             self._prune_memory_receipts_locked(now)
+        return None
 
     def _resolve_target_pane_id(
         self,
@@ -292,6 +303,7 @@ class TerminalControlRuntime:
         *,
         pane_id: Any,
         worktree_id: Any,
+        deadline: float | None = None,
     ) -> tuple[int, str | None]:
         has_pane = pane_id is not None
         has_wt = worktree_id is not None
@@ -300,7 +312,16 @@ class TerminalControlRuntime:
         if has_pane:
             return _require_nonneg_int(pane_id, "pane_id"), None
         wt = _validate_single_line_str(worktree_id, "worktree_id", max_len=128)
-        matches = [pane for pane in backend.list_panes() if pane.worktree_id == wt]
+        list_timeout: float | None = None
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem < 0.1:
+                raise TerminalControlError(
+                    "operation budget exhausted before target pane lookup",
+                    code="timeout",
+                )
+            list_timeout = rem
+        matches = [pane for pane in backend.list_panes(timeout_s=list_timeout) if pane.worktree_id == wt]
         if not matches:
             raise TerminalControlError(
                 f"no terminal pane found for worktree_id {wt!r}",
@@ -481,7 +502,8 @@ class TerminalControlRuntime:
                     inflight.result = gate_err
                 return gate_err
 
-            spawn_rem = deadline - time.monotonic()
+            reserve = _FINALIZE_RESERVE_S if claimed_key else 0.0
+            spawn_rem = deadline - time.monotonic() - reserve
             if spawn_rem < 0.1:
                 if claimed_key and scoped_key is not None:
                     self._release_unattempted_key(scoped_key, deadline=deadline)
@@ -510,7 +532,7 @@ class TerminalControlRuntime:
                 **({"operation_key": operation_key, "replayed": False} if operation_key is not None else {}),
             }
             if claimed_key and scoped_key is not None:
-                self._finalize_key(
+                persist_err = self._finalize_key(
                     scoped_key,
                     status="resolved",
                     payload={
@@ -523,6 +545,21 @@ class TerminalControlRuntime:
                     deadline=deadline,
                 )
                 claimed_key = False
+                if persist_err is not None:
+                    err_env = error_envelope(
+                        "receipt-persistence-failed",
+                        f"pane {opened.get('pane_id')} was opened, but persisting open receipt failed: {persist_err}",
+                    )
+                    err_env["pane_id"] = opened.get("pane_id")
+                    err_env["tab_id"] = opened.get("tab_id")
+                    err_env["window_id"] = opened.get("window_id")
+                    if worktree_id is not None:
+                        err_env["worktree_id"] = worktree_id
+                    if operation_key is not None:
+                        err_env["operation_key"] = operation_key
+                    if inflight is not None:
+                        inflight.result = err_env
+                    return err_env
             if inflight is not None:
                 inflight.result = result
                 inflight.ok = True
@@ -569,9 +606,14 @@ class TerminalControlRuntime:
             _validate_single_line_str(payload["operation_key"], "operation_key", max_len=128)
             if payload.get("operation_key") is not None else None
         )
+        timeout_s = (
+            _validate_timeout_s(payload["timeout_s"])
+            if payload.get("timeout_s") is not None else None
+        )
         request_fingerprint: dict[str, Any] = {"pane_id": req_pane_id, "worktree_id": req_wt}
         scoped_key = f"close:{operation_key}" if operation_key is not None else None
-        deadline = time.monotonic() + DEFAULT_COMMAND_TIMEOUT_S
+        total_budget = timeout_s if timeout_s is not None else DEFAULT_COMMAND_TIMEOUT_S
+        deadline = time.monotonic() + total_budget
 
         inflight: _InflightOp | None = None
         claimed_key = False
@@ -642,9 +684,19 @@ class TerminalControlRuntime:
                     return unk_err
                 claimed_key = True
 
+            inc_before = backend.incarnation()
             resolved_pane_id, resolved_wt = self._resolve_target_pane_id(
-                backend, pane_id=req_pane_id, worktree_id=req_wt,
+                backend, pane_id=req_pane_id, worktree_id=req_wt, deadline=deadline,
             )
+            inc_after = backend.incarnation()
+            if inc_before is not None and inc_after != inc_before:
+                if claimed_key and scoped_key is not None:
+                    self._release_unattempted_key(scoped_key, deadline=deadline)
+                    claimed_key = False
+                raise TerminalControlError(
+                    "terminal mux changed during close target lookup; inspect terminal.list and retry",
+                    code="unavailable",
+                )
             _, recheck_err = self._check_admitted()
             if recheck_err is not None:
                 if claimed_key and scoped_key is not None:
@@ -654,8 +706,19 @@ class TerminalControlRuntime:
                     inflight.result = recheck_err
                 return recheck_err
 
+            reserve = _FINALIZE_RESERVE_S if claimed_key else 0.0
+            close_rem = deadline - time.monotonic() - reserve
+            if close_rem < 0.1:
+                if claimed_key and scoped_key is not None:
+                    self._release_unattempted_key(scoped_key, deadline=deadline)
+                    claimed_key = False
+                raise TerminalControlError(
+                    "close operation budget exhausted before closing pane",
+                    code="timeout",
+                )
+
             attempted_close = True
-            backend.close_pane(resolved_pane_id)
+            backend.close_pane(resolved_pane_id, timeout_s=close_rem)
             result: dict[str, Any] = {
                 "ok": True,
                 "contract_version": CONTRACT_VERSION,
@@ -665,7 +728,7 @@ class TerminalControlRuntime:
                 **({"operation_key": operation_key, "replayed": False} if operation_key is not None else {}),
             }
             if claimed_key and scoped_key is not None:
-                self._finalize_key(
+                persist_err = self._finalize_key(
                     scoped_key,
                     status="resolved",
                     payload={
@@ -678,6 +741,19 @@ class TerminalControlRuntime:
                     deadline=deadline,
                 )
                 claimed_key = False
+                if persist_err is not None:
+                    err_env = error_envelope(
+                        "receipt-persistence-failed",
+                        f"pane {resolved_pane_id} was closed, but persisting close receipt failed: {persist_err}",
+                    )
+                    err_env["pane_id"] = resolved_pane_id
+                    if resolved_wt is not None:
+                        err_env["worktree_id"] = resolved_wt
+                    if operation_key is not None:
+                        err_env["operation_key"] = operation_key
+                    if inflight is not None:
+                        inflight.result = err_env
+                    return err_env
             if inflight is not None:
                 inflight.result = result
                 inflight.ok = True
@@ -902,7 +978,7 @@ def call_terminal_control(
         )
 
     wire_payload: dict[str, Any] = {"contract_version": CONTRACT_VERSION, **payload}
-    if wire_payload.get("op") == "open" and "timeout_s" not in wire_payload:
+    if wire_payload.get("op") in {"open", "close"} and "timeout_s" not in wire_payload:
         remaining = max(0.2, deadline - time.monotonic())
         budget = min(60.0, max(0.2, min(remaining * 0.85, remaining - 0.2)))
         wire_payload["timeout_s"] = round(budget, 3)

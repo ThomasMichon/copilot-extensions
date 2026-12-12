@@ -102,7 +102,7 @@ class _FakeTerminalBackend:
     def focus_pane(self, pane_id: int) -> None:
         self.focused.append(pane_id)
 
-    def close_pane(self, pane_id: int) -> None:
+    def close_pane(self, pane_id: int, *, timeout_s: float | None = None) -> None:
         self.closed.append(pane_id)
         self.panes = [p for p in self.panes if p.pane_id != pane_id]
 
@@ -846,8 +846,8 @@ def test_review_round3_keyed_close_knowledge_sibling_and_incarnation_parity(
 
     # Timed-out close persists outcome-unknown so retry never kills a replacement pane
     class _TimeoutCloseBackend(_FakeTerminalBackend):
-        def close_pane(self, pane_id: int) -> None:
-            super().close_pane(pane_id)
+        def close_pane(self, pane_id: int, *, timeout_s: float | None = None) -> None:
+            super().close_pane(pane_id, timeout_s=timeout_s)
             raise terminal_control.TerminalControlError("close timed out", code="timeout")
 
     to_backend = _TimeoutCloseBackend()
