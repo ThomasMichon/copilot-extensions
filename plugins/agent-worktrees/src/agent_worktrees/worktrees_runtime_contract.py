@@ -528,3 +528,111 @@ def native_write_project(
                 except Exception:
                     pass
     return None
+
+
+def native_write_target(
+    payload: _Document,
+    project: str | None,
+    worktree_path_for: Callable[[str, str], str | None],
+) -> tuple[str | None, str | None]:
+    """Return ``(target_path, target_worktree_id)`` for a scoped native tracking write."""
+    if not project or not isinstance(payload, dict):
+        return None, None
+    args = payload.get("args")
+    if not isinstance(args, dict):
+        return None, None
+    target_wid = args.get("worktree_id")
+    wid = target_wid if isinstance(target_wid, str) and target_wid else None
+    for key in ("worktree_path", "path"):
+        raw = args.get(key)
+        if isinstance(raw, str) and raw:
+            return raw, wid
+    yaml_path = args.get("yaml_path")
+    if isinstance(yaml_path, str) and yaml_path:
+        if wid is None and yaml_path.endswith(".yaml"):
+            stem = Path(yaml_path).stem
+            if stem and "/" not in stem and "\\" not in stem:
+                wid = stem
+        return yaml_path, wid
+    if wid is not None:
+        return worktree_path_for(project, wid), wid
+    return None, None
+
+
+def resolve_native_compute_parents(
+    payload: _Document, project: str | None, incremental: Any,
+) -> dict[str, tuple[str, ...]] | None:
+    """Resolve claiming parent worktree paths for a scoped native tracking write."""
+    if project is None:
+        return None
+    t_path, t_wid = native_write_target(payload, project, incremental.worktree_path_for)
+    if not (t_path or t_wid):
+        return None
+    from . import worktrees_sweep_tiers
+
+    return worktrees_sweep_tiers.claiming_parent_paths_for_target(
+        incremental, project, t_path, target_worktree_id=t_wid,
+    )
+
+
+def enter_native_compute_epochs(
+    project: str,
+    affected: Iterable[str],
+    parent_targets: dict[str, tuple[str, ...]] | None,
+    project_epochs: dict[str, int],
+    project_untargeted_epochs: dict[str, int],
+    project_writers: dict[str, int],
+) -> list[tuple[str, bool]]:
+    """Bump per-project epochs/writers for a native write, avoiding spurious parent full-sweeps."""
+    touched: list[tuple[str, bool]] = []
+    for name in affected:
+        if name != project and parent_targets is not None and name in parent_targets:
+            if not parent_targets[name]:
+                continue
+            project_epochs[name] = project_epochs.get(name, 0) + 1
+            project_writers[name] = project_writers.get(name, 0) + 1
+            touched.append((name, False))
+            continue
+        next_ep = project_epochs.get(name, 0) + 1
+        project_epochs[name] = next_ep
+        untargeted = name != project
+        if untargeted:
+            project_untargeted_epochs[name] = next_ep
+        project_writers[name] = project_writers.get(name, 0) + 1
+        touched.append((name, untargeted))
+    return touched
+
+
+def exit_native_compute_epochs(
+    project: str,
+    touched: Iterable[tuple[str, bool]],
+    parent_targets: dict[str, tuple[str, ...]] | None,
+    project_epochs: dict[str, int],
+    project_untargeted_epochs: dict[str, int],
+    project_writers: dict[str, int],
+    *,
+    succeeded: bool,
+    changed_all: bool,
+    changed_paths: set[str],
+    changed_projects: set[str],
+    targeted_projects: set[str],
+    path_limit: int,
+) -> None:
+    """Release per-project writers and queue targeted claiming-parent paths on success."""
+    for name, untargeted in touched:
+        next_ep = project_epochs.get(name, 0) + 1
+        project_epochs[name] = next_ep
+        if untargeted:
+            project_untargeted_epochs[name] = next_ep
+        remaining = project_writers.get(name, 1) - 1
+        if remaining <= 0:
+            project_writers.pop(name, None)
+        else:
+            project_writers[name] = remaining
+        if succeeded and not untargeted and name != project and parent_targets:
+            for parent_wt in parent_targets.get(name, ()):
+                if not changed_all and (parent_wt in changed_paths or len(changed_paths) < path_limit):
+                    changed_paths.add(parent_wt)
+                    targeted_projects.add(name)
+                else:
+                    changed_projects.add(name)

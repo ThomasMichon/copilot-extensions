@@ -353,12 +353,21 @@ def _close_in_project_claims(
     seeds: set[str],
     records_by_id: Mapping[str, tracking.WorktreeRecord],
     snapshot: ProjectPublishSnapshot,
+    *,
+    extra_walk_roots: Iterable[str] = (),
 ) -> set[str]:
-    """Transitively add every in-project worktree claimed by ``seeds``."""
+    """Transitively add active in-project worktrees claimed by ``seeds``.
+
+    Walks unsettled claims *through* passive (``archived`` / ``finalized``)
+    intermediates so active grandchildren are never missed, while excluding
+    passive claim targets themselves unless they were direct live seeds.
+    """
     from . import worktrees_incremental
 
-    closed = set(seeds) & records_by_id.keys()
-    queue = list(closed)
+    direct = set(seeds) & records_by_id.keys()
+    walk_roots = direct | (set(extra_walk_roots) & records_by_id.keys())
+    visited = set(walk_roots)
+    queue = list(walk_roots)
     while queue:
         wid = queue.pop()
         rec = records_by_id.get(wid)
@@ -368,10 +377,12 @@ def _close_in_project_claims(
         )
         prev_targets = snapshot.in_project_claim_targets.get(wid, frozenset())
         for target_wid in targets | prev_targets:
-            if target_wid in records_by_id and target_wid not in closed:
-                closed.add(target_wid)
+            if target_wid in records_by_id and target_wid not in visited:
+                visited.add(target_wid)
                 queue.append(target_wid)
-    return closed
+    return direct | {
+        wid for wid in visited if records_by_id[wid].status not in _PASSIVE_STATUSES
+    }
 
 
 def active_tier_seed_ids(
@@ -397,13 +408,12 @@ def active_tier_seed_ids(
     seeds.update(snapshot.bridge_live_wts)
     seeds.update(snapshot.bare_orphan_wts)
     seeds.update(unobserved_mux_ids)
-    seeds.update(external_claimed_ids)
     for wid, rec in records_by_id.items():
         mux = mux_map.get(wid)
         if mux is not None and mux.exists:
             seeds.add(wid)
             continue
-        if getattr(rec, "pending_handoffs", None):
+        if rec.status not in _PASSIVE_STATUSES and getattr(rec, "pending_handoffs", None):
             seeds.add(wid)
             continue
         # Preserve the documented <=60s dirtiness bound for recently active (<15m) checkouts.
@@ -411,7 +421,9 @@ def active_tier_seed_ids(
             seeds.add(wid)
     if include_process_scan:
         seeds.update(discover_live_process_worktree_ids(records_by_id, snapshot=snapshot))
-    return _close_in_project_claims(project, seeds, records_by_id, snapshot)
+    return _close_in_project_claims(
+        project, seeds, records_by_id, snapshot, extra_walk_roots=external_claimed_ids,
+    )
 
 
 def _is_potentially_active_record(
@@ -642,6 +654,8 @@ def claiming_parent_paths_for_target(
     incremental: IncrementalPublicationState,
     target_project: str | None,
     target_path: str | None,
+    *,
+    target_worktree_id: str | None = None,
 ) -> dict[str, tuple[str, ...]]:
     """Map each provably-covered published ancestor project to its exact claiming worktree paths.
 
@@ -652,9 +666,9 @@ def claiming_parent_paths_for_target(
     project, or whose claiming ancestor lacks a recorded workspace path, is
     omitted so callers fall back safely to untargeted project invalidation.
     """
-    if not target_project or not target_path:
+    if not target_project or (not target_path and not target_worktree_id):
         return {}
-    from . import worktrees_producer
+    from . import config as cfg, worktrees_producer
 
     with incremental._lock:
         snapshots = dict(incremental._snapshots)
@@ -662,25 +676,43 @@ def claiming_parent_paths_for_target(
     if target_snap is None:
         return {}
 
-    norm_target = _norm_path(target_path)
-    target_wid: str | None = None
-    best_len = -1
+    target_wid: str | None = (
+        target_worktree_id if isinstance(target_worktree_id, str) and target_worktree_id else None
+    )
+    norm_target = _norm_path(target_path) if target_path else ""
     sep = os.sep
-    for wid, head in target_snap.record_heads.items():
-        ws = head.get("workspace")
-        if isinstance(ws, str) and ws:
-            ws_norm = _norm_path(ws)
-            if (norm_target == ws_norm or norm_target.startswith(ws_norm + sep)) and len(ws_norm) > best_len:
-                best_len = len(ws_norm)
-                target_wid = wid
+    known_workspaces: list[str] = []
+    if target_wid is None:
+        best_len = -1
+        for wid, head in target_snap.record_heads.items():
+            ws = head.get("workspace")
+            if isinstance(ws, str) and ws:
+                ws_norm = _norm_path(ws)
+                known_workspaces.append(ws_norm)
+                if (norm_target == ws_norm or norm_target.startswith(ws_norm + sep)) and len(ws_norm) > best_len:
+                    best_len = len(ws_norm)
+                    target_wid = wid
     if target_wid is None:
         for wid, rec in target_snap.records.items():
             yp = rec.yaml_path
             if yp is not None and _norm_path(yp) == norm_target:
                 target_wid = wid
                 break
-    if target_wid is None:
-        return {}
+    if target_wid is None and target_path:
+        try:
+            tracking_norm = _norm_path(cfg.tracking_dir(target_project))
+        except Exception:
+            tracking_norm = ""
+        if tracking_norm and norm_target == tracking_norm:
+            return {}
+        if tracking_norm and norm_target.startswith(tracking_norm + sep) and norm_target.endswith(".yaml"):
+            stem = Path(target_path).stem
+            if stem and "/" not in stem and "\\" not in stem:
+                target_wid = stem
+        elif any(ws.startswith(norm_target + sep) for ws in known_workspaces):
+            return {}
+        elif tracking_norm and tracking_norm.startswith(norm_target + sep):
+            return {}
 
     # Build transitive reverse claim adjacency across all cached project snapshots.
     reverse_edges: dict[tuple[str, str], set[tuple[str, str]]] = {}
@@ -698,9 +730,20 @@ def claiming_parent_paths_for_target(
                 if rec_tgt is not None:
                     reverse_edges.setdefault(rec_tgt, set()).add((proj, wid))
 
+    if target_wid is not None:
+        seed_nodes = [(target_project, target_wid)]
+    else:
+        # Newly created worktree path not yet in target_snap: every possible existing
+        # claiming parent must reference a target_project ID absent from target_snap.
+        seed_nodes = [
+            node for node in reverse_edges
+            if node[0] == target_project and node[1] not in target_snap.records
+        ]
+    seed_wids = {wid for _proj, wid in seed_nodes}
+
     ancestors_by_proj: dict[str, set[str]] = {}
-    queue: list[tuple[tuple[str, str], bool]] = [((target_project, target_wid), False)]
-    visited: set[tuple[tuple[str, str], bool]] = {((target_project, target_wid), False)}
+    queue: list[tuple[tuple[str, str], bool]] = [(node, False) for node in seed_nodes]
+    visited: set[tuple[tuple[str, str], bool]] = set(queue)
     while queue:
         node, crossed = queue.pop()
         for parent_node in reverse_edges.get(node, ()):
@@ -712,7 +755,7 @@ def claiming_parent_paths_for_target(
             queue.append(state)
             if parent_node[0] != target_project:
                 ancestors_by_proj.setdefault(parent_node[0], set()).add(parent_node[1])
-            elif next_crossed and parent_node[1] != target_wid:
+            elif next_crossed and parent_node[1] not in seed_wids:
                 # Return-to-project ancestor across another project (A/parent -> B/mid -> A/child).
                 ancestors_by_proj.setdefault(target_project, set()).add(parent_node[1])
 

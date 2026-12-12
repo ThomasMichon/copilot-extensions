@@ -1,0 +1,9 @@
+{
+  "comment": "Exclude passive records from Tier-1 active sweeps and HOT memo tiers, and keep cross-project native_compute writes incremental",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
