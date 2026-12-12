@@ -1,0 +1,9 @@
+{
+  "comment": "Add covering partial index for standing source namespace lookups and use literal kind='standing-charter' in queue_standing_sources queries",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
