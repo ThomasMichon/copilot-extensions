@@ -606,6 +606,35 @@ def test_pane_mutations_fail_closed_if_lookup_mux_disappears(
     assert replay_after_unpinned["ok"] is False
     assert replay_after_unpinned["error"]["code"] == "stale-receipt"
 
+    # With multiple sockets and no WEZTERM_UNIX_SOCKET, worktree_id mutations fail closed (unbound lookup_inc=None)
+    mux_a.write_text("", encoding="utf-8")
+    monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
+    multi_mutated: list[list[str]] = []
+
+    def multi_lookup_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "list" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                json.dumps([{"pane_id": 42, "tab_id": 1, "window_id": 0, "title": "sh", "tab_title": "[WIN] calm-otter-1a2b"}]),
+                "",
+            )
+        multi_mutated.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    rt_multi = terminal_control.TerminalControlRuntime(
+        backend=terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=multi_lookup_runner),
+    )
+    rt_multi.activate()
+    for req in (
+        {"contract_version": 1, "op": "close", "worktree_id": "calm-otter-1a2b"},
+        {"contract_version": 1, "op": "focus", "worktree_id": "calm-otter-1a2b"},
+        {"contract_version": 1, "op": "set_title", "worktree_id": "calm-otter-1a2b", "title": "new"},
+    ):
+        res_multi = rt_multi.handle(req)
+        assert res_multi["ok"] is False
+        assert res_multi["error"]["code"] == "unavailable"
+    assert multi_mutated == []
+
     # Resident backend strips inherited WEZTERM_PANE while --direct (strip_pane_hint=False) preserves it
     import os as _os_env
 
@@ -622,7 +651,7 @@ def test_pane_mutations_fail_closed_if_lookup_mux_disappears(
     b_dir = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=pane_env_runner, strip_pane_hint=False)
     b_dir.open_pane(argv=["echo"])
     assert _os_env.environ.get("WEZTERM_PANE") == "99"
-    assert seen_pane_envs == [None, None, "99", "99"]
+    assert seen_pane_envs == [None, "99"]
 
 
 

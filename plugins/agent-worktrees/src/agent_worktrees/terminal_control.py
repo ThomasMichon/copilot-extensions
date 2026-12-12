@@ -332,6 +332,11 @@ class TerminalControlRuntime:
                 )
             list_timeout = rem
         panes, lookup_inc = self._list_panes_snapshot(backend, timeout_s=list_timeout)
+        if not lookup_inc:
+            raise TerminalControlError(
+                "terminal mux identity is ambiguous or unobservable; cannot safely mutate by worktree_id without an explicit mux socket",
+                code="unavailable",
+            )
         matches = [pane for pane in panes if pane.worktree_id == wt]
         if not matches:
             raise TerminalControlError(
