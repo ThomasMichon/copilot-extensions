@@ -261,7 +261,7 @@ def test_companion_retirement_retry_preserves_first_observed_crash_time() -> Non
 def test_managed_companion_crash_loop_escalates_and_resets_after_healthy_uptime(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from test_managed_companion import Harness
+    from tests.test_managed_companion import Harness
 
     clock = _Clock(0.0)
     h: Any = Harness(tmp_path, monkeypatch)  # type: ignore[no-untyped-call]
