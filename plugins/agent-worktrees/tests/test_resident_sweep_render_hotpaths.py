@@ -387,6 +387,24 @@ def test_current_branch_file_probe_skips_git_spawn_and_handles_edge_cases(
         assert git_ops._get_current_branch_safe(sym_repo) == "feature/sym"
         assert len(spawns) == 1
 
+        # Symlinked branch target shadowed by a stale packed ref must defer to git,
+        # never fall through to the packed entry and return the alias name.
+        sym_target_repo = tmp_path / "sym-branch-target"
+        s_oid = _git_init_commit(sym_target_repo, branch="main")
+        (sym_target_repo / ".git" / "packed-refs").write_text(
+            f"{s_oid} refs/heads/alias\n", encoding="utf-8",
+        )
+        alias_ref = sym_target_repo / ".git" / "refs" / "heads" / "alias"
+        _os.symlink("refs/heads/main", alias_ref)
+        (sym_target_repo / ".git" / "HEAD").write_text(
+            "ref: refs/heads/alias\n", encoding="utf-8",
+        )
+        memo.clear()
+        assert memo.read_current_branch(sym_target_repo) == (False, None)
+        spawns.clear()
+        assert git_ops._get_current_branch_safe(sym_target_repo) == "main"
+        assert len(spawns) == 1
+
 
 def test_resolve_remote_default_branch_local_avoids_git_spawn_and_preserves_allow_remote(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -426,9 +444,27 @@ def test_resolve_remote_default_branch_local_avoids_git_spawn_and_preserves_allo
     ) == "master"
     assert spawns == []
 
-    assert memo.resolve_remote_default_branch_local(
-        repo, "origin", config_default=None, check_candidates=False,
-    ) == (False, None)
+    # Exercise wrapper end-to-end with allow_remote=True, origin/HEAD absent,
+    # a local conventional candidate (origin/master), and remote default "trunk".
+    remote_bare = tmp_path / "remote-trunk.git"
+    orig_run(["git", "init", "--bare", "-b", "trunk", str(remote_bare)], check=True, capture_output=True)
+    seed = tmp_path / "seed-trunk"
+    _git_init_commit(seed, branch="trunk")
+    orig_run(["git", "remote", "add", "origin", str(remote_bare)], cwd=str(seed), check=True, capture_output=True)
+    orig_run(["git", "push", "origin", "trunk"], cwd=str(seed), check=True, capture_output=True)
+    orig_run(["git", "branch", "master"], cwd=str(seed), check=True, capture_output=True)
+    orig_run(["git", "push", "origin", "master"], cwd=str(seed), check=True, capture_output=True)
+    clone = tmp_path / "clone-trunk"
+    orig_run(["git", "clone", str(remote_bare), str(clone)], check=True, capture_output=True)
+    orig_run(["git", "symbolic-ref", "--delete", "refs/remotes/origin/HEAD"], cwd=str(clone), check=True, capture_output=True)
+    memo.clear()
+    spawns.clear()
+    assert status_bar_cli._resolve_remote_default_branch(
+        str(clone), "origin", config_default=None, allow_remote=True,
+    ) == "trunk"
+    assert any(
+        isinstance(cmd, (list, tuple)) and "ls-remote" in cmd for cmd in spawns
+    ), spawns
 
     # Chained symbolic ref (origin/HEAD -> origin/alias -> origin/main) must defer to git.
     (remotes_dir / "main").write_text(f"{oid}\n", encoding="utf-8")

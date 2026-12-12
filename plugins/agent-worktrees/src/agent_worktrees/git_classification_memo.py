@@ -952,11 +952,22 @@ def _resolve(
             continue
         loose = common / refname
         try:
-            value = None if loose.is_dir() else loose.read_text(encoding="utf-8").strip(_WS)
+            lst = os.lstat(loose)
         except (FileNotFoundError, NotADirectoryError):
-            value = None
-        except (OSError, UnicodeDecodeError):
+            lst = None
+        except OSError:
             return None
+        if lst is not None:
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                return None
+            try:
+                value: str | None = loose.read_text(encoding="utf-8").strip(_WS)
+            except (FileNotFoundError, NotADirectoryError):
+                value = None
+            except (OSError, UnicodeDecodeError):
+                return None
+        else:
+            value = None
         if value is None:
             value = packed.get(refname)
         if value is None:
