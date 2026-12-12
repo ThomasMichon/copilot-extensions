@@ -1020,20 +1020,85 @@ def test_cross_project_native_compute_and_new_child_allocation_stay_incremental_
     assert rt.last_publish_was_incremental("parent") is True
     assert set(calls["classified"]) == {"p-owner"}
 
-    # 3. Newly allocated child with established identity (worktree_id or tracking yaml_path) stays targeted.
-    new_child_path = str(c_root / "c-brand-new")
-    new_child_yaml = str(c_track / "c-brand-new.yaml")
-    p_ep = rt.publication_epoch("parent")
-    p_untargeted_before = rt._project_untargeted_epochs.get("parent", 0)
-    rt.native_compute(
-        "tracking_write",
-        {"verb": "worktree_allocation", "args": {"project": "child", "worktree_id": "c-brand-new", "worktree_path": new_child_path}},
-    )
-    rt.note_changed(new_child_yaml)
-    assert rt._project_untargeted_epochs.get("parent", 0) == p_untargeted_before
-    queued = rt.take_changed_projects(resolver)
-    assert "parent" not in queued
-    assert rt.publication_epoch("parent") == p_ep
+    # 3. Real end-to-end save_record() -> save_notifications -> resident_push -> note_changed()
+    #    for a newly allocated child absent from the child snapshot carries child identity and
+    #    never forces an untargeted full sweep of parent (and reuses native_compute's lookup).
+    from agent_worktrees import resident_push, worktrees_sweep_tiers
+    import threading
+
+    build_calls = 0
+    lookup_calls = 0
+    orig_build = worktrees_sweep_tiers._build_reverse_claim_index
+    orig_lookup = worktrees_sweep_tiers.claiming_parent_paths_for_target
+
+    def spy_build(snaps: Any) -> Any:
+        nonlocal build_calls
+        build_calls += 1
+        return orig_build(snaps)
+
+    def spy_lookup(*a: Any, **kw: Any) -> Any:
+        nonlocal lookup_calls
+        lookup_calls += 1
+        return orig_lookup(*a, **kw)
+
+    monkeypatch.setattr(worktrees_sweep_tiers, "_build_reverse_claim_index", spy_build)
+    monkeypatch.setattr(worktrees_sweep_tiers, "claiming_parent_paths_for_target", spy_lookup)
+    rt.incremental._reverse_claim_cache = None
+
+    new_child_path = c_root / "c-brand-new"
+    new_child_path.mkdir(parents=True, exist_ok=True)
+    (new_child_path / ".git").write_text("gitdir: /tmp/fake\n", encoding="utf-8")
+    new_child_yaml = c_track / "c-brand-new.yaml"
+
+    def alloc_save(_kind: str, _payload: dict[str, Any]) -> dict[str, Any]:
+        rec = tracking.WorktreeRecord(
+            worktree_id="c-brand-new",
+            branch="worktree/c-brand-new",
+            worktree_path=str(new_child_path),
+            repo="child",
+            machine="test-host",
+            platform="linux",
+            status="active",
+            started_at="2026-12-10T00:00:00+00:00",
+            last_resumed_at="",
+            resume_count=0,
+            completed_at=None,
+            title="New Child",
+            creation_nonce="nonce-c-brand-new",
+        )
+        tracking.save_record(rec, new_child_yaml)
+        return {"ok": True}
+
+    resident_push.bind(threading.Event(), None, changed=rt.note_changed)
+    try:
+        monkeypatch.setattr(rt.native_observations, "compute", alloc_save)
+        p_ep = rt.publication_epoch("parent")
+        p_untargeted_before = rt._project_untargeted_epochs.get("parent", 0)
+        # Note: mirrors real create_destination._origin_operation (passes yaml_path, not worktree_path).
+        rt.native_compute(
+            "tracking_write",
+            {"verb": "worktree_allocation", "args": {"yaml_path": str(new_child_yaml)}},
+        )
+        assert rt._project_untargeted_epochs.get("parent", 0) == p_untargeted_before
+        queued = rt.take_changed_projects(resolver)
+        assert "child" in queued
+        assert "parent" not in queued
+        assert rt.publication_epoch("parent") == p_ep
+        # native_compute built the reverse-claim cache once and save_record->note_changed reused
+        # native_compute's resolved parent_targets without even a second claiming_parent_paths_for_target call.
+        assert build_calls == 1
+        assert lookup_calls == 1
+
+        # A subsequent standalone save_record() notification on c-brand-new (outside native_compute)
+        # still carries worktree_id through save_notifications -> resident_push -> note_changed and
+        # reuses the cached reverse graph (zero additional builds).
+        tracking.save_record(tracking.load_record(new_child_yaml), new_child_yaml)
+        assert rt._project_untargeted_epochs.get("parent", 0) == p_untargeted_before
+        assert "parent" not in rt.take_changed_projects(resolver)
+        assert build_calls == 1
+        assert lookup_calls == 2
+    finally:
+        resident_push.reset()
 
     # 4. Unrecognized/relocated/symlink-aliased path with unknown child ID preserves safe parent invalidation.
     relocated_path = str(c_root / "relocated-c-claimed")
@@ -1042,35 +1107,12 @@ def test_cross_project_native_compute_and_new_child_allocation_stay_incremental_
     assert rt.publication_epoch("parent") != p_ep
     assert rt._project_untargeted_epochs.get("parent", 0) > p_untargeted_before
     assert "parent" in rt.take_changed_projects(resolver)
-
-    # 5. Repeated lookups over unchanged snapshots reuse the cached reverse-claim graph (built once)
-    #    and invalidate automatically when a snapshot is replaced.
-    from agent_worktrees import worktrees_sweep_tiers
-
-    build_calls = 0
-    orig_build = worktrees_sweep_tiers._build_reverse_claim_index
-
-    def spy_build(snaps: Any) -> Any:
-        nonlocal build_calls
-        build_calls += 1
-        return orig_build(snaps)
-
-    monkeypatch.setattr(worktrees_sweep_tiers, "_build_reverse_claim_index", spy_build)
-    # Clear any prior cache entry so the first lookup builds once.
-    if hasattr(rt.incremental, "_reverse_claim_cache"):
-        delattr(rt.incremental, "_reverse_claim_cache")
-    first = worktrees_sweep_tiers.claiming_parent_paths_for_target(
-        rt.incremental, "child", c_claimed.worktree_path, target_worktree_id="c-claimed",
-    )
-    second = worktrees_sweep_tiers.claiming_parent_paths_for_target(
-        rt.incremental, "child", c_claimed.worktree_path,
-    )
-    assert first == second == {"parent": (str(p_root / "p-owner"),)}
     assert build_calls == 1
 
-    # Replacing a snapshot invalidates the cache and triggers exactly one rebuild.
+    # 5. Replacing a snapshot eagerly clears _reverse_claim_cache and triggers one rebuild on next lookup.
     rt._test_active_proj[0] = "child"  # type: ignore[attr-defined]
     producer.publish_active_project(rt, allow_incremental=False)
+    assert rt.incremental._reverse_claim_cache is None
     third = worktrees_sweep_tiers.claiming_parent_paths_for_target(
         rt.incremental, "child", c_claimed.worktree_path,
     )

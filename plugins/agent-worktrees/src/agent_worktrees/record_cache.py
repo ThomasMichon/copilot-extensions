@@ -195,6 +195,9 @@ def store(
     Legacy notifications keep their signature and thaw independent records
     after the last record/pair notification hold is released.
     """
+    from .worktrees_runtime_contract import note_saved_worktree_identity
+
+    note_saved_worktree_identity(record.worktree_path, record.worktree_id)
     saved = _saved_content(path, content)
     snapshot = None
     size = 0

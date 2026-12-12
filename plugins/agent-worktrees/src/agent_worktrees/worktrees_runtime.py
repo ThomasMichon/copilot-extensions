@@ -39,8 +39,10 @@ from .worktrees_runtime_contract import (
     exit_native_compute_epochs,
     freshness_bound_for,
     label_passive_freshness,
+    native_write_parents_scope,
     native_write_project,
     resolve_native_compute_parents,
+    resolve_note_changed_parents,
     owner_generation,
     request_selection,
     set_claim_dependencies,
@@ -382,7 +384,8 @@ class WorktreesRuntime:
                 self._publication_epoch += 1; self._publication_writers += 1
         succeeded = False
         try:
-            result = self.native_observations.compute(kind, payload)
+            with native_write_parents_scope(project, payload, self.incremental, parent_targets):
+                result = self.native_observations.compute(kind, payload)
             succeeded = True
             return result
         finally:
@@ -885,11 +888,7 @@ class WorktreesRuntime:
         """
         key = None if path is None else str(path)
         resolved_project = self._resolve_project(key)
-        from . import worktrees_sweep_tiers
-
-        parent_targets = worktrees_sweep_tiers.claiming_parent_paths_for_target(
-            self.incremental, resolved_project, key,
-        ) if key is not None and resolved_project is not None else {}
+        parent_targets = resolve_note_changed_parents(self.incremental, resolved_project, key)
         with self._lock:
             if not self._admitting:
                 return

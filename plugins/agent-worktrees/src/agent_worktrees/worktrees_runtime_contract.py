@@ -6,8 +6,9 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterable
-from contextlib import closing
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -557,6 +558,100 @@ def native_write_target(
     if wid is not None:
         return worktree_path_for(project, wid), wid
     return None, None
+
+
+_SAVED_IDENTITIES_LOCAL = threading.local()
+_SAVED_IDENTITIES_LIMIT = 64
+_NATIVE_WRITE_PARENTS: ContextVar[
+    tuple[str, frozenset[str], str | None, dict[str, tuple[str, ...]] | None] | None
+] = ContextVar("worktrees_native_write_parents", default=None)
+
+
+def _norm_target_path(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path)).rstrip("/\\")
+
+
+def note_saved_worktree_identity(path: str | None, worktree_id: str | None) -> None:
+    """Record ``path -> worktree_id`` on the saving thread for its upcoming ``note_changed`` wake."""
+    if not isinstance(path, str) or not path:
+        return
+    from . import resident_push
+
+    if resident_push._changed is None:
+        return
+    wid = worktree_id if isinstance(worktree_id, str) and worktree_id else None
+    norm = _norm_target_path(path)
+    mapping: dict[str, str | None] | None = getattr(_SAVED_IDENTITIES_LOCAL, "map", None)
+    if mapping is None:
+        mapping = {}
+        _SAVED_IDENTITIES_LOCAL.map = mapping
+    if norm in mapping:
+        if mapping[norm] != wid:
+            mapping[norm] = None
+    else:
+        if len(mapping) >= _SAVED_IDENTITIES_LIMIT:
+            mapping.clear()
+        mapping[norm] = wid
+
+
+def _pop_saved_worktree_identity(norm_key: str) -> str | None:
+    mapping: dict[str, str | None] | None = getattr(_SAVED_IDENTITIES_LOCAL, "map", None)
+    if not mapping:
+        return None
+    return mapping.pop(norm_key, None)
+
+
+@contextmanager
+def native_write_parents_scope(
+    project: str | None,
+    payload: _Document,
+    incremental: Any,
+    parent_targets: dict[str, tuple[str, ...]] | None,
+) -> Iterator[None]:
+    """Share resolved ``parent_targets`` and child identity from ``native_compute`` to ``note_changed``."""
+    if project is None or parent_targets is None:
+        yield
+        return
+    t_path, t_wid = native_write_target(payload, project, incremental.worktree_path_for)
+    known: set[str] = set()
+    args = payload.get("args") if isinstance(payload, dict) else None
+    if isinstance(args, dict):
+        for key in ("worktree_path", "path", "yaml_path"):
+            raw = args.get(key)
+            if isinstance(raw, str) and raw:
+                known.add(_norm_target_path(raw))
+    if t_path:
+        known.add(_norm_target_path(t_path))
+    if t_wid:
+        snap_ws = incremental.worktree_path_for(project, t_wid)
+        if snap_ws:
+            known.add(_norm_target_path(snap_ws))
+    token = _NATIVE_WRITE_PARENTS.set((project, frozenset(known), t_wid, parent_targets))
+    try:
+        yield
+    finally:
+        _NATIVE_WRITE_PARENTS.reset(token)
+
+
+def resolve_note_changed_parents(
+    incremental: Any,
+    resolved_project: str | None,
+    key: str | None,
+) -> dict[str, tuple[str, ...]]:
+    """Resolve claiming parents for ``note_changed``, reusing in-flight native-write scope when matched."""
+    if key is None or resolved_project is None:
+        return {}
+    norm_key = _norm_target_path(key)
+    wid = _pop_saved_worktree_identity(norm_key)
+    native = _NATIVE_WRITE_PARENTS.get()
+    if native is not None and native[0] == resolved_project and native[3] is not None:
+        if (wid is not None and native[2] is not None and wid == native[2]) or norm_key in native[1]:
+            return native[3]
+    from . import worktrees_sweep_tiers
+
+    return worktrees_sweep_tiers.claiming_parent_paths_for_target(
+        incremental, resolved_project, key, target_worktree_id=wid,
+    )
 
 
 def resolve_native_compute_parents(
