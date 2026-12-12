@@ -57,6 +57,9 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         help="the owner worktree (default: current)",
     )
     p.add_argument("--json", action="store_true", help="JSON output mode (stdout is JSON only)")
+    from . import closeout_plan_cli
+
+    closeout_plan_cli.add_parsers(sub)
 
 
 def _parse_follow_up_refs(raw: list[str] | None) -> list[tracking_claims.FollowUpRef]:

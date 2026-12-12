@@ -86,6 +86,7 @@ _WORKTREE_VERBS = {
     "worktree-allocation": "worktree-allocation",
     "worktree-allocation-receive": "worktree-allocation-receive",
     "follow-ups": "follow-ups",
+    "closeout-plan": "closeout-plan",
     "claimant-liveness": "claimant-liveness",
     "codename-lookup": "codename-lookup",
     "remove-system": "remove-system",
