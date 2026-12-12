@@ -1883,3 +1883,43 @@ test("wake() aborts an in-flight long-poll cleanly without triggering error back
   assert.equal(pollCount, 3);
   void releaseSecondPoll;
 });
+
+test("long-poll disables status during retry cooldown, honors failed-history accepted cooldown, and uses zero-wait for eligible nudge", async () => {
+  // 1. Failed bounded history read keeps sdk_accepted in deferred, yet still cools down /recovery.
+  const f = managedFixture();
+  f.capabilities.retained_inbox_long_poll = 1;
+  f.started("sdk_accepted");
+  f.session.rpc.eventLog = { read: async () => { throw new Error("transient log error"); } };
+  const inbox = f.managed("consumer-err", { longPollMs: 12_000 });
+  f.run();
+  await inbox.tick(sid);
+  const recAfterFirst = f.calls.filter((c) => c.path.includes("/recovery?")).length;
+  f.clock += 2_000;
+  await inbox.tick(sid);
+  assert.equal(f.calls.filter((c) => c.path.includes("/recovery?")).length, recAfterFirst);
+
+  // 2. Transient /poll error puts inbox in 30s retry cooldown -> isLongPolling() becomes false until retryAt.
+  let failPoll = true;
+  f.after = (_method, path) => {
+    if (failPoll && path.endsWith("/poll")) {
+      throw Object.assign(new Error("503 unavailable"), { status: 503 });
+    }
+  };
+  await inbox.tick(sid);
+  assert.equal(inbox.isLongPolling(), false);
+  f.clock += 30_000;
+  assert.equal(inbox.isLongPolling(), true);
+  failPoll = false;
+
+  // 3. When an eligible resume nudge is ready on idle, /poll uses wait_ms: 0 instead of 12_000.
+  const f2 = managedFixture();
+  f2.capabilities.retained_inbox_long_poll = 1;
+  const orig = f2.started("unknown");
+  f2.events = [f2.history(orig)];
+  const inbox2 = f2.managed("consumer-nudge", { longPollMs: 12_000 });
+  f2.idle();
+  await inbox2.tick(sid);
+  const pollCall = f2.calls.find((c) => c.path.endsWith("/poll"));
+  assert.equal(pollCall.body.wait_ms, 0);
+  assert.equal(f2.nudges(), 1);
+});

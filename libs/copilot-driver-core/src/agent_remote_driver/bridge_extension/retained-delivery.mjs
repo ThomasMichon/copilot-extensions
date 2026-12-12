@@ -515,9 +515,10 @@ export function createRetainedInbox({
   async function recover(sid) {
     const idleAtPre = idleEpisode();
     const hasNativeInputs = [...nativeInputs.values()].some((input) => input.sid === sid);
+    const deferredAcceptedOnly = [...deferred.values()].every((row) => row.stage === "sdk_accepted");
     if (
       after === 0 && !pendingReport && !sweepUnsettled && !nativeInputOverflow
-      && verified.size === 0 && deferred.size === 0 && !hasNativeInputs
+      && verified.size === 0 && deferredAcceptedOnly && !hasNativeInputs
       && now() < recoveryIdleUntil
       && (idleAtPre === null || idleAtPre === 0 || episode?.id === idleAtPre)
     ) {
@@ -598,8 +599,9 @@ export function createRetainedInbox({
     }
     if (managed) {
       const heldManaged = await recoverManaged(sid, response, attempts);
+      const deferredAcceptedOnly = [...deferred.values()].every((row) => row.stage === "sdk_accepted");
       const onlyAcceptedCooldown = !heldManaged && response.next_after === null
-        && liveIds.length === 0 && !sweepUnsettled && verified.size === 0
+        && liveIds.length === 0 && !sweepUnsettled && verified.size === 0 && deferredAcceptedOnly
         && attempts.length > 0 && attempts.every((row) => row.stage === "sdk_accepted")
         && now() < historyAt;
       if (
@@ -774,6 +776,7 @@ export function createRetainedInbox({
     const reattempt = idleAt === null || !canReattempt ? []
       : [...verified].filter(([, at]) => at === idleAt).map(([id]) => id).slice(0, 100);
     const useLongPoll = longPollSupported && longPollMs > 0 && reattempt.length === 0;
+    const waitMs = useLongPoll ? (nudgeEligible(idleAt) ? 0 : longPollMs) : null;
     let poll;
     if (useLongPoll) {
       pollWoken = false;
@@ -784,8 +787,8 @@ export function createRetainedInbox({
         : (localAbort?.signal ?? longPollSignal);
       try {
         poll = await currentRequest(sid, "poll", {
-          ...owner, binding: negotiation.binding, limit: 1, wait_ms: longPollMs,
-        }, { timeoutMs: longPollMs + 5_000, signal: combinedSignal });
+          ...owner, binding: negotiation.binding, limit: 1, wait_ms: waitMs,
+        }, { timeoutMs: (waitMs || 0) + 5_000, signal: combinedSignal });
       } catch (error) {
         if (pollWoken && !stopped && !longPollSignal?.aborted) return "idle";
         throw error;
@@ -1032,15 +1035,21 @@ export function createRetainedInbox({
     return "delivered";
   }
 
+  function nudgeEligible(idleAt) {
+    return Boolean(
+      reattemptSupported && context?.consumer?.message_base === 1
+      && episode && !episode.nudged && episode.swept && episode.id === idleAt && idleAt !== 0
+      && submittedEpisode !== idleAt && episode.awaiting.size > 0
+      && ![...episode.awaiting].some((id) => !episode.redundant.has(id)),
+    );
+  }
+
   // One plain resume prompt, only when this idle episode began with queued
   // originals and every one of them proved already delivered (none submitted).
   async function nudge(sid, allowSend) {
     const idleAt = idleEpisode();
     // Legacy bridges keep observation-only behavior: never start a turn there.
-    if (!reattemptSupported || context?.consumer?.message_base !== 1) return;
-    if (!episode || episode.nudged || !episode.swept || episode.id !== idleAt || idleAt === 0
-        || submittedEpisode === idleAt || episode.awaiting.size === 0
-        || [...episode.awaiting].some((id) => !episode.redundant.has(id))) return;
+    if (!nudgeEligible(idleAt)) return;
     episode.nudged = true;
     await nativeContext(sid);
     if (!sendAllowed(sid, allowSend) || mainTurn.running) return;
@@ -1071,7 +1080,9 @@ export function createRetainedInbox({
     consumerIncarnation(sid) {
       return current(sid) && context?.sid === sid ? context.consumer.incarnation : null;
     },
-    isLongPolling() { return !stopped && enrolled && !frontendStale && longPollSupported && longPollMs > 0; },
+    isLongPolling() {
+      return !stopped && enrolled && !frontendStale && longPollSupported && longPollMs > 0 && now() >= retryAt;
+    },
     wake() {
       if (pollAbort) {
         pollWoken = true;
