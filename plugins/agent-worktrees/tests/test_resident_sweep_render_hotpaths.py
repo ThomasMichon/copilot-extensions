@@ -353,6 +353,39 @@ def test_current_branch_file_probe_skips_git_spawn_and_handles_edge_cases(
     monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
     assert git_ops._get_current_branch_safe(repo) == "feature/fast"
     assert len(spawns) == 1
+    monkeypatch.delenv("GIT_DIR")
+
+    # Branch/tag name collisions (loose and packed) must defer to git ("heads/release").
+    colliding = tmp_path / "colliding"
+    c_oid = _git_init_commit(colliding, branch="release")
+    (colliding / ".git" / "refs" / "tags" / "release").write_text(f"{c_oid}\n", encoding="utf-8")
+    assert memo.read_current_branch(colliding) == (False, None)
+    spawns.clear()
+    assert git_ops._get_current_branch_safe(colliding) == "heads/release"
+    assert len(spawns) == 1
+
+    # Packed tag collision: remove loose tag and place it in packed-refs.
+    (colliding / ".git" / "refs" / "tags" / "release").unlink()
+    (colliding / ".git" / "packed-refs").write_text(f"{c_oid} refs/tags/release\n", encoding="utf-8")
+    memo.clear()
+    assert memo.read_current_branch(colliding) == (False, None)
+    spawns.clear()
+    assert git_ops._get_current_branch_safe(colliding) == "heads/release"
+    assert len(spawns) == 1
+
+    # Filesystem-symlink HEAD (core.preferSymlinkRefs) must defer to git, never report detached.
+    import os as _os
+
+    if _os.name != "nt":
+        sym_repo = tmp_path / "sym-head"
+        _git_init_commit(sym_repo, branch="feature/sym")
+        head_file = sym_repo / ".git" / "HEAD"
+        head_file.unlink()
+        _os.symlink("refs/heads/feature/sym", head_file)
+        assert memo.read_current_branch(sym_repo) == (False, None)
+        spawns.clear()
+        assert git_ops._get_current_branch_safe(sym_repo) == "feature/sym"
+        assert len(spawns) == 1
 
 
 def test_resolve_remote_default_branch_local_avoids_git_spawn_and_preserves_allow_remote(
@@ -397,6 +430,29 @@ def test_resolve_remote_default_branch_local_avoids_git_spawn_and_preserves_allo
         repo, "origin", config_default=None, check_candidates=False,
     ) == (False, None)
 
+    # Chained symbolic ref (origin/HEAD -> origin/alias -> origin/main) must defer to git.
+    (remotes_dir / "main").write_text(f"{oid}\n", encoding="utf-8")
+    (remotes_dir / "alias").write_text("ref: refs/remotes/origin/main\n", encoding="utf-8")
+    (remotes_dir / "HEAD").write_text("ref: refs/remotes/origin/alias\n", encoding="utf-8")
+    assert memo.resolve_remote_default_branch_local(
+        repo, "origin", config_default=None, check_candidates=True,
+    ) == (False, None)
+    spawns.clear()
+    assert status_bar_cli._resolve_remote_default_branch(
+        str(repo), "origin", config_default=None, allow_remote=False,
+    ) == "main"
+    assert len(spawns) >= 1
+
+    # Filesystem-symlink origin/HEAD must also defer to git.
+    import os as _os
+
+    if _os.name != "nt":
+        (remotes_dir / "HEAD").unlink()
+        _os.symlink("main", remotes_dir / "HEAD")
+        assert memo.resolve_remote_default_branch_local(
+            repo, "origin", config_default=None, check_candidates=True,
+        ) == (False, None)
+
 
 def test_find_record_for_path_zero_copy_and_persist_title_does_not_mutate_cached(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -438,4 +494,16 @@ def test_find_record_for_path_zero_copy_and_persist_title_does_not_mutate_cached
     assert ro1.title is None
     reloaded = tracking.load_record(yaml_path)
     assert reloaded.title == "Persisted Title"
+
+    # Replacing the YAML with a successor worktree incarnation (new creation_nonce)
+    # between observation and persistence must not overwrite the successor's title.
+    successor = _make_record("zeta-4242", wt_dir)
+    successor.creation_nonce = "successor-nonce-999"
+    successor.title = "Successor Title"
+    tracking.save_record(successor, yaml_path)
+    stale_ctx = sessions.SessionContext(
+        latest_summary={sessions._normalize_path(str(wt_dir)): "Stale Predecessor Summary"},
+    )
+    status_bar_cli._persist_segment_title(ro1, str(wt_dir), stale_ctx)
+    assert tracking.load_record(yaml_path).title == "Successor Title"
 

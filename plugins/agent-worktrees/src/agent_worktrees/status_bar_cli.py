@@ -424,9 +424,17 @@ def _persist_segment_title(
         return
     try:
         if rec.yaml_path is not None and rec.yaml_path.is_file():
+            from . import record_machine_identity
+
             writable = tracking.load_record(
                 rec.yaml_path, reporting_context=rec._reporting_context,
             )
+            if (
+                record_machine_identity.subject_fence(writable, rec.yaml_path)
+                != record_machine_identity.subject_fence(rec, rec.yaml_path)
+                or writable.creation_nonce != rec.creation_nonce
+            ):
+                return
             if getattr(writable, "title_asserted", False):
                 return
             if (writable.status or "").lower() in ("finalized", "complete", "completed"):
