@@ -19,6 +19,7 @@ from .staging import (
 )
 from .receipt import PROCESS_RECEIPT
 from ..native_arguments import VALUE_OPTIONS
+from ..windows_env import windows_spawn_env
 from ..session_host.host import ChildProcess, SessionHost
 from ..session_host.launcher import (
     _ACQUISITION_ENV, _NONCE_ENV, _require_receiving_policy, _resolve_child_exe,
@@ -402,7 +403,7 @@ async def _run_headed_once(
                 raise RuntimeError("The headed coordinator could not contain its native child")
         # headless-guard: allow: the interactive child inherits the caller's existing pane console
         native_kwargs = dict(
-            cwd=cwd, env=child_env, **({} if _interactive_console() else no_window_kwargs()),
+            cwd=cwd, env=windows_spawn_env(child_env), **({} if _interactive_console() else no_window_kwargs()),
         )
         if auth_receiver is None:
             owner.launch(argv, native_handoff=native_handoff, **native_kwargs)

@@ -4,8 +4,10 @@ agent-bridge owns the **related-repo** plugin lane: given a dispatch target's
 workspace repo, it returns the plugins the control plane declares for that
 related repo (the ``plugins:`` block of the entry in
 ``<anchor>/.agent-worktrees/related.yaml``), so a namespace resolver can fold
-them into the dispatched agent's launch. This is distinct from a CodeSpace's
-own ``codespacePlugins`` (owned by agent-codespaces).
+them into the dispatched agent's launch. An anchor's own entries win; the same
+file shipped by a plugin active for the anchor only fills repos it omits.
+This is distinct from a CodeSpace's own ``codespacePlugins`` (owned by
+agent-codespaces).
 
 Kept **dependency-free of agent-worktrees** (which is not installed in the
 bridge daemon venv): a minimal, guarded YAML read of the same committed files.
@@ -15,14 +17,20 @@ exception into the dispatch path.
 
 from __future__ import annotations
 
+import itertools
 import logging
+import os
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from .config import load_config
 from .transport import PluginRef
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
 
 log = logging.getLogger("agent-bridge")
 
@@ -39,7 +47,7 @@ def _platform_keys() -> tuple[str, ...]:
     return ("linux", "wsl")
 
 
-def _load_yaml(path: Path) -> dict | None:
+def _load_yaml(path: Path) -> dict[str, Any] | None:
     try:
         if not path.is_file():
             return None
@@ -47,6 +55,32 @@ def _load_yaml(path: Path) -> dict | None:
         return data if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+def _plugin_roots(anchor: Path | None) -> list[Path]:
+    """Live roots of plugins active for ``anchor`` (user scope only for ``None``).
+
+    Same activation resolver as the launch path, so installed and local
+    marketplace plugins both count. Sorted by source; indeterminate -> ``[]``.
+    """
+    try:
+        from dropin_registry import ScanAuthority
+        from plugin_activation import resolve_active_plugins
+
+        from .local_launch_env import _copilot_home_from_env
+
+        report = resolve_active_plugins(
+            copilot_home=_copilot_home_from_env(dict(os.environ)),
+            include_projects=False, project_root=anchor,
+        )
+        if report.authority is ScanAuthority.INDETERMINATE:
+            return []
+        active = report.active
+        return list(dict.fromkeys(
+            Path(selected.root) for source in sorted(active) for selected in active[source].live_roots
+        ))
+    except Exception:
+        return []
 
 
 def _registry_anchor(repo_name: str) -> Path | None:
@@ -66,49 +100,123 @@ def _registry_anchor(repo_name: str) -> Path | None:
     return None
 
 
-def control_plane_anchors() -> list[Path]:
-    """Anchors whose ``<anchor>/.agent-worktrees/related.yaml`` exists.
+def _path_key(path: Path) -> str:
+    """A path's resolved location (else its literal form), for de-duplication."""
+    try:
+        return str(Path(path).resolve())
+    except OSError:
+        return str(path)
 
-    Derived from the bridge's configured **topologies**: for each topology, try
-    the ``machines_yaml``'s parent directory; if that worktree is gone (a stale
-    config path), fall back to resolving the topology **name** via the
-    agent-worktrees repos registry (``~/.agent-worktrees/repos.yaml``) to its
-    canonical anchor. De-duplicated, order-preserving. Fail-safe -> ``[]``.
-    """
-    anchors: list[Path] = []
+
+def _unique(paths: Iterable[Path]) -> Iterator[Path]:
+    """Yield each path once, keyed by :func:`_path_key`."""
     seen: set[str] = set()
+    for path in paths:
+        key = _path_key(path)
+        if key not in seen:
+            seen.add(key)
+            yield path
 
-    def _add(anchor: Path | None) -> None:
-        if anchor is None:
-            return
-        rel = anchor / _RELATED_REL
+
+def _topology_anchor(name: str, profile: object) -> Path | None:
+    """The one existing project root a topology names, most authoritative first.
+
+    Its recorded ``source_repo``; else the Git checkout holding its
+    ``machines_yaml`` (at any depth), or that file's directory when it ships
+    its own ``related.yaml``; else the registered repo (agent-worktrees
+    ``~/.agent-worktrees/repos.yaml``) for the topology **name**, which also
+    covers stale paths and external config directories; else the file's own
+    directory.
+    """
+    from .local_cache_refresh import _checkout_root
+
+    def text(field: str) -> str:
+        value = getattr(profile, field, None)
+        return value.strip() if isinstance(value, str) else ""
+
+    def is_dir(path: Path | None) -> bool:
         try:
-            if rel.is_file():
-                key = str(anchor.resolve())
-                if key not in seen:
-                    seen.add(key)
-                    anchors.append(anchor)
+            return path is not None and path.is_dir()
+        except OSError:
+            return False
+
+    source_repo = text("source_repo")
+    if source_repo and is_dir(Path(source_repo)):
+        return Path(source_repo)
+    machines_yaml = text("machines_yaml")
+    parent = Path(machines_yaml).parent if machines_yaml else None
+    if parent is not None and is_dir(parent):
+        try:
+            repo = _checkout_root(parent)
+            if (repo / ".git").exists():
+                return repo
+            if (parent / _RELATED_REL).is_file():
+                return parent
         except OSError:
             pass
+    registry = _registry_anchor(name)
+    if is_dir(registry):
+        return registry
+    return parent if is_dir(parent) else None
 
+
+def control_plane_anchors() -> list[Path]:
+    """Existing project roots of the bridge's configured topologies.
+
+    At most one per topology (see :func:`_topology_anchor`); whether it
+    declares ``related.yaml`` is left to :func:`related_plugins_for_repo`.
+    De-duplicated, order-preserving. Fail-safe -> ``[]``.
+    """
     try:
         cfg = load_config()
         topologies = getattr(cfg, "topologies", {}) or {}
     except Exception:
         topologies = {}
 
+    return list(_unique(
+        anchor for name, profile in topologies.items()
+        if (anchor := _topology_anchor(name, profile)) is not None
+    ))
+
+
+def related_document_roots(project_roots: list[Path]) -> list[Path]:
+    """``related.yaml`` directories beside the ``machines_yaml`` of topologies at ``project_roots``.
+
+    An adopted topology records the adopting repo as ``source_repo`` while its
+    ``machines_yaml`` lives in a bound external repo whose related entries still
+    apply. These are documents only, never plugin-activation scopes.
+    """
+    if not project_roots:
+        return []
+    from .local_cache_refresh import _checkout_root
+
+    root_keys = {_path_key(root) for root in project_roots}
+    try:
+        topologies = getattr(load_config(), "topologies", {}) or {}
+    except Exception:
+        topologies = {}
+
+    found: list[Path] = []
     for name, profile in topologies.items():
+        anchor = _topology_anchor(name, profile)
+        if anchor is None or _path_key(anchor) not in root_keys:
+            continue
         machines_yaml = getattr(profile, "machines_yaml", None)
-        if machines_yaml:
-            _add(Path(machines_yaml).parent)
-        # Fall back to the canonical anchor for the topology's repo name, which
-        # survives the stale-worktree case that a machines_yaml path can hit.
-        _add(_registry_anchor(name))
+        if not (isinstance(machines_yaml, str) and machines_yaml.strip()):
+            continue
+        parent = Path(machines_yaml.strip()).expanduser().parent
+        try:
+            if parent.is_dir():
+                found.extend(
+                    candidate for candidate in (parent, _checkout_root(parent))
+                    if (candidate / _RELATED_REL).is_file()
+                )
+        except OSError:
+            pass
+    return list(_unique(found))
 
-    return anchors
 
-
-def _entry_repos(entry: dict) -> list[str]:
+def _entry_repos(entry: dict[str, Any]) -> list[str]:
     """The venue repos an entry maps to (locus.codespace/container ``repo``)."""
     locus = entry.get("locus")
     if not isinstance(locus, dict):
@@ -225,15 +333,26 @@ def related_plugins_for_repo(
     target = repo.strip().lower()
     project = _registered_project(repo.strip()) if match_registered_remote else None
     targets = {target, *([project.lower()] if project else [])}
-    for anchor in (anchors if anchors is not None else control_plane_anchors()):
-        data = _load_yaml(anchor / _RELATED_REL)
+    roots = list(_unique(anchors if anchors is not None else control_plane_anchors()))
+    doc_roots = list(_unique((*roots, *related_document_roots(roots))))
+    # With no project directory at all, user-scope active plugins still count.
+    # External ``machines_yaml`` directories are documents only, never scopes.
+    scopes: list[Path | None] = [*roots] if roots else [None]
+    # Configured documents first; each scope's plugins are scanned once, lazily.
+    documents = (_load_yaml(root / _RELATED_REL) for root in itertools.chain(
+        doc_roots, _unique(plugin for scope in scopes for plugin in _plugin_roots(scope)),
+    ))
+    for data in documents:
         if not data:
             continue
         related = data.get("related")
         if not isinstance(related, dict):
             continue
         for key, entry in related.items():
-            if not isinstance(entry, dict):
+            # A bare ``name:`` entry declares the repo with no plugins.
+            if entry is None:
+                entry = {}
+            elif not isinstance(entry, dict):
                 continue
             # YAML may deserialize an unquoted key as a non-string (int,
             # bool, etc.) -- a real registry key is always a string, so

@@ -135,8 +135,9 @@ class AdminResolver:
         prefix is just the cue to elevate); on Linux/WSL it is ``sudo``-wrapped.
 
         ``extra_plugins`` is accepted for interface conformance but not applied:
-        ``admin:`` elevates **static** agents, which are not a related-repo
-        dispatch target, so related-repo plugin injection does not apply here.
+        both elevated routes prepare the project's related-repo plugins at
+        launch (the relay via the sub-daemon's bare resolution, the local
+        route via ``local_plugin_preparation``).
         """
         from . import elevated
         from .transport import SpawnTarget as ST
@@ -199,7 +200,14 @@ class AdminResolver:
             log.info(
                 "admin:%s -- daemon already elevated, spawning locally", name,
             )
-            return replace(target, elevated=True)
+            # Only a registered project has authoritative related plugins to prepare.
+            return replace(
+                target, elevated=True,
+                local_plugin_preparation=(
+                    target.type == "local" and target.static_plugin_args is not None
+                    and bool(target.project)
+                ),
+            )
 
         # Linux/WSL: no sub-daemon; elevate with sudo -A.
         log.info(
