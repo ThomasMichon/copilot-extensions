@@ -216,6 +216,7 @@ class IncrementalPublicationState:
         self._lock = threading.Lock()
         self._snapshots: dict[str, ProjectPublishSnapshot] = {}
         self._targets: dict[str, set[str] | None] = {}
+        self._reverse_claim_cache: Any = None
         self.root_index = SnapshotRootIndex()
 
     def get(self, project: str) -> ProjectPublishSnapshot | None:
@@ -233,15 +234,15 @@ class IncrementalPublicationState:
             return str(h["workspace"]) if snap and (h := snap.record_heads.get(worktree_id)) and h.get("workspace") else None
 
     def put(self, project: str, snapshot: ProjectPublishSnapshot, *, full: bool = False) -> None:
-        with self._lock: self._snapshots[project] = snapshot
+        with self._lock: self._snapshots[project] = snapshot; self._reverse_claim_cache = None
         self.root_index.set_project(project, snapshot.record_heads, refresh_canonical=full)
 
     def discard(self, project: str) -> None:
-        with self._lock: self._snapshots.pop(project, None); self._targets.pop(project, None)
+        with self._lock: self._snapshots.pop(project, None); self._targets.pop(project, None); self._reverse_claim_cache = None
         self.root_index.remove_project(project)
 
     def clear(self) -> None:
-        with self._lock: self._snapshots.clear(); self._targets.clear()
+        with self._lock: self._snapshots.clear(); self._targets.clear(); self._reverse_claim_cache = None
         self.root_index.clear()
 
     def record_targets(self, targeted: Mapping[str, set[str]], full_projects: Iterable[str]) -> None:

@@ -95,7 +95,10 @@ _packed_refs_cache: collections.OrderedDict[
     str, tuple[_GitDirStamp, Mapping[str, str], bool]
 ] = collections.OrderedDict()
 _EMPTY_PACKED_REFS: Mapping[str, str] = MappingProxyType({})
-_GIT_DIR_SETTLE_NS = 1_000_000_000
+_GIT_DIR_SETTLE_NS, _REAL_TIME_NS = 1_000_000_000, time.time_ns
+
+
+def _now_ns() -> int: return int(fn()) if callable(fn := getattr(time, "time_ns", None)) else _REAL_TIME_NS()
 
 
 @dataclasses.dataclass
@@ -593,7 +596,7 @@ def _git_dirs(path: Path) -> tuple[Path, Path] | None:
     st, dot_stamp = dot_stat
     is_dir = stat.S_ISDIR(st.st_mode)
     cache_key = os.path.normcase(str(path))
-    now_ns = time.time_ns()
+    now_ns = _now_ns()
     dot_settled = now_ns - st.st_mtime_ns >= _GIT_DIR_SETTLE_NS
     if dot_settled:
         with _lock:
@@ -642,7 +645,7 @@ def _git_dirs(path: Path) -> tuple[Path, Path] | None:
 
     after_dot = _stat_stamp(dot_git)
     after_cm = _stat_stamp(commondir_path)
-    end_ns = time.time_ns()
+    end_ns = _now_ns()
     if (
         after_dot is not None
         and stat.S_ISDIR(after_dot[0].st_mode) == is_dir
@@ -680,7 +683,7 @@ def _packed_refs_entry(common: Path) -> tuple[Mapping[str, str], bool] | None:
     cache_key = os.path.normcase(str(packed_path))
     use_stat_cache = os.name != "nt"
     if use_stat_cache:
-        pre_now_ns = time.time_ns()
+        pre_now_ns = _now_ns()
         st_info = _stat_stamp(packed_path)
         if st_info is None:
             with _lock:
@@ -698,7 +701,7 @@ def _packed_refs_entry(common: Path) -> tuple[Mapping[str, str], bool] | None:
                 if cached is not None and cached[0] == stamp:
                     _packed_refs_cache.move_to_end(cache_key)
                     return cached[1], cached[2]
-    read_now_ns = time.time_ns()
+    read_now_ns = _now_ns()
     try:
         with open(packed_path, "rb") as handle:
             fst = os.fstat(handle.fileno())
