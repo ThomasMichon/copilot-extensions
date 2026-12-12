@@ -530,28 +530,39 @@ def test_default_launchers_and_max_launches_cap(
 
     # Verify default CLI and ACP launchers invoke headless subprocesses with exact flags.
     seen_calls: list[tuple[list[str], dict[str, Any]]] = []
+    next_stdout = '{"ok": true, "state": "live", "session_verified": true}'
 
     class _FakeCompleted:
-        returncode = 0
-        stdout = '{"ok": true}'
-        stderr = ""
+        def __init__(self, stdout_text: str) -> None:
+            self.returncode = 0
+            self.stdout = stdout_text
+            self.stderr = ""
 
     def _fake_run(argv: list[str], **kwargs: Any) -> _FakeCompleted:
         seen_calls.append((list(argv), dict(kwargs)))
-        return _FakeCompleted()
+        return _FakeCompleted(next_stdout)
 
     monkeypatch.setattr(subprocess, "run", _fake_run)
     monkeypatch.setattr(peer_launch_adapter, "explicit_context", lambda: False)
     monkeypatch.setattr(startup_reconcile, "_resolve_legacy_peer_launcher", lambda peer: [f"/opt/{peer}/bin/{peer}"])
 
     ok_cli, detail_cli = startup_reconcile._default_cli_launcher(rec_cli, None)
-    assert ok_cli is True and detail_cli == "embody-detached"
-    assert "embody" in seen_calls[0][0] and "--worktree-id" in seen_calls[0][0] and "wt-cap-1" in seen_calls[0][0]
+    assert ok_cli is True and detail_cli == "embody-live-verified"
+    assert "embody" in seen_calls[0][0]
+    assert "--worktree-id" in seen_calls[0][0] and "wt-cap-1" in seen_calls[0][0]
+    assert "--wait-session-timeout" in seen_calls[0][0]
+
+    # Exit 0 with state=starting / session_verified=false must NOT be treated as confirmed success.
+    next_stdout = '{"version": 1, "state": "starting", "session_verified": false, "session_reason": "unregistered"}'
+    ok_unconf, detail_unconf = startup_reconcile._default_cli_launcher(rec_cli, None)
+    assert ok_unconf is False
+    assert "cli-embody-unconfirmed" in detail_unconf and "state=starting" in detail_unconf
+    next_stdout = '{"ok": true}'
 
     # Legacy non-cell ACP launch uses installed payload launcher and exact strict resume without --project.
     ok_acp, detail_acp = startup_reconcile._default_acp_launcher(rec_acp, None)
     assert ok_acp is True and detail_acp == "acp-resumed-strict"
-    assert seen_calls[1][0] == [
+    assert seen_calls[2][0] == [
         "/opt/agent-bridge/bin/agent-bridge",
         "--json",
         "resume",
@@ -559,7 +570,7 @@ def test_default_launchers_and_max_launches_cap(
         "wt-cap-2",
         "--strict",
     ]
-    assert "--project" not in seen_calls[1][0]
+    assert "--project" not in seen_calls[2][0]
 
     # Same-cell ACP launch routes explicitly through peer_launch_adapter (never PATH).
     peer_calls: list[tuple[str, tuple[str, ...]]] = []

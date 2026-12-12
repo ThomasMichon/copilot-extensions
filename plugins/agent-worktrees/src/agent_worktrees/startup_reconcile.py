@@ -39,6 +39,7 @@ from .status_monitor_reap_stale import current_runtime_python
 
 DEFAULT_STAGGER_SECONDS = 2.0
 DEFAULT_LAUNCH_TIMEOUT_SECONDS = 90.0
+DEFAULT_EMBODY_WAIT_SESSION_SECONDS = 30.0
 DEFAULT_AUTH_CHECK_TIMEOUT_SECONDS = 5.0
 _TERMINAL_STATUSES = frozenset({"complete", "completed", "finalized", "orphaned", "archived"})
 _COPILOT_TOKEN_ENV_VARS = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
@@ -390,13 +391,30 @@ def _default_auth_readiness_check() -> tuple[bool, str]:
     return _check_vault_readiness()
 
 
+def _parse_embody_receipt(stdout: str) -> dict[str, Any] | None:
+    stripped = stdout.strip()
+    if not stripped:
+        return None
+    for candidate in (stripped, *[line.strip() for line in reversed(stripped.splitlines()) if line.strip()]):
+        if not candidate.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
 def _default_cli_launcher(
     record: tracking.WorktreeRecord,
     head_session_id: str | None,
     *,
     timeout_seconds: float = DEFAULT_LAUNCH_TIMEOUT_SECONDS,
+    wait_session_seconds: float = DEFAULT_EMBODY_WAIT_SESSION_SECONDS,
 ) -> tuple[bool, str]:
-    """Launch a detached CLI mux session resuming *record*'s authoritative head."""
+    """Launch a detached CLI mux session and verify positive native session startup."""
     del head_session_id  # embody resolves and validates the authoritative head under lock
     argv = [
         current_runtime_python(),
@@ -407,6 +425,8 @@ def _default_cli_launcher(
         "embody",
         "--worktree-id",
         record.worktree_id,
+        "--wait-session-timeout",
+        str(wait_session_seconds),
         "--json",
     ]
     try:
@@ -422,10 +442,28 @@ def _default_cli_launcher(
         return False, f"cli-embody-timeout ({timeout_seconds:.0f}s)"
     except OSError as exc:
         return False, f"cli-embody-os-error: {exc}"
+    receipt = _parse_embody_receipt(proc.stdout or "")
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()[:240]
+        state = str(receipt.get("state") or "unknown") if receipt else "unknown"
+        reason = str(receipt.get("session_reason") or "") if receipt else ""
+        detail = (
+            f"state={state}" + (f", reason={reason}" if reason else "")
+            if receipt
+            else (proc.stderr or proc.stdout or "").strip()[:240]
+        )
         return False, f"cli-embody-exit-{proc.returncode}: {detail}"
-    return True, "embody-detached"
+    if receipt is None:
+        return False, "cli-embody-missing-receipt"
+    if receipt.get("state") != "live" or receipt.get("session_verified") is not True:
+        state = str(receipt.get("state") or "unknown")
+        verified = receipt.get("session_verified")
+        reason = str(receipt.get("session_reason") or "")
+        return (
+            False,
+            f"cli-embody-unconfirmed: state={state}, session_verified={verified}"
+            + (f", reason={reason}" if reason else ""),
+        )
+    return True, "embody-live-verified"
 
 
 def _default_acp_launcher(
