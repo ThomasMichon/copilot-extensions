@@ -372,7 +372,7 @@ class HttpKeyedBridgeClient:
         require_directory_creation: bool = False,
         remote_target: bool = False,
         replay_only: bool = False,
-    ) -> None:
+    ) -> _CachedConnection:
         """Verify the running Bridge daemon advertises protocol >= 34 (and directory creation/replay if needed)."""
         conn = self._connection()
         if replay_only:
@@ -382,7 +382,7 @@ class HttpKeyedBridgeClient:
         else:
             dir_cap_cached = conn.directory_creation_supported
         if conn.creation_supported and (not require_directory_creation or dir_cap_cached):
-            return
+            return conn
         _code, health = self._request_json("GET", "/health")
         if not isinstance(health, dict):
             raise BridgeAdapterError(
@@ -409,21 +409,22 @@ class HttpKeyedBridgeClient:
             isinstance(caps, dict) and caps.get("directory_keyed_creation_replay") == 1
         )
         managed_msg_ok = isinstance(caps, dict) and caps.get("durable_managed_messages") == 1
+        updated_conn = _CachedConnection(
+            base_url=conn.base_url,
+            token=conn.token,
+            config_dir=conn.config_dir,
+            auth_mtime_ns=conn.auth_mtime_ns,
+            endpoint_mtime_ns=conn.endpoint_mtime_ns,
+            expires_at=conn.expires_at,
+            creation_supported=True,
+            directory_creation_supported=dir_ok,
+            remote_directory_creation_supported=remote_dir_ok,
+            directory_replay_supported=replay_ok,
+            managed_messages_supported=managed_msg_ok,
+        )
         with self._conn_lock:
             if self._cached_conn is conn:
-                self._cached_conn = _CachedConnection(
-                    base_url=conn.base_url,
-                    token=conn.token,
-                    config_dir=conn.config_dir,
-                    auth_mtime_ns=conn.auth_mtime_ns,
-                    endpoint_mtime_ns=conn.endpoint_mtime_ns,
-                    expires_at=conn.expires_at,
-                    creation_supported=True,
-                    directory_creation_supported=dir_ok,
-                    remote_directory_creation_supported=remote_dir_ok,
-                    directory_replay_supported=replay_ok,
-                    managed_messages_supported=managed_msg_ok,
-                )
+                self._cached_conn = updated_conn
         if require_directory_creation:
             satisfied = (
                 replay_ok
@@ -444,6 +445,12 @@ class HttpKeyedBridgeClient:
                     f"agent-bridge daemon does not advertise {cap_name} capability; "
                     "refusing directory-only keyed creation"
                 )
+        return updated_conn
+
+    def supports_worktree_directory_creation(self) -> bool:
+        """Return whether the running Bridge supports sending ``target_dir`` alongside ``worktree_id``."""
+        conn = self._require_workspace_creation_protocol()
+        return bool(conn.directory_creation_supported)
 
     def require_workspace_creation_support(
         self,
@@ -512,9 +519,9 @@ class HttpKeyedBridgeClient:
             else None
         )
         is_remote = bool(target and target != "local")
-        self._require_workspace_creation_protocol(
-            require_directory_creation=bool(effective_dir),
-            remote_target=is_remote,
+        conn = self._require_workspace_creation_protocol(
+            require_directory_creation=bool(effective_dir or (resolved_wt_dir and replay_only)),
+            remote_target=is_remote if effective_dir else False,
             replay_only=replay_only,
         )
         payload: dict[str, Any] = {
@@ -529,10 +536,10 @@ class HttpKeyedBridgeClient:
             payload["agent"] = qualified_target
         if effective_dir:
             payload["target_dir"] = effective_dir
-        elif resolved_wt_dir:
-            # Supply the allocated worktree's concrete directory alongside worktree_id so
-            # agent-bridge sets explicit_cwd=True and stays on native core_v2 rather than
-            # falling back to legacy worktree-owner resolution.
+        elif resolved_wt_dir and (replay_only or conn.directory_creation_supported):
+            # Supply the allocated worktree's concrete directory alongside worktree_id
+            # only when Bridge advertises local core_v2 directory keyed creation (or
+            # when replaying an already-persisted target_dir creation attempt).
             payload["target_dir"] = resolved_wt_dir
         if worktree_id:
             payload["worktree_id"] = worktree_id
