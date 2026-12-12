@@ -13,7 +13,6 @@ import json
 import os
 import re
 import select
-import shlex
 import socket
 import sys
 import time
@@ -84,14 +83,14 @@ def _read_line(
             return bytes(pending.partition(b"\n")[0])
 
 
-def _default_runtime_home() -> Path:
+def _default_runtime_home() -> Path | None:
     override = os.environ.get("AGENT_WORKTREES_HOME", "").strip()
     if override:
         return Path(override).expanduser()
     slot = agent_plugin_runtime.resolve_installed_plugin_slot("agent-worktrees")
-    if slot is not None:
-        return slot.parent.parent
-    return agent_plugin_runtime.legacy_plugin_root("agent-worktrees")
+    if slot is None:
+        return None
+    return slot.parent.parent
 
 
 def _resident_call(
@@ -105,6 +104,8 @@ def _resident_call(
     from zdd import routing
 
     root = runtime_home if runtime_home is not None else _default_runtime_home()
+    if root is None:
+        return None
     deadline = time.monotonic() + max(0.2, float(timeout))
     try:
         endpoint = routing.read_active_endpoint(root / "status-monitor-routing")
@@ -353,7 +354,9 @@ def build_direct_attach_argv(
                     shell, ["psmux", "attach-session", "-t", safe_session],
                 )
             else:
-                remote_cmd = f"tmux attach-session -t ={shlex.quote(safe_session)}"
+                remote_cmd = remote_terminal_launch.shell_command(
+                    shell, ["tmux", "attach-session", "-t", f"={safe_session}"],
+                )
             return ["ssh", "-t", alias, remote_cmd]
         return []
 
@@ -379,23 +382,22 @@ def build_parked_resume_argv(
     worktree_id: str,
     machine: str = "",
     title: str = "",
+    origin_env_id: str = "",
+    ssh_alias: str | None = None,
+    ssh_shell: str | None = None,
     manager_command: Sequence[str] | None = None,
 ) -> list[str]:
     """Build a safe parked-tab prompt command that waits for explicit one-key Resume."""
     safe_project = _validate_safe_token(project, _SAFE_PROJECT_RE, "project")
     safe_wt = _validate_safe_token(worktree_id, _SAFE_WORKTREE_ID_RE, "worktree_id")
     base = list(manager_command) if manager_command else [sys.executable, "-m", "worktree_manager"]
-    argv = [
-        *base,
-        "terminal",
-        "parked-prompt",
-        "--project",
-        safe_project,
-        "--worktree-id",
-        safe_wt,
-    ]
+    argv = [*base, "terminal", "parked-prompt", "--project", safe_project, "--worktree-id", safe_wt]
     if machine.strip():
         argv.extend(["--machine", machine.strip()])
+    if origin_env_id.strip():
+        argv.extend(["--origin-env-id", origin_env_id.strip()])
+    if ssh_alias and ssh_shell:
+        argv.extend(["--ssh-alias", ssh_alias.strip(), "--ssh-shell", ssh_shell.strip()])
     clean_title = re.sub(r"[\r\n\t\x00]+", " ", title or "").strip()
     if clean_title:
         argv.extend(["--title", clean_title[:120]])
@@ -533,9 +535,12 @@ def _entry_from_row(
         )
     )
     is_terminal = lifecycle_status in _TERMINAL_STATES or disposition_state in _TERMINAL_STATES
-    needs_parked = is_local and not mux_live and (
-        recovery_candidate or startup_policy == "reopen-tab"
-    ) and not is_terminal
+    needs_parked = (
+        not mux_live
+        and (recovery_candidate or startup_policy == "reopen-tab")
+        and not is_terminal
+        and (is_local or bool(attach_argv))
+    )
     parked_argv = (
         tuple(
             build_parked_resume_argv(
@@ -543,6 +548,9 @@ def _entry_from_row(
                 worktree_id=wt_id,
                 machine=machine,
                 title=title or codename,
+                origin_env_id=resolved_origin,
+                ssh_alias=None if is_local else ssh_alias,
+                ssh_shell=None if is_local else ssh_shell,
                 manager_command=manager_command,
             )
         )

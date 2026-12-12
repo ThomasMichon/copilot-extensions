@@ -1,0 +1,186 @@
+"""Reusable title-cache publisher for the WezTerm ``worktree-manager`` bridge.
+
+Maintains a single atomic JSON snapshot cache file so WezTerm's
+``update-status`` callback stays strictly cache-only (zero periodic Python
+interpreter spawns) while live tab titles still track worktree state changes.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+import tempfile
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from . import harness_state, terminal_bridge
+
+_SAFE_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+def default_title_cache_path(project: str, *, home_dir: Path | None = None) -> Path:
+    """Return the canonical worktree-manager title-cache JSON path for *project*."""
+    safe_project = project.strip()
+    if not _SAFE_PROJECT_RE.fullmatch(safe_project):
+        raise ValueError(f"invalid project: {project!r}")
+    override = os.environ.get("WORKTREE_MANAGER_HOME", "").strip()
+    base = Path(override).expanduser() if override else ((home_dir or harness_state.home()) / ".worktree-manager")
+    return base / "terminal-bridge-cache" / f"{safe_project}.json"
+
+
+def _title_signature(snapshot: dict[str, Any]) -> str:
+    entries = snapshot.get("entries")
+    compact: list[tuple[str, str, str]] = []
+    if isinstance(entries, list):
+        for item in entries:
+            if isinstance(item, dict):
+                compact.append((
+                    str(item.get("origin_env_id") or ""),
+                    str(item.get("worktree_id") or ""),
+                    str(item.get("tab_title") or ""),
+                ))
+    return json.dumps(compact, separators=(",", ":"), ensure_ascii=False)
+
+
+def write_title_cache(
+    project: str,
+    snapshot: dict[str, Any],
+    *,
+    path: Path | None = None,
+    home_dir: Path | None = None,
+) -> Path | None:
+    """Atomically write *snapshot* to the title-cache JSON file; best-effort on IO errors."""
+    target = path if path is not None else default_title_cache_path(project, home_dir=home_dir)
+    payload = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".wt-cache-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(payload)
+            os.replace(tmp_name, target)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return target
+    except OSError:
+        return None
+
+
+def _wait_for_monitor_change(
+    *,
+    runtime_home: Path | None,
+    timeout_s: float,
+    stop_event: threading.Event | None,
+) -> bool:
+    """Wait briefly for a push frame on ``worktrees-feed`` or fall back to bounded sleep."""
+    from zdd import routing
+
+    root = runtime_home if runtime_home is not None else terminal_bridge._default_runtime_home()
+    if root is None:
+        _bounded_sleep(timeout_s, stop_event)
+        return False
+    try:
+        endpoint = routing.read_active_endpoint(root / "status-monitor-routing")
+        token_path = root / "status-monitor-control.token"
+        if (
+            endpoint is None
+            or endpoint.client_host not in {"127.0.0.1", "::1"}
+            or not token_path.is_file()
+        ):
+            _bounded_sleep(timeout_s, stop_event)
+            return False
+        token = token_path.read_text(encoding="utf-8").strip()
+        if not token:
+            _bounded_sleep(timeout_s, stop_event)
+            return False
+        deadline = time.monotonic() + max(0.2, float(timeout_s))
+        with socket.create_connection((endpoint.client_host, endpoint.port), timeout=0.5) as sock:
+            sock.sendall(terminal_bridge._request_bytes(token, "worktrees-feed", {"contract_version": 1}))
+            # Consume initial snapshot frame, then wait for the next push delta or deadline.
+            first = terminal_bridge._read_line(sock, deadline=min(deadline, time.monotonic() + 1.0))
+            if first is None:
+                _bounded_sleep(max(0.1, deadline - time.monotonic()), stop_event)
+                return False
+            while time.monotonic() < deadline:
+                if stop_event is not None and stop_event.is_set():
+                    return False
+                try:
+                    line = terminal_bridge._read_line(sock, deadline=min(deadline, time.monotonic() + 0.5))
+                except TimeoutError:
+                    continue
+                if line is None:
+                    return False
+                return True
+    except Exception:
+        _bounded_sleep(timeout_s, stop_event)
+    return False
+
+
+def _bounded_sleep(seconds: float, stop_event: threading.Event | None) -> None:
+    if stop_event is not None:
+        stop_event.wait(timeout=max(0.05, seconds))
+    else:
+        time.sleep(max(0.05, seconds))
+
+
+def watch_title_cache(
+    project: str,
+    *,
+    out_path: Path | None = None,
+    runtime_home: Path | None = None,
+    home_dir: Path | None = None,
+    interval_s: float = 5.0,
+    once: bool = False,
+    max_iterations: int | None = None,
+    stop_event: threading.Event | None = None,
+    snapshot_reader: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run the reusable single-process title-cache publisher for *project*."""
+    target = out_path if out_path is not None else default_title_cache_path(project, home_dir=home_dir)
+    reader = snapshot_reader if snapshot_reader is not None else terminal_bridge.read_warm_snapshot
+    writes = 0
+    iterations = 0
+    last_sig: str | None = None
+    last_ok = False
+    backoff = max(0.2, float(interval_s))
+    base_interval = backoff
+
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            break
+        iterations += 1
+        snap = reader(project, runtime_home=runtime_home)
+        last_ok = bool(snap.get("ok"))
+        if last_ok:
+            backoff = base_interval
+            sig = _title_signature(snap)
+            if sig != last_sig:
+                if write_title_cache(project, snap, path=target) is not None:
+                    writes += 1
+                    last_sig = sig
+        else:
+            backoff = min(300.0, backoff * 2.0)
+
+        if once or (max_iterations is not None and iterations >= max_iterations):
+            break
+        _wait_for_monitor_change(
+            runtime_home=runtime_home,
+            timeout_s=backoff,
+            stop_event=stop_event,
+        )
+
+    return {
+        "ok": last_ok,
+        "path": str(target),
+        "writes": writes,
+        "iterations": iterations,
+    }

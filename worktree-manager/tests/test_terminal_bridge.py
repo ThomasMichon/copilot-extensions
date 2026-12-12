@@ -71,6 +71,8 @@ def test_build_direct_attach_and_parked_resume_argv() -> None:
         mux_live=True,
     ) == ["tmux", "attach-session", "-t", "=wt-calm-otter-1a2b"]
 
+    from worktree_manager import remote_terminal_launch
+
     assert terminal_bridge.build_direct_attach_argv(
         project="demo-proj",
         worktree_id="brisk-fern-22cc",
@@ -80,7 +82,12 @@ def test_build_direct_attach_and_parked_resume_argv() -> None:
         mux_live=True,
         ssh_alias="node-b",
         ssh_shell="bash",
-    ) == ["ssh", "-t", "node-b", "tmux attach-session -t =wt-brisk-fern-22cc"]
+    ) == [
+        "ssh",
+        "-t",
+        "node-b",
+        remote_terminal_launch.shell_command("bash", ["tmux", "attach-session", "-t", "=wt-brisk-fern-22cc"]),
+    ]
 
     remote_pwsh = terminal_bridge.build_direct_attach_argv(
         project="demo-proj",
@@ -510,4 +517,99 @@ def test_review_round2_pulse_ssh_scoped_roster_origin_matching_and_cache_only_lu
     # update-status callback must not spawn Python child processes
     update_block = lua.split('wezterm.on("update-status"', 1)[1].split("end)", 1)[0]
     assert "run_child_process" not in update_block
+
+
+def test_review_round3_fail_closed_slot_remote_parked_and_cache_publisher(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from worktree_manager import agent_plugin_runtime, terminal_bridge_cache
+
+    # 1. Refused/missing slot fails closed instead of falling back to ~/.agent-worktrees
+    monkeypatch.delenv("AGENT_WORKTREES_HOME", raising=False)
+    monkeypatch.setattr(agent_plugin_runtime, "resolve_installed_plugin_slot", lambda _name: None)
+    assert terminal_bridge._default_runtime_home() is None
+    assert terminal_bridge._resident_call("health", {}) is None
+
+    # 2. Remote recovery_candidate receives origin-targeted parked prompt (never silent SSH resume)
+    remote_entry = terminal_bridge._entry_from_row(
+        {
+            "id": "rem-park-11aa",
+            "status": "active",
+            "state": "clean",
+            "mux_session": False,
+            "recovery_candidate": True,
+        },
+        project="demo-proj",
+        is_local=False,
+        origin_env_id="node-b:linux",
+        fallback_machine="node-b",
+        fallback_env="linux",
+        ssh_alias="node-b-ssh",
+        ssh_shell="bash",
+        manager_command=["worktree-manager"],
+    )
+    assert remote_entry is not None
+    assert remote_entry.parked_resume_argv is not None
+    assert "--ssh-alias" in remote_entry.parked_resume_argv
+    assert "node-b-ssh" in remote_entry.parked_resume_argv
+    assert "--ssh-shell" in remote_entry.parked_resume_argv
+
+    # Jump refuses automatic resume if a parked target lacks parked_resume_argv
+    monkeypatch.setattr(
+        terminal_bridge,
+        "read_warm_snapshot",
+        lambda _p, **kw: {
+            "ok": True,
+            "entries": [{
+                "origin_env_id": "node-b:linux",
+                "worktree_id": "rem-park-11aa",
+                "machine": "node-b",
+                "env": "linux",
+                "is_local": False,
+                "mux_live": False,
+                "recovery_candidate": True,
+                "startup_policy": "manual",
+                "tab_title": "[node-b] rem-park-11aa ⏸",
+                "attach_argv": ["ssh", "-t", "node-b-ssh", "demo-proj --worktree-id rem-park-11aa"],
+                "parked_resume_argv": None,
+            }],
+        },
+    )
+    monkeypatch.setattr(
+        terminal_bridge,
+        "call_resident_terminal_control",
+        lambda payload, **kw: {"ok": True, "panes": []} if payload["op"] == "list" else {"ok": True},
+    )
+    rc_refuse = terminal_bridge_cli.main([
+        "--json", "jump", "--project", "demo-proj",
+        "--worktree-id", "rem-park-11aa", "--origin-env-id", "node-b:linux",
+    ])
+    assert rc_refuse == 1
+    refuse_res = json.loads(capsys.readouterr().out)
+    assert refuse_res["ok"] is False
+    assert refuse_res["error"]["code"] == "unavailable"
+
+    # 3. Default Lua cache_file is wired and watch-cache publishes atomically
+    lua = wezterm_lua.render_wezterm_bridge_lua("demo-proj")
+    assert ".worktree-manager/terminal-bridge-cache/" in lua
+    assert "cache_file = nil" not in lua
+
+    cache_file = tmp_path / "cache" / "demo-proj.json"
+    pub = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=cache_file,
+        once=True,
+        snapshot_reader=lambda _p, **kw: {
+            "ok": True,
+            "entries": [{"origin_env_id": "dev:windows", "worktree_id": "wt-1234", "tab_title": "[dev] wt-1234 ✓"}],
+        },
+    )
+    assert pub["ok"] is True
+    assert pub["writes"] == 1
+    assert cache_file.is_file()
+    written = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert written["entries"][0]["tab_title"] == "[dev] wt-1234 ✓"
+
 

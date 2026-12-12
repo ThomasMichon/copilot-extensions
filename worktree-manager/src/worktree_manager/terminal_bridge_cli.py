@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import terminal_bridge, wezterm_lua
+from . import terminal_bridge, terminal_bridge_cache, wezterm_lua
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -72,8 +72,19 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable gui-startup restoration of parked recovery/reopen-tab worktrees",
     )
+    p_lua.add_argument("--cache-file", default=None, help="Snapshot title-cache JSON path for cache-only status refresh")
     p_lua.add_argument("--out", default=None, help="Optional destination path for worktree_manager_bridge.lua")
     p_lua.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_watch = sub.add_parser(
+        "watch-cache",
+        help="Run the single reusable feed publisher that keeps the WezTerm title cache fresh",
+    )
+    p_watch.add_argument("--project", required=True, help="Project name")
+    p_watch.add_argument("--out", default=None, help="Destination title-cache JSON path")
+    p_watch.add_argument("--interval", type=float, default=5.0, help="Backstop refresh interval in seconds (default: 5.0)")
+    p_watch.add_argument("--once", action="store_true", help="Publish once and exit")
+    p_watch.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     p_parked = sub.add_parser(
         "parked-prompt",
@@ -82,6 +93,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_parked.add_argument("--project", required=True, help="Project name")
     p_parked.add_argument("--worktree-id", required=True, help="Worktree ID")
     p_parked.add_argument("--machine", default="", help="Machine label")
+    p_parked.add_argument("--origin-env-id", default="", help="Origin environment ID")
+    p_parked.add_argument("--ssh-alias", default=None, help="Remote SSH alias for parked remote recovery")
+    p_parked.add_argument("--ssh-shell", default=None, help="Remote SSH shell for parked remote recovery")
     p_parked.add_argument("--title", default="", help="Worktree title/codename")
 
     return parser
@@ -177,13 +191,24 @@ def _run_jump(
             return {"ok": True, "action": "focused", "worktree_id": worktree_id, "result": focused}
         return {"ok": False, "action": "focus-failed", "worktree_id": worktree_id, "error": focused.get("error")}
 
-    # Prefer the safe parked Resume prompt for EVERY non-live parked entry (both recovery_candidate and reopen-tab).
-    parked_argv = entry.get("parked_resume_argv")
-    argv: Any = (
-        parked_argv
-        if isinstance(parked_argv, list) and parked_argv and not entry.get("mux_live")
-        else entry.get("attach_argv")
+    # Never fall back to automatic resume for parked recovery/reopen-tab entries.
+    is_parked_target = not entry.get("mux_live") and (
+        bool(entry.get("recovery_candidate"))
+        or str(entry.get("startup_policy") or "").strip().lower() == "reopen-tab"
     )
+    parked_argv = entry.get("parked_resume_argv")
+    if is_parked_target:
+        if not isinstance(parked_argv, list) or not parked_argv:
+            return {
+                "ok": False,
+                "error": {
+                    "code": "unavailable",
+                    "message": f"parked recovery resume is unavailable for {worktree_id!r} (refusing automatic resume)",
+                },
+            }
+        argv: Any = parked_argv
+    else:
+        argv = entry.get("attach_argv")
     if not isinstance(argv, list) or not argv:
         return {
             "ok": False,
@@ -221,14 +246,20 @@ def _run_parked_prompt(args: argparse.Namespace) -> int:
         shell_cmd = os.environ.get("SHELL") or ("pwsh" if os.name == "nt" else "/bin/sh")
         return subprocess.call([shell_cmd])
     if choice in {"", "r", "resume"}:
+        is_remote = bool(args.ssh_alias and args.ssh_shell)
         argv = terminal_bridge.build_direct_attach_argv(
             project=args.project,
             worktree_id=args.worktree_id,
-            is_local=True,
+            is_local=not is_remote,
             env="windows" if os.name == "nt" else "linux",
             mux_session=None,
             mux_live=False,
+            ssh_alias=args.ssh_alias if is_remote else None,
+            ssh_shell=args.ssh_shell if is_remote else None,
         )
+        if not argv:
+            print("error: no usable resume command for parked worktree", file=sys.stderr)
+            return 1
         return subprocess.call(argv)
     return 0
 
@@ -250,6 +281,24 @@ def main(argv: list[str]) -> int:
     if cmd == "parked-prompt":
         return _run_parked_prompt(args)
 
+    if cmd == "watch-cache":
+        if not math.isfinite(args.interval) or args.interval <= 0:
+            _emit({"ok": False, "error": {"code": "invalid-request", "message": "--interval must be positive"}}, as_json=as_json)
+            return 2
+        try:
+            out_path = Path(args.out).expanduser() if args.out else None
+            res = terminal_bridge_cache.watch_title_cache(
+                args.project,
+                out_path=out_path,
+                interval_s=args.interval,
+                once=bool(args.once),
+            )
+        except ValueError as exc:
+            _emit({"ok": False, "error": {"code": "invalid-request", "message": str(exc)}}, as_json=as_json)
+            return 2
+        _emit(res, as_json=as_json)
+        return 0 if res.get("ok") else 1
+
     if cmd == "emit-lua":
         try:
             lua = wezterm_lua.render_wezterm_bridge_lua(
@@ -260,6 +309,7 @@ def main(argv: list[str]) -> int:
                 sync_key=args.sync_key,
                 sync_mods=args.sync_mods,
                 restore_on_startup=bool(args.restore_on_startup),
+                cache_file=args.cache_file,
             )
         except ValueError as exc:
             _emit({"ok": False, "error": {"code": "invalid-request", "message": str(exc)}}, as_json=as_json)
