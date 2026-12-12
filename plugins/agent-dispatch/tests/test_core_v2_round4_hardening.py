@@ -4809,8 +4809,10 @@ def test_worktree_dir_capability_gating_through_bridge_receiving_route(
     """Verify Linux core_v2, CORE_V2=0, and non-Linux fallback through Bridge's real /health + workspace-creations route."""
     import asyncio
     import json
+    import sys
     import types
     import urllib.request
+    from typing import cast
 
     root = Path(__file__).resolve().parents[3]
     for pattern in ("plugins/*/src", "libs/*/src"):
@@ -4819,7 +4821,7 @@ def test_worktree_dir_capability_gating_through_bridge_receiving_route(
                 monkeypatch.syspath_prepend(str(cand))
 
     from agent_bridge import workspace_creation
-    from agent_bridge.core_v2 import transport_builder
+    from agent_bridge.acquisition_contract import AcquisitionRefused
     from agent_bridge.routes import health as health_route
     from agent_bridge.session_start_models import StartSessionRequest
     from agent_bridge.session_status import SessionStatus
@@ -4845,8 +4847,7 @@ def test_worktree_dir_capability_gating_through_bridge_receiving_route(
         ("windows_core_v2_enabled", "win32", True, False),
         ("macos_core_v2_enabled", "darwin", True, False),
     ):
-        monkeypatch.setattr(health_route.sys, "platform", platform_name)
-        monkeypatch.setattr(transport_builder.sys, "platform", platform_name)
+        monkeypatch.setattr(sys, "platform", platform_name)
 
         routes_hit: list[str] = []
         v2_keys: set[str] = set()
@@ -4883,7 +4884,7 @@ def test_worktree_dir_capability_gating_through_bridge_receiving_route(
         ) -> tuple[Any, dict[str, Any]]:
             # Exercise the real legacy explicit_cwd guard from workspace_creation.start().
             if target.type != "local" or not target.project or target.explicit_cwd:
-                raise workspace_creation.AcquisitionRefused(
+                raise AcquisitionRefused(
                     "creation_venue_unsupported",
                     "keyed creation requires a local worktree-backed target",
                     effect="not_started",
@@ -4922,7 +4923,7 @@ def test_worktree_dir_capability_gating_through_bridge_receiving_route(
 
         def _route_opener(req: urllib.request.Request, _timeout: float) -> _FakeResp:
             if req.full_url.endswith("/health"):
-                payload = asyncio.run(health_route.health(fake_req))
+                payload = asyncio.run(health_route.health(cast(Any, fake_req)))
                 return _FakeResp(200, json.dumps(payload).encode())
             if req.get_method() == "POST" and req.full_url.endswith("/workspace-creations"):
                 assert isinstance(req.data, bytes)
@@ -4938,11 +4939,11 @@ def test_worktree_dir_capability_gating_through_bridge_receiving_route(
                 resp = asyncio.run(
                     workspace_creation.start_request(
                         start_req,
-                        mgr,  # type: ignore[arg-type]
+                        cast(Any, mgr),
                         target,
                         agent_name=start_req.agent,
                         env={},
-                        source="caller-settings",  # type: ignore[arg-type]
+                        source="caller-settings",
                     )
                 )
                 assert resp is not None
