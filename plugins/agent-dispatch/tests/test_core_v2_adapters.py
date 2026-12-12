@@ -646,8 +646,12 @@ def test_emitter_run_tick_surfaces_nonzero_returncode_as_error() -> None:
 
 
 def test_runtime_wiring_env_bounded_memory_and_full_supervisor_v2_loop(tmp_path: Path) -> None:
-    assert core_v2_enabled_from_env({}) is False
+    assert core_v2_enabled_from_env({}) is True
+    assert core_v2_enabled_from_env({"AGENT_DISPATCH_CORE_V2": ""}) is True
     assert core_v2_enabled_from_env({"AGENT_DISPATCH_CORE_V2": "0"}) is False
+    assert core_v2_enabled_from_env({"AGENT_DISPATCH_CORE_V2": "false"}) is False
+    assert core_v2_enabled_from_env({"AGENT_DISPATCH_CORE_V2": "no"}) is False
+    assert core_v2_enabled_from_env({"AGENT_DISPATCH_CORE_V2": "off"}) is False
     assert core_v2_enabled_from_env({"AGENT_DISPATCH_CORE_V2": "1"}) is True
     assert core_v2_enabled_from_env({"AGENT_DISPATCH_CORE_V2": "true"}) is True
 

@@ -11,6 +11,17 @@ from .bridge_adapter import (
     build_authorization_header,
     resolve_bridge_config_dir,
 )
+from .bridge_sync import (
+    enqueue_core_v2_inbox_and_wake,
+    format_closeout_inbox_body,
+    format_steer_inbox_body,
+    is_core_v2_managed_task,
+)
+from .lane_runner import (
+    can_run_local_headless_lane_v2,
+    format_lane_launch_prompt,
+    run_local_headless_lane_v2,
+)
 from .runtime import (
     CORE_V2_ENV,
     core_v2_enabled_from_env,
@@ -85,10 +96,17 @@ __all__ = [
     "WorkspaceAuthority",
     "WorktreesWorkspaceAuthority",
     "build_authorization_header",
+    "can_run_local_headless_lane_v2",
     "core_v2_enabled_from_env",
     "create_supervisor_v2",
+    "enqueue_core_v2_inbox_and_wake",
+    "format_closeout_inbox_body",
+    "format_lane_launch_prompt",
+    "format_steer_inbox_body",
+    "is_core_v2_managed_task",
     "park_dedup_key_for",
     "resolve_bridge_config_dir",
+    "run_local_headless_lane_v2",
     "run_supervisor_v2_loop",
     "session_dedup_key_for",
     "stop_dedup_key_for",

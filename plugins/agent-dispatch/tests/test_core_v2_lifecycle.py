@@ -280,18 +280,20 @@ def test_full_multi_round_review_suspend_resume_steer_closeout(tmp_path: Path) -
     assert r6.resumed_tasks == [t1.id]
     assert bridge.prompt_calls[-1][1].startswith("PR #1 merged;")
 
-    # Reviewer cleans up and submits; Bridge session ends, workspace stays until evaluator completes.
+    # Reviewer cleans up and submits; both Bridge session and workspace stay retained while
+    # awaiting verification so a rejection can resume the exact submitting conversation.
     store.submit_task(t1.id, "sup-review", result={"closed_out": True}, now=180.0)
     r7 = sup.run_cycle(now=185.0)
-    assert "v2-sess-1" in bridge.stop_calls
+    assert "v2-sess-1" not in bridge.stop_calls
     assert "wt-1" not in workspaces.released
     assert store.active_attachment(t1.id) is not None
     assert r7.cleaned_attachments == []
 
-    # Evaluator verifies -> complete_task -> supervisor releases wt-1 and detaches attachment!
+    # Evaluator verifies -> complete_task -> supervisor stops v2-sess-1, releases wt-1, and detaches!
     store.complete_task(t1.id, note="verified", now=190.0)
     r8 = sup.run_cycle(now=195.0)
     assert r8.cleaned_attachments == [t1.id]
+    assert "v2-sess-1" in bridge.stop_calls
     assert "wt-1" in workspaces.released
     assert store.active_attachment(t1.id) is None
     store.close()

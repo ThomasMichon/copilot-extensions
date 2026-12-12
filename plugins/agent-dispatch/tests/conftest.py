@@ -37,7 +37,11 @@ def isolated_service_environment(
 
 
 @pytest.fixture(autouse=True)
-def _isolate_discovery(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def _isolate_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+) -> None:
     """Isolate endpoint discovery from ambient machine state, suite-wide.
 
     Without this, any test that resolves the local endpoint (``client_url`` /
@@ -63,6 +67,13 @@ def _isolate_discovery(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # same as `AGENT_DISPATCH_SELF_RETIRE`/`AGENT_DISPATCH_ABANDONED_PASSIVE_REAP`
     # already do above this fixture's defaults (last `setenv` wins).
     monkeypatch.setenv("AGENT_DISPATCH_SELF_UPDATE", "0")
+    # ``core_v2`` local headless lane wiring is default-ON in production; keep
+    # legacy non-core_v2 supervisor unit tests (which mock V1 ``Supervisor``/
+    # ``make_headless_spawn``) hermetic unless the test exercises core_v2 directly.
+    if "test_core_v2" in request.node.nodeid:
+        monkeypatch.delenv("AGENT_DISPATCH_CORE_V2", raising=False)
+    else:
+        monkeypatch.setenv("AGENT_DISPATCH_CORE_V2", "0")
     # Isolate every test from this (or any) machine's real installed
     # service.env (read by `apply_service_env_overlay`, called from both
     # `__main__.py`'s first-use bootstrap and `coordinator_cli.py`'s own

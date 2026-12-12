@@ -438,6 +438,9 @@ class QueueLifecycleMixin(QueueProgressMixin, QueueLifecycleHost):
                 " hold_at = NULL, updated_at = ? WHERE id = ?",
                 (ts, task_id),
             )
+            from .core_v2.bridge_sync import flush_deferred_core_v2_closeout
+
+            flush_deferred_core_v2_closeout(conn, task_id, ts=ts)
             self._audit(
                 conn,
                 task_id,

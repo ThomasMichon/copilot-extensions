@@ -240,8 +240,12 @@ class LivenessMixin:
             # so this snapshot stays consistent with the held-task read above.
             specs = []
             bodies: dict[str, frozenset[tuple[str, str | None, int | None]]] = {}
+            from .core_v2.bridge_sync import is_core_v2_managed_task
+            from .queue_pool_placement import pool_assignment
+
             for row in held:
-                from .queue_pool_placement import pool_assignment
+                if is_core_v2_managed_task(conn, row["id"]):
+                    continue
                 if row["owner"] is None and pool_assignment(conn, row["id"]) is not None:
                     continue
                 machine, _sep, worktree = (row["owner"] or "").partition("/")
