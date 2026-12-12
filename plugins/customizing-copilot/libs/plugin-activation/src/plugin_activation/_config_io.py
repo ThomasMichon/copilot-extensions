@@ -5,19 +5,20 @@ from __future__ import annotations
 import collections
 import copy
 from dataclasses import dataclass, field
+import importlib
 import os
 from pathlib import Path
 import threading
 import time
 from typing import Any
 
-import yaml
 from dropin_registry import Finding, ScanAuthority
 from plugin_resolve import RepoPluginSettings, split_source
 
 from ._findings import _combine_authority, _finding
 from .state import PluginStateError, read_json_object_with_stat
 
+yaml: Any = importlib.import_module("yaml")
 _FastSafeLoader: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 _YAML_CACHE_MAX = 64
 _YAML_SETTLE_NS = 1_000_000_000

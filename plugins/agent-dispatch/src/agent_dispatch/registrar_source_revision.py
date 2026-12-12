@@ -75,10 +75,12 @@ def begin_source_revision(root: Path) -> SourceRevision:
         combined = _git_text(root, "rev-parse", "--show-toplevel", "--verify", "HEAD")
         if not combined:
             return SourceRevision()
-        lines = combined.splitlines()
-        if len(lines) != 2:
+        trimmed = combined.rstrip("\r\n")
+        if "\n" not in trimmed:
             return SourceRevision()
-        toplevel, revision = lines[0].strip(), lines[1].strip()
+        toplevel, revision = trimmed.rsplit("\n", 1)
+        toplevel = toplevel.rstrip("\r")
+        revision = revision.strip()
         if not toplevel or Path(toplevel).resolve() != root:
             return SourceRevision()
         if _OBJECT_ID.fullmatch(revision):
