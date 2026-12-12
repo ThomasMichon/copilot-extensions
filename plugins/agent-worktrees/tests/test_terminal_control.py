@@ -603,6 +603,37 @@ def test_review_round2_persistence_concurrency_timeout_reconcile_legacy_and_main
     assert replayed["replayed"] is True
     assert len(shared_backend.opened) == 1
 
+    # After mux restart (incarnation change or replaced pane), stale receipt is rejected
+    shared_backend._incarnation = "mux-inc-2"
+    stale_replay = rt2.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["echo", "hi"],
+        "worktree_id": "persist-wt-77aa",
+        "operation_key": "persist-key-1",
+    })
+    assert stale_replay["ok"] is False
+    assert stale_replay["error"]["code"] == "stale-receipt"
+    shared_backend._incarnation = "mux-inc-1"
+
+    # Relative --cwd on CLI is resolved to an absolute client path before dispatch
+    rel_payload = terminal_control_cli._build_payload(
+        terminal_control_cli._build_parser().parse_args(["open", "--cwd", ".", "--", "echo"])
+    )
+    assert Path(rel_payload["cwd"]).is_absolute()
+
+    # Custom title without worktree_id is rejected even when cwd encodes worktree_id
+    bad_title_with_cwd = rt1.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["echo"],
+        "tab_title": "shell",
+        "cwd": "/src/.worktrees/demo/persist-wt-77aa",
+        "worktree_id": "persist-wt-77aa",
+    })
+    assert bad_title_with_cwd["ok"] is False
+    assert bad_title_with_cwd["error"]["code"] == "invalid-request"
+
     # 2. Pre-effect admission failure clears pending claim so a later valid owner can retry
     allow_rt = {"ok": False}
     rt_gated = terminal_control.TerminalControlRuntime(

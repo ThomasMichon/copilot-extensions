@@ -334,7 +334,7 @@ class TerminalControlRuntime:
         if tab_title is None and worktree_id is not None:
             tab_title = worktree_id
         elif worktree_id is not None and tab_title is not None:
-            if infer_worktree_id(tab_title=tab_title, cwd=cwd or "") != worktree_id:
+            if infer_worktree_id(tab_title=tab_title) != worktree_id:
                 raise TerminalControlError(
                     f"custom tab_title {tab_title!r} does not carry worktree_id {worktree_id!r}; "
                     "include the worktree_id in tab_title (or omit tab_title) so the pane stays addressable across restarts"
@@ -377,7 +377,37 @@ class TerminalControlRuntime:
                         and existing_rec.get("status") == "resolved"
                         and isinstance(existing_rec.get("result"), dict)
                     ):
-                        replayed = {**existing_rec["result"], "replayed": True}
+                        cached_res = existing_rec["result"]
+                        stored_inc = existing_rec.get("incarnation")
+                        current_inc = backend.incarnation()
+                        cached_pid = cached_res.get("pane_id")
+                        cached_title = existing_rec.get("tab_title")
+                        cached_wt = existing_rec.get("worktree_id")
+                        stale = stored_inc != current_inc or type(cached_pid) is not int
+                        if not stale:
+                            try:
+                                live_panes = backend.list_panes()
+                            except TerminalControlError:
+                                stale = True
+                            else:
+                                live_match = [p for p in live_panes if p.pane_id == cached_pid]
+                                if len(live_match) != 1:
+                                    stale = True
+                                else:
+                                    pane = live_match[0]
+                                    if isinstance(cached_wt, str) and cached_wt and pane.worktree_id != cached_wt:
+                                        stale = True
+                                    if isinstance(cached_title, str) and cached_title and pane.tab_title != cached_title:
+                                        stale = True
+                        if stale:
+                            stale_err = error_envelope(
+                                "stale-receipt",
+                                f"prior open receipt for operation_key {operation_key!r} is stale after pane close or mux restart; inspect terminal.list and retry with a new operation_key",
+                            )
+                            if inflight is not None:
+                                inflight.result = stale_err
+                            return stale_err
+                        replayed = {**cached_res, "replayed": True}
                         if inflight is not None:
                             inflight.result = replayed
                             inflight.ok = True
@@ -429,7 +459,16 @@ class TerminalControlRuntime:
                 **({"operation_key": operation_key, "replayed": False} if operation_key is not None else {}),
             }
             if claimed_key and operation_key is not None:
-                self._finalize_open_key(operation_key, status="resolved", payload={"result": result})
+                self._finalize_open_key(
+                    operation_key,
+                    status="resolved",
+                    payload={
+                        "result": result,
+                        "incarnation": backend.incarnation(),
+                        "tab_title": tab_title,
+                        "worktree_id": worktree_id,
+                    },
+                )
                 claimed_key = False
             if inflight is not None:
                 inflight.result = result

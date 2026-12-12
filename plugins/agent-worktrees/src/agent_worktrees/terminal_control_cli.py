@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import math
+from pathlib import Path
 from typing import Any
 
 from . import output, terminal_control
@@ -92,7 +93,7 @@ def _build_payload(args: argparse.Namespace) -> dict[str, Any]:
         if raw_argv:
             payload["argv"] = raw_argv
         if args.cwd is not None:
-            payload["cwd"] = args.cwd
+            payload["cwd"] = str(Path(args.cwd).expanduser().resolve())
         if args.window_id is not None:
             payload["window_id"] = args.window_id
         if args.new_window:
