@@ -38,6 +38,7 @@ def render_wezterm_bridge_lua(
     sync_key: str = "R",
     sync_mods: str = "CTRL|SHIFT",
     restore_on_startup: bool = False,
+    refresh_interval_s: int = 5,
 ) -> str:
     """Render the self-contained ``worktree_manager_bridge.lua`` module."""
     if not _SAFE_PROJECT_RE.fullmatch(project.strip()):
@@ -52,6 +53,8 @@ def render_wezterm_bridge_lua(
         raise ValueError(f"invalid sync_mods: {sync_mods!r}")
     if not manager_cmd.strip() or any(ch in manager_cmd for ch in ("\n", "\r", "\x00")):
         raise ValueError("invalid manager_cmd")
+    if type(refresh_interval_s) is not int or refresh_interval_s < 1 or refresh_interval_s > 300:
+        raise ValueError("refresh_interval_s must be an integer between 1 and 300")
 
     q_project = _lua_quote(project.strip())
     q_manager = _lua_quote(manager_cmd.strip())
@@ -79,7 +82,11 @@ local DEFAULTS = {{
   sync_key = {q_sync_key},
   sync_mods = {q_sync_mods},
   restore_on_startup = {lua_restore},
+  refresh_interval_s = {refresh_interval_s},
 }}
+
+local LIVE_TITLES = {{}}
+local LAST_REFRESH_AT = 0
 
 local function merge_opts(opts)
   local merged = {{}}
@@ -109,14 +116,53 @@ local function fetch_snapshot(opts)
   return data
 end
 
+local function refresh_live_titles(opts, force)
+  local now = os.time()
+  if not force and (now - LAST_REFRESH_AT) < (opts.refresh_interval_s or 5) then
+    return
+  end
+  LAST_REFRESH_AT = now
+  local snap = fetch_snapshot(opts)
+  if not snap or type(snap.entries) ~= "table" then
+    return
+  end
+  local updated = {{}}
+  for _, entry in ipairs(snap.entries) do
+    if entry.worktree_id and entry.tab_title then
+      if entry.origin_env_id then
+        updated[entry.origin_env_id .. "::" .. entry.worktree_id] = entry.tab_title
+      end
+      if not updated[entry.worktree_id] or entry.is_local then
+        updated[entry.worktree_id] = entry.tab_title
+      end
+    end
+  end
+  LIVE_TITLES = updated
+end
+
+local function extract_worktree_id(text)
+  if not text or #text == 0 then
+    return nil
+  end
+  return string.match(text, "([a-z][a-z0-9]*%-[a-z][a-z0-9]*%-[0-9a-f][0-9a-f][0-9a-f][0-9a-f])")
+end
+
 local function build_tab_title(tab)
+  local pane = tab.active_pane
+  local uv = (pane and pane.user_vars) or nil
+  local wt_id = (uv and uv.WT_ID) or extract_worktree_id(tab.tab_title) or extract_worktree_id(pane and pane.title)
+  local origin = uv and uv.WT_ORIGIN
+  if origin and wt_id and LIVE_TITLES[origin .. "::" .. wt_id] then
+    return LIVE_TITLES[origin .. "::" .. wt_id]
+  end
+  if wt_id and LIVE_TITLES[wt_id] then
+    return LIVE_TITLES[wt_id]
+  end
   local explicit = tab.tab_title
   if explicit and #explicit > 0 then
     return explicit
   end
-  local pane = tab.active_pane
-  if pane and pane.user_vars then
-    local uv = pane.user_vars
+  if uv then
     if uv.WT_TAB_TITLE and #uv.WT_TAB_TITLE > 0 then
       return uv.WT_TAB_TITLE
     end
@@ -135,6 +181,10 @@ end
 
 function M.apply_to_config(config, opts)
   local cfg = merge_opts(opts)
+
+  wezterm.on("update-status", function(_window, _pane)
+    refresh_live_titles(cfg, false)
+  end)
 
   wezterm.on("format-tab-title", function(tab, _tabs, _panes, _config, _hover, max_width)
     local title = build_tab_title(tab)
@@ -167,8 +217,11 @@ function M.apply_to_config(config, opts)
         if entry.title and #entry.title > 0 then
           label = label .. "  --  " .. entry.title
         end
+        local composite_id = (entry.origin_env_id and (#entry.origin_env_id > 0))
+          and (entry.origin_env_id .. "::" .. entry.worktree_id)
+          or entry.worktree_id
         table.insert(choices, {{
-          id = entry.worktree_id,
+          id = composite_id,
           label = label,
         }})
       end
@@ -185,10 +238,18 @@ function M.apply_to_config(config, opts)
             if not id then
               return
             end
-            wezterm.run_child_process({{
+            local origin, wt = string.match(id, "^([^:]+:[^:]+)::(.+)$")
+            local cmd = {{
               cfg.manager_cmd, "terminal", "jump",
-              "--project", cfg.project, "--worktree-id", id, "--json",
-            }})
+              "--project", cfg.project,
+              "--worktree-id", wt or id,
+              "--json",
+            }}
+            if origin then
+              table.insert(cmd, "--origin-env-id")
+              table.insert(cmd, origin)
+            end
+            wezterm.run_child_process(cmd)
           end),
         }}),
         pane

@@ -25,7 +25,8 @@ from typing import Any
 
 from machine_transport import resolve_machine_selection, resolve_ssh_target
 
-from . import machine_roster, remote_terminal_launch
+from . import agent_plugin_runtime, machine_roster, remote_terminal_launch
+from .worktree_reporting_contract import parse_reporting_context
 
 _MAX_FRAME_BYTES = 256 * 1024
 _DEFAULT_TIMEOUT_S = 2.0
@@ -86,7 +87,10 @@ def _default_runtime_home() -> Path:
     override = os.environ.get("AGENT_WORKTREES_HOME", "").strip()
     if override:
         return Path(override).expanduser()
-    return Path.home() / ".agent-worktrees"
+    slot = agent_plugin_runtime.resolve_installed_plugin_slot("agent-worktrees")
+    if slot is not None:
+        return slot.parent.parent
+    return agent_plugin_runtime.legacy_plugin_root("agent-worktrees")
 
 
 def _resident_call(
@@ -133,6 +137,26 @@ def call_resident_terminal_control(
     timeout: float = 5.0,
 ) -> dict[str, Any]:
     """Invoke ``terminal-control-v1`` on the local resident ``status-monitor``."""
+    health = _resident_call("health", {}, runtime_home=runtime_home, timeout=min(timeout, 1.0))
+    if health is None:
+        return {
+            "ok": False,
+            "contract_version": 1,
+            "error": {
+                "code": "monitor-unavailable",
+                "message": "resident status-monitor is unavailable",
+            },
+        }
+    caps = health.get("capabilities")
+    if not isinstance(caps, list) or "terminal-control-v1" not in caps:
+        return {
+            "ok": False,
+            "contract_version": 1,
+            "error": {
+                "code": "capability-unavailable",
+                "message": "resident status-monitor does not advertise terminal-control-v1",
+            },
+        }
     result = _resident_call(
         "terminal-control",
         {"contract_version": 1, **payload},
@@ -145,7 +169,7 @@ def call_resident_terminal_control(
             "contract_version": 1,
             "error": {
                 "code": "monitor-unavailable",
-                "message": "resident status-monitor is unavailable or lacks terminal-control-v1",
+                "message": "resident status-monitor terminal-control request failed",
             },
         }
     return result
@@ -153,7 +177,7 @@ def call_resident_terminal_control(
 
 def format_machine_tag(machine: str, env: str = "") -> str:
     """Render a compact, readable machine/environment badge for tab titles."""
-    clean_machine = re.sub(r"[^A-Za-z0-9._-]+", "", (machine or "").strip()) or "local"
+    clean_machine = re.sub(r"[^A-Za-z0-9._-]+", "", (machine or "").strip()) or "unknown"
     clean_env = (env or "").strip().lower()
     if len(clean_machine) > 12:
         clean_machine = clean_machine[:12]
@@ -232,6 +256,7 @@ def format_tab_title(
 class TerminalWorktreeEntry:
     """Unified local + mirrored remote worktree descriptor for terminal bridges."""
 
+    origin_env_id: str
     project: str
     worktree_id: str
     id4: str
@@ -240,6 +265,7 @@ class TerminalWorktreeEntry:
     machine: str
     env: str
     is_local: bool
+    status: str
     state: str
     dirty: bool
     live_pulse: bool
@@ -256,6 +282,7 @@ class TerminalWorktreeEntry:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "origin_env_id": self.origin_env_id,
             "project": self.project,
             "worktree_id": self.worktree_id,
             "id4": self.id4,
@@ -264,6 +291,7 @@ class TerminalWorktreeEntry:
             "machine": self.machine,
             "env": self.env,
             "is_local": self.is_local,
+            "status": self.status,
             "state": self.state,
             "dirty": self.dirty,
             "live_pulse": self.live_pulse,
@@ -312,17 +340,21 @@ def build_direct_attach_argv(
         safe_session = _validate_safe_token(mux_session, _SAFE_MUX_SESSION_RE, "mux_session")
         if is_local:
             mux_bin = local_mux_bin or ("psmux" if is_windows else "tmux")
-            return [mux_bin, "attach-session", "-t", f"={safe_session}"]
+            # psmux rejects tmux's '=' exact-match prefix; use bare targets for psmux.
+            is_psmux = Path(mux_bin).stem.lower() == "psmux"
+            target = safe_session if is_psmux else f"={safe_session}"
+            return [mux_bin, "attach-session", "-t", target]
         alias = (ssh_alias or "").strip()
         if alias and not alias.startswith("-") and not any(ch.isspace() for ch in alias):
             shell = (ssh_shell or ("pwsh" if is_windows else "bash")).strip().lower()
             if shell in {"pwsh", "powershell", "pwsh.exe", "powershell.exe"}:
                 remote_cmd = remote_terminal_launch.shell_command(
-                    shell, ["psmux", "attach-session", "-t", f"={safe_session}"],
+                    shell, ["psmux", "attach-session", "-t", safe_session],
                 )
             else:
                 remote_cmd = f"tmux attach-session -t ={shlex.quote(safe_session)}"
             return ["ssh", "-t", alias, remote_cmd]
+        return []
 
     if is_local:
         cmd = (project_command or safe_project).strip()
@@ -336,8 +368,8 @@ def build_direct_attach_argv(
         )
         return ["ssh", "-t", alias, remote_cmd]
 
-    cmd = (project_command or safe_project).strip()
-    return [cmd, "--worktree-id", safe_wt]
+    # Remote destination without a usable SSH profile must not silently launch locally.
+    return []
 
 
 def build_parked_resume_argv(
@@ -369,11 +401,24 @@ def build_parked_resume_argv(
     return argv
 
 
+def _normalize_env_label(env: str) -> str:
+    norm = (env or "").strip().lower()
+    if norm in {"win", "windows", "win32"}:
+        return "windows"
+    if norm == "wsl":
+        return "wsl"
+    if norm == "linux":
+        return "linux"
+    return norm or ("windows" if os.name == "nt" else "linux")
+
+
 def _entry_from_row(
     row: Mapping[str, Any],
     *,
     project: str,
     is_local: bool,
+    origin_env_id: str = "",
+    reporting_context: Mapping[str, Any] | None = None,
     fallback_machine: str = "",
     fallback_env: str = "",
     ssh_alias: str | None = None,
@@ -385,19 +430,49 @@ def _entry_from_row(
         return None
     codename, id4 = derive_codename_and_id4(wt_id, str(row.get("codename") or ""))
     title = str(row.get("title") or "").strip()
-    machine = str(row.get("machine") or fallback_machine or "local").strip()
-    env = str(row.get("environment") or row.get("env") or row.get("platform") or fallback_env or "").strip()
-    state = str(row.get("status") or row.get("state") or "").strip().lower()
+
+    if reporting_context is not None:
+        if reporting_context.get("status") == "resolved":
+            machine = str(reporting_context.get("machine") or "").strip()
+            env = str(reporting_context.get("environment") or "").strip()
+        else:
+            # Explicitly unavailable reporter must not revive stale row naming.
+            machine = ""
+            env = str(fallback_env or "").strip()
+    else:
+        machine = str(row.get("machine") or fallback_machine or "").strip()
+        env = str(row.get("environment") or row.get("env") or row.get("platform") or fallback_env or "").strip()
+
+    norm_env = _normalize_env_label(env)
+    resolved_origin = (
+        origin_env_id.strip().lower()
+        if origin_env_id.strip()
+        else f"{(machine or 'local').lower()}:{norm_env}"
+    )
+
+    lifecycle_status = str(row.get("status") or "").strip().lower()
+    disposition_state = str(row.get("state") or "").strip().lower()
     dirty = bool(row.get("dirty") or row.get("has_uncommitted_changes"))
-    mux_session_raw = str(row.get("mux_session") or row.get("tmux_session") or "").strip()
-    mux_live = bool(row.get("mux_live") or row.get("tmux_live") or row.get("has_live_mux"))
-    if not mux_session_raw and mux_live:
-        mux_session_raw = f"wt-{wt_id.replace('.', '_')}"
+    if not dirty and disposition_state in {"dirty", "uncommitted", "modified"}:
+        dirty = True
+
+    # Real worktrees_projection rows emit mux_session as a bool (True -> live wt-<id> session).
+    raw_mux_session = row.get("mux_session")
+    canonical_mux_name = f"wt-{wt_id.replace('.', '_')}"
+    if isinstance(raw_mux_session, bool):
+        mux_live = raw_mux_session
+        mux_session_raw = canonical_mux_name if raw_mux_session else ""
+    else:
+        mux_session_raw = str(raw_mux_session or row.get("tmux_session") or "").strip()
+        mux_live = bool(row.get("mux_live") or row.get("tmux_live") or row.get("has_live_mux"))
+        if not mux_session_raw and mux_live:
+            mux_session_raw = canonical_mux_name
     mux_session = mux_session_raw if mux_session_raw and _SAFE_MUX_SESSION_RE.fullmatch(mux_session_raw) else None
+
     live_pulse = bool(
         row.get("live_pulse")
         or row.get("agent_active")
-        or (mux_live and state in _ACTIVE_STATES)
+        or (mux_live and lifecycle_status in _ACTIVE_STATES)
     )
     recovery_candidate = bool(row.get("recovery_candidate", False))
     startup_policy = str(row.get("startup_policy") or "manual").strip().lower()
@@ -410,7 +485,7 @@ def _entry_from_row(
         env=env,
         worktree_id=wt_id,
         codename=codename,
-        state=state,
+        state=disposition_state,
         dirty=dirty,
         live_pulse=live_pulse,
         recovery_candidate=recovery_candidate,
@@ -428,9 +503,10 @@ def _entry_from_row(
             ssh_shell=ssh_shell,
         )
     )
+    is_terminal = lifecycle_status in _TERMINAL_STATES or disposition_state in _TERMINAL_STATES
     needs_parked = is_local and not mux_live and (
         recovery_candidate or startup_policy == "reopen-tab"
-    ) and state not in _TERMINAL_STATES
+    ) and not is_terminal
     parked_argv = (
         tuple(
             build_parked_resume_argv(
@@ -445,6 +521,7 @@ def _entry_from_row(
         else None
     )
     return TerminalWorktreeEntry(
+        origin_env_id=resolved_origin,
         project=project,
         worktree_id=wt_id,
         id4=id4,
@@ -453,7 +530,8 @@ def _entry_from_row(
         machine=machine,
         env=env,
         is_local=is_local,
-        state=state,
+        status=lifecycle_status,
+        state=disposition_state,
         dirty=dirty,
         live_pulse=live_pulse,
         mux_session=mux_session,
@@ -508,9 +586,13 @@ def read_warm_snapshot(
     )
     local_available = bool(isinstance(local_resp, dict) and local_resp.get("ok") is True)
     entries: list[TerminalWorktreeEntry] = []
-    seen_keys: set[tuple[str, str]] = set()
+    seen_keys: set[tuple[str, str, str]] = set()
 
     if local_available and isinstance(local_resp, dict):
+        try:
+            local_reporter = parse_reporting_context(local_resp)
+        except ValueError:
+            local_reporter = None
         raw_rows = local_resp.get("worktrees")
         if isinstance(raw_rows, list):
             for raw in raw_rows:
@@ -520,10 +602,11 @@ def read_warm_snapshot(
                     raw,
                     project=safe_project,
                     is_local=True,
+                    reporting_context=local_reporter,
                     manager_command=manager_command,
                 )
                 if entry is not None:
-                    seen_keys.add((entry.machine.lower(), entry.worktree_id))
+                    seen_keys.add((entry.origin_env_id, entry.project, entry.worktree_id))
                     entries.append(entry)
 
     mirror_resp = caller(
@@ -534,11 +617,20 @@ def read_warm_snapshot(
     )
     mirror_available = bool(isinstance(mirror_resp, dict) and mirror_resp.get("ok") is True)
     peers: list[dict[str, Any]] = []
+    peer_reporters: dict[str, dict[str, Any] | None] = {}
 
     if mirror_available and isinstance(mirror_resp, dict):
         raw_peers = mirror_resp.get("peers")
         if isinstance(raw_peers, list):
-            peers = [p for p in raw_peers if isinstance(p, dict)]
+            for peer_obj in raw_peers:
+                if isinstance(peer_obj, dict):
+                    peers.append(peer_obj)
+                    origin_key = str(peer_obj.get("origin_env_id") or "").strip().lower()
+                    if origin_key:
+                        try:
+                            peer_reporters[origin_key] = parse_reporting_context(peer_obj)
+                        except ValueError:
+                            peer_reporters[origin_key] = None
         try:
             roster_entries = machine_roster.selected_entries(safe_project)
         except Exception:
@@ -550,15 +642,25 @@ def read_warm_snapshot(
                     continue
                 raw_wt = wrapper.get("wt")
                 wt_row: Mapping[str, Any] = raw_wt if isinstance(raw_wt, Mapping) else wrapper
-                origin = str(wrapper.get("origin_env_id") or "")
+                origin = str(wrapper.get("origin_env_id") or "").strip().lower()
                 origin_machine, _, origin_env = origin.partition(":")
-                machine = str(wt_row.get("machine") or origin_machine or "").strip()
-                env = str(wt_row.get("environment") or wt_row.get("env") or origin_env or "").strip()
-                alias, shell = _resolve_peer_ssh(roster_entries, machine, env)
+                peer_reporter = peer_reporters.get(origin)
+                if peer_reporter is not None and peer_reporter.get("status") == "resolved":
+                    machine = str(peer_reporter.get("machine") or origin_machine or "").strip()
+                    env = str(peer_reporter.get("environment") or origin_env or "").strip()
+                elif peer_reporter is not None:
+                    machine = ""
+                    env = origin_env
+                else:
+                    machine = str(wt_row.get("machine") or origin_machine or "").strip()
+                    env = str(wt_row.get("environment") or wt_row.get("env") or origin_env or "").strip()
+                alias, shell = _resolve_peer_ssh(roster_entries, machine or origin_machine, env)
                 entry = _entry_from_row(
                     wt_row,
                     project=safe_project,
                     is_local=False,
+                    origin_env_id=origin,
+                    reporting_context=peer_reporter,
                     fallback_machine=origin_machine,
                     fallback_env=origin_env,
                     ssh_alias=alias,
@@ -567,7 +669,7 @@ def read_warm_snapshot(
                 )
                 if entry is None:
                     continue
-                key = (entry.machine.lower(), entry.worktree_id)
+                key = (entry.origin_env_id, entry.project, entry.worktree_id)
                 if key in seen_keys:
                     continue
                 seen_keys.add(key)
@@ -634,12 +736,22 @@ def plan_tab_reconcile(
         is_local = bool(entry.get("is_local", True))
         if not is_local and not include_remote:
             continue
+        status = str(entry.get("status") or "").strip().lower()
         state = str(entry.get("state") or "").strip().lower()
-        if state in _TERMINAL_STATES:
+        if status in _TERMINAL_STATES or state in _TERMINAL_STATES:
             continue
 
         desired_title = str(entry.get("tab_title") or "").strip()
-        existing = panes_by_wt.get(wt_id) or []
+        entry_tag = format_machine_tag(
+            str(entry.get("machine") or ""),
+            str(entry.get("env") or ""),
+        ).strip("[]").lower()
+        candidates = panes_by_wt.get(wt_id) or []
+        existing = [
+            pane for pane in candidates
+            if not pane.get("machine")
+            or str(pane.get("machine")).strip().lower() == entry_tag
+        ]
         if existing:
             for pane in existing:
                 pane_id = pane.get("pane_id")

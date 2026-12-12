@@ -39,12 +39,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_argv = sub.add_parser("attach-argv", help="Print the direct attach or parked resume argv for one worktree")
     p_argv.add_argument("--project", required=True, help="Project name")
     p_argv.add_argument("--worktree-id", required=True, help="Target worktree ID")
+    p_argv.add_argument("--origin-env-id", default=None, help="Origin environment ID (<machine>:<env>) to disambiguate")
     p_argv.add_argument("--parked", action="store_true", help="Return the safe parked recovery prompt argv")
     p_argv.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     p_jump = sub.add_parser("jump", help="Focus an open tab for a worktree or open it directly")
     p_jump.add_argument("--project", required=True, help="Project name")
     p_jump.add_argument("--worktree-id", required=True, help="Target worktree ID")
+    p_jump.add_argument("--origin-env-id", default=None, help="Origin environment ID (<machine>:<env>) to disambiguate")
     p_jump.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     p_rec = sub.add_parser(
@@ -97,42 +99,88 @@ def _emit(payload: dict[str, Any], *, as_json: bool) -> None:
     print(json.dumps(payload, indent=2, ensure_ascii=False))
 
 
-def _find_entry(snapshot: dict[str, Any], worktree_id: str) -> dict[str, Any] | None:
+def _find_entry(
+    snapshot: dict[str, Any],
+    worktree_id: str,
+    *,
+    origin_env_id: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
     raw_entries = snapshot.get("entries")
     if not isinstance(raw_entries, list):
-        return None
+        return None, None
+    norm_origin = origin_env_id.strip().lower() if origin_env_id else None
+    matches: list[dict[str, Any]] = []
     for entry in raw_entries:
-        if isinstance(entry, dict) and entry.get("worktree_id") == worktree_id:
-            return entry
-    return None
+        if not isinstance(entry, dict) or entry.get("worktree_id") != worktree_id:
+            continue
+        if norm_origin is not None:
+            if str(entry.get("origin_env_id") or "").strip().lower() == norm_origin:
+                return entry, None
+            continue
+        matches.append(entry)
+    if norm_origin is not None:
+        return None, None
+    if len(matches) == 1:
+        return matches[0], None
+    if len(matches) > 1:
+        origins = ", ".join(str(m.get("origin_env_id") or "?") for m in matches)
+        return None, f"ambiguous worktree_id {worktree_id!r} across origins ({origins}); pass --origin-env-id"
+    return None, None
 
 
-def _run_jump(project: str, worktree_id: str, *, timeout: float) -> dict[str, Any]:
+def _run_jump(
+    project: str,
+    worktree_id: str,
+    *,
+    origin_env_id: str | None = None,
+    timeout: float,
+) -> dict[str, Any]:
     snap = terminal_bridge.read_warm_snapshot(project, timeout=timeout)
-    entry = _find_entry(snap, worktree_id)
+    entry, ambig_err = _find_entry(snap, worktree_id, origin_env_id=origin_env_id)
+    if ambig_err is not None:
+        return {"ok": False, "error": {"code": "ambiguous-target", "message": ambig_err}}
     if entry is None:
         return {
             "ok": False,
             "error": {"code": "not-found", "message": f"worktree {worktree_id!r} not in warm snapshot"},
         }
-    focused = terminal_bridge.call_resident_terminal_control(
-        {"op": "focus", "worktree_id": worktree_id}, timeout=max(timeout, 5.0),
+    panes_resp = terminal_bridge.call_resident_terminal_control(
+        {"op": "list", "worktree_id": worktree_id}, timeout=max(timeout, 5.0),
     )
-    if focused.get("ok") is True:
-        return {"ok": True, "action": "focused", "worktree_id": worktree_id, "result": focused}
+    if panes_resp.get("ok") is not True:
+        return {"ok": False, "action": "focus-failed", "worktree_id": worktree_id, "error": panes_resp.get("error")}
 
-    raw_err = focused.get("error")
-    err_code = raw_err.get("code") if isinstance(raw_err, dict) else None
-    if err_code not in {"not-found"}:
-        return {"ok": False, "action": "focus-failed", "worktree_id": worktree_id, "error": raw_err}
+    entry_tag = terminal_bridge.format_machine_tag(
+        str(entry.get("machine") or ""),
+        str(entry.get("env") or ""),
+    ).strip("[]").lower()
+    raw_panes_val = panes_resp.get("panes")
+    raw_panes: list[Any] = raw_panes_val if isinstance(raw_panes_val, list) else []
+    matching_panes = [
+        p for p in raw_panes
+        if isinstance(p, dict)
+        and (not p.get("machine") or str(p.get("machine")).strip().lower() == entry_tag)
+    ]
+    if matching_panes and type(matching_panes[0].get("pane_id")) is int:
+        pane_id = matching_panes[0]["pane_id"]
+        focused = terminal_bridge.call_resident_terminal_control(
+            {"op": "focus", "pane_id": pane_id}, timeout=max(timeout, 5.0),
+        )
+        if focused.get("ok") is True:
+            return {"ok": True, "action": "focused", "worktree_id": worktree_id, "result": focused}
+        return {"ok": False, "action": "focus-failed", "worktree_id": worktree_id, "error": focused.get("error")}
 
-    argv = entry.get("parked_resume_argv") if (
-        entry.get("recovery_candidate") and not entry.get("mux_live") and entry.get("parked_resume_argv")
-    ) else entry.get("attach_argv")
+    # Prefer the safe parked Resume prompt for EVERY non-live parked entry (both recovery_candidate and reopen-tab).
+    parked_argv = entry.get("parked_resume_argv")
+    argv: Any = (
+        parked_argv
+        if isinstance(parked_argv, list) and parked_argv and not entry.get("mux_live")
+        else entry.get("attach_argv")
+    )
     if not isinstance(argv, list) or not argv:
         return {
             "ok": False,
-            "error": {"code": "invalid-entry", "message": f"no attach command for {worktree_id!r}"},
+            "error": {"code": "unavailable", "message": f"no usable attach command for {worktree_id!r}"},
         }
     opened = terminal_bridge.call_resident_terminal_control(
         {
@@ -235,7 +283,10 @@ def main(argv: list[str]) -> int:
         except ValueError as exc:
             _emit({"ok": False, "error": {"code": "invalid-request", "message": str(exc)}}, as_json=as_json)
             return 2
-        entry = _find_entry(snap, args.worktree_id)
+        entry, ambig_err = _find_entry(snap, args.worktree_id, origin_env_id=args.origin_env_id)
+        if ambig_err is not None:
+            _emit({"ok": False, "error": {"code": "ambiguous-target", "message": ambig_err}}, as_json=as_json)
+            return 1
         if entry is None:
             _emit(
                 {"ok": False, "error": {"code": "not-found", "message": f"worktree {args.worktree_id!r} not found"}},
@@ -249,12 +300,17 @@ def main(argv: list[str]) -> int:
                 as_json=as_json,
             )
             return 1
-        _emit({"ok": True, "worktree_id": args.worktree_id, "tab_title": entry.get("tab_title"), "argv": argv_val}, as_json=as_json)
+        _emit({"ok": True, "worktree_id": args.worktree_id, "origin_env_id": entry.get("origin_env_id"), "tab_title": entry.get("tab_title"), "argv": argv_val}, as_json=as_json)
         return 0
 
     if cmd == "jump":
         try:
-            result = _run_jump(args.project, args.worktree_id, timeout=args.timeout)
+            result = _run_jump(
+                args.project,
+                args.worktree_id,
+                origin_env_id=args.origin_env_id,
+                timeout=args.timeout,
+            )
         except ValueError as exc:
             _emit({"ok": False, "error": {"code": "invalid-request", "message": str(exc)}}, as_json=as_json)
             return 2
