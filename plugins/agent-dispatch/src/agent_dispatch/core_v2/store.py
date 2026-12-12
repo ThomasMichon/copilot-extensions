@@ -393,6 +393,7 @@ class TaskStoreV2(
         ts = time.time() if now is None else float(now)
         payload_dict = dict(payload or {})
         norm_labels = normalize_labels(labels)
+        norm_target_machine = normalized_machine_pin(target_machine)
         hash_payload: dict[str, Any] = {
             "repo": repo,
             "prompt": prompt,
@@ -412,6 +413,8 @@ class TaskStoreV2(
             hash_payload["exclusive_key"] = exclusive_key
         if evaluator_ref is not None:
             hash_payload["evaluator_ref"] = evaluator_ref
+        if norm_target_machine is not None:
+            hash_payload["target_machine"] = norm_target_machine
         req_hash = payload_hash(hash_payload)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")

@@ -450,6 +450,19 @@ def has_retained_legacy_work(
                 "WHERE sr.task_id = tasks.id "
                 f"AND sr.state IN {ACTIVE_LEGACY_RESERVATION_STATES_SQL})"
             )
+            sr_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(spawn_reservations)")}
+            if "task_relationship_required" in sr_cols:
+                legacy_signals.append(
+                    "(tasks.status = 'queued' AND EXISTS (SELECT 1 FROM spawn_reservations sr "
+                    "WHERE sr.task_id = tasks.id AND sr.task_relationship_required = 1))"
+                )
+        if has_table(conn, "task_events"):
+            te_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(task_events)")}
+            if "task_relationship" in te_cols:
+                legacy_signals.append(
+                    "(tasks.status = 'queued' AND EXISTS (SELECT 1 FROM task_events te "
+                    "WHERE te.task_id = tasks.id AND te.task_relationship IS NOT NULL))"
+                )
         submitted_clause = (
             "OR (tasks.status = 'submitted' AND COALESCE(tasks.require_verification, 0) = 1)"
             if has_req_ver

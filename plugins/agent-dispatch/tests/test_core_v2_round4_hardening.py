@@ -1755,3 +1755,177 @@ def test_round9_suspended_release_combined_cap_closeout_owner_selectors_and_lega
         assert combined_gate is not None
         # 1 live V2 worker + 1 live legacy reservation == max_concurrent (2) -> legacy MUST block 3rd!
         assert combined_gate({"id": "third-task"}) is False
+
+
+def test_round10_governed_fallback_mixed_governance_target_machine_idem_and_exclusive_key(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Covers all 4 Round 9 review findings end-to-end."""
+    import json
+    import sqlite3
+    import pytest
+    from agent_dispatch.core_v2 import IdempotencyConflictError, lane_runner, runtime as core_v2_runtime
+    from agent_dispatch.core_v2.admission import has_retained_legacy_work
+    from agent_dispatch.core_v2.lane_runner import mixed_v2_reconciler
+    from agent_dispatch.loop_governance import LoopGovernance
+    from agent_dispatch.queue_records import TaskError
+
+    repo = "forge.example/org/app"
+
+    # --- Finding [1]: Settled yielded task with governed relationship history keeps legacy fallback ---
+    db1 = tmp_path / "r10-gov-rel.db"
+    q1 = TaskQueue(db1)
+    t_gov = q1.create("Yielded governed", repo=repo, prompt="gov", labels=["pr-review"], now=10.0)
+    assert isinstance(t_gov, Task)
+    with sqlite3.connect(str(db1)) as conn:
+        conn.execute(
+            "INSERT INTO task_events (task_id, ts, from_status, to_status, worker, note, task_relationship) "
+            "VALUES (?, ?, 'queued', 'claimed', 'gov-w', 'claim', ?)",
+            (t_gov.id, 11.0, json.dumps({"state": "closed", "request": {"generation": 1}})),
+        )
+        conn.commit()
+    assert has_retained_legacy_work(db1, repo=repo, labels=["pr-review"], machine="host-a") is True
+    args1 = argparse.Namespace(
+        label=["pr-review"],
+        idle_nudge_exempt_label=[],
+        disposable_cli_label=[],
+        supervisor_id="lane:r10-rel",
+        headless_agent="pr-reviewer",
+        max_concurrent=2,
+        max_attempts=3,
+        once=True,
+        charter=None,
+        local=True,
+    )
+    assert not can_run_local_headless_lane_v2(
+        args1, environ={}, repo=repo, db_path=db1, machine="host-a"
+    )
+
+    # --- Finding [3]: create_task request_id fingerprint includes normalized target_machine ---
+    s3 = TaskStoreV2(tmp_path / "r10-idem.db")
+    c_a = s3.create_task(
+        repo=repo, prompt="work", request_id="req-pin-1", target_machine="host-a", now=10.0
+    )
+    # Exact replay with same target_machine succeeds idempotently.
+    c_a_dup = s3.create_task(
+        repo=repo, prompt="work", request_id="req-pin-1", target_machine="host-a", now=11.0
+    )
+    assert c_a_dup.task.id == c_a.task.id and not c_a_dup.created
+    # Reusing request_id with a different target_machine raises IdempotencyConflictError!
+    with pytest.raises(IdempotencyConflictError):
+        s3.create_task(
+            repo=repo, prompt="work", request_id="req-pin-1", target_machine="host-b", now=12.0
+        )
+    # Reusing request_id omitting target_machine also conflicts.
+    with pytest.raises(IdempotencyConflictError):
+        s3.create_task(
+            repo=repo, prompt="work", request_id="req-pin-1", target_machine=None, now=13.0
+        )
+    s3.close()
+
+    # --- Finding [4]: Legacy reserve_spawn(B) blocked while V2 task A holds same exclusive_key ---
+    db4 = tmp_path / "r10-excl.db"
+    q4 = TaskQueue(db4)
+    s4 = TaskStoreV2(db4)
+    b4 = _FakeBridge()
+    w4 = _FakeWorkspaces()
+    t_a = q4.create(
+        "V2 holder A",
+        repo=repo,
+        prompt="a",
+        labels=["pr-review"],
+        exclusive_key="shared-pr:42",
+        now=10.0,
+    )
+    t_b = q4.create(
+        "Legacy contender B",
+        repo=repo,
+        prompt="b",
+        labels=["legacy-lane"],
+        exclusive_key="shared-pr:42",
+        now=11.0,
+    )
+    assert isinstance(t_a, Task) and isinstance(t_b, Task)
+    sup4 = SupervisorV2(
+        store=s4,
+        bridge=b4,
+        workspaces=w4,
+        supervisor_id="lane:r10-excl",
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=2,
+    )
+    assert sup4.run_cycle(now=12.0).dispatched == [t_a.id]
+    with pytest.raises(TaskError, match="exclusive_key"):
+        q4.reserve_spawn(t_b.id, reserved_by="legacy-sup", now=14.0)
+    # After A completes and cleans up, B can be reserved cleanly.
+    q4.complete(t_a.id, "lane:r10-excl", result={"ok": True}, now=16.0)
+    sup4.run_cycle(now=18.0)
+    q4.reserve_spawn(t_b.id, reserved_by="legacy-sup", now=20.0)
+    s4.close()
+
+    # --- Finding [2]: Mixed-fallback V2 reconciler honors shared LoopGovernance backoff ---
+    db2 = tmp_path / "r10-gov-mixed.db"
+    q2 = TaskQueue(db2)
+    s2 = TaskStoreV2(db2)
+    b2 = _FakeBridge()
+    w2 = _FakeWorkspaces()
+    t_v2 = q2.create("Parked V2", repo=repo, prompt="v2", labels=["pr-review"], now=10.0)
+    t_leg = q2.create("Retained legacy", repo=repo, prompt="leg", labels=["pr-review"], now=11.0)
+    assert isinstance(t_v2, Task) and isinstance(t_leg, Task)
+    q2.reserve_spawn(t_leg.id, reserved_by="legacy-sup", now=12.0)
+    sup_init = SupervisorV2(
+        store=s2,
+        bridge=b2,
+        workspaces=w2,
+        supervisor_id="lane:r10-gov",
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=2,
+    )
+    assert sup_init.run_cycle(now=14.0).dispatched == [t_v2.id]
+    q2.suspend(t_v2.id, "lane:r10-gov", reason="wait", now=16.0)
+    q2.submit_steer(t_v2.id, fields={"round": 2}, wake_requested=True, wake_message="Wake", now=18.0)
+    s2.close()
+
+    shared_gov = LoopGovernance()
+    shared_gov.set_recheck_fn(
+        lambda checkpoint: {"status": "backoff", "reason": "maintenance-active", "checkpoint": checkpoint}
+    )
+    real_create = core_v2_runtime.create_supervisor_v2
+
+    def _spy_gov(**kwargs: Any) -> tuple[TaskStoreV2, SupervisorV2]:
+        kwargs["bridge"] = b2
+        kwargs["workspaces"] = w2
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(lane_runner, "create_supervisor_v2", _spy_gov)
+    args2 = argparse.Namespace(
+        label=["pr-review"],
+        idle_nudge_exempt_label=[],
+        disposable_cli_label=[],
+        supervisor_id="lane:r10-gov",
+        headless_agent="pr-reviewer",
+        max_concurrent=4,
+        max_attempts=3,
+        once=True,
+        charter=None,
+        local=True,
+    )
+    with mixed_v2_reconciler(
+        args2,
+        repo=repo,
+        db_path=db2,
+        override_file=tmp_path / "ov3.json",
+        machine="host-a",
+        environ={},
+        governance=shared_gov,
+    ) as (v2_tick, _gate):
+        rep = v2_tick()
+    assert rep is not None
+    assert rep.paused is True
+    assert rep.resumed_tasks == []
+    assert rep.dispatched == []

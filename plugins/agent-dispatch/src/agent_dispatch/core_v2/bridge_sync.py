@@ -99,6 +99,48 @@ def has_retained_core_v2_resources(conn: sqlite3.Connection, task_id: str) -> bo
     return False
 
 
+def conflicting_core_v2_exclusive_holder(
+    conn: sqlite3.Connection,
+    task_id: str,
+    exclusive_key: str | None,
+) -> str | None:
+    """Return another V2-managed task ID actively holding ``exclusive_key`` or a blocking cleanup."""
+    if not exclusive_key or not _column_exists(conn, "tasks", "core_v2_managed"):
+        return None
+    has_att = _table_exists(conn, "task_attachments")
+    has_sc = _table_exists(conn, "v2_session_cleanups")
+    clauses = [
+        "other.status IN ('claimed', 'started')",
+        "(other.status = 'queued' AND other.pending_dedup_key IS NOT NULL "
+        " AND COALESCE(other.pending_launch_attempted, 0) != 0)",
+    ]
+    if has_att:
+        clauses.append(
+            "(other.status IN ('suspended', 'queued') AND other.parked_at IS NULL "
+            " AND EXISTS (SELECT 1 FROM task_attachments a "
+            "   WHERE a.task_id = other.id AND a.detached_at IS NULL))"
+        )
+        clauses.append(
+            "(other.status = 'submitted' AND COALESCE(other.require_verification, 0) = 1 "
+            " AND EXISTS (SELECT 1 FROM task_attachments a "
+            "   WHERE a.task_id = other.id AND a.detached_at IS NULL))"
+        )
+    if has_sc:
+        clauses.append(
+            "EXISTS (SELECT 1 FROM v2_session_cleanups sc "
+            " WHERE sc.task_id = other.id AND sc.blocks_claim = 1)"
+        )
+    row = conn.execute(
+        "SELECT other.id FROM tasks other "  # noqa: S608
+        "WHERE other.id != ? AND other.exclusive_key = ? "
+        "  AND COALESCE(other.core_v2_managed, 0) = 1 "
+        f"  AND ({' OR '.join(clauses)}) "
+        "LIMIT 1",
+        (task_id, exclusive_key),
+    ).fetchone()
+    return str(row["id"]) if row is not None else None
+
+
 def format_steer_inbox_body(
     fields: Mapping[str, Any] | None,
     *,

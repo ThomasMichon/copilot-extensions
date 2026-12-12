@@ -26,7 +26,10 @@ def permits_allocation(task: Mapping[str, object]) -> bool:
 
 
 def require_spawn_intent(conn: sqlite3.Connection, task: Task) -> None:
-    from .core_v2.bridge_sync import has_retained_core_v2_resources
+    from .core_v2.bridge_sync import (
+        conflicting_core_v2_exclusive_holder,
+        has_retained_core_v2_resources,
+    )
     from .queue_standing_schema import require_finite_execution_admission
 
     require_finite_execution_admission(conn, task)
@@ -36,6 +39,11 @@ def require_spawn_intent(conn: sqlite3.Connection, task: Task) -> None:
         raise TaskError(
             f"task {task.id!r} retains active core_v2 session or cleanup resources; "
             "cannot allocate a conflicting legacy spawn reservation"
+        )
+    holder = conflicting_core_v2_exclusive_holder(conn, task.id, task.exclusive_key)
+    if holder is not None:
+        raise TaskError(
+            f"exclusive_key {task.exclusive_key!r} is currently held by core_v2 task {holder!r}"
         )
 
 

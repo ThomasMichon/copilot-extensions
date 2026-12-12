@@ -510,6 +510,7 @@ def mixed_v2_reconciler(
     managed_scope: tuple[str, str] | None = None,
     environ: dict[str, str] | None = None,
     base_capacity_gate: Callable[[Any], bool] | None = None,
+    governance: LoopGovernance | None = None,
 ) -> Iterator[tuple[Callable[[], CycleReport | None], Callable[[Any], bool] | None]]:
     """Run V2-only reconciliation and combined capacity gating alongside a legacy fallback lane."""
     env = os.environ if environ is None else environ
@@ -566,6 +567,7 @@ def mixed_v2_reconciler(
     explicit_local = bool(getattr(args, "local", False))
     raw_auth = env.get(AUTHORITY_ENV, "").strip().lower()
     cli_authority_flag = "--local" if (explicit_local or raw_auth in {"local", "central"}) else None
+    eff_governance = governance if governance is not None else LoopGovernance()
 
     store, supervisor = create_supervisor_v2(
         db_path=eff_db,
@@ -585,6 +587,7 @@ def mixed_v2_reconciler(
             supervisor_id, agents=lane_agents, instance=pool_instance
         ),
         cli_authority_flag=cli_authority_flag,
+        governance=eff_governance,
         auto_suspend_on_idle=auto_suspend_on_idle,
         idle_suspend_grace_seconds=DEFAULT_IDLE_SUSPEND_GRACE_SECONDS,
         pickup_timeout_seconds=DEFAULT_PICKUP_TIMEOUT_SECONDS,

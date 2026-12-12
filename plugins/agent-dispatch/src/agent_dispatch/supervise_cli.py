@@ -930,10 +930,10 @@ def _run_supervise(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
         from .core_v2.lane_runner import mixed_v2_reconciler
+        from .loop_governance import LoopGovernance
 
-        with mixed_v2_reconciler(
-            args, repo=repo, managed_scope=managed_scope, base_capacity_gate=capacity_gate
-        ) as (v2_reconcile, eff_capacity_gate):
+        lane_gov = LoopGovernance()
+        with mixed_v2_reconciler(args, repo=repo, managed_scope=managed_scope, base_capacity_gate=capacity_gate, governance=lane_gov) as (v2_reconcile, eff_capacity_gate):
             sup = Supervisor(
                 c,
                 machine=_registration_scope(args)[0],
@@ -966,6 +966,7 @@ def _run_supervise(args: argparse.Namespace) -> int:
                 # A one-shot poll exits before any grace window could expire.
                 dormant_grace_seconds=0.0 if args.once else _dormant_grace_seconds(),
             )
+            sup._governance = lane_gov
             if args.once:
                 spawned = sup.poll_once()
                 v2_reconcile()
