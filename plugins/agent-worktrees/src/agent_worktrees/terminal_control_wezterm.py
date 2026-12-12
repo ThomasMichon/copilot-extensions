@@ -264,23 +264,24 @@ class WezTermCliBackend:
         return self.executable_path() is not None
 
     @staticmethod
-    def _is_candidate_socket(path: Path) -> bool:
+    def _is_candidate_socket(path: Path, *, standalone_only: bool = False) -> bool:
         name = path.name
         if name.endswith((".txt", ".log")):
             return False
-        if name != "sock" and not name.startswith(
-            ("gui-sock-", "wezterm-mux-sock-", "default-org.wezfurlong.wezterm")
-        ):
+        if standalone_only:
+            if name != "sock":
+                return False
+        elif not name.startswith(("gui-sock-", "wezterm-mux-")):
             return False
         try:
-            st = path.lstat()
+            st = path.stat()
         except OSError:
             return False
         import stat as _stat
 
-        if _stat.S_ISDIR(st.st_mode):
-            return False
-        return True
+        if os.name != "nt":
+            return _stat.S_ISSOCK(st.st_mode)
+        return not _stat.S_ISDIR(st.st_mode)
 
     def _discover_candidate_sockets(self) -> list[Path]:
         candidate_dirs: list[Path] = []
@@ -288,19 +289,19 @@ class WezTermCliBackend:
         if xdg:
             candidate_dirs.append(Path(xdg) / "wezterm")
         candidate_dirs.append(Path.home() / ".local" / "share" / "wezterm")
-        for directory in candidate_dirs:
-            if not directory.is_dir():
-                continue
-            try:
-                socks = sorted(
-                    p for p in directory.iterdir()
-                    if self._is_candidate_socket(p)
-                )
-            except OSError:
-                continue
-            live = [p for p in socks if self._socket_key(p) not in self._dead_sockets]
-            if live:
-                return live
+        existing_dirs = [d for d in candidate_dirs if d.is_dir()]
+        for standalone_only in (False, True):
+            for directory in existing_dirs:
+                try:
+                    socks = sorted(
+                        p for p in directory.iterdir()
+                        if self._is_candidate_socket(p, standalone_only=standalone_only)
+                    )
+                except OSError:
+                    continue
+                live = [p for p in socks if self._socket_key(p) not in self._dead_sockets]
+                if live:
+                    return live
         return []
 
     @staticmethod

@@ -6,8 +6,25 @@ import json
 import os
 import socket
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
+
+
+def _make_mock_sock(path: Path) -> None:
+    if os.name == "nt":
+        path.write_text("", encoding="utf-8")
+        return
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        if len(os.fsencode(path)) < 100:
+            srv.bind(str(path))
+        else:
+            short = Path(tempfile.mkdtemp(prefix="wz-")) / "s"
+            srv.bind(str(short))
+            path.symlink_to(short)
+    finally:
+        srv.close()
 
 import pytest
 
@@ -168,7 +185,7 @@ def test_wezterm_cli_backend_list_open_focus_close_and_headless_kwargs(
     wez_dir = tmp_path / "xdg" / "wezterm"
     wez_dir.mkdir(parents=True)
     sock_file = wez_dir / "gui-sock-test"
-    sock_file.write_text("", encoding="utf-8")
+    _make_mock_sock(sock_file)
     monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "xdg"))
     fake_bin = tmp_path / "wezterm"
@@ -587,7 +604,7 @@ def test_review_regressions_election_empty_args_association_coalescing_and_budge
 
     budget_sock_dir = tmp_path / "budget-xdg" / "wezterm"
     budget_sock_dir.mkdir(parents=True)
-    (budget_sock_dir / "gui-sock-budget").write_text("", encoding="utf-8")
+    _make_mock_sock(budget_sock_dir / "gui-sock-budget")
     monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "budget-xdg"))
     budget_backend = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=slow_spawn_runner)
@@ -966,7 +983,7 @@ def test_review_round3_keyed_close_knowledge_sibling_and_incarnation_parity(
     wez_dir = tmp_path / "xdg" / "wezterm"
     wez_dir.mkdir(parents=True)
     sock_file = wez_dir / "gui-sock-4242"
-    sock_file.write_text("", encoding="utf-8")
+    _make_mock_sock(sock_file)
     fake_bin = tmp_path / "wezterm"
     fake_bin.write_text("stub", encoding="utf-8")
 
@@ -1015,13 +1032,13 @@ def test_wezterm_socket_discovery_ignores_txt_logs_and_finds_windows_sock(
     fake_home = tmp_path / "home"
     wez_dir = fake_home / ".local" / "share" / "wezterm"
     wez_dir.mkdir(parents=True)
-    # Realistic Windows ~/.local/share/wezterm/ layout: log files alongside the actual 'sock'.
+    # Realistic ~/.local/share/wezterm/ layout: log files alongside standalone 'sock'.
     (wez_dir / "log").write_text("", encoding="utf-8")
     (wez_dir / "wezterm-mux-server.exe-log-47044.txt").write_text("log line\n", encoding="utf-8")
     (wez_dir / "wezterm.exe-log-44308.txt").write_text("cli log\n", encoding="utf-8")
     (wez_dir / "gui-sock-dir").mkdir()
     sock = wez_dir / "sock"
-    sock.write_text("", encoding="utf-8")
+    _make_mock_sock(sock)
 
     monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
     monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
@@ -1033,6 +1050,28 @@ def test_wezterm_socket_discovery_ignores_txt_logs_and_finds_windows_sock(
     selected, key, _ = backend._select_socket()
     assert selected == sock
     assert key is not None and "sock" in key
+
+    # On POSIX, a regular file named 'sock' in XDG_RUNTIME_DIR must not hide a real fallback socket.
+    if os.name != "nt":
+        xdg_wez = tmp_path / "xdg" / "wezterm"
+        xdg_wez.mkdir(parents=True)
+        (xdg_wez / "sock").write_text("not-a-socket", encoding="utf-8")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "xdg"))
+        assert backend._discover_candidate_sockets() == [sock]
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+
+    # Primary names (gui-sock-*, wezterm-mux-*) take precedence over standalone 'sock' without causing a tie.
+    gui_sock = wez_dir / "gui-sock-9999"
+    _make_mock_sock(gui_sock)
+    assert backend._discover_candidate_sockets() == [gui_sock]
+    selected_gui, _, _ = backend._select_socket()
+    assert selected_gui == gui_sock
+
+    # Configured wezterm-mux-dev socket is still accepted while .txt/.log siblings remain excluded.
+    gui_sock.unlink()
+    mux_dev = wez_dir / "wezterm-mux-dev"
+    _make_mock_sock(mux_dev)
+    assert backend._discover_candidate_sockets() == [mux_dev]
 
 
 
