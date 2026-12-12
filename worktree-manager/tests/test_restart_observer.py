@@ -637,13 +637,212 @@ def test_unqualified_epoch_preserves_visible_stored_evidence(
     assert report["candidates"][0]["last_positive"]["native_session_id"] == NATIVE_ID
 
 
-@pytest.mark.parametrize("platform", ["win32", "darwin"])
+@pytest.mark.parametrize("platform", ["darwin", "freebsd14"])
 def test_native_epoch_refuses_unqualified_platforms(
     observer_module: ModuleType, monkeypatch: pytest.MonkeyPatch, platform: str,
 ) -> None:
     monkeypatch.setattr(observer_module.sys, "platform", platform)
     with pytest.raises(observer_module.RecoveryEvidenceError, match="not qualified"):
         observer_module.native_epoch()
+
+
+def test_native_epoch_qualifies_windows_machine_guid_and_monotonic_boot_id(
+    observer_module: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    guid = "584ADA9E-0D37-4168-A388-D75E86FA46F5"
+    values: dict[tuple[str, str], tuple[Any, int]] = {
+        (observer_module._WINDOWS_CRYPTO_KEY, "MachineGuid"): (guid, observer_module._REG_SZ),
+        (observer_module._WINDOWS_PREFETCH_KEY, "BootId"): (75, observer_module._REG_DWORD),
+    }
+
+    def fake_read(subkey: str, value_name: str) -> tuple[Any, int]:
+        key = (subkey, value_name)
+        if key not in values:
+            raise FileNotFoundError(key)
+        return values[key]
+
+    monkeypatch.setattr(observer_module.sys, "platform", "win32")
+    monkeypatch.setattr(observer_module, "detect_platform", lambda: "windows")
+    monkeypatch.setattr(observer_module, "_windows_registry_key_exists", lambda _subkey: False)
+    monkeypatch.setattr(observer_module, "_read_windows_registry_value", fake_read)
+
+    epoch = observer_module.native_epoch()
+    assert epoch == observer_module.HostEpoch("windows", guid.lower(), "win-boot-id:75")
+
+
+@pytest.mark.parametrize(
+    ("container_subkey", "container_value"),
+    [
+        (r"SYSTEM\CurrentControlSet\Services\cexecsvc", False),
+        (r"SYSTEM\CurrentControlSet\Control\ContainerType", False),
+        (None, True),
+    ],
+)
+def test_native_epoch_refuses_windows_containers(
+    observer_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    container_subkey: str | None,
+    container_value: bool,
+) -> None:
+    def fake_read(subkey: str, value_name: str) -> tuple[Any, int]:
+        if container_value and subkey == observer_module._WINDOWS_CONTROL_KEY and value_name == "ContainerType":
+            return (1, observer_module._REG_DWORD)
+        raise FileNotFoundError((subkey, value_name))
+
+    monkeypatch.setattr(observer_module.sys, "platform", "win32")
+    monkeypatch.setattr(observer_module, "detect_platform", lambda: "windows")
+    monkeypatch.setattr(
+        observer_module,
+        "_windows_registry_key_exists",
+        lambda subkey: subkey == container_subkey,
+    )
+    monkeypatch.setattr(observer_module, "_read_windows_registry_value", fake_read)
+
+    with pytest.raises(observer_module.RecoveryEvidenceError, match="Container"):
+        observer_module.native_epoch()
+
+
+def test_native_epoch_windows_fails_closed_on_missing_or_invalid_boot_id_and_detects_reboot(
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    guid = "584ada9e-0d37-4168-a388-d75e86fa46f5"
+    monkeypatch.setattr(observer_module.sys, "platform", "win32")
+    monkeypatch.setattr(observer_module, "detect_platform", lambda: "windows")
+    monkeypatch.setattr(observer_module, "_windows_registry_key_exists", lambda _subkey: False)
+
+    # Missing BootId falls back to kernel boot timestamp, and fails closed if that also fails.
+    def missing_boot(subkey: str, value_name: str) -> tuple[Any, int]:
+        if value_name == "MachineGuid":
+            return (guid, observer_module._REG_SZ)
+        raise FileNotFoundError((subkey, value_name))
+
+    monkeypatch.setattr(observer_module, "_read_windows_registry_value", missing_boot)
+    monkeypatch.setattr(observer_module, "_read_windows_boot_time", lambda: 134414622995000000)
+    fallback_epoch = observer_module.native_epoch()
+    assert fallback_epoch == observer_module.HostEpoch("windows", guid, "win-boot-time:134414622995000000")
+
+    def fail_boot_time() -> int:
+        raise OSError("NtQuerySystemInformation unavailable")
+
+    monkeypatch.setattr(observer_module, "_read_windows_boot_time", fail_boot_time)
+    with pytest.raises(observer_module.RecoveryEvidenceError, match="unavailable"):
+        observer_module.native_epoch()
+
+    # Backward clock adjustment (negative / wrapped 64-bit BootTimeBias) must stay positive and stable.
+    assert observer_module._unbiased_windows_boot_time(134414622995000000, -5_000_000) == 134414623000000000
+    assert (
+        observer_module._unbiased_windows_boot_time(134414622995000000, (1 << 64) - 5_000_000)
+        == 134414623000000000
+    )
+
+    # Non-canonical MachineGuid forms (braced, unhyphenated, whitespace) must fail closed.
+    for bad_guid in (
+        "{" + guid + "}",
+        guid.replace("-", ""),
+        f" {guid} ",
+        f"urn:uuid:{guid}",
+    ):
+        def bad_guid_read(subkey: str, value_name: str, *, _g: str = bad_guid) -> tuple[Any, int]:
+            if value_name == "MachineGuid":
+                return (_g, observer_module._REG_SZ)
+            if value_name == "BootId":
+                return (75, observer_module._REG_DWORD)
+            raise FileNotFoundError((subkey, value_name))
+
+        monkeypatch.setattr(observer_module, "_read_windows_registry_value", bad_guid_read)
+        with pytest.raises(observer_module.RecoveryEvidenceError, match="unavailable"):
+            observer_module.native_epoch()
+
+    # Non-positive or wrong-typed BootId must also fail closed.
+    def bad_boot(subkey: str, value_name: str) -> tuple[Any, int]:
+        if value_name == "MachineGuid":
+            return (guid, observer_module._REG_SZ)
+        if value_name == "BootId":
+            return (0, observer_module._REG_DWORD)
+        raise FileNotFoundError((subkey, value_name))
+
+    monkeypatch.setattr(observer_module, "_read_windows_registry_value", bad_boot)
+    with pytest.raises(observer_module.RecoveryEvidenceError, match="unavailable"):
+        observer_module.native_epoch()
+
+    # Verify RestartObserver classifies previous Windows boot as previous-boot-unconfirmed after BootId increment.
+    obs_before = observer_module.RestartObserver(
+        tmp_path,
+        epoch=observer_module.HostEpoch("windows", guid, "win-boot-id:74"),
+        owner_probe=lambda *_: {**owner_result(), "platform": "windows"},
+    )
+    obs_before.observe(mapping, now=10.0)
+
+    def boot_75(subkey: str, value_name: str) -> tuple[Any, int]:
+        if value_name == "MachineGuid":
+            return (guid, observer_module._REG_SZ)
+        if value_name == "BootId":
+            return (75, observer_module._REG_DWORD)
+        raise FileNotFoundError((subkey, value_name))
+
+    monkeypatch.setattr(observer_module, "_read_windows_registry_value", boot_75)
+    obs_after = observer_module.RestartObserver(tmp_path)
+    report = obs_after.startup()
+    assert report["automatic_eligible"] is False
+    assert len(report["candidates"]) == 1
+    assert report["candidates"][0]["reason"] == "previous-boot-unconfirmed"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows live registry check")
+def test_native_epoch_windows_live_host_reads_canonical_guid_and_boot_id(
+    observer_module: ModuleType,
+) -> None:
+    epoch = observer_module.native_epoch()
+    assert epoch.platform == "windows"
+    assert len(epoch.environment_id) == 36
+    assert epoch.boot_id.startswith(("win-boot-id:", "win-boot-time:"))
+    assert int(epoch.boot_id.split(":", 1)[1]) > 0
+    assert observer_module._read_windows_boot_time() > 0
+
+
+def test_read_windows_boot_time_decodes_struct_bias_and_errors(
+    observer_module: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+    from types import SimpleNamespace
+
+    state: dict[str, int] = {"status": 0, "boot": 134414623000000000, "bias": 0}
+
+    def fake_nt_query(info_class: int, buf_ptr: Any, buf_len: int, ret_len_ptr: Any) -> int:
+        assert info_class == 3
+        assert buf_len == 48
+        # Populate SYSTEM_TIMEOFDAY_INFORMATION fields (BootTime@0, BootTimeBias@32) via raw bytes.
+        raw = bytearray(buf_len)
+        raw[0:8] = int(state["boot"]).to_bytes(8, "little", signed=True)
+        raw[32:40] = int(state["bias"]).to_bytes(8, "little", signed=True)
+        ctypes.memmove(buf_ptr, (ctypes.c_char * buf_len).from_buffer(raw), buf_len)
+        return state["status"]
+
+    fake_windll = SimpleNamespace(ntdll=SimpleNamespace(NtQuerySystemInformation=fake_nt_query))
+    monkeypatch.setattr(observer_module.sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+
+    base_ts = observer_module._read_windows_boot_time()
+    assert base_ts == 134414623000000000
+
+    # Paired forward and backward clock adjustments must yield the identical unbiased boot timestamp.
+    state["boot"] = 134414623005000000
+    state["bias"] = 5_000_000
+    assert observer_module._read_windows_boot_time() == base_ts
+    state["boot"] = 134414622995000000
+    state["bias"] = -5_000_000
+    assert observer_module._read_windows_boot_time() == base_ts
+
+    # Non-positive compensated timestamp must raise ValueError.
+    state["boot"] = 100
+    state["bias"] = 200
+    with pytest.raises(ValueError, match="boot timestamp"):
+        observer_module._read_windows_boot_time()
+
+    # Nonzero NTSTATUS must raise OSError.
+    state["status"] = -1073741823
+    with pytest.raises(OSError, match="NTSTATUS"):
+        observer_module._read_windows_boot_time()
 
 
 @pytest.mark.parametrize("platform", ["linux", "wsl"])
