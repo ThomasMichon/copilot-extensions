@@ -4584,6 +4584,7 @@ def test_worktree_backed_launch_forwards_resolved_worktree_dir_to_bridge_core_v2
     import json
     import subprocess
     import urllib.error
+    import urllib.parse
     import urllib.request
 
     from collections.abc import Sequence
@@ -4696,7 +4697,7 @@ def test_worktree_backed_launch_forwards_resolved_worktree_dir_to_bridge_core_v2
                 ).encode(),
             )
         if req.get_method() == "GET" and "/api/v1/agents/" in req.full_url:
-            name = req.full_url.rsplit("/api/v1/agents/", 1)[1]
+            name = urllib.parse.unquote(req.full_url.rsplit("/api/v1/agents/", 1)[1])
             target_type = agent_types.get(name)
             if target_type is None:
                 raise urllib.error.HTTPError(
@@ -4877,32 +4878,47 @@ def test_worktree_backed_launch_forwards_resolved_worktree_dir_to_bridge_core_v2
     assert "target_dir" not in captured_bodies[0]
     store_race.close()
 
-    # 7. SSH-backed registered agent on Linux core_v2 Bridge MUST NOT receive a local checkout path.
+    # 7. SSH-backed registered agent and exact project@agent precedence on Linux core_v2 Bridge:
+    # (a) bare ssh-reviewer -> omits target_dir;
+    # (b) app@local-only-runner registered locally while bare local-only-runner is 404 -> sends target_dir;
+    # (c) app@override-runner registered as SSH while bare override-runner is local -> omits target_dir!
     health_caps.clear()
     health_caps["directory_keyed_creation"] = 1
     health_caps["directory_keyed_creation_replay"] = 1
+    agent_types["app@local-only-runner"] = "local"
+    agent_types["override-runner"] = "local"
+    agent_types["app@override-runner"] = "ssh"
     captured_bodies.clear()
     drop_next_post[0] = False
-    db_ssh = tmp_path / "wt-ssh-agent.db"
-    store_ssh = TaskStoreV2(db_ssh)
-    sup_ssh = SupervisorV2(
-        store=store_ssh,
-        bridge=bridge,
-        workspaces=ws,
-        supervisor_id="lane:wt-ssh",
-        repo="forge.example/org/app",
-        target="ssh-reviewer",
-        labels=["pr-review"],
-    )
-    t_ssh = store_ssh.create_task(
-        repo="forge.example/org/app", prompt="ssh-review", labels=["pr-review"], now=10.0
-    ).task
-    assert sup_ssh.run_cycle(now=12.0).dispatched == [t_ssh.id]
-    assert len(captured_bodies) == 1
-    assert captured_bodies[0]["agent"] == "app@ssh-reviewer"
-    assert captured_bodies[0]["worktree_id"] == "wt-v2-1"
-    assert "target_dir" not in captured_bodies[0]
-    store_ssh.close()
+    for tgt_name, expect_dir in (
+        ("ssh-reviewer", False),
+        ("local-only-runner", True),
+        ("override-runner", False),
+    ):
+        captured_bodies.clear()
+        db_p = tmp_path / f"wt-prec-{tgt_name}.db"
+        store_p = TaskStoreV2(db_p)
+        sup_p = SupervisorV2(
+            store=store_p,
+            bridge=bridge,
+            workspaces=ws,
+            supervisor_id=f"lane:wt-{tgt_name}",
+            repo="forge.example/org/app",
+            target=tgt_name,
+            labels=["pr-review"],
+        )
+        t_p = store_p.create_task(
+            repo="forge.example/org/app", prompt=f"review-{tgt_name}", labels=["pr-review"], now=10.0
+        ).task
+        assert sup_p.run_cycle(now=12.0).dispatched == [t_p.id]
+        assert len(captured_bodies) == 1
+        assert captured_bodies[0]["agent"] == f"app@{tgt_name}"
+        assert captured_bodies[0]["worktree_id"] == "wt-v2-1"
+        if expect_dir:
+            assert captured_bodies[0]["target_dir"] == wt_path
+        else:
+            assert "target_dir" not in captured_bodies[0]
+        store_p.close()
 
     # 8. release_workspace evicts cached path entry.
     assert ws.release_workspace(wt_id, task_id="t1", repo="forge.example/org/app") is True
@@ -4917,11 +4933,16 @@ def test_worktree_dir_capability_gating_through_bridge_receiving_route(
 ) -> None:
     """Verify Linux core_v2, CORE_V2=0, and non-Linux fallback through Bridge's real /health + workspace-creations route."""
     import asyncio
+    import email.message
     import json
     import sys
     import types
+    import urllib.error
+    import urllib.parse
     import urllib.request
     from typing import cast
+
+    from fastapi import HTTPException
 
     root = Path(__file__).resolve().parents[3]
     for pattern in ("plugins/*/src", "libs/*/src"):
@@ -5067,8 +5088,13 @@ def test_worktree_dir_capability_gating_through_bridge_receiving_route(
                 payload = asyncio.run(health_route.health(cast(Any, fake_req)))
                 return _FakeResp(200, json.dumps(payload).encode())
             if req.get_method() == "GET" and "/api/v1/agents/" in req.full_url:
-                name = req.full_url.rsplit("/api/v1/agents/", 1)[1]
-                agent_payload = asyncio.run(agents_route.get_agent(name, cast(Any, fake_req)))
+                name = urllib.parse.unquote(req.full_url.rsplit("/api/v1/agents/", 1)[1])
+                try:
+                    agent_payload = asyncio.run(agents_route.get_agent(name, cast(Any, fake_req)))
+                except HTTPException as exc:
+                    raise urllib.error.HTTPError(
+                        req.full_url, exc.status_code, str(exc.detail), email.message.Message(), None
+                    ) from exc
                 return _FakeResp(200, json.dumps(agent_payload).encode())
             if req.get_method() == "POST" and req.full_url.endswith("/workspace-creations"):
                 assert isinstance(req.data, bytes)

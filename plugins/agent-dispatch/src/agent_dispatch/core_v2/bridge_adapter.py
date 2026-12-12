@@ -447,33 +447,65 @@ class HttpKeyedBridgeClient:
                 )
         return updated_conn
 
-    def _is_local_target(self, target: str | None) -> bool:
-        """Return True only when ``target`` positively resolves to a local execution venue."""
-        if not target or not target.strip():
-            return False
-        raw = target.strip()
-        if raw == "local":
-            return True
-        agent_name = raw.split("@", 1)[1].strip() if "@" in raw else raw
-        if agent_name == "local":
-            return True
-        if not agent_name or ":" in agent_name:
-            return False
-        quoted = urllib.parse.quote(agent_name, safe="")
+    def _lookup_agent_target_type(self, name: str) -> str | None:
+        """Query ``GET /api/v1/agents/{name}``; return ``target_type`` on 200 or ``None`` on 404."""
+        quoted = urllib.parse.quote(name, safe="")
         code, body = self._request_json(
             "GET",
             f"/api/v1/agents/{quoted}",
             allow_statuses=frozenset({404}),
             settle_404_on_discovered=True,
         )
-        return code == 200 and isinstance(body, dict) and body.get("target_type") == "local"
+        if code == 200 and isinstance(body, dict):
+            raw_type = body.get("target_type")
+            return str(raw_type) if isinstance(raw_type, str) else ""
+        return None
 
-    def supports_worktree_directory_creation(self, *, target: str | None = None) -> bool:
+    def _is_local_target(self, target: str | None, *, project: str | None = None) -> bool:
+        """Return True only when the posted target positively resolves to a local execution venue.
+
+        Matches ``agent-bridge``'s resolver precedence: probe the exact qualified
+        ``project@agent`` profile first (when present, its ``target_type`` is
+        authoritative and never falls back to the bare venue), and only fall back
+        to the bare venue when the exact qualified profile is absent (404).
+        """
+        if not target or not target.strip():
+            return False
+        raw = target.strip()
+        if raw == "local" and not (project and project.strip()):
+            return True
+        qualified = (
+            f"{project.strip()}@{raw}"
+            if (project and project.strip() and "@" not in raw)
+            else raw
+        )
+        if qualified == "local":
+            return True
+        if ":" in qualified:
+            return False
+        exact_type = self._lookup_agent_target_type(qualified)
+        if exact_type is not None:
+            return exact_type == "local"
+        if "@" not in qualified:
+            return False
+        venue = qualified.split("@", 1)[1].strip()
+        if venue == "local":
+            return True
+        if not venue or ":" in venue:
+            return False
+        return self._lookup_agent_target_type(venue) == "local"
+
+    def supports_worktree_directory_creation(
+        self,
+        *,
+        target: str | None = None,
+        project: str | None = None,
+    ) -> bool:
         """Return whether Bridge supports sending ``target_dir`` alongside ``worktree_id`` for ``target``."""
         conn = self._require_workspace_creation_protocol()
         if not conn.directory_creation_supported:
             return False
-        return self._is_local_target(target)
+        return self._is_local_target(target, project=project)
 
     def require_workspace_creation_support(
         self,
@@ -551,7 +583,8 @@ class HttpKeyedBridgeClient:
         can_send_wt_dir = False
         if resolved_wt_dir and not replay_only:
             can_send_wt_dir = bool(
-                conn.directory_creation_supported and self._is_local_target(target)
+                conn.directory_creation_supported
+                and self._is_local_target(target, project=project)
             )
             if require_worktree_dir and not can_send_wt_dir:
                 raise BridgePreAdmissionError(

@@ -703,11 +703,12 @@ class _SupervisorSubmittedMixin:
                 )
                 if callable(supports_wt_dir):
                     wt_params = inspect.signature(supports_wt_dir).parameters
-                    can_use_wt_dir = bool(
-                        supports_wt_dir(target=eff_target)
-                        if "target" in wt_params
-                        else supports_wt_dir()
-                    )
+                    wt_kw: dict[str, Any] = {}
+                    if "target" in wt_params:
+                        wt_kw["target"] = eff_target
+                    if "project" in wt_params:
+                        wt_kw["project"] = ensure_kwargs.get("project")
+                    can_use_wt_dir = bool(supports_wt_dir(**wt_kw))
                 else:
                     can_use_wt_dir = True
                 if (
