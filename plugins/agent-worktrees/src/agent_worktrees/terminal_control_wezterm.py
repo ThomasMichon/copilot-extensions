@@ -16,14 +16,13 @@ from urllib.parse import unquote, urlparse
 
 from agent_procutil import no_window_kwargs
 
+from . import worktree_naming
+
 DEFAULT_COMMAND_TIMEOUT_S = 5.0
 ENV_WEZTERM_BIN = "AGENT_WORKTREES_WEZTERM_BIN"
 _MIN_OPTIONAL_STAGE_BUDGET_S = 0.15
 
-_WORKTREE_ID_RE = re.compile(
-    r"(?<![a-z0-9-])([a-z][a-z0-9]*-[a-z][a-z0-9]*-[0-9a-f]{4}(?:-k)?)(?![a-z0-9-])"
-)
-_MUX_SESSION_RE = re.compile(r"\bwt-([a-z0-9][a-z0-9._-]{2,63})\b")
+_TOKEN_TRIM = "[](){}<>,;:\"'`|"
 _WORKTREES_PATH_RE = re.compile(
     r"(?:^|[\\/])(?:\.worktrees[\\/][^\\/]+[\\/]|[^\\/]+\.worktrees[\\/])"
     r"([a-z0-9][a-z0-9._-]{2,63})(?:[\\/]|$)",
@@ -32,6 +31,24 @@ _WORKTREES_PATH_RE = re.compile(
 _MACHINE_TAG_RE = re.compile(r"^\s*\[([A-Za-z0-9._-]{1,32})\]")
 
 SubprocessRunner = Callable[..., subprocess.CompletedProcess[str]]
+
+
+def _parse_canonical_worktree_token(token: str) -> str | None:
+    """Validate one candidate token against canonical codename/timestamped ID formats."""
+    cleaned = token.strip(_TOKEN_TRIM)
+    if not cleaned:
+        return None
+    if cleaned.startswith("wt-"):
+        cleaned = cleaned[3:]
+        if not cleaned:
+            return None
+    base = cleaned[:-2] if cleaned.endswith("-k") else cleaned
+    if (
+        worktree_naming.parse_session_worktree_id(base) is not None
+        or worktree_naming.parse_codename_session_worktree_id(base) is not None
+    ):
+        return cleaned
+    return None
 
 
 class TerminalControlError(Exception):
@@ -72,12 +89,10 @@ def infer_worktree_id(
     for candidate in (tab_title, title):
         if not candidate:
             continue
-        match = _WORKTREE_ID_RE.search(candidate)
-        if match:
-            return match.group(1)
-        mux_match = _MUX_SESSION_RE.search(candidate)
-        if mux_match:
-            return mux_match.group(1)
+        for token in candidate.split():
+            parsed = _parse_canonical_worktree_token(token)
+            if parsed is not None:
+                return parsed
     norm_cwd = normalize_pane_cwd(cwd)
     if norm_cwd:
         path_match = _WORKTREES_PATH_RE.search(norm_cwd)
@@ -222,6 +237,7 @@ class WezTermCliBackend:
         self._executable = executable
         self._timeout_s = max(0.5, float(timeout_s))
         self._runner = runner
+        self._dead_sockets: set[str] = set()
 
     @property
     def name(self) -> str:
@@ -233,17 +249,7 @@ class WezTermCliBackend:
     def is_available(self) -> bool:
         return self.executable_path() is not None
 
-    def incarnation(self) -> str | None:
-        """Identify the active WezTerm mux socket incarnation; return ``None`` if unobservable."""
-        sock_env = os.environ.get("WEZTERM_UNIX_SOCKET", "").strip()
-        if sock_env:
-            sock_path = Path(sock_env)
-            try:
-                resolved = str(sock_path.resolve())
-                st = sock_path.stat()
-                return f"wezterm:sock:{resolved}:{st.st_ino}:{st.st_ctime_ns}"
-            except OSError:
-                return None
+    def _discover_candidate_sockets(self) -> list[Path]:
         candidate_dirs: list[Path] = []
         xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
         if xdg:
@@ -259,14 +265,86 @@ class WezTermCliBackend:
                 )
             except OSError:
                 continue
-            if len(socks) == 1:
-                try:
-                    resolved = str(socks[0].resolve())
-                    st = socks[0].stat()
-                    return f"wezterm:sock:{resolved}:{st.st_ino}:{st.st_ctime_ns}"
-                except OSError:
-                    continue
-        return None
+            live = [p for p in socks if self._socket_key(p) not in self._dead_sockets]
+            if live:
+                return live
+        return []
+
+    @staticmethod
+    def _socket_key(sock_path: Path) -> str | None:
+        try:
+            resolved = str(sock_path.resolve())
+            st = sock_path.stat()
+            return f"wezterm:sock:{resolved}:{st.st_ino}:{st.st_ctime_ns}"
+        except OSError:
+            return None
+
+    def _select_socket(self) -> tuple[Path | None, str | None, bool]:
+        """Resolve the active WezTerm socket, refreshing stale ``WEZTERM_UNIX_SOCKET`` hints.
+
+        Returns ``(socket_path, incarnation_id, env_was_stale)``.
+        """
+        sock_env = os.environ.get("WEZTERM_UNIX_SOCKET", "").strip()
+        env_stale = False
+        if sock_env:
+            env_path = Path(sock_env)
+            env_key = self._socket_key(env_path)
+            if env_key is not None and env_key not in self._dead_sockets:
+                return env_path, env_key, False
+            env_stale = True
+        candidates = self._discover_candidate_sockets()
+        if len(candidates) == 1:
+            key = self._socket_key(candidates[0])
+            if key is not None:
+                return candidates[0], key, env_stale
+        return None, None, env_stale
+
+    def _build_subprocess_env(self) -> tuple[dict[str, str] | None, str | None]:
+        sock_path, sock_key, env_stale = self._select_socket()
+        if not env_stale:
+            return None, sock_key
+        env = dict(os.environ)
+        if sock_path is not None:
+            env["WEZTERM_UNIX_SOCKET"] = str(sock_path.resolve())
+        else:
+            env.pop("WEZTERM_UNIX_SOCKET", None)
+        return env, sock_key
+
+    def incarnation(self) -> str | None:
+        """Identify the active WezTerm mux socket incarnation; return ``None`` if unobservable."""
+        _, sock_key, _ = self._select_socket()
+        return sock_key
+
+    def _invoke_cli_once(
+        self,
+        argv: list[str],
+        *,
+        effective_timeout: float,
+        env: dict[str, str] | None,
+    ) -> subprocess.CompletedProcess[str]:
+        run_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": effective_timeout,
+            **no_window_kwargs(),
+        }
+        if env is not None:
+            run_kwargs["env"] = env
+        try:
+            return self._runner(argv, **run_kwargs)
+        except subprocess.TimeoutExpired as exc:
+            raise TerminalControlError(
+                f"wezterm cli timed out after {effective_timeout:.1f}s",
+                code="timeout",
+            ) from exc
+        except OSError as exc:
+            raise TerminalControlError(
+                f"wezterm cli could not be launched: {exc}",
+                code="backend-unavailable",
+            ) from exc
 
     def _run_cli(
         self,
@@ -284,27 +362,17 @@ class WezTermCliBackend:
         effective_timeout = self._timeout_s if timeout_s is None else max(0.05, float(timeout_s))
         prefix = [binary, "cli", "--no-auto-start"] if no_auto_start else [binary, "cli"]
         argv = [*prefix, *subargs]
-        try:
-            proc = self._runner(
-                argv,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=effective_timeout,
-                **no_window_kwargs(),
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise TerminalControlError(
-                f"wezterm cli timed out after {effective_timeout:.1f}s",
-                code="timeout",
-            ) from exc
-        except OSError as exc:
-            raise TerminalControlError(
-                f"wezterm cli could not be launched: {exc}",
-                code="backend-unavailable",
-            ) from exc
+        child_env, active_key = self._build_subprocess_env()
+        proc = self._invoke_cli_once(argv, effective_timeout=effective_timeout, env=child_env)
+        if proc.returncode != 0 and active_key is not None and os.environ.get("WEZTERM_UNIX_SOCKET", "").strip():
+            # Inherited WEZTERM_UNIX_SOCKET may point at a dead socket left behind
+            # after the original GUI/mux exited; try rediscovering a live socket once.
+            self._dead_sockets.add(active_key)
+            retry_env, retry_key = self._build_subprocess_env()
+            if retry_key != active_key and retry_env is not None:
+                proc = self._invoke_cli_once(argv, effective_timeout=effective_timeout, env=retry_env)
+            else:
+                self._dead_sockets.discard(active_key)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
             snippet = detail[:400] if detail else f"exit code {proc.returncode}"

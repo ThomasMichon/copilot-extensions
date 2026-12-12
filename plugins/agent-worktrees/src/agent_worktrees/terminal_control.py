@@ -155,7 +155,8 @@ def _validate_timeout_s(value: Any) -> float:
 
 
 class _InflightOp:
-    def __init__(self) -> None:
+    def __init__(self, request_fingerprint: dict[str, Any]) -> None:
+        self.request_fingerprint = request_fingerprint
         self.done = threading.Event()
         self.result: dict[str, Any] | None = None
         self.ok = False
@@ -210,37 +211,56 @@ class TerminalControlRuntime:
         return backend, None
 
     def _prune_memory_receipts_locked(self, now_wall: float) -> None:
-        # Only expire/evict resolved receipts; never drop pending/unknown rows.
+        # Only expire/evict resolved open receipts; never drop unresolved rows or close tombstones.
         expired = [
             key for key, entry in self._receipts.items()
             if entry.get("status") == "resolved"
+            and not key.startswith("close:")
             and now_wall - float(entry.get("ts") or 0.0) > _RECEIPT_TTL_S
         ]
         for key in expired:
             self._receipts.pop(key, None)
-        resolved_keys = [k for k, v in self._receipts.items() if v.get("status") == "resolved"]
-        while len(resolved_keys) > _MAX_RECEIPTS:
-            oldest = resolved_keys.pop(0)
+        resolved_open_keys = [
+            k for k, v in self._receipts.items()
+            if v.get("status") == "resolved" and not k.startswith("close:")
+        ]
+        while len(resolved_open_keys) > _MAX_RECEIPTS:
+            oldest = resolved_open_keys.pop(0)
             self._receipts.pop(oldest, None)
 
-    def _claim_key(self, scoped_key: str) -> tuple[bool, dict[str, Any] | None]:
+    def _claim_key(
+        self,
+        scoped_key: str,
+        *,
+        request_fingerprint: dict[str, Any],
+        deadline: float | None = None,
+    ) -> tuple[bool, dict[str, Any] | None]:
         if self._state_store.path is not None:
             try:
-                return self._state_store.claim_key(scoped_key)
+                return self._state_store.claim_key(
+                    scoped_key,
+                    request_fingerprint=request_fingerprint,
+                    deadline=deadline,
+                )
             except ReceiptStoreUnavailable as exc:
-                raise TerminalControlError(str(exc), code="unavailable") from exc
+                code = "timeout" if "deadline" in str(exc) else "unavailable"
+                raise TerminalControlError(str(exc), code=code) from exc
         with self._lock:
             now = time.time()
             self._prune_memory_receipts_locked(now)
             existing = self._receipts.get(scoped_key)
             if existing is not None:
                 return False, dict(existing)
-            self._receipts[scoped_key] = {"ts": now, "status": "pending"}
+            self._receipts[scoped_key] = {
+                "ts": now,
+                "status": "pending",
+                "request_fingerprint": dict(request_fingerprint),
+            }
             return True, None
 
-    def _release_unattempted_key(self, scoped_key: str) -> None:
+    def _release_unattempted_key(self, scoped_key: str, *, deadline: float | None = None) -> None:
         if self._state_store.path is not None:
-            self._state_store.release_unattempted(scoped_key)
+            self._state_store.release_unattempted(scoped_key, deadline=deadline)
             return
         with self._lock:
             existing = self._receipts.get(scoped_key)
@@ -253,10 +273,11 @@ class TerminalControlRuntime:
         *,
         status: str,
         payload: dict[str, Any],
+        deadline: float | None = None,
     ) -> None:
         if self._state_store.path is not None:
             try:
-                self._state_store.finalize_key(scoped_key, status=status, payload=payload)
+                self._state_store.finalize_key(scoped_key, status=status, payload=payload, deadline=deadline)
             except ReceiptStoreUnavailable:
                 pass
             return
@@ -341,6 +362,15 @@ class TerminalControlRuntime:
                     "include the worktree_id in tab_title (or omit tab_title) so the pane stays addressable across restarts"
                 )
 
+        request_fingerprint: dict[str, Any] = {
+            "argv": argv,
+            "cwd": cwd,
+            "window_id": window_id,
+            "new_window": raw_new_window,
+            "workspace": workspace,
+            "tab_title": tab_title,
+            "worktree_id": worktree_id,
+        }
         total_budget = timeout_s if timeout_s is not None else DEFAULT_COMMAND_TIMEOUT_S
         deadline = time.monotonic() + total_budget
 
@@ -352,9 +382,14 @@ class TerminalControlRuntime:
             with self._lock:
                 existing_inflight = self._inflight.get(scoped_key)
                 if existing_inflight is not None:
+                    if existing_inflight.request_fingerprint != request_fingerprint:
+                        return error_envelope(
+                            "invalid-request",
+                            f"operation_key {operation_key!r} is already bound to a different open request",
+                        )
                     wait_target = existing_inflight
                 else:
-                    inflight = _InflightOp()
+                    inflight = _InflightOp(request_fingerprint)
                     self._inflight[scoped_key] = inflight
             if wait_target is not None:
                 wait_rem = max(0.05, deadline - time.monotonic())
@@ -372,8 +407,21 @@ class TerminalControlRuntime:
         attempted_spawn = False
         try:
             if scoped_key is not None:
-                won, existing_rec = self._claim_key(scoped_key)
+                won, existing_rec = self._claim_key(
+                    scoped_key,
+                    request_fingerprint=request_fingerprint,
+                    deadline=deadline,
+                )
                 if not won:
+                    stored_fp = existing_rec.get("request_fingerprint") if existing_rec else None
+                    if isinstance(stored_fp, dict) and stored_fp != request_fingerprint:
+                        mismatch = error_envelope(
+                            "invalid-request",
+                            f"operation_key {operation_key!r} is already bound to a different open request",
+                        )
+                        if inflight is not None:
+                            inflight.result = mismatch
+                        return mismatch
                     if (
                         existing_rec is not None
                         and existing_rec.get("status") == "resolved"
@@ -396,7 +444,7 @@ class TerminalControlRuntime:
                         )
                         if not stale:
                             try:
-                                live_panes = backend.list_panes()
+                                live_panes = backend.list_panes(timeout_s=max(0.1, deadline - time.monotonic()))
                             except TerminalControlError:
                                 stale = True
                             else:
@@ -427,7 +475,7 @@ class TerminalControlRuntime:
             _, gate_err = self._check_admitted()
             if gate_err is not None:
                 if claimed_key and scoped_key is not None:
-                    self._release_unattempted_key(scoped_key)
+                    self._release_unattempted_key(scoped_key, deadline=deadline)
                     claimed_key = False
                 if inflight is not None:
                     inflight.result = gate_err
@@ -436,7 +484,7 @@ class TerminalControlRuntime:
             spawn_rem = deadline - time.monotonic()
             if spawn_rem < 0.1:
                 if claimed_key and scoped_key is not None:
-                    self._release_unattempted_key(scoped_key)
+                    self._release_unattempted_key(scoped_key, deadline=deadline)
                     claimed_key = False
                 raise TerminalControlError(
                     "open operation budget exhausted before pane creation",
@@ -467,10 +515,12 @@ class TerminalControlRuntime:
                     status="resolved",
                     payload={
                         "result": result,
+                        "request_fingerprint": request_fingerprint,
                         "incarnation": backend.incarnation(),
                         "tab_title": tab_title,
                         "worktree_id": worktree_id,
                     },
+                    deadline=deadline,
                 )
                 claimed_key = False
             if inflight is not None:
@@ -481,9 +531,17 @@ class TerminalControlRuntime:
             err = error_envelope(exc.code, str(exc))
             if claimed_key and scoped_key is not None:
                 if not attempted_spawn or exc.code == "backend-unavailable":
-                    self._release_unattempted_key(scoped_key)
+                    self._release_unattempted_key(scoped_key, deadline=deadline)
                 else:
-                    self._finalize_key(scoped_key, status="unknown", payload={"error": err["error"]})
+                    self._finalize_key(
+                        scoped_key,
+                        status="unknown",
+                        payload={
+                            "error": err["error"],
+                            "request_fingerprint": request_fingerprint,
+                        },
+                        deadline=deadline,
+                    )
                 claimed_key = False
             if inflight is not None:
                 inflight.result = err
@@ -511,8 +569,9 @@ class TerminalControlRuntime:
             _validate_single_line_str(payload["operation_key"], "operation_key", max_len=128)
             if payload.get("operation_key") is not None else None
         )
-        request_target = {"pane_id": req_pane_id, "worktree_id": req_wt}
+        request_fingerprint: dict[str, Any] = {"pane_id": req_pane_id, "worktree_id": req_wt}
         scoped_key = f"close:{operation_key}" if operation_key is not None else None
+        deadline = time.monotonic() + DEFAULT_COMMAND_TIMEOUT_S
 
         inflight: _InflightOp | None = None
         claimed_key = False
@@ -521,12 +580,17 @@ class TerminalControlRuntime:
             with self._lock:
                 existing_inflight = self._inflight.get(scoped_key)
                 if existing_inflight is not None:
+                    if existing_inflight.request_fingerprint != request_fingerprint:
+                        return error_envelope(
+                            "invalid-request",
+                            f"operation_key {operation_key!r} is already bound to a different close target",
+                        )
                     wait_target = existing_inflight
                 else:
-                    inflight = _InflightOp()
+                    inflight = _InflightOp(request_fingerprint)
                     self._inflight[scoped_key] = inflight
             if wait_target is not None:
-                if not wait_target.done.wait(timeout=DEFAULT_COMMAND_TIMEOUT_S):
+                if not wait_target.done.wait(timeout=max(0.05, deadline - time.monotonic())):
                     raise TerminalControlError(
                         "concurrent close with matching operation_key timed out",
                         code="timeout",
@@ -542,10 +606,14 @@ class TerminalControlRuntime:
         resolved_wt: str | None = None
         try:
             if scoped_key is not None:
-                won, existing_rec = self._claim_key(scoped_key)
+                won, existing_rec = self._claim_key(
+                    scoped_key,
+                    request_fingerprint=request_fingerprint,
+                    deadline=deadline,
+                )
                 if not won:
-                    stored_target = existing_rec.get("request_target") if existing_rec else None
-                    if isinstance(stored_target, dict) and stored_target != request_target:
+                    stored_fp = existing_rec.get("request_fingerprint") if existing_rec else None
+                    if isinstance(stored_fp, dict) and stored_fp != request_fingerprint:
                         mismatch = error_envelope(
                             "invalid-request",
                             f"operation_key {operation_key!r} is already bound to a different close target",
@@ -580,7 +648,7 @@ class TerminalControlRuntime:
             _, recheck_err = self._check_admitted()
             if recheck_err is not None:
                 if claimed_key and scoped_key is not None:
-                    self._release_unattempted_key(scoped_key)
+                    self._release_unattempted_key(scoped_key, deadline=deadline)
                     claimed_key = False
                 if inflight is not None:
                     inflight.result = recheck_err
@@ -602,11 +670,12 @@ class TerminalControlRuntime:
                     status="resolved",
                     payload={
                         "result": result,
-                        "request_target": request_target,
+                        "request_fingerprint": request_fingerprint,
                         "pane_id": resolved_pane_id,
                         "worktree_id": resolved_wt,
                         "incarnation": backend.incarnation(),
                     },
+                    deadline=deadline,
                 )
                 claimed_key = False
             if inflight is not None:
@@ -617,18 +686,19 @@ class TerminalControlRuntime:
             err = error_envelope(exc.code, str(exc))
             if claimed_key and scoped_key is not None:
                 if not attempted_close or exc.code == "backend-unavailable":
-                    self._release_unattempted_key(scoped_key)
+                    self._release_unattempted_key(scoped_key, deadline=deadline)
                 else:
                     self._finalize_key(
                         scoped_key,
                         status="unknown",
                         payload={
                             "error": err["error"],
-                            "request_target": request_target,
+                            "request_fingerprint": request_fingerprint,
                             "pane_id": resolved_pane_id,
                             "worktree_id": resolved_wt,
                             "incarnation": backend.incarnation(),
                         },
+                        deadline=deadline,
                     )
                 claimed_key = False
             if inflight is not None:

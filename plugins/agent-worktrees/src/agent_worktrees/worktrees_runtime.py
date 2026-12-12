@@ -171,7 +171,7 @@ class WorktreesRuntime:
             self.store.db_path.parent / "worktrees-fleet-mirror.sqlite3",
             read_elected=lambda: True if self._read_elected is None else self._read_elected(),
         )
-        self.terminal_control = TerminalControlRuntime(admitted=lambda: self._read_elected is None or self._read_elected(), state_path=self.store.db_path.parent / "terminal-control-state.sqlite3")
+        self.terminal_control = TerminalControlRuntime(admitted=lambda: (self._read_elected is None or self._read_elected()) and (self._elected is None or self._elected()), state_path=self.store.db_path.parent / "terminal-control-state.sqlite3")
         self.observations = OwnerObservationAdapter(self)
         self.native_observations = NativeIntake(self)
         self.refreshes = RefreshRequests()
