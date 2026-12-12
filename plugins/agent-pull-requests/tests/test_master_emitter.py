@@ -261,6 +261,48 @@ def test_collect_reviewer_tasks_pages_base_path_and_steer_helper() -> None:
         )
     assert submit_seen["count"] == 0
 
+    # Revision drift between list (rev-4) and card show (rev-5) rejects stale unheld row.
+    drift_calls: list[list[str]] = []
+
+    def fake_drift(argv: list[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        drift_calls.append(list(argv))
+        if argv[1] == "list":
+            return subprocess.CompletedProcess(
+                args=argv, returncode=0, stdout=json.dumps([retained]), stderr="",
+            )
+        return subprocess.CompletedProcess(
+            args=argv,
+            returncode=0,
+            stdout=json.dumps({"task_id": "task-1", "steering_revision": "rev-5", "steers": []}),
+            stderr="",
+        )
+
+    assert steer_retained_tasks(
+        [newer], dispatch_command=Path("/usr/bin/agent-dispatch"), runner=fake_drift,
+    ) == 0
+    assert not any(c[1] == "steer" for c in drift_calls)
+
+    # Persistent steer state file avoids per-task card show spawns on subsequent unchanged ticks.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        state_file = Path(td) / "steer-state.json"
+        dispatch_calls.clear()
+        assert steer_retained_tasks(
+            [newer],
+            dispatch_command=Path("/usr/bin/agent-dispatch"),
+            runner=fake_dispatch,
+            state_path=state_file,
+        ) == 1
+        dispatch_calls.clear()
+        assert steer_retained_tasks(
+            [newer],
+            dispatch_command=Path("/usr/bin/agent-dispatch"),
+            runner=fake_dispatch,
+            state_path=state_file,
+        ) == 0
+        assert len(dispatch_calls) == 1 and dispatch_calls[0][1] == "list"
+
 
 def test_author_rebase_excluded_and_all_unavailable_fails_closed() -> None:
     cfg = ReviewerEmitterConfig(

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -163,6 +165,47 @@ def _parse_json_list(raw: str) -> list[dict[str, Any]]:
     return [row for row in parsed if isinstance(row, dict)]
 
 
+def _load_steer_cache(path: Path | None) -> dict[str, dict[str, Any]]:
+    if path is None or path.is_symlink() or not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(k): v
+        for k, v in raw.items()
+        if isinstance(k, str)
+        and isinstance(v, dict)
+        and isinstance(v.get("steering_revision"), str)
+        and isinstance(v.get("candidate"), dict)
+    }
+
+
+def _save_steer_cache(path: Path | None, cache: dict[str, dict[str, Any]]) -> None:
+    if path is None or path.is_symlink():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(cache, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
+        "utf-8"
+    )
+    fd, tmp_name = tempfile.mkstemp(prefix=".emitter-steer-", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name == "posix":
+            os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
 def steer_retained_tasks(
     tasks: list[dict[str, Any]],
     *,
@@ -171,6 +214,7 @@ def steer_retained_tasks(
     runner: DispatchRunner | None = None,
     freshness_check: Callable[[], None] | None = None,
     monotonic_clock: Callable[[], float] = time.monotonic,
+    state_path: Path | None = None,
 ) -> int:
     """Batch-discover suspended reviewer tasks and steer only changed candidates."""
     if not dispatch_command.is_absolute():
@@ -180,10 +224,14 @@ def steer_retained_tasks(
         or not 0.5 <= float(total_timeout_seconds) <= 120.0
     ):
         raise MasterUnavailableError("invalid_dispatch_timeout")
+    if state_path is not None and (not state_path.is_absolute() or state_path.is_symlink()):
+        raise MasterUnavailableError("invalid_steer_state_path")
     if not tasks:
         return 0
     invoke = runner if runner is not None else _run_dispatch
     deadline = monotonic_clock() + float(total_timeout_seconds)
+    cache = _load_steer_cache(state_path)
+    cache_dirty = False
 
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for task in tasks:
@@ -240,10 +288,31 @@ def steer_retained_tasks(
                 matches = _parse_json_list(lookup_proc.stdout)
                 if len(matches) == 1:
                     existing = matches[0]
-            if not isinstance(existing, dict) or existing.get("status") != "suspended":
+            if (
+                not isinstance(existing, dict)
+                or existing.get("status") != "suspended"
+                or existing.get("hold_reason") is not None
+                or existing.get("awaiting_steer")
+            ):
                 continue
             task_id = existing.get("id")
-            if not isinstance(task_id, str) or not task_id:
+            list_revision = existing.get("steering_revision")
+            if (
+                not isinstance(task_id, str)
+                or not task_id
+                or not isinstance(list_revision, str)
+                or not list_revision.strip()
+            ):
+                continue
+
+            new_payload = json.loads(str(task.get("payload_inline") or "{}"))
+            new_cand = new_payload.get("candidate")
+            cached = cache.get(task_id)
+            if (
+                cached is not None
+                and cached.get("steering_revision") == list_revision
+                and cached.get("candidate") == new_cand
+            ):
                 continue
 
             prior_steers: list[dict[str, Any]] | None = None
@@ -266,13 +335,24 @@ def steer_retained_tasks(
                     ) from None
                 if not isinstance(card_doc, dict):
                     raise MasterUnavailableError("retained_reviewer_dispatch_invalid_json")
-                if isinstance(card_doc.get("steering_revision"), str):
-                    existing = {**existing, "steering_revision": card_doc["steering_revision"]}
+                # Reject stale list rows if card/hold/owner revision moved between list and card.
+                if (
+                    card_doc.get("steering_revision") != list_revision
+                    or card_doc.get("awaiting_steer")
+                ):
+                    continue
                 if isinstance(card_doc.get("steers"), list):
                     prior_steers = card_doc["steers"]
 
+            last_cand = _extract_last_candidate(existing, prior_steers)
             steer = build_retained_steer_request(task, existing, prior_steers=prior_steers)
             if steer is None:
+                if isinstance(last_cand, dict):
+                    cache[task_id] = {
+                        "steering_revision": list_revision,
+                        "candidate": last_cand,
+                    }
+                    cache_dirty = True
                 continue
             if freshness_check is not None:
                 freshness_check()
@@ -300,5 +380,12 @@ def steer_retained_tasks(
             )
             if submit_proc.returncode != 0:
                 raise MasterUnavailableError("retained_reviewer_steer_failed")
+            cache[task_id] = {
+                "steering_revision": list_revision,
+                "candidate": steer["candidate"],
+            }
+            cache_dirty = True
             steered += 1
+    if cache_dirty:
+        _save_steer_cache(state_path, cache)
     return steered

@@ -220,10 +220,18 @@ def run_master_command(
             batch = collect_reviewer_batch(client, emitter_cfg)
             steered = 0
             if args.dispatch_command is not None:
+                from .watch_storage import state_dir
+
+                state_file = (
+                    Path(args.steer_state_file)
+                    if args.steer_state_file
+                    else state_dir() / "emitter-steer-state.json"
+                )
                 steered = steer_retained_tasks(
                     batch.tasks,
                     dispatch_command=Path(args.dispatch_command),
                     freshness_check=batch.assert_fresh,
+                    state_path=state_file,
                 )
             batch.assert_fresh()
             print(
@@ -333,6 +341,10 @@ def add_parser(subparsers: Any) -> None:
     emit_rev.add_argument(
         "--dispatch-command", default=None,
         help="optional absolute agent-dispatch CLI path to steer/wake suspended retained tasks",
+    )
+    emit_rev.add_argument(
+        "--steer-state-file", default=None,
+        help="optional absolute JSON cache file for unchanged retained-task steering revisions",
     )
     emit_rev.add_argument("--master-config", default=None, help=cfg_help)
     emit_rev.set_defaults(handler=_cmd_master)
