@@ -1,0 +1,9 @@
+{
+  "comment": "Add GatewayHubAdapter outbound HTTPS SSE/NDJSON transport and CompositeFleetTransportAdapter (#16203)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "minor"
+    }
+  ]
+}
