@@ -289,19 +289,30 @@ class WezTermCliBackend:
         if xdg:
             candidate_dirs.append(Path(xdg) / "wezterm")
         candidate_dirs.append(Path.home() / ".local" / "share" / "wezterm")
-        existing_dirs = [d for d in candidate_dirs if d.is_dir()]
-        for standalone_only in (False, True):
-            for directory in existing_dirs:
-                try:
-                    socks = sorted(
-                        p for p in directory.iterdir()
-                        if self._is_candidate_socket(p, standalone_only=standalone_only)
-                    )
-                except OSError:
+        # Pass 1: primary named sockets (gui-sock-*, wezterm-mux-*).
+        for directory in candidate_dirs:
+            try:
+                if not directory.is_dir():
                     continue
-                live = [p for p in socks if self._socket_key(p) not in self._dead_sockets]
-                if live:
-                    return live
+                socks = sorted(
+                    p for p in directory.iterdir()
+                    if self._is_candidate_socket(p, standalone_only=False)
+                )
+            except OSError:
+                continue
+            live = [p for p in socks if self._socket_key(p) not in self._dead_sockets]
+            if live:
+                return live
+        # Pass 2: direct standalone 'sock' fallback without rescanning directories.
+        for directory in candidate_dirs:
+            try:
+                candidate = directory / "sock"
+                if self._is_candidate_socket(candidate, standalone_only=True):
+                    key = self._socket_key(candidate)
+                    if key is not None and key not in self._dead_sockets:
+                        return [candidate]
+            except OSError:
+                continue
         return []
 
     @staticmethod
@@ -450,12 +461,11 @@ class WezTermCliBackend:
             if (
                 active_key is not None
                 and expected_incarnation is None
-                and os.environ.get("WEZTERM_UNIX_SOCKET", "").strip()
                 and self._is_socket_connection_error(detail)
             ):
-                # Inherited WEZTERM_UNIX_SOCKET points at a dead socket left behind
-                # after the original GUI/mux exited. Only retry on a newly discovered
-                # mux when the operation is read-only and budget remains.
+                # Selected socket (from WEZTERM_UNIX_SOCKET or primary discovery) points at a
+                # dead socket left behind after an earlier GUI/mux exited. Only retry on a newly
+                # discovered mux when the operation is read-only and budget remains.
                 self._dead_sockets.add(active_key)
                 if allow_socket_rediscovery:
                     retry_timeout = call_deadline - time.monotonic()

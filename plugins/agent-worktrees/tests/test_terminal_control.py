@@ -6,24 +6,24 @@ import json
 import os
 import socket
 import subprocess
-import tempfile
 from pathlib import Path
 from typing import Any
 
 
 def _make_mock_sock(path: Path) -> None:
+    if os.path.lexists(path):
+        path.unlink()
     if os.name == "nt":
         path.write_text("", encoding="utf-8")
         return
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    af_unix = int(getattr(socket, "AF_UNIX"))
+    srv = socket.socket(af_unix, socket.SOCK_STREAM)
+    prev = os.getcwd()
     try:
-        if len(os.fsencode(path)) < 100:
-            srv.bind(str(path))
-        else:
-            short = Path(tempfile.mkdtemp(prefix="wz-")) / "s"
-            srv.bind(str(short))
-            path.symlink_to(short)
+        os.chdir(path.parent)
+        srv.bind(path.name)
     finally:
+        os.chdir(prev)
         srv.close()
 
 import pytest

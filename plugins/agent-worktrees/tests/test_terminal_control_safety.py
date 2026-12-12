@@ -7,7 +7,6 @@ import os
 import socket
 import sqlite3
 import subprocess
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -20,15 +19,14 @@ def _make_mock_sock(path: Path) -> None:
     if os.name == "nt":
         path.write_text("", encoding="utf-8")
         return
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    af_unix = int(getattr(socket, "AF_UNIX"))
+    srv = socket.socket(af_unix, socket.SOCK_STREAM)
+    prev = os.getcwd()
     try:
-        if len(os.fsencode(path)) < 100:
-            srv.bind(str(path))
-        else:
-            short = Path(tempfile.mkdtemp(prefix="wz-")) / "s"
-            srv.bind(str(short))
-            path.symlink_to(short)
+        os.chdir(path.parent)
+        srv.bind(path.name)
     finally:
+        os.chdir(prev)
         srv.close()
 
 import pytest
@@ -628,7 +626,7 @@ def test_pane_mutations_fail_closed_if_lookup_mux_disappears(
     assert replay_after_unpinned["error"]["code"] == "stale-receipt"
 
     # With multiple sockets and no WEZTERM_UNIX_SOCKET, worktree_id mutations fail closed (unbound lookup_inc=None)
-    mux_a.write_text("", encoding="utf-8")
+    _make_mock_sock(mux_a)
     monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
     multi_mutated: list[list[str]] = []
 
