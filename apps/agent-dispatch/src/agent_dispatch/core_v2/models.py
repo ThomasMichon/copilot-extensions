@@ -104,6 +104,7 @@ class TaskRecordV2:
     pending_launch_attempted: bool = False
     pending_launch_prompt: str | None = None
     pending_launch_copilot_args: tuple[str, ...] | None = None
+    pending_launch_worktree_dir: str | None = None
     failure_count: int = 0
     execution_project: str | None = None
     execution_key: str | None = None

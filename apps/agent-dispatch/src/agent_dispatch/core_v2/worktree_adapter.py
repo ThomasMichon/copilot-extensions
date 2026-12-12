@@ -163,6 +163,7 @@ class WorktreesWorkspaceAuthority:
         self._no_pair = bool(no_pair)
         self._default_project = default_project
         self._project_map: dict[str, str] = dict(project_map or {})
+        self._path_map: dict[tuple[str, str], str | None] = {}
         self._keyed_lookup = keyed_lookup
         self._owner_ref = owner_ref
 
@@ -260,7 +261,57 @@ class WorktreesWorkspaceAuthority:
             raise WorkspaceAdapterError(
                 f"agent-worktrees create returned no worktree id for project={project!r} task={task_id!r}"
             )
+        wt_obj = payload.get("worktree") if isinstance(payload, dict) else None
+        raw_path = (
+            wt_obj.get("path")
+            if isinstance(wt_obj, dict)
+            else (payload.get("path") if isinstance(payload, dict) else None)
+        )
+        self._path_map[(project, wt_id)] = (
+            raw_path.strip() if isinstance(raw_path, str) and raw_path.strip() else None
+        )
         return wt_id
+
+    def resolve_workspace_path(
+        self,
+        worktree_id: str,
+        *,
+        repo: str | None = None,
+    ) -> str | None:
+        """Resolve the local checkout directory for an already-allocated ``worktree_id``."""
+        if not worktree_id or not worktree_id.strip():
+            return None
+        try:
+            project = self.resolve_project(repo)
+        except WorkspaceAdapterError:
+            return None
+        cache_key = (project, worktree_id)
+        if cache_key in self._path_map:
+            return self._path_map[cache_key]
+        argv = [*self._prefix(), "-p", project, "list", "--json"]
+        res = self._runner(argv, self._timeout_s)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise WorkspaceAdapterError(
+                f"agent-worktrees list failed resolving path for project={project!r} "
+                f"worktree_id={worktree_id!r} (rc={res.returncode}): {detail}"
+            )
+        payload = _extract_last_json_object(res.stdout or "")
+        entries = payload.get("worktrees") if isinstance(payload, dict) else None
+        if not isinstance(entries, list):
+            return None
+        found: str | None = None
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            eid = entry.get("id")
+            raw_path = entry.get("path")
+            if isinstance(eid, str) and eid.strip() and isinstance(raw_path, str) and raw_path.strip():
+                cleaned_path = raw_path.strip()
+                self._path_map[(project, eid.strip())] = cleaned_path
+                if eid.strip() == worktree_id:
+                    found = cleaned_path
+        return found
 
     def release_workspace(
         self,
@@ -291,12 +342,14 @@ class WorktreesWorkspaceAuthority:
         payload = _extract_last_json_object(res.stdout or "")
         if res.returncode == 0:
             if payload is None:
+                self._path_map.pop((project, worktree_id), None)
                 return True
             if payload.get("success") is True or payload.get("status") in {
                 "finalized",
                 "cleaned",
                 "removed",
             }:
+                self._path_map.pop((project, worktree_id), None)
                 return True
         # Accept absence ONLY through an authoritative structured result, never
         # arbitrary output substring matching (dirty filenames can contain 'not found').
