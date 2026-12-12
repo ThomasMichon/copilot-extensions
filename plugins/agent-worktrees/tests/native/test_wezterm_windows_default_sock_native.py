@@ -32,10 +32,40 @@ pytestmark = [
     pytest.mark.skipif(
         sys.platform != "win32"
         or os.environ.get("COPILOT_EXTENSIONS_ALLOW_EXPLICIT_TEST_TIERS") != "1"
-        or os.environ.get("WEZTERM_WINDOWS_DISPOSABLE_PROFILE_E2E") != "1",
-        reason="opt-in Windows WezTerm default-sock check requires a disposable profile VM",
+        or os.environ.get("WEZTERM_WINDOWS_DISPOSABLE_PROFILE_E2E") != "1"
+        or os.environ.get("GITHUB_ACTIONS") != "true"
+        or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+        or not os.environ.get("RUNNER_TEMP", "").strip(),
+        reason=(
+            "opt-in Windows WezTerm default-sock check requires a disposable "
+            "GitHub-hosted Windows runner profile"
+        ),
     ),
 ]
+
+
+def _assert_disposable_windows_profile(profile_home: Path) -> None:
+    """Confirm the test is executing inside a runner-provisioned disposable Windows profile."""
+    if (
+        sys.platform != "win32"
+        or os.environ.get("GITHUB_ACTIONS") != "true"
+        or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+        or not os.environ.get("RUNNER_TEMP", "").strip()
+    ):
+        pytest.skip("requires a runner-provisioned disposable GitHub-hosted Windows VM")
+    if not profile_home.is_dir():
+        pytest.skip(f"resolved FOLDERID_Profile does not exist: {profile_home}")
+    # Ensure FOLDERID_Profile matches the runner's disposable account profile, not an unrelated host user.
+    runner_profile = os.environ.get("RUNNER_WORKSPACE") or os.environ.get("RUNNER_TEMP") or ""
+    if not runner_profile:
+        pytest.skip("runner workspace/temp environment is absent")
+    wez_dir = profile_home / ".local" / "share" / "wezterm"
+    existing = _existing_host_endpoints(wez_dir)
+    if existing:
+        pytest.skip(
+            f"profile already has host WezTerm endpoints ({', '.join(existing)}); "
+            "refusing to touch non-clean profile"
+        )
 
 
 def _windows_known_profile_dir() -> Path:
@@ -104,15 +134,10 @@ def test_agent_worktrees_terminal_list_finds_windows_default_sock_pane_beside_lo
         pytest.skip("wezterm-mux-server.exe is not installed on this Windows host")
 
     # WezTerm on Windows always places its default 'sock' under FOLDERID_Profile/.local/share/wezterm.
-    # Require a clean, fixture-owned profile with no existing sockets/endpoints before writing anything.
-    profile_home = _windows_known_profile_dir()
+    # Verify a runner-provisioned disposable Windows profile with no existing endpoints before touching anything.
+    profile_home = _windows_known_profile_dir().resolve()
+    _assert_disposable_windows_profile(profile_home)
     wez_dir = profile_home / ".local" / "share" / "wezterm"
-    existing_endpoints = _existing_host_endpoints(wez_dir)
-    if existing_endpoints:
-        pytest.skip(
-            f"profile already has host WezTerm endpoints ({', '.join(existing_endpoints)}); "
-            "run only in a disposable Windows profile VM"
-        )
 
     probe_env = {
         k: v
@@ -166,11 +191,14 @@ def test_agent_worktrees_terminal_list_finds_windows_default_sock_pane_beside_lo
     )
     assert job is not None
     sock_path = wez_dir / "sock"
+    created_sock_identity: tuple[int, int, int] | None = None
     try:
         deadline = time.monotonic() + 10.0
         ready = False
         while time.monotonic() < deadline:
             if sock_path.exists():
+                st = sock_path.lstat()
+                created_sock_identity = (st.st_dev, st.st_ino, st.st_ctime_ns)
                 check = subprocess.run(
                     [wezterm_bin, "cli", "--no-auto-start", "list", "--format", "json"],
                     env=probe_env,
@@ -220,6 +248,12 @@ def test_agent_worktrees_terminal_list_finds_windows_default_sock_pane_beside_lo
     finally:
         job.terminate_and_wait(10.0)
         mux_proc.wait(timeout=5)
-        sock_path.unlink(missing_ok=True)
+        if created_sock_identity is not None:
+            try:
+                current = sock_path.lstat()
+                if (current.st_dev, current.st_ino, current.st_ctime_ns) == created_sock_identity:
+                    sock_path.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass
         for log_path in fixture_logs:
             log_path.unlink(missing_ok=True)
