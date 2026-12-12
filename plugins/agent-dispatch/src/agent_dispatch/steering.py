@@ -61,10 +61,34 @@ def steer_wake_message(task_id: str, message: str | None) -> str:
     )
 
 
+def logical_candidate_digest(
+    *,
+    payload_inline: object = None,
+    payload_ref: object = None,
+    prompt: object = "",
+) -> str:
+    """Canonical digest of a task spec's logical candidate content.
+
+    Omitted ``prompt`` normalizes to ``""`` to match the coordinator create default.
+    """
+    canonical = json.dumps(
+        {
+            "payload_inline": payload_inline,
+            "payload_ref": payload_ref,
+            "prompt": "" if prompt is None else prompt,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def steer_request_fingerprint(
     *, fields: dict[str, Any], sender: str | None, wake_requested: bool,
     wake_message: str | None, expected_status: str | None, expected_revision: str | None,
     reject_awaiting_steer: bool = False,
+    candidate_digest: str | None = None,
+    pre_claim_candidate: dict[str, object] | None = None,
 ) -> str:
     """Bind a retry key to the complete canonical request, not only its answer."""
     request: dict[str, object] = {
@@ -73,6 +97,10 @@ def steer_request_fingerprint(
     }
     if reject_awaiting_steer:
         request["reject_awaiting_steer"] = True
+    if candidate_digest is not None:
+        request["candidate_digest"] = candidate_digest
+    if pre_claim_candidate is not None:
+        request["pre_claim_candidate"] = pre_claim_candidate
     try:
         payload = json.dumps(
             request, sort_keys=True, separators=(",", ":"), allow_nan=False,

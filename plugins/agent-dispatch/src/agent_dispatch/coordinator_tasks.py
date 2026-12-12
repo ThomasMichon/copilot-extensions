@@ -21,34 +21,12 @@ from .coordinator_loops import DrainGate, DrainRequest
 from .coordinator_pool_decline import enrich_task
 from .task_obligations import enrich_task_detail
 from .coordinator_task_models import (
-    AssignmentWorkspaceBody,
-    AbandonBody,
-    ActivityBody,
-    CardBody,
-    CardDraftBody,
-    GuardedCardDraftBody,
-    ScopedCardDraftBody,
-    ScopedSteerBody,
-    ClaimBody,
-    CompleteBody,
-    ConfirmBody,
-    CreateBody,
-    HoldBody,
-    OwnerSessionBody,
-    ProducerScopeHandoffBody,
-    ProgressBody,
-    ReleaseBody,
-    ReopenBody,
-    ResetBody,
-    ResumeBody,
-    SteerBody,
-    SteerTakeBody,
-    StartBody,
-    SuspendBody,
-    UnexcludeBody,
-    UnholdBody,
-    WorkerBody,
-    YieldBody,
+    AbandonBody, ActivityBody, AssignmentWorkspaceBody, CardBody, CardDraftBody,
+    ClaimBody, CompleteBody, ConfirmBody, CreateBody, GuardedCardDraftBody,
+    HoldBody, OwnerSessionBody, ProducerScopeHandoffBody, ProgressBody, ReleaseBody,
+    ReopenBody, ResetBody, ResumeBody, ScopedCardDraftBody, ScopedSteerBody,
+    StartBody, SteerBody, SteerTakeBody, SuspendBody, UnexcludeBody, UnholdBody,
+    WorkerBody, YieldBody,
 )
 from .coordinator_task_views import _bulk_task_dict, _event_task_dict, _task_dict
 from .coordinator_verification import register_verification_routes
@@ -62,6 +40,7 @@ from .task_authority import (
     mint_task_token, register_task_grant_route, resolve_task_authority, start_incarnation,
 )
 from .queue_dedup import DedupConflictError
+from .queue_emitter_steer import register_emitter_steer_route, resolve_task_candidate_digest
 from .steering import SteeringError, steer_request_fingerprint, steer_wake_message
 
 # Heartbeats and activity still wake subscribers but are not state transitions.
@@ -292,7 +271,7 @@ def register_task_routes(
             emission_trace.record("dispatch.create_result", body.origin_ref, row=data, task_id=task["id"], outcome=outcome.disposition)
         if outcome.event_type is not None:
             _emit(outcome.event_type, task)
-        return {**task, "create_disposition": outcome.disposition}
+        return {**task, "create_disposition": outcome.disposition, "candidate_digest": resolve_task_candidate_digest(queue, outcome.task)}
 
     @app.get("/tasks")
     def list_tasks(
@@ -838,6 +817,7 @@ def register_task_routes(
                     fields=body.fields, sender=body.sender, wake_requested=body.wake,
                     wake_message=message, expected_status=body.expected_status,
                     expected_revision=body.expected_revision,
+                    reject_awaiting_steer=body.reject_awaiting_steer,
                 ) if body.expected_revision is not None else uuid.uuid4().hex
             )
         except SteeringError as exc:
@@ -870,6 +850,8 @@ def register_task_routes(
         if not body.expected_revision:
             raise HTTPException(status_code=422, detail="expected_revision is required for guarded steering")
         return steer(task_id, body)
+
+    register_emitter_steer_route(app, queue, _guard)
 
     @app.get("/tasks/{task_id}/steer-receipt")
     def get_steer_receipt(task_id: str, request_id: str) -> dict[str, Any]:

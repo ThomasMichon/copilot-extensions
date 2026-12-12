@@ -131,6 +131,7 @@ def test_emitter_update_steer_validation() -> None:
         {**base, "update_steer": {"fields": "bad", "idempotency_key": "k"}},
         {**base, "update_steer": {"fields": {}, "idempotency_key": "   "}},
         {**base, "update_steer": {"fields": {}, "idempotency_key": "k", "wake": "yes"}},
+        {**base, "update_steer": {"fields": {}, "idempotency_key": "k", "wake": False}},
         {**base, "update_steer": {"fields": {}, "idempotency_key": "k", "message": 123}},
         {**base, "update_steer": {"fields": {}, "idempotency_key": "k", "sender": ""}},
     ):
@@ -148,6 +149,7 @@ def test_emitter_update_steer_wakes_suspended_core_v2_task_idempotently(
 
     from agent_dispatch.core_v2 import TaskStoreV2
     from agent_dispatch.producers import emitter
+    from agent_dispatch.queue_emitter_steer import resolve_task_candidate_digest
     from agent_dispatch.steering import steer_wake_message
 
     monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path / "install"))
@@ -161,20 +163,12 @@ def test_emitter_update_steer_wakes_suspended_core_v2_task_idempotently(
         queue.create(f"Background {idx}", repo=repo, prompt="bg", dedup_key=f"bg:{idx}")
 
     class _RealQueueClient:
-        def __init__(self, *, advertise_idem: bool = True, advertise_cap: bool = True) -> None:
-            self.url = "http://127.0.0.1:46141"
-            self.advertise_idem = advertise_idem
-            self.advertise_cap = advertise_cap
-            self.health_calls = 0
+        def __init__(self) -> None:
             self.create_calls = 0
             self.steer_calls: list[dict[str, Any]] = []
 
         def health(self) -> dict[str, Any]:
-            self.health_calls += 1
-            data: dict[str, Any] = {"steer_idempotency_key": self.advertise_idem}
-            if self.advertise_cap:
-                data["emitter_update_steer"] = 1
-            return data
+            raise AssertionError("emitter update_steer must never call /health")
 
         def create(self, title: str, **fields: Any) -> dict[str, Any]:
             self.create_calls += 1
@@ -184,38 +178,48 @@ def test_emitter_update_steer_wakes_suspended_core_v2_task_idempotently(
                 if proposed
                 else queue.create_outcome(title, **fields)
             )
-            return {**dataclasses.asdict(outcome.task), "create_disposition": outcome.disposition}
+            return {
+                **dataclasses.asdict(outcome.task),
+                "create_disposition": outcome.disposition,
+                "candidate_digest": resolve_task_candidate_digest(queue, outcome.task),
+            }
 
-        def steer(
+        def emitter_steer(
             self,
             task_id: str,
             *,
             fields: dict[str, Any],
+            idempotency_key: str,
+            candidate_digest: str,
             sender: str | None = None,
-            wake: bool = True,
             message: str | None = None,
-            idempotency_key: str | None = None,
-            reject_awaiting_steer: bool = False,
+            prompt: str | None = None,
+            payload_inline: str | None = None,
+            payload_ref: str | None = None,
+            update_pre_claim_candidate: bool = False,
         ) -> dict[str, Any]:
             self.steer_calls.append(
                 {
                     "task_id": task_id,
                     "fields": fields,
                     "sender": sender,
-                    "wake": wake,
                     "message": message,
                     "idempotency_key": idempotency_key,
-                    "reject_awaiting_steer": reject_awaiting_steer,
+                    "candidate_digest": candidate_digest,
+                    "update_pre_claim_candidate": update_pre_claim_candidate,
                 }
             )
-            task = queue.submit_steer(
+            task = queue.submit_emitter_steer(
                 task_id,
                 fields=fields,
-                sender=sender,
-                wake_requested=wake,
-                wake_message=steer_wake_message(task_id, message),
                 idempotency_key=idempotency_key,
-                reject_awaiting_steer=reject_awaiting_steer,
+                candidate_digest=candidate_digest,
+                sender=sender,
+                wake_message=steer_wake_message(task_id, message),
+                prompt=prompt,
+                payload_inline=payload_inline,
+                payload_ref=payload_ref,
+                update_pre_claim_candidate=update_pre_claim_candidate,
             )
             return dataclasses.asdict(task)
 
@@ -228,13 +232,13 @@ def test_emitter_update_steer_wakes_suspended_core_v2_task_idempotently(
         "require_verification": True,
         "evaluator_ref": "eval-1",
     }
-    client = _RealQueueClient()
 
     def _row(
         round_id: str,
         head_sha: str,
         *,
         payload_ref: str | None = None,
+        prompt: str | None = "Review PR #7",
         omit_prompt: bool = False,
         omit_inline: bool = False,
     ) -> str:
@@ -261,27 +265,42 @@ def test_emitter_update_steer_wakes_suspended_core_v2_task_idempotently(
                 "wake": True,
             },
         }
-        if not omit_prompt:
-            entry["prompt"] = "Review PR #7"
+        if not omit_prompt and prompt is not None:
+            entry["prompt"] = prompt
         if not omit_inline:
             entry["payload_inline"] = json.dumps(desc)
         if payload_ref is not None:
             entry["payload_ref"] = payload_ref
         return json.dumps([entry])
 
-    # 1. Round 1 create (with omitted prompt filled by queue): explicit create_disposition='created'
-    # seeds baseline and NEVER steers or probes /health.
-    out1 = emitter._author_tasks(client, spec, _row("round-1", "aaaa1111", omit_prompt=True))
+    # 1. Existing task created without a prompt (defaulting to "") matches an omitted prompt
+    # on first opt-in tick with a fresh client -> 0 /health, 0 /steer!
+    client1 = _RealQueueClient()
+    out1 = emitter._author_tasks(client1, spec, _row("round-1", "aaaa1111", omit_prompt=True))
     tid = str(out1[0]["id"])
-    assert client.steer_calls == [] and client.health_calls == 0
+    assert client1.steer_calls == []
 
-    # 2. Repeat Round 1 tick: baseline matches -> 0 /health, 0 /steer!
-    emitter._author_tasks(client, spec, _row("round-1", "aaaa1111", omit_prompt=True))
-    assert client.steer_calls == [] and client.health_calls == 0
+    # Fresh client (modeling periodic `emitter tick`) on unchanged row -> 0 /health, 0 /steer!
+    client_fresh = _RealQueueClient()
+    emitter._author_tasks(client_fresh, spec, _row("round-1", "aaaa1111", omit_prompt=True))
+    assert client_fresh.steer_calls == []
+    emitter._author_tasks(client_fresh, spec, _row("round-1", "aaaa1111", prompt=""))
+    assert client_fresh.steer_calls == []
 
-    # 3. Claim, attach under core_v2, and auto-suspend after Round 1.
+    # 2. Pre-claim update on queued task BEFORE first Core V2 claim updates payload & prompt in place
+    # so the first Core V2 launch consumes the updated candidate directly!
+    client = _RealQueueClient()
+    out_pre = emitter._author_tasks(
+        client, spec, _row("round-1b", "aaaa1112", prompt="Review updated PR #7")
+    )
+    assert len(client.steer_calls) == 1
+    assert out_pre[0]["status"] == "queued"
+
+    # Claim under Core V2: first launch sees the pre-claim updated prompt & payload!
     claimed = store.claim_next("sup-1", repo=repo, labels=["pr-review"], now=10.0)
     assert claimed is not None and claimed.id == tid
+    assert claimed.prompt == "Review updated PR #7"
+    assert json.loads(queue.read_payload(tid) or "{}")["head_sha"] == "aaaa1112"
     store.bind_attachment_and_start(
         tid, "sup-1", expected_attempt=claimed.attempt, bridge_session_id="v2-sess-1", worktree_id="wt-1", now=11.0
     )
@@ -289,39 +308,40 @@ def test_emitter_update_steer_wakes_suspended_core_v2_task_idempotently(
     rec = store.get_task(tid)
     assert rec is not None and rec.status.value == "suspended"
 
-    # 4. Round 2 push: changed candidate wakes suspended task, caches /health (1 call), records baseline!
+    # 3. Round 2 push: changed candidate wakes suspended task and updates DB candidate_digest atomically!
     out2 = emitter._author_tasks(client, spec, _row("round-2", "bbbb2222"))
-    assert len(client.steer_calls) == 1
-    assert client.steer_calls[0]["reject_awaiting_steer"] is True
-    assert client.health_calls == 1
+    assert len(client.steer_calls) == 2
     assert out2[0]["status"] == "queued"
     rec = store.get_task(tid)
     assert rec is not None and rec.status.value == "queued"
     inbox_after_r2 = store.peek_unconsumed_inbox(tid)
     assert len(inbox_after_r2) == 1 and "round-2" in inbox_after_r2[0].body
     steers = queue.steer_log(tid)
-    assert len(steers) == 1 and steers[0]["fields"]["review_round_id"] == "round-2"
+    assert len(steers) == 2 and steers[-1]["fields"]["review_round_id"] == "round-2"
 
-    # 5. Re-suspend after Round 2 consumes inbox; unchanged Round 2 tick makes 0 /health & 0 /steer calls!
+    # 4. Re-suspend after Round 2 consumes inbox; fresh client on unchanged Round 2 makes 0 steers & 0 /health!
     claimed2 = store.claim_next("sup-1", repo=repo, labels=["pr-review"], now=30.0)
     assert claimed2 is not None
     store.take_inbox(tid, "sup-1", now=35.0)
     store.suspend_task(tid, "sup-1", reason="idle_turn", now=40.0)
-    create_before = client.create_calls
-    out2_repeat = emitter._author_tasks(client, spec, _row("round-2", "bbbb2222"))
+    client_tick2 = _RealQueueClient()
+    out2_repeat = emitter._author_tasks(client_tick2, spec, _row("round-2", "bbbb2222"))
     assert out2_repeat[0]["status"] == "suspended"
-    assert client.create_calls == create_before + 1
-    assert len(client.steer_calls) == 1  # 0 extra /steer calls on unchanged tick!
-    assert client.health_calls == 1      # 0 extra /health calls on unchanged tick!
+    assert client_tick2.create_calls == 1 and client_tick2.steer_calls == []
     assert store.peek_unconsumed_inbox(tid) == []
 
-    # 6. A -> B -> A revert (back to Round 1 logical payload with new round id) MUST steer & reuse cached /health!
-    out_revert = emitter._author_tasks(client, spec, _row("round-1", "aaaa1111", omit_prompt=True).replace("pr-review-candidate:round-1", "pr-review-candidate:round-a2"))
+    # 5. A -> B -> A revert (back to Round 1b logical payload with new round id) MUST steer!
+    out_revert = emitter._author_tasks(
+        client,
+        spec,
+        _row("round-1b", "aaaa1112", prompt="Review updated PR #7").replace(
+            "pr-review-candidate:round-1b", "pr-review-candidate:round-a2"
+        ),
+    )
     assert out_revert[0]["status"] == "queued"
-    assert len(client.steer_calls) == 2
-    assert client.health_calls == 1  # Still 1 /health call across multiple changed ticks!
+    assert len(client.steer_calls) == 3
 
-    # 7. payload_ref-only change (prompt unchanged, payload_inline omitted) MUST steer!
+    # 6. payload_ref-only change (prompt unchanged, payload_inline omitted) MUST steer!
     claimed_ref = store.claim_next("sup-1", repo=repo, labels=["pr-review"], now=42.0)
     assert claimed_ref is not None
     store.take_inbox(tid, "sup-1", now=43.0)
@@ -330,7 +350,7 @@ def test_emitter_update_steer_wakes_suspended_core_v2_task_idempotently(
         client, spec, _row("round-ref1", "cccc3333", payload_ref="blob://v1", omit_inline=True)
     )
     assert out_ref1[0]["status"] == "queued"
-    assert len(client.steer_calls) == 3
+    assert len(client.steer_calls) == 4
     claimed_ref2 = store.claim_next("sup-1", repo=repo, labels=["pr-review"], now=45.0)
     assert claimed_ref2 is not None
     store.take_inbox(tid, "sup-1", now=46.0)
@@ -339,9 +359,9 @@ def test_emitter_update_steer_wakes_suspended_core_v2_task_idempotently(
         client, spec, _row("round-ref2", "cccc3333", payload_ref="blob://v2", omit_inline=True)
     )
     assert out_ref2[0]["status"] == "queued"
-    assert len(client.steer_calls) == 4
+    assert len(client.steer_calls) == 5
 
-    # 8. Pending operator card (awaiting_steer=True): emitter skips & queue atomically rejects!
+    # 7. Pending operator card (awaiting_steer=True): emitter skips & submit_emitter_steer atomically rejects!
     claimed_card = store.claim_next("sup-1", repo=repo, labels=["pr-review"], now=48.0)
     assert claimed_card is not None
     store.take_inbox(tid, "sup-1", now=48.5)
@@ -352,14 +372,13 @@ def test_emitter_update_steer_wakes_suspended_core_v2_task_idempotently(
     assert len(client.steer_calls) == before_card
     assert out_card[0]["awaiting_steer"] is True
     with pytest.raises(TaskError, match="operator input is pending"):
-        queue.submit_steer(
+        queue.submit_emitter_steer(
             tid,
             fields={"kind": "pr-review-candidate"},
-            sender="emitter:review-source",
-            wake_requested=True,
-            wake_message="update",
             idempotency_key="direct-card-race",
-            reject_awaiting_steer=True,
+            candidate_digest="deadbeef",
+            sender="emitter:review-source",
+            wake_message="update",
         )
     after_card = queue.get(tid)
     assert after_card is not None and after_card.awaiting_steer is True
@@ -371,37 +390,42 @@ def test_emitter_update_steer_wakes_suspended_core_v2_task_idempotently(
     assert claimed_post is not None
     store.take_inbox(tid, "sup-1", now=51.5)
 
-    # 9. Foreign emitter sharing dedup_key MUST NOT steer another producer's task.
+    # 8. Foreign emitter sharing dedup_key MUST NOT steer another producer's task.
     other_spec = {**spec, "id": "other-source"}
     before_count = len(client.steer_calls)
     emitter._author_tasks(client, other_spec, _row("round-foreign", "eeee5555"))
     assert len(client.steer_calls) == before_count
 
-    # 10. Managed emitter rejects update_steer cleanly.
+    # 9. Managed emitter rejects update_steer cleanly.
     managed_spec = {**spec, "managed_producer": {"grant_command": ["echo", "{}"]}}
     with pytest.raises(emitter.EmitterError, match="managed_producer"):
         emitter._author_tasks(client, managed_spec, _row("round-managed", "eeee5555"))
 
-    # 11. Adapter with steer() but NO health() fails closed!
-    class _NoHealthClient:
+    # 10. Adapter with only legacy steer() (no guarded emitter_steer) fails closed!
+    class _LegacySteerOnlyClient:
         def create(self, title: str, **fields: Any) -> dict[str, Any]:
             return client.create(title, **fields)
 
         def steer(self, task_id: str, **kwargs: Any) -> dict[str, Any]:
-            raise AssertionError("must not steer without affirmative health probe")
+            raise AssertionError("must never fall back to unguarded steer()")
 
-    with pytest.raises(emitter.EmitterError, match="health\\(\\) capability probe"):
-        emitter._author_tasks(_NoHealthClient(), spec, _row("round-nohealth", "eeee6666"))
+    with pytest.raises(emitter.EmitterError, match="guarded emitter_steer"):
+        emitter._author_tasks(_LegacySteerOnlyClient(), spec, _row("round-legacy-adapter", "eeee6666"))
 
-    # 12. Older coordinator lacking steer_idempotency_key or emitter_update_steer fails closed.
-    for old_client in (
-        _RealQueueClient(advertise_idem=False, advertise_cap=True),
-        _RealQueueClient(advertise_idem=True, advertise_cap=False),
-    ):
-        with pytest.raises(emitter.EmitterError, match="steer_idempotency_key"):
-            emitter._author_tasks(old_client, spec, _row("round-old", "eeee7777"))
+    # 11. Legacy POST /tasks response omitting create_disposition fails closed for opted-in rows!
+    class _LegacyNoDispositionClient:
+        def create(self, title: str, **fields: Any) -> dict[str, Any]:
+            res = client.create(title, **fields)
+            res.pop("create_disposition", None)
+            return res
 
-    # 13. Concluded task (submitted awaiting verification) is never steered.
+        def emitter_steer(self, task_id: str, **kwargs: Any) -> dict[str, Any]:
+            raise AssertionError("must not steer when create_disposition is missing")
+
+    with pytest.raises(emitter.EmitterError, match="create_disposition"):
+        emitter._author_tasks(_LegacyNoDispositionClient(), spec, _row("round-no-disp", "eeee7777"))
+
+    # 12. Concluded task (submitted awaiting verification) is never steered.
     queue.start(tid, "sup-1", now=52.0)
     queue.complete(tid, "sup-1", result={"ok": True}, now=55.0)
     before_concluded = len(client.steer_calls)
@@ -410,27 +434,31 @@ def test_emitter_update_steer_wakes_suspended_core_v2_task_idempotently(
     store.close()
 
 
-def test_hosted_sideload_steer_normalizes_message_and_publishes_task_steer(
+def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Hosted side-load steers publish ``task.steer`` and normalize empty messages identically to REST."""
+    """Verify REST `/steer/emitter`, rollback 404 fail-closed, hosted parity, and guarded fingerprint match."""
+    import dataclasses
     import json
     from typing import Any
 
+    import httpx
     from fastapi.testclient import TestClient
 
+    from agent_dispatch.client import DispatchClient, DispatchUpgradeRequired
     from agent_dispatch.coordinator import create_app
     from agent_dispatch.producers import emitter
+    from agent_dispatch.queue_emitter_steer import resolve_task_candidate_digest
+    from agent_dispatch.steering import logical_candidate_digest, steer_wake_message
 
     monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path / "install"))
     db_path = tmp_path / "tasks.db"
     queue = TaskQueue(db_path)
-    published: list[tuple[str, dict[str, Any]]] = []
     app = create_app(queue)
-
-    # Create task via REST (returns explicit create_disposition='created').
     rest = TestClient(app)
+
+    # 1. Create via REST -> returns explicit create_disposition and candidate_digest.
     r_create = rest.post(
         "/tasks",
         json={
@@ -445,42 +473,61 @@ def test_hosted_sideload_steer_normalizes_message_and_publishes_task_steer(
     assert r_create.status_code == 200
     created = r_create.json()
     assert created["create_disposition"] == "created"
+    assert created["candidate_digest"] == logical_candidate_digest(
+        payload_inline=json.dumps({"head_sha": "1111"}), payload_ref=None, prompt=""
+    )
     tid = created["id"]
 
-    # Simulate hosted MCP _QueueClient.steer with message=None (exact same logic as mcp_http._QueueClient).
-    from agent_dispatch.steering import steer_wake_message
+    # 2. `/tasks/{id}/steer/emitter` rejects wake=False with 422.
+    r_bad_wake = rest.post(
+        f"/tasks/{tid}/steer/emitter",
+        json={
+            "fields": {"kind": "pr-review-candidate"},
+            "idempotency_key": "bad-wake",
+            "candidate_digest": "abcd",
+            "wake": False,
+        },
+    )
+    assert r_bad_wake.status_code == 422
+
+    # 3. Hosted MCP _QueueClient.emitter_steer normalizes message=None & publishes task.steer,
+    # matching REST `/tasks/{id}/steer/emitter` with message="" for exact idempotent replay.
+    published: list[tuple[str, dict[str, Any]]] = []
 
     class _HostedAdapter:
-        def health(self) -> dict[str, Any]:
-            return {"steer_idempotency_key": True, "emitter_update_steer": 1}
-
         def create(self, title: str, **fields: Any) -> dict[str, Any]:
             outcome = queue.create_outcome(title, **fields)
-            import dataclasses
+            return {
+                **dataclasses.asdict(outcome.task),
+                "create_disposition": outcome.disposition,
+                "candidate_digest": resolve_task_candidate_digest(queue, outcome.task),
+            }
 
-            return {**dataclasses.asdict(outcome.task), "create_disposition": outcome.disposition}
-
-        def steer(
+        def emitter_steer(
             self,
             task_id: str,
             *,
             fields: dict[str, Any],
+            idempotency_key: str,
+            candidate_digest: str,
             sender: str | None = None,
-            wake: bool = True,
             message: str | None = None,
-            idempotency_key: str | None = None,
-            reject_awaiting_steer: bool = False,
+            prompt: str | None = None,
+            payload_inline: str | None = None,
+            payload_ref: str | None = None,
+            update_pre_claim_candidate: bool = False,
         ) -> dict[str, Any]:
-            import dataclasses
-
-            task = queue.submit_steer(
+            task = queue.submit_emitter_steer(
                 task_id,
                 fields=fields,
-                sender=sender,
-                wake_requested=wake,
-                wake_message=steer_wake_message(task_id, message),
                 idempotency_key=idempotency_key,
-                reject_awaiting_steer=reject_awaiting_steer,
+                candidate_digest=candidate_digest,
+                sender=sender,
+                wake_message=steer_wake_message(task_id, message),
+                prompt=prompt,
+                payload_inline=payload_inline,
+                payload_ref=payload_ref,
+                update_pre_claim_candidate=update_pre_claim_candidate,
             )
             result = dataclasses.asdict(task)
             published.append(("task.steer", result))
@@ -493,13 +540,14 @@ def test_hosted_sideload_steer_normalizes_message_and_publishes_task_steer(
         "source": "recipe",
         "task_output": "json",
     }
+    payload_r2 = json.dumps({"head_sha": "2222"})
     row_r2 = json.dumps(
         [
             {
                 "title": "Review org/app#9",
                 "repo": "forge.example/org/app",
                 "dedup_key": "review-dispatch:org/app:9",
-                "payload_inline": json.dumps({"head_sha": "2222"}),
+                "payload_inline": payload_r2,
                 "update_steer": {
                     "fields": {"kind": "pr-review-candidate", "head_sha": "2222"},
                     "message": None,
@@ -512,19 +560,59 @@ def test_hosted_sideload_steer_normalizes_message_and_publishes_task_steer(
     emitter._author_tasks(_HostedAdapter(), spec, row_r2)
     assert [ev for ev, _ in published] == ["task.steer"]
 
-    # Replay the EXACT same key via REST POST /tasks/{id}/steer with message="" -> exact idempotent replay!
     r_replay = rest.post(
-        f"/tasks/{tid}/steer",
+        f"/tasks/{tid}/steer/emitter",
         json={
             "fields": {"kind": "pr-review-candidate", "head_sha": "2222"},
             "sender": "emitter:review-source",
             "wake": True,
             "message": "",
             "idempotency_key": "pr-review-candidate:r2",
-            "reject_awaiting_steer": True,
+            "candidate_digest": logical_candidate_digest(
+                payload_inline=payload_r2, payload_ref=None, prompt=""
+            ),
+            "prompt": None,
+            "payload_inline": payload_r2,
+            "payload_ref": None,
+            "update_pre_claim_candidate": True,
         },
     )
     assert r_replay.status_code == 200
     assert len(queue.steer_log(tid)) == 1
+
+    # 4. Guarded DispatchClient.steer with expected_revision + reject_awaiting_steer=True
+    # verifies receipt fingerprint identically (no 502).
+    t_now = queue.get(tid)
+    assert t_now is not None
+    client = DispatchClient("http://testserver")
+    client._http = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(
+        status_code=(resp := rest.request(req.method, str(req.url.raw_path, "ascii") + (f"?{req.url.query.decode()}" if req.url.query else ""), content=req.content, headers=dict(req.headers))).status_code,
+        content=resp.content,
+        headers=dict(resp.headers),
+    )), base_url="http://testserver")
+    guarded_res = client.steer(
+        tid,
+        fields={"note": "checked"},
+        sender="operator",
+        expected_revision=t_now.steering_revision,
+        reject_awaiting_steer=True,
+    )
+    assert guarded_res["id"] == tid
+
+    # 5. Rolled-back / older coordinator lacking `/tasks/{id}/steer/emitter` returns 404 -> DispatchUpgradeRequired.
+    old_client = DispatchClient("http://old-coordinator")
+    old_client._http = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(404, json={"detail": "Not Found"})
+        ),
+        base_url="http://old-coordinator",
+    )
+    with pytest.raises(DispatchUpgradeRequired, match="emitter update-steering"):
+        old_client.emitter_steer(
+            tid,
+            fields={"kind": "pr-review-candidate"},
+            idempotency_key="r3",
+            candidate_digest="deadbeef",
+        )
 
 

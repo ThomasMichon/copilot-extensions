@@ -245,6 +245,7 @@ class Task:
     handoff_claim: dict[str, Any] | None = None
     execution_mode: str = "legacy"
     execution_project: str | None = None
+    candidate_digest: str | None = None
 
     @property
     def card_draft_revision(self) -> str:
@@ -355,6 +356,9 @@ class Task:
                 row["monitor_not_before"] if "monitor_not_before" in columns else None
             ),
             suspended_at=(row["suspended_at"] if "suspended_at" in columns else None),
+            candidate_digest=(
+                row["candidate_digest"] if "candidate_digest" in columns else None
+            ),
         )
 
 
@@ -569,4 +573,5 @@ _COLUMNS: dict[str, str] = {
     "monitor_kind": "TEXT",
     "monitor_not_before": "REAL",
     "suspended_at": "REAL",
+    "candidate_digest": "TEXT",
 }

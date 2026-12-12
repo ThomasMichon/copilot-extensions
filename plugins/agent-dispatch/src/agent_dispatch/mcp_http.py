@@ -558,10 +558,9 @@ def build_coordinator_mcp(
                 return {"error": f"remote side-load returned invalid JSON: {exc}"}
 
         class _QueueClient:
-            def health(self) -> dict[str, Any]:
-                return {"steer_idempotency_key": True, "emitter_update_steer": 1}
-
             def create(self, title: str, **fields: Any) -> dict[str, Any]:
+                from .queue_emitter_steer import resolve_task_candidate_digest
+
                 proposed = bool(fields.pop("proposed", False))
                 outcome = (
                     queue.propose_outcome(title, **fields)
@@ -571,30 +570,40 @@ def build_coordinator_mcp(
                 result = asdict(outcome.task)
                 if outcome.event_type is not None:
                     _emit(outcome.event_type, result)
-                return {**result, "create_disposition": outcome.disposition}
+                return {
+                    **result,
+                    "create_disposition": outcome.disposition,
+                    "candidate_digest": resolve_task_candidate_digest(queue, outcome.task),
+                }
 
-            def steer(
+            def emitter_steer(
                 self,
                 task_id: str,
                 *,
                 fields: dict[str, Any],
+                idempotency_key: str,
+                candidate_digest: str,
                 sender: str | None = None,
-                wake: bool = True,
                 message: str | None = None,
-                idempotency_key: str | None = None,
-                reject_awaiting_steer: bool = False,
+                prompt: str | None = None,
+                payload_inline: str | None = None,
+                payload_ref: str | None = None,
+                update_pre_claim_candidate: bool = False,
             ) -> dict[str, Any]:
                 from .steering import steer_wake_message
 
                 normalized_msg = steer_wake_message(task_id, message)
-                task = queue.submit_steer(
+                task = queue.submit_emitter_steer(
                     task_id,
                     fields=fields,
-                    sender=sender,
-                    wake_requested=wake,
-                    wake_message=normalized_msg,
                     idempotency_key=idempotency_key,
-                    reject_awaiting_steer=reject_awaiting_steer,
+                    candidate_digest=candidate_digest,
+                    sender=sender,
+                    wake_message=normalized_msg,
+                    prompt=prompt,
+                    payload_inline=payload_inline,
+                    payload_ref=payload_ref,
+                    update_pre_claim_candidate=update_pre_claim_candidate,
                 )
                 result = asdict(task)
                 _emit("task.steer", result)

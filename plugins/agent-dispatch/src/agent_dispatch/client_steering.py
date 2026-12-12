@@ -193,6 +193,7 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
             "card:" + steer_request_fingerprint(
                 fields=fields, sender=sender, wake_requested=wake, wake_message=message,
                 expected_status=expected_status, expected_revision=expected_revision,
+                reject_awaiting_steer=reject_awaiting_steer,
             ) if guarded else uuid.uuid4().hex
         )
         payload = {
@@ -230,6 +231,7 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
                             fields=fields, sender=sender, wake_requested=wake,
                             wake_message=message, expected_status=expected_status,
                             expected_revision=expected_revision,
+                            reject_awaiting_steer=reject_awaiting_steer,
                         )
                     ):
                         raise DispatchError(
@@ -249,6 +251,54 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
                     checked_capability = True
                     if not self._coordinator_supports_steer_idempotency_key():
                         raise
+                time.sleep(delay)
+                delay = min(delay * 2, 1.0)
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def emitter_steer(
+        self,
+        task_id: str,
+        *,
+        fields: dict[str, Any],
+        idempotency_key: str,
+        candidate_digest: str,
+        sender: str | None = None,
+        message: str | None = None,
+        prompt: str | None = None,
+        payload_inline: str | None = None,
+        payload_ref: str | None = None,
+        update_pre_claim_candidate: bool = False,
+    ) -> dict[str, Any]:
+        """Submit a guarded emitter candidate update via ``POST /tasks/{id}/steer/emitter``."""
+        payload: dict[str, Any] = {
+            "fields": fields,
+            "idempotency_key": idempotency_key,
+            "candidate_digest": candidate_digest,
+            "sender": sender,
+            "wake": True,
+            "message": message,
+            "prompt": prompt,
+            "payload_inline": payload_inline,
+            "payload_ref": payload_ref,
+            "update_pre_claim_candidate": update_pre_claim_candidate,
+        }
+        path = f"/tasks/{task_id}/steer/emitter"
+        attempts = default_idempotent_retries() + 1
+        delay = 0.1
+        for attempt in range(attempts):
+            try:
+                return cast(dict[str, Any], self._unwrap(self._http.post(path, json=payload)))
+            except DispatchError as exc:
+                if exc.status_code in (404, 405) and exc.detail in (
+                    "Not Found", "Method Not Allowed",
+                ):
+                    raise DispatchUpgradeRequired(
+                        "coordinator lacks emitter update-steering"
+                    ) from exc
+                raise
+            except httpx.TimeoutException:
+                if attempt == attempts - 1:
+                    raise
                 time.sleep(delay)
                 delay = min(delay * 2, 1.0)
         raise AssertionError("unreachable")  # pragma: no cover

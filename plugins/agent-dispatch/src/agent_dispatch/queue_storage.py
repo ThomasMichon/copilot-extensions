@@ -23,6 +23,7 @@ else:
 
 from .identity import canonical_reviewer_target, canonicalize_remote
 from .payload import is_blob_ref
+from .steering import logical_candidate_digest
 from .queue_common import (
     AttachmentRecord,
     CreationOutcome,
@@ -855,39 +856,22 @@ class QueueStorageMixin(StorageOwner):
                         " source, origin_ref, evaluator_ref, exclusive_key, dedup_key,"
                         " goal, done_criteria, require_verification,"
                         " producer_fence, producer_request_hash,"
-                        " not_before, created_at, updated_at, category, standing_parent_id, execution_mode)"
-                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        " not_before, created_at, updated_at, category, standing_parent_id,"
+                        " execution_mode, candidate_digest)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
-                            task_id,
-                            title,
-                            prompt,
-                            status,
-                            canonical_repo,
-                            json.dumps(normalized_requires),
-                            json.dumps(normalized_excludes),
-                            json.dumps(dict(affinity or {})),
-                            json.dumps(list(labels or [])),
-                            payload_ref,
-                            payload_inline,
-                            target_machine,
-                            target_worktree,
-                            target_repo,
-                            source,
-                            origin_ref,
-                            evaluator_ref,
-                            exclusive_key,
-                            dedup_key,
-                            goal,
-                            done_criteria,
-                            1 if require_verification else 0,
-                            fence_json,
-                            request_hash,
-                            not_before,
-                            ts,
-                            ts,
-                            category,
-                            standing_parent_id,
-                            execution_mode,
+                            task_id, title, prompt, status, canonical_repo,
+                            json.dumps(normalized_requires), json.dumps(normalized_excludes),
+                            json.dumps(dict(affinity or {})), json.dumps(list(labels or [])),
+                            payload_ref, payload_inline,
+                            target_machine, target_worktree, target_repo,
+                            source, origin_ref, evaluator_ref, exclusive_key, dedup_key,
+                            goal, done_criteria, 1 if require_verification else 0,
+                            fence_json, request_hash, not_before, ts, ts,
+                            category, standing_parent_id, execution_mode,
+                            logical_candidate_digest(
+                                payload_inline=payload_inline, payload_ref=payload_ref, prompt=prompt,
+                            ),
                         ),
                     )
                     self._audit(

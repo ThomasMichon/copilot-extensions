@@ -7,7 +7,7 @@ no route/business logic.
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
@@ -228,6 +228,21 @@ class SteerBody(BaseModel):
     expected_revision: str | None = None
     idempotency_key: str | None = None
     reject_awaiting_steer: bool = False
+
+
+class EmitterSteerBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    fields: dict[str, Any]
+    idempotency_key: str = Field(min_length=1, strict=True)
+    candidate_digest: str = Field(min_length=1, strict=True)
+    sender: str | None = None
+    wake: Literal[True] = True
+    message: str | None = None
+    prompt: str | None = None
+    payload_inline: str | None = None
+    payload_ref: str | None = None
+    update_pre_claim_candidate: bool = False
 
 
 class CardDraftBody(BaseModel):

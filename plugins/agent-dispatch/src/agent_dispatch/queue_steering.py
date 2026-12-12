@@ -188,6 +188,14 @@ class QueueSteeringMixin:
             conn.execute("COMMIT")
         return result  # type: ignore[return-value]
 
+    def submit_emitter_steer(
+        self, task_id: str, **kwargs: Any,
+    ) -> Task:
+        """Delegate atomic guarded emitter update-steering to :mod:`queue_emitter_steer`."""
+        from .queue_emitter_steer import submit_emitter_steer as _submit
+
+        return _submit(cast("TaskQueue", self), task_id, **kwargs)
+
     def submit_steer(
         self,
         task_id: str,
