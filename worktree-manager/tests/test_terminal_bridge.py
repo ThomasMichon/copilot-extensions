@@ -1,0 +1,1142 @@
+"""Unit tests for the WezTerm + Worktree Manager terminal bridge."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from worktree_manager import machine_roster, terminal_bridge, terminal_bridge_cli, wezterm_lua
+
+
+@pytest.fixture(autouse=True)
+def _isolate_worktree_manager_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WORKTREE_MANAGER_HOME", str(tmp_path / "wm-home"))
+
+
+def test_format_tab_title_encodes_machine_codename_id_disposition_and_pulse() -> None:
+    title = terminal_bridge.format_tab_title(
+        machine="dev-box",
+        env="windows",
+        worktree_id="calm-otter-1a2b",
+        dirty=True,
+        live_pulse=True,
+        mux_live=True,
+    )
+    assert title == f"[dev-box/win] calm-otter-1a2b {terminal_bridge.GLYPH_DIRTY} {terminal_bridge.GLYPH_PULSE}"
+
+    wsl_parked = terminal_bridge.format_tab_title(
+        machine="dev-box",
+        env="WSL",
+        worktree_id="brisk-fern-22cc",
+        recovery_candidate=True,
+        mux_live=False,
+    )
+    assert wsl_parked == f"[dev-box/WSL] brisk-fern-22cc {terminal_bridge.GLYPH_PARKED}"
+
+    attn = terminal_bridge.format_tab_title(
+        machine="node-b",
+        env="linux",
+        worktree_id="quiet-fox-99ee",
+        state="needs_attention",
+    )
+    assert attn == f"[node-b/lin] quiet-fox-99ee {terminal_bridge.GLYPH_ATTN}"
+
+    long_wt = "extremely-long-codename-" + ("x" * 100) + "-abcd"
+    long_title = terminal_bridge.format_tab_title(
+        machine="very-long-workstation-name",
+        env="wsl",
+        worktree_id=long_wt,
+        dirty=True,
+        live_pulse=True,
+    )
+    assert long_wt in long_title
+    assert len(long_title) <= 256
+    assert "\n" not in long_title
+
+
+def test_build_direct_attach_and_parked_resume_argv() -> None:
+    # psmux rejects tmux's '=' exact-match prefix; use bare target for psmux.
+    assert terminal_bridge.build_direct_attach_argv(
+        project="demo-proj",
+        worktree_id="calm-otter-1a2b",
+        is_local=True,
+        env="windows",
+        mux_session="wt-calm-otter-1a2b",
+        mux_live=True,
+    ) == ["psmux", "attach-session", "-t", "wt-calm-otter-1a2b"]
+
+    assert terminal_bridge.build_direct_attach_argv(
+        project="demo-proj",
+        worktree_id="calm-otter-1a2b",
+        is_local=True,
+        env="linux",
+        mux_session="wt-calm-otter-1a2b",
+        mux_live=True,
+    ) == ["tmux", "attach-session", "-t", "=wt-calm-otter-1a2b"]
+
+    from worktree_manager import remote_terminal_launch
+
+    assert terminal_bridge.build_direct_attach_argv(
+        project="demo-proj",
+        worktree_id="brisk-fern-22cc",
+        is_local=False,
+        env="linux",
+        mux_session="wt-brisk-fern-22cc",
+        mux_live=True,
+        ssh_alias="node-b",
+        ssh_shell="bash",
+    ) == [
+        "ssh",
+        "-t",
+        "node-b",
+        remote_terminal_launch.shell_command("bash", ["tmux", "attach-session", "-t", "=wt-brisk-fern-22cc"]),
+    ]
+
+    remote_pwsh = terminal_bridge.build_direct_attach_argv(
+        project="demo-proj",
+        worktree_id="brisk-fern-22cc",
+        is_local=False,
+        env="windows",
+        mux_session="wt-brisk-fern-22cc",
+        mux_live=True,
+        ssh_alias="win-peer",
+        ssh_shell="pwsh",
+    )
+    assert remote_pwsh[:3] == ["ssh", "-t", "win-peer"]
+    assert "EncodedCommand" in remote_pwsh[3]
+
+    # Remote entry without usable SSH profile must return [] instead of local command.
+    assert terminal_bridge.build_direct_attach_argv(
+        project="demo-proj",
+        worktree_id="brisk-fern-22cc",
+        is_local=False,
+        env="linux",
+        mux_session="wt-brisk-fern-22cc",
+        mux_live=True,
+        ssh_alias=None,
+    ) == []
+    assert terminal_bridge.build_direct_attach_argv(
+        project="demo-proj",
+        worktree_id="brisk-fern-22cc",
+        is_local=False,
+        env="linux",
+        mux_session=None,
+        mux_live=False,
+        ssh_alias=None,
+    ) == []
+
+    parked = terminal_bridge.build_parked_resume_argv(
+        project="demo-proj",
+        worktree_id="calm-otter-1a2b",
+        machine="dev-box",
+        title="Investigate bridge",
+        manager_command=["worktree-manager"],
+    )
+    assert parked == [
+        "worktree-manager",
+        "terminal",
+        "parked-prompt",
+        "--project",
+        "demo-proj",
+        "--worktree-id",
+        "calm-otter-1a2b",
+        "--machine",
+        "dev-box",
+        "--title",
+        "Investigate bridge",
+    ]
+
+    with pytest.raises(ValueError):
+        terminal_bridge.build_direct_attach_argv(
+            project="bad project!",
+            worktree_id="calm-otter-1a2b",
+            is_local=True,
+            env="linux",
+            mux_session=None,
+            mux_live=False,
+        )
+
+
+def test_read_warm_snapshot_merges_local_and_mirrored_peers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(machine_roster, "selected_entries", lambda _project: [])
+
+    # Uses real naming-free publication rows with reporting_context and boolean mux_session.
+    def fake_resident(action: str, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if action == "worktrees-read":
+            return {
+                "ok": True,
+                "reporting_context": {
+                    "version": 1,
+                    "status": "resolved",
+                    "hostname": "dev-box-host",
+                    "machine": "dev-box",
+                    "environment": "windows",
+                    "execution_machine": "dev-box",
+                },
+                "worktrees": [
+                    {
+                        "id": "calm-otter-1a2b",
+                        "status": "active",
+                        "state": "clean",
+                        "dirty": False,
+                        "mux_session": True,
+                        "title": "Build bridge",
+                    },
+                    {
+                        "id": "parked-owl-33dd",
+                        "status": "active",
+                        "state": "clean",
+                        "mux_session": False,
+                        "recovery_candidate": False,
+                        "startup_policy": "reopen-tab",
+                        "title": "After reboot",
+                    },
+                ],
+            }
+        if action == "fleet-mirror-read":
+            return {
+                "ok": True,
+                "peers": [
+                    {
+                        "origin_env_id": "dev-box:wsl",
+                        "conn_state": "live",
+                        "reporting_context": {
+                            "version": 1,
+                            "status": "resolved",
+                            "hostname": "dev-box-wsl",
+                            "machine": "dev-box",
+                            "environment": "wsl",
+                            "execution_machine": "dev-box",
+                        },
+                    },
+                    {
+                        "origin_env_id": "node-b:linux",
+                        "conn_state": "live",
+                        "reporting_context": {"version": 1, "status": "unavailable"},
+                    },
+                ],
+                "worktrees": [
+                    {
+                        "origin_env_id": "dev-box:wsl",
+                        "wt": {
+                            "id": "calm-otter-1a2b",
+                            "status": "active",
+                            "state": "dirty",
+                            "mux_session": True,
+                        },
+                    },
+                    {
+                        "origin_env_id": "node-b:linux",
+                        "wt": {
+                            "id": "remote-fox-44ee",
+                            "machine": "stale-name-must-not-revive",
+                            "status": "active",
+                            "state": "clean",
+                            "mux_session": True,
+                        },
+                    },
+                ],
+            }
+        return {"ok": False}
+
+    snap = terminal_bridge.read_warm_snapshot(
+        "demo-proj",
+        resident_caller=fake_resident,
+        manager_command=["worktree-manager"],
+    )
+    assert snap["ok"] is True
+    assert snap["local_available"] is True
+    assert snap["mirror_available"] is True
+    # Windows and WSL rows sharing the same worktree_id are preserved as distinct origins.
+    keys = [(e["origin_env_id"], e["worktree_id"]) for e in snap["entries"]]
+    assert ("dev-box:windows", "calm-otter-1a2b") in keys
+    assert ("dev-box:wsl", "calm-otter-1a2b") in keys
+    assert ("node-b:linux", "remote-fox-44ee") in keys
+
+    by_key = {(e["origin_env_id"], e["worktree_id"]): e for e in snap["entries"]}
+    local_wt = by_key[("dev-box:windows", "calm-otter-1a2b")]
+    assert local_wt["mux_live"] is True
+    assert local_wt["mux_session"] == "wt-calm-otter-1a2b"
+    assert local_wt["attach_argv"] == ["psmux", "attach-session", "-t", "wt-calm-otter-1a2b"]
+    # Active status with clean state renders ✓ rather than ✚.
+    assert terminal_bridge.GLYPH_CLEAN in local_wt["tab_title"]
+    assert "[dev-box/win]" in local_wt["tab_title"]
+
+    parked_wt = by_key[("dev-box:windows", "parked-owl-33dd")]
+    assert parked_wt["parked_resume_argv"][:3] == ["worktree-manager", "terminal", "parked-prompt"]
+
+    # Unavailable reporting_context must not revive stale stamped machine name.
+    unavail_wt = by_key[("node-b:linux", "remote-fox-44ee")]
+    assert unavail_wt["machine"] == ""
+    assert "[unknown/lin]" in unavail_wt["tab_title"]
+
+
+def test_plan_and_apply_tab_reconcile() -> None:
+    entries = [
+        {
+            "worktree_id": "bg-mux-1111",
+            "is_local": True,
+            "state": "active",
+            "mux_live": True,
+            "recovery_candidate": False,
+            "startup_policy": "manual",
+            "tab_title": "[dev] bg-mux-1111 +",
+            "attach_argv": ["psmux", "attach-session", "-t", "=wt-bg-mux-1111"],
+            "parked_resume_argv": None,
+        },
+        {
+            "worktree_id": "crashed-wt-2222",
+            "is_local": True,
+            "state": "active",
+            "mux_live": False,
+            "recovery_candidate": True,
+            "startup_policy": "manual",
+            "tab_title": "[dev] crashed-wt-2222 P",
+            "attach_argv": ["demo-proj", "--worktree-id", "crashed-wt-2222"],
+            "parked_resume_argv": ["worktree-manager", "terminal", "parked-prompt", "--project", "demo-proj", "--worktree-id", "crashed-wt-2222"],
+        },
+        {
+            "worktree_id": "open-stale-3333",
+            "machine": "dev",
+            "env": "windows",
+            "is_local": True,
+            "state": "active",
+            "mux_live": True,
+            "recovery_candidate": False,
+            "startup_policy": "manual",
+            "tab_title": "[dev] open-stale-3333 NEW",
+            "attach_argv": ["psmux", "attach-session", "-t", "=wt-open-stale-3333"],
+            "parked_resume_argv": None,
+        },
+        {
+            "worktree_id": "done-wt-4444",
+            "is_local": True,
+            "state": "finalized",
+            "mux_live": False,
+            "recovery_candidate": True,
+            "startup_policy": "reopen-tab",
+            "tab_title": "[dev] done-wt-4444",
+            "attach_argv": ["demo-proj", "--worktree-id", "done-wt-4444"],
+            "parked_resume_argv": ["worktree-manager", "terminal", "parked-prompt"],
+        },
+    ]
+    panes = [
+        {"pane_id": 9, "worktree_id": "open-stale-3333", "tab_title": "[dev/win] open-stale-3333 OLD"},
+    ]
+
+    plan = terminal_bridge.plan_tab_reconcile(entries, panes)
+    assert [x["worktree_id"] for x in plan.open_background_mux] == ["bg-mux-1111"]
+    assert [x["worktree_id"] for x in plan.open_parked_recovery] == ["crashed-wt-2222"]
+    assert plan.open_parked_recovery[0]["argv"][1:3] == ["terminal", "parked-prompt"]
+    assert plan.update_titles == ({"op": "set_title", "pane_id": 9, "worktree_id": "open-stale-3333", "origin_env_id": "", "title": "[dev] open-stale-3333 NEW"},)
+
+    # startup_only restores parked tabs without forcing background mux tabs
+    startup_plan = terminal_bridge.plan_tab_reconcile(entries, panes, startup_only=True)
+    assert startup_plan.open_background_mux == ()
+    assert [x["worktree_id"] for x in startup_plan.open_parked_recovery] == ["crashed-wt-2222"]
+
+    calls: list[dict[str, Any]] = []
+    dry = terminal_bridge.apply_tab_reconcile(plan, dry_run=True, terminal_caller=lambda p: {"ok": True})
+    assert dry["dry_run"] is True
+    assert calls == []
+
+    def fake_term(payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(payload)
+        return {"ok": True, "pane_id": 50}
+
+    applied = terminal_bridge.apply_tab_reconcile(plan, dry_run=False, terminal_caller=fake_term)
+    assert applied["ok"] is True
+    assert [c["op"] for c in calls] == ["open", "set_title", "open", "set_title", "set_title"]
+
+
+def test_render_wezterm_bridge_lua_and_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    lua = wezterm_lua.render_wezterm_bridge_lua(
+        "demo-proj",
+        jump_key="J",
+        sync_key="S",
+        restore_on_startup=True,
+    )
+    assert 'wezterm.on("update-status"' in lua
+    assert 'wezterm.on("format-tab-title"' in lua
+    assert "InputSelector" in lua
+    assert 'wezterm.on("gui-startup"' in lua
+    assert "--origin-env-id" in lua
+    assert 'project = "demo-proj"' in lua
+    assert 'jump_key = "J"' in lua
+
+    out_file = tmp_path / "worktree_manager_bridge.lua"
+    rc = terminal_bridge_cli.main([
+        "--json", "emit-lua", "--project", "demo-proj", "--out", str(out_file),
+    ])
+    assert rc == 0
+    emit_res = json.loads(capsys.readouterr().out)
+    assert emit_res["ok"] is True
+    assert out_file.is_file()
+
+    # Jump prefers parked_resume_argv for non-live reopen-tab entries (even when recovery_candidate is False)
+    monkeypatch.setattr(
+        terminal_bridge,
+        "read_warm_snapshot",
+        lambda project, **kw: {
+            "ok": True,
+            "entries": [{
+                "origin_env_id": "dev:windows",
+                "worktree_id": "calm-otter-1a2b",
+                "machine": "dev",
+                "env": "windows",
+                "tab_title": "[dev] calm-otter-1a2b",
+                "attach_argv": ["demo-proj", "--worktree-id", "calm-otter-1a2b"],
+                "parked_resume_argv": ["worktree-manager", "terminal", "parked-prompt", "--project", "demo-proj", "--worktree-id", "calm-otter-1a2b"],
+                "mux_live": False,
+                "recovery_candidate": False,
+                "startup_policy": "reopen-tab",
+            }],
+        },
+    )
+    term_calls: list[dict[str, Any]] = []
+
+    def fake_term_open(payload: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        term_calls.append(payload)
+        if payload["op"] == "list":
+            return {"ok": True, "panes": []}
+        return {"ok": True, "pane_id": 77}
+
+    monkeypatch.setattr(terminal_bridge, "call_resident_terminal_control", fake_term_open)
+    rc_jump = terminal_bridge_cli.main([
+        "--json", "jump", "--project", "demo-proj",
+        "--worktree-id", "calm-otter-1a2b", "--origin-env-id", "dev:windows",
+    ])
+    assert rc_jump == 0
+    jump_res = json.loads(capsys.readouterr().out)
+    assert jump_res["ok"] is True
+    assert jump_res["action"] == "opened"
+    assert [c["op"] for c in term_calls] == ["list", "open"]
+    assert term_calls[1]["argv"][1:3] == ["terminal", "parked-prompt"]
+
+
+def test_review_round2_pulse_ssh_scoped_roster_origin_matching_and_cache_only_lua(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from machine_transport import parse_machines_yaml
+
+    now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+    fresh_ts = (now - timedelta(seconds=20)).isoformat()
+    stale_ts = (now - timedelta(seconds=180)).isoformat()
+
+    # 1. live_pulse uses live_rest first, with live_intent_at/idle fallback; never triggers on shell-only
+    assert terminal_bridge._derive_live_pulse({"live_rest": "busy", "mux_session": False}, now_utc=now) is True
+    assert terminal_bridge._derive_live_pulse({"live_rest": "idle", "status": "active", "mux_session": True}, now_utc=now) is False
+    assert terminal_bridge._derive_live_pulse({"live_rest": "awaiting-operator", "status": "active", "mux_session": True}, now_utc=now) is False
+    assert terminal_bridge._derive_live_pulse({"status": "active", "mux_session": True}, now_utc=now) is False
+    assert terminal_bridge._derive_live_pulse({"live_intent_at": fresh_ts, "live_intent_idle": False}, now_utc=now) is True
+    assert terminal_bridge._derive_live_pulse({"live_intent_at": fresh_ts, "live_intent_idle": True}, now_utc=now) is False
+    assert terminal_bridge._derive_live_pulse({"live_intent_at": stale_ts, "live_intent_idle": False}, now_utc=now) is False
+
+    # 2. _resolve_peer_ssh rejects incomplete (alias, "") pairs when a machine has no SSH environments
+    no_ssh_roster = parse_machines_yaml(
+        {"machines": {"local-only": {"display_name": "Local Only"}}},
+        require_alias=False,
+    )
+    assert terminal_bridge._resolve_peer_ssh(no_ssh_roster, "local-only", "windows") == (None, None)
+
+    # 3. Scoped CLI process with COPILOT_EXTENSIONS_CONTEXT resolves project machines.yaml without Picker state
+    scoped_reg = tmp_path / "scoped-aw"
+    scoped_reg.mkdir()
+    anchor = tmp_path / "demo-anchor"
+    (anchor / ".agent-worktrees").mkdir(parents=True)
+    (anchor / ".agent-worktrees" / "machines.yaml").write_text(
+        "machines:\n  remote-box:\n    display_name: Remote Box\n    ssh:\n      environments:\n        - name: linux\n          alias: remote-box-ssh\n          shell: bash\n",
+        encoding="utf-8",
+    )
+    (scoped_reg / "repos.yaml").write_text(
+        f"repos:\n  demo-proj:\n    windows: {anchor.as_posix()}\n    linux: {anchor.as_posix()}\n",
+        encoding="utf-8",
+    )
+    (scoped_reg / "projects.yaml").write_text(
+        f"projects:\n  demo-proj:\n    anchor: {anchor.as_posix()}\n",
+        encoding="utf-8",
+    )
+    from worktree_manager import agent_plugin_runtime
+
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", "scoped-test")
+    monkeypatch.setattr(agent_plugin_runtime, "_namespaced_plugin_root", lambda _name: scoped_reg)
+    roster = terminal_bridge._load_project_machine_roster("demo-proj")
+    assert roster is not None
+    assert terminal_bridge._resolve_peer_ssh(roster, "remote-box", "linux") == ("remote-box-ssh", "bash")
+
+    # 4. Origin-aware pane matching never matches unidentified panes for duplicate IDs or explicit --origin-env-id
+    dup_entries = [
+        {
+            "origin_env_id": "box-a:windows", "worktree_id": "shared-wt-1234",
+            "machine": "box-a", "env": "windows", "is_local": True,
+            "status": "active", "state": "clean", "mux_live": True,
+            "tab_title": "[box-a] shared-wt-1234 ✓", "attach_argv": ["psmux", "attach-session", "-t", "wt-shared-wt-1234"],
+        },
+        {
+            "origin_env_id": "box-b:linux", "worktree_id": "shared-wt-1234",
+            "machine": "box-b", "env": "linux", "is_local": False,
+            "status": "active", "state": "clean", "mux_live": True,
+            "tab_title": "[box-b] shared-wt-1234 ✓", "attach_argv": ["ssh", "-t", "box-b", "tmux attach-session -t =wt-shared-wt-1234"],
+        },
+    ]
+    unidentified_pane = {"pane_id": 5, "worktree_id": "shared-wt-1234", "tab_title": "shared-wt-1234"}
+    plan_dup = terminal_bridge.plan_tab_reconcile(dup_entries, [unidentified_pane], include_remote=True)
+    # Neither origin treats the unidentified pane as matching -> both schedule opens and zero conflicting title updates
+    assert len(plan_dup.open_background_mux) == 2
+    assert plan_dup.update_titles == ()
+
+    # Explicit origin_env_id on pane matches ONLY that exact origin
+    origin_pane = {"pane_id": 6, "worktree_id": "shared-wt-1234", "origin_env_id": "box-b:linux", "tab_title": "old"}
+    plan_exact = terminal_bridge.plan_tab_reconcile(dup_entries, [origin_pane], include_remote=True)
+    assert [x["origin_env_id"] for x in plan_exact.open_background_mux] == ["box-a:windows"]
+    assert [(x["pane_id"], x["origin_env_id"]) for x in plan_exact.update_titles] == [(6, "box-b:linux")]
+
+    # jump with --origin-env-id does NOT focus an unidentified pane
+    monkeypatch.setattr(terminal_bridge, "read_warm_snapshot", lambda _p, **kw: {"ok": True, "entries": dup_entries})
+    jump_calls: list[dict[str, Any]] = []
+
+    def fake_jump_ctrl(payload: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        jump_calls.append(payload)
+        if payload["op"] == "list":
+            return {"ok": True, "panes": [unidentified_pane]}
+        return {"ok": True, "pane_id": 99}
+
+    monkeypatch.setattr(terminal_bridge, "call_resident_terminal_control", fake_jump_ctrl)
+    rc_j = terminal_bridge_cli.main([
+        "--json", "jump", "--project", "demo-proj",
+        "--worktree-id", "shared-wt-1234", "--origin-env-id", "box-b:linux",
+    ])
+    assert rc_j == 0
+    assert json.loads(capsys.readouterr().out)["action"] == "opened"
+    assert [c["op"] for c in jump_calls] == ["list", "open", "set_title"]
+
+    # 5 & 6. Lua bridge disables bare-ID fallback for duplicate worktree IDs and keeps update-status cache-only with backoff
+    lua = wezterm_lua.render_wezterm_bridge_lua("demo-proj")
+    assert "counts[entry.worktree_id] == 1" in lua
+    assert "refresh_live_titles_from_cache" in lua
+    assert "CACHE_NEXT_RETRY_AT" in lua
+    # update-status callback must not spawn Python child processes
+    update_block = lua.split('wezterm.on("update-status"', 1)[1].split("end)", 1)[0]
+    assert "run_child_process" not in update_block
+
+
+def test_review_round3_fail_closed_slot_remote_parked_and_cache_publisher(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from worktree_manager import agent_plugin_runtime, terminal_bridge_cache
+
+    # 1. Refused/missing slot fails closed instead of falling back to ~/.agent-worktrees
+    monkeypatch.delenv("AGENT_WORKTREES_HOME", raising=False)
+    monkeypatch.setattr(agent_plugin_runtime, "resolve_installed_plugin_slot", lambda _name: None)
+    assert terminal_bridge._default_runtime_home() is None
+    assert terminal_bridge._resident_call("health", {}) is None
+
+    # 2. Remote recovery_candidate receives origin-targeted parked prompt (never silent SSH resume)
+    remote_entry = terminal_bridge._entry_from_row(
+        {
+            "id": "rem-park-11aa",
+            "status": "active",
+            "state": "clean",
+            "mux_session": False,
+            "recovery_candidate": True,
+        },
+        project="demo-proj",
+        is_local=False,
+        origin_env_id="node-b:linux",
+        fallback_machine="node-b",
+        fallback_env="linux",
+        ssh_alias="node-b-ssh",
+        ssh_shell="bash",
+        manager_command=["worktree-manager"],
+    )
+    assert remote_entry is not None
+    assert remote_entry.parked_resume_argv is not None
+    assert "--ssh-alias" in remote_entry.parked_resume_argv
+    assert "node-b-ssh" in remote_entry.parked_resume_argv
+    assert "--ssh-shell" in remote_entry.parked_resume_argv
+
+    # Jump refuses automatic resume if a parked target lacks parked_resume_argv
+    monkeypatch.setattr(
+        terminal_bridge,
+        "read_warm_snapshot",
+        lambda _p, **kw: {
+            "ok": True,
+            "entries": [{
+                "origin_env_id": "node-b:linux",
+                "worktree_id": "rem-park-11aa",
+                "machine": "node-b",
+                "env": "linux",
+                "is_local": False,
+                "mux_live": False,
+                "recovery_candidate": True,
+                "startup_policy": "manual",
+                "tab_title": "[node-b] rem-park-11aa ⏸",
+                "attach_argv": ["ssh", "-t", "node-b-ssh", "demo-proj --worktree-id rem-park-11aa"],
+                "parked_resume_argv": None,
+            }],
+        },
+    )
+    monkeypatch.setattr(
+        terminal_bridge,
+        "call_resident_terminal_control",
+        lambda payload, **kw: {"ok": True, "panes": []} if payload["op"] == "list" else {"ok": True},
+    )
+    rc_refuse = terminal_bridge_cli.main([
+        "--json", "jump", "--project", "demo-proj",
+        "--worktree-id", "rem-park-11aa", "--origin-env-id", "node-b:linux",
+    ])
+    assert rc_refuse == 1
+    refuse_res = json.loads(capsys.readouterr().out)
+    assert refuse_res["ok"] is False
+    assert refuse_res["error"]["code"] == "unavailable"
+
+    # 3. Default Lua cache_file matches WORKTREE_MANAGER_HOME contract and documents watch-cache
+    lua = wezterm_lua.render_wezterm_bridge_lua("demo-proj")
+    assert 'os.getenv("WORKTREE_MANAGER_HOME")' in lua
+    assert "terminal-bridge-cache/" in lua
+    assert "watch-cache --project demo-proj" in lua
+    assert "cache_file = nil" not in lua
+
+    cache_file = tmp_path / "cache" / "demo-proj.json"
+    pub = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=cache_file,
+        once=True,
+        snapshot_reader=lambda _p, **kw: {
+            "ok": True,
+            "entries": [{"origin_env_id": "dev:windows", "worktree_id": "wt-1234", "tab_title": "[dev] wt-1234 ✓"}],
+        },
+    )
+    assert pub["ok"] is True
+    assert pub["writes"] == 1
+    assert cache_file.is_file()
+    written = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert written["entries"][0]["tab_title"] == "[dev] wt-1234 ✓"
+
+    # 4. reconcile --include-remote --startup restores remote parked prompts
+    remote_plan = terminal_bridge.plan_tab_reconcile(
+        [remote_entry.to_dict()],
+        [],
+        include_remote=True,
+        startup_only=True,
+    )
+    assert [x["worktree_id"] for x in remote_plan.open_parked_recovery] == ["rem-park-11aa"]
+
+    # 5. watch_title_cache consumes multipart initial worktrees-feed through done and backs off on rejection/EOF
+    import os as _os
+    import socket as _socket
+    import threading as _threading
+    from zdd import routing as _routing
+
+    mon_home = tmp_path / "mon-home"
+    mon_home.mkdir()
+    (mon_home / "status-monitor-control.token").write_text("tok-feed", encoding="utf-8")
+
+    # (a) Rejected subscription + EOF enforces exponential backoff instead of tight-looping
+    srv_rej = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    srv_rej.bind(("127.0.0.1", 0))
+    srv_rej.listen(4)
+    port_rej = srv_rej.getsockname()[1]
+    seen_reqs: list[dict[str, Any]] = []
+
+    def _serve_reject() -> None:
+        srv_rej.settimeout(2.0)
+        handled = 0
+        while handled < 2:
+            try:
+                conn, _ = srv_rej.accept()
+            except OSError:
+                break
+            with conn:
+                raw = conn.recv(4096)
+                if not raw:
+                    continue
+                seen_reqs.append(json.loads(raw.decode("utf-8")))
+                conn.sendall(b'{"version":1,"result":{"ok":false,"error":"rejected"}}\n')
+                handled += 1
+
+    t_rej = _threading.Thread(target=_serve_reject, daemon=True)
+    t_rej.start()
+    _routing.publish_active(
+        mon_home / "status-monitor-routing",
+        bind="127.0.0.1", port=port_rej, pid=_os.getpid(), version=None, demote_existing=True,
+    )
+    sleeps: list[float] = []
+    res_rej = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "rej.json",
+        runtime_home=mon_home,
+        interval_s=0.1,
+        max_iterations=3,
+        snapshot_reader=lambda _p, **kw: {"ok": True, "entries": []},
+        sleep_fn=lambda sec, _ev: sleeps.append(sec),
+    )
+    t_rej.join(timeout=2.0)
+    srv_rej.close()
+    assert res_rej["iterations"] == 3
+    assert len(sleeps) == 2 and sleeps[1] > sleeps[0]
+    assert seen_reqs[0]["payload"]["project"] == "demo-proj"
+
+    # (b) Multipart initial publication using real worktrees-feed wire format ({"type":"done"} / {"type":"commit"})
+    srv_ok = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    srv_ok.bind(("127.0.0.1", 0))
+    srv_ok.listen(2)
+    port_ok = srv_ok.getsockname()[1]
+
+    def _serve_multipart() -> None:
+        srv_ok.settimeout(2.0)
+        while True:
+            try:
+                conn, _ = srv_ok.accept()
+            except OSError:
+                break
+            with conn:
+                raw = conn.recv(4096)
+                if not raw:
+                    continue
+                conn.sendall(b'{"type":"row","worktree":{"id":"wt-1234"}}\n')
+                conn.sendall(b'{"type":"done","cursor":1}\n')
+                conn.sendall(b'{"type":"commit","cursor":2}\n')
+                break
+
+    t_ok = _threading.Thread(target=_serve_multipart, daemon=True)
+    t_ok.start()
+    _routing.publish_active(
+        mon_home / "status-monitor-routing",
+        bind="127.0.0.1", port=port_ok, pid=_os.getpid(), version=None, demote_existing=True,
+    )
+    sleeps_ok: list[float] = []
+    res_ok = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "ok.json",
+        runtime_home=mon_home,
+        interval_s=1.0,
+        max_iterations=2,
+        snapshot_reader=lambda _p, **kw: {"ok": True, "entries": []},
+        sleep_fn=lambda sec, _ev: sleeps_ok.append(sec),
+    )
+    t_ok.join(timeout=2.0)
+    srv_ok.close()
+    assert res_ok["iterations"] == 2
+    assert sleeps_ok == []
+
+    # 6. parked-prompt rejects partial or empty SSH pairs instead of falling back to local resume
+    assert terminal_bridge_cli.main([
+        "parked-prompt", "--project", "demo-proj", "--worktree-id", "rem-park-11aa", "--ssh-alias", "node-b-ssh",
+    ]) == 2
+    assert terminal_bridge_cli.main([
+        "parked-prompt", "--project", "demo-proj", "--worktree-id", "rem-park-11aa", "--ssh-shell", "bash",
+    ]) == 2
+    assert terminal_bridge_cli.main([
+        "parked-prompt", "--project", "demo-proj", "--worktree-id", "rem-park-11aa", "--ssh-alias", " ", "--ssh-shell", "bash",
+    ]) == 2
+
+
+def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeats_and_lua(
+    tmp_path: Path,
+) -> None:
+    import os as _os
+    import socket as _socket
+    import threading as _threading
+    from zdd import routing as _routing
+    from worktree_manager import terminal_bridge_cache
+
+    # 1. Monitor-facing tab titles preserve full canonical worktree_id for -k, timestamped, and long IDs
+    t_sib = terminal_bridge.format_tab_title(
+        machine="dev-box", env="wsl", worktree_id="calm-otter-1a2b-k", state="clean",
+    )
+    assert "calm-otter-1a2b-k" in t_sib
+    t_ts = terminal_bridge.format_tab_title(
+        machine="dev-box", env="linux", worktree_id="host-linux-20261211-120000-abcd",
+        codename="cobalt", state="dirty",
+    )
+    assert "host-linux-20261211-120000-abcd" in t_ts
+    long_id = "extraordinarily-long-multi-segment-codename-for-testing-truncation-limits-1a2b"
+    t_long = terminal_bridge.format_tab_title(machine="dev-box", env="windows", worktree_id=long_id, state="active")
+    assert long_id in t_long
+
+    # 2. pane_matches_entry recovers [dev-box/WSL] badge from tab_title when pane.machine is absent
+    wsl_entry = {
+        "origin_env_id": "dev-box:wsl", "worktree_id": "calm-otter-1a2b",
+        "machine": "dev-box", "env": "wsl", "is_local": False,
+    }
+    win_entry = {
+        "origin_env_id": "dev-box:windows", "worktree_id": "calm-otter-1a2b",
+        "machine": "dev-box", "env": "windows", "is_local": True,
+    }
+    wsl_pane = {"pane_id": 11, "worktree_id": "calm-otter-1a2b", "tab_title": "[dev-box/WSL] calm-otter-1a2b ✓"}
+    dup_wts, dup_tags = terminal_bridge._origin_collision_sets([win_entry, wsl_entry])
+    assert terminal_bridge.pane_matches_entry(
+        wsl_pane, wsl_entry, duplicate_wt_ids=dup_wts, duplicate_tags_for_wt=dup_tags, explicit_origin=True,
+    ) is True
+    assert terminal_bridge.pane_matches_entry(
+        wsl_pane, win_entry, duplicate_wt_ids=dup_wts, duplicate_tags_for_wt=dup_tags, explicit_origin=True,
+    ) is False
+
+    # 3. open_tab_idempotent sends origin-aware operation_key and rediscovers/retries with fresh key on stale-receipt
+    seen_ops: list[dict[str, Any]] = []
+
+    def stale_then_ok(payload: dict[str, Any]) -> dict[str, Any]:
+        seen_ops.append(dict(payload))
+        if payload["op"] == "open" and len([x for x in seen_ops if x["op"] == "open"]) == 1:
+            return {"ok": False, "error": {"code": "stale-receipt", "message": "stale"}}
+        if payload["op"] == "list":
+            return {"ok": True, "panes": []}
+        return {"ok": True, "pane_id": 88}
+
+    res_open = terminal_bridge.open_tab_idempotent(
+        project="demo-proj",
+        origin_env_id="dev-box:wsl",
+        worktree_id="calm-otter-1a2b",
+        argv=["echo"],
+        tab_title="[dev-box/WSL] calm-otter-1a2b ✓",
+        terminal_caller=stale_then_ok,
+        entry=wsl_entry,
+    )
+    assert res_open["ok"] is True and res_open["pane_id"] == 88
+    assert [x["op"] for x in seen_ops] == ["open", "list", "open", "set_title"]
+    assert seen_ops[0]["operation_key"].startswith("wt-open:")
+    assert len(seen_ops[0]["operation_key"]) <= 32
+    assert seen_ops[0]["tab_title"] == "[dev-box/WSL] calm-otter-1a2b"
+    assert seen_ops[2]["operation_key"] != seen_ops[0]["operation_key"]
+    assert seen_ops[3]["title"] == "[dev-box/WSL] calm-otter-1a2b ✓"
+
+    # Changing only disposition/pulse glyph keeps the SAME stable creation title and operation_key,
+    # whereas changing argv (e.g. parked vs live) produces a distinct deterministic key.
+    seen_glyph: list[str] = []
+    seen_argv: list[str] = []
+
+    def _capture_glyph(p: dict[str, Any]) -> dict[str, Any]:
+        if p["op"] == "open":
+            seen_glyph.append(str(p["operation_key"]))
+        return {"ok": True, "pane_id": 89}
+
+    def _capture_argv(p: dict[str, Any]) -> dict[str, Any]:
+        if p["op"] == "open":
+            seen_argv.append(str(p["operation_key"]))
+        return {"ok": True, "pane_id": 90}
+
+    terminal_bridge.open_tab_idempotent(
+        project="demo-proj", origin_env_id="dev-box:wsl", worktree_id="calm-otter-1a2b",
+        argv=["echo"], tab_title="[dev-box/WSL] calm-otter-1a2b ✚ ⟳",
+        terminal_caller=_capture_glyph, coord_db_path=tmp_path / "glyph-coord.sqlite3",
+    )
+    assert seen_glyph[0] == seen_ops[0]["operation_key"]
+    terminal_bridge.open_tab_idempotent(
+        project="demo-proj", origin_env_id="dev-box:wsl", worktree_id="calm-otter-1a2b",
+        argv=["echo", "parked"], tab_title="[dev-box/WSL] calm-otter-1a2b ⏸",
+        terminal_caller=_capture_argv, coord_db_path=tmp_path / "argv-coord.sqlite3",
+    )
+    assert seen_argv[0] != seen_ops[0]["operation_key"]
+
+    # apply_tab_reconcile passes entry + collision metadata so stale-receipt rediscovery reuses a live replacement pane
+    rec_plan = terminal_bridge.plan_tab_reconcile(
+        [{**wsl_entry, "status": "active", "state": "clean", "mux_live": True, "tab_title": "[dev-box/WSL] calm-otter-1a2b ✓", "attach_argv": ["echo"]}],
+        [], include_remote=True,
+    )
+    rec_calls: list[dict[str, Any]] = []
+
+    def rec_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        rec_calls.append(dict(payload))
+        if payload["op"] == "open":
+            return {"ok": False, "error": {"code": "stale-receipt", "message": "stale"}}
+        if payload["op"] == "set_title":
+            return {"ok": True}
+        return {"ok": True, "panes": [wsl_pane]}
+
+    rec_res = terminal_bridge.apply_tab_reconcile(rec_plan, project="demo-proj", dry_run=False, terminal_caller=rec_caller)
+    assert rec_res["ok"] is True
+    assert [c["op"] for c in rec_calls] == ["open", "list", "set_title"]
+    assert rec_res["applied"][0]["result"]["pane_id"] == 11
+
+    # 4. Persistent feed ignores heartbeats + multipart non-commit frames, waking ONLY once per commit barrier
+    mon_home = tmp_path / "mon-hb"
+    mon_home.mkdir()
+    (mon_home / "status-monitor-control.token").write_text("tok-hb", encoding="utf-8")
+    srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    accept_count = {"n": 0}
+
+    def _serve_hb() -> None:
+        srv.settimeout(3.0)
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                break
+            with conn:
+                raw = conn.recv(4096)
+                if not raw:
+                    continue
+                accept_count["n"] += 1
+                conn.sendall(b'{"type":"done","cursor":1}\n')
+                conn.sendall(b'{"type":"heartbeat"}\n')
+                conn.sendall(b'{"type":"row","worktree":{"id":"wt-1234"}}\n')
+                conn.sendall(b'{"type":"order","ids":["wt-1234"]}\n')
+                conn.sendall(b'{"type":"commit","cursor":2}\n')
+                conn.sendall(b'{"type":"heartbeat"}\n')
+                conn.sendall(b'{"type":"row","worktree":{"id":"wt-1234"}}\n')
+                conn.sendall(b'{"type":"commit","cursor":3}\n')
+                break
+
+    t_hb = _threading.Thread(target=_serve_hb, daemon=True)
+    t_hb.start()
+    _routing.publish_active(
+        mon_home / "status-monitor-routing",
+        bind="127.0.0.1", port=port, pid=_os.getpid(), version=None, demote_existing=True,
+    )
+    read_count = {"n": 0}
+
+    def _reader(_p: str, **kw: Any) -> dict[str, Any]:
+        read_count["n"] += 1
+        return {
+            "ok": True,
+            "entries": [{
+                "origin_env_id": "dev:windows", "machine": "dev", "env": "windows",
+                "worktree_id": "wt-1234", "tab_title": f"[dev] wt-1234 v{read_count['n']}",
+                "attach_argv": ["unused-huge-field"],
+            }],
+        }
+
+    cache_hb = tmp_path / "hb-cache.json"
+    hb_res = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=cache_hb,
+        runtime_home=mon_home,
+        interval_s=2.0,
+        max_iterations=3,
+        snapshot_reader=_reader,
+        sleep_fn=lambda _s, _e: None,
+    )
+    t_hb.join(timeout=3.0)
+    srv.close()
+    assert hb_res["ok"] is True
+    assert hb_res["iterations"] == 3
+    assert read_count["n"] == 3
+    assert accept_count["n"] == 1
+    compact_doc = json.loads(cache_hb.read_text(encoding="utf-8"))
+    assert "attach_argv" not in compact_doc["entries"][0]
+    assert compact_doc["entries"][0]["machine_tag"] == "dev/win"
+
+    # 4b. Repeated immediate EOF after done barrier preserves exponential reconnect backoff
+    srv_eof = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    srv_eof.bind(("127.0.0.1", 0))
+    srv_eof.listen(4)
+    port_eof = srv_eof.getsockname()[1]
+
+    def _serve_eof() -> None:
+        srv_eof.settimeout(2.0)
+        handled = 0
+        while handled < 2:
+            try:
+                conn, _ = srv_eof.accept()
+            except OSError:
+                break
+            with conn:
+                raw = conn.recv(4096)
+                if not raw:
+                    continue
+                conn.sendall(b'{"type":"done","cursor":1}\n')
+                handled += 1
+
+    t_eof = _threading.Thread(target=_serve_eof, daemon=True)
+    t_eof.start()
+    _routing.publish_active(
+        mon_home / "status-monitor-routing",
+        bind="127.0.0.1", port=port_eof, pid=_os.getpid(), version=None, demote_existing=True,
+    )
+    eof_sleeps: list[float] = []
+    terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "eof.json",
+        runtime_home=mon_home,
+        interval_s=0.1,
+        max_iterations=3,
+        snapshot_reader=_reader,
+        sleep_fn=lambda sec, _ev: eof_sleeps.append(sec),
+    )
+    t_eof.join(timeout=2.0)
+    srv_eof.close()
+    assert len(eof_sleeps) == 2 and eof_sleeps[1] > eof_sleeps[0]
+
+    # 5. Failed cache write returns ok: False with write-failed error
+    dir_as_file = tmp_path / "cannot-write-dir"
+    dir_as_file.mkdir()
+    fail_pub = terminal_bridge_cache.watch_title_cache(
+        "demo-proj", out_path=dir_as_file, once=True, snapshot_reader=_reader,
+    )
+    assert fail_pub["ok"] is False
+    assert fail_pub["error"]["code"] == "write-failed"
+
+    # 6, 7, 8. Lua uses long-bracket gsub patterns (no unescaped double quote), reads full file, and guards cross-origin fallback
+    lua = wezterm_lua.render_wezterm_bridge_lua("demo-proj")
+    assert '[==[^[%[%]%(%)%{%}<>,;:"\'`|]+]==]' in lua
+    assert 'f:read("*a")' in lua
+    assert "LIVE_BADGE_TITLES" in lua
+    assert "elseif wt_id and LIVE_TITLES[wt_id] then" in lua
+    assert 'string.gsub(text, "^%s*%[[^%]]+%]%s*", "")' in lua
+
+    # 9. Shortened hostnames (development-a vs development-b) never collide in badges or provider-shaped pane matching
+    tag_a = terminal_bridge.format_machine_tag("development-a", "linux")
+    tag_b = terminal_bridge.format_machine_tag("development-b", "linux")
+    assert tag_a != tag_b
+    entry_a = {
+        "origin_env_id": "development-a:linux", "worktree_id": "calm-otter-1a2b",
+        "machine": "development-a", "env": "linux", "is_local": False,
+        "status": "active", "state": "clean", "mux_live": True,
+        "tab_title": terminal_bridge.format_tab_title(machine="development-a", env="linux", worktree_id="calm-otter-1a2b"),
+        "attach_argv": ["ssh", "-t", "dev-a", "echo"],
+    }
+    entry_b = {
+        "origin_env_id": "development-b:linux", "worktree_id": "calm-otter-1a2b",
+        "machine": "development-b", "env": "linux", "is_local": False,
+        "status": "active", "state": "clean", "mux_live": True,
+        "tab_title": terminal_bridge.format_tab_title(machine="development-b", env="linux", worktree_id="calm-otter-1a2b"),
+        "attach_argv": ["ssh", "-t", "dev-b", "echo"],
+    }
+    # Provider-shaped TerminalPane.to_dict() record (no origin_env_id, no user_vars, machine=None because '/' in badge)
+    provider_pane_a = {
+        "pane_id": 31, "tab_id": 3, "window_id": 0, "title": "ssh",
+        "tab_title": entry_a["tab_title"], "cwd": "/tmp", "is_active": False,
+        "workspace": "default", "worktree_id": "calm-otter-1a2b", "machine": None,
+    }
+    dups_ab, tags_ab = terminal_bridge._origin_collision_sets([entry_a, entry_b])
+    assert tags_ab == {}
+    assert terminal_bridge.pane_matches_entry(
+        provider_pane_a, entry_a, duplicate_wt_ids=dups_ab, duplicate_tags_for_wt=tags_ab, explicit_origin=True,
+    ) is True
+    assert terminal_bridge.pane_matches_entry(
+        provider_pane_a, entry_b, duplicate_wt_ids=dups_ab, duplicate_tags_for_wt=tags_ab, explicit_origin=True,
+    ) is False
+
+    # 10. ID-shaped machine name (node-a-1234) is never misparsed as worktree_id by terminal-control-v1
+    id_host_title = terminal_bridge.format_tab_title(
+        machine="node-a-1234", env="windows", worktree_id="calm-otter-1a2b", state="dirty",
+    )
+    assert id_host_title.startswith("[node-a-1234/win] ")
+    import sys as _sys
+    aw_src = Path(__file__).resolve().parents[2] / "plugins" / "agent-worktrees" / "src"
+    if aw_src.is_dir():
+        _sys.path.insert(0, str(aw_src))
+        try:
+            from agent_worktrees.terminal_control_wezterm import infer_worktree_id as _aw_infer
+
+            assert _aw_infer(tab_title=id_host_title) == "calm-otter-1a2b"
+        finally:
+            _sys.path.remove(str(aw_src))
+
+    # 11. Concurrent stale-receipt reopens coordinate per target via CAS so only one replacement pane opens
+    coord_db = tmp_path / "coord.sqlite3"
+    live_replacement: list[dict[str, Any]] = []
+    created_keys: list[str] = []
+    caller_lock = _threading.Lock()
+
+    def _concurrent_monitor(payload: dict[str, Any]) -> dict[str, Any]:
+        with caller_lock:
+            if payload["op"] == "list":
+                return {"ok": True, "panes": list(live_replacement)}
+            if payload["op"] == "set_title":
+                return {"ok": True}
+            key = str(payload["operation_key"])
+            if ":r" not in key:
+                return {"ok": False, "error": {"code": "stale-receipt", "message": "stale"}}
+            created_keys.append(key)
+            if not live_replacement:
+                live_replacement.append({
+                    "pane_id": 501, "worktree_id": "calm-otter-1a2b",
+                    "tab_title": "[dev-box/WSL] calm-otter-1a2b ✓",
+                })
+            return {"ok": True, "pane_id": 501}
+
+    results_conc: list[dict[str, Any]] = []
+
+    def _run_reopen() -> None:
+        results_conc.append(
+            terminal_bridge.open_tab_idempotent(
+                project="demo-proj", origin_env_id="dev-box:wsl", worktree_id="calm-otter-1a2b",
+                argv=["echo", "conc"], tab_title="[dev-box/WSL] calm-otter-1a2b ✓",
+                terminal_caller=_concurrent_monitor, entry=wsl_entry,
+                duplicate_wt_ids=dup_wts, duplicate_tags_for_wt=dup_tags,
+                explicit_origin=True, coord_db_path=coord_db,
+            )
+        )
+
+    t_c1 = _threading.Thread(target=_run_reopen)
+    t_c2 = _threading.Thread(target=_run_reopen)
+    t_c1.start()
+    t_c2.start()
+    t_c1.join(timeout=3.0)
+    t_c2.join(timeout=3.0)
+    assert len(results_conc) == 2
+    assert all(r.get("ok") is True and r.get("pane_id") == 501 for r in results_conc)
+    # Cross-process CAS check: two callers that both observed gen=0 converge on the exact same gen=1 key
+    cas_db = tmp_path / "cas.sqlite3"
+    g1 = terminal_bridge_cache._read_or_cas_generation(cas_db, "wt-open:shared", expected_gen=0)
+    g2 = terminal_bridge_cache._read_or_cas_generation(cas_db, "wt-open:shared", expected_gen=0)
+    assert g1 == 1 and g2 == 1
+
+    # 12. SSH routing resolves from configured origin (node-a:linux), ignoring reported display machine=node-b
+    from machine_transport import parse_machines_yaml
+
+    two_host_roster = parse_machines_yaml(
+        {
+            "machines": {
+                "node-a": {"display_name": "Node A", "ssh": {"environments": [{"name": "linux", "alias": "ssh-node-a", "shell": "bash"}]}},
+                "node-b": {"display_name": "Node B", "ssh": {"environments": [{"name": "linux", "alias": "ssh-node-b", "shell": "bash"}]}},
+            }
+        },
+        require_alias=False,
+    )
+    orig_loader = terminal_bridge._load_project_machine_roster
+    try:
+        terminal_bridge._load_project_machine_roster = lambda _p, **kw: two_host_roster
+        snap_origin = terminal_bridge.read_warm_snapshot(
+            "demo-proj",
+            resident_caller=lambda action, payload, **kw: (
+                {"ok": False} if action == "worktrees-read" else {
+                    "ok": True,
+                    "peers": [{
+                        "origin_env_id": "node-a:linux",
+                        "reporting_context": {"version": 1, "status": "resolved", "machine": "node-b", "environment": "linux"},
+                    }],
+                    "worktrees": [{
+                        "origin_env_id": "node-a:linux",
+                        "wt": {"id": "origin-wt-1234", "machine": "node-b", "status": "active", "state": "clean", "mux_session": True},
+                    }],
+                }
+            ),
+        )
+    finally:
+        terminal_bridge._load_project_machine_roster = orig_loader
+    assert snap_origin["entries"][0]["ssh_alias"] == "ssh-node-a"
+
+    # 13. Post-open set_title failure returns ok=False while preserving the opened pane_id
+    def _fail_title_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["op"] == "open":
+            return {"ok": True, "pane_id": 612}
+        return {"ok": False, "error": {"code": "command-failed", "message": "title failed"}}
+
+    partial = terminal_bridge.open_tab_idempotent(
+        project="demo-proj", origin_env_id="dev-box:wsl", worktree_id="calm-otter-1a2b",
+        argv=["echo", "title-fail"], tab_title="[dev-box/WSL] calm-otter-1a2b ✓",
+        terminal_caller=_fail_title_caller, coord_db_path=tmp_path / "tf-coord.sqlite3",
+    )
+    assert partial["ok"] is False
+    assert partial["pane_id"] == 612
+    assert partial["title_applied"] is False
+    assert partial["error"]["code"] == "command-failed"
+
+
+
+
+
