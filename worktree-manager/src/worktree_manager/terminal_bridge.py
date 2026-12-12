@@ -16,8 +16,9 @@ import select
 import socket
 import sys
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,7 @@ _PULSE_FRESH_SECS = 90.0
 _SAFE_MUX_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _SAFE_WORKTREE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_BADGE_PREFIX_RE = re.compile(r"^\s*\[([^\]]{1,48})\]")
 
 _TERMINAL_STATES = frozenset({"completed", "finalized", "archived", "removed", "merged", "closed"})
 _ATTENTION_STATES = frozenset({"attention", "needs_attention", "blocked", "conflict", "error", "failed"})
@@ -139,41 +141,21 @@ def call_resident_terminal_control(
     timeout: float = 5.0,
 ) -> dict[str, Any]:
     """Invoke ``terminal-control-v1`` on the local resident ``status-monitor``."""
+    def _err(code: str, msg: str) -> dict[str, Any]:
+        return {"ok": False, "contract_version": 1, "error": {"code": code, "message": msg}}
+
     health = _resident_call("health", {}, runtime_home=runtime_home, timeout=min(timeout, 1.0))
     if health is None:
-        return {
-            "ok": False,
-            "contract_version": 1,
-            "error": {
-                "code": "monitor-unavailable",
-                "message": "resident status-monitor is unavailable",
-            },
-        }
+        return _err("monitor-unavailable", "resident status-monitor is unavailable")
     caps = health.get("capabilities")
     if not isinstance(caps, list) or "terminal-control-v1" not in caps:
-        return {
-            "ok": False,
-            "contract_version": 1,
-            "error": {
-                "code": "capability-unavailable",
-                "message": "resident status-monitor does not advertise terminal-control-v1",
-            },
-        }
+        return _err("capability-unavailable", "resident status-monitor does not advertise terminal-control-v1")
     result = _resident_call(
-        "terminal-control",
-        {"contract_version": 1, **payload},
-        runtime_home=runtime_home,
-        timeout=timeout,
+        "terminal-control", {"contract_version": 1, **payload},
+        runtime_home=runtime_home, timeout=timeout,
     )
     if result is None:
-        return {
-            "ok": False,
-            "contract_version": 1,
-            "error": {
-                "code": "monitor-unavailable",
-                "message": "resident status-monitor terminal-control request failed",
-            },
-        }
+        return _err("monitor-unavailable", "resident status-monitor terminal-control request failed")
     return result
 
 
@@ -189,9 +171,10 @@ def format_machine_tag(machine: str, env: str = "") -> str:
 
 
 def derive_codename_and_id4(worktree_id: str, codename: str = "") -> tuple[str, str]:
-    """Split a canonical ``<slug>-<hex4>`` worktree ID into ``(codename, id4)``."""
+    """Split a canonical ``<slug>-<hex4>[-k]`` worktree ID into ``(codename, id4)``."""
     wt = (worktree_id or "").strip()
-    parts = wt.rsplit("-", 1)
+    base = wt[:-2] if wt.endswith("-k") else wt
+    parts = base.rsplit("-", 1)
     if len(parts) == 2 and len(parts[1]) == 4 and all(c in "0123456789abcdefABCDEF" for c in parts[1]):
         derived_codename = codename.strip() or parts[0]
         return derived_codename, parts[1].lower()
@@ -228,30 +211,22 @@ def format_tab_title(
     recovery_candidate: bool = False,
     mux_live: bool = False,
 ) -> str:
-    """Format a compact, single-line dynamic tab title for WezTerm/terminal UIs.
-
-    Encodes machine tag, codename, 4-char worktree ID, disposition glyph, and
-    optional live pulse indicator while staying well within tab width bounds.
-    """
+    """Format a monitor-facing dynamic tab title that always preserves canonical ``worktree_id``."""
     tag = format_machine_tag(machine, env)
-    slug, id4 = derive_codename_and_id4(worktree_id, codename)
-    # Remove any accidental control characters from labels.
-    slug = re.sub(r"[\r\n\t\x00]+", " ", slug).strip()
+    wt = re.sub(r"[\r\n\t\x00]+", " ", (worktree_id or "").strip()).strip()
+    extra_codename = re.sub(r"[\r\n\t\x00]+", " ", (codename or "").strip()).strip()
     glyph = disposition_glyph(
-        state=state,
-        dirty=dirty,
-        recovery_candidate=recovery_candidate,
-        mux_live=mux_live,
+        state=state, dirty=dirty, recovery_candidate=recovery_candidate, mux_live=mux_live,
     )
     tail = f" {glyph} {GLYPH_PULSE}" if live_pulse else f" {glyph}"
-    identity = f"{slug}-{id4}" if slug and not slug.endswith(f"-{id4}") and id4 else (slug or worktree_id)
-    title = f"{tag} {identity}{tail}".strip()
-    if len(title) > _MAX_TAB_TITLE_LEN:
-        budget = max(8, _MAX_TAB_TITLE_LEN - len(tag) - len(tail) - len(id4) - 4)
-        short_slug = slug[:budget].rstrip("-")
-        identity = f"{short_slug}-{id4}" if short_slug else id4
-        title = f"{tag} {identity}{tail}".strip()
-    return title
+    # Always preserve the complete canonical worktree_id token (including -k and timestamped IDs)
+    # so terminal-control-v1's infer_worktree_id() never rejects or mis-resolves the pane.
+    base_title = f"{tag} {wt}{tail}".strip()
+    if extra_codename and extra_codename not in wt:
+        candidate = f"{tag} {extra_codename} {wt}{tail}".strip()
+        if len(candidate) <= _MAX_TAB_TITLE_LEN:
+            return candidate
+    return base_title
 
 
 @dataclass(frozen=True)
@@ -283,33 +258,12 @@ class TerminalWorktreeEntry:
     parked_resume_argv: tuple[str, ...] | None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "origin_env_id": self.origin_env_id,
-            "project": self.project,
-            "worktree_id": self.worktree_id,
-            "id4": self.id4,
-            "codename": self.codename,
-            "title": self.title,
-            "machine": self.machine,
-            "env": self.env,
-            "is_local": self.is_local,
-            "status": self.status,
-            "state": self.state,
-            "dirty": self.dirty,
-            "live_pulse": self.live_pulse,
-            "mux_session": self.mux_session,
-            "mux_live": self.mux_live,
-            "recovery_candidate": self.recovery_candidate,
-            "startup_policy": self.startup_policy,
-            "path": self.path,
-            "ssh_alias": self.ssh_alias,
-            "ssh_shell": self.ssh_shell,
-            "tab_title": self.tab_title,
-            "attach_argv": list(self.attach_argv),
-            "parked_resume_argv": (
-                list(self.parked_resume_argv) if self.parked_resume_argv is not None else None
-            ),
-        }
+        data = asdict(self)
+        data["attach_argv"] = list(self.attach_argv)
+        data["parked_resume_argv"] = (
+            list(self.parked_resume_argv) if self.parked_resume_argv is not None else None
+        )
+        return data
 
 
 def _validate_safe_token(value: str, pattern: re.Pattern[str], label: str) -> str:
@@ -835,6 +789,10 @@ def pane_matches_entry(
         return bool(entry_origin) and pane_origin == entry_origin
 
     pane_machine = str(pane.get("machine") or "").strip().lower()
+    if not pane_machine:
+        badge_match = _BADGE_PREFIX_RE.match(str(pane.get("tab_title") or ""))
+        if badge_match:
+            pane_machine = badge_match.group(1).strip().lower()
     if pane_machine:
         entry_tag = format_machine_tag(
             str(entry.get("machine") or ""),
@@ -969,9 +927,44 @@ def plan_tab_reconcile(
     )
 
 
+def open_tab_idempotent(
+    *,
+    project: str, origin_env_id: str, worktree_id: str, argv: Sequence[str], tab_title: str,
+    terminal_caller: Callable[[dict[str, Any]], dict[str, Any]],
+    entry: Mapping[str, Any] | None = None,
+    duplicate_wt_ids: set[str] | frozenset[str] = frozenset(),
+    duplicate_tags_for_wt: Mapping[str, set[str]] | None = None,
+    explicit_origin: bool = False,
+) -> dict[str, Any]:
+    """Open a tab with a shared origin-aware ``operation_key`` and stale-receipt rediscovery."""
+    key_origin = (origin_env_id or "local").strip().lower()
+    base_key = f"wt-open:{project}:{key_origin}:{worktree_id}"[:115]
+    payload: dict[str, Any] = {
+        "op": "open", "argv": list(argv), "tab_title": tab_title,
+        "worktree_id": worktree_id, "operation_key": base_key,
+    }
+    res = terminal_caller(payload)
+    raw_err = res.get("error")
+    err_map: Mapping[str, Any] = raw_err if isinstance(raw_err, Mapping) else {}
+    if res.get("ok") is True or err_map.get("code") != "stale-receipt":
+        return res
+    # Stale receipt (prior pane closed or mux restarted): rediscover live panes first.
+    listed = terminal_caller({"op": "list", "worktree_id": worktree_id})
+    raw_panes = listed.get("panes") if isinstance(listed, Mapping) and listed.get("ok") is True else None
+    if isinstance(raw_panes, list) and entry is not None:
+        for pane in raw_panes:
+            if isinstance(pane, Mapping) and pane_matches_entry(
+                pane, entry, duplicate_wt_ids=duplicate_wt_ids,
+                duplicate_tags_for_wt=duplicate_tags_for_wt, explicit_origin=explicit_origin,
+            ) and type(pane.get("pane_id")) is int:
+                return {"ok": True, "pane_id": pane["pane_id"], "replayed": True}
+    return terminal_caller({**payload, "operation_key": f"{base_key[:106]}:{uuid.uuid4().hex[:8]}"})
+
+
 def apply_tab_reconcile(
     plan: TabReconcilePlan,
     *,
+    project: str = "",
     dry_run: bool = True,
     terminal_caller: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -982,7 +975,14 @@ def apply_tab_reconcile(
     applied: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     for item in (*plan.open_background_mux, *plan.open_parked_recovery):
-        res = caller({"op": "open", "argv": item["argv"], "tab_title": item["tab_title"], "worktree_id": item["worktree_id"]})
+        res = open_tab_idempotent(
+            project=project or "default",
+            origin_env_id=str(item.get("origin_env_id") or ""),
+            worktree_id=str(item["worktree_id"]),
+            argv=item["argv"],
+            tab_title=str(item["tab_title"]),
+            terminal_caller=caller,
+        )
         if res.get("ok") is True:
             applied.append({"action": item["reason"], "worktree_id": item["worktree_id"], "result": res})
         else:

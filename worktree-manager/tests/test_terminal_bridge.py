@@ -39,15 +39,16 @@ def test_format_tab_title_encodes_machine_codename_id_disposition_and_pulse() ->
     )
     assert attn == f"[node-b] quiet-fox-99ee {terminal_bridge.GLYPH_ATTN}"
 
+    long_wt = "extremely-long-codename-" + ("x" * 100) + "-abcd"
     long_title = terminal_bridge.format_tab_title(
         machine="very-long-workstation-name",
         env="wsl",
-        worktree_id="extremely-long-codename-" + ("x" * 100) + "-abcd",
+        worktree_id=long_wt,
         dirty=True,
         live_pulse=True,
     )
-    assert len(long_title) <= 96
-    assert "abcd" in long_title
+    assert long_wt in long_title
+    assert len(long_title) <= 256
     assert "\n" not in long_title
 
 
@@ -294,6 +295,8 @@ def test_plan_and_apply_tab_reconcile() -> None:
         },
         {
             "worktree_id": "open-stale-3333",
+            "machine": "dev",
+            "env": "windows",
             "is_local": True,
             "state": "active",
             "mux_live": True,
@@ -731,6 +734,161 @@ def test_review_round3_fail_closed_slot_remote_parked_and_cache_publisher(
     assert terminal_bridge_cli.main([
         "parked-prompt", "--project", "demo-proj", "--worktree-id", "rem-park-11aa", "--ssh-alias", " ", "--ssh-shell", "bash",
     ]) == 2
+
+
+def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeats_and_lua(
+    tmp_path: Path,
+) -> None:
+    import os as _os
+    import socket as _socket
+    import threading as _threading
+    from zdd import routing as _routing
+    from worktree_manager import terminal_bridge_cache
+
+    # 1. Monitor-facing tab titles preserve full canonical worktree_id for -k, timestamped, and long IDs
+    t_sib = terminal_bridge.format_tab_title(
+        machine="dev-box", env="wsl", worktree_id="calm-otter-1a2b-k", state="clean",
+    )
+    assert "calm-otter-1a2b-k" in t_sib
+    t_ts = terminal_bridge.format_tab_title(
+        machine="dev-box", env="linux", worktree_id="host-linux-20261211-120000-abcd",
+        codename="cobalt", state="dirty",
+    )
+    assert "host-linux-20261211-120000-abcd" in t_ts
+    long_id = "extraordinarily-long-multi-segment-codename-for-testing-truncation-limits-1a2b"
+    t_long = terminal_bridge.format_tab_title(machine="dev-box", env="windows", worktree_id=long_id, state="active")
+    assert long_id in t_long
+
+    # 2. pane_matches_entry recovers [dev-box/WSL] badge from tab_title when pane.machine is absent
+    wsl_entry = {
+        "origin_env_id": "dev-box:wsl", "worktree_id": "calm-otter-1a2b",
+        "machine": "dev-box", "env": "wsl", "is_local": False,
+    }
+    win_entry = {
+        "origin_env_id": "dev-box:windows", "worktree_id": "calm-otter-1a2b",
+        "machine": "dev-box", "env": "windows", "is_local": True,
+    }
+    wsl_pane = {"pane_id": 11, "worktree_id": "calm-otter-1a2b", "tab_title": "[dev-box/WSL] calm-otter-1a2b ✓"}
+    dup_wts, dup_tags = terminal_bridge._origin_collision_sets([win_entry, wsl_entry])
+    assert terminal_bridge.pane_matches_entry(
+        wsl_pane, wsl_entry, duplicate_wt_ids=dup_wts, duplicate_tags_for_wt=dup_tags, explicit_origin=True,
+    ) is True
+    assert terminal_bridge.pane_matches_entry(
+        wsl_pane, win_entry, duplicate_wt_ids=dup_wts, duplicate_tags_for_wt=dup_tags, explicit_origin=True,
+    ) is False
+
+    # 3. open_tab_idempotent sends origin-aware operation_key and rediscovers/retries with fresh key on stale-receipt
+    seen_ops: list[dict[str, Any]] = []
+
+    def stale_then_ok(payload: dict[str, Any]) -> dict[str, Any]:
+        seen_ops.append(dict(payload))
+        if payload["op"] == "open" and len([x for x in seen_ops if x["op"] == "open"]) == 1:
+            return {"ok": False, "error": {"code": "stale-receipt", "message": "stale"}}
+        if payload["op"] == "list":
+            return {"ok": True, "panes": []}
+        return {"ok": True, "pane_id": 88}
+
+    res_open = terminal_bridge.open_tab_idempotent(
+        project="demo-proj",
+        origin_env_id="dev-box:wsl",
+        worktree_id="calm-otter-1a2b",
+        argv=["echo"],
+        tab_title="[dev-box/WSL] calm-otter-1a2b ✓",
+        terminal_caller=stale_then_ok,
+        entry=wsl_entry,
+    )
+    assert res_open["ok"] is True and res_open["pane_id"] == 88
+    assert [x["op"] for x in seen_ops] == ["open", "list", "open"]
+    assert seen_ops[0]["operation_key"] == "wt-open:demo-proj:dev-box:wsl:calm-otter-1a2b"
+    assert seen_ops[2]["operation_key"] != seen_ops[0]["operation_key"]
+
+    # 4. Persistent feed ignores heartbeats without closing/reconnecting and wakes only on commit
+    mon_home = tmp_path / "mon-hb"
+    mon_home.mkdir()
+    (mon_home / "status-monitor-control.token").write_text("tok-hb", encoding="utf-8")
+    srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    accept_count = {"n": 0}
+
+    def _serve_hb() -> None:
+        srv.settimeout(3.0)
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                break
+            with conn:
+                raw = conn.recv(4096)
+                if not raw:
+                    continue
+                accept_count["n"] += 1
+                conn.sendall(b'{"type":"done","cursor":1}\n')
+                conn.sendall(b'{"type":"heartbeat"}\n')
+                conn.sendall(b'{"type":"heartbeat"}\n')
+                conn.sendall(b'{"type":"commit","cursor":2}\n')
+                conn.sendall(b'{"type":"heartbeat"}\n')
+                conn.sendall(b'{"type":"commit","cursor":3}\n')
+                break
+
+    t_hb = _threading.Thread(target=_serve_hb, daemon=True)
+    t_hb.start()
+    _routing.publish_active(
+        mon_home / "status-monitor-routing",
+        bind="127.0.0.1", port=port, pid=_os.getpid(), version=None, demote_existing=True,
+    )
+    read_count = {"n": 0}
+
+    def _reader(_p: str, **kw: Any) -> dict[str, Any]:
+        read_count["n"] += 1
+        return {
+            "ok": True,
+            "entries": [{
+                "origin_env_id": "dev:windows", "machine": "dev", "env": "windows",
+                "worktree_id": "wt-1234", "tab_title": f"[dev] wt-1234 v{read_count['n']}",
+                "attach_argv": ["unused-huge-field"],
+            }],
+        }
+
+    cache_hb = tmp_path / "hb-cache.json"
+    hb_res = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=cache_hb,
+        runtime_home=mon_home,
+        interval_s=2.0,
+        max_iterations=3,
+        snapshot_reader=_reader,
+        sleep_fn=lambda _s, _e: None,
+    )
+    t_hb.join(timeout=3.0)
+    srv.close()
+    assert hb_res["ok"] is True
+    assert hb_res["iterations"] == 3
+    # Only ONE persistent feed connection served all heartbeats + both commits!
+    assert accept_count["n"] == 1
+    # Compact cache omits attach_argv and includes machine_tag
+    compact_doc = json.loads(cache_hb.read_text(encoding="utf-8"))
+    assert "attach_argv" not in compact_doc["entries"][0]
+    assert compact_doc["entries"][0]["machine_tag"] == "dev"
+
+    # 5. Failed cache write returns ok: False with write-failed error
+    dir_as_file = tmp_path / "cannot-write-dir"
+    dir_as_file.mkdir()
+    fail_pub = terminal_bridge_cache.watch_title_cache(
+        "demo-proj", out_path=dir_as_file, once=True, snapshot_reader=_reader,
+    )
+    assert fail_pub["ok"] is False
+    assert fail_pub["error"]["code"] == "write-failed"
+
+    # 6, 7, 8. Lua reads full file (*a), parses full/multi-word/-k/timestamped IDs, and uses badge cache
+    lua = wezterm_lua.render_wezterm_bridge_lua("demo-proj")
+    assert 'f:read("*a")' in lua
+    assert "LIVE_BADGE_TITLES" in lua
+    assert "extract_badge" in lua
+    assert "is_canonical_worktree_id" in lua
+    assert 'string.sub(base, -2) == "-k"' in lua
+
 
 
 

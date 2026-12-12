@@ -106,6 +106,7 @@ local DEFAULTS = {{
 }}
 
 local LIVE_TITLES = {{}}
+local LIVE_BADGE_TITLES = {{}}
 local LAST_CACHE_CHECK_AT = 0
 local CACHE_FAIL_COUNT = 0
 local CACHE_NEXT_RETRY_AT = 0
@@ -123,29 +124,57 @@ local function merge_opts(opts)
   return merged
 end
 
+local function extract_badge(text)
+  if not text or #text == 0 then
+    return nil
+  end
+  local b = string.match(text, "^%s*%[([^%]]+)%]")
+  if b and #b > 0 then
+    return string.lower(b)
+  end
+  return nil
+end
+
 local function update_live_titles_from_snapshot(snap)
   if not snap or type(snap.entries) ~= "table" then
     return false
   end
-  local counts = {{}}
+  local wt_counts = {{}}
+  local badge_counts = {{}}
   for _, entry in ipairs(snap.entries) do
     if entry.worktree_id and entry.tab_title then
-      counts[entry.worktree_id] = (counts[entry.worktree_id] or 0) + 1
+      wt_counts[entry.worktree_id] = (wt_counts[entry.worktree_id] or 0) + 1
+      local badge = (entry.machine_tag and #entry.machine_tag > 0 and string.lower(entry.machine_tag))
+        or extract_badge(entry.tab_title)
+      if badge then
+        local bkey = badge .. "::" .. entry.worktree_id
+        badge_counts[bkey] = (badge_counts[bkey] or 0) + 1
+      end
     end
   end
   local updated = {{}}
+  local updated_badges = {{}}
   for _, entry in ipairs(snap.entries) do
     if entry.worktree_id and entry.tab_title then
-      if entry.origin_env_id then
-        updated[entry.origin_env_id .. "::" .. entry.worktree_id] = entry.tab_title
+      if entry.origin_env_id and #entry.origin_env_id > 0 then
+        updated[string.lower(entry.origin_env_id) .. "::" .. entry.worktree_id] = entry.tab_title
+      end
+      local badge = (entry.machine_tag and #entry.machine_tag > 0 and string.lower(entry.machine_tag))
+        or extract_badge(entry.tab_title)
+      if badge then
+        local bkey = badge .. "::" .. entry.worktree_id
+        if badge_counts[bkey] == 1 then
+          updated_badges[bkey] = entry.tab_title
+        end
       end
       -- Only populate bare-ID fallback when unambiguous across origins.
-      if counts[entry.worktree_id] == 1 then
+      if wt_counts[entry.worktree_id] == 1 then
         updated[entry.worktree_id] = entry.tab_title
       end
     end
   end
   LIVE_TITLES = updated
+  LIVE_BADGE_TITLES = updated_badges
   return true
 end
 
@@ -166,7 +195,7 @@ local function fetch_snapshot(opts)
 end
 
 -- Cache-only passive refresh: never spawns child Python processes from update-status.
--- Reads an optional pre-written JSON snapshot file (maintained by a reusable feed owner)
+-- Reads the complete compact JSON title cache written by `worktree-manager terminal watch-cache`
 -- with bounded interval checks and exponential backoff on failure.
 local function refresh_live_titles_from_cache(opts)
   if not opts.cache_file or #opts.cache_file == 0 then
@@ -184,7 +213,7 @@ local function refresh_live_titles_from_cache(opts)
     CACHE_NEXT_RETRY_AT = now + math.min(opts.max_backoff_s or 300, interval * (2 ^ CACHE_FAIL_COUNT))
     return
   end
-  local raw = f:read(262144)
+  local raw = f:read("*a")
   f:close()
   if not raw or #raw == 0 then
     CACHE_FAIL_COUNT = math.min(CACHE_FAIL_COUNT + 1, 8)
@@ -201,11 +230,42 @@ local function refresh_live_titles_from_cache(opts)
   end
 end
 
+local function is_canonical_worktree_id(tok)
+  local base = tok
+  if string.sub(base, -2) == "-k" then
+    base = string.sub(base, 1, -3)
+  end
+  if #base == 0 then
+    return false
+  end
+  -- Timestamped ID: <prefix>-YYYYMMDD-HHMMSS-<4 or 32 hex>
+  local ts_hex = string.match(base, "^.+%-%d%d%d%d%d%d%d%d%-%d%d%d%d%d%d%-([0-9a-f]+)$")
+  if ts_hex and (#ts_hex == 4 or #ts_hex == 32) then
+    return true
+  end
+  -- Codename ID: 1+ hyphen-separated lowercase alphanumeric segments + 4 hex chars
+  local prefix, hex4 = string.match(base, "^([a-z0-9][a-z0-9%-]*)%-([0-9a-f][0-9a-f][0-9a-f][0-9a-f])$")
+  if prefix and hex4 and not string.find(prefix, "%-%-") and not string.find(prefix, "%-$") then
+    return true
+  end
+  return false
+end
+
 local function extract_worktree_id(text)
   if not text or #text == 0 then
     return nil
   end
-  return string.match(text, "([a-z][a-z0-9]*%-[a-z][a-z0-9]*%-[0-9a-f][0-9a-f][0-9a-f][0-9a-f])")
+  for raw_tok in string.gmatch(text, "%S+") do
+    local tok = string.gsub(raw_tok, "^[%[%]%(%)%{{%}}<>,;:\"'`|]+", "")
+    tok = string.gsub(tok, "[%[%]%(%)%{{%}}<>,;:\"'`|]+$", "")
+    if string.sub(tok, 1, 3) == "wt-" then
+      tok = string.sub(tok, 4)
+    end
+    if is_canonical_worktree_id(tok) then
+      return tok
+    end
+  end
+  return nil
 end
 
 local function build_tab_title(tab)
@@ -213,8 +273,13 @@ local function build_tab_title(tab)
   local uv = (pane and pane.user_vars) or nil
   local wt_id = (uv and uv.WT_ID) or extract_worktree_id(tab.tab_title) or extract_worktree_id(pane and pane.title)
   local origin = uv and uv.WT_ORIGIN
-  if origin and wt_id and LIVE_TITLES[origin .. "::" .. wt_id] then
-    return LIVE_TITLES[origin .. "::" .. wt_id]
+  if origin and wt_id and LIVE_TITLES[string.lower(origin) .. "::" .. wt_id] then
+    return LIVE_TITLES[string.lower(origin) .. "::" .. wt_id]
+  end
+  local badge = (uv and uv.WT_MACHINE and #uv.WT_MACHINE > 0 and string.lower(uv.WT_MACHINE))
+    or extract_badge(tab.tab_title)
+  if badge and wt_id and LIVE_BADGE_TITLES[badge .. "::" .. wt_id] then
+    return LIVE_BADGE_TITLES[badge .. "::" .. wt_id]
   end
   if wt_id and LIVE_TITLES[wt_id] then
     return LIVE_TITLES[wt_id]

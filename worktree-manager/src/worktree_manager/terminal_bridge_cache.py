@@ -34,18 +34,37 @@ def default_title_cache_path(project: str, *, home_dir: Path | None = None) -> P
     return base / "terminal-bridge-cache" / f"{safe_project}.json"
 
 
-def _title_signature(snapshot: dict[str, Any]) -> str:
-    entries = snapshot.get("entries")
-    compact: list[tuple[str, str, str]] = []
-    if isinstance(entries, list):
-        for item in entries:
-            if isinstance(item, dict):
-                compact.append((
-                    str(item.get("origin_env_id") or ""),
-                    str(item.get("worktree_id") or ""),
-                    str(item.get("tab_title") or ""),
-                ))
-    return json.dumps(compact, separators=(",", ":"), ensure_ascii=False)
+def compact_title_cache_payload(project: str, snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Project a full snapshot into a compact title-only cache document for Lua."""
+    raw_entries = snapshot.get("entries")
+    compact_entries: list[dict[str, str]] = []
+    if isinstance(raw_entries, list):
+        for item in raw_entries:
+            if not isinstance(item, dict):
+                continue
+            wt_id = str(item.get("worktree_id") or "").strip()
+            tab_title = str(item.get("tab_title") or "").strip()
+            if not wt_id or not tab_title:
+                continue
+            badge = terminal_bridge.format_machine_tag(
+                str(item.get("machine") or ""),
+                str(item.get("env") or ""),
+            ).strip("[]").lower()
+            compact_entries.append({
+                "origin_env_id": str(item.get("origin_env_id") or "").strip().lower(),
+                "worktree_id": wt_id,
+                "machine_tag": badge,
+                "tab_title": tab_title,
+            })
+    return {
+        "version": 1,
+        "project": project,
+        "entries": compact_entries,
+    }
+
+
+def _title_signature(compact_doc: dict[str, Any]) -> str:
+    return json.dumps(compact_doc.get("entries") or [], separators=(",", ":"), ensure_ascii=False)
 
 
 def write_title_cache(
@@ -55,9 +74,10 @@ def write_title_cache(
     path: Path | None = None,
     home_dir: Path | None = None,
 ) -> Path | None:
-    """Atomically write *snapshot* to the title-cache JSON file; best-effort on IO errors."""
+    """Atomically write the compact title-only cache JSON; returns ``None`` on IO error."""
     target = path if path is not None else default_title_cache_path(project, home_dir=home_dir)
-    payload = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False)
+    compact = compact_title_cache_payload(project, snapshot)
+    payload = json.dumps(compact, separators=(",", ":"), ensure_ascii=False)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".wt-cache-", suffix=".tmp")
@@ -101,72 +121,130 @@ def _is_initial_done(frame: dict[str, Any]) -> bool:
     return False
 
 
-def _wait_for_monitor_change(
-    project: str,
-    *,
-    runtime_home: Path | None,
-    timeout_s: float,
-    stop_event: threading.Event | None,
-) -> bool:
-    """Wait for a push delta on ``worktrees-feed`` for *project*; return False on rejection/EOF."""
-    from zdd import routing
-
-    root = runtime_home if runtime_home is not None else terminal_bridge._default_runtime_home()
-    if root is None:
-        return False
-    try:
-        endpoint = routing.read_active_endpoint(root / "status-monitor-routing")
-        token_path = root / "status-monitor-control.token"
-        if (
-            endpoint is None
-            or endpoint.client_host not in {"127.0.0.1", "::1"}
-            or not token_path.is_file()
+def _is_heartbeat_frame(frame: dict[str, Any]) -> bool:
+    if frame.get("type") in {"heartbeat", "ping", "keepalive"} or frame.get("event") in {"heartbeat", "ping", "keepalive"}:
+        return True
+    for key in ("result", "event", "frame"):
+        nested = frame.get(key)
+        if isinstance(nested, dict) and (
+            nested.get("type") in {"heartbeat", "ping", "keepalive"}
+            or nested.get("event") in {"heartbeat", "ping", "keepalive"}
         ):
+            return True
+    return False
+
+
+class _PersistentFeedClient:
+    """Keeps one ``worktrees-feed`` TCP subscription open across heartbeats and periodic refreshes."""
+
+    def __init__(self, project: str, *, runtime_home: Path | None) -> None:
+        self._project = project
+        self._runtime_home = runtime_home
+        self._sock: socket.socket | None = None
+        self._buf = bytearray()
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        self._buf.clear()
+
+    def _read_next_frame(self, *, deadline: float, stop_event: threading.Event | None) -> tuple[str, dict[str, Any] | None]:
+        """Returns ``('frame', obj)``, ``('timeout', None)``, or ``('eof', None)``."""
+        sock = self._sock
+        if sock is None:
+            return "eof", None
+        while time.monotonic() < deadline:
+            if stop_event is not None and stop_event.is_set():
+                return "timeout", None
+            if b"\n" not in self._buf:
+                rem = min(0.5, max(0.05, deadline - time.monotonic()))
+                readable, _, _ = select.select([sock], [], [], rem)
+                if not readable:
+                    continue
+                try:
+                    chunk = sock.recv(65536)
+                except OSError:
+                    return "eof", None
+                if not chunk:
+                    return "eof", None
+                self._buf.extend(chunk)
+                if len(self._buf) > terminal_bridge._MAX_FRAME_BYTES:
+                    return "eof", None
+                continue
+            raw_line, _, rest = self._buf.partition(b"\n")
+            self._buf = bytearray(rest)
+            try:
+                decoded = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeError, ValueError):
+                return "eof", None
+            if not isinstance(decoded, dict):
+                return "eof", None
+            return "frame", decoded
+        return "timeout", None
+
+    def connect(self, *, timeout_s: float, stop_event: threading.Event | None) -> bool:
+        from zdd import routing
+
+        self.close()
+        root = self._runtime_home if self._runtime_home is not None else terminal_bridge._default_runtime_home()
+        if root is None:
             return False
-        token = token_path.read_text(encoding="utf-8").strip()
-        if not token:
-            return False
-        deadline = time.monotonic() + max(0.2, float(timeout_s))
-        with socket.create_connection((endpoint.client_host, endpoint.port), timeout=0.5) as sock:
+        try:
+            endpoint = routing.read_active_endpoint(root / "status-monitor-routing")
+            token_path = root / "status-monitor-control.token"
+            if (
+                endpoint is None
+                or endpoint.client_host not in {"127.0.0.1", "::1"}
+                or not token_path.is_file()
+            ):
+                return False
+            token = token_path.read_text(encoding="utf-8").strip()
+            if not token:
+                return False
+            sock = socket.create_connection((endpoint.client_host, endpoint.port), timeout=0.5)
+            self._sock = sock
             sock.sendall(
                 terminal_bridge._request_bytes(
-                    token, "worktrees-feed", {"contract_version": 1, "project": project},
+                    token, "worktrees-feed", {"contract_version": 1, "project": self._project},
                 )
             )
-            # Drain multipart initial publication through its done barrier before waiting for deltas.
-            initial_complete = False
-            buf = bytearray()
-            while time.monotonic() < deadline:
-                if stop_event is not None and stop_event.is_set():
+            # Drain multipart initial publication through its {"type":"done"} barrier once per connection.
+            deadline = time.monotonic() + max(0.5, min(timeout_s, 5.0))
+            while True:
+                status, frame = self._read_next_frame(deadline=deadline, stop_event=stop_event)
+                if status != "frame" or frame is None or _is_feed_error(frame):
+                    self.close()
                     return False
-                if b"\n" not in buf:
-                    rem = min(0.5, max(0.05, deadline - time.monotonic()))
-                    readable, _, _ = select.select([sock], [], [], rem)
-                    if not readable:
-                        continue
-                    chunk = sock.recv(65536)
-                    if not chunk:
-                        return False
-                    buf.extend(chunk)
-                    if len(buf) > terminal_bridge._MAX_FRAME_BYTES:
-                        return False
-                    continue
-                raw_line, _, rest = buf.partition(b"\n")
-                buf = bytearray(rest)
-                try:
-                    decoded = json.loads(raw_line.decode("utf-8"))
-                except (UnicodeError, ValueError):
-                    return False
-                if not isinstance(decoded, dict) or _is_feed_error(decoded):
-                    return False
-                if not initial_complete:
-                    if _is_initial_done(decoded):
-                        initial_complete = True
-                    continue
-                return True
-    except Exception:
-        return False
-    return False
+                if _is_initial_done(frame):
+                    return True
+        except Exception:
+            self.close()
+            return False
+
+    def wait_for_commit_or_interval(
+        self, *, interval_s: float, stop_event: threading.Event | None,
+    ) -> str:
+        """Wait on the open feed, ignoring heartbeats. Returns ``'commit'``, ``'interval'``, or ``'disconnected'``."""
+        if self._sock is None:
+            return "disconnected"
+        deadline = time.monotonic() + max(0.05, float(interval_s))
+        while time.monotonic() < deadline:
+            if stop_event is not None and stop_event.is_set():
+                return "interval"
+            status, frame = self._read_next_frame(deadline=deadline, stop_event=stop_event)
+            if status == "timeout":
+                return "interval"
+            if status == "eof" or frame is None or _is_feed_error(frame):
+                self.close()
+                return "disconnected"
+            if _is_heartbeat_frame(frame):
+                continue
+            return "commit"
+        return "interval"
 
 
 def _bounded_sleep(seconds: float, stop_event: threading.Event | None) -> None:
@@ -197,45 +275,65 @@ def watch_title_cache(
     iterations = 0
     last_sig: str | None = None
     last_ok = False
-    base_interval = max(0.05, float(interval_s))
-    backoff = base_interval
+    write_failed = False
+    periodic_interval = max(0.05, float(interval_s))
+    reconnect_backoff = min(periodic_interval, 1.0)
+    feed = _PersistentFeedClient(project, runtime_home=runtime_home)
 
-    while True:
-        if stop_event is not None and stop_event.is_set():
-            break
-        iterations += 1
-        snap = reader(project, runtime_home=runtime_home)
-        last_ok = bool(snap.get("ok"))
-        if last_ok:
-            sig = _title_signature(snap)
-            if sig != last_sig:
-                if write_title_cache(project, snap, path=target) is not None:
-                    writes += 1
-                    last_sig = sig
-        else:
-            backoff = min(300.0, backoff * 2.0)
+    try:
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                break
+            iterations += 1
+            snap = reader(project, runtime_home=runtime_home)
+            read_ok = bool(snap.get("ok"))
+            write_failed = False
+            if read_ok:
+                compact = compact_title_cache_payload(project, snap)
+                sig = _title_signature(compact)
+                if sig != last_sig or not target.is_file():
+                    if write_title_cache(project, snap, path=target) is not None:
+                        writes += 1
+                        last_sig = sig
+                    else:
+                        write_failed = True
+            last_ok = read_ok and not write_failed
 
-        if once or (max_iterations is not None and iterations >= max_iterations):
-            break
-        if last_ok:
-            got_delta = _wait_for_monitor_change(
-                project,
-                runtime_home=runtime_home,
-                timeout_s=backoff,
-                stop_event=stop_event,
-            )
-            if got_delta:
-                backoff = base_interval
+            if once or (max_iterations is not None and iterations >= max_iterations):
+                break
+
+            if not read_ok:
+                feed.close()
+                sleeper(reconnect_backoff, stop_event)
+                reconnect_backoff = min(300.0, reconnect_backoff * 2.0)
+                continue
+
+            if feed._sock is None:
+                if feed.connect(timeout_s=periodic_interval, stop_event=stop_event):
+                    reconnect_backoff = min(periodic_interval, 1.0)
+                else:
+                    sleeper(reconnect_backoff, stop_event)
+                    reconnect_backoff = min(300.0, reconnect_backoff * 2.0)
+                    continue
+
+            outcome = feed.wait_for_commit_or_interval(interval_s=periodic_interval, stop_event=stop_event)
+            if outcome == "disconnected":
+                sleeper(reconnect_backoff, stop_event)
+                reconnect_backoff = min(300.0, reconnect_backoff * 2.0)
             else:
-                # Subscription rejected, EOF, or unavailable: back off instead of tight-looping.
-                sleeper(backoff, stop_event)
-                backoff = min(300.0, backoff * 2.0)
-        else:
-            sleeper(backoff, stop_event)
+                reconnect_backoff = min(periodic_interval, 1.0)
+    finally:
+        feed.close()
 
-    return {
+    result: dict[str, Any] = {
         "ok": last_ok,
         "path": str(target),
         "writes": writes,
         "iterations": iterations,
     }
+    if write_failed:
+        result["error"] = {
+            "code": "write-failed",
+            "message": f"failed to write title cache to {target}",
+        }
+    return result
