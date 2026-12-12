@@ -152,24 +152,29 @@ class FleetPeerController:
         *,
         prune_removed: bool = False,
     ) -> dict[str, Any]:
-        """Reconcile the supervised peer set; starts workers immediately when active."""
+        """Reconcile the supervised peer set; converges onto the latest active generation."""
         peer_list = list(peers)
         if len(peer_list) > MAX_PEERS:
             raise FleetMirrorError("peer subscription count exceeds MAX_PEERS", code="capacity-exceeded")
         with self._reconcile_lock:
             with self._state_lock:
-                generation = self._generation
-                active = self._active
-            if active:
-                self._manager.start(peer_list) if not self._manager.status() and peer_list else self._manager.reconcile_peers(
-                    peer_list, prune_removed=prune_removed
-                )
-            else:
-                self._manager.reconcile_peers(peer_list, prune_removed=prune_removed)
-            with self._state_lock:
                 self._desired = peer_list
-                if not self._active or self._generation != generation:
-                    self._manager.request_stop()
+            while True:
+                with self._state_lock:
+                    generation = self._generation
+                    active = self._active
+                    desired = list(self._desired)
+                self._manager.reconcile_peers(desired, prune_removed=prune_removed)
+                if active:
+                    self._manager.start(desired)
+                with self._state_lock:
+                    if self._generation == generation:
+                        break
+                    if not self._active:
+                        self._manager.request_stop()
+                        break
+                    # A newer active generation arrived (e.g. activate() or close()+activate())
+                    # while this pass was running; loop to converge onto it.
             return self.status()
 
     def reconcile_from_machines(

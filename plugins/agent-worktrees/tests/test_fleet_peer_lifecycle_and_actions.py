@@ -553,3 +553,52 @@ def test_wait_stopped_does_not_report_true_while_start_if_generation_is_in_fligh
     assert all(p["state"] == "stopped" for p in runtime.peer_controller.status()["peers"])
 
 
+def test_first_reconcile_overlapping_activation_and_close_reactivate_converges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = _FakeStreamAdapter({"node-b:linux": [_sample_row("wt-b1", machine="node-b")]})
+    runtime = FleetMirrorRuntime(tmp_path / "fleet-overlap-activate.sqlite3", peer_adapter=adapter)
+    peer = PeerSpec(origin_env_id="node-b:linux", project="demo", ssh_alias="node-b")
+
+    entered_reconcile = threading.Event()
+    release_reconcile = threading.Event()
+    real_reconcile = runtime.peer_controller._manager.reconcile_peers
+    paused_once = False
+
+    def _paused_first_reconcile(peers: Any, *, prune_removed: bool = False) -> None:
+        nonlocal paused_once
+        if not paused_once:
+            paused_once = True
+            entered_reconcile.set()
+            release_reconcile.wait(timeout=3.0)
+        real_reconcile(peers, prune_removed=prune_removed)
+
+    monkeypatch.setattr(runtime.peer_controller._manager, "reconcile_peers", _paused_first_reconcile)
+
+    # Start the first reconcile BEFORE activation, pause it mid-flight, then activate -> close -> reactivate.
+    rec_thread = threading.Thread(
+        target=runtime.peer_controller.reconcile_peers,
+        args=([peer],),
+        daemon=True,
+    )
+    rec_thread.start()
+    assert entered_reconcile.wait(timeout=2.0)
+
+    assert runtime.activate(generation="host-gen-1") is True
+    runtime.close("transient-close")
+    assert runtime.activate(generation="host-gen-2") is True
+
+    release_reconcile.set()
+    rec_thread.join(timeout=3.0)
+
+    # Controller must converge onto the latest active generation and populate mirrored rows.
+    assert _wait_until(
+        lambda: len(runtime.handle(READ_ACTION, {"contract_version": 1, "project": "demo"})["worktrees"]) == 1
+    )
+    assert runtime.peer_controller.status()["active"] is True
+
+    runtime.close("final-shutdown")
+    assert runtime.wait_closed(timeout=3.0) is True
+
+
+
