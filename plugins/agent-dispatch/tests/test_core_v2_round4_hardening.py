@@ -3681,7 +3681,7 @@ def test_round21_safe_closeout_cmd_failover_authority_namespace_resolve_parked_c
         args_loc, environ={"AGENT_DISPATCH_SHARED_URL": "http://shared:9847"}, repo=repo, db_path=db_fo
     ) is True
 
-    # --- Finding [3]: bridge_namespace_cli resolves V2 supervisor-owned task via active attachment ---
+    # --- Finding [3]: bridge_namespace_cli resolves V2 supervisor-owned task via active attachment + persisted execution_project ---
     db_ns = tmp_path / "r21-ns.db"
     q_ns = TaskQueue(db_ns)
     s_ns = TaskStoreV2(db_ns)
@@ -3691,6 +3691,7 @@ def test_round21_safe_closeout_cmd_failover_authority_namespace_resolve_parked_c
         store=s_ns, bridge=b_ns, workspaces=w_ns,
         supervisor_id="core_v2:forge.example/org/app:pr-review",
         repo=repo, target="pr-reviewer", labels=["pr-review"],
+        execution_project_resolver=lambda _r, _t: "separate-harness-proj",
     )
     t_ns = q_ns.create("NS Task", repo=repo, prompt="work", labels=["pr-review"], now=10.0)
     assert isinstance(t_ns, Task)
@@ -3734,6 +3735,8 @@ def test_round21_safe_closeout_cmd_failover_authority_namespace_resolve_parked_c
     resolved = json.loads(capsys.readouterr().out)
     assert resolved["type"] == "worktree"
     assert resolved["worktree_id"] == att_ns.worktree_id
+    assert resolved["project"] == "separate-harness-proj"
+    assert resolved["venue"]["task"]["execution_project"] == "separate-harness-proj"
     s_ns.close()
 
     # --- Finding [4]: Parked submitted closeout waits when lane is full (max_concurrent=1) ---

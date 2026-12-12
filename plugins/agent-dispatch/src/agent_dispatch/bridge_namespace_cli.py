@@ -252,6 +252,12 @@ def _cmd_namespace_resolve(args: argparse.Namespace) -> int:
                 print(f"dispatch task {task_id} has an invalid execution project", file=sys.stderr)
                 return _NS_BAD_STATE_EXIT
             spec["project"] = project
+    elif supervisor_lease_owner and worktree_id:
+        exec_project = task.get("execution_project")
+        if not isinstance(exec_project, str) or not exec_project.strip():
+            print(f"dispatch task {task_id} has no persisted execution project", file=sys.stderr)
+            return _NS_BAD_STATE_EXIT
+        spec["project"] = exec_project.strip()
     print(json.dumps(spec))
     return 0
 

@@ -784,6 +784,13 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                     resolved = self._execution_project_resolver(claimed.repo, eff_target)
                     exec_project = resolved.strip() if isinstance(resolved, str) and resolved.strip() else None
                 exec_repo = exec_project or claimed.repo
+                workspace_project: str | None = None
+                if self._workspaces is not None:
+                    resolve_fn = getattr(self._workspaces, "resolve_project", None)
+                    if callable(resolve_fn):
+                        raw_wp = str(resolve_fn(exec_repo)).strip()
+                        workspace_project = raw_wp or None
+                persisted_project = workspace_project or exec_project
                 worktree_id = claimed.pending_worktree_id
                 if worktree_id is None and self._workspaces is not None:
                     workspace_attempted = True
@@ -800,7 +807,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                         self._supervisor_id,
                         expected_attempt=claimed.attempt,
                         worktree_id=worktree_id,
-                        execution_project=exec_project,
+                        execution_project=persisted_project,
                         now=ts,
                     )
                     freshly_allocated_wt = None
@@ -817,11 +824,6 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                     )
                     report.paused = True
                     break
-                workspace_project: str | None = None
-                if self._workspaces is not None:
-                    resolve_fn = getattr(self._workspaces, "resolve_project", None)
-                    if callable(resolve_fn):
-                        workspace_project = str(resolve_fn(exec_repo))
                 ensure_params = inspect.signature(self._bridge.ensure_session).parameters
                 ensure_kwargs: dict[str, Any] = {}
                 if "project" in ensure_params:
@@ -896,7 +898,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                     included_inbox_ids=pre_launch_inbox_ids,
                     launch_prompt=launch_prompt,
                     launch_copilot_args=launch_copilot_args,
-                    execution_project=exec_project,
+                    execution_project=persisted_project,
                     now=ts,
                 )
                 launch_attempted = True
