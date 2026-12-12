@@ -67,9 +67,12 @@ class _StoreAttachmentsMixin:
         worker: str,
         *,
         expected_attempt: int,
+        included_inbox_ids: Sequence[int] = (),
         now: float | None = None,
     ) -> TaskRecordV2:
         """Durably mark that ``bridge.ensure_session()`` is about to be invoked for this attempt."""
+        import json
+
         store = cast("TaskStoreV2", self)
         ts = time.time() if now is None else float(now)
         with store._lock:
@@ -82,10 +85,23 @@ class _StoreAttachmentsMixin:
                     raise LeaseOwnershipError(
                         f"Task {task_id!r} ownership changed before launch persistence"
                     )
-                store._conn.execute(
-                    "UPDATE tasks SET pending_launch_attempted = 1, updated_at = ? WHERE id = ?",
-                    (ts, task_id),
-                )
+                if not task.pending_launch_attempted:
+                    ids_json = (
+                        json.dumps([int(eid) for eid in included_inbox_ids], separators=(",", ":"))
+                        if included_inbox_ids
+                        else None
+                    )
+                    store._conn.execute(
+                        "UPDATE tasks SET pending_launch_attempted = 1, "
+                        "pending_delivery_inbox_ids = COALESCE(pending_delivery_inbox_ids, ?), "
+                        "updated_at = ? WHERE id = ?",
+                        (ids_json, ts, task_id),
+                    )
+                else:
+                    store._conn.execute(
+                        "UPDATE tasks SET pending_launch_attempted = 1, updated_at = ? WHERE id = ?",
+                        (ts, task_id),
+                    )
                 updated = store._select_task(task_id)
                 store._conn.execute("COMMIT")
                 if updated is None:
@@ -437,6 +453,13 @@ class _StoreAttachmentsMixin:
                     detach_reason="replaced",
                     ts=ts,
                 )
+                if task.pending_delivery_inbox_ids:
+                    placeholders = ",".join("?" for _ in task.pending_delivery_inbox_ids)
+                    store._conn.execute(
+                        f"UPDATE task_inbox SET consumed_at = ?, consumed_by = ? "  # noqa: S608
+                        f"WHERE task_id = ? AND consumed_at IS NULL AND id IN ({placeholders})",
+                        [ts, worker, task_id, *task.pending_delivery_inbox_ids],
+                    )
                 if task.status is TaskStatusV2.CLAIMED:
                     store._conn.execute(
                         "UPDATE tasks SET status = 'started', claimed_at = NULL, "
@@ -444,7 +467,8 @@ class _StoreAttachmentsMixin:
                         "pickup_confirmed_at = NULL, "
                         "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                         "pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                        "pending_launch_attempted = 0, updated_at = ? WHERE id = ?",
+                        "pending_launch_attempted = 0, pending_delivery_inbox_ids = NULL, "
+                        "updated_at = ? WHERE id = ?",
                         (ts, ts, task_id),
                     )
                     store._audit(
@@ -460,7 +484,7 @@ class _StoreAttachmentsMixin:
                         "UPDATE tasks SET prompt = COALESCE(recovery_prompt, prompt), "
                         "recovery_prompt = NULL, pending_dedup_key = NULL, "
                         "pending_worktree_id = NULL, pending_launch_attempted = 0, "
-                        "updated_at = ? WHERE id = ?",
+                        "pending_delivery_inbox_ids = NULL, updated_at = ? WHERE id = ?",
                         (ts, task_id),
                     )
                 updated = store._select_task(task_id)

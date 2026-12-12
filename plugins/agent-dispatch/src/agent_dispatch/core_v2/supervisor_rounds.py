@@ -149,8 +149,9 @@ class _SupervisorRoundsMixin:
                 )
             return
         if status.state.lower() in _LIVE_SESSION_STATES:
-            # Recheck suspension status, attempt, attachment, and inbox AFTER the
-            # probe so a wake/resume racing the probe is never force-parked.
+            # Probe receiver queue BEFORE rechecking local suspension state so a
+            # wake/resume racing either remote HTTP call is never force-parked.
+            queue_state = self._has_pending_receiver_work(bridge_session_id, status)
             fresh = sup._store.get_task(task.id)
             fresh_att = sup._store.active_attachment(task.id)
             if (
@@ -163,7 +164,6 @@ class _SupervisorRoundsMixin:
                 or sup._store.peek_unconsumed_inbox(task.id)
             ):
                 return
-            queue_state = self._has_pending_receiver_work(bridge_session_id, status)
             if queue_state is True:
                 if sup._store.restore_suspended_to_started(
                     task.id,

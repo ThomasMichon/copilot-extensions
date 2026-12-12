@@ -762,10 +762,16 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         check_dir(**check_kw)
                 if target_dir_override is not None and launch_attempted and "replay_only" in ensure_params:
                     ensure_kwargs["replay_only"] = True
+                pre_launch_inbox_ids = (
+                    ()
+                    if launch_attempted
+                    else tuple(entry.id for entry in self._store.peek_unconsumed_inbox(claimed.id))
+                )
                 self._store.record_pending_launch_attempted(
                     claimed.id,
                     self._supervisor_id,
                     expected_attempt=claimed.attempt,
+                    included_inbox_ids=pre_launch_inbox_ids,
                     now=ts,
                 )
                 launch_attempted = True

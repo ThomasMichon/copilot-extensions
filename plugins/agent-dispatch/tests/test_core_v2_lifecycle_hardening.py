@@ -1431,3 +1431,65 @@ def test_pickup_timeout_enforced_during_probe_outage_and_pre_effect_protocol_rej
     r_up = sup_proto.run_cycle(now=2100.0)
     assert r_up.dispatched == [t_proto.id]
     store.close()
+
+
+def test_replacement_launch_consumes_incorporated_wake_inbox_and_queue_probe_race_never_parks(
+    tmp_path: Path,
+) -> None:
+    """Covers Round 8 Findings [1] and [2]."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+
+    # Finding [1]: wake inbox included in replacement creation prompt is consumed atomically on bind!
+    bridge = _HardeningFakeBridge()
+    sup = SupervisorV2(store=store, bridge=bridge, supervisor_id="sup-1", repo="org/repo")
+    t1 = store.create_task(repo="org/repo", dedup_key="pr:1", prompt="r1", now=10.0).task
+    sup.run_cycle(now=10.0)
+    att1 = store.active_attachment(t1.id)
+    assert att1 is not None
+    store.suspend_task(t1.id, "sup-1", now=15.0)
+    sup.run_cycle(now=20.0)
+    # Lose the parked session, then wake with updated prompt="r2" (which also queues inbox entry).
+    bridge.sessions.pop(att1.bridge_session_id, None)
+    store.update_or_wake_task(
+        repo="org/repo", dedup_key="pr:1", prompt="r2", steer_body="r2", now=25.0
+    )
+    assert len(store.peek_unconsumed_inbox(t1.id)) == 1
+    sup.run_cycle(now=30.0)  # detaches dead att1 and immediately launches replacement with prompt="r2"
+    assert store.peek_unconsumed_inbox(t1.id) == []
+    # Next cycle MUST NOT re-send "r2" as a live steer!
+    r_next = sup.run_cycle(now=35.0)
+    assert r_next.delivered_steers == []
+    assert bridge.delivered_executions == []
+
+    # Finding [2]: wake/resume racing inside has_pending_receiver_work MUST NOT be force-parked!
+    class _RacingQueueBridge(_HardeningFakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.on_queue_probe: Callable[[], None] | None = None
+
+        def has_pending_receiver_work(self, bridge_session_id: str) -> bool:
+            _ = bridge_session_id
+            if self.on_queue_probe is not None:
+                cb = self.on_queue_probe
+                self.on_queue_probe = None
+                cb()
+            return False
+
+    rbridge = _RacingQueueBridge()
+    sup2 = SupervisorV2(store=store, bridge=rbridge, supervisor_id="sup-2", repo="org/repo-q")
+    t2 = store.create_task(repo="org/repo-q", dedup_key="pr:2", prompt="p1", now=100.0).task
+    sup2.run_cycle(now=100.0)
+    store.suspend_task(t2.id, "sup-2", now=105.0)
+
+    def _wake_during_queue_probe() -> None:
+        store.update_or_wake_task(
+            repo="org/repo-q", dedup_key="pr:2", steer_body="r2-during-qprobe", now=108.0
+        )
+
+    rbridge.on_queue_probe = _wake_during_queue_probe
+    r_race = sup2.run_cycle(now=110.0)
+    assert r_race.parked_sessions == []
+    assert rbridge.park_calls == []
+    assert r_race.resumed_tasks == [t2.id]
+    assert store.get_task(t2.id).status is TaskStatusV2.STARTED  # type: ignore[union-attr]
+    store.close()
