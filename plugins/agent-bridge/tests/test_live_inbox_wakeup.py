@@ -178,4 +178,21 @@ def test_long_poll_wakes_on_message_and_readiness_control_and_preserves_wire_com
             assert data2["readiness_controls_pending"] is True
             assert time.monotonic() - t1 < 1.5
 
+            # 5. Rejected /drain validation must NOT close live_inbox_wakeup; real drain-gate transitions do.
+            bad_drain = await ac.post("/api/v1/drain", content=b"{invalid json")
+            assert bad_drain.status_code == 422
+            assert db.live_inbox_wakeup.snapshot(consumer.session_id) >= 0
+
+            from agent_bridge.session_manager import SessionManager
+
+            real_mgr = SessionManager(db)
+            real_mgr.set_draining(True, reason="test-drain", source="test")
+            assert db.live_inbox_wakeup.snapshot(consumer.session_id) == -1
+            real_mgr.set_draining(False, source="test-undrain")
+            assert db.live_inbox_wakeup.snapshot(consumer.session_id) >= 0
+            real_mgr.set_private_draining(True)
+            assert db.live_inbox_wakeup.snapshot(consumer.session_id) == -1
+            real_mgr.set_private_draining(False)
+            assert db.live_inbox_wakeup.snapshot(consumer.session_id) >= 0
+
     asyncio.run(_test_async())

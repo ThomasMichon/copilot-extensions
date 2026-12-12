@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
+import asyncio
 import ipaddress
 import time
-from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
@@ -251,7 +251,7 @@ async def poll(session_id: str, body: InboxPollRequest, request: Request) -> Inb
     from .live_startup_controls import startup_readiness
     from ..message_contracts import project_offer
 
-    def _run_poll() -> tuple[Database, list[dict[str, Any]], bool]:
+    def _run_poll() -> tuple[InboxPollResult, bool]:
         if _native_receiving(request, body):
             db = _serving_database(request)
             with _refusals():
@@ -272,14 +272,21 @@ async def poll(session_id: str, body: InboxPollRequest, request: Request) -> Inb
             if body.wait_ms is not None
             else False
         )
-        return db, rows, readiness_pending
+        result = InboxPollResult(
+            binding=body.binding, consumer=body.consumer,
+            messages=[RetainedInboxMessage.model_validate(project_offer({
+                **row, "plugin_readiness": startup_readiness(db, session_id, str(row["kind"])),
+            })) for row in rows],
+            readiness_controls_pending=readiness_pending if body.wait_ms is not None else None,
+        )
+        return result, readiness_pending
 
     db_hint = getattr(request.app.state, "db", None)
     wakeup = getattr(db_hint, "live_inbox_wakeup", None)
     wake_seq = wakeup.snapshot(session_id) if wakeup is not None else -1
-    db, rows, readiness_pending = _run_poll()
+    result, readiness_pending = await asyncio.to_thread(_run_poll)
     if (
-        not rows
+        not result.messages
         and not readiness_pending
         and body.wait_ms
         and wakeup is not None
@@ -292,14 +299,8 @@ async def poll(session_id: str, body: InboxPollRequest, request: Request) -> Inb
             and getattr(request.app.state, "ready", False)
             and not (mgr is not None and mgr.is_draining)
         ):
-            db, rows, readiness_pending = _run_poll()
-    return InboxPollResult(
-        binding=body.binding, consumer=body.consumer,
-        messages=[RetainedInboxMessage.model_validate(project_offer({
-            **row, "plugin_readiness": startup_readiness(db, session_id, str(row["kind"])),
-        })) for row in rows],
-        readiness_controls_pending=readiness_pending if body.wait_ms is not None else None,
-    )
+            result, _ = await asyncio.to_thread(_run_poll)
+    return result
 
 
 @router.post("/begin", response_model=InboxBeginResult)

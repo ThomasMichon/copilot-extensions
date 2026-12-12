@@ -156,6 +156,8 @@ export function createRetainedInbox({
   let recoveryIdleUntil = 0;
   let nativeConsumptionInbox = false;
   let longPollSupported = false;
+  let pollAbort = null;
+  let pollWoken = false;
   let historyAt = 0;
   let after = 0;
   let retryAt = 0;
@@ -772,11 +774,31 @@ export function createRetainedInbox({
     const reattempt = idleAt === null || !canReattempt ? []
       : [...verified].filter(([, at]) => at === idleAt).map(([id]) => id).slice(0, 100);
     const useLongPoll = longPollSupported && longPollMs > 0 && reattempt.length === 0;
-    const poll = await currentRequest(sid, "poll", {
-      ...owner, binding: negotiation.binding, limit: 1,
-      ...(reattempt.length ? { reattempt } : {}),
-      ...(useLongPoll ? { wait_ms: longPollMs } : {}),
-    }, useLongPoll ? { timeoutMs: longPollMs + 5_000, signal: longPollSignal } : undefined);
+    let poll;
+    if (useLongPoll) {
+      pollWoken = false;
+      const localAbort = typeof AbortController === "function" ? new AbortController() : null;
+      pollAbort = localAbort;
+      const combinedSignal = localAbort && longPollSignal && typeof AbortSignal.any === "function"
+        ? AbortSignal.any([longPollSignal, localAbort.signal])
+        : (localAbort?.signal ?? longPollSignal);
+      try {
+        poll = await currentRequest(sid, "poll", {
+          ...owner, binding: negotiation.binding, limit: 1, wait_ms: longPollMs,
+        }, { timeoutMs: longPollMs + 5_000, signal: combinedSignal });
+      } catch (error) {
+        if (pollWoken && !stopped && !longPollSignal?.aborted) return "idle";
+        throw error;
+      } finally {
+        if (pollAbort === localAbort) pollAbort = null;
+        pollWoken = false;
+      }
+    } else {
+      poll = await currentRequest(sid, "poll", {
+        ...owner, binding: negotiation.binding, limit: 1,
+        ...(reattempt.length ? { reattempt } : {}),
+      });
+    }
     if (poll?.contract !== CONTRACT || !sameBinding(poll.binding, negotiation.binding)
         || !sameConsumer(poll.consumer, context.consumer)
         || !Array.isArray(poll.messages) || poll.messages.length > 1) {
@@ -1050,6 +1072,12 @@ export function createRetainedInbox({
       return current(sid) && context?.sid === sid ? context.consumer.incarnation : null;
     },
     isLongPolling() { return !stopped && enrolled && !frontendStale && longPollSupported && longPollMs > 0; },
+    wake() {
+      if (pollAbort) {
+        pollWoken = true;
+        pollAbort.abort();
+      }
+    },
     async tick(sid, { allowSend = true } = {}) {
       if (stopped || busy || !nonblank(sid) || now() < retryAt) return "idle";
       busy = true;

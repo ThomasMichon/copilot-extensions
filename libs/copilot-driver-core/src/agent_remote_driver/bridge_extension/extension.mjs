@@ -652,7 +652,10 @@ export async function activateBridgeExtension({
         // off the event loop (the bridge folds a renamed placeholder into it).
         setTimeout(() => register().catch(() => {}), 0);
       }
-      if (idle) scheduleInboxPoll();
+      if (idle) {
+        retainedInbox?.wake?.();
+        scheduleInboxPoll();
+      }
       state.questions.observe(event, state.nativeSessionId);
       state.deliveryAttention.observe(event, state.nativeSessionId);
       // Represent (Phase 5): enqueue whitelisted events for the flusher. This is
@@ -729,7 +732,8 @@ export async function activateBridgeExtension({
     // best-effort.
     state.inboxPoll = setInterval(() => {
       pollInbox().catch(() => {});
-      const longPolling = RETAINED_INBOX && retainedInbox?.isLongPolling?.();
+      const longPolling = RETAINED_INBOX && state.deliveryEnabled && state.registered
+        && retainedInbox?.isLongPolling?.();
       if (!longPolling || Date.now() - lastControlsPollAt >= CONTROLS_BACKSTOP_MS) {
         pollControls().catch(() => {});
       }

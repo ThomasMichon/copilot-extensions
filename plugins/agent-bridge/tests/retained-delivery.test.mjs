@@ -1845,3 +1845,41 @@ test("long-poll sends wait_ms, fires readiness callback, and cools down sdk_acce
   await inbox.tick(sid);
   assert.equal(accepted.handoff_stage, "consumed");
 });
+
+test("wake() aborts an in-flight long-poll cleanly without triggering error backoff", async () => {
+  const f = managedFixture();
+  f.capabilities.retained_inbox_long_poll = 1;
+  let pollAborted = false;
+  const origRequest = f.request;
+  let releaseSecondPoll;
+  let pollCount = 0;
+  f.request = async (method, path, body, options) => {
+    if (path.endsWith("/poll")) {
+      pollCount++;
+      if (pollCount === 2) {
+        return await new Promise((resolve, reject) => {
+          releaseSecondPoll = resolve;
+          options?.signal?.addEventListener("abort", () => {
+            pollAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          }, { once: true });
+        });
+      }
+    }
+    return origRequest(method, path, body);
+  };
+  const inbox = f.managed("consumer-wake", { longPollMs: 12_000 });
+  f.run();
+  await inbox.tick(sid); // enroll + first poll
+  const second = inbox.tick(sid);
+  await tick();
+  inbox.wake();
+  const outcome = await second;
+  assert.equal(pollAborted, true);
+  assert.equal(outcome, "idle");
+  // Immediate follow-up tick (no 30s clock advance) must execute, proving no error backoff.
+  f.idle();
+  await inbox.tick(sid);
+  assert.equal(pollCount, 3);
+  void releaseSecondPoll;
+});

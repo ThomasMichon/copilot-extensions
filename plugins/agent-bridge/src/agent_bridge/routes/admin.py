@@ -35,10 +35,6 @@ async def drain(request: Request) -> dict[str, Any]:
     graceful-only policy refuses before effects. Authentication precedes control.
     """
     mgr: SessionManager = request.app.state.session_manager
-    db = getattr(request.app.state, "db", None)
-    wakeup = getattr(db, "live_inbox_wakeup", None)
-    if wakeup is not None:
-        wakeup.notify_all()
     try:
         body = await request.body()
         control = DrainRequest.model_validate_json(body or b"{}")
@@ -75,10 +71,6 @@ async def undrain(request: Request) -> dict[str, Any]:
     so a drained-but-surviving daemon does not stay closed to new sessions."""
     mgr: SessionManager = request.app.state.session_manager
     mgr.set_draining(False, source="undrain-endpoint")
-    db = getattr(request.app.state, "db", None)
-    wakeup = getattr(db, "live_inbox_wakeup", None)
-    if wakeup is not None:
-        wakeup.reopen()
     return {"draining": False}
 
 
