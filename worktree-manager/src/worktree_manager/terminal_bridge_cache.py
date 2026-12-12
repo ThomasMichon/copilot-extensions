@@ -7,21 +7,167 @@ interpreter spawns) while live tab titles still track worktree state changes.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import select
 import socket
+import sqlite3
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from . import harness_state, terminal_bridge
 
 _SAFE_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_OPEN_LOCKS_GUARD = threading.Lock()
+_OPEN_TARGET_LOCKS: dict[tuple[str, str, str], threading.Lock] = {}
+_OPEN_FALLBACK_GEN: dict[str, int] = {}
+
+
+def _target_lock(target: tuple[str, str, str]) -> threading.Lock:
+    with _OPEN_LOCKS_GUARD:
+        lock = _OPEN_TARGET_LOCKS.get(target)
+        if lock is None:
+            lock = threading.Lock()
+            _OPEN_TARGET_LOCKS[target] = lock
+        return lock
+
+
+def _default_open_coord_db() -> Path:
+    override = os.environ.get("WORKTREE_MANAGER_HOME", "").strip()
+    base = Path(override).expanduser() if override else (harness_state.home() / ".worktree-manager")
+    return base / "terminal-bridge-cache" / "open-coordination.sqlite3"
+
+
+def _read_or_cas_generation(
+    db_path: Path,
+    base_key: str,
+    *,
+    expected_gen: int | None = None,
+) -> int:
+    """Read current replacement generation, or CAS-advance ``expected_gen -> expected_gen + 1``."""
+    try:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path), timeout=2.0, isolation_level=None)
+        try:
+            conn.execute("PRAGMA busy_timeout = 2000")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS open_generations ("
+                "base_key TEXT PRIMARY KEY, gen INTEGER NOT NULL)"
+            )
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT gen FROM open_generations WHERE base_key = ?", (base_key,),
+                ).fetchone()
+                current = int(row[0]) if row is not None else 0
+                if expected_gen is None:
+                    return current
+                if current == expected_gen:
+                    nxt = current + 1
+                    conn.execute(
+                        "INSERT OR REPLACE INTO open_generations(base_key, gen) VALUES (?, ?)",
+                        (base_key, nxt),
+                    )
+                    return nxt
+                return current
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        with _OPEN_LOCKS_GUARD:
+            current = _OPEN_FALLBACK_GEN.get(base_key, 0)
+            if expected_gen is None:
+                return current
+            if current == expected_gen:
+                nxt = current + 1
+                _OPEN_FALLBACK_GEN[base_key] = nxt
+                return nxt
+            return current
+
+
+def open_tab_coordinated(
+    *,
+    project: str,
+    origin_env_id: str,
+    worktree_id: str,
+    argv: Sequence[str],
+    tab_title: str,
+    terminal_caller: Callable[[dict[str, Any]], dict[str, Any]],
+    entry: Mapping[str, Any] | None = None,
+    duplicate_wt_ids: set[str] | frozenset[str] = frozenset(),
+    duplicate_tags_for_wt: Mapping[str, set[str]] | None = None,
+    explicit_origin: bool = False,
+    coord_db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Coordinate concurrent ``open`` and ``stale-receipt`` replacement retries per target."""
+    key_origin = (origin_env_id or "local").strip().lower()
+    digest = hashlib.sha256(
+        json.dumps(
+            {
+                "project": project,
+                "origin_env_id": key_origin,
+                "worktree_id": worktree_id,
+                "argv": list(argv),
+                "tab_title": tab_title,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()[:24]
+    base_key = f"wt-open:{digest}"
+    db_path = coord_db_path if coord_db_path is not None else _default_open_coord_db()
+    target = (project, key_origin, worktree_id)
+
+    def _key_for(gen: int) -> str:
+        return base_key if gen == 0 else f"{base_key}:r{gen}"
+
+    with _target_lock(target):
+        observed_gen = _read_or_cas_generation(db_path, base_key)
+        payload: dict[str, Any] = {
+            "op": "open",
+            "argv": list(argv),
+            "tab_title": tab_title,
+            "worktree_id": worktree_id,
+            "operation_key": _key_for(observed_gen),
+        }
+        res = terminal_caller(payload)
+        raw_err = res.get("error")
+        err_map: Mapping[str, Any] = raw_err if isinstance(raw_err, Mapping) else {}
+        if res.get("ok") is True or err_map.get("code") != "stale-receipt":
+            return res
+
+        # Rediscover live panes inside the per-target boundary before advancing generation.
+        listed = terminal_caller({"op": "list", "worktree_id": worktree_id})
+        raw_panes = (
+            listed.get("panes")
+            if isinstance(listed, Mapping) and listed.get("ok") is True
+            else None
+        )
+        if isinstance(raw_panes, list) and entry is not None:
+            for pane in raw_panes:
+                if (
+                    isinstance(pane, Mapping)
+                    and terminal_bridge.pane_matches_entry(
+                        pane,
+                        entry,
+                        duplicate_wt_ids=duplicate_wt_ids,
+                        duplicate_tags_for_wt=duplicate_tags_for_wt,
+                        explicit_origin=explicit_origin,
+                    )
+                    and type(pane.get("pane_id")) is int
+                ):
+                    return {"ok": True, "pane_id": pane["pane_id"], "replayed": True}
+
+        # CAS-advance generation so concurrent stale-receipt callers converge on one shared key.
+        next_gen = _read_or_cas_generation(db_path, base_key, expected_gen=observed_gen)
+        return terminal_caller({**payload, "operation_key": _key_for(next_gen)})
 
 
 def default_title_cache_path(project: str, *, home_dir: Path | None = None) -> Path:

@@ -255,7 +255,9 @@ local function extract_worktree_id(text)
   if not text or #text == 0 then
     return nil
   end
-  for raw_tok in string.gmatch(text, "%S+") do
+  -- Skip leading bracketed machine/environment badge (e.g. [node-a-1234/win])
+  local body = string.gsub(text, "^%s*%[[^%]]+%]%s*", "")
+  for raw_tok in string.gmatch(body, "%S+") do
     local tok = string.gsub(raw_tok, [==[^[%[%]%(%)%{{%}}<>,;:"'`|]+]==], "")
     tok = string.gsub(tok, [==[[%[%]%(%)%{{%}}<>,;:"'`|]+$]==], "")
     if string.sub(tok, 1, 3) == "wt-" then

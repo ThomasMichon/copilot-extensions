@@ -17,7 +17,6 @@ import select
 import socket
 import sys
 import time
-import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -154,14 +153,25 @@ def call_resident_terminal_control(
 
 
 def format_machine_tag(machine: str, env: str = "") -> str:
-    """Render a compact, readable machine/environment badge for tab titles."""
+    """Render a compact, collision-resistant, non-ID-shaped machine/environment badge."""
     clean_machine = re.sub(r"[^A-Za-z0-9._-]+", "", (machine or "").strip()) or "unknown"
-    clean_env = (env or "").strip().lower()
     if len(clean_machine) > 12:
-        clean_machine = clean_machine[:12]
-    if clean_env == "wsl" and not clean_machine.lower().endswith("wsl"):
-        return f"[{clean_machine}/WSL]"
-    return f"[{clean_machine}]"
+        suffix = hashlib.sha256(clean_machine.lower().encode("utf-8")).hexdigest()[:4]
+        clean_machine = f"{clean_machine[:7]}~{suffix}"
+    clean_env = (env or "").strip().lower()
+    if clean_env in {"win", "windows", "win32"}:
+        env_short = "win"
+    elif clean_env == "wsl":
+        env_short = "WSL"
+    elif clean_env == "linux":
+        env_short = "lin"
+    elif clean_env:
+        env_short = re.sub(r"[^A-Za-z0-9]+", "", clean_env)[:4] or "env"
+    else:
+        env_short = "env"
+    # Always include '/<env>' so machine names resembling worktree IDs (e.g. node-a-1234)
+    # are never misparsed as a canonical worktree ID by terminal-control-v1 or Lua.
+    return f"[{clean_machine}/{env_short}]"
 
 
 def derive_codename_and_id4(worktree_id: str, codename: str = "") -> tuple[str, str]:
@@ -930,35 +940,18 @@ def open_tab_idempotent(
     duplicate_wt_ids: set[str] | frozenset[str] = frozenset(),
     duplicate_tags_for_wt: Mapping[str, set[str]] | None = None,
     explicit_origin: bool = False,
+    coord_db_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Open a tab with a bounded request-bound ``operation_key`` and stale-receipt rediscovery."""
-    key_origin = (origin_env_id or "local").strip().lower()
-    digest = hashlib.sha256(
-        json.dumps(
-            {"project": project, "origin_env_id": key_origin, "worktree_id": worktree_id, "argv": list(argv), "tab_title": tab_title},
-            sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-        ).encode("utf-8")
-    ).hexdigest()[:24]
-    base_key = f"wt-open:{digest}"
-    payload: dict[str, Any] = {
-        "op": "open", "argv": list(argv), "tab_title": tab_title,
-        "worktree_id": worktree_id, "operation_key": base_key,
-    }
-    res = terminal_caller(payload)
-    raw_err = res.get("error")
-    err_map: Mapping[str, Any] = raw_err if isinstance(raw_err, Mapping) else {}
-    if res.get("ok") is True or err_map.get("code") != "stale-receipt":
-        return res
-    listed = terminal_caller({"op": "list", "worktree_id": worktree_id})
-    raw_panes = listed.get("panes") if isinstance(listed, Mapping) and listed.get("ok") is True else None
-    if isinstance(raw_panes, list) and entry is not None:
-        for pane in raw_panes:
-            if isinstance(pane, Mapping) and pane_matches_entry(
-                pane, entry, duplicate_wt_ids=duplicate_wt_ids,
-                duplicate_tags_for_wt=duplicate_tags_for_wt, explicit_origin=explicit_origin,
-            ) and type(pane.get("pane_id")) is int:
-                return {"ok": True, "pane_id": pane["pane_id"], "replayed": True}
-    return terminal_caller({**payload, "operation_key": f"{base_key}:{uuid.uuid4().hex[:8]}"})
+    """Open a tab with a CAS-coordinated request-bound ``operation_key`` and rediscovery."""
+    from .terminal_bridge_cache import open_tab_coordinated
+
+    return open_tab_coordinated(
+        project=project, origin_env_id=origin_env_id, worktree_id=worktree_id,
+        argv=argv, tab_title=tab_title, terminal_caller=terminal_caller,
+        entry=entry, duplicate_wt_ids=duplicate_wt_ids,
+        duplicate_tags_for_wt=duplicate_tags_for_wt, explicit_origin=explicit_origin,
+        coord_db_path=coord_db_path,
+    )
 
 
 def apply_tab_reconcile(

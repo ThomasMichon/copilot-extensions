@@ -20,7 +20,7 @@ def test_format_tab_title_encodes_machine_codename_id_disposition_and_pulse() ->
         live_pulse=True,
         mux_live=True,
     )
-    assert title == f"[dev-box] calm-otter-1a2b {terminal_bridge.GLYPH_DIRTY} {terminal_bridge.GLYPH_PULSE}"
+    assert title == f"[dev-box/win] calm-otter-1a2b {terminal_bridge.GLYPH_DIRTY} {terminal_bridge.GLYPH_PULSE}"
 
     wsl_parked = terminal_bridge.format_tab_title(
         machine="dev-box",
@@ -37,7 +37,7 @@ def test_format_tab_title_encodes_machine_codename_id_disposition_and_pulse() ->
         worktree_id="quiet-fox-99ee",
         state="needs_attention",
     )
-    assert attn == f"[node-b] quiet-fox-99ee {terminal_bridge.GLYPH_ATTN}"
+    assert attn == f"[node-b/lin] quiet-fox-99ee {terminal_bridge.GLYPH_ATTN}"
 
     long_wt = "extremely-long-codename-" + ("x" * 100) + "-abcd"
     long_title = terminal_bridge.format_tab_title(
@@ -258,7 +258,7 @@ def test_read_warm_snapshot_merges_local_and_mirrored_peers(monkeypatch: pytest.
     assert local_wt["attach_argv"] == ["psmux", "attach-session", "-t", "wt-calm-otter-1a2b"]
     # Active status with clean state renders ✓ rather than ✚.
     assert terminal_bridge.GLYPH_CLEAN in local_wt["tab_title"]
-    assert "[dev-box]" in local_wt["tab_title"]
+    assert "[dev-box/win]" in local_wt["tab_title"]
 
     parked_wt = by_key[("dev-box:windows", "parked-owl-33dd")]
     assert parked_wt["parked_resume_argv"][:3] == ["worktree-manager", "terminal", "parked-prompt"]
@@ -266,7 +266,7 @@ def test_read_warm_snapshot_merges_local_and_mirrored_peers(monkeypatch: pytest.
     # Unavailable reporting_context must not revive stale stamped machine name.
     unavail_wt = by_key[("node-b:linux", "remote-fox-44ee")]
     assert unavail_wt["machine"] == ""
-    assert "[unknown]" in unavail_wt["tab_title"]
+    assert "[unknown/lin]" in unavail_wt["tab_title"]
 
 
 def test_plan_and_apply_tab_reconcile() -> None:
@@ -319,7 +319,7 @@ def test_plan_and_apply_tab_reconcile() -> None:
         },
     ]
     panes = [
-        {"pane_id": 9, "worktree_id": "open-stale-3333", "tab_title": "[dev] open-stale-3333 OLD"},
+        {"pane_id": 9, "worktree_id": "open-stale-3333", "tab_title": "[dev/win] open-stale-3333 OLD"},
     ]
 
     plan = terminal_bridge.plan_tab_reconcile(entries, panes)
@@ -904,7 +904,7 @@ def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeat
     assert accept_count["n"] == 1
     compact_doc = json.loads(cache_hb.read_text(encoding="utf-8"))
     assert "attach_argv" not in compact_doc["entries"][0]
-    assert compact_doc["entries"][0]["machine_tag"] == "dev"
+    assert compact_doc["entries"][0]["machine_tag"] == "dev/win"
 
     # 4b. Repeated immediate EOF after done barrier preserves exponential reconnect backoff
     srv_eof = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
@@ -962,6 +962,105 @@ def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeat
     assert 'f:read("*a")' in lua
     assert "LIVE_BADGE_TITLES" in lua
     assert "elseif wt_id and LIVE_TITLES[wt_id] then" in lua
+    assert 'string.gsub(text, "^%s*%[[^%]]+%]%s*", "")' in lua
+
+    # 9. Shortened hostnames (development-a vs development-b) never collide in badges or provider-shaped pane matching
+    tag_a = terminal_bridge.format_machine_tag("development-a", "linux")
+    tag_b = terminal_bridge.format_machine_tag("development-b", "linux")
+    assert tag_a != tag_b
+    entry_a = {
+        "origin_env_id": "development-a:linux", "worktree_id": "calm-otter-1a2b",
+        "machine": "development-a", "env": "linux", "is_local": False,
+        "status": "active", "state": "clean", "mux_live": True,
+        "tab_title": terminal_bridge.format_tab_title(machine="development-a", env="linux", worktree_id="calm-otter-1a2b"),
+        "attach_argv": ["ssh", "-t", "dev-a", "echo"],
+    }
+    entry_b = {
+        "origin_env_id": "development-b:linux", "worktree_id": "calm-otter-1a2b",
+        "machine": "development-b", "env": "linux", "is_local": False,
+        "status": "active", "state": "clean", "mux_live": True,
+        "tab_title": terminal_bridge.format_tab_title(machine="development-b", env="linux", worktree_id="calm-otter-1a2b"),
+        "attach_argv": ["ssh", "-t", "dev-b", "echo"],
+    }
+    # Provider-shaped TerminalPane.to_dict() record (no origin_env_id, no user_vars, machine=None because '/' in badge)
+    provider_pane_a = {
+        "pane_id": 31, "tab_id": 3, "window_id": 0, "title": "ssh",
+        "tab_title": entry_a["tab_title"], "cwd": "/tmp", "is_active": False,
+        "workspace": "default", "worktree_id": "calm-otter-1a2b", "machine": None,
+    }
+    dups_ab, tags_ab = terminal_bridge._origin_collision_sets([entry_a, entry_b])
+    assert tags_ab == {}
+    assert terminal_bridge.pane_matches_entry(
+        provider_pane_a, entry_a, duplicate_wt_ids=dups_ab, duplicate_tags_for_wt=tags_ab, explicit_origin=True,
+    ) is True
+    assert terminal_bridge.pane_matches_entry(
+        provider_pane_a, entry_b, duplicate_wt_ids=dups_ab, duplicate_tags_for_wt=tags_ab, explicit_origin=True,
+    ) is False
+
+    # 10. ID-shaped machine name (node-a-1234) is never misparsed as worktree_id by terminal-control-v1
+    id_host_title = terminal_bridge.format_tab_title(
+        machine="node-a-1234", env="windows", worktree_id="calm-otter-1a2b", state="dirty",
+    )
+    assert id_host_title.startswith("[node-a-1234/win] ")
+    import sys as _sys
+    aw_src = Path(__file__).resolve().parents[2] / "plugins" / "agent-worktrees" / "src"
+    if aw_src.is_dir():
+        _sys.path.insert(0, str(aw_src))
+        try:
+            from agent_worktrees.terminal_control_wezterm import infer_worktree_id as _aw_infer
+
+            assert _aw_infer(tab_title=id_host_title) == "calm-otter-1a2b"
+        finally:
+            _sys.path.remove(str(aw_src))
+
+    # 11. Concurrent stale-receipt reopens coordinate per target via CAS so only one replacement pane opens
+    coord_db = tmp_path / "coord.sqlite3"
+    live_replacement: list[dict[str, Any]] = []
+    created_keys: list[str] = []
+    caller_lock = _threading.Lock()
+
+    def _concurrent_monitor(payload: dict[str, Any]) -> dict[str, Any]:
+        with caller_lock:
+            if payload["op"] == "list":
+                return {"ok": True, "panes": list(live_replacement)}
+            key = str(payload["operation_key"])
+            if ":r" not in key:
+                return {"ok": False, "error": {"code": "stale-receipt", "message": "stale"}}
+            created_keys.append(key)
+            if not live_replacement:
+                live_replacement.append({
+                    "pane_id": 501, "worktree_id": "calm-otter-1a2b",
+                    "tab_title": "[dev-box/WSL] calm-otter-1a2b ✓",
+                })
+            return {"ok": True, "pane_id": 501}
+
+    results_conc: list[dict[str, Any]] = []
+
+    def _run_reopen() -> None:
+        results_conc.append(
+            terminal_bridge.open_tab_idempotent(
+                project="demo-proj", origin_env_id="dev-box:wsl", worktree_id="calm-otter-1a2b",
+                argv=["echo", "conc"], tab_title="[dev-box/WSL] calm-otter-1a2b ✓",
+                terminal_caller=_concurrent_monitor, entry=wsl_entry,
+                duplicate_wt_ids=dup_wts, duplicate_tags_for_wt=dup_tags,
+                explicit_origin=True, coord_db_path=coord_db,
+            )
+        )
+
+    t_c1 = _threading.Thread(target=_run_reopen)
+    t_c2 = _threading.Thread(target=_run_reopen)
+    t_c1.start()
+    t_c2.start()
+    t_c1.join(timeout=3.0)
+    t_c2.join(timeout=3.0)
+    assert len(results_conc) == 2
+    assert all(r.get("ok") is True and r.get("pane_id") == 501 for r in results_conc)
+    # Cross-process CAS check: two callers that both observed gen=0 converge on the exact same gen=1 key
+    cas_db = tmp_path / "cas.sqlite3"
+    g1 = terminal_bridge_cache._read_or_cas_generation(cas_db, "wt-open:shared", expected_gen=0)
+    g2 = terminal_bridge_cache._read_or_cas_generation(cas_db, "wt-open:shared", expected_gen=0)
+    assert g1 == 1 and g2 == 1
+
 
 
 
