@@ -2,21 +2,30 @@
 
 from __future__ import annotations
 
+import collections
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import os
+import threading
 import time
 from typing import Any
 
 from agent_remote_driver.mux_creation import is_psmux
 
-from . import config as cfg, config_cache, push_timeout
+from . import config as cfg, config_cache, push_timeout, sessions
 from . import status_bar_cli, status_monitor_native, status_monitor_runtime
 from .closure_descriptor import interpret_descriptor_payload
 from .monitor_projection_cache import ProjectedSegments, SegmentOwner
 from .mux_state_projection import render_projected_segment
 from .observation_progress import inventory_scope
+
+_DEFAULT_HAS_MUX_SESSION = sessions.has_mux_session
+_PRESENTATION_CACHE_MAX = 64
+_presentation_cache_lock = threading.Lock()
+_presentation_cache: collections.OrderedDict[tuple[str, str, int, str | None], _ComputedProject] = (
+    collections.OrderedDict()
+)
 
 
 @dataclass
@@ -25,6 +34,79 @@ class _ComputedProject:
     by_path: dict[str, dict[str, Any] | None]
     current: bool
     paths_by_id: dict[str, str]
+
+
+def clear_presentation_cache() -> None:
+    """Clear the bounded in-process presentation snapshot cache (for tests)."""
+    with _presentation_cache_lock:
+        _presentation_cache.clear()
+
+
+def _build_computed_project(
+    rows: Any, *, current: bool,
+) -> _ComputedProject:
+    by_id = {
+        row["id"]: row for row in rows
+        if isinstance(row, dict) and isinstance(row.get("id"), str)
+    } if isinstance(rows, list) else {}
+    by_path: dict[str, dict[str, Any] | None] = {}
+    paths_by_id: dict[str, str] = {}
+    for indexed in by_id.values():
+        indexed_path = indexed.get("path")
+        if isinstance(indexed_path, str) and indexed_path:
+            indexed_path = os.path.normcase(os.path.realpath(indexed_path))
+            by_path[indexed_path] = None if indexed_path in by_path else indexed
+            paths_by_id[indexed["id"]] = indexed_path
+    return _ComputedProject(by_id, by_path, current, paths_by_id)
+
+
+def passive_presentation_snapshot(runtime: Any, project: str) -> _ComputedProject | dict[str, Any]:
+    """Return a cached in-memory ``_ComputedProject`` when the resident's
+    incremental snapshot matches SQLite's current revision and freshness bound,
+    avoiding full-project SQLite reads, JSON deserialization, and per-row
+    ``os.path.realpath`` calls on every monitor wake.
+
+    Falls back to ``runtime.handle(..., passive=True)`` whenever admission is
+    closed, a publication error exists, freshness has aged out, or the
+    incremental snapshot is absent/stale relative to SQLite.
+    """
+    read_elected = getattr(runtime, "_read_elected", None)
+    if read_elected is not None and not read_elected():
+        runtime.close_admission("superseded")
+        return runtime.handle({"contract_version": 1, "project": project, "passive": True})
+    with runtime._lock:
+        admitting = bool(runtime._admitting)
+        publication_error = runtime._publication_errors.get(project)
+        refreshed_at = runtime._refreshed.get(project)
+        freshness_bound = float(runtime._freshness_bound)
+    now = runtime._now()
+    if (
+        admitting
+        and publication_error is None
+        and refreshed_at is not None
+        and (now - refreshed_at) <= freshness_bound
+    ):
+        snap = runtime.incremental.get(project)
+        if (
+            snap is not None
+            and snap.generation == runtime.store.generation
+            and snap.wire_platform == runtime.store.wire_platform
+            and runtime.store.current_revision(project) == snap.revision
+        ):
+            cache_key = (project, snap.generation, snap.revision, snap.wire_platform)
+            with _presentation_cache_lock:
+                cached = _presentation_cache.get(cache_key)
+                if cached is not None:
+                    _presentation_cache.move_to_end(cache_key)
+                    return cached
+            computed = _build_computed_project(list(snap.rows.values()), current=True)
+            with _presentation_cache_lock:
+                _presentation_cache[cache_key] = computed
+                _presentation_cache.move_to_end(cache_key)
+                while len(_presentation_cache) > _PRESENTATION_CACHE_MAX:
+                    _presentation_cache.popitem(last=False)
+            return computed
+    return runtime.handle({"contract_version": 1, "project": project, "passive": True})
 
 
 class PresentationProgress:
@@ -78,7 +160,7 @@ def _native_entry(entry: dict[str, Any], observed: tuple[int, str]) -> dict[str,
 def run_monitor_sweep(
     sweep: Callable[..., int], mux_bin: str | None, token: str, prefix: str,
     ctx_done: set[str], *, progress: PresentationProgress | None = None,
-    state_snapshot: Callable[[str], dict[str, Any]] | None = None,
+    state_snapshot: Callable[[str], dict[str, Any] | _ComputedProject] | None = None,
     content_paths: dict[str, str | None] | None = None,
     refresh_content: Callable[[Callable[[str], None]], None] | None = None,
     **options: Any,
@@ -105,26 +187,19 @@ def run_monitor_sweep(
             )
         if project not in snapshots:
             reply = state_snapshot(project) if state_snapshot is not None else {}
-            rows = reply.get("worktrees")
-            projection = reply.get("projection")
-            by_id = {
-                row["id"]: row for row in rows
-                if isinstance(row, dict) and isinstance(row.get("id"), str)
-            } if isinstance(rows, list) else {}
-            by_path: dict[str, dict[str, Any] | None] = {}
-            paths_by_id: dict[str, str] = {}
-            for indexed in by_id.values():
-                indexed_path = indexed.get("path")
-                if isinstance(indexed_path, str) and indexed_path:
-                    indexed_path = os.path.normcase(os.path.realpath(indexed_path))
-                    by_path[indexed_path] = None if indexed_path in by_path else indexed
-                    paths_by_id[indexed["id"]] = indexed_path
-            snapshots[project] = _ComputedProject(by_id, by_path, (
-                reply.get("ok") is True
-                and isinstance(projection, dict)
-                and projection.get("quality") == "current"
-                and not reply.get("availability")
-            ), paths_by_id)
+            if isinstance(reply, _ComputedProject):
+                snapshots[project] = reply
+            else:
+                projection = reply.get("projection")
+                snapshots[project] = _build_computed_project(
+                    reply.get("worktrees"),
+                    current=(
+                        reply.get("ok") is True
+                        and isinstance(projection, dict)
+                        and projection.get("quality") == "current"
+                        and not reply.get("availability")
+                    ),
+                )
         snapshot = snapshots[project]
         path_key = os.path.normcase(os.path.realpath(path))
         if worktree_id is not None:

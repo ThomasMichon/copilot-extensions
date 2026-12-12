@@ -158,6 +158,7 @@ _DESCRIPTOR_STYLE_BG: dict[str, str] = {
 }
 
 _SEGMENT_TITLE_MAX = 48
+_DEFAULT_LIST_RECORDS = tracking.list_records
 
 
 def _find_record_for_path(path: str) -> tracking.WorktreeRecord | None:
@@ -167,9 +168,28 @@ def _find_record_for_path(path: str) -> tracking.WorktreeRecord | None:
         return override(path)
     try:
         norm = sessions._normalize_path(path)
+        tracking_dir = cfg.tracking_dir()
+        if tracking.list_records is _DEFAULT_LIST_RECORDS:
+            candidate_name = Path(path).name
+            if (
+                candidate_name
+                and candidate_name not in (".", "..")
+                and "/" not in candidate_name
+                and "\\" not in candidate_name
+            ):
+                candidate = tracking_dir / f"{candidate_name}.yaml"
+                if candidate.is_file():
+                    try:
+                        direct = tracking.load_record(candidate, copy_result=False)
+                        if direct.worktree_path and sessions._normalize_path(direct.worktree_path) == norm:
+                            return tracking.load_record(
+                                direct.yaml_path, reporting_context=direct._reporting_context,
+                            )
+                    except Exception:
+                        pass
         # Scan read-only and copy only the match: the monitor runs this per
         # served pane, and copying every record dominated each sweep.
-        for r in tracking.list_records(cfg.tracking_dir(), copy_records=False):
+        for r in tracking.list_records(tracking_dir, copy_records=False):
             if r.worktree_path and sessions._normalize_path(r.worktree_path) == norm:
                 return tracking.load_record(r.yaml_path, reporting_context=r._reporting_context)
     except Exception:

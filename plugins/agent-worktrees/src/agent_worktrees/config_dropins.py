@@ -501,8 +501,10 @@ def _validated_yaml(
     try:
         if strict:
             from .repos_registry_reader import _UniqueRegistryLoader
-        raw = yaml.load(canonical.read_text(encoding="utf-8"),
-                        Loader=_UniqueRegistryLoader if strict else yaml.SafeLoader)
+        raw = yaml.load(
+            canonical.read_text(encoding="utf-8"),
+            Loader=_UniqueRegistryLoader if strict else getattr(yaml, "CSafeLoader", yaml.SafeLoader),
+        )
     except UnicodeDecodeError as exc:
         return EntryDecision.inactive(
             _finding(

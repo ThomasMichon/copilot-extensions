@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import stat
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import yaml
 from dropin_registry import ScanAuthority
@@ -20,7 +20,10 @@ class RepositoryResolutionError(ValueError):
     """An authoritative registered repository could not be resolved."""
 
 
-class _UniqueRegistryLoader(yaml.SafeLoader):
+_FastSafeLoader: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+class _UniqueRegistryLoader(_FastSafeLoader):  # type: ignore[valid-type, misc]
     def construct_mapping(self, node, deep=False):
         seen = set()
         for key_node, _ in node.value:
@@ -85,7 +88,7 @@ def read_registry(path: Path, *, strict: bool = False) -> ReposRegistry:
             observe(observations, str(path), "repository-registry", ScanAuthority.ABSENT)
             return ReposRegistry(_baseline=baseline)
         text = content.decode("utf-8")
-        data = yaml.load(text, Loader=_UniqueRegistryLoader) if strict else yaml.safe_load(text)
+        data = yaml.load(text, Loader=_UniqueRegistryLoader if strict else _FastSafeLoader)
         if not isinstance(data, dict):
             failed(observations, str(path), "repository-registry", "invalid-shape", "registry document must be a mapping")
             if strict:

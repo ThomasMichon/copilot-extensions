@@ -16,7 +16,7 @@ from .status_monitor_idle import (
     _TRACKING_WRITE_SHUTDOWN_GRACE_S as _TRACKING_WRITE_SHUTDOWN_GRACE_S,
     _wait_for_tracking_write_idle as _wait_for_tracking_write_idle,
 )
-from .status_monitor_presentation import PresentationProgress, run_monitor_sweep
+from .status_monitor_presentation import PresentationProgress, passive_presentation_snapshot, run_monitor_sweep
 from .status_monitor_roster_demand import RosterPublishCadence, scheduled_roster_projects
 from .status_monitor_content import monitor_content_refresher
 from .status_monitor_wake import _kind_wakes_sweep, _wake_interruptible_wait
@@ -873,9 +873,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                         lifecycle_priority=lifecycle_priority, governance=governance,
                         config_cache_for_project=_config_cache_for_project,
                     ),
-                    state_snapshot=lambda project: worktrees_runtime.handle({
-                        "contract_version": 1, "project": project, "passive": True,
-                    }),
+                    state_snapshot=lambda project: passive_presentation_snapshot(worktrees_runtime, project),
                     interval=interval,
                     picker_projects=roster_cadence.select_projects(
                         external_projects,
