@@ -401,6 +401,41 @@ class PeerSubscriptionManager:
             return self._safe_set_state(st, "live", error=None)
         return True
 
+    def _apply_heartbeat(self, st: _PeerState, frame: Mapping[str, Any]) -> bool:
+        """Persist validated heartbeat reporting_context for matching generation/cursor."""
+        if "reporting_context" not in frame:
+            return True
+        raw_ctx = frame.get("reporting_context")
+        generation = frame.get("generation")
+        cursor = frame.get("cursor")
+        if (
+            not isinstance(raw_ctx, Mapping)
+            or not isinstance(generation, str)
+            or not generation
+            or type(cursor) is not int
+        ):
+            raise PeerTransportError("invalid heartbeat reporting_context frame")
+        with self._write_lock:
+            if not self._is_active_incarnation(st):
+                return False
+            try:
+                self._store.update_reporting_context(
+                    st.spec.origin_env_id,
+                    st.spec.project,
+                    generation=generation,
+                    revision=cursor,
+                    reporting_context=raw_ctx,
+                )
+                return True
+            except MirrorOwnershipSuperseded:
+                with self._lock:
+                    st.state = "superseded"
+                    st.last_error = "fleet mirror ownership superseded"
+                st.stop_event.set()
+                return False
+            except FleetMirrorError as exc:
+                raise PeerTransportError(str(exc)) from exc
+
     def _run_peer(self, st: _PeerState) -> None:
         backoff = self._initial_backoff_s
         first_attempt = True
@@ -450,7 +485,11 @@ class PeerSubscriptionManager:
                     if not self._is_active_incarnation(st):
                         return
                     kind = frame.get("type")
-                    if kind in {"heartbeat", "pending"}:
+                    if kind == "heartbeat":
+                        if tx_frames is None and not self._apply_heartbeat(st, frame):
+                            return
+                        continue
+                    if kind == "pending":
                         continue
                     if kind == "availability":
                         avail_obj = frame.get("availability") if "availability" in frame else frame

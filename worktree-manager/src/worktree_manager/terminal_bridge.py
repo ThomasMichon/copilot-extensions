@@ -29,6 +29,8 @@ from . import agent_plugin_runtime, harness_state, machine_roster, remote_termin
 from .worktree_reporting_contract import parse_reporting_context
 
 _MAX_FRAME_BYTES = 256 * 1024
+_MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
+_SNAPSHOT_ACTIONS = frozenset({"worktrees-read", "fleet-mirror-read"})
 _DEFAULT_TIMEOUT_S = 2.0
 _MAX_TAB_TITLE_LEN = 96
 _PULSE_FRESH_SECS = 90.0
@@ -94,6 +96,7 @@ def _resident_call(
     *,
     runtime_home: Path | None = None,
     timeout: float = _DEFAULT_TIMEOUT_S,
+    max_bytes: int | None = None,
 ) -> dict[str, Any] | None:
     """Send one authenticated point request to the local loopback ``status-monitor``."""
     from zdd import routing
@@ -101,6 +104,11 @@ def _resident_call(
     root = runtime_home if runtime_home is not None else _default_runtime_home()
     if root is None:
         return None
+    limit = (
+        max_bytes
+        if max_bytes is not None
+        else (_MAX_SNAPSHOT_BYTES if action in _SNAPSHOT_ACTIONS else _MAX_FRAME_BYTES)
+    )
     deadline = time.monotonic() + max(0.2, float(timeout))
     try:
         endpoint = routing.read_active_endpoint(root / "status-monitor-routing")
@@ -117,7 +125,7 @@ def _resident_call(
             timeout=min(timeout, 0.5),
         ) as sock:
             sock.sendall(_request_bytes(token, action, payload))
-            raw = _read_line(sock, deadline=deadline)
+            raw = _read_line(sock, deadline=deadline, max_bytes=limit)
         if not raw:
             return None
         decoded = json.loads(raw.decode("utf-8"))

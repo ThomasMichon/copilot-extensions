@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import closing
 from typing import TYPE_CHECKING, Any
+
+from . import worktrees_reporting
+from .worktrees_projection_index import ProjectionError
 
 if TYPE_CHECKING:
     from .fleet_mirror import FleetMirrorStore
@@ -269,7 +273,8 @@ def stage_snapshot_commit(
                     "observed_at = excluded.observed_at, "
                     "last_seen_at = excluded.last_seen_at, "
                     "last_error = NULL, "
-                    "row_count = excluded.row_count",
+                    "row_count = excluded.row_count, "
+                    "reporting_context_json = NULL",
                     (origin_env_id, project, generation, revision, observed_at, seen_at, len(staged)),
                 )
                 conn.execute("DELETE FROM fleet_mirror_stage_row WHERE stage_id = ?", (stage_id,))
@@ -281,3 +286,103 @@ def stage_snapshot_commit(
                 raise
     store._notify(seq)
     return seq
+
+
+def encode_reporting_context(value: object) -> str | None:
+    """Validate and compact-serialize an optional peer ``reporting_context`` mapping."""
+    from .fleet_mirror import FleetMirrorError
+
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise FleetMirrorError("reporting_context must be an object")
+    plain = dict(value)
+    try:
+        worktrees_reporting.validate(plain)
+    except ProjectionError as exc:
+        raise FleetMirrorError(str(exc)) from exc
+    return json.dumps(plain, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def decode_reporting_context(raw: object) -> dict[str, Any] | None:
+    """Deserialize and validate a persisted ``reporting_context_json`` cell."""
+    from .fleet_mirror import FleetMirrorError
+
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise FleetMirrorError("corrupt reporting_context payload", code="corrupt-mirror")
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ProjectionError("reporting_context must be an object")
+        worktrees_reporting.validate(parsed)
+    except (ValueError, ProjectionError) as exc:
+        raise FleetMirrorError(str(exc), code="corrupt-mirror") from exc
+    return parsed
+
+
+def update_reporting_context(
+    store: FleetMirrorStore,
+    origin_env_id: str,
+    project: str,
+    *,
+    generation: str,
+    revision: int,
+    reporting_context: Mapping[str, Any],
+) -> int:
+    """Persist heartbeat reporting_context for matching generation/revision without altering freshness."""
+    from .fleet_mirror import (
+        _validate_generation,
+        _validate_revision,
+        validate_origin_env_id,
+        validate_project,
+    )
+
+    origin_env_id = validate_origin_env_id(origin_env_id)
+    project = validate_project(project)
+    generation = _validate_generation(generation)
+    revision = _validate_revision(revision)
+    encoded_ctx = encode_reporting_context(reporting_context)
+    changed = False
+    with store._lock:
+        with closing(store._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                store._assert_writer_authority(conn)
+                row = conn.execute(
+                    "SELECT origin_generation, origin_revision, reporting_context_json "
+                    "FROM fleet_mirror_peer WHERE origin_env_id = ? AND project = ?",
+                    (origin_env_id, project),
+                ).fetchone()
+                same_ctx = False
+                if row is not None and row[2] == encoded_ctx:
+                    same_ctx = True
+                elif row is not None and row[2] is not None:
+                    same_ctx = decode_reporting_context(row[2]) == dict(reporting_context)
+                if (
+                    row is not None
+                    and str(row[0]) == generation
+                    and int(row[1]) == revision
+                    and not same_ctx
+                ):
+                    conn.execute(
+                        "UPDATE fleet_mirror_peer SET reporting_context_json = ? "
+                        "WHERE origin_env_id = ? AND project = ?",
+                        (encoded_ctx, origin_env_id, project),
+                    )
+                    seq = store._bump_seq(conn)
+                    changed = True
+                else:
+                    meta = conn.execute(
+                        "SELECT mirror_seq FROM fleet_mirror_meta WHERE singleton = 1"
+                    ).fetchone()
+                    seq = int(meta[0]) if meta is not None else 0
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+    if changed:
+        store._notify(seq)
+    return seq
+
