@@ -2046,3 +2046,191 @@ def test_round11_v2_excludes_legacy_exclusive_holders_and_scopes_cleanups_by_mac
     assert s2.list_session_cleanups(repo=repo, target="pr-reviewer") == []
     assert s2.list_workspace_cleanups(repo=repo, target="pr-reviewer") == []
     s2.close()
+
+
+def test_round12_inbox_guard_no_heartbeat_changed_options_upgrade_backfill_and_v2_rejection(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Covers all 5 Round 11 review findings end-to-end."""
+    import sqlite3
+    import pytest
+    from agent_dispatch.core_v2 import bridge_sync, lane_runner, runtime as core_v2_runtime
+    from agent_dispatch.core_v2.lane_runner import mixed_v2_reconciler
+    from agent_dispatch.queue_records import TaskError
+
+    repo = "forge.example/org/app"
+
+    # --- Finding [1]: Queued V2 task with unconsumed inbox is protected from legacy claim_one() ---
+    db1 = tmp_path / "r12-inbox.db"
+    q1 = TaskQueue(db1)
+    s1 = TaskStoreV2(db1)
+    b1 = _FakeBridge()
+    w1 = _FakeWorkspaces()
+    sup1 = SupervisorV2(
+        store=s1,
+        bridge=b1,
+        workspaces=w1,
+        supervisor_id="lane:r12",
+        repo=repo,
+        target="pr-reviewer",
+        machine="host-a",
+        labels=["pr-review"],
+        max_concurrent=4,
+    )
+    t_inb = q1.create("Pending inbox V2", repo=repo, prompt="v2", labels=["pr-review"], now=10.0)
+    assert isinstance(t_inb, Task)
+    assert sup1.run_cycle(now=12.0).dispatched == [t_inb.id]
+    att_inb = s1.active_attachment(t_inb.id)
+    assert att_inb is not None
+    # Detach session cleanly (simulate lost suspended session) and enqueue V2 inbox update.
+    q1.suspend(t_inb.id, "lane:r12", reason="wait", now=14.0)
+    b1.sessions.pop(att_inb.bridge_session_id, None)
+    sup1.run_cycle(now=16.0)
+    assert s1.active_attachment(t_inb.id) is None
+    q1.submit_steer(t_inb.id, fields={"round": 2}, wake_requested=True, wake_message="New push", now=18.0)
+    assert q1.claim_one("legacy-poller", now=20.0) is None
+    with pytest.raises(TaskError, match="core_v2"):
+        q1.claim_one("legacy-manual", task_id=t_inb.id, now=20.5)
+
+    # --- Finding [2]: heartbeat=False skips periodic lease renewal while keeping reconciliation ---
+    t_hb = q1.create("No-heartbeat task", repo=repo, prompt="hb", labels=["pr-review"], now=22.0)
+    assert isinstance(t_hb, Task)
+    sup_no_hb = SupervisorV2(
+        store=s1,
+        bridge=b1,
+        workspaces=w1,
+        supervisor_id="lane:r12-nohb",
+        repo=repo,
+        target="pr-reviewer",
+        machine="host-a",
+        labels=["pr-review"],
+        max_concurrent=4,
+        lease_seconds=100.0,
+        heartbeat=False,
+    )
+    assert t_hb.id in sup_no_hb.run_cycle(now=25.0).dispatched
+    first_lease = s1.get_task(t_hb.id)
+    assert first_lease is not None and first_lease.lease_until == 125.0
+    # Next cycle at t=50 MUST NOT extend lease_until when heartbeat=False!
+    sup_no_hb.run_cycle(now=50.0)
+    after_lease = s1.get_task(t_hb.id)
+    assert after_lease is not None and after_lease.lease_until == 125.0
+
+    # --- Finding [5]: V2 reject_submission ignores inactive legacy reservation history ---
+    t_rej = q1.create(
+        "V2 reject with legacy history",
+        repo=repo,
+        prompt="rej",
+        labels=["pr-review"],
+        require_verification=True,
+        evaluator_ref="eval-1",
+        now=60.0,
+    )
+    assert isinstance(t_rej, Task)
+    old_res, _ = q1.reserve_spawn(t_rej.id, reserved_by="old-legacy-sup", now=61.0)
+    q1.fail_spawn(old_res.key, detail="legacy failed", now=62.0)
+    assert t_rej.id in sup1.run_cycle(now=65.0).dispatched
+    q1.complete(t_rej.id, "lane:r12", result={"verdict": "ok"}, now=68.0)
+    sub = q1.get(t_rej.id)
+    assert sub is not None
+    rejected = q1.reject_submission(
+        t_rej.id,
+        reason="Missing check",
+        expected_generation=sub.generation,
+        expected_owner_session_id=sub.owner_session_id,
+        expected_completed_by=sub.completed_by,
+        expected_updated_at=sub.updated_at,
+        now=70.0,
+    )
+    assert rejected.task.status == "started"
+    s1.close()
+
+    # --- Finding [3]: Restarting with second label + --evaluator still reconciles retained V2 work ---
+    db3 = tmp_path / "r12-opts.db"
+    q3 = TaskQueue(db3)
+    s3 = TaskStoreV2(db3)
+    b3 = _FakeBridge()
+    w3 = _FakeWorkspaces()
+    t_opt = q3.create("Retained V2 before opts change", repo=repo, prompt="v2", labels=["pr-review"], now=10.0)
+    assert isinstance(t_opt, Task)
+    sup3 = SupervisorV2(
+        store=s3,
+        bridge=b3,
+        workspaces=w3,
+        supervisor_id="lane:r12-opts",
+        repo=repo,
+        target="pr-reviewer",
+        machine="host-a",
+        labels=["pr-review"],
+        max_concurrent=2,
+    )
+    assert sup3.run_cycle(now=12.0).dispatched == [t_opt.id]
+    q3.suspend(t_opt.id, "lane:r12-opts", reason="wait", now=14.0)
+    q3.submit_steer(t_opt.id, fields={"round": 2}, wake_requested=True, wake_message="Wake opts", now=16.0)
+    s3.close()
+
+    args_changed = argparse.Namespace(
+        label=["pr-review", "extra-label"],
+        idle_nudge_exempt_label=[],
+        disposable_cli_label=[],
+        supervisor_id="lane:r12-opts",
+        headless_agent="pr-reviewer",
+        max_concurrent=2,
+        max_attempts=3,
+        once=True,
+        charter=None,
+        evaluator="eval.yaml",
+        local=True,
+    )
+    real_create = core_v2_runtime.create_supervisor_v2
+
+    def _spy_opts(**kwargs: Any) -> tuple[TaskStoreV2, SupervisorV2]:
+        kwargs["bridge"] = b3
+        kwargs["workspaces"] = w3
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(lane_runner, "create_supervisor_v2", _spy_opts)
+    with mixed_v2_reconciler(
+        args_changed,
+        repo=repo,
+        db_path=db3,
+        override_file=tmp_path / "ov4.json",
+        machine="host-a",
+        environ={},
+    ) as (v2_tick, _gate):
+        rep = v2_tick()
+    assert rep is not None and rep.resumed_tasks == [t_opt.id]
+
+    # --- Finding [4]: Upgrading shared coordinator DB backfills core_v2_managed for V2 rows only ---
+    db4 = tmp_path / "r12-upgrade.db"
+    q4 = TaskQueue(db4)
+    t_up_v2 = q4.create("Pre-upgrade V2", repo=repo, prompt="v2", labels=["pr-review"], now=10.0)
+    t_up_leg = q4.create("Pre-upgrade legacy", repo=repo, prompt="leg", labels=["pr-review"], now=11.0)
+    assert isinstance(t_up_v2, Task) and isinstance(t_up_leg, Task)
+    # Simulate an earlier V2 runner's shared DB (has lease_expires_at + lease_until + execution_key, no core_v2_managed).
+    with sqlite3.connect(str(db4)) as conn:
+        conn.execute("ALTER TABLE tasks ADD COLUMN lease_until REAL")
+        conn.execute("ALTER TABLE tasks ADD COLUMN execution_key TEXT")
+        conn.execute("ALTER TABLE task_attachments ADD COLUMN bridge_session_id TEXT")
+        conn.execute(
+            "UPDATE tasks SET status = 'started', owner = 'sup-v2', execution_key = 'exec-1', "
+            "lease_until = 999.0 WHERE id = ?",
+            (t_up_v2.id,),
+        )
+        conn.execute(
+            "INSERT INTO task_attachments (task_id, session_id, bridge_session_id, attached_at) "
+            "VALUES (?, 'sess-up-1', 'sess-up-1', 12.0)",
+            (t_up_v2.id,),
+        )
+        conn.execute(
+            "UPDATE tasks SET status = 'started', owner = 'leg-w' WHERE id = ?",
+            (t_up_leg.id,),
+        )
+        conn.commit()
+    s4 = TaskStoreV2(db4)
+    with q4._connect() as conn:
+        assert bridge_sync.is_core_v2_managed_task(conn, t_up_v2.id) is True
+        assert bridge_sync.is_core_v2_managed_task(conn, t_up_leg.id) is False
+    assert [a.task_id for a in s4.list_active_attachments(repo=repo)] == [t_up_v2.id]
+    s4.close()

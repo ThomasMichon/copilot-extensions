@@ -79,22 +79,27 @@ class QueueSubmissionRejectionMixin:
                 raise TaskError("submission changed while rejection was in flight")
             if task.hold_reason is not None:
                 raise TaskError(f"task {task_id!r} is held; cannot recover its submission")
-            retiring = conn.execute(
-                "SELECT state, release_requested, conclusion_state FROM spawn_reservations"
-                " WHERE task_id = ? ORDER BY attempt DESC LIMIT 1",
-                (task_id,),
-            ).fetchone()
-            if retiring is not None and (
-                retiring["release_requested"] or retiring["conclusion_state"] is not None
-            ):
-                raise TaskError("submitting session retirement already began; cannot recover it safely")
-            if retiring is not None and retiring["state"] != SpawnState.SPAWNED:
-                raise TaskError("submitting reservation is not spawned; same-session recovery unavailable")
             from .core_v2.bridge_sync import (
                 enqueue_core_v2_inbox_and_wake,
                 is_core_v2_managed_task,
             )
             core_v2_managed = is_core_v2_managed_task(conn, task_id)
+            if not core_v2_managed:
+                retiring = conn.execute(
+                    "SELECT state, release_requested, conclusion_state FROM spawn_reservations"
+                    " WHERE task_id = ? ORDER BY attempt DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if retiring is not None and (
+                    retiring["release_requested"] or retiring["conclusion_state"] is not None
+                ):
+                    raise TaskError(
+                        "submitting session retirement already began; cannot recover it safely"
+                    )
+                if retiring is not None and retiring["state"] != SpawnState.SPAWNED:
+                    raise TaskError(
+                        "submitting reservation is not spawned; same-session recovery unavailable"
+                    )
             if core_v2_managed:
                 # Multiple concurrent V2 tasks share one supervisor_id as owner;
                 # each task has its own Bridge session, so check session collision only.

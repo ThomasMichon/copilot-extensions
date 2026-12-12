@@ -82,6 +82,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
         max_attempts: int | None = None,
         prompt_builder: Callable[[TaskRecordV2], str] | None = None,
         only_v2_managed: bool = False,
+        heartbeat: bool = True,
         suspended_probe_interval_seconds: float = 300.0,
         park_retry_base_seconds: float = 15.0,
         steer_retry_base_seconds: float = 15.0,
@@ -115,6 +116,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
         self._max_attempts = int(max_attempts) if max_attempts is not None else None
         self._prompt_builder = prompt_builder
         self._only_v2_managed = bool(only_v2_managed)
+        self._heartbeat = bool(heartbeat)
         self._suspended_probe_interval_seconds = max(0.0, float(suspended_probe_interval_seconds))
         self._park_retry_base_seconds = max(0.0, float(park_retry_base_seconds))
         self._steer_retry_base_seconds = max(0.0, float(steer_retry_base_seconds))
@@ -313,18 +315,20 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         if reconciled:
                             report.requeued_lost_sessions.append(task.id)
                         continue
-                    try:
-                        adopted = self._store.adopt_or_renew_lease(
-                            task.id,
-                            self._supervisor_id,
-                            lease_seconds=self._lease_seconds,
-                            expected_attempt=task.attempt,
-                            expected_owner=task.owner,
-                            expected_attachment_id=att.id,
-                            now=ts,
-                        )
-                    except LeaseOwnershipError:
-                        continue
+                    adopted = task
+                    if self._heartbeat or task.owner != self._supervisor_id:
+                        try:
+                            adopted = self._store.adopt_or_renew_lease(
+                                task.id,
+                                self._supervisor_id,
+                                lease_seconds=self._lease_seconds,
+                                expected_attempt=task.attempt,
+                                expected_owner=task.owner,
+                                expected_attachment_id=att.id,
+                                now=ts,
+                            )
+                        except LeaseOwnershipError:
+                            continue
                     if callable(getattr(self._bridge, "submit_prompt", None)) and (
                         adopted.pending_launch_attempted
                         or (
@@ -462,16 +466,17 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         continue
 
                     # Adopt/renew the local lease only if attempt, owner, and attachment are unchanged.
-                    with contextlib.suppress(LeaseOwnershipError):
-                        task = self._store.adopt_or_renew_lease(
-                            task.id,
-                            self._supervisor_id,
-                            lease_seconds=self._lease_seconds,
-                            expected_attempt=task.attempt,
-                            expected_owner=task.owner,
-                            expected_attachment_id=att.id,
-                            now=ts,
-                        )
+                    if self._heartbeat or task.owner != self._supervisor_id:
+                        with contextlib.suppress(LeaseOwnershipError):
+                            task = self._store.adopt_or_renew_lease(
+                                task.id,
+                                self._supervisor_id,
+                                lease_seconds=self._lease_seconds,
+                                expected_attempt=task.attempt,
+                                expected_owner=task.owner,
+                                expected_attachment_id=att.id,
+                                now=ts,
+                            )
 
                     pending_inbox = self._store.peek_unconsumed_inbox(task.id)
                     paused_now = self._is_paused()

@@ -381,6 +381,7 @@ def run_local_headless_lane_v2(
         ),
         cli_authority_flag=cli_authority_flag,
         governance=eff_governance,
+        heartbeat=not bool(getattr(args, "no_heartbeat", False)),
         auto_suspend_on_idle=auto_suspend_on_idle,
         idle_suspend_grace_seconds=DEFAULT_IDLE_SUSPEND_GRACE_SECONDS,
         pickup_timeout_seconds=DEFAULT_PICKUP_TIMEOUT_SECONDS,
@@ -512,9 +513,14 @@ def mixed_v2_reconciler(
     base_capacity_gate: Callable[[Any], bool] | None = None,
     governance: LoopGovernance | None = None,
 ) -> Iterator[tuple[Callable[[], CycleReport | None], Callable[[Any], bool] | None]]:
-    """Run V2-only reconciliation and combined capacity gating alongside a legacy fallback lane."""
+    """Run V2-only reconciliation and combined capacity gating alongside any local fallback lane.
+
+    Decoupled from fresh-launch V2 eligibility (multi-label, ``--evaluator``,
+    ``--cli-label``, etc.) so restarting an existing lane with changed options
+    still reconciles, resumes, and cleans up retained V2 sessions and workspaces.
+    """
     env = os.environ if environ is None else environ
-    if not _structurally_eligible_for_v2_lane(args, environ=environ):
+    if not _effective_authority_is_local(args, environ=environ):
         yield (lambda: None), base_capacity_gate
         return
     raw_labels = [label for label in (getattr(args, "label", None) or []) if label]
@@ -534,17 +540,20 @@ def mixed_v2_reconciler(
             else (getattr(args, "machine", None) or resolve_machine())
         )
     )
-    if not has_retained_v2_work(
-        eff_db, repo=canonical_repo, labels=raw_labels or None, machine=eff_machine
-    ):
+    candidate_scopes: list[list[str] | None] = [[lbl] for lbl in raw_labels] if raw_labels else [None]
+    active_scopes = [
+        scope
+        for scope in candidate_scopes
+        if has_retained_v2_work(eff_db, repo=canonical_repo, labels=scope, machine=eff_machine)
+    ]
+    if not active_scopes:
         yield (lambda: None), base_capacity_gate
         return
 
     exempt_labels = [
         label for label in (getattr(args, "idle_nudge_exempt_label", None) or []) if label
     ]
-    watched = set(raw_labels)
-    auto_suspend_on_idle = bool(watched) and watched.issubset(set(exempt_labels))
+    exempt_set = set(exempt_labels)
     supervisor_id = (
         getattr(args, "supervisor_id", None)
         or f"core_v2:{canonical_repo or 'all'}:{','.join(raw_labels) or 'any'}"
@@ -568,55 +577,94 @@ def mixed_v2_reconciler(
     raw_auth = env.get(AUTHORITY_ENV, "").strip().lower()
     cli_authority_flag = "--local" if (explicit_local or raw_auth in {"local", "central"}) else None
     eff_governance = governance if governance is not None else LoopGovernance()
+    heartbeat = not bool(getattr(args, "no_heartbeat", False))
 
-    store, supervisor = create_supervisor_v2(
-        db_path=eff_db,
-        supervisor_id=supervisor_id,
-        repo=canonical_repo,
-        target=target_agent,
-        machine=eff_machine,
-        labels=raw_labels or None,
-        max_concurrent=max_concurrent,
-        paused=_make_killswitch_predicate(
-            supervisor_id,
-            override_file=eff_overrides,
-            agents=lane_agents,
-            instance=pool_instance,
-        ),
-        task_admission_check=make_task_admission_filter(
-            supervisor_id, agents=lane_agents, instance=pool_instance
-        ),
-        cli_authority_flag=cli_authority_flag,
-        governance=eff_governance,
-        auto_suspend_on_idle=auto_suspend_on_idle,
-        idle_suspend_grace_seconds=DEFAULT_IDLE_SUSPEND_GRACE_SECONDS,
-        pickup_timeout_seconds=DEFAULT_PICKUP_TIMEOUT_SECONDS,
-        review_timeout_seconds=DEFAULT_REVIEW_TIMEOUT_SECONDS,
-        max_attempts=max_attempts,
-        prompt_builder=lambda task: format_lane_launch_prompt(
-            task,
+    stores: list[Any] = []
+    supervisors: list[Any] = []
+    for scope in active_scopes:
+        auto_suspend = scope is not None and bool(scope) and set(scope).issubset(exempt_set)
+        st, sup = create_supervisor_v2(
+            db_path=eff_db,
             supervisor_id=supervisor_id,
+            repo=canonical_repo,
+            target=target_agent,
+            machine=eff_machine,
+            labels=scope,
+            max_concurrent=max_concurrent,
+            paused=_make_killswitch_predicate(
+                supervisor_id,
+                override_file=eff_overrides,
+                agents=lane_agents,
+                instance=pool_instance,
+            ),
+            task_admission_check=make_task_admission_filter(
+                supervisor_id, agents=lane_agents, instance=pool_instance
+            ),
             cli_authority_flag=cli_authority_flag,
-        ),
-        only_v2_managed=True,
-        bridge_copilot_args=copilot_args,
-    )
+            governance=eff_governance,
+            heartbeat=heartbeat,
+            auto_suspend_on_idle=auto_suspend,
+            idle_suspend_grace_seconds=DEFAULT_IDLE_SUSPEND_GRACE_SECONDS,
+            pickup_timeout_seconds=DEFAULT_PICKUP_TIMEOUT_SECONDS,
+            review_timeout_seconds=DEFAULT_REVIEW_TIMEOUT_SECONDS,
+            max_attempts=max_attempts,
+            prompt_builder=lambda task: format_lane_launch_prompt(
+                task,
+                supervisor_id=supervisor_id,
+                cli_authority_flag=cli_authority_flag,
+            ),
+            only_v2_managed=True,
+            bridge_copilot_args=copilot_args,
+        )
+        stores.append(st)
+        supervisors.append(sup)
+
+    primary_store = stores[0]
+
+    def _run_all_cycles() -> CycleReport | None:
+        merged = CycleReport()
+        for sup in supervisors:
+            rep = sup.run_cycle()
+            merged.dispatched.extend(rep.dispatched)
+            merged.resumed_tasks.extend(rep.resumed_tasks)
+            merged.auto_suspended.extend(rep.auto_suspended)
+            merged.parked_sessions.extend(rep.parked_sessions)
+            merged.delivered_steers.extend(rep.delivered_steers)
+            merged.cleaned_attachments.extend(rep.cleaned_attachments)
+            merged.requeued_lost_sessions.extend(rep.requeued_lost_sessions)
+            merged.expired_leases.extend(rep.expired_leases)
+            merged.timed_out_rounds.extend(rep.timed_out_rounds)
+            merged.errors.extend(rep.errors)
+            if rep.paused:
+                merged.paused = True
+        return merged
 
     def _combined_capacity_gate(task: Any) -> bool:
         if base_capacity_gate is not None and not base_capacity_gate(task):
             return False
-        return (
-            store.count_active_slots(
+        if len(active_scopes) == 1:
+            used = primary_store.count_active_slots(
                 owner=supervisor_id,
                 repo=canonical_repo,
                 target=target_agent,
                 machine=eff_machine,
-                labels=raw_labels or None,
+                labels=active_scopes[0],
             )
-            < max_concurrent
-        )
+        else:
+            used = sum(
+                primary_store.count_active_slots(
+                    owner=supervisor_id,
+                    repo=canonical_repo,
+                    target=target_agent,
+                    machine=eff_machine,
+                    labels=scope,
+                )
+                for scope in active_scopes
+            )
+        return int(used) < max_concurrent
 
     try:
-        yield supervisor.run_cycle, _combined_capacity_gate
+        yield _run_all_cycles, _combined_capacity_gate
     finally:
-        store.close()
+        for st in stores:
+            st.close()

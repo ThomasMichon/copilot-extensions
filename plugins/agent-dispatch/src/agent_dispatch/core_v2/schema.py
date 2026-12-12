@@ -310,6 +310,50 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
             )
             """
         )
+        # When upgrading a shared coordinator DB that already ran an earlier core_v2
+        # version (which has ``lease_expires_at`` and no ``core_v2_managed`` yet),
+        # backfill identifiable V2 rows without taking over legacy-owned work.
+        if (
+            "core_v2_managed" not in existing_cols
+            and "lease_expires_at" in existing_cols
+            and "lease_until" in existing_cols
+        ):
+            has_spawn_res = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'spawn_reservations' LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+            no_active_legacy = (
+                "AND NOT EXISTS (SELECT 1 FROM spawn_reservations sr "
+                " WHERE sr.task_id = tasks.id "
+                "   AND sr.state IN ('reserving', 'spawned', 'cold', 'releasing'))"
+                if has_spawn_res
+                else ""
+            )
+            v2_signals = [
+                "(execution_key IS NOT NULL AND execution_key != '')",
+                "(pending_dedup_key IS NOT NULL AND pending_dedup_key != '')",
+                "EXISTS (SELECT 1 FROM task_inbox ti WHERE ti.task_id = tasks.id)",
+                "EXISTS (SELECT 1 FROM v2_session_cleanups sc WHERE sc.task_id = tasks.id)",
+            ]
+            if "bridge_session_id" in att_cols:
+                machine_guard = (
+                    " AND (a.machine IS NULL OR a.machine = '')"
+                    if "machine" in att_cols
+                    else ""
+                )
+                v2_signals.append(
+                    "EXISTS (SELECT 1 FROM task_attachments a "
+                    " WHERE a.task_id = tasks.id "
+                    f"  AND a.bridge_session_id IS NOT NULL AND a.bridge_session_id != ''{machine_guard})"
+                )
+            conn.execute(
+                "UPDATE tasks SET core_v2_managed = 1 "  # noqa: S608
+                "WHERE COALESCE(core_v2_managed, 0) = 0 "
+                f"{no_active_legacy} "
+                f"AND ({' OR '.join(v2_signals)})"
+            )
         conn.execute("DROP TRIGGER IF EXISTS trg_v2_terminal_session_cleanup")
         conn.execute(
             """

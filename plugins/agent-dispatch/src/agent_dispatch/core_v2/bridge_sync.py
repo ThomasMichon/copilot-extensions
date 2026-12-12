@@ -85,6 +85,13 @@ def has_retained_core_v2_resources(conn: sqlite3.Connection, task_id: str) -> bo
         ).fetchone()
         if sc is not None:
             return True
+    if _table_exists(conn, "task_inbox"):
+        inbox = conn.execute(
+            "SELECT 1 FROM task_inbox WHERE task_id = ? AND consumed_at IS NULL LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if inbox is not None:
+            return True
     if _column_exists(conn, "tasks", "pending_launch_attempted"):
         row = conn.execute(
             "SELECT pending_dedup_key, pending_launch_attempted, pending_worktree_id "
