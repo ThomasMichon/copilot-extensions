@@ -1,0 +1,9 @@
+{
+  "comment": "Eliminate resident sweep and status-segment render hot paths (in-memory presentation snapshot cache, live-mux pending-handoff check, O(1) direct record lookup, os.scandir list_records, CSafeLoader registry/dropin loaders)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
