@@ -6,7 +6,7 @@ import argparse
 from typing import Any, cast
 
 from . import charter_metadata, config as cfg
-from . import git_ops, output, profile_assignment, python_cache_diagnostics, sessions, tracking, worktree_identity
+from . import git_ops, output, profile_assignment, python_cache_diagnostics, sessions, startup_policy, tracking, worktree_identity
 
 
 def _core() -> Any:
@@ -57,6 +57,50 @@ def _write_charter_sidecar(
             )
         else:
             output.ok(f"Updated charter metadata for {wid}")
+    return 0
+
+
+def _write_startup_sidecar(
+    args: argparse.Namespace,
+    *,
+    policy: str | None,
+    clear_recovery: bool,
+    emit_output: bool,
+) -> int:
+    config = cfg.load_config()
+    wid = worktree_identity._infer_worktree_id(getattr(args, "worktree_id", None), config)
+    if not wid:
+        output.err("Could not determine worktree ID. Run from inside a worktree or pass --worktree-id.")
+        return 1
+    wid = worktree_identity._resolve_worktree_id(wid)
+    tracking_dir = cfg.tracking_dir()
+    if not (tracking_dir / f"{wid}.yaml").exists():
+        output.err(f"Tracking file not found for {wid}. Cannot update startup policy.")
+        return 1
+    try:
+        updated = startup_policy.update_startup_state(
+            tracking_dir,
+            wid,
+            startup_policy=policy,
+            recovery_candidate=False if clear_recovery else None,
+        )
+    except ValueError as exc:
+        output.err(str(exc))
+        return 1
+    if emit_output:
+        if getattr(args, "json", False):
+            output._json_output(
+                {
+                    "ok": True,
+                    "worktree_id": wid,
+                    "startup": updated.to_public_dict(),
+                }
+            )
+        else:
+            output.ok(
+                f"Updated startup state for {wid}: startup_policy={updated.startup_policy}"
+                + (" (recovery_candidate cleared)" if clear_recovery else "")
+            )
     return 0
 
 
@@ -147,6 +191,19 @@ def add_parsers(sub: Any) -> None:
         help="Set owner-authored delivery bar (e.g. merged, live-verified) in the worktree charter sidecar",
     )
     p.add_argument(
+        "--startup-policy",
+        dest="startup_policy",
+        default=None,
+        choices=startup_policy.VALID_STARTUP_POLICIES,
+        help="Set explicit opt-in startup policy: manual (default), reopen-tab, or auto-embody",
+    )
+    p.add_argument(
+        "--clear-recovery-candidate",
+        dest="clear_recovery_candidate",
+        action="store_true",
+        help="Clear the evidence-only recovery_candidate crash flag on this worktree",
+    )
+    p.add_argument(
         "--worktree-id",
         default=None,
         help="Target worktree id for write mode (default: inferred from CWD)",
@@ -188,30 +245,48 @@ def cmd_status(args: argparse.Namespace) -> int:
     _root_goal = getattr(args, "root_goal", None)
     _effort_ref = getattr(args, "effort_ref", None)
     _delivery_bar = getattr(args, "delivery_bar", None)
+    _startup_policy = getattr(args, "startup_policy", None)
+    _clear_recovery = bool(getattr(args, "clear_recovery_candidate", False))
     has_charter = any(
         val is not None
         for val in (_charter_kind, _root_goal, _effort_ref, _delivery_bar)
     )
+    has_startup = _startup_policy is not None or _clear_recovery
     has_disp = (
         _summary is not None or _title is not None or _activity is not None
         or _follow is not None or _paused is not None
     )
-    if has_disp or has_charter:
+    if has_disp or has_charter or has_startup:
+        emitted = False
         if has_disp:
             rc = cast(int, _core()._cmd_status_write(
                 args, summary=_summary, title=_title, activity=_activity,
                 follow_up=_follow, paused=_paused,
             ))
-            if rc != 0 or not has_charter:
+            if rc != 0:
                 return rc
-        return _write_charter_sidecar(
-            args,
-            charter_kind=_charter_kind,
-            root_goal=_root_goal,
-            effort_ref=_effort_ref,
-            delivery_bar=_delivery_bar,
-            emit_output=not has_disp,
-        )
+            emitted = True
+        if has_charter:
+            rc = _write_charter_sidecar(
+                args,
+                charter_kind=_charter_kind,
+                root_goal=_root_goal,
+                effort_ref=_effort_ref,
+                delivery_bar=_delivery_bar,
+                emit_output=not emitted and not has_startup,
+            )
+            if rc != 0:
+                return rc
+            if not emitted and not has_startup:
+                emitted = True
+        if has_startup:
+            return _write_startup_sidecar(
+                args,
+                policy=_startup_policy,
+                clear_recovery=_clear_recovery,
+                emit_output=not emitted,
+            )
+        return 0
 
     # worktree-status-core: history read mode (per-worktree), orthogonal to the
     # fleet read below.
