@@ -7,6 +7,7 @@ _NO_PROJECT_COMMANDS = {
     "identity-vault",
     "dev-status",
     "dev-release",
+    "terminal",
     "--version",
     "-V",
     "--help",

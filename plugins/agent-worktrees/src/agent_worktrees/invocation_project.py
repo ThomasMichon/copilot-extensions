@@ -4,19 +4,27 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any, cast
 
 
-def _override(name, local):
+def _override(name: str, local: Callable[..., Any]) -> Callable[..., Any]:
     for module_name in ("agent_worktrees.__main__", "agent_worktrees.front_door_cli"):
         module = sys.modules.get(module_name)
         candidate = vars(module).get(name) if module is not None else None
         if callable(candidate) and candidate is not local:
-            return candidate
+            return cast(Callable[..., Any], candidate)
     return local
 
 
-def resolve_invocation_project(args_list, explicit, resolve_project, contains_cwd, is_no_project):
+def resolve_invocation_project(
+    args_list: list[str],
+    explicit: str | None,
+    resolve_project: Callable[[str | None], tuple[str | None, Any]],
+    contains_cwd: Callable[[Any], bool],
+    is_no_project: Callable[[list[str]], bool],
+) -> bool:
     if args_list[:1] == ["doctor"] and any(
         option.startswith("--rec") and "--recovery-report".startswith(option)
         for option in (arg.partition("=")[0] for arg in args_list[1:])
@@ -59,10 +67,15 @@ def resolve_invocation_project(args_list, explicit, resolve_project, contains_cw
     return bool(cfg.active_project())
 
 
-def _extract_project_flag(args_list):
-    out, project, i = [], None, 0
+def _extract_project_flag(args_list: list[str]) -> tuple[list[str], str | None]:
+    out: list[str] = []
+    project: str | None = None
+    i = 0
     while i < len(args_list):
         arg = args_list[i]
+        if arg == "--":
+            out.extend(args_list[i:])
+            break
         if project is None and arg in ("--project", "-p"):
             if i + 1 < len(args_list):
                 project = args_list[i + 1]
@@ -79,27 +92,29 @@ def _extract_project_flag(args_list):
     return out, (project.strip() if project else None)
 
 
-def _safe_cwd():
+def _safe_cwd() -> Path | None:
     override = _override("_safe_cwd", _safe_cwd)
     if override is not _safe_cwd:
-        return override()
+        res = override()
+        return res if isinstance(res, Path) or res is None else Path(str(res))
     try:
         return Path.cwd()
     except OSError:
         return None
 
 
-def _git_toplevel(path):
+def _git_toplevel(path: Path | None) -> Path | None:
     override = _override("_git_toplevel", _git_toplevel)
     if override is not _git_toplevel:
-        return override(path)
+        res = override(path)
+        return res if isinstance(res, Path) or res is None else Path(str(res))
     if path is None:
         return None
     import subprocess
     from agent_procutil import no_window_kwargs
     from . import git_ops
 
-    def rev_parse(*args):
+    def rev_parse(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["git", "-C", str(path), "rev-parse", *args],
             capture_output=True, text=True, timeout=5,
@@ -110,7 +125,7 @@ def _git_toplevel(path):
     try:
         result = rev_parse("--show-toplevel")
         if result.returncode == 0 and result.stdout.strip():
-            return git_ops.resolve_to_anchor(Path(result.stdout.strip()).resolve())
+            return Path(git_ops.resolve_to_anchor(Path(result.stdout.strip()).resolve()))
     except Exception:
         pass
     try:
@@ -120,16 +135,17 @@ def _git_toplevel(path):
             git_dir = Path(lines[1].strip())
             if not git_dir.is_absolute():
                 git_dir = (path / git_dir).resolve()
-            return git_ops.resolve_to_anchor(git_dir.parent if git_dir.name == ".git" else git_dir)
+            return Path(git_ops.resolve_to_anchor(git_dir.parent if git_dir.name == ".git" else git_dir))
     except Exception:
         pass
     return None
 
 
-def _anchor_for_project(name):
+def _anchor_for_project(name: str) -> Path | None:
     override = _override("_anchor_for_project", _anchor_for_project)
     if override is not _anchor_for_project:
-        return override(name)
+        res = override(name)
+        return res if isinstance(res, Path) or res is None else Path(str(res))
     from . import config as cfg, installer as inst
 
     try:
@@ -149,30 +165,38 @@ def _anchor_for_project(name):
     return None
 
 
-def _cwd_is_inside_project(anchor):
+def _cwd_is_inside_project(anchor: Path | str) -> bool:
     override = _override("_cwd_is_inside_project", _cwd_is_inside_project)
     if override is not _cwd_is_inside_project:
-        return override(anchor)
+        return bool(override(anchor))
     from . import git_ops
 
     top = _git_toplevel(_safe_cwd())
-    return top is not None and (
+    return top is not None and bool(
         git_ops._normalize_wt_path(str(top)) == git_ops._normalize_wt_path(str(anchor))
     )
 
 
-def _resolve_active_project(project_override, *, reverse_lookup=None):
+def _resolve_active_project(
+    project_override: str | None,
+    *,
+    reverse_lookup: Callable[[Path], str | None] | None = None,
+) -> tuple[str | None, Path | None]:
     override = _override("_resolve_active_project", _resolve_active_project)
     if override is not _resolve_active_project:
-        return override(project_override)
+        raw = override(project_override)
+        return (raw[0], raw[1])
     if project_override:
         return project_override, _anchor_for_project(project_override)
     if reverse_lookup is None:
-        from .front_door_cli import _reverse_lookup_project as reverse_lookup
+        from .front_door_cli import _reverse_lookup_project
+        lookup: Callable[[Path], str | None] = _reverse_lookup_project
+    else:
+        lookup = reverse_lookup
 
     anchor = _git_toplevel(_safe_cwd())
     if anchor is not None:
-        name = reverse_lookup(anchor)
+        name = lookup(anchor)
         if name:
             return name, None
     return None, None
