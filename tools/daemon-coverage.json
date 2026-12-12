@@ -80,7 +80,8 @@
     "r:plugins/agent-bridge/spikes/session-host/session_host.py::SessionHost.run": "session-host-fixture",
     "t:clean-room/scenarios/plugin-process-hygiene-convergence/fixtures/plugin_process_hygiene_convergence.py::run_daemon": "process-hygiene-mock",
     "t:clean-room/gateway-role-tunnels/fixture_service.py::serve": "gateway-role-fixture",
-    "t:clean-room/scenarios/leased-daemon-instances/fixtures/worker.py::main": "$args.service"
+    "t:clean-room/scenarios/leased-daemon-instances/fixtures/worker.py::main": "$args.service",
+    "sp:http_master.py::run_command": "agent-pull-requests-service"
   },
   "context_required": [
     "r:plugins/agent-remote-driver/src/agent_remote_driver_app/service_lifecycle.py::serve",
@@ -90,79 +91,236 @@
     "t:clean-room/scenarios/leased-daemon-instances/fixtures/worker.py::main"
   ],
   "admission_owners": {
-    "r:plugins/agent-remote-driver/src/agent_remote_driver_app/service_lifecycle.py": ["r:plugins/agent-remote-driver/src/agent_remote_driver_app/service_lifecycle.py::serve"],
-    "t:clean-room/gateway-role-tunnels/fixture_service.py": ["t:clean-room/gateway-role-tunnels/fixture_service.py::serve"],
-    "b:service_process_cli.py": ["b:service_start_cli.py::_cmd_start"],
-    "cd:session_host/launcher.py": ["cd:session_host/launcher.py::run_host"],
-    "cd:session_host/launcher_spawn.py": ["cd:session_host/launcher.py::run_host"],
-    "cd:session_host/host.py": ["cd:session_host/host.py::SessionHost.serve"],
-    "cd:session_host/launch_v2.py": ["cd:session_host/launch_v2_host.py::run_v2_host"],
-    "cd:session_host/launch_v2_host.py": ["cd:session_host/launch_v2_host.py::run_v2_host"],
-    "cd:headed/backend.py": ["cd:headed/backend.py::HeadedBackend.serve"],
-    "c:connection_owner.py": ["c:connection_owner.py::run_owner_daemon"],
-    "c:owner_startup.py": ["c:connection_owner.py::run_owner_daemon"],
-    "k:docker_proxy.py": ["k:docker_proxy.py::serve"],
-    "k:forward_keeper.py": ["k:forward_keeper.py::cmd_forward_keeper"],
-    "s:copilot_detach.py": ["s:copilot_detach.py::cmd_forward_keeper"],
-    "d:procutil.py": ["d:server.py::serve", "d:supervise_cli.py::_cmd_supervise_serve"],
-    "d:__main__.py": ["d:coordinator_cli.py::_cmd_serve"],
-    "d:coordinator_cli.py": ["d:coordinator_cli.py::_cmd_serve"],
-    "d:supervise_cli.py": ["d:supervise_cli.py::_cmd_supervise_serve"],
-    "d:supervisor_source.py": ["d:supervise_cli.py::_cmd_supervise_serve"],
-    "d:supervisor_lane_status.py": ["d:supervise_cli.py::_run_supervise"],
-    "d:supervisor_registration.py": ["d:producers/schedule.py::serve", "d:producers/emitter.py::serve", "d:producers/webhook.py::serve", "d:supervise_cli.py::_cmd_supervise_serve"],
-    "d:companion.py": ["r:plugins/agent-ssh/transports/dtssh/scripts/dtssh-host-launcher.ps1"],
-    "d:producers/github_pr_review_webhook.py": ["d:producers/github_pr_review_webhook.py::serve"],
-    "d:producers/webhook.py": ["d:producers/webhook.py::serve"],
-    "i:__main__.py": ["i:server.py::serve"],
-    "i:engine/daemon.py": ["e:app.py::run_engine"],
-    "i:engine/lifecycle.py": ["e:app.py::run_engine"],
-    "i:engine/shim.py": ["i:engine/shim.py::run_shim", "e:app.py::run_engine"],
-    "e:app.py": ["e:app.py::run_engine"],
-    "m:__main__.py": ["m:__main__.py::_serve_at_socket"],
-    "m:serve.py": ["m:serve.py::Server.serve_forever"],
-    "m:forward.py": ["m:__main__.py::_serve_at_socket"],
-    "m:cutover.py": ["m:__main__.py::_serve_at_socket"],
-    "m:custody_host.py": ["m:custody_host.py::_run_host"],
-    "m:custody_launch.py": ["m:custody_host.py::_run_host"],
-    "p:__main__.py": ["p:__main__.py::_serve_legacy"],
-    "p:watch_entry.py": ["p:watch_entry.py::serve_passive"],
-    "v:launch.py": ["v:service.py::run_server"],
-    "v:service.py": ["v:service.py::run_server", "v:service.py::_run_resident"],
-    "v:service_generation.py": ["v:service.py::run_server"],
-    "w:status_monitor_cli.py": ["w:status_monitor_cli.py::cmd_status_monitor"],
-    "w:status_monitor_cutover.py": ["w:status_monitor_cli.py::cmd_status_monitor"],
-    "w:status_updater_cli.py": ["w:status_updater_cli.py::cmd_status_updater"],
-    "wm:mux_daemon.py": ["wm:mux_daemon.py::run_daemon_foreground"],
-    "wm:mux_daemon_process.py": ["wm:mux_daemon.py::run_daemon_foreground"],
-    "wm:mux_daemon_cutover.py": ["wm:mux_daemon.py::run_daemon_foreground"],
-    "wm:automatic_updates_process.py": ["wm:automatic_updates_runtime.py::Worker.run"],
-    "wm:automatic_updates_runtime.py": ["wm:automatic_updates_runtime.py::Worker.run"],
-    "wm:footprint_migration_detach.py": ["wm:footprint_migration_detach.py::runner_entry"],
-    "wm:production_picker/monitor_roots.py": ["w:status_monitor_cli.py::cmd_status_monitor"],
-    "fm:gateway_server.py": ["fm:gateway_server.py::serve"],
-    "fm:gateway_host_start.py": ["fm:gateway_host_runtime.py::run"],
-    "fm:gateway_service_server.py": ["fm:gateway_service_server.py::serve", "fm:gateway_service_server.py::build_app.lifetime", "fm:gateway_service_server.py::start"],
-    "ss:relay.py": ["ss:__main__.py::_foreground"],
-    "ss:local_service.py": ["ss:__main__.py::_foreground"],
-    "n:self_update_dtssh.py": ["r:plugins/agent-ssh/transports/dtssh/scripts/dtssh-host-launcher.ps1"],
-    "r:plugins/agent-index/scripts/cell-runtime.py": ["i:server.py::serve"],
-    "r:plugins/agent-bridge/spikes/session-host/frontend.py": ["r:plugins/agent-bridge/spikes/session-host/session_host.py::SessionHost.run"],
-    "r:plugins/agent-mcp/examples/multiplexer_ab.py": ["m:__main__.py::_serve_at_socket"],
-    "t:clean-room/scenarios/agent-bridge-concurrent-daemon/fixtures/singleton_guard_probe.py": ["b:service_start_cli.py::_cmd_start"],
-    "t:clean-room/scenarios/agent-bridge-cutover/fixtures/cutover_probe.py": ["b:service_start_cli.py::_cmd_start"],
-    "t:clean-room/scenarios/agent-bridge-cutover/fixtures/live_turn_probe.py": ["b:service_start_cli.py::_cmd_start"],
-    "t:clean-room/scenarios/agent-dispatch-cutover/fixtures/cutover_probe.py": ["d:server.py::serve"],
-    "t:clean-room/scenarios/agent-dispatch-supervisor-self-update/fixtures/supervisor_self_update_probe.py": ["d:supervise_cli.py::_cmd_supervise_serve"],
-    "t:clean-room/scenarios/agent-index-cutover/fixtures/cutover_probe.py": ["i:server.py::serve"],
-    "t:clean-room/scenarios/agent-mcp-multiplexer/fixtures/multiplexer_topology_probe.py": ["m:__main__.py::_serve_at_socket"],
-    "t:clean-room/scenarios/plugin-process-hygiene-convergence/fixtures/plugin_process_hygiene_convergence.py": ["t:clean-room/scenarios/plugin-process-hygiene-convergence/fixtures/plugin_process_hygiene_convergence.py::run_daemon"],
-    "t:clean-room/scenarios/leased-daemon-instances/fixtures/probe.py": ["t:clean-room/scenarios/leased-daemon-instances/fixtures/worker.py::main"],
-    "r:fleet-manager/containers/gateway/Dockerfile": ["fm:gateway_service_server.py::serve"],
-    "r:services/dispatch/Dockerfile": ["d:coordinator_cli.py::_cmd_serve"],
-    "r:services/pr/container/Dockerfile": ["sp:hosting.py::_run_service"],
-    "r:services/chat/container/Dockerfile": ["sc:hosting.py::_run"],
-    "r:services/ssh/container/Dockerfile": ["ss:__main__.py::_foreground"]
+    "r:plugins/agent-remote-driver/src/agent_remote_driver_app/service_lifecycle.py": [
+      "r:plugins/agent-remote-driver/src/agent_remote_driver_app/service_lifecycle.py::serve"
+    ],
+    "t:clean-room/gateway-role-tunnels/fixture_service.py": [
+      "t:clean-room/gateway-role-tunnels/fixture_service.py::serve"
+    ],
+    "b:service_process_cli.py": [
+      "b:service_start_cli.py::_cmd_start"
+    ],
+    "cd:session_host/launcher.py": [
+      "cd:session_host/launcher.py::run_host"
+    ],
+    "cd:session_host/launcher_spawn.py": [
+      "cd:session_host/launcher.py::run_host"
+    ],
+    "cd:session_host/host.py": [
+      "cd:session_host/host.py::SessionHost.serve"
+    ],
+    "cd:session_host/launch_v2.py": [
+      "cd:session_host/launch_v2_host.py::run_v2_host"
+    ],
+    "cd:session_host/launch_v2_host.py": [
+      "cd:session_host/launch_v2_host.py::run_v2_host"
+    ],
+    "cd:headed/backend.py": [
+      "cd:headed/backend.py::HeadedBackend.serve"
+    ],
+    "c:connection_owner.py": [
+      "c:connection_owner.py::run_owner_daemon"
+    ],
+    "c:owner_startup.py": [
+      "c:connection_owner.py::run_owner_daemon"
+    ],
+    "k:docker_proxy.py": [
+      "k:docker_proxy.py::serve"
+    ],
+    "k:forward_keeper.py": [
+      "k:forward_keeper.py::cmd_forward_keeper"
+    ],
+    "s:copilot_detach.py": [
+      "s:copilot_detach.py::cmd_forward_keeper"
+    ],
+    "d:procutil.py": [
+      "d:server.py::serve",
+      "d:supervise_cli.py::_cmd_supervise_serve"
+    ],
+    "d:__main__.py": [
+      "d:coordinator_cli.py::_cmd_serve"
+    ],
+    "d:coordinator_cli.py": [
+      "d:coordinator_cli.py::_cmd_serve"
+    ],
+    "d:supervise_cli.py": [
+      "d:supervise_cli.py::_cmd_supervise_serve"
+    ],
+    "d:supervisor_source.py": [
+      "d:supervise_cli.py::_cmd_supervise_serve"
+    ],
+    "d:supervisor_lane_status.py": [
+      "d:supervise_cli.py::_run_supervise"
+    ],
+    "d:supervisor_registration.py": [
+      "d:producers/schedule.py::serve",
+      "d:producers/emitter.py::serve",
+      "d:producers/webhook.py::serve",
+      "d:supervise_cli.py::_cmd_supervise_serve"
+    ],
+    "d:companion.py": [
+      "r:plugins/agent-ssh/transports/dtssh/scripts/dtssh-host-launcher.ps1"
+    ],
+    "d:producers/github_pr_review_webhook.py": [
+      "d:producers/github_pr_review_webhook.py::serve"
+    ],
+    "d:producers/webhook.py": [
+      "d:producers/webhook.py::serve"
+    ],
+    "i:__main__.py": [
+      "i:server.py::serve"
+    ],
+    "i:engine/daemon.py": [
+      "e:app.py::run_engine"
+    ],
+    "i:engine/lifecycle.py": [
+      "e:app.py::run_engine"
+    ],
+    "i:engine/shim.py": [
+      "i:engine/shim.py::run_shim",
+      "e:app.py::run_engine"
+    ],
+    "e:app.py": [
+      "e:app.py::run_engine"
+    ],
+    "m:__main__.py": [
+      "m:__main__.py::_serve_at_socket"
+    ],
+    "m:serve.py": [
+      "m:serve.py::Server.serve_forever"
+    ],
+    "m:forward.py": [
+      "m:__main__.py::_serve_at_socket"
+    ],
+    "m:cutover.py": [
+      "m:__main__.py::_serve_at_socket"
+    ],
+    "m:custody_host.py": [
+      "m:custody_host.py::_run_host"
+    ],
+    "m:custody_launch.py": [
+      "m:custody_host.py::_run_host"
+    ],
+    "p:__main__.py": [
+      "p:__main__.py::_serve_legacy"
+    ],
+    "p:watch_entry.py": [
+      "p:watch_entry.py::serve_passive"
+    ],
+    "v:launch.py": [
+      "v:service.py::run_server"
+    ],
+    "v:service.py": [
+      "v:service.py::run_server",
+      "v:service.py::_run_resident"
+    ],
+    "v:service_generation.py": [
+      "v:service.py::run_server"
+    ],
+    "w:status_monitor_cli.py": [
+      "w:status_monitor_cli.py::cmd_status_monitor"
+    ],
+    "w:status_monitor_cutover.py": [
+      "w:status_monitor_cli.py::cmd_status_monitor"
+    ],
+    "w:status_updater_cli.py": [
+      "w:status_updater_cli.py::cmd_status_updater"
+    ],
+    "wm:mux_daemon.py": [
+      "wm:mux_daemon.py::run_daemon_foreground"
+    ],
+    "wm:mux_daemon_process.py": [
+      "wm:mux_daemon.py::run_daemon_foreground"
+    ],
+    "wm:mux_daemon_cutover.py": [
+      "wm:mux_daemon.py::run_daemon_foreground"
+    ],
+    "wm:automatic_updates_process.py": [
+      "wm:automatic_updates_runtime.py::Worker.run"
+    ],
+    "wm:automatic_updates_runtime.py": [
+      "wm:automatic_updates_runtime.py::Worker.run"
+    ],
+    "wm:footprint_migration_detach.py": [
+      "wm:footprint_migration_detach.py::runner_entry"
+    ],
+    "wm:production_picker/monitor_roots.py": [
+      "w:status_monitor_cli.py::cmd_status_monitor"
+    ],
+    "fm:gateway_server.py": [
+      "fm:gateway_server.py::serve"
+    ],
+    "fm:gateway_host_start.py": [
+      "fm:gateway_host_runtime.py::run"
+    ],
+    "fm:gateway_service_server.py": [
+      "fm:gateway_service_server.py::serve",
+      "fm:gateway_service_server.py::build_app.lifetime",
+      "fm:gateway_service_server.py::start"
+    ],
+    "ss:relay.py": [
+      "ss:__main__.py::_foreground"
+    ],
+    "ss:local_service.py": [
+      "ss:__main__.py::_foreground"
+    ],
+    "n:self_update_dtssh.py": [
+      "r:plugins/agent-ssh/transports/dtssh/scripts/dtssh-host-launcher.ps1"
+    ],
+    "r:plugins/agent-index/scripts/cell-runtime.py": [
+      "i:server.py::serve"
+    ],
+    "r:plugins/agent-bridge/spikes/session-host/frontend.py": [
+      "r:plugins/agent-bridge/spikes/session-host/session_host.py::SessionHost.run"
+    ],
+    "r:plugins/agent-mcp/examples/multiplexer_ab.py": [
+      "m:__main__.py::_serve_at_socket"
+    ],
+    "t:clean-room/scenarios/agent-bridge-concurrent-daemon/fixtures/singleton_guard_probe.py": [
+      "b:service_start_cli.py::_cmd_start"
+    ],
+    "t:clean-room/scenarios/agent-bridge-cutover/fixtures/cutover_probe.py": [
+      "b:service_start_cli.py::_cmd_start"
+    ],
+    "t:clean-room/scenarios/agent-bridge-cutover/fixtures/live_turn_probe.py": [
+      "b:service_start_cli.py::_cmd_start"
+    ],
+    "t:clean-room/scenarios/agent-dispatch-cutover/fixtures/cutover_probe.py": [
+      "d:server.py::serve"
+    ],
+    "t:clean-room/scenarios/agent-dispatch-supervisor-self-update/fixtures/supervisor_self_update_probe.py": [
+      "d:supervise_cli.py::_cmd_supervise_serve"
+    ],
+    "t:clean-room/scenarios/agent-index-cutover/fixtures/cutover_probe.py": [
+      "i:server.py::serve"
+    ],
+    "t:clean-room/scenarios/agent-mcp-multiplexer/fixtures/multiplexer_topology_probe.py": [
+      "m:__main__.py::_serve_at_socket"
+    ],
+    "t:clean-room/scenarios/plugin-process-hygiene-convergence/fixtures/plugin_process_hygiene_convergence.py": [
+      "t:clean-room/scenarios/plugin-process-hygiene-convergence/fixtures/plugin_process_hygiene_convergence.py::run_daemon"
+    ],
+    "t:clean-room/scenarios/leased-daemon-instances/fixtures/probe.py": [
+      "t:clean-room/scenarios/leased-daemon-instances/fixtures/worker.py::main"
+    ],
+    "r:fleet-manager/containers/gateway/Dockerfile": [
+      "fm:gateway_service_server.py::serve"
+    ],
+    "r:services/dispatch/Dockerfile": [
+      "d:coordinator_cli.py::_cmd_serve"
+    ],
+    "r:services/pr/container/Dockerfile": [
+      "sp:hosting.py::_run_service"
+    ],
+    "r:services/chat/container/Dockerfile": [
+      "sc:hosting.py::_run"
+    ],
+    "r:services/ssh/container/Dockerfile": [
+      "ss:__main__.py::_foreground"
+    ],
+    "sp:http_master.py": [
+      "sp:http_master.py::run_command"
+    ]
   },
   "native_entrypoints": {
     "r:plugins/agent-ssh/transports/dtssh/scripts/dtssh-host-launcher.ps1": "agent-ssh-dtssh-watchdog",
@@ -182,7 +340,9 @@
         "lease-fields": "finite-worker"
       },
       "resource": "daemon_instance_runtime.pyz",
-      "platforms": ["linux"]
+      "platforms": [
+        "linux"
+      ]
     }
   ],
   "finite_helpers": {
@@ -282,7 +442,10 @@
       "r:services/pr/container/Dockerfile::<script>::ENTRYPOINT": 1,
       "r:services/pr/container/Dockerfile::<script>::CMD": 1,
       "r:services/chat/container/Dockerfile::<script>::ENTRYPOINT": 1,
-      "r:services/chat/container/Dockerfile::<script>::CMD": 1
+      "r:services/chat/container/Dockerfile::<script>::CMD": 1,
+      "sp:http_master.py::HttpMasterServer.__init__::ThreadingHTTPServer": 1,
+      "sp:http_master.py::HttpMasterServer.serve_forever::serve_forever": 1,
+      "sp:http_master.py::run_command::serve_forever": 1
     },
     "supervised-service-child": {
       "ss:relay.py::NativeRelay.run::Popen": 1,
@@ -495,7 +658,7 @@
       "wm:production_picker/picker_tui/data_ssh.py::LiveLoader._spawn_stream::Popen": 1,
       "r:plugins/agent-worktrees/scripts/_runtime_admission/worktree-manager/src/worktree_manager/engine_origin.py::_native_acquisition::Popen": 1,
       "r:plugins/agent-worktrees/scripts/hook_lifecycle_runtime.py::run_legacy_start::Popen": 1,
-  "r:plugins/agent-worktrees/scripts/session_dynamic_guidance.py::_run_dynamic_writer::Popen": 1,
+      "r:plugins/agent-worktrees/scripts/session_dynamic_guidance.py::_run_dynamic_writer::Popen": 1,
       "t:plugin_test_containment.py::_posix_worker::Popen": 1,
       "t:plugin_test_containment.py::_worker_main::Popen": 1,
       "t:plugin_test_containment.py::_run_contained_process::Popen": 1,

@@ -1,0 +1,255 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_pull_requests import master_cli
+from agent_pull_requests.master_emitter import (
+    REVIEWER_ACTIONS_PROTOCOL,
+    ReviewerEmitterConfig,
+    build_task_spec,
+    collect_reviewer_tasks,
+)
+from agent_pull_requests.master_federation import SCHEMA, MasterUnavailableError
+from agent_pull_requests.repository_contract import PROTOCOL as REPOSITORY_PROTOCOL
+
+
+def _identity() -> dict[str, str]:
+    return {
+        "namespace": "cache-main",
+        "provider": "gitea",
+        "endpoint": "https://forge.example",
+        "account": "observer",
+        "repo": "owner/project",
+    }
+
+
+def _action(number: int = 1, kind: str = "initial_verdict") -> dict[str, Any]:
+    return {
+        "pr": number,
+        "action": kind,
+        "reason": "author_create" if kind == "initial_verdict" else "author_update",
+        "actor": "reviewer",
+        "actor_role": "reviewer",
+        "candidate": {"head": "a" * 40, "base": "b" * 40},
+        "cause": {"event_id": "evt-1", "since": 100},
+        "observed_at": 100,
+        "expires_at": 400,
+    }
+
+
+def _page(actions: list[dict[str, Any]], **overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "protocol": REVIEWER_ACTIONS_PROTOCOL,
+        "identity": _identity(),
+        "reviewer": "reviewer",
+        "inventory": {"outcome": "complete", "observed_at": 100},
+        "cursor": "c" * 64,
+        "next_actions": actions,
+        "unavailable": [],
+        "more": False,
+        "next_after": None,
+    }
+    base.update(overrides)
+    return base
+
+
+class _StubSource:
+    def __init__(self, pages: list[dict[str, Any]]) -> None:
+        self.pages = pages
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def next_actions(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append((target, dict(payload)))
+        return self.pages.pop(0)
+
+
+def test_collect_reviewer_tasks_pages_and_preserves_stable_dedup_key() -> None:
+    cfg = ReviewerEmitterConfig(
+        target="project",
+        reviewer="reviewer",
+        task_label="review-worker",
+        evaluator_ref="review-lifecycle",
+        max_age_seconds=300,
+    )
+    first = _page([_action(1)], more=True, next_after=1)
+    second = _page([_action(2)])
+    source = _StubSource([first, second])
+    tasks, unavailable = collect_reviewer_tasks(source, cfg, clock=lambda: 150)
+    assert [json.loads(t["payload_inline"])["pr_number"] for t in tasks] == [1, 2]
+    assert unavailable == 0
+    assert source.calls[1][1]["cursor"] == first["cursor"]
+    assert source.calls[1][1]["after"] == 1
+    assert tasks[0]["repo"] == "forge.example/owner/project"
+    assert tasks[0]["labels"] == ["review-worker", "pr-review"]
+    assert tasks[0]["supersede_exclusive_key"] is False
+
+    updated = _action(1, "new_verdict")
+    updated["candidate"]["head"] = "d" * 40
+    newer = build_task_spec(_identity(), cfg, updated)
+    assert newer is not None
+    assert newer["dedup_key"] == tasks[0]["dedup_key"] == newer["exclusive_key"]
+
+
+def test_author_rebase_excluded_and_all_unavailable_fails_closed() -> None:
+    cfg = ReviewerEmitterConfig(
+        target="project",
+        reviewer="reviewer",
+        task_label="review-worker",
+        evaluator_ref="review-lifecycle",
+        max_age_seconds=300,
+    )
+    rebase = {
+        **_action(1),
+        "action": "rebase",
+        "reason": "stale_branch",
+        "actor": "author",
+        "actor_role": "author",
+    }
+    tasks, unavailable = collect_reviewer_tasks(
+        _StubSource([_page([rebase])]), cfg, clock=lambda: 150,
+    )
+    assert tasks == [] and unavailable == 0
+
+    with pytest.raises(MasterUnavailableError, match="reviewer_actions_unavailable"):
+        collect_reviewer_tasks(
+            _StubSource([_page([], unavailable=[{"pr": 2, "reason": "stale"}])]),
+            cfg,
+            clock=lambda: 150,
+        )
+
+
+@pytest.mark.parametrize("defect", ["cursor", "stale", "expired", "duplicate", "scope"])
+def test_fail_closed_on_damaged_pages(defect: str) -> None:
+    cfg = ReviewerEmitterConfig(
+        target="project",
+        reviewer="reviewer",
+        task_label="review-worker",
+        evaluator_ref="review-lifecycle",
+        max_age_seconds=300,
+        expected_repo="owner/project",
+    )
+    first = _page([_action(1)], more=True, next_after=1)
+    second = _page([_action(2)])
+    if defect == "cursor":
+        second["cursor"] = "d" * 64
+    elif defect == "stale":
+        second["inventory"]["observed_at"] = 0
+    elif defect == "expired":
+        second["next_actions"][0]["expires_at"] = 399
+    elif defect == "duplicate":
+        second["next_actions"][0]["pr"] = 1
+    else:
+        second["identity"] = {**_identity(), "repo": "other/repo"}
+    with pytest.raises(MasterUnavailableError):
+        collect_reviewer_tasks(_StubSource([first, second]), cfg, clock=lambda: 399)
+
+
+def test_master_cli_emit_reviewer_end_to_end_and_fail_closed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    now = int(time.time())
+    live_action = _action(7)
+    live_action["observed_at"] = now - 5
+    live_action["expires_at"] = now + 300
+    live_page = _page([live_action], inventory={"outcome": "complete", "observed_at": now - 5})
+    repo_key = "e" * 64
+    fail_mode = {"fail": False}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: Any) -> None:
+            return
+
+        def _send(self, code: int, body: dict[str, Any]) -> None:
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path == "/v1/repositories/project/capabilities":
+                self._send(
+                    200,
+                    {
+                        "protocol": REPOSITORY_PROTOCOL,
+                        "namespace": "cache-main",
+                        "repository_key": repo_key,
+                        "target": "project",
+                        "identity": _identity(),
+                    },
+                )
+                return
+            self._send(404, {"error": "not_found"})
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            if fail_mode["fail"]:
+                self._send(503, {"error": "down"})
+                return
+            self._send(
+                200,
+                {
+                    "protocol": REPOSITORY_PROTOCOL,
+                    "namespace": "cache-main",
+                    "repository_key": repo_key,
+                    "target": "project",
+                    "result": live_page,
+                },
+            )
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    url = f"http://127.0.0.1:{server.server_port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        cfg_path = tmp_path / "master.json"
+        cfg_path.write_text(
+            json.dumps({"schema": SCHEMA, "version": 1, "url": url}),
+            encoding="utf-8",
+        )
+        os.chmod(cfg_path, 0o600)
+        parser = argparse.ArgumentParser()
+        master_cli.add_parser(parser.add_subparsers(dest="command", required=True))
+        args = parser.parse_args(
+            [
+                "master",
+                "emit-reviewer",
+                "--target",
+                "project",
+                "--reviewer",
+                "reviewer",
+                "--task-label",
+                "review-worker",
+                "--evaluator-ref",
+                "review-lifecycle",
+                "--master-config",
+                str(cfg_path),
+            ]
+        )
+        assert master_cli.run_master_command(args) == 0
+        out = capsys.readouterr()
+        tasks = json.loads(out.out)
+        assert len(tasks) == 1
+        assert json.loads(tasks[0]["payload_inline"])["pr_number"] == 7
+        assert "tasks=1 unavailable=0" in out.err
+
+        fail_mode["fail"] = True
+        assert master_cli.run_master_command(args) == 2
+        out_fail = capsys.readouterr()
+        assert out_fail.out == ""
+        assert out_fail.err == "pr_reviewer_emitter_unavailable\n"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
