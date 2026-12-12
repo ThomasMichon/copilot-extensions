@@ -25,7 +25,7 @@ async def local_plugin_request(
     from plugin_resolve.conventions import SETTINGS_RELS
     from plugin_resolve.registration import _settings_document
     from .related_plugins import (
-        control_plane_anchors, is_harness_plugin, related_document_roots, related_plugins_for_repo,
+        control_plane_anchors, is_harness_plugin, related_planning_roots, related_plugins_for_repo,
     )
 
     if not isinstance(workspace, str) or not workspace.strip():
@@ -45,20 +45,17 @@ async def local_plugin_request(
         controller = await resolve_controller_cwd(
             target, caller_session_id=provenance.get("controller_session_id"),
         )
-    roots = list(dict.fromkeys([
-        *([Path(controller)] if controller else []), *control_plane_anchors(),
-    ]))
-    # Related documents may live beside an external machines_yaml; their settings
-    # declare the marketplaces those entries name, but they never activate plugins.
-    plan_roots = list(dict.fromkeys([*roots, *related_document_roots(roots)]))
-
     def plan_request() -> dict[str, Any]:
+        anchors = (
+            list(dict.fromkeys([Path(controller), *control_plane_anchors()])) if controller else None
+        )
+        plan_roots = related_planning_roots(anchors)
         for root in plan_roots:
             for relative in SETTINGS_RELS:
-                _settings_document(root.joinpath(*relative))
+                _settings_document(Path(root).joinpath(*relative))
         specs = [
             ref.selection()
-            for ref in related_plugins_for_repo(target.project, anchors=roots)
+            for ref in related_plugins_for_repo(target.project, anchors=anchors)
             if not is_harness_plugin(ref.source)
         ]
         plan = build_plan(
@@ -305,7 +302,7 @@ async def venue_plugin_plan(
 ) -> dict[str, Any]:
     """Select current-controller plugins independently of the receiver transport."""
     from .related_plugins import (
-        control_plane_anchors, is_harness_plugin, related_document_roots, related_plugins_for_repo,
+        control_plane_anchors, is_harness_plugin, related_planning_roots, related_plugins_for_repo,
     )
     from .session_host.container_transport import _run_provider
     from .transport import _reresolve_stale_interpreter
@@ -320,16 +317,17 @@ async def venue_plugin_plan(
         controller_cwd = await resolve_controller_cwd(
             caller, **({"caller_session_id": session_id} if session_id is not None else {}),
         )
-    roots = list(dict.fromkeys(
-        [*([Path(controller_cwd)] if controller_cwd is not None else []), *control_plane_anchors()]
-    ))
-    plan_roots = list(dict.fromkeys([*roots, *related_document_roots(roots)]))
+    anchors = (
+        list(dict.fromkeys([Path(controller_cwd), *control_plane_anchors()]))
+        if controller_cwd is not None else None
+    )
+    plan_roots = related_planning_roots(anchors)
     specs = [selection_spec(value) for value in target.get("related_plugins", [])]
     selected_related = {
         spec["source"]: spec for spec in specs if not is_harness_plugin(spec["source"])
     }
     if target.get("repo"):
-        for ref in related_plugins_for_repo(target["repo"], anchors=roots):
+        for ref in related_plugins_for_repo(target["repo"], anchors=anchors):
             spec = ref.selection()
             if not is_harness_plugin(spec["source"]):
                 selected_related.setdefault(spec["source"], spec)

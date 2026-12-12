@@ -179,28 +179,26 @@ def control_plane_anchors() -> list[Path]:
     ))
 
 
-def related_document_roots(project_roots: list[Path]) -> list[Path]:
-    """``related.yaml`` directories beside the ``machines_yaml`` of topologies at ``project_roots``.
+def _topology_document_roots_by_anchor() -> dict[str, list[Path]]:
+    """Each topology anchor's key -> directories beside its ``machines_yaml`` with ``related.yaml``.
 
     An adopted topology records the adopting repo as ``source_repo`` while its
     ``machines_yaml`` lives in a bound external repo whose related entries still
-    apply. These are documents only, never plugin-activation scopes.
+    apply. Every anchor has an entry, possibly empty. Fail-safe -> ``{}``.
     """
-    if not project_roots:
-        return []
     from .local_cache_refresh import _checkout_root
 
-    root_keys = {_path_key(root) for root in project_roots}
     try:
         topologies = getattr(load_config(), "topologies", {}) or {}
     except Exception:
         topologies = {}
 
-    found: list[Path] = []
+    documents: dict[str, list[Path]] = {}
     for name, profile in topologies.items():
         anchor = _topology_anchor(name, profile)
-        if anchor is None or _path_key(anchor) not in root_keys:
+        if anchor is None:
             continue
+        found = documents.setdefault(_path_key(anchor), [])
         machines_yaml = getattr(profile, "machines_yaml", None)
         if not (isinstance(machines_yaml, str) and machines_yaml.strip()):
             continue
@@ -213,7 +211,51 @@ def related_document_roots(project_roots: list[Path]) -> list[Path]:
                 )
         except OSError:
             pass
-    return list(_unique(found))
+    return documents
+
+
+def _has_related(path: Path) -> bool:
+    try:
+        return (Path(path) / _RELATED_REL).is_file()
+    except OSError:
+        return False
+
+
+def related_planning_roots(anchors: Iterable[Path] | None = None) -> list[Path]:
+    """Roots whose ``related.yaml`` and marketplace declarations a related lookup consults.
+
+    When ``anchors`` is supplied, the leading caller root (and any non-configured
+    root) stays ahead of its topology's external ``machines_yaml`` directories;
+    configured topology roots (all roots when ``anchors is None``, or trailing
+    configured anchors) place ``related.yaml`` roots (external ``machines_yaml``
+    directories and anchors shipping their own) ahead of document-less anchors.
+    De-duplicated, order-preserving.
+    """
+    if anchors is None:
+        explicit: list[Path] = []
+        implicit = list(_unique(control_plane_anchors()))
+    else:
+        roots = list(_unique(anchors))
+        if not roots:
+            return []
+        configured_keys = {_path_key(root) for root in control_plane_anchors()}
+        explicit = [
+            root for index, root in enumerate(roots)
+            if index == 0 or _path_key(root) not in configured_keys
+        ]
+        explicit_keys = {_path_key(root) for root in explicit}
+        implicit = [root for root in roots if _path_key(root) not in explicit_keys]
+    if not explicit and not implicit:
+        return []
+    documents = _topology_document_roots_by_anchor()
+    doc_roots: list[Path] = []
+    for root in explicit:
+        doc_roots.extend(documents.get(_path_key(root), ()))
+    for root in implicit:
+        doc_roots.extend(documents.get(_path_key(root), ()))
+        if _has_related(root):
+            doc_roots.append(root)
+    return list(_unique((*explicit, *doc_roots, *implicit)))
 
 
 def _entry_repos(entry: dict[str, Any]) -> list[str]:
@@ -333,13 +375,13 @@ def related_plugins_for_repo(
     target = repo.strip().lower()
     project = _registered_project(repo.strip()) if match_registered_remote else None
     targets = {target, *([project.lower()] if project else [])}
-    roots = list(_unique(anchors if anchors is not None else control_plane_anchors()))
-    doc_roots = list(_unique((*roots, *related_document_roots(roots))))
-    # With no project directory at all, user-scope active plugins still count.
-    # External ``machines_yaml`` directories are documents only, never scopes.
+    roots = list(_unique(control_plane_anchors() if anchors is None else anchors))
+    doc_roots = related_planning_roots(anchors)
+    # With no project root at all, user-scope active plugins still count;
+    # external ``machines_yaml`` directories are documents only, never scopes.
     scopes: list[Path | None] = [*roots] if roots else [None]
-    # Configured documents first; each scope's plugins are scanned once, lazily.
-    documents = (_load_yaml(root / _RELATED_REL) for root in itertools.chain(
+    # Root documents first; each scope's plugins are scanned once, lazily.
+    documents = (_load_yaml(Path(root) / _RELATED_REL) for root in itertools.chain(
         doc_roots, _unique(plugin for scope in scopes for plugin in _plugin_roots(scope)),
     ))
     for data in documents:

@@ -466,3 +466,337 @@ def test_adopted_external_machines_yaml_contributes_related_doc_without_second_s
     assert "sample@local" in payloads  # the external repo's marketplace reached preparation
     assert "ok@target-local" in payloads
     assert "absent@target-local" not in payloads  # skipped by the external allow_missing entry
+
+
+def _declare_marketplaces(root: Path, marketplaces: dict[str, tuple[str, ...]]) -> None:
+    """Declare ``./.<name>`` directory marketplaces at ``root`` holding the given plugins."""
+    for name, plugins in marketplaces.items():
+        folder = root / f".{name}"
+        for plugin in plugins:
+            (folder / plugin).mkdir(parents=True)
+            (folder / plugin / "plugin.json").write_text(
+                json.dumps({"name": plugin, "version": "1.0.0"}), encoding="utf-8",
+            )
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "marketplace.json").write_text(json.dumps({
+            "name": name, "owner": {"name": "Synthetic Publisher"},
+            "plugins": [{"name": plugin, "source": plugin} for plugin in plugins],
+        }), encoding="utf-8")
+    settings = root / ".github" / "copilot" / "settings.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps({"extraKnownMarketplaces": {
+        name: {"source": {"source": "directory", "path": f"./.{name}"}} for name in marketplaces
+    }}), encoding="utf-8")
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_adopted_topology_external_document_owns_its_marketplaces_unless_caller_is_explicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit: bool,
+) -> None:
+    from agent_bridge.config import adopt_topology
+
+    # Both repos declare shared-local; only the external knowledge repo has ext-plug.
+    harness = checkout(tmp_path / "harness")
+    _declare_marketplaces(harness, {"shared-local": ()})
+    knowledge = tmp_path / "knowledge"
+    _declare_marketplaces(knowledge, {"shared-local": ("ext-plug",)})
+    _write_related(knowledge, "related:\n  sample-project:\n    plugins: [ext-plug@shared-local]\n")
+    (knowledge / "machines.yaml").write_text("machines: {}\n", encoding="utf-8")
+    adopt_topology("harness", str(harness), machines_yaml=str(knowledge / "machines.yaml"))
+    scopes = _count_scans(monkeypatch)
+    controller = str(harness) if explicit else None
+    monkeypatch.setattr(venue_plugins, "resolve_controller_cwd", AsyncMock(return_value=controller))
+    root = checkout(tmp_path / "allocated")
+    plan = venue_plugins.venue_plugin_plan(
+        {"name": "synthetic", "repo": "sample-project"}, controller_cwd=controller,
+    )
+    context: dict[str, Any] = {}
+    prepare = venue_plugins.prepare_local_plugins(
+        target_for(root, harness if explicit else None), str(root), dict(os.environ),
+        prepared_context=context,
+    )
+
+    if explicit:  # the explicit caller still claims shared-local first
+        with pytest.raises(ValueError):
+            asyncio.run(plan)
+        with pytest.raises(ValueError):
+            asyncio.run(prepare)
+    else:
+        [item] = [item for item in asyncio.run(plan)["plugins"] if item["source"] == "ext-plug@shared-local"]
+        assert item.get("archive") and "resolve_on_target" not in item
+        asyncio.run(prepare)
+        assert "ext-plug@shared-local" in context["logical_payloads"]
+    assert rp.related_plugins_for_repo("other-project") == []
+    assert scopes and {str(Path(scope).resolve()) for scope in scopes if scope is not None} == {
+        str(harness.resolve()),
+    }
+    assert None not in scopes  # the external knowledge repo is never an activation scope
+
+
+def _adopt_external_topology(tmp_path: Path) -> tuple[Path, Path]:
+    """Adopt ``harness`` with an external ``knowledge`` machines.yaml; both declare shared-local.
+
+    Only ``knowledge`` holds ext-plug, and only it declares know-local (know-plug).
+    """
+    from agent_bridge.config import adopt_topology
+
+    harness = checkout(tmp_path / "harness")
+    _declare_marketplaces(harness, {"shared-local": ()})
+    knowledge = checkout(tmp_path / "knowledge")
+    _declare_marketplaces(knowledge, {"shared-local": ("ext-plug",), "know-local": ("know-plug",)})
+    _write_related(knowledge, (
+        "related:\n  sample-project:\n    plugins: [ext-plug@shared-local, know-plug@know-local]\n"
+    ))
+    # A nested machines.yaml: its checkout root, not its directory, ships related.yaml.
+    machines = knowledge / "config" / "machines.yaml"
+    machines.parent.mkdir()
+    machines.write_text("machines: {}\n", encoding="utf-8")
+    adopt_topology("harness", str(harness), machines_yaml=str(machines))
+    return harness, knowledge
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_adopted_external_topology_orders_plugin_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit: bool,
+) -> None:
+    import shutil
+    import subprocess
+    from types import SimpleNamespace
+
+    from agent_bridge.cli_mode_provider import _cmd_create_cli
+    from plugin_resolve.reflection import build_plan
+
+    harness, knowledge = _adopt_external_topology(tmp_path)
+    # The caller runs inside the harness checkout, or outside any checkout.
+    monkeypatch.chdir(harness if explicit else tmp_path)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/bin/{name}")
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
+        calls.append(argv)
+        return SimpleNamespace(returncode=0, stdout="sample-project")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(SystemExit) as result:
+        _cmd_create_cli("codespace:example", None, None)
+    assert result.value.code == 0
+    argv = calls[1]
+    assert argv[argv.index("--stage-plugin") + 1] == "ext-plug@shared-local"
+    roots = [Path(argv[index + 1]) for index, arg in enumerate(argv) if arg == "--plugin-root"]
+    order = [harness, knowledge] if explicit else [knowledge, harness]
+    assert [root.resolve() for root in roots] == [root.resolve() for root in order]
+
+    def planned(source: str) -> dict[str, Any]:
+        [item] = build_plan([{"source": source, "enable": True}], roots)["plugins"]
+        assert isinstance(item, dict)
+        return item
+
+    know = planned("know-plug@know-local")
+    assert know.get("archive") and "resolve_on_target" not in know
+    if not explicit:  # the external document owns the shared marketplace it declares
+        ext = planned("ext-plug@shared-local")
+        assert ext.get("archive") and "resolve_on_target" not in ext
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_adopted_external_topology_related_plugin_dir_args(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit: bool,
+) -> None:
+    from agent_bridge import repo_own_plugins
+
+    harness, knowledge = _adopt_external_topology(tmp_path)
+    monkeypatch.setattr(repo_own_plugins, "_INSTALLED", tmp_path / "installed")
+
+    args = repo_own_plugins.related_plugin_dir_args(
+        "sample-project", repo_roots=[harness] if explicit else None,
+    )
+
+    # harness claims shared-local first when explicit; know-local resolves either way.
+    expected = [knowledge / ".know-local" / "know-plug"]
+    if not explicit:
+        expected.insert(0, knowledge / ".shared-local" / "ext-plug")
+    assert args[0::2] == ["--plugin-dir"] * len(expected)
+    assert [Path(arg).resolve() for arg in args[1::2]] == [path.resolve() for path in expected]
+
+
+def test_shared_knowledge_topology_preserves_project_activation_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Topology A adopts B's machines.yaml; B is also a standalone topology.
+    repo_a, repo_b = tmp_path / "repo-a", tmp_path / "repo-b"
+    repo_a.mkdir()
+    _write_related(repo_b, "related:\n  other-project:\n    plugins: [other@local]\n")
+    (repo_b / "machines.yaml").write_text("machines: {}\n", encoding="utf-8")
+    profiles = {
+        name: type("_Prof", (), {"source_repo": str(repo), "machines_yaml": str(repo_b / "machines.yaml")})()
+        for name, repo in (("a", repo_a), ("b", repo_b))
+    }
+    config = type("_Cfg", (), {"topologies": profiles})()
+    monkeypatch.setattr(rp, "load_config", lambda: config)
+    monkeypatch.setattr(rp, "_registry_anchor", lambda name: None)
+    # Each project activates its own contributor declaring target-proj.
+    contributors: dict[Path | None, list[Path]] = {}
+    for repo, plugin in ((repo_a, "a-plug"), (repo_b, "b-plug")):
+        contributor = tmp_path / f"contrib-{plugin}"
+        _write_related(contributor, f"related:\n  target-proj:\n    plugins: [{plugin}@local]\n")
+        contributors[repo] = [contributor]
+    visited: list[Path | None] = []
+
+    def plugin_roots(scope: Path | None) -> list[Path]:
+        visited.append(scope)
+        return contributors.get(scope, [])
+
+    monkeypatch.setattr(rp, "_plugin_roots", plugin_roots)
+
+    assert rp.control_plane_anchors() == [repo_a, repo_b]
+    assert rp.related_planning_roots() == [repo_b, repo_a]
+    assert rp.related_plugins_for_repo("target-proj") == [PluginRef("a-plug@local")]
+    assert visited == [repo_a]  # project activation order, not document order
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_documentless_preceding_topology_does_not_shadow_later_external_marketplace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit: bool,
+) -> None:
+    from agent_bridge import repo_own_plugins
+
+    # Topology A ships no related.yaml but declares shared-local without ext-plug;
+    # topology B adopts an external knowledge repo that declares and holds it.
+    repo_a, repo_b, knowledge = tmp_path / "repo-a", tmp_path / "repo-b", tmp_path / "knowledge"
+    _declare_marketplaces(repo_a, {"shared-local": ()})
+    repo_b.mkdir()
+    _declare_marketplaces(knowledge, {"shared-local": ("ext-plug",)})
+    _write_related(knowledge, "related:\n  sample-project:\n    plugins: [ext-plug@shared-local]\n")
+    for machines in (repo_a / "machines.yaml", knowledge / "machines.yaml"):
+        machines.write_text("machines: {}\n", encoding="utf-8")
+    profiles = {
+        name: type("_Prof", (), {"source_repo": str(repo), "machines_yaml": str(machines)})()
+        for name, repo, machines in (
+            ("a", repo_a, repo_a / "machines.yaml"), ("b", repo_b, knowledge / "machines.yaml"),
+        )
+    }
+    config = type("_Cfg", (), {"topologies": profiles})()
+    monkeypatch.setattr(rp, "load_config", lambda: config)
+    monkeypatch.setattr(rp, "_registry_anchor", lambda name: None)
+    monkeypatch.setattr(venue_plugins, "resolve_controller_cwd", AsyncMock(return_value=None))
+    monkeypatch.setattr(repo_own_plugins, "_INSTALLED", tmp_path / "installed")
+
+    assert rp.control_plane_anchors() == [repo_a, repo_b]
+    assert rp.related_planning_roots() == [knowledge, repo_a, repo_b]
+    plan = venue_plugins.venue_plugin_plan(
+        {"name": "synthetic", "repo": "sample-project"},
+        controller_cwd=str(repo_a) if explicit else None,
+    )
+    if explicit:  # the explicit caller still claims shared-local first
+        with pytest.raises(ValueError):
+            asyncio.run(plan)
+        assert repo_own_plugins.related_plugin_dir_args("sample-project", repo_roots=[repo_a]) == []
+    else:
+        [item] = [item for item in asyncio.run(plan)["plugins"] if item["source"] == "ext-plug@shared-local"]
+        assert item.get("archive") and "resolve_on_target" not in item
+        args = repo_own_plugins.related_plugin_dir_args("sample-project")
+        assert args[0] == "--plugin-dir"
+        assert [Path(arg).resolve() for arg in args[1:]] == [
+            (knowledge / ".shared-local" / "ext-plug").resolve(),
+        ]
+
+
+def test_unrelated_explicit_caller_keeps_selection_and_marketplace_order_aligned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+    import subprocess
+    from types import SimpleNamespace
+
+    from agent_bridge.cli_mode_provider import _cmd_create_cli
+    from agent_bridge.config import adopt_topology
+    from plugin_resolve.reflection import build_plan
+
+    # The caller declares nothing; harness and its external knowledge repo each declare
+    # sample-project and a shared-local marketplace holding only their own plugin.
+    caller = checkout(tmp_path / "caller")
+    harness, knowledge = checkout(tmp_path / "harness"), checkout(tmp_path / "knowledge")
+    for repo, plugin in ((harness, "harness-plug"), (knowledge, "ext-plug")):
+        _declare_marketplaces(repo, {"shared-local": (plugin,)})
+        _write_related(repo, f"related:\n  sample-project:\n    plugins: [{plugin}@shared-local]\n")
+    machines = knowledge / "config" / "machines.yaml"
+    machines.parent.mkdir()
+    machines.write_text("machines: {}\n", encoding="utf-8")
+    adopt_topology("harness", str(harness), machines_yaml=str(machines))
+
+    def resolved(paths: list[Path]) -> list[Path]:
+        return [Path(path).resolve() for path in paths]
+
+    order = resolved([caller, knowledge, harness])
+    assert resolved(rp.related_planning_roots([caller, harness])) == order
+    expected = [PluginRef("ext-plug@shared-local")]
+    assert rp.related_plugins_for_repo("sample-project", anchors=[caller, harness]) == expected
+    plan = asyncio.run(venue_plugins.venue_plugin_plan(
+        {"name": "synthetic", "repo": "sample-project"}, controller_cwd=str(caller),
+    ))
+    [item] = plan["plugins"]
+    assert item["source"] == "ext-plug@shared-local" and item.get("archive")
+
+    monkeypatch.chdir(caller)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/bin/{name}")
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
+        calls.append(argv)
+        return SimpleNamespace(returncode=0, stdout="sample-project")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(SystemExit) as result:
+        _cmd_create_cli("codespace:example", None, None)
+    assert result.value.code == 0
+    argv = calls[1]
+    assert argv[argv.index("--stage-plugin") + 1] == "ext-plug@shared-local"
+    roots = [Path(argv[index + 1]) for index, arg in enumerate(argv) if arg == "--plugin-root"]
+    assert resolved(roots) == order
+    [archived] = build_plan([{"source": "ext-plug@shared-local", "enable": True}], roots)["plugins"]
+    assert archived.get("archive") and "resolve_on_target" not in archived
+
+
+def test_cli_reloads_planning_roots_after_target_repo_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+    import subprocess
+    from types import SimpleNamespace
+
+    from agent_bridge.cli_mode_provider import _cmd_create_cli
+    from agent_bridge.config import adopt_topology
+    from plugin_resolve.reflection import build_plan
+
+    harness = checkout(tmp_path / "harness")
+    knowledge: dict[str, Path] = {}
+    for version in ("v1", "v2"):
+        repo = knowledge[version] = tmp_path / f"knowledge-{version}"
+        _declare_marketplaces(repo, {f"{version}-local": (f"{version}-plug",)})
+        _write_related(repo, f"related:\n  sample-project:\n    plugins: [{version}-plug@{version}-local]\n")
+        (repo / "machines.yaml").write_text("machines: {}\n", encoding="utf-8")
+    adopt_topology("harness", str(harness), machines_yaml=str(knowledge["v1"] / "machines.yaml"))
+
+    real_run, real_which = subprocess.run, shutil.which
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(shutil, "which", lambda name: real_which(name) if name == "git" else f"/bin/{name}")
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> Any:
+        if argv[0] != "/bin/agent-ssh":  # Git calls made while re-adopting
+            return real_run(argv, **kwargs)
+        calls.append(argv)
+        if "namespace-target-repo" in argv:  # the topology is re-adopted during the probe
+            adopt_topology("harness", str(harness), machines_yaml=str(knowledge["v2"] / "machines.yaml"))
+        return SimpleNamespace(returncode=0, stdout="sample-project")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(SystemExit) as result:
+        _cmd_create_cli("ssh:example", None, None)
+    assert result.value.code == 0
+    argv = calls[-1]
+    assert argv[argv.index("--stage-plugin") + 1] == "v2-plug@v2-local"
+    roots = [Path(argv[index + 1]) for index, arg in enumerate(argv) if arg == "--plugin-root"]
+    assert [root.resolve() for root in roots] == [knowledge["v2"].resolve(), harness.resolve()]
+    [item] = build_plan([{"source": "v2-plug@v2-local", "enable": True}], roots)["plugins"]
+    assert item.get("archive") and "resolve_on_target" not in item
