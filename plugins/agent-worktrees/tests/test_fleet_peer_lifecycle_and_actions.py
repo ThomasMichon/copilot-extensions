@@ -1,0 +1,304 @@
+"""Strictly typed tests for resident FleetPeerController lifecycle and warm remote action forwarding."""
+
+from __future__ import annotations
+
+import subprocess
+import threading
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from machine_transport import MachineEntry, SSHEnvironment
+
+from agent_worktrees.fleet_mirror import FleetMirrorError
+from agent_worktrees.fleet_mirror_transport import APPLY_ACTION, READ_ACTION, FleetMirrorRuntime
+from agent_worktrees.fleet_peer_lifecycle import parse_peer_spec_payload
+from agent_worktrees.fleet_peer_transport import PeerSpec
+from agent_worktrees.fleet_remote_action import (
+    RemoteActionRequest,
+    build_remote_action_command,
+    build_remote_action_parts,
+    build_ssh_action_argv,
+    execute_remote_action,
+)
+from agent_worktrees.worktrees_feed import publication_frames
+
+
+def _sample_row(wid: str, *, machine: str) -> dict[str, Any]:
+    return {
+        "id": wid,
+        "branch": f"worktree/{wid}",
+        "path": f"/srv/worktrees/demo/{wid}",
+        "repo": "demo",
+        "machine": machine,
+        "platform": "linux",
+        "machine_identity_version": 1,
+        "environment": "linux",
+        "execution_machine": machine,
+        "status": "active",
+        "title": f"Worktree {wid}",
+        "codename": wid,
+        "follow_up": False,
+        "summary": "idle",
+    }
+
+
+class _FakeStreamAdapter:
+    """In-memory peer stream emitting one canonical snapshot transaction and holding open until stopped."""
+
+    def __init__(self, rows_by_origin: dict[str, list[dict[str, Any]]]) -> None:
+        self._rows_by_origin = rows_by_origin
+        self.opened: list[str] = []
+        self.closed: list[str] = []
+
+    def open_stream(
+        self,
+        peer: PeerSpec,
+        *,
+        after_generation: str | None,
+        after_revision: int | None,
+        stop_event: threading.Event,
+    ) -> Iterator[dict[str, Any]]:
+        del after_generation, after_revision
+        self.opened.append(peer.origin_env_id)
+        rows = self._rows_by_origin.get(peer.origin_env_id, [])
+        try:
+            yield from publication_frames(
+                {
+                    "worktrees": rows,
+                    "projection": {
+                        "generation": "gen-1",
+                        "revision": 1,
+                        "observed_at": 100.0,
+                        "quality": "current",
+                    },
+                },
+            )
+            while not stop_event.is_set():
+                stop_event.wait(timeout=0.05)
+        finally:
+            self.closed.append(peer.origin_env_id)
+
+
+def _wait_until(predicate: Any, *, timeout_s: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_parse_peer_spec_payload_validation() -> None:
+    spec = parse_peer_spec_payload({
+        "origin_env_id": "node-b:linux",
+        "project": "demo",
+        "ssh_alias": "node-b",
+        "platform": "linux",
+        "shell": "bash",
+    })
+    assert spec.origin_env_id == "node-b:linux"
+    assert spec.ssh_alias == "node-b"
+
+    with pytest.raises(FleetMirrorError, match="unexpected fields"):
+        parse_peer_spec_payload({
+            "origin_env_id": "node-b:linux",
+            "project": "demo",
+            "ssh_alias": "node-b",
+            "extra": True,
+        })
+    with pytest.raises(FleetMirrorError, match="invalid peer platform"):
+        parse_peer_spec_payload({
+            "origin_env_id": "node-b:linux",
+            "project": "demo",
+            "ssh_alias": "node-b",
+            "platform": "plan9",
+        })
+
+
+def test_fleet_mirror_runtime_peer_lifecycle_and_shutdown(tmp_path: Path) -> None:
+    adapter = _FakeStreamAdapter({
+        "node-b:linux": [_sample_row("wt-b1", machine="node-b")],
+        "node-c:linux": [_sample_row("wt-c1", machine="node-c")],
+    })
+    runtime = FleetMirrorRuntime(tmp_path / "fleet-mirror.sqlite3", peer_adapter=adapter)
+    assert runtime.activate(generation="host-gen-1") is True
+
+    # Opt-in: activating without peers spawns zero subscribers.
+    initial = runtime.handle(APPLY_ACTION, {"contract_version": 1, "op": "peers_status"})
+    assert initial["ok"] is True
+    assert initial["active"] is True
+    assert initial["peer_count"] == 0
+    assert adapter.opened == []
+
+    # Reconciling two peers via control-plane op starts both and populates the mirror.
+    rec = runtime.handle(
+        APPLY_ACTION,
+        {
+            "contract_version": 1,
+            "op": "reconcile_peers",
+            "peers": [
+                {"origin_env_id": "node-b:linux", "project": "demo", "ssh_alias": "node-b"},
+                {"origin_env_id": "node-c:linux", "project": "demo", "ssh_alias": "node-c"},
+            ],
+        },
+    )
+    assert rec["ok"] is True
+    assert rec["peer_count"] == 2
+
+    assert _wait_until(
+        lambda: len(runtime.handle(READ_ACTION, {"contract_version": 1, "project": "demo"})["worktrees"]) == 2
+    )
+
+    # Removing node-c with prune_removed=True stops its worker and removes its mirrored rows.
+    pruned = runtime.handle(
+        APPLY_ACTION,
+        {
+            "contract_version": 1,
+            "op": "reconcile_peers",
+            "prune_removed": True,
+            "peers": [
+                {"origin_env_id": "node-b:linux", "project": "demo", "ssh_alias": "node-b"},
+            ],
+        },
+    )
+    assert pruned["ok"] is True
+    assert pruned["peer_count"] == 1
+    assert "node-c:linux" in adapter.closed
+    remaining = runtime.handle(READ_ACTION, {"contract_version": 1, "project": "demo"})
+    assert [entry["wt"]["id"] for entry in remaining["worktrees"]] == ["wt-b1"]
+
+    # Closing runtime tears down all remaining subscribers cleanly.
+    runtime.close("shutdown")
+    assert "node-b:linux" in adapter.closed
+    assert runtime.peer_controller.status()["active"] is False
+
+
+def test_reconcile_from_machines_excludes_local_and_starts_remote(tmp_path: Path) -> None:
+    adapter = _FakeStreamAdapter({"node-b:linux": []})
+    runtime = FleetMirrorRuntime(tmp_path / "fleet-mirror.sqlite3", peer_adapter=adapter)
+    assert runtime.activate(generation="host-gen-2") is True
+    machines = {
+        "node-a": MachineEntry(
+            key="node-a",
+            display_name="Node A",
+            copilot=True,
+            ssh_ready=True,
+            ssh_environments=[SSHEnvironment(name="windows", alias="node-a", shell="pwsh")],
+        ),
+        "node-b": MachineEntry(
+            key="node-b",
+            display_name="Node B",
+            copilot=True,
+            ssh_ready=True,
+            ssh_environments=[SSHEnvironment(name="linux", alias="node-b", shell="bash")],
+        ),
+    }
+    try:
+        summary = runtime.peer_controller.reconcile_from_machines(
+            machines,
+            local_machine="node-a",
+            local_env="windows",
+            project="demo",
+        )
+        assert summary["peer_count"] == 1
+        assert _wait_until(lambda: "node-b:linux" in adapter.opened)
+    finally:
+        runtime.close("test-done")
+
+
+def test_remote_action_validation_and_command_building() -> None:
+    linux_peer = PeerSpec(
+        origin_env_id="node-b:linux",
+        project="demo",
+        ssh_alias="node-b",
+        platform="linux",
+        shell="bash",
+    )
+    win_peer = PeerSpec(
+        origin_env_id="node-w:windows",
+        project="demo",
+        ssh_alias="node-w",
+        platform="windows",
+        shell="pwsh",
+    )
+
+    embody_req = RemoteActionRequest(peer=linux_peer, action="embody", worktree_id="wt-1", fresh=True)
+    assert build_remote_action_parts(embody_req) == [
+        "agent-worktrees", "--project", "demo", "embody", "--worktree-id", "wt-1", "--json", "--fresh",
+    ]
+
+    resume_req = RemoteActionRequest(peer=linux_peer, action="resume", worktree_id="wt-1")
+    assert build_remote_action_parts(resume_req) == [
+        "agent-worktrees", "--project", "demo", "embody", "--worktree-id", "wt-1", "--resume-head", "--json",
+    ]
+
+    stop_req = RemoteActionRequest(peer=linux_peer, action="stop", worktree_id="wt-1", grace_seconds=15)
+    assert build_remote_action_parts(stop_req) == [
+        "agent-worktrees", "--project", "demo", "stop", "--worktree-id", "wt-1", "--json", "--grace", "15",
+    ]
+
+    policy_req = RemoteActionRequest(
+        peer=win_peer, action="set-startup-policy", worktree_id="wt-2", startup_policy="auto-embody"
+    )
+    win_cmd = build_remote_action_command(policy_req)
+    assert "--startup-policy auto-embody" in win_cmd
+
+    argv = build_ssh_action_argv(
+        resume_req,
+        control_path="/tmp/aw-ssh-%C",
+        control_persist="5m",
+        connect_timeout_s=8,
+    )
+    assert "ControlMaster=auto" in argv
+    assert "ControlPersist=5m" in argv
+    assert "ControlPath=/tmp/aw-ssh-%C" in argv
+    assert "BatchMode=yes" in argv
+    assert "--" in argv
+
+    # Invalid action, option-like worktree_id, or mismatched params are rejected.
+    with pytest.raises(FleetMirrorError, match="unsupported remote action"):
+        RemoteActionRequest(peer=linux_peer, action="rm-rf", worktree_id="wt-1")  # type: ignore[arg-type]
+    with pytest.raises(FleetMirrorError, match="invalid worktree_id"):
+        RemoteActionRequest(peer=linux_peer, action="stop", worktree_id="-oProxyCommand=evil")
+    with pytest.raises(FleetMirrorError, match="set-startup-policy requires"):
+        RemoteActionRequest(peer=linux_peer, action="set-startup-policy", worktree_id="wt-1", startup_policy="always")
+    with pytest.raises(FleetMirrorError, match="invalid ssh control_path"):
+        build_ssh_action_argv(resume_req, control_path="-oBad=1")
+
+
+def test_execute_remote_action_success_failure_and_timeout() -> None:
+    peer = PeerSpec(origin_env_id="node-b:linux", project="demo", ssh_alias="node-b")
+    req = RemoteActionRequest(peer=peer, action="resume", worktree_id="wt-1")
+
+    seen_argv: list[list[str]] = []
+
+    def _ok_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+        seen_argv.append(argv)
+        return 0, '{"ok": true, "worktree_id": "wt-1"}\n', ""
+
+    res = execute_remote_action(req, control_path="/tmp/ssh-mux-%C", runner=_ok_runner)
+    assert res.ok is True
+    assert res.exit_code == 0
+    assert res.payload == {"ok": True, "worktree_id": "wt-1"}
+    assert "ControlMaster=auto" in seen_argv[0]
+
+    # Non-zero exit or ok=false JSON reports structured failure.
+    fail = execute_remote_action(
+        req,
+        runner=lambda _argv, _t: (1, '{"ok": false, "error": "session already live"}', ""),
+    )
+    assert fail.ok is False
+    assert fail.detail == "session already live"
+
+    # Timeout translates to exit_code 124 without raising.
+    def _timeout_runner(argv: list[str], timeout: float) -> tuple[int, str, str]:
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    timed_out = execute_remote_action(req, timeout_s=5.0, runner=_timeout_runner)
+    assert timed_out.ok is False
+    assert timed_out.exit_code == 124
+    assert "timed out" in timed_out.detail

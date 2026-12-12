@@ -17,6 +17,8 @@ from .fleet_mirror import (
     validate_project,
     validate_stage_id,
 )
+from .fleet_peer_lifecycle import FleetPeerController, parse_peer_spec_payload
+from .fleet_peer_transport import FleetTransportAdapter
 from .handoff_prompt_receipt_control import unique_object
 
 if TYPE_CHECKING:
@@ -45,6 +47,8 @@ _APPLY_OPS = frozenset({
     "feed_transaction",
     "connection_state",
     "remove_peer",
+    "reconcile_peers",
+    "peers_status",
 })
 
 
@@ -136,6 +140,7 @@ class FleetMirrorRuntime:
         db_path: Path | str,
         *,
         read_elected: Callable[[], bool] | None = None,
+        peer_adapter: FleetTransportAdapter | None = None,
     ) -> None:
         self._condition = threading.Condition()
         self._subscribers: dict[object, dict[str, Any]] = {}
@@ -143,6 +148,7 @@ class FleetMirrorRuntime:
         self._init_error: str | None = None
         self._read_elected = read_elected
         self.store = FleetMirrorStore(db_path, on_change=self._on_store_change)
+        self.peer_controller = FleetPeerController(self.store, adapter=peer_adapter)
 
     def _on_store_change(self, _seq: int) -> None:
         with self._condition:
@@ -170,6 +176,7 @@ class FleetMirrorRuntime:
             self._closed = None
             self._init_error = None
             self._condition.notify_all()
+        self.peer_controller.activate()
         return True
 
     def close(self, reason: str) -> None:
@@ -178,6 +185,7 @@ class FleetMirrorRuntime:
             for subscriber in self._subscribers.values():
                 subscriber["closed"] = reason
             self._condition.notify_all()
+        self.peer_controller.stop()
 
     def active_count(self) -> int:
         with self._condition:
@@ -233,6 +241,28 @@ class FleetMirrorRuntime:
         op = payload.get("op")
         if not isinstance(op, str) or op not in _APPLY_OPS:
             raise FleetMirrorError(f"invalid fleet-mirror op: {op!r}")
+
+        if op == "peers_status":
+            return {
+                "ok": True,
+                "contract_version": CONTRACT_VERSION,
+                **self.peer_controller.status(),
+            }
+
+        if op == "reconcile_peers":
+            raw_peers = payload.get("peers")
+            if not isinstance(raw_peers, list):
+                raise FleetMirrorError("reconcile_peers op requires a list of peers")
+            raw_prune = payload.get("prune_removed", False)
+            if type(raw_prune) is not bool:
+                raise FleetMirrorError("prune_removed must be a boolean")
+            specs = [parse_peer_spec_payload(item) for item in raw_peers]
+            summary = self.peer_controller.reconcile_peers(specs, prune_removed=raw_prune)
+            return {
+                "ok": True,
+                "contract_version": CONTRACT_VERSION,
+                **summary,
+            }
 
         if op == "snapshot_begin":
             stage_id = validate_stage_id(_require_str(payload, "stage_id"))

@@ -1,0 +1,163 @@
+"""Resident peer-subscription lifecycle controller for ``FleetMirrorRuntime``."""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Iterable, Mapping
+from typing import Any
+
+from machine_transport import MachineEntry
+
+from .fleet_mirror import (
+    MAX_PEERS,
+    FleetMirrorError,
+    FleetMirrorStore,
+)
+from .fleet_peer_manager import (
+    DEFAULT_CUTOVER_DELAY_S,
+    DEFAULT_INITIAL_BACKOFF_S,
+    DEFAULT_MAX_BACKOFF_S,
+    PeerSubscriptionManager,
+)
+from .fleet_peer_transport import (
+    FleetTransportAdapter,
+    PeerSpec,
+    SshFollowTransportAdapter,
+    peers_from_machines,
+)
+
+_PEER_SPEC_FIELDS = frozenset({
+    "origin_env_id",
+    "project",
+    "ssh_alias",
+    "platform",
+    "shell",
+    "remote_command",
+    "forward_port",
+})
+
+
+def parse_peer_spec_payload(raw: object) -> PeerSpec:
+    """Strictly parse a JSON object into a validated :class:`PeerSpec`."""
+    if not isinstance(raw, dict):
+        raise FleetMirrorError("peer entry must be a JSON object")
+    if set(raw) - _PEER_SPEC_FIELDS:
+        raise FleetMirrorError("peer entry contains unexpected fields")
+    origin_env_id = raw.get("origin_env_id")
+    project = raw.get("project")
+    ssh_alias = raw.get("ssh_alias")
+    if not isinstance(origin_env_id, str) or not isinstance(project, str) or not isinstance(ssh_alias, str):
+        raise FleetMirrorError("peer entry requires string origin_env_id, project, and ssh_alias")
+    platform = raw.get("platform", "linux")
+    if not isinstance(platform, str) or platform not in {"linux", "windows", "wsl", "darwin"}:
+        raise FleetMirrorError("invalid peer platform")
+    shell = raw.get("shell", "")
+    if not isinstance(shell, str):
+        raise FleetMirrorError("invalid peer shell")
+    raw_cmd = raw.get("remote_command", [])
+    if not isinstance(raw_cmd, list) or not all(isinstance(part, str) and part for part in raw_cmd):
+        raise FleetMirrorError("peer remote_command must be a list of non-empty strings")
+    forward_port = raw.get("forward_port")
+    if forward_port is not None and type(forward_port) is not int:
+        raise FleetMirrorError("peer forward_port must be an integer or null")
+    return PeerSpec(
+        origin_env_id=origin_env_id,
+        project=project,
+        ssh_alias=ssh_alias,
+        platform=platform,
+        shell=shell,
+        remote_command=tuple(raw_cmd),
+        forward_port=forward_port,
+    )
+
+
+class FleetPeerController:
+    """Opt-in lifecycle wrapper binding ``PeerSubscriptionManager`` to ``FleetMirrorRuntime``.
+
+    Remains completely idle (spawns zero threads and zero SSH children) until
+    peers are explicitly reconciled via :meth:`reconcile_peers` or
+    :meth:`reconcile_from_machines`.
+    """
+
+    def __init__(
+        self,
+        store: FleetMirrorStore,
+        *,
+        adapter: FleetTransportAdapter | None = None,
+        initial_backoff_s: float = DEFAULT_INITIAL_BACKOFF_S,
+        max_backoff_s: float = DEFAULT_MAX_BACKOFF_S,
+        cutover_delay_s: float = DEFAULT_CUTOVER_DELAY_S,
+        join_timeout_s: float = 3.0,
+    ) -> None:
+        self._store = store
+        self._adapter: FleetTransportAdapter = (
+            adapter if adapter is not None else SshFollowTransportAdapter()
+        )
+        self._manager = PeerSubscriptionManager(
+            store,
+            self._adapter,
+            initial_backoff_s=initial_backoff_s,
+            max_backoff_s=max_backoff_s,
+            cutover_delay_s=cutover_delay_s,
+            join_timeout_s=join_timeout_s,
+        )
+        self._lock = threading.RLock()
+        self._active = False
+        self._desired: list[PeerSpec] = []
+
+    def activate(self) -> None:
+        """Mark the resident mirror active and start any pre-registered peer subscriptions."""
+        with self._lock:
+            self._active = True
+            self._manager.start(list(self._desired))
+
+    def reconcile_peers(
+        self,
+        peers: Iterable[PeerSpec],
+        *,
+        prune_removed: bool = False,
+    ) -> dict[str, Any]:
+        """Reconcile the supervised peer set; starts workers immediately when active."""
+        peer_list = list(peers)
+        if len(peer_list) > MAX_PEERS:
+            raise FleetMirrorError("peer subscription count exceeds MAX_PEERS", code="capacity-exceeded")
+        with self._lock:
+            self._manager.reconcile_peers(peer_list, prune_removed=prune_removed)
+            self._desired = peer_list
+            return self.status()
+
+    def reconcile_from_machines(
+        self,
+        machines: Mapping[str, MachineEntry],
+        *,
+        local_machine: str,
+        local_env: str,
+        project: str,
+        require_ready: bool = True,
+        prune_removed: bool = False,
+    ) -> dict[str, Any]:
+        """Derive remote peers from ``load_machines_yaml`` output and reconcile subscriptions."""
+        specs = peers_from_machines(
+            machines,
+            local_machine=local_machine,
+            local_env=local_env,
+            project=project,
+            require_ready=require_ready,
+        )
+        return self.reconcile_peers(specs, prune_removed=prune_removed)
+
+    def status(self) -> dict[str, Any]:
+        """Return a JSON-safe snapshot of current peer subscription state."""
+        with self._lock:
+            peers = self._manager.status()
+            return {
+                "active": self._active,
+                "peer_count": len(peers),
+                "peers": peers,
+            }
+
+    def stop(self, *, timeout: float = 5.0) -> None:
+        """Stop all active peer subscribers cleanly on monitor shutdown or demotion."""
+        with self._lock:
+            self._active = False
+            self._manager.stop(timeout=timeout)
