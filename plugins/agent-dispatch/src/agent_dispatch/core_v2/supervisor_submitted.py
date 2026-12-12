@@ -455,7 +455,7 @@ class _SupervisorSubmittedMixin:
     ) -> None:
         """Apply bounded idle-confirm nudges to non-exempt unfinished workers before reclaiming."""
         sup = cast("SupervisorV2", self)
-        if task.hold_reason is not None or sup._is_paused():
+        if task.hold_reason is not None or sup._is_paused() or not sup._can_admit_task(task):
             return
         if not callable(getattr(sup._bridge, "submit_prompt", None)):
             return

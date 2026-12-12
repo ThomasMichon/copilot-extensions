@@ -4158,3 +4158,125 @@ def test_round27_v2_rejects_ci_repair_and_pool_assigned_tasks(tmp_path: Path) ->
     s.close()
 
 
+def test_round28_label_hold_blocks_idle_nudges_and_reject_before_reconcile_preserves_workspace(
+    tmp_path: Path,
+) -> None:
+    """Round 27 Findings [1]-[2]: label hold blocks idle nudges/reclaim; reject-before-reconcile preserves workspace."""
+    repo = "forge.example/org/app"
+
+    # --- Finding [1]: Label-scoped admission hold blocks idle nudges and prevents reclamation ---
+    db1 = tmp_path / "r28-label-hold-nudge.db"
+    s1 = TaskStoreV2(db1)
+    b1 = _FakeBridge()
+    w1 = _FakeWorkspaces()
+    label_held = [False]
+    sup1 = SupervisorV2(
+        store=s1, bridge=b1, workspaces=w1, supervisor_id="lane:r28-nudge",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+        auto_suspend_on_idle=False,
+        task_admission_check=lambda _t: not label_held[0],
+    )
+    t1 = s1.create_task(repo=repo, prompt="finish", labels=["pr-review"], now=10.0).task
+    assert sup1.run_cycle(now=12.0).dispatched == [t1.id]
+    att1 = s1.active_attachment(t1.id)
+    assert att1 is not None
+    b1.sessions[att1.bridge_session_id] = "idle"
+    label_held[0] = True
+    # Across 4+ cooldown intervals while label is held, zero nudges sent and task is NEVER reclaimed!
+    for ts in (200.0, 400.0, 600.0, 800.0, 1000.0):
+        rep = sup1.run_cycle(now=ts)
+        assert rep.delivered_steers == []
+        assert rep.timed_out_rounds == []
+    assert b1.message_calls == []
+    rec1 = s1.get_task(t1.id)
+    assert rec1 is not None and rec1.status.value == "started"
+    # Once the label hold lifts, normal idle nudges resume cleanly.
+    label_held[0] = False
+    assert sup1.run_cycle(now=1200.0).delivered_steers == [t1.id]
+    s1.close()
+
+    # --- Finding [2a]: Reject-before-reconcile on UNPARKED submitted session dead-letters & preserves workspace ---
+    db2 = tmp_path / "r28-rej-before-reconcile-unparked.db"
+    q2 = TaskQueue(db2)
+    s2 = TaskStoreV2(db2)
+    b2 = _FakeBridge()
+    w2 = _FakeWorkspaces()
+    sup2 = SupervisorV2(
+        store=s2, bridge=b2, workspaces=w2, supervisor_id="lane:r28-unparked",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+    )
+    t2 = q2.create(
+        "Unparked Reject Before Reconcile", repo=repo, prompt="orig goal", labels=["pr-review"],
+        require_verification=True, evaluator_ref="eval-1", now=10.0,
+    )
+    assert isinstance(t2, Task)
+    assert sup2.run_cycle(now=12.0).dispatched == [t2.id]
+    att2 = s2.active_attachment(t2.id)
+    assert att2 is not None and att2.worktree_id is not None
+    sub2 = q2.complete(t2.id, "lane:r28-unparked", result={"ok": True}, now=14.0)
+    # Bridge loses the session BEFORE supervisor probes; evaluator rejects FIRST!
+    b2.sessions.pop(att2.bridge_session_id)
+    rej2 = q2.reject_submission(
+        t2.id,
+        reason="Missing proof",
+        expected_generation=sub2.generation,
+        expected_owner_session_id=sub2.owner_session_id,
+        expected_completed_by="lane:r28-unparked",
+        expected_updated_at=sub2.updated_at,
+        now=16.0,
+    )
+    assert rej2.task.status == "started"
+    # Supervisor now runs loss reconciliation -> MUST dead-letter WITHOUT releasing workspace or requeuing!
+    sup2.run_cycle(now=20.0)
+    sup2.run_cycle(now=25.0)
+    rec2 = s2.get_task(t2.id)
+    assert rec2 is not None and rec2.status.value == "dead_letter"
+    assert att2.worktree_id not in w2.released
+    assert s2.list_workspace_cleanups(repo=repo) == []
+    assert len(b2.ensure_calls) == 1
+    s2.close()
+
+    # --- Finding [2b]: Reject-before-reconcile on PARKED submitted session dead-letters & preserves workspace ---
+    db3 = tmp_path / "r28-rej-before-reconcile-parked.db"
+    q3 = TaskQueue(db3)
+    s3 = TaskStoreV2(db3)
+    b3 = _FakeBridge()
+    w3 = _FakeWorkspaces()
+    sup3 = SupervisorV2(
+        store=s3, bridge=b3, workspaces=w3, supervisor_id="lane:r28-parked",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+    )
+    t3 = q3.create(
+        "Parked Reject Before Reconcile", repo=repo, prompt="orig goal", labels=["pr-review"],
+        require_verification=True, evaluator_ref="eval-1", now=10.0,
+    )
+    assert isinstance(t3, Task)
+    assert sup3.run_cycle(now=12.0).dispatched == [t3.id]
+    att3 = s3.active_attachment(t3.id)
+    assert att3 is not None and att3.worktree_id is not None
+    sub3 = q3.complete(t3.id, "lane:r28-parked", result={"ok": True}, now=14.0)
+    b3.sessions[att3.bridge_session_id] = "idle"
+    assert sup3.run_cycle(now=16.0).parked_sessions == [t3.id]
+    # Bridge loses the parked session BEFORE supervisor's next probe; evaluator rejects FIRST!
+    b3.sessions.pop(att3.bridge_session_id)
+    rej3 = q3.reject_submission(
+        t3.id,
+        reason="Missing proof",
+        expected_generation=sub3.generation,
+        expected_owner_session_id=sub3.owner_session_id,
+        expected_completed_by="lane:r28-parked",
+        expected_updated_at=sub3.updated_at,
+        now=18.0,
+    )
+    assert rej3.task.status == "started"
+    # Supervisor runs _admit_parked_rejected_submissions -> MUST dead-letter & preserve workspace!
+    sup3.run_cycle(now=20.0)
+    sup3.run_cycle(now=25.0)
+    rec3 = s3.get_task(t3.id)
+    assert rec3 is not None and rec3.status.value == "dead_letter"
+    assert att3.worktree_id not in w3.released
+    assert s3.list_workspace_cleanups(repo=repo) == []
+    assert len(b3.ensure_calls) == 1
+    s3.close()
+
+

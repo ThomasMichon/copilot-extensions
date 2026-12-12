@@ -177,6 +177,39 @@ def normalized_machine_pin(raw: object) -> str | None:
     return stripped or None
 
 
+def has_retained_rejection_for_session(
+    conn: sqlite3.Connection,
+    task_id: str,
+    bridge_session_id: str,
+) -> bool:
+    """Return ``True`` when ``task_id`` has an evaluator rejection bound to ``bridge_session_id``."""
+    if not bridge_session_id or not has_table(conn, "task_steer"):
+        return False
+    rows = conn.execute(
+        "SELECT fields FROM task_steer "
+        "WHERE task_id = ? AND sender = 'evaluator' "
+        "ORDER BY id DESC",
+        (task_id,),
+    ).fetchall()
+    for row in rows:
+        raw = row["fields"]
+        if not isinstance(raw, str) or "verification_rejection" not in raw:
+            continue
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        rej = parsed.get("verification_rejection")
+        if not isinstance(rej, dict):
+            continue
+        sub = rej.get("submission")
+        if isinstance(sub, dict) and str(sub.get("owner_session_id") or "") == bridge_session_id:
+            return True
+    return False
+
+
 def row_machine_matches(raw_target_machine: object, machine: str | None) -> bool:
     """Apply canonical case-insensitive ``machine_matches`` semantics to a task row."""
     return machine_matches(normalized_machine_pin(raw_target_machine), machine)

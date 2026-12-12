@@ -6,7 +6,11 @@ from collections.abc import Sequence
 import time
 from typing import TYPE_CHECKING, cast
 
-from .admission import no_active_legacy_reservation_sql, row_machine_matches
+from .admission import (
+    has_retained_rejection_for_session,
+    no_active_legacy_reservation_sql,
+    row_machine_matches,
+)
 from .models import HELD_STATUSES, TaskRecordV2, TaskStatusV2, build_label_filter_sql
 
 if TYPE_CHECKING:
@@ -47,7 +51,15 @@ class _StoreReclaimMixin:
                 ):
                     store._conn.execute("COMMIT")
                     return False
-                if active["worktree_id"] is not None:
+                preserved_rejection = has_retained_rejection_for_session(
+                    store._conn, task_id, expected_bridge_session_id
+                )
+                retained_wt = (
+                    str(active["worktree_id"])
+                    if active["worktree_id"] is not None
+                    else task.pending_worktree_id
+                )
+                if active["worktree_id"] is not None and not preserved_rejection:
                     store._conn.execute(
                         "INSERT OR IGNORE INTO v2_workspace_cleanups "
                         "(worktree_id, task_id, repo, target, created_at) "
@@ -59,16 +71,48 @@ class _StoreReclaimMixin:
                     "WHERE id = ? AND detached_at IS NULL",
                     (ts, detach_reason, expected_attachment_id),
                 )
-                store._conn.execute(
-                    "UPDATE tasks SET parked_at = COALESCE(parked_at, ?), "
-                    "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "
-                    "pending_closeout_delivery_inbox_ids = NULL, updated_at = ? "
-                    "WHERE id = ? AND status = 'suspended'",
-                    (ts, ts, task_id),
-                )
-                store._sync_legacy_task_fields_locked(
-                    task_id, owner_session_id=None, lease_expires_at=None
-                )
+                if preserved_rejection:
+                    store._conn.execute(
+                        "UPDATE tasks SET status = 'dead_letter', owner = NULL, lease_until = NULL, "
+                        "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
+                        "parked_at = NULL, pickup_confirmed_at = NULL, not_before = 0.0, "
+                        "pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                        "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
+                        "pending_launch_copilot_args = NULL, "
+                        "pending_delivery_key = NULL, pending_delivery_prompt = NULL, "
+                        "pending_delivery_inbox_ids = NULL, "
+                        "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "
+                        "pending_closeout_delivery_inbox_ids = NULL, "
+                        "execution_key = NULL, updated_at = ? WHERE id = ?",
+                        (ts, task_id),
+                    )
+                    store._sync_legacy_task_fields_locked(
+                        task_id, owner_session_id=None, lease_expires_at=None
+                    )
+                    audit_note = (
+                        f"{detach_reason}:rejected_submission_session_lost:retained_worktree={retained_wt}"
+                        if retained_wt
+                        else f"{detach_reason}:rejected_submission_session_lost"
+                    )
+                    store._audit(
+                        task_id,
+                        ts=ts,
+                        from_status=TaskStatusV2.SUSPENDED.value,
+                        to_status=TaskStatusV2.DEAD_LETTER.value,
+                        worker=None,
+                        note=audit_note,
+                    )
+                else:
+                    store._conn.execute(
+                        "UPDATE tasks SET parked_at = COALESCE(parked_at, ?), "
+                        "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "
+                        "pending_closeout_delivery_inbox_ids = NULL, updated_at = ? "
+                        "WHERE id = ? AND status = 'suspended'",
+                        (ts, ts, task_id),
+                    )
+                    store._sync_legacy_task_fields_locked(
+                        task_id, owner_session_id=None, lease_expires_at=None
+                    )
                 store._conn.execute("COMMIT")
                 return True
             except BaseException:
@@ -104,14 +148,22 @@ class _StoreReclaimMixin:
                     store._conn.execute("COMMIT")
                     return False
                 active = store._conn.execute(
-                    "SELECT id, worktree_id FROM task_attachments "
+                    "SELECT id, bridge_session_id, worktree_id FROM task_attachments "
                     "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
                     (task_id,),
                 ).fetchone()
                 if active is None or int(active["id"]) != expected_attachment_id:
                     store._conn.execute("COMMIT")
                     return False
-                if active["worktree_id"] is not None:
+                preserved_rejection = has_retained_rejection_for_session(
+                    store._conn, task_id, str(active["bridge_session_id"] or "")
+                )
+                retained_wt = (
+                    str(active["worktree_id"])
+                    if active["worktree_id"] is not None
+                    else task.pending_worktree_id
+                )
+                if active["worktree_id"] is not None and not preserved_rejection:
                     store._conn.execute(
                         "INSERT OR IGNORE INTO v2_workspace_cleanups "
                         "(worktree_id, task_id, repo, target, created_at) "
@@ -123,11 +175,16 @@ class _StoreReclaimMixin:
                     "WHERE id = ? AND detached_at IS NULL",
                     (ts, detach_reason, expected_attachment_id),
                 )
+                next_status = (
+                    TaskStatusV2.DEAD_LETTER if preserved_rejection else TaskStatusV2.QUEUED
+                )
+                eff_not_before = 0.0 if preserved_rejection else not_before
                 store._conn.execute(
-                    "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
+                    "UPDATE tasks SET status = ?, owner = NULL, lease_until = NULL, "
                     "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
                     "parked_at = NULL, not_before = ?, "
-                    "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
+                    "prompt = CASE WHEN ? THEN prompt ELSE COALESCE(recovery_prompt, prompt) END, "
+                    "recovery_prompt = NULL, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
                     "pending_launch_copilot_args = NULL, "
@@ -136,18 +193,33 @@ class _StoreReclaimMixin:
                     "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "
                     "pending_closeout_delivery_inbox_ids = NULL, "
                     "execution_key = NULL, updated_at = ? WHERE id = ?",
-                    (not_before, ts, task_id),
+                    (
+                        next_status.value,
+                        eff_not_before,
+                        1 if preserved_rejection else 0,
+                        ts,
+                        task_id,
+                    ),
                 )
                 store._sync_legacy_task_fields_locked(
                     task_id, owner_session_id=None, lease_expires_at=None
+                )
+                audit_note = (
+                    (
+                        f"{detach_reason}:rejected_submission_session_lost:retained_worktree={retained_wt}"
+                        if retained_wt
+                        else f"{detach_reason}:rejected_submission_session_lost"
+                    )
+                    if preserved_rejection
+                    else detach_reason
                 )
                 store._audit(
                     task_id,
                     ts=ts,
                     from_status=TaskStatusV2.CLAIMED.value,
-                    to_status=TaskStatusV2.QUEUED.value,
+                    to_status=next_status.value,
                     worker=worker,
-                    note=detach_reason,
+                    note=audit_note,
                 )
                 store._conn.execute("COMMIT")
                 return True
@@ -223,7 +295,15 @@ class _StoreReclaimMixin:
                             ts,
                         ),
                     )
-                if active["worktree_id"] is not None:
+                preserved_rejection = has_retained_rejection_for_session(
+                    store._conn, task_id, expected_bridge_session_id
+                )
+                retained_wt = (
+                    str(active["worktree_id"])
+                    if active["worktree_id"] is not None
+                    else task.pending_worktree_id
+                )
+                if active["worktree_id"] is not None and not preserved_rejection:
                     store._conn.execute(
                         "INSERT OR IGNORE INTO v2_workspace_cleanups "
                         "(worktree_id, task_id, repo, target, created_at) "
@@ -242,14 +322,17 @@ class _StoreReclaimMixin:
                     and task.failure_count >= max_attempts
                     else (task.failure_count + 1)
                 )
-                exhausted = max_attempts is not None and next_failures >= max_attempts
+                exhausted = preserved_rejection or (
+                    max_attempts is not None and next_failures >= max_attempts
+                )
                 next_status = TaskStatusV2.DEAD_LETTER if exhausted else TaskStatusV2.QUEUED
                 not_before = 0.0 if exhausted else (ts + max(0.0, float(retry_after)))
                 store._conn.execute(
                     "UPDATE tasks SET status = ?, owner = NULL, lease_until = NULL, "
                     "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
                     "parked_at = NULL, pickup_confirmed_at = NULL, not_before = ?, failure_count = ?, "
-                    "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
+                    "prompt = CASE WHEN ? THEN prompt ELSE COALESCE(recovery_prompt, prompt) END, "
+                    "recovery_prompt = NULL, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
                     "pending_launch_copilot_args = NULL, "
@@ -258,18 +341,33 @@ class _StoreReclaimMixin:
                     "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "
                     "pending_closeout_delivery_inbox_ids = NULL, "
                     "execution_key = NULL, updated_at = ? WHERE id = ?",
-                    (next_status.value, not_before, next_failures, ts, task_id),
+                    (
+                        next_status.value,
+                        not_before,
+                        next_failures,
+                        1 if preserved_rejection else 0,
+                        ts,
+                        task_id,
+                    ),
                 )
                 store._sync_legacy_task_fields_locked(
                     task_id, owner_session_id=None, lease_expires_at=None
                 )
+                if preserved_rejection:
+                    audit_note = (
+                        f"{reason}:rejected_submission_preserved:retained_worktree={retained_wt}"
+                        if retained_wt
+                        else f"{reason}:rejected_submission_preserved"
+                    )
+                else:
+                    audit_note = f"{reason}:max_attempts" if exhausted else reason
                 store._audit(
                     task_id,
                     ts=ts,
                     from_status=task.status.value,
                     to_status=next_status.value,
                     worker=expected_owner or supervisor_id,
-                    note=f"{reason}:max_attempts" if exhausted else reason,
+                    note=audit_note,
                 )
                 store._conn.execute("COMMIT")
                 return True

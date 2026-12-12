@@ -7,7 +7,12 @@ import time
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, cast
 
-from .admission import has_table, no_active_legacy_reservation_sql, row_machine_matches
+from .admission import (
+    has_retained_rejection_for_session,
+    has_table,
+    no_active_legacy_reservation_sql,
+    row_machine_matches,
+)
 from .models import (
     HELD_STATUSES,
     AttachmentV2,
@@ -753,7 +758,15 @@ class _StoreAttachmentsMixin:
                     store._conn.execute("COMMIT")
                     return False
 
-                if active["worktree_id"] is not None:
+                preserved_rejection = has_retained_rejection_for_session(
+                    store._conn, task_id, expected_bridge_session_id
+                )
+                retained_wt = (
+                    str(active["worktree_id"])
+                    if active["worktree_id"] is not None
+                    else task.pending_worktree_id
+                )
+                if active["worktree_id"] is not None and not preserved_rejection:
                     store._conn.execute(
                         "INSERT OR IGNORE INTO v2_workspace_cleanups "
                         "(worktree_id, task_id, repo, target, created_at) "
@@ -765,11 +778,15 @@ class _StoreAttachmentsMixin:
                     "WHERE id = ? AND detached_at IS NULL",
                     (ts, detach_reason, expected_attachment_id),
                 )
+                next_status = (
+                    TaskStatusV2.DEAD_LETTER if preserved_rejection else TaskStatusV2.QUEUED
+                )
                 store._conn.execute(
-                    "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
+                    "UPDATE tasks SET status = ?, owner = NULL, lease_until = NULL, "
                     "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
                     "parked_at = NULL, pickup_confirmed_at = NULL, not_before = 0.0, "
-                    "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
+                    "prompt = CASE WHEN ? THEN prompt ELSE COALESCE(recovery_prompt, prompt) END, "
+                    "recovery_prompt = NULL, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
                     "pending_launch_copilot_args = NULL, "
@@ -778,18 +795,27 @@ class _StoreAttachmentsMixin:
                     "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "
                     "pending_closeout_delivery_inbox_ids = NULL, "
                     "execution_key = NULL, updated_at = ? WHERE id = ?",
-                    (ts, task_id),
+                    (next_status.value, 1 if preserved_rejection else 0, ts, task_id),
                 )
                 store._sync_legacy_task_fields_locked(
                     task_id, owner_session_id=None, lease_expires_at=None
+                )
+                audit_note = (
+                    (
+                        f"{note}:rejected_submission_session_lost:retained_worktree={retained_wt}"
+                        if retained_wt
+                        else f"{note}:rejected_submission_session_lost"
+                    )
+                    if preserved_rejection
+                    else note
                 )
                 store._audit(
                     task_id,
                     ts=ts,
                     from_status=task.status.value,
-                    to_status=TaskStatusV2.QUEUED.value,
+                    to_status=next_status.value,
                     worker=expected_owner or supervisor_id,
-                    note=note,
+                    note=audit_note,
                 )
                 store._conn.execute("COMMIT")
                 return True
