@@ -1297,3 +1297,118 @@ def test_unlaunched_claim_skips_session_cleanup_and_guards_relabeling_target_dir
     assert bridge.park_calls == []
     assert store.get_task(t_unlaunched.id).status is TaskStatusV2.STARTED  # type: ignore[union-attr]
     store.close()
+
+
+def test_pickup_timeout_enforced_during_probe_outage_and_pre_effect_protocol_rejection_releases_slot(
+    tmp_path: Path,
+) -> None:
+    """Covers Round 6 Findings [1] and [2]."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+
+    # Finding [1]: starting session followed by persistent probe outage still hits pickup_timeout_seconds!
+    class _StartingThenOutageBridge(_HardeningFakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_probe = False
+
+        def ensure_session(
+            self,
+            *,
+            dedup_key: str,
+            target: str | None,
+            worktree_id: str | None,
+            prompt: str,
+            task_id: str,
+        ) -> BridgeSessionRef:
+            ref = super().ensure_session(
+                dedup_key=dedup_key,
+                target=target,
+                worktree_id=worktree_id,
+                prompt=prompt,
+                task_id=task_id,
+            )
+            self.sessions[ref.session_id] = "starting"
+            return ref
+
+        def get_session_status(self, bridge_session_id: str) -> BridgeSessionStatus | None:
+            if self.fail_probe:
+                raise BridgeAdapterError("probe 503")
+            return super().get_session_status(bridge_session_id)
+
+    bridge = _StartingThenOutageBridge()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        pickup_timeout_seconds=60.0,
+    )
+    t1 = store.create_task(repo="org/repo", dedup_key="pr:1", prompt="p1", now=1000.0).task
+    sup.run_cycle(now=1000.0)
+    # Probe sees "starting" at 1020 -> pickup_confirmed_at remains None.
+    sup.run_cycle(now=1020.0)
+    assert store.get_task(t1.id).pickup_confirmed_at is None  # type: ignore[union-attr]
+    # Persistent probe outage begins -> at t=1065 (> 60s), pickup_timeout fires BEFORE probe!
+    bridge.fail_probe = True
+    r_to = sup.run_cycle(now=1065.0)
+    assert r_to.timed_out_rounds == [t1.id]
+    assert store.active_attachment(t1.id) is None
+
+    # Finding [2]: with max_attempts=1, worktree-backed launch rejected by Bridge protocol check
+    # before any POST does NOT create a blocking session-cleanup obligation -> pool unblocks on upgrade!
+    protocol_version = 30
+
+    def opener_proto(req: urllib.request.Request, _timeout: float) -> _FakeHttpResponse:
+        if req.full_url.endswith("/health"):
+            return _FakeHttpResponse(
+                200,
+                json.dumps({"protocol_version": protocol_version, "min_protocol_version": 1}).encode(),
+            )
+        if req.get_method() == "POST" and req.full_url.endswith("/workspace-creations"):
+            return _FakeHttpResponse(201, json.dumps({"session_id": "v2-upgraded-1"}).encode())
+        if req.get_method() == "GET" and req.full_url.endswith("/api/v1/sessions"):
+            return _FakeHttpResponse(200, json.dumps({"sessions": []}).encode())
+        raise AssertionError(f"unexpected {req.get_method()} {req.full_url}")
+
+    http_bridge = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:45865",
+        token="tok",
+        discovery_ttl_s=0.0,
+        http_opener=opener_proto,
+    )
+
+    class _SimpleWs:
+        def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
+            _ = (repo, task_id, dedup_key)
+            return "wt-proto-1"
+
+        def release_workspace(self, worktree_id: str, *, task_id: str) -> bool:
+            _ = (worktree_id, task_id)
+            return True
+
+        def release_workspace_by_dedup_key(self, dedup_key: str, *, task_id: str) -> bool:
+            _ = (dedup_key, task_id)
+            return True
+
+    sup_proto = SupervisorV2(
+        store=store,
+        bridge=http_bridge,
+        workspaces=_SimpleWs(),
+        supervisor_id="sup-proto",
+        repo="org/repo-proto",
+        target="reviewer",
+        max_concurrent=1,
+        max_attempts=1,
+    )
+    t_proto = store.create_task(repo="org/repo-proto", dedup_key="pr:p1", prompt="p1", now=2000.0).task
+    r_old = sup_proto.run_cycle(now=2000.0)
+    assert any("protocol 34" in e for e in r_old.errors)
+    # No blocking session cleanup was created and slot is NOT permanently wedged!
+    assert store.list_session_cleanups(repo="org/repo-proto") == []
+    assert store.count_active_slots(owner="sup-proto", repo="org/repo-proto") == 0
+
+    # Once Bridge is upgraded to protocol 34, the single-slot pool immediately dispatches!
+    protocol_version = 34
+    r_up = sup_proto.run_cycle(now=2100.0)
+    assert r_up.dispatched == [t_proto.id]
+    store.close()

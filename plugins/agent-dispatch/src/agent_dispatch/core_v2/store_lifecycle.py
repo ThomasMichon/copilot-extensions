@@ -146,7 +146,7 @@ class _StoreLifecycleMixin:
                     store._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
                         "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
-                        "parked_at = NULL, not_before = ?, "
+                        "parked_at = NULL, pickup_confirmed_at = NULL, not_before = ?, "
                         "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                         "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                         "pending_launch_attempted = 0, pending_delivery_key = NULL, "
@@ -246,7 +246,8 @@ class _StoreLifecycleMixin:
                 store._conn.execute(
                     "UPDATE tasks SET status = 'suspended', owner = NULL, lease_until = NULL, "
                     "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
-                    "suspended_at = ?, parked_at = NULL, suspend_reason = ?, not_before = 0.0, "
+                    "suspended_at = ?, parked_at = NULL, pickup_confirmed_at = NULL, "
+                    "suspend_reason = ?, not_before = 0.0, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_delivery_key = NULL, "
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
@@ -512,7 +513,8 @@ class _StoreLifecycleMixin:
                 store._conn.execute(
                     "UPDATE tasks SET status = ?, result = ?, lease_until = NULL, "
                     "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
-                    "suspended_at = NULL, parked_at = NULL, suspend_reason = NULL, "
+                    "suspended_at = NULL, parked_at = NULL, pickup_confirmed_at = NULL, "
+                    "suspend_reason = NULL, "
                     "recovery_prompt = NULL, not_before = 0.0, pending_dedup_key = NULL, "
                     "pending_worktree_id = ?, pending_launch_attempted = 0, "
                     "pending_delivery_key = NULL, pending_delivery_prompt = NULL, "
@@ -682,6 +684,24 @@ class _StoreLifecycleMixin:
                 if store._conn.in_transaction:
                     store._conn.execute("ROLLBACK")
                 raise
+
+    def mark_pickup_confirmed(
+        self,
+        task_id: str,
+        *,
+        expected_attempt: int,
+        now: float | None = None,
+    ) -> bool:
+        """Record that a started session left ``starting``/``created`` and picked up the round."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            cur = store._conn.execute(
+                "UPDATE tasks SET pickup_confirmed_at = COALESCE(pickup_confirmed_at, ?) "
+                "WHERE id = ? AND status = 'started' AND attempt = ? AND pickup_confirmed_at IS NULL",
+                (ts, task_id, expected_attempt),
+            )
+            return cur.rowcount > 0
 
     def mark_suspended_parked(
         self,

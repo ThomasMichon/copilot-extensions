@@ -80,7 +80,7 @@ _TASK_SELECT_COLS = (
     "not_before, pending_dedup_key, pending_worktree_id, pending_launch_attempted, execution_key, "
     "title, labels, source, exclusive_key, evaluator_ref, suspended_at, round_started_at, "
     "suspend_reason, claimed_at, pending_delivery_key, pending_delivery_prompt, "
-    "pending_delivery_inbox_ids, parked_at, recovery_prompt, resume_started_at"
+    "pending_delivery_inbox_ids, parked_at, recovery_prompt, resume_started_at, pickup_confirmed_at"
 )
 
 
@@ -211,6 +211,9 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
             ),
             resume_started_at=(
                 float(row["resume_started_at"]) if row["resume_started_at"] is not None else None
+            ),
+            pickup_confirmed_at=(
+                float(row["pickup_confirmed_at"]) if row["pickup_confirmed_at"] is not None else None
             ),
         )
 
@@ -688,7 +691,7 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                     self._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, "
                         "lease_until = NULL, claimed_at = NULL, round_started_at = NULL, "
-                        "updated_at = ? WHERE id = ?",
+                        "pickup_confirmed_at = NULL, updated_at = ? WHERE id = ?",
                         (ts, tid),
                     )
                     self._audit(
@@ -734,7 +737,7 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                     )
                 self._conn.execute(
                     "UPDATE tasks SET status = 'started', claimed_at = NULL, "
-                    "round_started_at = ?, updated_at = ? WHERE id = ?",
+                    "round_started_at = ?, pickup_confirmed_at = NULL, updated_at = ? WHERE id = ?",
                     (ts, ts, task_id),
                 )
                 self._audit(

@@ -441,6 +441,7 @@ class _StoreAttachmentsMixin:
                     store._conn.execute(
                         "UPDATE tasks SET status = 'started', claimed_at = NULL, "
                         "round_started_at = ?, resume_started_at = NULL, parked_at = NULL, "
+                        "pickup_confirmed_at = NULL, "
                         "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                         "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                         "pending_launch_attempted = 0, updated_at = ? WHERE id = ?",
@@ -837,7 +838,7 @@ class _StoreAttachmentsMixin:
                 store._conn.execute(
                     "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
                     "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
-                    "parked_at = NULL, not_before = 0.0, "
+                    "parked_at = NULL, pickup_confirmed_at = NULL, not_before = 0.0, "
                     "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_delivery_key = NULL, "

@@ -114,6 +114,7 @@ class TaskRecordV2:
     parked_at: float | None = None
     recovery_prompt: str | None = None
     resume_started_at: float | None = None
+    pickup_confirmed_at: float | None = None
 
 
 @dataclass(frozen=True)

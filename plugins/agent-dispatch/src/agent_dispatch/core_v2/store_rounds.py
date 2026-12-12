@@ -315,6 +315,7 @@ class _StoreRoundsMixin:
                 store._conn.execute(
                     "UPDATE tasks SET status = 'started', claimed_at = NULL, "
                     "round_started_at = ?, resume_started_at = NULL, parked_at = NULL, "
+                    "pickup_confirmed_at = NULL, "
                     "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_delivery_key = NULL, "
@@ -959,7 +960,7 @@ class _StoreRoundsMixin:
                 store._conn.execute(
                     "UPDATE tasks SET status = ?, owner = NULL, lease_until = NULL, "
                     "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
-                    "parked_at = NULL, not_before = ?, "
+                    "parked_at = NULL, pickup_confirmed_at = NULL, not_before = ?, "
                     "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_delivery_key = NULL, "

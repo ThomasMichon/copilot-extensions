@@ -45,6 +45,7 @@ _REQUIRED_TASK_COLUMNS: tuple[tuple[str, str], ...] = (
     ("parked_at", "REAL"),
     ("recovery_prompt", "TEXT"),
     ("resume_started_at", "REAL"),
+    ("pickup_confirmed_at", "REAL"),
 )
 
 
@@ -111,7 +112,8 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 pending_delivery_inbox_ids TEXT,
                 parked_at REAL,
                 recovery_prompt TEXT,
-                resume_started_at REAL
+                resume_started_at REAL,
+                pickup_confirmed_at REAL
             )
             """
         )

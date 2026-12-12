@@ -430,6 +430,28 @@ class HttpKeyedBridgeClient:
                     "refusing directory-only keyed creation"
                 )
 
+    def require_workspace_creation_support(
+        self,
+        *,
+        require_directory_creation: bool = False,
+        remote_target: bool = False,
+        replay_only: bool = False,
+        target: str | None = None,
+        worktree_id: str | None = None,
+        task_id: str = "",
+    ) -> None:
+        """Fail before launch admission if Bridge lacks required keyed workspace-creation support."""
+        if not target and worktree_id:
+            raise ValueError(
+                f"Cannot bind worktree_id={worktree_id!r} without a target agent "
+                f"(task={task_id}): anonymous agent-bridge sessions ignore worktree_id"
+            )
+        self._require_workspace_creation_protocol(
+            require_directory_creation=require_directory_creation,
+            remote_target=remote_target,
+            replay_only=replay_only,
+        )
+
     def require_directory_creation_support(
         self,
         *,

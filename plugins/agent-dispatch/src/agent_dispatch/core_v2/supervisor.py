@@ -366,13 +366,23 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         )
                     continue
 
-                # Enforce durable review deadline BEFORE probing Bridge so a
-                # persistent status-probe failure can never extend a hung round indefinitely.
-                if (
-                    self._review_timeout_seconds is not None
-                    and task.round_started_at is not None
-                    and (ts - task.round_started_at) >= self._review_timeout_seconds
-                ):
+                # Enforce durable review AND unconfirmed pickup deadlines BEFORE probing
+                # Bridge so persistent probe outages can never leave a round stuck indefinitely.
+                pre_probe_timeout: str | None = None
+                if task.round_started_at is not None:
+                    round_elapsed = ts - task.round_started_at
+                    if (
+                        self._pickup_timeout_seconds is not None
+                        and task.pickup_confirmed_at is None
+                        and round_elapsed >= self._pickup_timeout_seconds
+                    ):
+                        pre_probe_timeout = "pickup_timeout"
+                    elif (
+                        self._review_timeout_seconds is not None
+                        and round_elapsed >= self._review_timeout_seconds
+                    ):
+                        pre_probe_timeout = "review_timeout"
+                if pre_probe_timeout is not None:
                     reclaimed = self._store.reclaim_timed_out_round(
                         task.id,
                         supervisor_id=self._supervisor_id,
@@ -380,7 +390,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         expected_bridge_session_id=att.bridge_session_id,
                         expected_attempt=task.attempt,
                         expected_owner=task.owner,
-                        reason="review_timeout",
+                        reason=pre_probe_timeout,
                         max_attempts=self._max_attempts,
                         now=ts,
                     )
@@ -411,6 +421,13 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         report.requeued_lost_sessions.append(task.id)
                 else:
                     bridge_state = status.state.lower()
+                    if (
+                        bridge_state not in _STARTING_SESSION_STATES
+                        and task.pickup_confirmed_at is None
+                    ):
+                        self._store.mark_pickup_confirmed(
+                            task.id, expected_attempt=task.attempt, now=ts
+                        )
                     timeout_reason: str | None = None
                     if task.round_started_at is not None:
                         round_elapsed = ts - task.round_started_at
@@ -718,10 +735,22 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     if isinstance(raw_dir, str) and raw_dir.strip():
                         target_dir_override = raw_dir.strip()
                         ensure_kwargs["target_dir"] = target_dir_override
-                # Negotiate directory-keyed creation capability BEFORE recording a potentially
-                # accepted launch so unsupported peers do not retain a concurrency slot.
-                # On retry of a previously attempted launch, rollback replay capability suffices.
-                if target_dir_override is not None:
+                # Negotiate Bridge protocol / capability support BEFORE marking a potentially
+                # accepted launch so definitive pre-effect rejections (e.g. old protocol version
+                # or unsupported directory creation) never reserve cleanup capacity or slots.
+                eff_target = claimed.target or self._target
+                is_remote = bool(eff_target and eff_target != "local")
+                check_ws = getattr(self._bridge, "require_workspace_creation_support", None)
+                if callable(check_ws):
+                    check_ws(
+                        require_directory_creation=bool(target_dir_override),
+                        remote_target=is_remote,
+                        replay_only=launch_attempted,
+                        target=eff_target,
+                        worktree_id=worktree_id,
+                        task_id=claimed.id,
+                    )
+                elif target_dir_override is not None:
                     check_dir = getattr(self._bridge, "require_directory_creation_support", None)
                     if callable(check_dir):
                         check_params = inspect.signature(check_dir).parameters
@@ -729,11 +758,10 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         if "replay_only" in check_params:
                             check_kw["replay_only"] = launch_attempted
                         if "remote_target" in check_params:
-                            eff_target = claimed.target or self._target
-                            check_kw["remote_target"] = bool(eff_target and eff_target != "local")
+                            check_kw["remote_target"] = is_remote
                         check_dir(**check_kw)
-                    if launch_attempted and "replay_only" in ensure_params:
-                        ensure_kwargs["replay_only"] = True
+                if target_dir_override is not None and launch_attempted and "replay_only" in ensure_params:
+                    ensure_kwargs["replay_only"] = True
                 self._store.record_pending_launch_attempted(
                     claimed.id,
                     self._supervisor_id,
