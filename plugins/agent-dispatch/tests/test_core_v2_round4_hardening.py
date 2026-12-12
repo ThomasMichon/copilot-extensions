@@ -3005,3 +3005,214 @@ def test_round17_launch_args_replay_no_pair_failure_budget_label_restart_and_obs
         assert s6.list_workspace_cleanups(repo=repo) == []
         s6.close()
 
+
+def test_round18_no_default_review_cutoff_park_race_uncertain_rejection_backoff_and_marked_legacy_res(
+    tmp_path: Path,
+) -> None:
+    """Round 17 Findings [1]-[5]: default review cutoff disabled, submitted park race, uncertain rejection slot, submitted backoff, V2-marked legacy reservation."""
+    import sqlite3
+
+    from agent_dispatch.core_v2.lane_runner import DEFAULT_REVIEW_TIMEOUT_SECONDS
+
+    repo = "forge.example/org/app"
+
+    # --- Finding [1]: Default review cutoff is disabled so healthy long-running workers are never stopped on time alone ---
+    assert DEFAULT_REVIEW_TIMEOUT_SECONDS is None
+    db1 = tmp_path / "r18-cutoff.db"
+    s1 = TaskStoreV2(db1)
+    b1 = _FakeBridge()
+    w1 = _FakeWorkspaces()
+    sup1 = SupervisorV2(
+        store=s1, bridge=b1, workspaces=w1, supervisor_id="lane:long",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+        review_timeout_seconds=DEFAULT_REVIEW_TIMEOUT_SECONDS,
+    )
+    t1 = s1.create_task(repo=repo, prompt="long review", labels=["pr-review"], now=10.0).task
+    assert sup1.run_cycle(now=12.0).dispatched == [t1.id]
+    # 2 hours later, healthy running session is NOT timed out or requeued!
+    r_long = sup1.run_cycle(now=7212.0)
+    assert r_long.timed_out_rounds == []
+    rec1 = s1.get_task(t1.id)
+    assert rec1 is not None and rec1.status.value == "started"
+    s1.close()
+
+    # --- Finding [2]: Concurrent rejection+resume during submitted probe never force-parks newly active round ---
+    db2 = tmp_path / "r18-park-race.db"
+    q2 = TaskQueue(db2)
+    s2 = TaskStoreV2(db2)
+    w2 = _FakeWorkspaces()
+
+    class _RaceOnProbeBridge(_FakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.race_fired = False
+            self.park_attempts = 0
+            self.target_task_id = ""
+            self.sub_rec: Task | None = None
+
+        def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+            self.park_attempts += 1
+            super().park_session(bridge_session_id, dedup_key=dedup_key)
+
+        def has_pending_receiver_work(self, bridge_session_id: str) -> bool:
+            if not self.race_fired and self.sub_rec is not None:
+                self.race_fired = True
+                # Simulate evaluator rejecting & another reconciler resuming mid-probe!
+                q2.reject_submission(
+                    self.target_task_id,
+                    reason="Fix now",
+                    expected_generation=self.sub_rec.generation,
+                    expected_owner_session_id=self.sub_rec.owner_session_id,
+                    expected_completed_by="lane:race",
+                    expected_updated_at=self.sub_rec.updated_at,
+                    now=21.0,
+                )
+            return False
+
+    b2 = _RaceOnProbeBridge()
+    sup2 = SupervisorV2(
+        store=s2, bridge=b2, workspaces=w2, supervisor_id="lane:race",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+    )
+    t2 = q2.create(
+        "Race PR", repo=repo, prompt="r", labels=["pr-review"],
+        require_verification=True, evaluator_ref="eval-1", now=10.0,
+    )
+    assert isinstance(t2, Task)
+    assert sup2.run_cycle(now=12.0).dispatched == [t2.id]
+    att2 = s2.active_attachment(t2.id)
+    assert att2 is not None
+    b2.sessions[att2.bridge_session_id] = "idle"
+    sub2 = q2.complete(t2.id, "lane:race", result={"ok": True}, now=15.0)
+    b2.target_task_id = t2.id
+    b2.sub_rec = sub2
+    r_race = sup2.run_cycle(now=22.0)
+    assert b2.race_fired is True
+    assert r_race.parked_sessions == []
+    assert b2.park_attempts == 0
+    assert b2.sessions[att2.bridge_session_id] != "stopped"
+    s2.close()
+
+    # --- Finding [3]: Accepted-but-response-lost rejection keeps slot durably reserved across same cycle & restart ---
+    db3 = tmp_path / "r18-uncertain-rej.db"
+    q3 = TaskQueue(db3)
+    s3 = TaskStoreV2(db3)
+    w3 = _FakeWorkspaces()
+
+    class _DropRejectionResponseBridge(_FakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.drop_next = False
+
+        def submit_prompt(
+            self,
+            bridge_session_id: str,
+            prompt: str,
+            *,
+            queue: bool = True,
+            caller_id: str | None = None,
+            idempotency_key: str | None = None,
+        ) -> dict[str, Any]:
+            res = super().submit_prompt(
+                bridge_session_id, prompt, queue=queue, caller_id=caller_id, idempotency_key=idempotency_key
+            )
+            if self.drop_next:
+                self.drop_next = False
+                raise RuntimeError("HTTP response lost after Bridge accepted rejection prompt")
+            return res
+
+    b3 = _DropRejectionResponseBridge()
+    sup3 = SupervisorV2(
+        store=s3, bridge=b3, workspaces=w3, supervisor_id="lane:urej",
+        repo=repo, target="pr-reviewer", labels=["pr-review"], max_concurrent=1,
+    )
+    t3a = q3.create(
+        "Rej A", repo=repo, prompt="a", labels=["pr-review"],
+        require_verification=True, evaluator_ref="eval-1", now=10.0,
+    )
+    assert isinstance(t3a, Task)
+    assert sup3.run_cycle(now=12.0).dispatched == [t3a.id]
+    att3 = s3.active_attachment(t3a.id)
+    assert att3 is not None
+    b3.sessions[att3.bridge_session_id] = "idle"
+    sub3 = q3.complete(t3a.id, "lane:urej", result={"ok": True}, now=14.0)
+    assert sup3.run_cycle(now=15.0).parked_sessions == [t3a.id]
+
+    q3.reject_submission(
+        t3a.id,
+        reason="Need revision",
+        expected_generation=sub3.generation,
+        expected_owner_session_id=sub3.owner_session_id,
+        expected_completed_by="lane:urej",
+        expected_updated_at=sub3.updated_at,
+        now=18.0,
+    )
+    t3b = q3.create("Queued B", repo=repo, prompt="b", labels=["pr-review"], now=19.0)
+    assert isinstance(t3b, Task)
+    b3.drop_next = True
+    r_drop = sup3.run_cycle(now=20.0)
+    # Slot MUST stay reserved so t3b does NOT launch alongside the running rejected worker!
+    assert r_drop.dispatched == []
+    assert s3.count_active_slots(owner="lane:urej", repo=repo, target="pr-reviewer", labels=["pr-review"]) == 1
+    # Restart a fresh supervisor instance -> STILL counts the reserved slot and blocks t3b!
+    sup3_restarted = SupervisorV2(
+        store=s3, bridge=b3, workspaces=w3, supervisor_id="lane:urej",
+        repo=repo, target="pr-reviewer", labels=["pr-review"], max_concurrent=1,
+    )
+    r_replay = sup3_restarted.run_cycle(now=40.0)
+    assert r_replay.delivered_steers == [t3a.id]
+    assert r_replay.dispatched == []
+    s3.close()
+
+    # --- Finding [4]: Submitted probe/park failures apply bounded per-attachment backoff when parked_at is null ---
+    db4 = tmp_path / "r18-backoff.db"
+    q4 = TaskQueue(db4)
+    s4 = TaskStoreV2(db4)
+    w4 = _FakeWorkspaces()
+
+    class _FlakyProbeBridge(_FakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_status = False
+            self.status_calls = 0
+
+        def get_session_status(self, bridge_session_id: str) -> Any:
+            self.status_calls += 1
+            if self.fail_status:
+                raise RuntimeError("bridge timeout")
+            return super().get_session_status(bridge_session_id)
+
+    b4 = _FlakyProbeBridge()
+    sup4 = SupervisorV2(
+        store=s4, bridge=b4, workspaces=w4, supervisor_id="lane:bo",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+    )
+    t4 = q4.create(
+        "Submitted BO", repo=repo, prompt="x", labels=["pr-review"],
+        require_verification=True, evaluator_ref="eval-1", now=10.0,
+    )
+    assert isinstance(t4, Task)
+    assert sup4.run_cycle(now=12.0).dispatched == [t4.id]
+    q4.complete(t4.id, "lane:bo", result={"ok": True}, now=14.0)
+    b4.fail_status = True
+    b4.status_calls = 0
+    sup4.run_cycle(now=15.0)
+    assert b4.status_calls == 1
+    # Immediate next poll at t=16 MUST back off without calling Bridge again!
+    sup4.run_cycle(now=16.0)
+    assert b4.status_calls == 1
+    s4.close()
+
+    # --- Finding [5]: Active legacy reservation on a core_v2_managed=1 task still counts in combined capacity ---
+    db5 = tmp_path / "r18-marked-legacy.db"
+    q5 = TaskQueue(db5)
+    s5 = TaskStoreV2(db5)
+    t5 = q5.create("V2-marked legacy res", repo=repo, prompt="m", labels=["pr-review"], now=10.0)
+    assert isinstance(t5, Task)
+    with sqlite3.connect(str(db5)) as conn:
+        conn.execute("UPDATE tasks SET core_v2_managed = 1 WHERE id = ?", (t5.id,))
+        conn.commit()
+    q5.reserve_spawn(t5.id, reserved_by="legacy-sup", now=12.0)
+    assert s5.count_active_slots(owner=None, repo=repo, labels=["pr-review"]) == 1
+    s5.close()
+

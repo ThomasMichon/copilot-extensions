@@ -267,6 +267,7 @@ class _StoreRoundsMixin:
                 else:
                     store._conn.execute(
                         "UPDATE tasks SET round_started_at = ?, parked_at = NULL, "
+                        "pending_launch_attempted = 0, "
                         "pending_delivery_key = NULL, "
                         "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                         "updated_at = ? WHERE id = ?",

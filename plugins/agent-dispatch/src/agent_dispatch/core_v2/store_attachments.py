@@ -158,7 +158,8 @@ class _StoreAttachmentsMixin:
                 "AND (? IS NULL OR repo = ?) "
                 "AND (? IS NULL OR target IS NULL OR target = ?) "
                 "AND ("
-                "  (status IN ('claimed', 'started') AND parked_at IS NULL "
+                "  (status IN ('claimed', 'started') "
+                "   AND (parked_at IS NULL OR COALESCE(pending_launch_attempted, 0) != 0) "
                 "   AND (? IS NULL OR owner = ?)) "
                 "  OR (status = 'queued' AND pending_dedup_key IS NOT NULL AND pending_launch_attempted = 1) "
                 "  OR (status IN ('suspended', 'queued') AND parked_at IS NULL "
@@ -183,7 +184,8 @@ class _StoreAttachmentsMixin:
                 "AND ("
                 "  t.id IS NULL OR NOT ("
                 "    t.core_v2_managed = 1 AND ("
-                "      (t.status IN ('claimed', 'started') AND t.parked_at IS NULL "
+                "      (t.status IN ('claimed', 'started') "
+                "       AND (t.parked_at IS NULL OR COALESCE(t.pending_launch_attempted, 0) != 0) "
                 "       AND (? IS NULL OR t.owner = ?)) "
                 "      OR (t.status = 'queued' AND t.pending_dedup_key IS NOT NULL "
                 "          AND t.pending_launch_attempted = 1) "
@@ -226,10 +228,9 @@ class _StoreAttachmentsMixin:
             )
             legacy_rows = store._conn.execute(
                 "SELECT target_machine FROM tasks "
-                "WHERE COALESCE(core_v2_managed, 0) = 0 "
-                "AND (? IS NULL OR repo = ?) "
+                "WHERE (? IS NULL OR repo = ?) "
                 "AND ("
-                "  status IN ('claimed', 'started') "
+                "  (COALESCE(core_v2_managed, 0) = 0 AND status IN ('claimed', 'started')) "
                 f"{legacy_res_clause}"
                 ")"
                 f"{label_sql}",

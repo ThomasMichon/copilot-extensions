@@ -680,16 +680,24 @@ class _SupervisorRoundsMixin:
         ) or any(
             entry.kind == "closeout" for entry in sup._store.peek_unconsumed_inbox(task.id)
         )
-        if not has_closeout and task.parked_at is not None:
-            next_probe = sup._suspended_next_probe.get(
-                att_id, task.parked_at + sup._suspended_probe_interval_seconds
-            )
-            if ts < next_probe:
-                return
-            sup._suspended_next_probe[att_id] = ts + sup._suspended_probe_interval_seconds
+        if not has_closeout:
+            if task.parked_at is not None:
+                next_probe = sup._suspended_next_probe.get(
+                    att_id, task.parked_at + sup._suspended_probe_interval_seconds
+                )
+                if ts < next_probe:
+                    return
+                sup._suspended_next_probe[att_id] = ts + sup._suspended_probe_interval_seconds
+            else:
+                if ts < sup._suspended_next_probe.get(att_id, 0.0):
+                    return
         try:
             status = sup._bridge.get_session_status(bridge_session_id)
         except Exception as exc:
+            fails = sup._park_failures.get(att_id, 0) + 1
+            sup._park_failures[att_id] = fails
+            backoff = min(300.0, sup._park_retry_base_seconds * (2 ** min(fails - 1, 5)))
+            sup._suspended_next_probe[att_id] = ts + backoff
             log.debug("Submitted status probe deferred for %s: %s", task.id, exc)
             report.errors.append(f"probe:{task.id}:{exc}")
             return
@@ -726,7 +734,30 @@ class _SupervisorRoundsMixin:
             return
         if state in _LIVE_SESSION_STATES and task.parked_at is None:
             queue_state = self._has_pending_receiver_work(bridge_session_id, status)
-            if queue_state is not False:
+            # Recheck current DB state AFTER both Bridge probes so a concurrent
+            # evaluator rejection/resume or closeout is never force-parked.
+            fresh = sup._store.get_task(task.id)
+            fresh_att = sup._store.active_attachment(task.id)
+            if (
+                fresh is None
+                or fresh.status is not TaskStatusV2.SUBMITTED
+                or not fresh.require_verification
+                or fresh.attempt != task.attempt
+                or fresh_att is None
+                or fresh_att.id != att_id
+                or fresh_att.bridge_session_id != bridge_session_id
+                or fresh.pending_closeout_delivery_key is not None
+                or any(e.kind == "closeout" for e in sup._store.peek_unconsumed_inbox(task.id))
+            ):
+                return
+            if queue_state is True:
+                return
+            if queue_state is None:
+                fails = sup._park_failures.get(att_id, 0) + 1
+                sup._park_failures[att_id] = fails
+                backoff = min(300.0, sup._park_retry_base_seconds * (2 ** min(fails - 1, 5)))
+                sup._suspended_next_probe[att_id] = ts + backoff
+                report.errors.append(f"probe:{task.id}:receiver_queue_unavailable")
                 return
             park_fn = getattr(sup._bridge, "park_session", None)
             if callable(park_fn):
@@ -742,7 +773,18 @@ class _SupervisorRoundsMixin:
                     sup._suspended_next_probe[att_id] = ts + sup._suspended_probe_interval_seconds
                     report.parked_sessions.append(task.id)
                 except Exception as exc:
-                    log.warning("Failed to park submitted session %s for %s: %s", bridge_session_id, task.id, exc)
+                    fails = sup._park_failures.get(att_id, 0) + 1
+                    sup._park_failures[att_id] = fails
+                    backoff = min(300.0, sup._park_retry_base_seconds * (2 ** min(fails - 1, 5)))
+                    sup._suspended_next_probe[att_id] = ts + backoff
+                    log.warning(
+                        "Failed to park submitted session %s for %s (attempt %d, backoff %.1fs): %s",
+                        bridge_session_id,
+                        task.id,
+                        fails,
+                        backoff,
+                        exc,
+                    )
                     report.errors.append(f"park:{task.id}:{exc}")
 
     def _admit_parked_rejected_submissions(
@@ -757,20 +799,25 @@ class _SupervisorRoundsMixin:
         submit_fn = getattr(sup._bridge, "submit_prompt", None)
         if not callable(submit_fn):
             return active_count
-        for task in sup._store.list_parked_started_tasks(
-            repo=sup._repo,
-            target=sup._scope_target,
-            machine=sup._machine,
-            labels=sup._labels,
-        ):
-            if active_count >= sup._max_concurrent:
+        tasks = sorted(
+            sup._store.list_parked_started_tasks(
+                repo=sup._repo,
+                target=sup._scope_target,
+                machine=sup._machine,
+                labels=sup._labels,
+            ),
+            key=lambda t: (0 if t.pending_launch_attempted else 1, t.updated_at, t.id),
+        )
+        for task in tasks:
+            already_reserved = bool(task.pending_launch_attempted)
+            if not already_reserved and active_count >= sup._max_concurrent:
                 break
             if task.hold_reason is not None or not sup._can_admit_task(task):
                 continue
             expired = task.lease_until is not None and task.lease_until <= ts
             if task.owner != sup._supervisor_id and not expired:
                 continue
-            if not self._governance_ready("pre-mutation:admit"):
+            if not already_reserved and not self._governance_ready("pre-mutation:admit"):
                 report.paused = True
                 break
             att = sup._store.active_attachment(task.id)
@@ -797,6 +844,7 @@ class _SupervisorRoundsMixin:
             if not steer_key or not steer_text or ts < sup._steer_next_retry.get(steer_key, 0.0):
                 continue
             eff_key = steer_key
+            slot_reserved_now = already_reserved
             try:
                 status = sup._bridge.get_session_status(att.bridge_session_id)
                 if status is None or status.state.lower() in _TERMINAL_BRIDGE_STATES:
@@ -826,6 +874,9 @@ class _SupervisorRoundsMixin:
                     )
                 self._require_idempotent_delivery_support()
                 self._require_resume_support(status.state)
+                # Durably reserve the execution slot (pending_launch_attempted=1) BEFORE
+                # resuming/delivering so an accepted-but-response-lost failure keeps the slot
+                # reserved across retries and restarts.
                 persisted = sup._store.record_pending_delivery(
                     adopted.id,
                     sup._supervisor_id,
@@ -833,9 +884,12 @@ class _SupervisorRoundsMixin:
                     delivery_key=steer_key,
                     delivery_prompt=steer_text,
                     inbox_ids=steer_ids,
-                    mark_launch_attempted=False,
+                    mark_launch_attempted=True,
                     now=ts,
                 )
+                if not slot_reserved_now:
+                    active_count += 1
+                    slot_reserved_now = True
                 eff_key = persisted.pending_delivery_key or steer_key
                 eff_text = persisted.pending_delivery_prompt or steer_text
                 effective_sid = self._ensure_live_transport_for_delivery(
@@ -859,7 +913,6 @@ class _SupervisorRoundsMixin:
                 sup._steer_failures.pop(eff_key, None)
                 sup._steer_next_retry.pop(eff_key, None)
                 report.delivered_steers.append(adopted.id)
-                active_count += 1
             except BridgeSessionNotFoundError:
                 sup._steer_failures.pop(eff_key, None)
                 sup._steer_next_retry.pop(eff_key, None)

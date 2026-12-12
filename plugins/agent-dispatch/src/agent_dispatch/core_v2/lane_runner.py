@@ -31,7 +31,7 @@ from .supervisor import CycleReport
 log = logging.getLogger("agent-dispatch.core-v2.lane")
 
 DEFAULT_PICKUP_TIMEOUT_SECONDS = 600.0
-DEFAULT_REVIEW_TIMEOUT_SECONDS = 1800.0
+DEFAULT_REVIEW_TIMEOUT_SECONDS: float | None = None
 DEFAULT_IDLE_SUSPEND_GRACE_SECONDS = 10.0
 
 
