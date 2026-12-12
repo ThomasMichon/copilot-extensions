@@ -430,19 +430,20 @@ def tiers(
             or (mux is not None and mux.exists and mux.clients != 0)
         ):
             active_ids.add(record.worktree_id)
-    hot_ids = (
-        active_ids | unobserved_mux | set(claimed_worktree_ids)
-        | _active_claimed_ids(record_list, active_ids)
-    )
+    direct_hot_ids = active_ids | unobserved_mux
+    claimed_hot_ids = set(claimed_worktree_ids) | _active_claimed_ids(record_list, active_ids)
 
     result: dict[str, Tier] = {}
     for record in record_list:
         path = (record.worktree_path or "").rstrip("/\\")
-        if record.worktree_id in hot_ids:
+        if record.worktree_id in direct_hot_ids:
             result[record.worktree_id] = HOT
             continue
         if record.status in _DORMANT_STATUSES:
             result[record.worktree_id] = DORMANT
+            continue
+        if record.worktree_id in claimed_hot_ids:
+            result[record.worktree_id] = HOT
             continue
         instants = [
             sessions_messages.timestamp(value) for value in (

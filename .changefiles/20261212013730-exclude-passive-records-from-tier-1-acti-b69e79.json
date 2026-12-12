@@ -1,0 +1,9 @@
+{
+  "comment": "Exclude passive records from Tier-1 active sweeps and HOT memo tiers, and cache reverse claim adjacency for note_changed",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

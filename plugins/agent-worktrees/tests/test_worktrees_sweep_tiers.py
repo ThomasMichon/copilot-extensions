@@ -892,3 +892,148 @@ def test_config_worktree_roots_selects_only_effective_default_repo_and_snapshot_
     assert idx2.project_for(str(shared / "file.py")) is None
     assert idx2.project_for(str(symlink_wt / "file.py")) is None
 
+
+def test_active_sweep_excludes_passive_pending_handoffs_and_passive_claimed_but_traverses_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Archived/finalized records stay passive in Tier-1 unless directly live, while active grandchildren still close."""
+    roots, rt, calls = _setup_env(
+        tmp_path, monkeypatch, projects=("parent", "child"), mux_live_ids={"p-live", "p-final-mux"},
+    )
+    p_root, p_track = roots["parent"]
+    c_root, c_track = roots["child"]
+
+    # Child project: archived claimed child, finalized intermediate claiming active grandchild, and active claimed child.
+    c_grand = _make_record(c_root, c_track, "c-grand-active", project="child", started_at="2026-10-01T00:00:00+00:00")
+    em = c_grand.execution_machine
+    _make_record(
+        c_root, c_track, "c-mid-final", project="child", status="finalized",
+        started_at="2026-10-01T00:00:00+00:00",
+        resources=[ResourceClaim(kind="worktree", ref=f"{em}/child/c-grand-active", state="active")],
+    )
+    _make_record(
+        c_root, c_track, "c-arch-claimed", project="child", status="archived", checkout=False,
+        started_at="2026-10-01T00:00:00+00:00",
+    )
+    _make_record(
+        c_root, c_track, "c-active-claimed", project="child", started_at="2026-10-01T00:00:00+00:00",
+    )
+
+    # Parent project: live parent claiming all three child worktrees + passive records with stale pending_handoffs.
+    _make_record(
+        p_root, p_track, "p-live", project="parent",
+        resources=[
+            ResourceClaim(kind="worktree", ref=f"{em}/child/c-mid-final", state="active"),
+            ResourceClaim(kind="worktree", ref=f"{em}/child/c-arch-claimed", state="active"),
+            ResourceClaim(kind="worktree", ref=f"{em}/child/c-active-claimed", state="active"),
+            ResourceClaim(kind="worktree", ref=f"{em}/parent/p-arch-claimed", state="active"),
+        ],
+    )
+    _make_record(p_root, p_track, "p-final-mux", project="parent", status="finalized")
+    _make_record(p_root, p_track, "p-arch-claimed", project="parent", status="archived", checkout=False)
+    passive_handoffs: tuple[tuple[str, tracking.WorktreeStatus], ...] = (
+        ("p-arch-handoff", "archived"),
+        ("p-final-handoff", "finalized"),
+    )
+    for wid, status in passive_handoffs:
+        rec = _make_record(
+            p_root, p_track, wid, project="parent", status=status, checkout=(status == "finalized"),
+            started_at="2026-09-01T00:00:00+00:00",
+        )
+        rec.handoffs = [
+            tracking.SessionHandoff(
+                ordinal=1, token=f"tok-{wid}", predecessor="sess-old",
+                state="pending", opened_at="2026-09-01T00:00:00Z",
+            )
+        ]
+        tracking.save_record(rec, p_track / f"{wid}.yaml")
+
+    for proj in ("parent", "child"):
+        rt._test_active_proj[0] = proj  # type: ignore[attr-defined]
+        producer.publish_active_project(rt, allow_incremental=False)
+
+    # Parent Tier-1 active sweep: keeps p-live + p-final-mux (live mux), skips archived/finalized stale handoffs & passive claims.
+    calls["classified"].clear()
+    rt._test_active_proj[0] = "parent"  # type: ignore[attr-defined]
+    producer.publish_active_project(rt, allow_incremental=True, sweep_mode="active")
+    assert rt.last_publish_was_incremental("parent") is True
+    assert set(calls["classified"]) == {"p-live", "p-final-mux"}
+
+    # Child Tier-1 active sweep: skips c-arch-claimed and c-mid-final (passive), but traverses through c-mid-final to c-grand-active!
+    calls["classified"].clear()
+    rt._test_active_proj[0] = "child"  # type: ignore[attr-defined]
+    producer.publish_active_project(rt, allow_incremental=True, sweep_mode="active")
+    assert rt.last_publish_was_incremental("child") is True
+    assert set(calls["classified"]) == {"c-active-claimed", "c-grand-active"}
+    rt.shutdown()
+
+
+def test_reverse_claim_index_caches_across_lookups_and_preserves_unknown_path_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """claiming_parent_paths_for_target reuses cached reverse adjacency until snapshot changes and falls back safely on unknown paths."""
+    from agent_worktrees import worktrees_sweep_tiers
+
+    roots, rt, _calls = _setup_env(
+        tmp_path, monkeypatch, projects=("parent", "child"), mux_live_ids={"p-owner"},
+    )
+    p_root, p_track = roots["parent"]
+    c_root, c_track = roots["child"]
+
+    c_claimed = _make_record(c_root, c_track, "c-claimed", project="child")
+    c_unclaimed = _make_record(c_root, c_track, "c-unclaimed", project="child")
+    em = c_claimed.execution_machine
+    _make_record(
+        p_root, p_track, "p-owner", project="parent",
+        resources=[ResourceClaim(kind="worktree", ref=f"{em}/child/c-claimed", state="active")],
+    )
+    for proj in ("parent", "child"):
+        rt._test_active_proj[0] = proj  # type: ignore[attr-defined]
+        producer.publish_active_project(rt, allow_incremental=False)
+
+    resolver = lambda p: "child" if str(c_root) in p or str(c_track) in p else ("parent" if str(p_root) in p or str(p_track) in p else None)
+    rt.set_project_resolver(resolver)
+
+    build_calls = 0
+    orig_build = worktrees_sweep_tiers._build_reverse_claim_index
+
+    def spy_build(snaps: Any) -> Any:
+        nonlocal build_calls
+        build_calls += 1
+        return orig_build(snaps)
+
+    monkeypatch.setattr(worktrees_sweep_tiers, "_build_reverse_claim_index", spy_build)
+    rt.incremental._reverse_claim_cache = None
+
+    # Repeated lookups on unchanged snapshots build the reverse claim index only once.
+    first = worktrees_sweep_tiers.claiming_parent_paths_for_target(
+        rt.incremental, "child", c_claimed.worktree_path,
+    )
+    second = worktrees_sweep_tiers.claiming_parent_paths_for_target(
+        rt.incremental, "child", c_unclaimed.worktree_path,
+    )
+    assert first == {"parent": (str(p_root / "p-owner"),)}
+    assert second == {"parent": ()}
+    assert build_calls == 1
+
+    # Unrecognized/relocated/symlink-aliased path preserves safe untargeted parent invalidation.
+    p_ep = rt.publication_epoch("parent")
+    p_untargeted_before = rt._project_untargeted_epochs.get("parent", 0)
+    rt.note_changed(str(c_root / "relocated-c-claimed"))
+    assert rt.publication_epoch("parent") != p_ep
+    assert rt._project_untargeted_epochs.get("parent", 0) > p_untargeted_before
+    assert "parent" in rt.take_changed_projects(resolver)
+    assert build_calls == 1
+
+    # Replacing a snapshot eagerly clears _reverse_claim_cache and triggers one rebuild on next lookup.
+    rt._test_active_proj[0] = "child"  # type: ignore[attr-defined]
+    producer.publish_active_project(rt, allow_incremental=False)
+    assert rt.incremental._reverse_claim_cache is None
+    third = worktrees_sweep_tiers.claiming_parent_paths_for_target(
+        rt.incremental, "child", c_claimed.worktree_path,
+    )
+    assert third == {"parent": (str(p_root / "p-owner"),)}
+    assert build_calls == 2
+    rt.shutdown()
+
+

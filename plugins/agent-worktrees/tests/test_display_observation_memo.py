@@ -637,6 +637,30 @@ def test_tiers_keep_bridge_and_active_claimed_worktrees_hot_while_cold_stay_dorm
         "cold-child": "dormant",
     }
 
+    # Passive (archived / finalized) records stay DORMANT even when claimed, unless directly live.
+    passive_records = [
+        Record("active-parent", "/w/parent", resources=(
+            ResourceClaim(kind="worktree", ref="m/proj/claimed-archived", state="active"),
+            ResourceClaim(kind="worktree", ref="m/proj/claimed-finalized", state="active"),
+        )),
+        Record("claimed-archived", "/w/arch", status="archived"),
+        Record("claimed-finalized", "/w/fin", status="finalized"),
+        Record("cross-claimed-archived", "/w/cross-arch", status="archived"),
+        Record("finalized-with-live-session", "/w/fin-live", status="finalized"),
+    ]
+    passive_ctx = SessionContext(active_sessions={"/w/parent": ["s1"], "/w/fin-live": ["s2"]})
+    passive_assigned = memo.tiers(
+        passive_records, passive_ctx, {}, now=now,
+        claimed_worktree_ids={"cross-claimed-archived"},
+    )
+    assert {key: tier.name for key, tier in passive_assigned.items()} == {
+        "active-parent": "hot",
+        "claimed-archived": "dormant",
+        "claimed-finalized": "dormant",
+        "cross-claimed-archived": "dormant",
+        "finalized-with-live-session": "hot",
+    }
+
 
 @pytest.mark.portfolio_tier("T1")
 @pytest.mark.effect("filesystem")
