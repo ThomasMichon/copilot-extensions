@@ -176,6 +176,124 @@ def test_rapid_crash_loop_reaches_300s_ceiling_for_sub_default_base() -> None:
         t += expected_delay
 
 
+def test_companion_retirement_retry_preserves_first_observed_crash_time() -> None:
+    from agent_dispatch.companion import CompanionError, CompanionResolution
+    from agent_dispatch.registrations import RegistrationKind
+
+    clock = _Clock(0.0)
+    reg: dict[str, Any] = {
+        "id": "comp-a",
+        "kind": RegistrationKind.PLUGIN_COMPANION,
+        "machine": "host",
+        "env": "default",
+        "status": "active",
+        "spec": {"plugin": "demo", "command": ["echo", "ok"]},
+    }
+    resolution = CompanionResolution(
+        registration=reg,
+        command=("echo", "ok"),
+        stop_command=None,
+        health_probe=None,
+        cwd=".",
+        environment={},
+        startup_timeout=5.0,
+        stop_timeout=5.0,
+        health_timeout=5.0,
+    )
+
+    class _RetireFlakyCompanion:
+        def __init__(self) -> None:
+            self.fail_retire = True
+            self.procs: list[_Proc] = []
+
+        def resolve(self, r: dict[str, Any], **_kw: Any) -> CompanionResolution:
+            return resolution
+
+        def launch(self, res: CompanionResolution, *, fingerprint: str) -> Any:
+            p = _Proc()
+            self.procs.append(p)
+            from types import SimpleNamespace
+            return SimpleNamespace(process=p, recovered=False)
+
+        def health(self, res: CompanionResolution) -> bool:
+            return True
+
+        def stop(self, res: CompanionResolution, proc: Any) -> None:
+            proc.terminate()
+
+        def reconcile_receipts(self, adopted: Any) -> set[str]:
+            return set()
+
+        def retire_crashed(self, res: CompanionResolution, proc: Any) -> None:
+            if self.fail_retire:
+                raise CompanionError("transient retire failure")
+
+    companion = _RetireFlakyCompanion()
+    daemon = SupervisorDaemon(
+        client=_Client([reg]),
+        launcher=_Launcher(),  # type: ignore[arg-type]
+        companion_controller=companion,  # type: ignore[arg-type]
+        machine="host",
+        env="default",
+        clock=clock,
+        restart_backoff=5.0,
+        max_restarts=None,
+    )
+    assert daemon.reconcile_once().started == ["comp-a"]
+    daemon._units["comp-a"].rapid_crashes = 2
+    companion.procs[-1].crash()
+
+    # Observed dead at t=1 while retire_crashed fails: crashed_at must be captured at t=1.
+    clock.t = 1.0
+    s1 = daemon.reconcile_once()
+    assert "comp-a" in s1.skipped
+    assert daemon._units["comp-a"].crashed_at == pytest.approx(1.0)
+
+    # Retirement succeeds at t=65: uptime is 1.0s (<60s), NOT 65s, so backoff escalates!
+    companion.fail_retire = False
+    clock.t = 65.0
+    s2 = daemon.reconcile_once()
+    assert s2.revived == ["comp-a"]
+    assert daemon._units["comp-a"].rapid_crashes == 3
+    assert daemon._units["comp-a"].restart_after == pytest.approx(65.0 + 20.0)
+
+
+def test_managed_companion_crash_loop_escalates_and_resets_after_healthy_uptime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_managed_companion import Harness
+
+    clock = _Clock(0.0)
+    h: Any = Harness(tmp_path, monkeypatch)  # type: ignore[no-untyped-call]
+    h.daemon.clock = clock
+    h.daemon.restart_backoff = 5.0
+    h.daemon.max_restarts = None
+
+    assert h.daemon.reconcile_once().started == [h.rid]
+    h.unit.proc.returncode = 1
+
+    # 1st rapid crash at t=1 -> revived, next backoff = 5s (until t=6)
+    clock.t = 1.0
+    assert h.daemon.reconcile_once().revived == [h.rid]
+    assert h.unit.rapid_crashes == 1
+    assert h.unit.restart_after == pytest.approx(6.0)
+    h.unit.proc.returncode = 1
+
+    # 2nd rapid crash observed at t=2 (backs off until t=6), then revived at t=6 -> next backoff = 10s
+    clock.t = 2.0
+    assert h.daemon.reconcile_once().revived == []
+    clock.t = 6.0
+    assert h.daemon.reconcile_once().revived == [h.rid]
+    assert h.unit.rapid_crashes == 2
+    assert h.unit.restart_after == pytest.approx(16.0)
+
+    # Healthy for >=60s (t=6 -> t=70): clears rapid-crash backoff debt on healthy poll.
+    clock.t = 70.0
+    assert h.daemon.reconcile_once().running == [h.rid]
+    assert h.unit.rapid_crashes == 0
+    assert h.unit.restart_after == pytest.approx(0.0)
+
+
 def test_uvicorn_access_log_defaults_off_and_honors_env_opt_in(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

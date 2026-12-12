@@ -390,8 +390,9 @@ def test_real_cli_fresh_discovery_is_read_only_and_json_clean(tmp_path: Path) ->
 
 
 @pytest.mark.parametrize("entrypoint", ["cli", "server"])
+@pytest.mark.parametrize("access_log_opt_in", [False, True])
 def test_real_uvicorn_startup_preserves_buffered_diagnostics(
-    tmp_path: Path, entrypoint: str,
+    tmp_path: Path, entrypoint: str, access_log_opt_in: bool,
 ) -> None:
     code = """
 import argparse
@@ -407,6 +408,7 @@ from agent_dispatch.config import Config
 from agent_dispatch.logging_setup import configure_coordinator_logging
 
 root = Path(sys.argv[1])
+expect_access = sys.argv[3] == "1"
 package = logging.getLogger("agent-dispatch")
 cfg = Config(host="127.0.0.1", db_path=str(root / "tasks.db"))
 app = SimpleNamespace(state=SimpleNamespace(drain_gate=None))
@@ -422,9 +424,13 @@ def build(_cfg):
 def run(instance, sockets):
     assert sockets == [sock]
     assert instance.config.log_config is None
+    assert instance.config.access_log is expect_access
     assert package.handlers == seen
     assert logging.getLogger("uvicorn.error").hasHandlers()
-    assert logging.getLogger("uvicorn.access").handlers
+    if expect_access:
+        assert logging.getLogger("uvicorn.access").handlers
+    else:
+        assert not logging.getLogger("uvicorn.access").handlers
     package.warning("after Uvicorn Config")
 
 with (
@@ -466,8 +472,12 @@ assert handler.buffer_status()["counts"]["inactive"] == 1
 sock.close.assert_called_once()
 """
     environment = dict(os.environ, AGENT_DISPATCH_INSTALL_DIR=str(tmp_path))
+    if access_log_opt_in:
+        environment["AGENT_DISPATCH_ACCESS_LOG"] = "1"
+    else:
+        environment.pop("AGENT_DISPATCH_ACCESS_LOG", None)
     result = subprocess.run(
-        [sys.executable, "-c", code, str(tmp_path), entrypoint],
+        [sys.executable, "-c", code, str(tmp_path), entrypoint, "1" if access_log_opt_in else "0"],
         capture_output=True, env=environment, timeout=30,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
     )

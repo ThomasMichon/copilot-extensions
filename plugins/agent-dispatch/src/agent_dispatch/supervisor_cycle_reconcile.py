@@ -54,6 +54,40 @@ class SupervisorCycleReconciliation:
         ) -> None: ...
         def progress_snapshot(self) -> dict[str, Any]: ...
 
+    def _note_unit_healthy(self, unit: ManagedUnit, now: float) -> None:
+        if (now - unit.started_at) >= 60.0 and (unit.rapid_crashes or unit.restart_after):
+            unit.rapid_crashes = 0
+            unit.restart_after = 0.0
+
+    def _note_unit_crashed(self, unit: ManagedUnit, now: float) -> float:
+        if unit.crashed_at is None:
+            unit.crashed_at = now
+        uptime = unit.crashed_at - unit.started_at
+        if uptime >= 60.0:
+            unit.rapid_crashes = 0
+            unit.restart_after = 0.0
+        return uptime
+
+    def _apply_crash_backoff(
+        self, previous: ManagedUnit, revived: ManagedUnit, now: float,
+    ) -> None:
+        uptime = (
+            previous.crashed_at if previous.crashed_at is not None else now
+        ) - previous.started_at
+        rapid = 1 if uptime >= 60.0 else previous.rapid_crashes + 1
+        max_backoff = max(self.restart_backoff, 300.0)
+        if rapid <= 1 or self.restart_backoff <= 0:
+            delay = self.restart_backoff
+        else:
+            delay = self.restart_backoff
+            for _ in range(rapid - 1):
+                if delay >= max_backoff:
+                    break
+                delay *= 2.0
+            delay = min(delay, max_backoff)
+        revived.rapid_crashes = rapid
+        revived.restart_after = now + delay
+
     def _reconcile_cycle(
         self, summary: ReconcileSummary, reconcile_deadline: float,
     ) -> ReconcileSummary:
@@ -130,11 +164,11 @@ class SupervisorCycleReconciliation:
                     if unit.proc.poll() is None:
                         continue
             if unit.proc.poll() is None:
-                if (now - unit.started_at) >= 60.0 and (unit.rapid_crashes or unit.restart_after):
-                    unit.rapid_crashes = 0
-                    unit.restart_after = 0.0
+                self._note_unit_healthy(unit, now)
                 continue  # still running
-            # crashed
+            # crashed -- capture first-observed exit time before retirement so
+            # retry delays on companion teardown never look like healthy uptime.
+            self._note_unit_crashed(unit, now)
             if unit.kind == RegistrationKind.PLUGIN_COMPANION:
                 resolution = unit.companion_resolution
                 if resolution is None:
@@ -167,28 +201,9 @@ class SupervisorCycleReconciliation:
                 unit.proc = None
                 summary.skipped.append(rid)
                 continue
-            if unit.crashed_at is None:
-                unit.crashed_at = now
-            uptime = unit.crashed_at - unit.started_at
-            if uptime >= 60.0:
-                unit.rapid_crashes = 0
-                unit.restart_after = 0.0
             if unit.restart_after and now < unit.restart_after:
                 continue  # still in backoff
             unit.restarts += 1
-            rapid_crashes = (
-                1 if uptime >= 60.0 else unit.rapid_crashes + 1
-            )
-            max_backoff = max(self.restart_backoff, 300.0)
-            if rapid_crashes <= 1 or self.restart_backoff <= 0:
-                backoff_delay = self.restart_backoff
-            else:
-                delay = self.restart_backoff
-                for _ in range(rapid_crashes - 1):
-                    if delay >= max_backoff:
-                        break
-                    delay *= 2.0
-                backoff_delay = min(delay, max_backoff)
             self._units.pop(rid, None)
             # Any in-flight health probe belonged to the crashed process;
             # never let it linger and have its (stale) result silently
@@ -199,8 +214,7 @@ class SupervisorCycleReconciliation:
             revived = self._units.get(rid)
             if revived is not None:
                 revived.restarts = unit.restarts
-                revived.rapid_crashes = rapid_crashes
-                revived.restart_after = now + backoff_delay
+                self._apply_crash_backoff(unit, revived, now)
 
         # 4. start newly-registered units
         for rid, reg in desired.items():
