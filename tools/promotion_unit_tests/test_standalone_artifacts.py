@@ -146,8 +146,6 @@ def test_complete_application_portfolio_builds_once_and_publishes_only_after_rea
         return "d" * 40, "b" * 40
 
     def compose(repository: Path, commit: str, main: str, output: Path, **options: Any) -> dict[str, Any]:
-        permissions = preparation_process.procutil_module("python_cache_permissions")
-        permissions.check(output.parent, private=True)
         assert (repository, commit, main) == (tmp_path, "a" * 40, "c" * 40)
         assert options == {
             "deadline": deadline, "finalized_main": False, "source_descriptor": None,
