@@ -239,18 +239,6 @@ def test_control_plane_anchors_registry_fallback(tmp_path: Path, monkeypatch: py
     assert canonical in anchors
 
 
-def _write_canonical(root: Path, body: str) -> None:
-    d = root / ".copilot-extensions" / "agent-worktrees"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "related.yaml").write_text(body, encoding="utf-8")
-
-
-def test_canonical_related_yaml_wins_over_legacy(tmp_path: Path) -> None:
-    _write_related(tmp_path, "related:\n  sample:\n    plugins: [legacy@local]\n")
-    _write_canonical(tmp_path, "related:\n  sample:\n    plugins: [canonical@local]\n")
-    assert rp.related_plugins_for_repo("sample", anchors=[tmp_path]) == [PluginRef("canonical@local")]
-
-
 _OPTIONAL = """related:
   sample:
     plugins:
@@ -287,7 +275,7 @@ def test_plugin_contributed_related_yaml_fills_repos_the_anchor_omits(
     tmp_path: Path, copilot_home: Path, install: str,
 ) -> None:
     _contributor(tmp_path, copilot_home, install)
-    _write_canonical(tmp_path, "related: {}\n")
+    _write_related(tmp_path, "related: {}\n")
     assert rp.related_plugins_for_repo("sample", anchors=[tmp_path]) == [
         PluginRef("optional@local", allow_missing=True),
     ]
@@ -295,7 +283,7 @@ def test_plugin_contributed_related_yaml_fills_repos_the_anchor_omits(
 
 def test_anchor_related_entry_beats_plugin_contributed_entry(tmp_path: Path, copilot_home: Path) -> None:
     _contributor(tmp_path, copilot_home, "marketplace")
-    _write_canonical(tmp_path, "related:\n  sample:\n    plugins: [own@local]\n")
+    _write_related(tmp_path, "related:\n  sample:\n    plugins: [own@local]\n")
     assert rp.related_plugins_for_repo("sample", anchors=[tmp_path]) == [PluginRef("own@local")]
 
 

@@ -8,7 +8,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from typing import Any
 
 _CLI_MODE_VENUE_BINSTUBS = {
     "codespace": "agent-codespaces",
@@ -17,14 +16,13 @@ _CLI_MODE_VENUE_BINSTUBS = {
 }
 
 
-def _portable_provider_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+def _portable_provider_run(argv: list[str], **kwargs):
     from agent_procutil import no_window_kwargs
-    from agent_remote_driver.windows_env import windows_spawn_env
 
     if os.name == "nt" and Path(argv[0]).suffix.lower() == ".ps1":
         environment = dict(os.environ)
         environment["AGENT_BRIDGE_PROVIDER_ARGV"] = json.dumps(argv)
-        kwargs["env"] = windows_spawn_env(environment)
+        kwargs["env"] = environment
         argv = [
             str(Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"),
             "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
@@ -93,7 +91,7 @@ def _cmd_create_cli(
             file=sys.stderr,
         )
         sys.exit(1)
-    provider_command = provider_command or ([resolved] if resolved else [])
+    provider_command = provider_command or [resolved]
     if receiving_support and os.name == "nt" and Path(provider_command[0]).suffix.lower() in {".cmd", ".bat"}:
         print("[FAIL] Portable receiving requires the provider's native PowerShell shim on Windows.", file=sys.stderr)
         sys.exit(2)
