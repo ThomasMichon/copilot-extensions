@@ -328,8 +328,15 @@ def run_local_headless_lane_v2(
     lane_agents = tuple(dict.fromkeys(a for a in ("acp", target_agent, charter_name) if a))
     explicit_local = bool(getattr(args, "local", False))
     raw_auth = os.environ.get(AUTHORITY_ENV, "").strip().lower()
-    cli_authority_flag = "--local" if (explicit_local or raw_auth == "central") else None
+    cli_authority_flag = "--local" if (explicit_local or raw_auth in {"local", "central"}) else None
     eff_governance = governance if governance is not None else LoopGovernance()
+    # Initialize the full coordinator schema before opening TaskStoreV2 so a
+    # supervisor-first cold start on a fresh database creates legacy columns
+    # (task_attachments.session_id/machine, tasks.owner_session_id/generation)
+    # and enables shared-DB synchronization from the first cycle.
+    from ..queue import TaskQueue
+
+    TaskQueue(eff_db)
     store, supervisor = create_supervisor_v2(
         db_path=eff_db,
         supervisor_id=supervisor_id,

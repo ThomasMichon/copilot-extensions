@@ -26,11 +26,17 @@ def permits_allocation(task: Mapping[str, object]) -> bool:
 
 
 def require_spawn_intent(conn: sqlite3.Connection, task: Task) -> None:
+    from .core_v2.bridge_sync import has_retained_core_v2_resources
     from .queue_standing_schema import require_finite_execution_admission
 
     require_finite_execution_admission(conn, task)
     if task.execution_mode == "coordination":
         raise TaskError("coordination task cannot allocate a worker")
+    if has_retained_core_v2_resources(conn, task.id):
+        raise TaskError(
+            f"task {task.id!r} retains active core_v2 session or cleanup resources; "
+            "cannot allocate a conflicting legacy spawn reservation"
+        )
 
 
 def require_matching_execution_intent(task: Task | None, mode: str) -> None:

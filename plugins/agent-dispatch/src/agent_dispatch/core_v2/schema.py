@@ -336,6 +336,66 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
             END
             """
         )
+        if "owner_session_id" in existing_cols:
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_v2_coordinator_yield_cleanup
+                AFTER UPDATE OF status ON tasks
+                WHEN OLD.core_v2_managed = 1
+                  AND OLD.status IN ('claimed', 'started')
+                  AND NEW.status = 'queued'
+                  AND NEW.owner IS NULL
+                  AND NEW.owner_session_id IS NULL
+                BEGIN
+                  INSERT OR IGNORE INTO v2_session_cleanups
+                    (dedup_key, task_id, bridge_session_id, repo, target, created_at, blocks_claim)
+                  SELECT
+                    'yield-stop:' || NEW.id || ':' || a.bridge_session_id,
+                    NEW.id,
+                    a.bridge_session_id,
+                    NEW.repo,
+                    NEW.target,
+                    NEW.updated_at,
+                    1
+                  FROM task_attachments a
+                  WHERE a.task_id = NEW.id
+                    AND a.detached_at IS NULL
+                    AND a.bridge_session_id IS NOT NULL
+                    AND a.bridge_session_id != '';
+                  INSERT OR IGNORE INTO v2_workspace_cleanups
+                    (worktree_id, task_id, repo, target, created_at)
+                  SELECT
+                    a.worktree_id,
+                    NEW.id,
+                    NEW.repo,
+                    NEW.target,
+                    NEW.updated_at
+                  FROM task_attachments a
+                  WHERE a.task_id = NEW.id
+                    AND a.detached_at IS NULL
+                    AND a.worktree_id IS NOT NULL
+                    AND a.worktree_id != '';
+                  UPDATE tasks
+                  SET lease_until = NULL,
+                      claimed_at = NULL,
+                      round_started_at = NULL,
+                      resume_started_at = NULL,
+                      parked_at = NULL,
+                      pickup_confirmed_at = NULL,
+                      pending_dedup_key = NULL,
+                      pending_worktree_id = NULL,
+                      pending_launch_attempted = 0,
+                      pending_delivery_key = NULL,
+                      pending_delivery_prompt = NULL,
+                      pending_delivery_inbox_ids = NULL,
+                      pending_closeout_delivery_key = NULL,
+                      pending_closeout_delivery_prompt = NULL,
+                      pending_closeout_delivery_inbox_ids = NULL,
+                      execution_key = NULL
+                  WHERE id = NEW.id;
+                END
+                """
+            )
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:

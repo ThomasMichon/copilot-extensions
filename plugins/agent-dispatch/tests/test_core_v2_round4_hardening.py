@@ -1113,3 +1113,221 @@ def test_v2_serving_loops_enforce_governance_at_boundary_and_pre_mutation(
         assert cycles == [[]]
         assert bridge.ensure_calls == []
         store.close()
+
+
+def test_round6_opt_out_guard_cold_start_coordinator_yield_local_auth_and_mid_alloc_governance(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Round 5 Findings [1]-[5]: opt-out guard, supervisor-first cold start, yield teardown, local auth, pre-launch governance."""
+    import sqlite3
+
+    import pytest
+
+    from agent_dispatch.core_v2 import lane_runner
+    from agent_dispatch.core_v2.runtime import create_supervisor_v2 as real_create
+    from agent_dispatch.loop_governance import LoopGovernance
+    from agent_dispatch.queue_records import TaskError
+
+    repo = "forge.example/org/app"
+
+    # --- Finding [2] + Finding [4]: Supervisor-first cold start on a brand-new DB + AGENT_DISPATCH_TASK_AUTHORITY=local ---
+    cold_db = tmp_path / "cold-start" / "tasks.db"
+    cold_db.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path / "policy"))
+    monkeypatch.setenv("AGENT_DISPATCH_TASK_AUTHORITY", "local")
+    bridge_cold = _FakeBridge()
+    ws_cold = _FakeWorkspaces()
+
+    def _inject_cold(**kwargs: Any) -> tuple[TaskStoreV2, SupervisorV2]:
+        kwargs["bridge"] = bridge_cold
+        kwargs["workspaces"] = ws_cold
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(lane_runner, "create_supervisor_v2", _inject_cold)
+    args_cold = argparse.Namespace(
+        label=["pr-review"],
+        idle_nudge_exempt_label=[],
+        disposable_cli_label=[],
+        supervisor_id="lane:cold",
+        headless_agent="pr-reviewer",
+        max_concurrent=2,
+        max_attempts=3,
+        once=True,
+        charter=None,
+    )
+    assert (
+        run_local_headless_lane_v2(
+            args_cold,
+            repo=repo,
+            emit=lambda _o: 0,
+            db_path=cold_db,
+            override_file=tmp_path / "overrides.json",
+            machine="host-a",
+        )
+        == 0
+    )
+    # Full coordinator schema exists on the brand-new DB (including task_attachments.session_id/machine).
+    raw = sqlite3.connect(str(cold_db))
+    att_cols = {r[1] for r in raw.execute("PRAGMA table_info(task_attachments)")}
+    task_cols = {r[1] for r in raw.execute("PRAGMA table_info(tasks)")}
+    raw.close()
+    assert {"session_id", "machine", "bridge_session_id"}.issubset(att_cols)
+    assert {"owner_session_id", "generation", "core_v2_managed"}.issubset(task_cols)
+
+    # Task created after supervisor-first init gets explicit --local under AGENT_DISPATCH_TASK_AUTHORITY=local!
+    q_cold = TaskQueue(cold_db)
+    t_loc = q_cold.create("Local env task", repo=repo, prompt="go", labels=["pr-review"], now=10.0)
+    assert isinstance(t_loc, Task)
+    assert (
+        run_local_headless_lane_v2(
+            args_cold,
+            repo=repo,
+            emit=lambda _o: 0,
+            db_path=cold_db,
+            override_file=tmp_path / "overrides.json",
+            machine="host-a",
+        )
+        == 0
+    )
+    assert len(bridge_cold.ensure_calls) == 1
+    assert "`agent-dispatch --local`" in bridge_cold.ensure_calls[0][2]
+    # And shared-DB owner_session_id was synced on the very first cycle!
+    synced_row = q_cold.get(t_loc.id)
+    assert synced_row is not None and synced_row.owner_session_id == "v2-r4-1"
+    monkeypatch.delenv("AGENT_DISPATCH_TASK_AUTHORITY", raising=False)
+
+    # --- Finding [1]: Park -> opt-out -> steer blocks conflicting legacy reserve_spawn ---
+    db_opt = tmp_path / "optout.db"
+    q_opt = TaskQueue(db_opt)
+    s_opt = TaskStoreV2(db_opt)
+    b_opt = _FakeBridge()
+    w_opt = _FakeWorkspaces()
+    sup_opt = SupervisorV2(
+        store=s_opt,
+        bridge=b_opt,
+        workspaces=w_opt,
+        supervisor_id="lane:opt",
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        auto_suspend_on_idle=True,
+        idle_suspend_grace_seconds=0.0,
+    )
+    t_park = q_opt.create("Parked V2", repo=repo, prompt="p", labels=["pr-review"], now=10.0)
+    assert isinstance(t_park, Task)
+    assert sup_opt.run_cycle(now=15.0).dispatched == [t_park.id]
+    att_p = s_opt.active_attachment(t_park.id)
+    assert att_p is not None
+    b_opt.sessions[att_p.bridge_session_id] = "idle"
+    assert sup_opt.run_cycle(now=20.0).parked_sessions == [t_park.id]
+
+    # Operator opts out (AGENT_DISPATCH_CORE_V2=0) and steers parked V2 task.
+    assert (
+        can_run_local_headless_lane_v2(
+            args_cold, environ={"AGENT_DISPATCH_CORE_V2": "0"}, repo=repo, db_path=db_opt
+        )
+        is False
+    )
+    steered = q_opt.submit_steer(
+        t_park.id, fields={"k": "v"}, sender="op", wake_requested=True, wake_message="resume", now=25.0
+    )
+    assert steered.status == "queued" and steered.owner is None
+    # Legacy reserve_spawn MUST refuse to allocate a second workspace/session for retained V2 task!
+    with pytest.raises(TaskError, match="retains active core_v2"):
+        q_opt.reserve_spawn(t_park.id, reserved_by="legacy-sup", now=30.0)
+    # Re-enabling V2 resumes the ORIGINAL session cleanly!
+    assert sup_opt.run_cycle(now=35.0).resumed_tasks == [t_park.id]
+    assert att_p.bridge_session_id in b_opt.resume_calls
+    s_opt.close()
+
+    # --- Finding [3]: Coordinator TaskQueue.yield_task() records blocking cleanup until stop succeeds ---
+    db_y = tmp_path / "yield.db"
+    q_y = TaskQueue(db_y)
+    s_y = TaskStoreV2(db_y)
+
+    class _FlakyStopBridge(_FakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_stop = True
+
+        def stop_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+            if self.fail_stop:
+                raise RuntimeError("stop 503")
+            super().stop_session(bridge_session_id, dedup_key=dedup_key)
+
+    b_y = _FlakyStopBridge()
+    w_y = _FakeWorkspaces()
+    sup_y = SupervisorV2(
+        store=s_y,
+        bridge=b_y,
+        workspaces=w_y,
+        supervisor_id="lane:yield",
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+    )
+    t_y = q_y.create("Yieldable", repo=repo, prompt="y", labels=["pr-review"], now=10.0)
+    assert isinstance(t_y, Task)
+    assert sup_y.run_cycle(now=15.0).dispatched == [t_y.id]
+    orig_att_y = s_y.active_attachment(t_y.id)
+    assert orig_att_y is not None and orig_att_y.worktree_id is not None
+
+    # Public coordinator yield_task() detaches & atomically records blocking session + workspace cleanups!
+    q_y.yield_task(t_y.id, "lane:yield", note="blocked", now=20.0)
+    assert s_y.list_session_cleanups(repo=repo, target="pr-reviewer", labels=["pr-review"]) != []
+    # While stop_session fails, NO replacement launch may start and workspace is NOT released!
+    r_y_fail = sup_y.run_cycle(now=25.0)
+    assert r_y_fail.dispatched == []
+    assert orig_att_y.worktree_id not in w_y.released
+
+    # Once stop_session succeeds, session stops, workspace releases, and replacement launches cleanly!
+    b_y.fail_stop = False
+    r_y_ok = sup_y.run_cycle(now=30.0)
+    assert orig_att_y.bridge_session_id in b_y.stop_calls
+    assert orig_att_y.worktree_id in w_y.released
+    assert r_y_ok.dispatched == [t_y.id]
+    s_y.close()
+
+    # --- Finding [5]: Governance change during workspace allocation defers launch safely ---
+    db_g = tmp_path / "gov-alloc.db"
+    s_g = TaskStoreV2(db_g)
+    b_g = _FakeBridge()
+    w_g = _FakeWorkspaces()
+    gov_g = LoopGovernance()
+    gov_calls: list[str] = []
+    gov_states = iter([
+        {"status": "ready", "reason": "current", "checkpoint": "pre-mutation:admit"},
+        {"status": "backoff", "reason": "maintenance-active", "checkpoint": "pre-mutation:launch"},
+    ])
+
+    def _gov_alloc(checkpoint: str) -> dict[str, Any]:
+        gov_calls.append(checkpoint)
+        return next(gov_states)
+
+    gov_g.set_recheck_fn(_gov_alloc)
+    sup_g = SupervisorV2(
+        store=s_g,
+        bridge=b_g,
+        workspaces=w_g,
+        supervisor_id="lane:gov-alloc",
+        repo=repo,
+        target="pr-reviewer",
+        labels=["pr-review"],
+        max_concurrent=2,
+        governance=gov_g,
+    )
+    t_g1 = s_g.create_task(repo=repo, prompt="g1", labels=["pr-review"], now=10.0).task
+    s_g.create_task(repo=repo, prompt="g2", labels=["pr-review"], now=11.0)
+    r_g = sup_g.run_cycle(now=15.0)
+    assert r_g.paused is True
+    assert r_g.dispatched == []
+    assert b_g.ensure_calls == []
+    assert gov_calls == ["pre-mutation:admit", "pre-mutation:launch"]
+    # Deferred claim preserves allocated workspace cleanly without marking launch attempted!
+    deferred = s_g.get_task(t_g1.id)
+    assert deferred is not None
+    assert deferred.status.value == "queued"
+    assert deferred.pending_worktree_id == "wt-r4-1"
+    assert deferred.pending_launch_attempted is False
+    s_g.close()

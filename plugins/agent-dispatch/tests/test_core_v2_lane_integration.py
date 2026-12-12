@@ -537,7 +537,13 @@ def test_concurrent_rejection_nowake_steer_receipts_framing_and_classic_serve(
     delivered_receipt = queue.steer_receipt(t1.id, "req-wake-1")
     assert delivered_receipt is not None
     assert delivered_receipt["wake_status"] == "delivered"
-    assert delivered_receipt["consumed_at"] is not None
+    assert delivered_receipt["consumed_at"] is None
+    assert queue.take_steer(t1.id, sup_id, now=31.0) is not None
+    assert queue.take_steer(t1.id, sup_id, now=32.0) is not None
+    taken_receipt = queue.steer_receipt(t1.id, "req-wake-1")
+    assert taken_receipt is not None
+    assert taken_receipt["wake_status"] == "delivered"
+    assert taken_receipt["consumed_at"] is not None
 
     # Concurrent rejection: t1 submits while t2 is still STARTED under the SAME supervisor_id.
     sub1 = queue.complete(t1.id, sup_id, result={"posted": True}, now=35.0)

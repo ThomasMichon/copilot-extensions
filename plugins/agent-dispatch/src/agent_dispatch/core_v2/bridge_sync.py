@@ -65,6 +65,40 @@ def is_core_v2_managed_task(conn: sqlite3.Connection, task_id: str) -> bool:
     return True
 
 
+def has_retained_core_v2_resources(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Return ``True`` when a V2-managed task still retains a live session, launch, or blocking cleanup."""
+    if not is_core_v2_managed_task(conn, task_id):
+        return False
+    if _table_exists(conn, "task_attachments"):
+        att = conn.execute(
+            "SELECT 1 FROM task_attachments "
+            "WHERE task_id = ? AND detached_at IS NULL LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if att is not None:
+            return True
+    if _table_exists(conn, "v2_session_cleanups"):
+        sc = conn.execute(
+            "SELECT 1 FROM v2_session_cleanups "
+            "WHERE task_id = ? AND blocks_claim = 1 LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if sc is not None:
+            return True
+    if _column_exists(conn, "tasks", "pending_launch_attempted"):
+        row = conn.execute(
+            "SELECT pending_dedup_key, pending_launch_attempted, pending_worktree_id "
+            "FROM tasks WHERE id = ? LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if row is not None and (
+            (row["pending_dedup_key"] is not None and int(row["pending_launch_attempted"] or 0))
+            or row["pending_worktree_id"] is not None
+        ):
+            return True
+    return False
+
+
 def format_steer_inbox_body(
     fields: Mapping[str, Any] | None,
     *,
@@ -96,7 +130,7 @@ def format_closeout_inbox_body(
     """Build a state-valid closeout prompt delivered to a ``core_v2`` worker when a task is obsolete."""
     if cli_authority_flag is None:
         raw_auth = os.environ.get("AGENT_DISPATCH_TASK_AUTHORITY", "").strip().lower()
-        eff_flag = "--local" if raw_auth == "central" else None
+        eff_flag = "--local" if raw_auth in {"local", "central"} else None
     else:
         eff_flag = cli_authority_flag.strip() or None
     cli_prefix = f"agent-dispatch {eff_flag}" if eff_flag else "agent-dispatch"

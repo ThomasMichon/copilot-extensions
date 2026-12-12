@@ -25,6 +25,7 @@ from .supervisor_types import (
     bridge_supports_idempotent_delivery,
     format_inbox_prompt,
     park_dedup_key_for,
+    stop_dedup_key_for,
 )
 
 if TYPE_CHECKING:
@@ -72,6 +73,79 @@ class _SupervisorRoundsMixin:
         if not flag:
             return prompt
         return _BARE_CLI_CMD_RE.sub(f"`agent-dispatch {flag} ", prompt)
+
+    def _drain_deferred_cleanups(self, *, ts: float, report: CycleReport) -> None:
+        """Drain deferred session-teardown obligations first, then workspace cleanups."""
+        sup = cast("SupervisorV2", self)
+        stop_key_params = inspect.signature(sup._bridge.stop_session_by_dedup_key).parameters
+        for pending_dk, tid, known_sid in sup._store.list_session_cleanups(
+            repo=sup._repo, target=sup._target, labels=sup._labels
+        ):
+            try:
+                if known_sid is not None:
+                    sup._bridge.stop_session(
+                        known_sid,
+                        dedup_key=stop_dedup_key_for(tid, known_sid),
+                    )
+                    sup._store.complete_session_cleanup(pending_dk)
+                else:
+                    stop_kwargs: dict[str, Any] = {}
+                    req_data = sup._store.get_session_cleanup_request(pending_dk)
+                    if "creation_request" in stop_key_params and req_data is not None:
+                        stop_kwargs["creation_request"] = req_data
+                    if "project" in stop_key_params and sup._workspaces is not None:
+                        resolve_fn = getattr(sup._workspaces, "resolve_project", None)
+                        req_repo = (
+                            str(req_data["repo"])
+                            if isinstance(req_data, dict) and req_data.get("repo")
+                            else sup._repo
+                        )
+                        if callable(resolve_fn) and req_repo:
+                            stop_kwargs["project"] = str(resolve_fn(req_repo))
+                    if "allow_settled_absent" in stop_key_params and isinstance(req_data, dict):
+                        created_at = float(req_data.get("_created_at") or 0.0)
+                        misses = sup._uncertain_cleanup_misses.get(pending_dk, 0)
+                        if (
+                            misses >= 1
+                            and (ts - created_at) >= sup._uncertain_cleanup_settle_seconds
+                        ):
+                            stop_kwargs["allow_settled_absent"] = True
+                    if sup._bridge.stop_session_by_dedup_key(
+                        pending_dk,
+                        stop_dedup_key=stop_dedup_key_for(tid, pending_dk),
+                        **stop_kwargs,
+                    ):
+                        sup._uncertain_cleanup_misses.pop(pending_dk, None)
+                        sup._store.complete_session_cleanup(pending_dk)
+                    else:
+                        sup._uncertain_cleanup_misses[pending_dk] = (
+                            sup._uncertain_cleanup_misses.get(pending_dk, 0) + 1
+                        )
+            except Exception as exc:
+                log.warning("Deferred session teardown failed for %s: %s", pending_dk, exc)
+                report.errors.append(f"session_cleanup:{tid}:{exc}")
+
+        if sup._workspaces is not None:
+            for wt_id, tid, cleanup_repo in sup._store.list_workspace_cleanups_with_repo(
+                repo=sup._repo, target=sup._target, labels=sup._labels
+            ):
+                try:
+                    if sup._release_workspace_scoped(wt_id, task_id=tid, repo=cleanup_repo):
+                        sup._store.complete_workspace_cleanup(wt_id)
+                        report.cleaned_attachments.append(tid)
+                except Exception as exc:
+                    log.warning("Deferred workspace release failed for %s: %s", wt_id, exc)
+                    report.errors.append(f"workspace_cleanup:{tid}:{exc}")
+            for ws_dk, tid, cleanup_repo in sup._store.list_workspace_key_cleanups_with_repo(
+                repo=sup._repo, target=sup._target, labels=sup._labels
+            ):
+                try:
+                    if sup._release_workspace_by_key_scoped(ws_dk, task_id=tid, repo=cleanup_repo):
+                        sup._store.complete_workspace_key_cleanup(ws_dk)
+                        report.cleaned_attachments.append(tid)
+                except Exception as exc:
+                    log.warning("Deferred keyed workspace release failed for %s: %s", ws_dk, exc)
+                    report.errors.append(f"workspace_key_cleanup:{tid}:{exc}")
 
     def _require_idempotent_delivery_support(self) -> None:
         """Fail closed before resuming or marking delivery if receiver-side deduplication is unavailable."""

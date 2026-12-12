@@ -450,7 +450,6 @@ class QueueSteeringMixin:
     def steer_receipt(self, task_id: str, request_id: str) -> dict[str, Any] | None:
         """Original acceptance plus current consumption/original-wake observation."""
         v2_status: str | None = None
-        v2_consumed: float | None = None
         with self._connect() as conn:
             conn.execute("BEGIN")
             row = conn.execute(
@@ -474,7 +473,7 @@ class QueueSteeringMixin:
             if row["wake_operation_id"] is None and isinstance(raw_v2_inbox_id, int):
                 from .core_v2.bridge_sync import read_core_v2_inbox_wake_status
 
-                v2_status, v2_consumed = read_core_v2_inbox_wake_status(
+                v2_status, _v2_consumed = read_core_v2_inbox_wake_status(
                     conn, task_id, raw_v2_inbox_id
                 )
             conn.execute("COMMIT")
@@ -483,7 +482,7 @@ class QueueSteeringMixin:
         wake = WakeOperation._from_row(wake_row) if wake_row is not None else None
         return {
             "acceptance": acceptance,
-            "consumed_at": row["taken_at"] if row["taken_at"] is not None else v2_consumed,
+            "consumed_at": row["taken_at"],
             "wake": asdict(wake) if wake is not None else None,
             "wake_status": (
                 wake.status

@@ -171,79 +171,8 @@ class SupervisorV2(_SupervisorRoundsMixin):
         ts = time.time() if now is None else float(now)
         report = CycleReport()
 
-        # 1a. Drain deferred session-teardown obligations FIRST so a still-running
-        # worker is stopped before its workspace can ever be released underneath it.
-        stop_key_params = inspect.signature(self._bridge.stop_session_by_dedup_key).parameters
-        for pending_dk, tid, known_sid in self._store.list_session_cleanups(
-            repo=self._repo, target=self._target, labels=self._labels
-        ):
-            try:
-                if known_sid is not None:
-                    self._bridge.stop_session(
-                        known_sid,
-                        dedup_key=stop_dedup_key_for(tid, known_sid),
-                    )
-                    self._store.complete_session_cleanup(pending_dk)
-                else:
-                    stop_kwargs: dict[str, Any] = {}
-                    req_data = self._store.get_session_cleanup_request(pending_dk)
-                    if "creation_request" in stop_key_params and req_data is not None:
-                        stop_kwargs["creation_request"] = req_data
-                    if "project" in stop_key_params and self._workspaces is not None:
-                        resolve_fn = getattr(self._workspaces, "resolve_project", None)
-                        req_repo = (
-                            str(req_data["repo"])
-                            if isinstance(req_data, dict) and req_data.get("repo")
-                            else self._repo
-                        )
-                        if callable(resolve_fn) and req_repo:
-                            stop_kwargs["project"] = str(resolve_fn(req_repo))
-                    if "allow_settled_absent" in stop_key_params and isinstance(req_data, dict):
-                        created_at = float(req_data.get("_created_at") or 0.0)
-                        misses = self._uncertain_cleanup_misses.get(pending_dk, 0)
-                        if (
-                            misses >= 1
-                            and (ts - created_at) >= self._uncertain_cleanup_settle_seconds
-                        ):
-                            stop_kwargs["allow_settled_absent"] = True
-                    if self._bridge.stop_session_by_dedup_key(
-                        pending_dk,
-                        stop_dedup_key=stop_dedup_key_for(tid, pending_dk),
-                        **stop_kwargs,
-                    ):
-                        self._uncertain_cleanup_misses.pop(pending_dk, None)
-                        self._store.complete_session_cleanup(pending_dk)
-                    else:
-                        self._uncertain_cleanup_misses[pending_dk] = (
-                            self._uncertain_cleanup_misses.get(pending_dk, 0) + 1
-                        )
-            except Exception as exc:
-                log.warning("Deferred session teardown failed for %s: %s", pending_dk, exc)
-                report.errors.append(f"session_cleanup:{tid}:{exc}")
-
-        # 1b. Drain deferred workspace-cleanup obligations in scope via agent-worktrees
-        # (gated by SQL on no remaining session teardown for the same task).
-        if self._workspaces is not None:
-            for wt_id, tid, cleanup_repo in self._store.list_workspace_cleanups_with_repo(
-                repo=self._repo, target=self._target, labels=self._labels
-            ):
-                try:
-                    if self._release_workspace_scoped(wt_id, task_id=tid, repo=cleanup_repo):
-                        self._store.complete_workspace_cleanup(wt_id)
-                        report.cleaned_attachments.append(tid)
-                except Exception as exc:
-                    log.warning("Deferred workspace release failed for %s: %s", wt_id, exc)
-                    report.errors.append(f"workspace_cleanup:{tid}:{exc}")
-            for ws_dk, tid, cleanup_repo in self._store.list_workspace_key_cleanups_with_repo(
-                repo=self._repo, target=self._target, labels=self._labels
-            ):
-                try:
-                    if self._release_workspace_by_key_scoped(ws_dk, task_id=tid, repo=cleanup_repo):
-                        self._store.complete_workspace_key_cleanup(ws_dk)
-                        report.cleaned_attachments.append(tid)
-                except Exception as exc:
-                    log.warning("Deferred keyed workspace release failed for %s: %s", ws_dk, exc)
-                    report.errors.append(f"workspace_key_cleanup:{tid}:{exc}")
+        # 1a/1b. Drain deferred session-teardown and workspace-cleanup obligations first.
+        self._drain_deferred_cleanups(ts=ts, report=report)
 
         # 2. Reconcile active attachments in scope BEFORE expiring leases so a still-live
         # bridge session surviving a supervisor pause is adopted rather than duplicated.
@@ -776,6 +705,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
         # 4b. Then dispatch fresh queued tasks (and woken suspended tasks) up to max_concurrent.
         active_count = self._active_held_count()
         retrying_pending = True
+        first_fresh_check = True
         while True:
             if retrying_pending:
                 claimed = self._store.claim_next(
@@ -797,6 +727,10 @@ class SupervisorV2(_SupervisorRoundsMixin):
             else:
                 if active_count >= self._max_concurrent:
                     break
+                if not first_fresh_check and not self._governance_ready("pre-mutation:admit"):
+                    report.paused = True
+                    break
+                first_fresh_check = False
                 claimed = self._store.claim_next(
                     self._supervisor_id,
                     repo=self._repo,
@@ -848,6 +782,19 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         now=ts,
                     )
                     freshly_allocated_wt = None
+                if not launch_attempted and not self._governance_ready("pre-mutation:launch"):
+                    self._store.yield_claimed_attempt(
+                        claimed.id,
+                        self._supervisor_id,
+                        expected_attempt=claimed.attempt,
+                        note="governance_deferred",
+                        retry_after=0.0,
+                        preserve_pending=bool(worktree_id or claimed.pending_worktree_id),
+                        launch_attempted=False,
+                        now=ts,
+                    )
+                    report.paused = True
+                    break
                 workspace_project: str | None = None
                 if self._workspaces is not None:
                     resolve_fn = getattr(self._workspaces, "resolve_project", None)
