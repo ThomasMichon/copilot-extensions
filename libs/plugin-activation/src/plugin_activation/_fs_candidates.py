@@ -23,9 +23,12 @@ _manifest_cache: collections.OrderedDict[
 ] = collections.OrderedDict()
 
 
+def _cache_enabled() -> bool:
+    """Use stat-keyed caching only on POSIX where ``st_ctime_ns`` tracks inode changes."""
+    return os.name != "nt"
+
+
 def _manifest_stat_key(info: os.stat_result) -> tuple[int, int, int, int, int]:
-    if os.name == "nt":
-        return (0, 0, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
     return (info.st_ino, info.st_dev, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
 
 
@@ -68,9 +71,10 @@ def _manifest_name(root: Path) -> tuple[str | None, str | None, bool]:
             or _is_reparse(info)
         ):
             return None, "plugin manifest must be a regular non-reparse file", False
+        use_cache = _cache_enabled()
         cache_key = str(path)
         stat_key = _manifest_stat_key(info)
-        settled = (time.time_ns() - info.st_mtime_ns) >= _MANIFEST_SETTLE_NS
+        settled = use_cache and (time.time_ns() - info.st_mtime_ns) >= _MANIFEST_SETTLE_NS
         if settled:
             with _manifest_cache_lock:
                 cached = _manifest_cache.get(cache_key)

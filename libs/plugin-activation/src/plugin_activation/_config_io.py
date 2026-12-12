@@ -27,9 +27,12 @@ _yaml_cache: collections.OrderedDict[
 ] = collections.OrderedDict()
 
 
+def _cache_enabled() -> bool:
+    """Use stat-keyed caching only on POSIX where ``st_ctime_ns`` tracks inode changes."""
+    return os.name != "nt"
+
+
 def _yaml_stat_key(st: os.stat_result) -> tuple[int, int, int, int, int]:
-    if os.name == "nt":
-        return (0, 0, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
     return (st.st_ino, st.st_dev, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
 
 
@@ -198,9 +201,10 @@ def _load_yaml_object(path: Path) -> tuple[ScanAuthority, dict[object, Any], lis
                 )
             ],
         )
+    use_cache = _cache_enabled()
     stat_key = _yaml_stat_key(st)
     now_ns = time.time_ns()
-    if now_ns - st.st_mtime_ns >= _YAML_SETTLE_NS:
+    if use_cache and now_ns - st.st_mtime_ns >= _YAML_SETTLE_NS:
         with _yaml_cache_lock:
             cached = _yaml_cache.get(cache_key)
             if cached is not None and cached[0] == stat_key:
@@ -262,7 +266,7 @@ def _load_yaml_object(path: Path) -> tuple[ScanAuthority, dict[object, Any], lis
             ],
         )
     read_key = _yaml_stat_key(st_read)
-    if read_key == stat_key and (time.time_ns() - st_read.st_mtime_ns) >= _YAML_SETTLE_NS:
+    if use_cache and read_key == stat_key and (time.time_ns() - st_read.st_mtime_ns) >= _YAML_SETTLE_NS:
         with _yaml_cache_lock:
             _yaml_cache[cache_key] = (read_key, copy.deepcopy(data))
             _yaml_cache.move_to_end(cache_key)
