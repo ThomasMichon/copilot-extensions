@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import inspect
 import logging
 from typing import TYPE_CHECKING, Any, cast
@@ -74,10 +75,11 @@ class _SupervisorRoundsMixin:
             return bridge_session_id
         resumed: Any
         if state == "idle":
+            params: Mapping[str, inspect.Parameter] = {}
             try:
                 params = inspect.signature(resume_fn).parameters
             except (TypeError, ValueError):
-                params = {}
+                pass
             if "allow_already_active" in params or any(
                 p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
             ):
