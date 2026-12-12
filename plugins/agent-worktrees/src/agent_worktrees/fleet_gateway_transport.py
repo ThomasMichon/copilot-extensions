@@ -9,10 +9,13 @@ federation without an N x N SSH mesh.
 
 from __future__ import annotations
 
+import errno
 import http.client
 import io
 import json
 import math
+import os
+import select
 import socket
 import ssl
 import threading
@@ -373,18 +376,53 @@ class GatewayHubAdapter:
         deadline = time.monotonic() + timeout_s
         raw_sock: socket.socket | None = None
         last_exc: Exception | None = None
-        while not stop_event.is_set():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+        in_progress = {
+            errno.EINPROGRESS,
+            errno.EWOULDBLOCK,
+            errno.EALREADY,
+            10035,  # WSAEWOULDBLOCK on Windows
+            10036,  # WSAEINPROGRESS on Windows
+        }
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise PeerTransportError(f"gateway DNS resolution failed for {host}: {exc}") from exc
+
+        for family, socktype, proto, _canonname, sockaddr in infos:
+            if stop_event.is_set():
+                raise PeerTransportError("gateway connection cancelled")
+            if deadline - time.monotonic() <= 0:
                 raise PeerTransportError(f"gateway connect timed out after {timeout_s:.1f}s") from last_exc
+            sock = socket.socket(family, socktype, proto)
             try:
-                raw_sock = socket.create_connection((host, port), timeout=min(0.25, remaining))
+                sock.setblocking(False)
+                err = sock.connect_ex(sockaddr)
+                if err not in (0, *in_progress):
+                    raise OSError(err, os.strerror(err))
+                while err != 0:
+                    if stop_event.is_set():
+                        raise PeerTransportError("gateway connection cancelled")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"gateway connect timed out after {timeout_s:.1f}s")
+                    _, writable, exceptional = select.select([], [sock], [sock], min(0.25, remaining))
+                    if writable or exceptional:
+                        so_err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                        if so_err != 0:
+                            raise OSError(so_err, os.strerror(so_err))
+                        break
+                sock.setblocking(True)
+                raw_sock = sock
                 break
-            except TimeoutError as exc:
+            except PeerTransportError:
+                sock.close()
+                raise
+            except OSError as exc:
                 last_exc = exc
-                continue
+                sock.close()
+
         if raw_sock is None:
-            raise PeerTransportError("gateway connection cancelled")
+            raise PeerTransportError(f"gateway connect failed for {host}:{port}: {last_exc}") from last_exc
 
         if not use_tls:
             return raw_sock
