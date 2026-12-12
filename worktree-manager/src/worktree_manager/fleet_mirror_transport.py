@@ -1,0 +1,205 @@
+"""Bounded, cancellation-owned transport for the resident ``fleet-mirror-feed``."""
+
+from __future__ import annotations
+
+import json
+import select
+import socket
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+from .worktree_feed_contract import FeedUnavailable
+
+_MAX_HEALTH_BYTES = 80 * 1024
+_MAX_MIRROR_FRAME_BYTES = 256 * 1024
+_MIRROR_IDLE_TIMEOUT_S = 10.0
+_ENV_NAME_BY_LABEL: dict[str, str] = {"Win": "windows", "WSL": "wsl", "Linux": "linux"}
+
+
+def _request(token: str, action: str, payload: dict[str, Any]) -> bytes:
+    return (
+        json.dumps(
+            {"version": 1, "token": token, "action": action, "payload": payload},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        + b"\n"
+    )
+
+
+def _health_line(
+    sock: socket.socket,
+    *,
+    alive: Callable[[], bool],
+    deadline: float,
+) -> bytes | None:
+    pending = bytearray()
+    while alive():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("resident health response timed out")
+        readable, _, _ = select.select([sock], [], [], min(remaining, 0.1))
+        if not readable:
+            continue
+        chunk = sock.recv(8192)
+        if not chunk:
+            raise FeedUnavailable("resident authentication/health response is missing", retry=False)
+        pending.extend(chunk)
+        if len(pending) > _MAX_HEALTH_BYTES:
+            raise FeedUnavailable("resident health response exceeds its bound", retry=False)
+        if b"\n" in pending:
+            return bytes(pending)
+    return None
+
+
+def origin_env_id_for_source(source: Any, *, machine_ssh_kind: str) -> str | None:
+    """Map a remote machine-SSH Picker source to its canonical ``<machine>:<env>`` mirror key."""
+    if getattr(source, "local", False) or getattr(source, "source_kind", "") != machine_ssh_kind:
+        return None
+    env_name = _ENV_NAME_BY_LABEL.get(str(getattr(source, "env", "")))
+    machine = str(getattr(source, "machine", "") or "").strip().lower()
+    if not env_name or not machine:
+        return None
+    return f"{machine}:{env_name}"
+
+
+def fleet_mirror_frames(
+    root: Path,
+    project: str,
+    *,
+    origin_env_id: str,
+    alive: Callable[[], bool],
+    startup_timeout: float,
+) -> Iterator[dict[str, Any]]:
+    """Stream mirrored remote peer state from the local resident ``fleet-mirror-feed``."""
+    from zdd import routing
+
+    startup_deadline = time.monotonic() + startup_timeout
+    endpoint = routing.read_active_endpoint(root / "status-monitor-routing")
+    if endpoint is None:
+        raise FeedUnavailable("resident fleet-mirror endpoint is unavailable")
+    if endpoint.client_host not in {"127.0.0.1", "::1"}:
+        raise FeedUnavailable("local resident route is not loopback", retry=False)
+    token = (root / "status-monitor-control.token").read_text(encoding="utf-8").strip()
+    if not token:
+        raise FeedUnavailable("resident owner token is unavailable", retry=False)
+    try:
+        with socket.create_connection(
+            (endpoint.client_host, endpoint.port), timeout=min(startup_timeout, 0.25),
+        ) as health:
+            health.sendall(_request(token, "health", {}))
+            health_raw = _health_line(health, alive=alive, deadline=startup_deadline)
+        if health_raw is None:
+            return
+        response = json.loads(health_raw)
+        state = response.get("result") if isinstance(response, dict) else None
+        if (
+            not isinstance(state, dict)
+            or not isinstance(state.get("capabilities"), list)
+            or "fleet-mirror-v1" not in state["capabilities"]
+        ):
+            raise FeedUnavailable("resident lacks fleet-mirror-v1", retry=False, connected=False)
+        if state.get("status") == "draining":
+            raise FeedUnavailable("resident is draining", connected=True)
+        payload: dict[str, Any] = {
+            "contract_version": 1,
+            "project": project,
+            "origin_env_id": origin_env_id,
+        }
+        with socket.create_connection(
+            (endpoint.client_host, endpoint.port), timeout=min(startup_timeout, 0.25),
+        ) as sock:
+            sock.sendall(_request(token, "fleet-mirror-feed", payload))
+            buf = bytearray()
+            deadline = startup_deadline
+            while alive():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise FeedUnavailable(
+                        "resident fleet-mirror feed missed its startup/heartbeat deadline",
+                        connected=True,
+                    )
+                readable, _, _ = select.select([sock], [], [], min(remaining, 0.1))
+                if not readable:
+                    continue
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise FeedUnavailable("resident fleet-mirror feed disconnected without going-away")
+                buf.extend(chunk)
+                while b"\n" in buf:
+                    line, _, rest = buf.partition(b"\n")
+                    buf = bytearray(rest)
+                    if len(line) > _MAX_MIRROR_FRAME_BYTES:
+                        raise ValueError("resident fleet-mirror feed exceeded its frame bound")
+                    frame = json.loads(line)
+                    if not isinstance(frame, dict):
+                        raise ValueError("resident fleet-mirror feed emitted a non-object frame")
+                    kind = frame.get("type")
+                    if kind in {"snapshot", "heartbeat"}:
+                        deadline = time.monotonic() + _MIRROR_IDLE_TIMEOUT_S
+                    yield frame
+                    if not alive() or kind in {"going-away", "error"}:
+                        return
+                if len(buf) > _MAX_MIRROR_FRAME_BYTES:
+                    raise ValueError("resident fleet-mirror feed exceeded its frame bound")
+    except (ConnectionRefusedError, ConnectionResetError, BrokenPipeError) as error:
+        raise FeedUnavailable(f"resident fleet-mirror feed disconnected: {error}") from error
+    except TimeoutError as error:
+        raise FeedUnavailable("resident fleet-mirror response timed out", retry=False) from error
+
+
+def consume_peer_feed(
+    root: Path,
+    project: str,
+    *,
+    origin_env_id: str,
+    alive: Callable[[], bool],
+    startup_timeout: float,
+    on_snapshot: Callable[[list[dict[str, Any]], dict[str, Any]], None],
+) -> str | None:
+    """Consume a remote peer's mirrored rows; return ``None`` if the peer is unsubscribed."""
+    stream = fleet_mirror_frames(
+        root,
+        project,
+        origin_env_id=origin_env_id,
+        alive=alive,
+        startup_timeout=startup_timeout,
+    )
+    committed = False
+    try:
+        for frame in stream:
+            if not alive():
+                return "cancelled"
+            kind = frame.get("type")
+            if kind == "snapshot":
+                peers = frame.get("peers")
+                if not isinstance(peers, list) or not peers:
+                    return "fleet-mirror peer removed" if committed else None
+                peer = peers[0] if isinstance(peers[0], dict) else {}
+                conn_state = str(peer.get("conn_state", "") or "").strip().lower()
+                if conn_state == "live":
+                    availability: dict[str, Any] = {"status": "current"}
+                else:
+                    reason = str(peer.get("last_error") or f"Peer mirror {conn_state or 'unavailable'}")
+                    availability = {"status": "stale", "reason": reason}
+                rows = [
+                    entry["wt"]
+                    for entry in (frame.get("worktrees") or [])
+                    if isinstance(entry, dict) and isinstance(entry.get("wt"), dict)
+                ]
+                on_snapshot(rows, availability)
+                committed = True
+            elif kind == "going-away":
+                return f"resident fleet-mirror going away: {frame.get('reason') or 'closing'}"
+            elif kind == "error":
+                if not committed:
+                    return None
+                err = frame.get("error")
+                detail = err.get("message") if isinstance(err, dict) else None
+                raise FeedUnavailable(str(detail or "resident fleet-mirror error"), connected=True)
+        return "cancelled" if committed else None
+    finally:
+        close_fn = getattr(stream, "close", None)
+        if callable(close_fn):
+            close_fn()

@@ -1,0 +1,247 @@
+"""Strictly typed tests for resident fleet-mirror-feed transport and Picker LiveLoader consumer."""
+
+from __future__ import annotations
+
+import os
+import json
+import socket
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from worktree_manager import fleet_mirror_transport, resident_picker
+from worktree_manager.production_picker.picker_tui import data_ssh, loader_current_feed
+from worktree_manager.worktree_feed_contract import FeedUnavailable
+
+
+def _start_mock_monitor(
+    tmp_path: Path,
+    *,
+    capabilities: list[str],
+    feed_frames: list[dict[str, Any]],
+) -> tuple[Path, list[dict[str, Any]], threading.Thread, socket.socket]:
+    """Start a real loopback mock status-monitor control server for transport tests."""
+    from zdd import routing
+
+    root = tmp_path / "monitor-root"
+    root.mkdir(parents=True, exist_ok=True)
+    token = "test-control-token-123"
+    (root / "status-monitor-control.token").write_text(token + "\n", encoding="utf-8")
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = int(srv.getsockname()[1])
+    routing.publish_active(
+        root / "status-monitor-routing",
+        bind="127.0.0.1",
+        port=port,
+        pid=os.getpid(),
+    )
+
+    received: list[dict[str, Any]] = []
+
+    def _serve() -> None:
+        srv.settimeout(2.0)
+        for _ in range(4):
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(2.0)
+                raw = b""
+                while b"\n" not in raw:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    raw += chunk
+                if not raw:
+                    continue
+                req = json.loads(raw.decode("utf-8"))
+                received.append(req)
+                if req.get("action") == "health":
+                    reply = {
+                        "version": 1,
+                        "result": {"status": "ready", "capabilities": capabilities},
+                    }
+                    conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+                elif req.get("action") == "fleet-mirror-feed":
+                    for frame in feed_frames:
+                        conn.sendall((json.dumps(frame) + "\n").encode("utf-8"))
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    return root, received, thread, srv
+
+
+def test_fleet_mirror_frames_streams_snapshot_heartbeat_and_going_away(tmp_path: Path) -> None:
+    expected_frames = [
+        {
+            "type": "snapshot",
+            "contract_version": 1,
+            "mirror_seq": 4,
+            "peers": [{"origin_env_id": "node-b:linux", "project": "demo", "conn_state": "live"}],
+            "worktrees": [{"origin_env_id": "node-b:linux", "project": "demo", "wt": {"id": "wt-1"}}],
+        },
+        {"type": "heartbeat", "contract_version": 1, "mirror_seq": 4},
+        {"type": "going-away", "contract_version": 1, "reason": "shutdown", "mirror_seq": 4},
+    ]
+    root, received, thread, srv = _start_mock_monitor(
+        tmp_path,
+        capabilities=["worktrees-feed-v1", "fleet-mirror-v1"],
+        feed_frames=expected_frames,
+    )
+    try:
+        got = list(
+            fleet_mirror_transport.fleet_mirror_frames(
+                root,
+                "demo",
+                origin_env_id="node-b:linux",
+                alive=lambda: True,
+                startup_timeout=2.0,
+            )
+        )
+    finally:
+        srv.close()
+        thread.join(timeout=2.0)
+
+    assert [f["type"] for f in got] == ["snapshot", "heartbeat", "going-away"]
+    assert received[1]["action"] == "fleet-mirror-feed"
+    assert received[1]["payload"] == {
+        "contract_version": 1,
+        "project": "demo",
+        "origin_env_id": "node-b:linux",
+    }
+
+
+def test_fleet_mirror_frames_rejects_missing_capability(tmp_path: Path) -> None:
+    root, _received, thread, srv = _start_mock_monitor(
+        tmp_path,
+        capabilities=["worktrees-feed-v1"],
+        feed_frames=[],
+    )
+    try:
+        with pytest.raises(FeedUnavailable, match="fleet-mirror-v1"):
+            list(
+                fleet_mirror_transport.fleet_mirror_frames(
+                    root,
+                    "demo",
+                    origin_env_id="node-b:linux",
+                    alive=lambda: True,
+                    startup_timeout=2.0,
+                )
+            )
+    finally:
+        srv.close()
+        thread.join(timeout=2.0)
+
+
+class _DummyLoader(loader_current_feed.CurrentFeedMixin):
+    def __init__(self, source: data_ssh.Source) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = threading.Event()
+        self._gen: dict[str, int] = {source.cache_key: 1}
+        self._records: dict[str, list[dict[str, Any]]] = {}
+        self._state: dict[str, str] = {}
+        self._error: dict[str, Any] = {}
+        self._feed_complete: dict[str, Any] = {}
+        self._feed_backoff: dict[str, float] = {}
+        self._all_sources = [source]
+        self._pinged_only: set[str] = set()
+        self._stream_incomplete: dict[str, int] = {}
+        self.spawned_ssh = False
+
+    def _spawn_stream(self, _argv: list[str]) -> Any:
+        self.spawned_ssh = True
+        raise FeedUnavailable("fallback-ssh-invoked", retry=False)
+
+    def _untrack(self, _proc: Any) -> None:
+        pass
+
+
+def _remote_source() -> Any:
+    source_cls: Any = data_ssh.Source
+    return source_cls(
+        "node-b",
+        "Linux",
+        ["ssh", "node-b", "agent-worktrees list"],
+        local=False,
+        alias="node-b",
+        shell="bash",
+    )
+
+
+def test_loader_consumes_local_fleet_mirror_without_spawning_ssh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _remote_source()
+    loader = _DummyLoader(source)
+    monkeypatch.setattr(data_ssh, "_project", lambda: "demo")
+    monkeypatch.setattr(resident_picker, "root_for", lambda _proj: tmp_path)
+
+    sample_wt = {
+        "id": "wt-b1",
+        "branch": "worktree/wt-b1",
+        "path": "/srv/demo/wt-b1",
+        "repo": "demo",
+        "machine": "node-b",
+        "platform": "linux",
+        "status": "active",
+        "title": "Remote worktree",
+        "codename": "wt-b1",
+    }
+
+    def _fake_mirror_frames(
+        _root: Path, _project: str, *, origin_env_id: str, alive: Any, startup_timeout: float
+    ) -> Any:
+        del alive, startup_timeout
+        assert origin_env_id == "node-b:linux"
+        yield {
+            "type": "snapshot",
+            "peers": [{"origin_env_id": "node-b:linux", "project": "demo", "conn_state": "live"}],
+            "worktrees": [{"origin_env_id": "node-b:linux", "project": "demo", "wt": sample_wt}],
+        }
+        yield {
+            "type": "snapshot",
+            "peers": [
+                {
+                    "origin_env_id": "node-b:linux",
+                    "project": "demo",
+                    "conn_state": "disconnected",
+                    "last_error": "ssh timeout",
+                }
+            ],
+            "worktrees": [{"origin_env_id": "node-b:linux", "project": "demo", "wt": sample_wt}],
+        }
+        yield {"type": "going-away", "reason": "shutdown"}
+
+    monkeypatch.setattr(fleet_mirror_transport, "fleet_mirror_frames", _fake_mirror_frames)
+    reason = loader._feed_once(source, 1)
+    assert "going away" in reason
+    assert loader.spawned_ssh is False
+    assert loader._state[source.cache_key] == "ready"
+    assert [r["id"] for r in loader._records[source.cache_key]] == ["wt-b1"]
+    assert "ssh timeout" in str(loader._error[source.cache_key])
+
+
+def test_loader_falls_back_to_direct_ssh_when_peer_unsubscribed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _remote_source()
+    loader = _DummyLoader(source)
+    monkeypatch.setattr(data_ssh, "_project", lambda: "demo")
+    monkeypatch.setattr(resident_picker, "root_for", lambda _proj: tmp_path)
+
+    def _empty_mirror_frames(
+        _root: Path, _project: str, *, origin_env_id: str, alive: Any, startup_timeout: float
+    ) -> Any:
+        del origin_env_id, alive, startup_timeout
+        yield {"type": "snapshot", "peers": [], "worktrees": []}
+
+    monkeypatch.setattr(fleet_mirror_transport, "fleet_mirror_frames", _empty_mirror_frames)
+    with pytest.raises(FeedUnavailable, match="fallback-ssh-invoked"):
+        loader._feed_once(source, 1)
+    assert loader.spawned_ssh is True
