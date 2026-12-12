@@ -117,6 +117,7 @@ class _StoreAttachmentsMixin:
         included_inbox_ids: Sequence[int] = (),
         launch_prompt: str | None = None,
         launch_copilot_args: Sequence[str] | None = None,
+        launch_worktree_dir: str | None = None,
         execution_project: str | None = None,
         now: float | None = None,
     ) -> TaskRecordV2:
@@ -150,12 +151,23 @@ class _StoreAttachmentsMixin:
                         "UPDATE tasks SET pending_launch_attempted = 1, "
                         "pending_launch_prompt = COALESCE(pending_launch_prompt, ?), "
                         "pending_launch_copilot_args = COALESCE(pending_launch_copilot_args, ?), "
+                        "pending_launch_worktree_dir = COALESCE(pending_launch_worktree_dir, ?), "
                         "execution_project = COALESCE(execution_project, ?), "
                         "pending_delivery_inbox_ids = COALESCE(pending_delivery_inbox_ids, ?), "
                         "updated_at = ? WHERE id = ?",
-                        (launch_prompt, args_json, execution_project, ids_json, ts, task_id),
+                        (
+                            launch_prompt,
+                            args_json,
+                            launch_worktree_dir,
+                            execution_project,
+                            ids_json,
+                            ts,
+                            task_id,
+                        ),
                     )
                 else:
+                    # Preserve pending_launch_worktree_dir untouched on retries so pre-upgrade
+                    # worktree-only attempts (NULL) and worktree-only choices ("") never flip.
                     store._conn.execute(
                         "UPDATE tasks SET pending_launch_attempted = 1, "
                         "pending_launch_prompt = COALESCE(pending_launch_prompt, ?), "
@@ -334,7 +346,7 @@ class _StoreAttachmentsMixin:
                             "claimed_at = NULL, not_before = ?, "
                             "failure_count = COALESCE(failure_count, 0) + ?, "
                             "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
-                            "pending_launch_copilot_args = NULL, "
+                            "pending_launch_copilot_args = NULL, pending_launch_worktree_dir = NULL, "
                             "pending_delivery_inbox_ids = NULL, "
                             "updated_at = ? WHERE id = ?",
                             (not_before, fail_inc, ts, task_id),
@@ -356,7 +368,7 @@ class _StoreAttachmentsMixin:
                         "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                         "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                         "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
-                        "pending_launch_copilot_args = NULL, "
+                        "pending_launch_copilot_args = NULL, pending_launch_worktree_dir = NULL, "
                         "pending_delivery_key = NULL, "
                         "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                         "execution_key = NULL, updated_at = ? WHERE id = ?",
@@ -649,7 +661,7 @@ class _StoreAttachmentsMixin:
                         "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                         "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                         "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
-                        "pending_launch_copilot_args = NULL, "
+                        "pending_launch_copilot_args = NULL, pending_launch_worktree_dir = NULL, "
                         "pending_delivery_inbox_ids = NULL, "
                         "updated_at = ? WHERE id = ?",
                         (ts, ts, task_id),
@@ -669,6 +681,7 @@ class _StoreAttachmentsMixin:
                         "recovery_prompt = NULL, pending_dedup_key = NULL, "
                         "pending_worktree_id = NULL, pending_launch_attempted = 0, "
                         "pending_launch_prompt = NULL, pending_launch_copilot_args = NULL, "
+                        "pending_launch_worktree_dir = NULL, "
                         "pending_delivery_inbox_ids = NULL, "
                         "updated_at = ? WHERE id = ?",
                         (ts, task_id),
@@ -792,7 +805,7 @@ class _StoreAttachmentsMixin:
                     "recovery_prompt = NULL, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
-                    "pending_launch_copilot_args = NULL, "
+                    "pending_launch_copilot_args = NULL, pending_launch_worktree_dir = NULL, "
                     "pending_delivery_key = NULL, "
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                     "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "

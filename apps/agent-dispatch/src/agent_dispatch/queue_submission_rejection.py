@@ -182,6 +182,7 @@ class QueueSubmissionRejectionMixin:
                             ("pending_launch_attempted", "0"),
                             ("pending_launch_prompt", "NULL"),
                             ("pending_launch_copilot_args", "NULL"),
+                            ("pending_launch_worktree_dir", "NULL"),
                             ("pending_delivery_key", "NULL"),
                             ("pending_delivery_prompt", "NULL"),
                             ("pending_delivery_inbox_ids", "NULL"),

@@ -151,7 +151,7 @@ class _StoreLifecycleMixin:
                         "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                         "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                         "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
-                        "pending_launch_copilot_args = NULL, "
+                        "pending_launch_copilot_args = NULL, pending_launch_worktree_dir = NULL, "
                         "pending_delivery_key = NULL, "
                         "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                         "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "
@@ -258,7 +258,7 @@ class _StoreLifecycleMixin:
                     "suspend_reason = ?, not_before = 0.0, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
-                    "pending_launch_copilot_args = NULL, "
+                    "pending_launch_copilot_args = NULL, pending_launch_worktree_dir = NULL, "
                     "pending_delivery_key = NULL, "
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                     "updated_at = ? WHERE id = ?",
@@ -532,6 +532,7 @@ class _StoreLifecycleMixin:
                     if awaiting_verification and task.pending_launch_copilot_args is not None
                     else None
                 )
+                next_pending_wd = task.pending_launch_worktree_dir if awaiting_verification else None
                 store._conn.execute(
                     "UPDATE tasks SET status = ?, owner = NULL, result = ?, lease_until = NULL, "
                     "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
@@ -540,6 +541,7 @@ class _StoreLifecycleMixin:
                     "recovery_prompt = NULL, not_before = 0.0, pending_dedup_key = ?, "
                     "pending_worktree_id = ?, pending_launch_attempted = ?, "
                     "pending_launch_prompt = ?, pending_launch_copilot_args = ?, "
+                    "pending_launch_worktree_dir = ?, "
                     "pending_delivery_key = NULL, pending_delivery_prompt = NULL, "
                     "pending_delivery_inbox_ids = NULL, updated_at = ? WHERE id = ?",
                     (
@@ -550,6 +552,7 @@ class _StoreLifecycleMixin:
                         next_pending_la,
                         next_pending_lp,
                         next_pending_ca,
+                        next_pending_wd,
                         ts,
                         task_id,
                     ),
@@ -733,7 +736,7 @@ class _StoreLifecycleMixin:
                     "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_launch_prompt = NULL, "
-                    "pending_launch_copilot_args = NULL, "
+                    "pending_launch_copilot_args = NULL, pending_launch_worktree_dir = NULL, "
                     "pending_delivery_key = NULL, "
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                     "pending_closeout_delivery_key = NULL, pending_closeout_delivery_prompt = NULL, "
