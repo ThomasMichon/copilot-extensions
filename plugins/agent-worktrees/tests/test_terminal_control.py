@@ -1025,49 +1025,46 @@ def test_review_round3_keyed_close_knowledge_sibling_and_incarnation_parity(
     assert replayed_dir["replayed"] is True
 
 
-def test_wezterm_socket_discovery_ignores_txt_logs_and_finds_windows_sock(
+def test_wezterm_socket_discovery_ignores_txt_logs_and_preserves_native_sock_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake_home = tmp_path / "home"
     wez_dir = fake_home / ".local" / "share" / "wezterm"
     wez_dir.mkdir(parents=True)
-    # Realistic ~/.local/share/wezterm/ layout: log files alongside standalone 'sock'.
+    # Realistic Windows ~/.local/share/wezterm/ layout: log files alongside standalone 'sock'.
     (wez_dir / "log").write_text("", encoding="utf-8")
     (wez_dir / "wezterm-mux-server.exe-log-47044.txt").write_text("log line\n", encoding="utf-8")
     (wez_dir / "wezterm.exe-log-44308.txt").write_text("cli log\n", encoding="utf-8")
     (wez_dir / "gui-sock-dir").mkdir()
-    sock = wez_dir / "sock"
-    _make_mock_sock(sock)
+    _make_mock_sock(wez_dir / "sock")
 
     monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
     monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
 
     backend = terminal_control.WezTermCliBackend()
-    found = backend._discover_candidate_sockets()
-    assert found == [sock]
-    selected, key, _ = backend._select_socket()
-    assert selected == sock
-    assert key is not None and "sock" in key
+    # Must never select .txt/.log files or override native WezTerm domain/sock selection.
+    assert backend._discover_candidate_sockets() == []
+    assert backend._build_subprocess_env() == (None, None)
 
-    # On POSIX, a regular file named 'sock' in XDG_RUNTIME_DIR must not hide a real fallback socket.
-    if os.name != "nt":
-        xdg_wez = tmp_path / "xdg" / "wezterm"
-        xdg_wez.mkdir(parents=True)
-        (xdg_wez / "sock").write_text("not-a-socket", encoding="utf-8")
-        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "xdg"))
-        assert backend._discover_candidate_sockets() == [sock]
-        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
-
-    # Primary names (gui-sock-*, wezterm-mux-*) take precedence over standalone 'sock' without causing a tie.
+    # Named primary sockets (gui-sock-*, wezterm-mux-dev) are still discovered cleanly.
     gui_sock = wez_dir / "gui-sock-9999"
     _make_mock_sock(gui_sock)
     assert backend._discover_candidate_sockets() == [gui_sock]
     selected_gui, _, _ = backend._select_socket()
     assert selected_gui == gui_sock
 
-    # Configured wezterm-mux-dev socket is still accepted while .txt/.log siblings remain excluded.
+    # On POSIX, a regular file named gui-sock-* in XDG_RUNTIME_DIR must not hide a real fallback socket.
+    if os.name != "nt":
+        xdg_wez = tmp_path / "xdg" / "wezterm"
+        xdg_wez.mkdir(parents=True)
+        (xdg_wez / "gui-sock-fake").write_text("not-a-socket", encoding="utf-8")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "xdg"))
+        assert backend._discover_candidate_sockets() == [gui_sock]
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+
+    # Configured wezterm-mux-dev socket is accepted while .txt/.log siblings remain excluded.
     gui_sock.unlink()
     mux_dev = wez_dir / "wezterm-mux-dev"
     _make_mock_sock(mux_dev)
