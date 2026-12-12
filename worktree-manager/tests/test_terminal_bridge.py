@@ -11,6 +11,11 @@ import pytest
 from worktree_manager import machine_roster, terminal_bridge, terminal_bridge_cli, wezterm_lua
 
 
+@pytest.fixture(autouse=True)
+def _isolate_worktree_manager_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WORKTREE_MANAGER_HOME", str(tmp_path / "wm-home"))
+
+
 def test_format_tab_title_encodes_machine_codename_id_disposition_and_pulse() -> None:
     title = terminal_bridge.format_tab_title(
         machine="dev-box",
@@ -344,8 +349,7 @@ def test_plan_and_apply_tab_reconcile() -> None:
 
     applied = terminal_bridge.apply_tab_reconcile(plan, dry_run=False, terminal_caller=fake_term)
     assert applied["ok"] is True
-    assert len(calls) == 3
-    assert [c["op"] for c in calls] == ["open", "open", "set_title"]
+    assert [c["op"] for c in calls] == ["open", "set_title", "open", "set_title", "set_title"]
 
 
 def test_render_wezterm_bridge_lua_and_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -510,7 +514,7 @@ def test_review_round2_pulse_ssh_scoped_roster_origin_matching_and_cache_only_lu
     ])
     assert rc_j == 0
     assert json.loads(capsys.readouterr().out)["action"] == "opened"
-    assert [c["op"] for c in jump_calls] == ["list", "open"]
+    assert [c["op"] for c in jump_calls] == ["list", "open", "set_title"]
 
     # 5 & 6. Lua bridge disables bare-ID fallback for duplicate worktree IDs and keeps update-status cache-only with backoff
     lua = wezterm_lua.render_wezterm_bridge_lua("demo-proj")
@@ -798,24 +802,40 @@ def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeat
         entry=wsl_entry,
     )
     assert res_open["ok"] is True and res_open["pane_id"] == 88
-    assert [x["op"] for x in seen_ops] == ["open", "list", "open"]
+    assert [x["op"] for x in seen_ops] == ["open", "list", "open", "set_title"]
     assert seen_ops[0]["operation_key"].startswith("wt-open:")
     assert len(seen_ops[0]["operation_key"]) <= 32
+    assert seen_ops[0]["tab_title"] == "[dev-box/WSL] calm-otter-1a2b"
     assert seen_ops[2]["operation_key"] != seen_ops[0]["operation_key"]
+    assert seen_ops[3]["title"] == "[dev-box/WSL] calm-otter-1a2b ✓"
 
-    # Changing tab_title or argv produces a distinct deterministic key (no invalid-request on reopen)
-    seen_reopen: list[str] = []
+    # Changing only disposition/pulse glyph keeps the SAME stable creation title and operation_key,
+    # whereas changing argv (e.g. parked vs live) produces a distinct deterministic key.
+    seen_glyph: list[str] = []
+    seen_argv: list[str] = []
 
-    def _capture_reopen(p: dict[str, Any]) -> dict[str, Any]:
-        seen_reopen.append(str(p["operation_key"]))
+    def _capture_glyph(p: dict[str, Any]) -> dict[str, Any]:
+        if p["op"] == "open":
+            seen_glyph.append(str(p["operation_key"]))
         return {"ok": True, "pane_id": 89}
+
+    def _capture_argv(p: dict[str, Any]) -> dict[str, Any]:
+        if p["op"] == "open":
+            seen_argv.append(str(p["operation_key"]))
+        return {"ok": True, "pane_id": 90}
 
     terminal_bridge.open_tab_idempotent(
         project="demo-proj", origin_env_id="dev-box:wsl", worktree_id="calm-otter-1a2b",
-        argv=["echo"], tab_title="[dev-box/WSL] calm-otter-1a2b ✚",
-        terminal_caller=_capture_reopen,
+        argv=["echo"], tab_title="[dev-box/WSL] calm-otter-1a2b ✚ ⟳",
+        terminal_caller=_capture_glyph, coord_db_path=tmp_path / "glyph-coord.sqlite3",
     )
-    assert seen_reopen[0] != seen_ops[0]["operation_key"]
+    assert seen_glyph[0] == seen_ops[0]["operation_key"]
+    terminal_bridge.open_tab_idempotent(
+        project="demo-proj", origin_env_id="dev-box:wsl", worktree_id="calm-otter-1a2b",
+        argv=["echo", "parked"], tab_title="[dev-box/WSL] calm-otter-1a2b ⏸",
+        terminal_caller=_capture_argv, coord_db_path=tmp_path / "argv-coord.sqlite3",
+    )
+    assert seen_argv[0] != seen_ops[0]["operation_key"]
 
     # apply_tab_reconcile passes entry + collision metadata so stale-receipt rediscovery reuses a live replacement pane
     rec_plan = terminal_bridge.plan_tab_reconcile(
@@ -828,11 +848,13 @@ def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeat
         rec_calls.append(dict(payload))
         if payload["op"] == "open":
             return {"ok": False, "error": {"code": "stale-receipt", "message": "stale"}}
+        if payload["op"] == "set_title":
+            return {"ok": True}
         return {"ok": True, "panes": [wsl_pane]}
 
     rec_res = terminal_bridge.apply_tab_reconcile(rec_plan, project="demo-proj", dry_run=False, terminal_caller=rec_caller)
     assert rec_res["ok"] is True
-    assert [c["op"] for c in rec_calls] == ["open", "list"]
+    assert [c["op"] for c in rec_calls] == ["open", "list", "set_title"]
     assert rec_res["applied"][0]["result"]["pane_id"] == 11
 
     # 4. Persistent feed ignores heartbeats + multipart non-commit frames, waking ONLY once per commit barrier
@@ -1023,6 +1045,8 @@ def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeat
         with caller_lock:
             if payload["op"] == "list":
                 return {"ok": True, "panes": list(live_replacement)}
+            if payload["op"] == "set_title":
+                return {"ok": True}
             key = str(payload["operation_key"])
             if ":r" not in key:
                 return {"ok": False, "error": {"code": "stale-receipt", "message": "stale"}}
@@ -1060,6 +1084,41 @@ def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeat
     g1 = terminal_bridge_cache._read_or_cas_generation(cas_db, "wt-open:shared", expected_gen=0)
     g2 = terminal_bridge_cache._read_or_cas_generation(cas_db, "wt-open:shared", expected_gen=0)
     assert g1 == 1 and g2 == 1
+
+    # 12. SSH routing resolves from configured origin (node-a:linux), ignoring reported display machine=node-b
+    from machine_transport import parse_machines_yaml
+
+    two_host_roster = parse_machines_yaml(
+        {
+            "machines": {
+                "node-a": {"display_name": "Node A", "ssh": {"environments": [{"name": "linux", "alias": "ssh-node-a", "shell": "bash"}]}},
+                "node-b": {"display_name": "Node B", "ssh": {"environments": [{"name": "linux", "alias": "ssh-node-b", "shell": "bash"}]}},
+            }
+        },
+        require_alias=False,
+    )
+    orig_loader = terminal_bridge._load_project_machine_roster
+    try:
+        terminal_bridge._load_project_machine_roster = lambda _p, **kw: two_host_roster
+        snap_origin = terminal_bridge.read_warm_snapshot(
+            "demo-proj",
+            resident_caller=lambda action, payload, **kw: (
+                {"ok": False} if action == "worktrees-read" else {
+                    "ok": True,
+                    "peers": [{
+                        "origin_env_id": "node-a:linux",
+                        "reporting_context": {"version": 1, "status": "resolved", "machine": "node-b", "environment": "linux"},
+                    }],
+                    "worktrees": [{
+                        "origin_env_id": "node-a:linux",
+                        "wt": {"id": "origin-wt-1234", "machine": "node-b", "status": "active", "state": "clean", "mux_session": True},
+                    }],
+                }
+            ),
+        )
+    finally:
+        terminal_bridge._load_project_machine_roster = orig_loader
+    assert snap_origin["entries"][0]["ssh_alias"] == "ssh-node-a"
 
 
 

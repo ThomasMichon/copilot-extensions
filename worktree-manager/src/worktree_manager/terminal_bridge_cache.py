@@ -91,6 +91,17 @@ def _read_or_cas_generation(
             return current
 
 
+def _stable_creation_title(tab_title: str, worktree_id: str, origin_env_id: str) -> str:
+    """Build a glyph/pulse-free creation title so concurrent opens share one key and fingerprint."""
+    match = terminal_bridge._BADGE_PREFIX_RE.match(tab_title or "")
+    if match:
+        return f"[{match.group(1).strip()}] {worktree_id}"
+    origin_machine, _, origin_env = (origin_env_id or "").partition(":")
+    if origin_machine:
+        return f"{terminal_bridge.format_machine_tag(origin_machine, origin_env)} {worktree_id}"
+    return worktree_id
+
+
 def open_tab_coordinated(
     *,
     project: str,
@@ -107,6 +118,7 @@ def open_tab_coordinated(
 ) -> dict[str, Any]:
     """Coordinate concurrent ``open`` and ``stale-receipt`` replacement retries per target."""
     key_origin = (origin_env_id or "local").strip().lower()
+    creation_title = _stable_creation_title(tab_title, worktree_id, key_origin)
     digest = hashlib.sha256(
         json.dumps(
             {
@@ -114,7 +126,7 @@ def open_tab_coordinated(
                 "origin_env_id": key_origin,
                 "worktree_id": worktree_id,
                 "argv": list(argv),
-                "tab_title": tab_title,
+                "tab_title": creation_title,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -128,19 +140,27 @@ def open_tab_coordinated(
     def _key_for(gen: int) -> str:
         return base_key if gen == 0 else f"{base_key}:r{gen}"
 
+    def _apply_live_title(result: dict[str, Any]) -> dict[str, Any]:
+        pane_id = result.get("pane_id")
+        if result.get("ok") is True and type(pane_id) is int and tab_title and tab_title != creation_title:
+            terminal_caller({"op": "set_title", "pane_id": pane_id, "title": tab_title})
+        return result
+
     with _target_lock(target):
         observed_gen = _read_or_cas_generation(db_path, base_key)
         payload: dict[str, Any] = {
             "op": "open",
             "argv": list(argv),
-            "tab_title": tab_title,
+            "tab_title": creation_title,
             "worktree_id": worktree_id,
             "operation_key": _key_for(observed_gen),
         }
         res = terminal_caller(payload)
         raw_err = res.get("error")
         err_map: Mapping[str, Any] = raw_err if isinstance(raw_err, Mapping) else {}
-        if res.get("ok") is True or err_map.get("code") != "stale-receipt":
+        if res.get("ok") is True:
+            return _apply_live_title(res)
+        if err_map.get("code") != "stale-receipt":
             return res
 
         # Rediscover live panes inside the per-target boundary before advancing generation.
@@ -163,11 +183,11 @@ def open_tab_coordinated(
                     )
                     and type(pane.get("pane_id")) is int
                 ):
-                    return {"ok": True, "pane_id": pane["pane_id"], "replayed": True}
+                    return _apply_live_title({"ok": True, "pane_id": pane["pane_id"], "replayed": True})
 
         # CAS-advance generation so concurrent stale-receipt callers converge on one shared key.
         next_gen = _read_or_cas_generation(db_path, base_key, expected_gen=observed_gen)
-        return terminal_caller({**payload, "operation_key": _key_for(next_gen)})
+        return _apply_live_title(terminal_caller({**payload, "operation_key": _key_for(next_gen)}))
 
 
 def default_title_cache_path(project: str, *, home_dir: Path | None = None) -> Path:

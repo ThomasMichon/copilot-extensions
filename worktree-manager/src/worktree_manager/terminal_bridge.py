@@ -707,16 +707,7 @@ def read_warm_snapshot(
                 origin = str(wrapper.get("origin_env_id") or "").strip().lower()
                 origin_machine, _, origin_env = origin.partition(":")
                 peer_reporter = peer_reporters.get(origin)
-                if peer_reporter is not None and peer_reporter.get("status") == "resolved":
-                    machine = str(peer_reporter.get("machine") or origin_machine or "").strip()
-                    env = str(peer_reporter.get("environment") or origin_env or "").strip()
-                elif peer_reporter is not None:
-                    machine = ""
-                    env = origin_env
-                else:
-                    machine = str(wt_row.get("machine") or origin_machine or "").strip()
-                    env = str(wt_row.get("environment") or wt_row.get("env") or origin_env or "").strip()
-                alias, shell = _resolve_peer_ssh(roster_entries, machine or origin_machine, env)
+                alias, shell = _resolve_peer_ssh(roster_entries, origin_machine, origin_env)
                 entry = _entry_from_row(
                     wt_row,
                     project=safe_project,
