@@ -300,42 +300,76 @@ def _has_copilot_auth_evidence(copilot_home: Path) -> bool:
     return False
 
 
-def _interpret_vault_status(returncode: int, stdout: str) -> tuple[bool, str]:
-    if returncode != 0:
-        return False, f"vault-status-exit-{returncode}"
+def _resolve_local_identity(
+    local_machine: str | None = None,
+    local_platform: str | None = None,
+) -> tuple[str, str]:
+    """Resolve local machine/platform using project/registry config before falling back to hostname."""
+    if local_machine is not None and local_platform is not None:
+        return local_machine, local_platform
+    resolved_machine = local_machine
+    resolved_platform = local_platform
+    try:
+        config = cfg.load_config()
+        if resolved_machine is None:
+            resolved_machine = (config.machine or "").strip() or cfg.detect_machine(
+                config.repo_dir, config=config
+            )
+        if resolved_platform is None:
+            resolved_platform = (config.platform or "").strip() or cfg.detect_platform()
+    except Exception:
+        pass
+    if not resolved_machine:
+        resolved_machine = cfg.detect_machine()
+    if not resolved_platform:
+        resolved_platform = cfg.detect_platform()
+    return resolved_machine, resolved_platform
+
+
+def _interpret_vault_readiness(returncode: int, stdout: str) -> tuple[bool, str]:
+    """Parse ``agent-vault installer-readiness`` JSON contract without unlocking."""
     try:
         data = json.loads(stdout)
     except ValueError:
-        return False, "vault-status-invalid-json"
-    if not isinstance(data, dict):
-        return False, "vault-status-invalid-payload"
-    if data.get("locked") is True or data.get("needs_unlock") is True:
-        return False, "vault-locked"
-    if data.get("unlocked") is False or data.get("ready") is False:
-        return False, "vault-not-ready"
-    status_text = str(data.get("status", "") or "").strip().lower()
-    if status_text in {"locked", "needs_unlock", "unavailable", "error"}:
-        return False, f"vault-{status_text}"
-    return True, ""
+        return False, f"vault-readiness-exit-{returncode}" if returncode != 0 else "vault-readiness-invalid-json"
+    if (
+        not isinstance(data, dict)
+        or data.get("schema") != "copilot-extensions.module-readiness"
+        or data.get("version") != 1
+    ):
+        return False, "vault-readiness-invalid-payload"
+    state = str(data.get("state", "") or "").strip().lower()
+    detail = str(data.get("detail", "") or "").strip().lower()
+    if state == "configuration-empty":
+        return True, ""
+    if state == "failed" or returncode != 0:
+        return False, "vault-unavailable"
+    if state == "ready":
+        if "currently locked" in detail:
+            return False, "vault-locked"
+        if "currently unlocked" in detail:
+            return True, ""
+        return False, "vault-readiness-ambiguous"
+    return False, f"vault-readiness-{state or 'unknown'}"
 
 
 def _check_vault_readiness(*, timeout_seconds: float = DEFAULT_AUTH_CHECK_TIMEOUT_SECONDS) -> tuple[bool, str]:
-    """Check installed ``agent-vault`` readiness non-interactively; no-op if vault is not installed."""
+    """Check installed ``agent-vault`` readiness non-interactively via ``installer-readiness``."""
     if peer_launch_adapter.explicit_context():
         try:
-            proc = peer_launch_adapter.run("agent-vault", "status", "--json", timeout=timeout_seconds)
+            proc = peer_launch_adapter.run("agent-vault", "installer-readiness", timeout=timeout_seconds)
         except ContextRefused:
             return False, "vault-peer-context-refused"
         if proc is None:
             return True, ""
-        return _interpret_vault_status(int(proc.returncode), proc.stdout or "")
+        return _interpret_vault_readiness(int(proc.returncode), proc.stdout or "")
 
     argv = _resolve_legacy_peer_launcher("agent-vault")
     if argv is None:
         return True, ""
     try:
         proc = subprocess.run(
-            [*argv, "status", "--json"],
+            [*argv, "installer-readiness"],
             capture_output=True,
             text=True,
             timeout=timeout_seconds,
@@ -343,15 +377,15 @@ def _check_vault_readiness(*, timeout_seconds: float = DEFAULT_AUTH_CHECK_TIMEOU
             **no_window_kwargs(),
         )
     except subprocess.TimeoutExpired:
-        return False, "vault-status-timeout"
+        return False, "vault-readiness-timeout"
     except OSError:
-        return False, "vault-status-os-error"
-    return _interpret_vault_status(int(proc.returncode), proc.stdout or "")
+        return False, "vault-readiness-os-error"
+    return _interpret_vault_readiness(int(proc.returncode), proc.stdout or "")
 
 
 def _default_auth_readiness_check() -> tuple[bool, str]:
     """Non-interactive credential readiness check covering Copilot auth and installed vault."""
-    if not _has_copilot_auth_evidence(Path.home() / ".copilot"):
+    if not _has_copilot_auth_evidence(cfg.copilot_home()):
         return False, "copilot-auth-unavailable"
     return _check_vault_readiness()
 
@@ -459,8 +493,7 @@ def detect_recovery_candidates(
     """
     resolve_liveness = liveness_probe if liveness_probe is not None else session_liveness
     resolve_mux = mux_probe if mux_probe is not None else _default_mux_probe
-    machine = local_machine if local_machine is not None else cfg.detect_machine()
-    platform_name = local_platform if local_platform is not None else cfg.detect_platform()
+    machine, platform_name = _resolve_local_identity(local_machine, local_platform)
     report = CrashDetectionReport(epoch=current_epoch, dry_run=dry_run)
     records = tracking.list_records(tracking_dir)
     if not records:
@@ -666,8 +699,7 @@ def reconcile_startup_policies(
     resolve_acp_launcher = acp_launcher if acp_launcher is not None else _default_acp_launcher
     resolve_sleep = sleep_fn if sleep_fn is not None else time.sleep
 
-    machine = local_machine if local_machine is not None else cfg.detect_machine()
-    platform_name = local_platform if local_platform is not None else cfg.detect_platform()
+    machine, platform_name = _resolve_local_identity(local_machine, local_platform)
 
     records = tracking.list_records(tracking_dir)
     if not records:

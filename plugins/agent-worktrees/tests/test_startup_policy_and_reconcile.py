@@ -634,34 +634,118 @@ def test_default_auth_readiness_checks_copilot_and_vault(
 ) -> None:
     fake_home = tmp_path / "home"
     (fake_home / ".copilot").mkdir(parents=True)
+    custom_copilot = tmp_path / "custom-copilot"
+    custom_copilot.mkdir(parents=True)
     monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+    monkeypatch.setenv("COPILOT_HOME", str(custom_copilot))
     for var in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(peer_launch_adapter, "explicit_context", lambda: False)
     monkeypatch.setattr(startup_reconcile, "_resolve_legacy_peer_launcher", lambda _peer: None)
 
-    # Empty ~/.copilot directory without auth evidence must fail closed.
+    # Empty COPILOT_HOME without auth evidence must fail closed.
     ready, reason = startup_reconcile._default_auth_readiness_check()
     assert ready is False and reason == "copilot-auth-unavailable"
 
-    # Populate logged_in_users in config.json -> Copilot auth passes; absent vault passes.
-    (fake_home / ".copilot" / "config.json").write_text(
+    # Auth evidence inside COPILOT_HOME (while ~/.copilot is empty) must be honored.
+    (custom_copilot / "config.json").write_text(
         '{"logged_in_users": [{"login": "example-user"}]}', encoding="utf-8"
     )
     ready, reason = startup_reconcile._default_auth_readiness_check()
     assert ready is True and reason == ""
 
-    # Installed vault reporting locked must fail closed into pending_auth.
+    # Installed vault uses `installer-readiness` JSON contract: locked -> pending_auth; unlocked -> ready.
+    seen_vault_calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def _vault_locked(peer: str, *args: str, timeout: float, cwd: str | None = None) -> subprocess.CompletedProcess[str]:
+        del timeout, cwd
+        seen_vault_calls.append((peer, args))
+        return subprocess.CompletedProcess(
+            args=[peer, *args],
+            returncode=0,
+            stdout=(
+                '{"schema":"copilot-extensions.module-readiness","version":1,'
+                '"module":"agent-vault/runtime","state":"ready",'
+                '"detail":"The configured agent-vault runtime and service are healthy and '
+                'currently locked; unlock it explicitly when credential access is needed."}\n'
+            ),
+            stderr="",
+        )
+
     monkeypatch.setattr(peer_launch_adapter, "explicit_context", lambda: True)
-    monkeypatch.setattr(
-        peer_launch_adapter,
-        "run",
-        lambda peer, *args, timeout, cwd=None: subprocess.CompletedProcess(
-            args=[peer, *args], returncode=0, stdout='{"locked": true}', stderr=""
-        ),
-    )
+    monkeypatch.setattr(peer_launch_adapter, "run", _vault_locked)
     ready, reason = startup_reconcile._default_auth_readiness_check()
     assert ready is False and reason == "vault-locked"
+    assert seen_vault_calls == [("agent-vault", ("installer-readiness",))]
+
+    def _vault_unlocked(peer: str, *args: str, timeout: float, cwd: str | None = None) -> subprocess.CompletedProcess[str]:
+        del timeout, cwd
+        return subprocess.CompletedProcess(
+            args=[peer, *args],
+            returncode=0,
+            stdout=(
+                '{"schema":"copilot-extensions.module-readiness","version":1,'
+                '"module":"agent-vault/runtime","state":"ready",'
+                '"detail":"The configured agent-vault runtime and service are healthy and '
+                'currently unlocked."}\n'
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(peer_launch_adapter, "run", _vault_unlocked)
+    ready, reason = startup_reconcile._default_auth_readiness_check()
+    assert ready is True and reason == ""
+
+
+def test_configured_machine_alias_matches_local_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rec = _make_record(tmp_path, "wt-alias-1", head_session_id="88888888-8888-4888-8888-888888888801")
+    # Simulate a record stored under a configured machine alias differing from raw hostname.
+    aliased_rec = tracking.WorktreeRecord(
+        worktree_id=rec.worktree_id,
+        branch=rec.branch,
+        worktree_path=rec.worktree_path,
+        repo=rec.repo,
+        machine="configured-alias",
+        platform="linux",
+        started_at=rec.started_at,
+        last_resumed_at=rec.last_resumed_at,
+        resume_count=0,
+        title=rec.title,
+        status="active",
+        completed_at=None,
+        head_session=rec.head_session,
+        sessions=rec.sessions,
+    )
+    startup_policy.update_startup_state(tmp_path, "wt-alias-1", startup_policy="auto-embody")
+    monkeypatch.setattr(tracking, "list_records", lambda _dir: [aliased_rec])
+    monkeypatch.setattr(
+        cfg,
+        "load_config",
+        lambda: argparse.Namespace(machine="configured-alias", platform="linux", repo_dir=str(tmp_path)),
+    )
+    monkeypatch.setattr(cfg, "detect_machine", lambda *_a, **_kw: "raw-hostname")
+    monkeypatch.setattr(cfg, "detect_platform", lambda: "linux")
+
+    crash = startup_reconcile.detect_recovery_candidates(
+        tmp_path,
+        current_epoch="linux:env:b1",
+        dry_run=True,
+        liveness_probe=lambda _sid: "dead",
+        mux_probe=lambda: set(),
+    )
+    assert [e.worktree_id for e in crash.flagged] == ["wt-alias-1"]
+
+    rec_report = startup_reconcile.reconcile_startup_policies(
+        tmp_path,
+        current_epoch="linux:env:b1",
+        dry_run=True,
+        liveness_probe=lambda _sid: "dead",
+        mux_probe=lambda: set(),
+        auth_readiness_check=lambda: (True, ""),
+    )
+    assert [e.worktree_id for e in rec_report.launched] == ["wt-alias-1"]
 
 
 def test_startup_reconcile_cli_derives_epoch_and_enforces_idempotency(
