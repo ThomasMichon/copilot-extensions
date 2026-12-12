@@ -723,7 +723,11 @@ def test_configured_machine_alias_matches_local_records(
     monkeypatch.setattr(
         cfg,
         "load_config",
-        lambda: argparse.Namespace(machine="configured-alias", platform="linux", default_repo=str(tmp_path)),
+        lambda: argparse.Namespace(
+            machine="configured-alias",
+            platform="linux",
+            default_repo=argparse.Namespace(path=str(tmp_path)),
+        ),
     )
     monkeypatch.setattr(cfg, "detect_machine", lambda *_a, **_kw: "raw-hostname")
     monkeypatch.setattr(cfg, "detect_platform", lambda: "linux")
