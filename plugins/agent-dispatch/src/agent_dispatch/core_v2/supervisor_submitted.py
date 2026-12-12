@@ -701,9 +701,15 @@ class _SupervisorSubmittedMixin:
                 supports_wt_dir = getattr(
                     sup._bridge, "supports_worktree_directory_creation", None
                 )
-                can_use_wt_dir = (
-                    bool(supports_wt_dir()) if callable(supports_wt_dir) else True
-                )
+                if callable(supports_wt_dir):
+                    wt_params = inspect.signature(supports_wt_dir).parameters
+                    can_use_wt_dir = bool(
+                        supports_wt_dir(target=eff_target)
+                        if "target" in wt_params
+                        else supports_wt_dir()
+                    )
+                else:
+                    can_use_wt_dir = True
                 if (
                     can_use_wt_dir
                     and "worktree_dir" in ensure_params

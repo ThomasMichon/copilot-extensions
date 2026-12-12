@@ -447,10 +447,33 @@ class HttpKeyedBridgeClient:
                 )
         return updated_conn
 
-    def supports_worktree_directory_creation(self) -> bool:
-        """Return whether the running Bridge supports sending ``target_dir`` alongside ``worktree_id``."""
+    def _is_local_target(self, target: str | None) -> bool:
+        """Return True only when ``target`` positively resolves to a local execution venue."""
+        if not target or not target.strip():
+            return False
+        raw = target.strip()
+        if raw == "local":
+            return True
+        agent_name = raw.split("@", 1)[1].strip() if "@" in raw else raw
+        if agent_name == "local":
+            return True
+        if not agent_name or ":" in agent_name:
+            return False
+        quoted = urllib.parse.quote(agent_name, safe="")
+        code, body = self._request_json(
+            "GET",
+            f"/api/v1/agents/{quoted}",
+            allow_statuses=frozenset({404}),
+            settle_404_on_discovered=True,
+        )
+        return code == 200 and isinstance(body, dict) and body.get("target_type") == "local"
+
+    def supports_worktree_directory_creation(self, *, target: str | None = None) -> bool:
+        """Return whether Bridge supports sending ``target_dir`` alongside ``worktree_id`` for ``target``."""
         conn = self._require_workspace_creation_protocol()
-        return bool(conn.directory_creation_supported)
+        if not conn.directory_creation_supported:
+            return False
+        return self._is_local_target(target)
 
     def require_workspace_creation_support(
         self,
@@ -525,16 +548,16 @@ class HttpKeyedBridgeClient:
             remote_target=is_remote if effective_dir else False,
             replay_only=replay_only,
         )
-        if (
-            resolved_wt_dir
-            and require_worktree_dir
-            and not replay_only
-            and not conn.directory_creation_supported
-        ):
-            raise BridgePreAdmissionError(
-                "agent-bridge lost directory_keyed_creation capability before POST; "
-                "refusing to silently drop persisted worktree target_dir"
+        can_send_wt_dir = False
+        if resolved_wt_dir and not replay_only:
+            can_send_wt_dir = bool(
+                conn.directory_creation_supported and self._is_local_target(target)
             )
+            if require_worktree_dir and not can_send_wt_dir:
+                raise BridgePreAdmissionError(
+                    "agent-bridge cannot apply local worktree target_dir for this target; "
+                    "refusing to silently drop persisted worktree target_dir"
+                )
         payload: dict[str, Any] = {
             "caller_id": dedup_key,
             "creation_key": dedup_key,
@@ -547,10 +570,10 @@ class HttpKeyedBridgeClient:
             payload["agent"] = qualified_target
         if effective_dir:
             payload["target_dir"] = effective_dir
-        elif resolved_wt_dir and (replay_only or conn.directory_creation_supported):
+        elif resolved_wt_dir and (replay_only or can_send_wt_dir):
             # Supply the allocated worktree's concrete directory alongside worktree_id
-            # only when Bridge advertises local core_v2 directory keyed creation (or
-            # when replaying an already-persisted target_dir creation attempt).
+            # only when Bridge advertises local core_v2 directory keyed creation for a
+            # positively local target (or when replaying a persisted target_dir attempt).
             payload["target_dir"] = resolved_wt_dir
         if worktree_id:
             payload["worktree_id"] = worktree_id

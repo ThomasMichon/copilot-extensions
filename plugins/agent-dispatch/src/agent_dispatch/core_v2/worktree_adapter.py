@@ -300,15 +300,18 @@ class WorktreesWorkspaceAuthority:
         entries = payload.get("worktrees") if isinstance(payload, dict) else None
         if not isinstance(entries, list):
             return None
+        found: str | None = None
         for entry in entries:
-            if not isinstance(entry, dict) or entry.get("id") != worktree_id:
+            if not isinstance(entry, dict):
                 continue
+            eid = entry.get("id")
             raw_path = entry.get("path")
-            if isinstance(raw_path, str) and raw_path.strip():
-                resolved = raw_path.strip()
-                self._path_map[(project, worktree_id)] = resolved
-                return resolved
-        return None
+            if isinstance(eid, str) and eid.strip() and isinstance(raw_path, str) and raw_path.strip():
+                cleaned_path = raw_path.strip()
+                self._path_map[(project, eid.strip())] = cleaned_path
+                if eid.strip() == worktree_id:
+                    found = cleaned_path
+        return found
 
     def release_workspace(
         self,
