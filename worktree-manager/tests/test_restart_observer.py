@@ -728,6 +728,31 @@ def test_native_epoch_windows_fails_closed_on_missing_or_invalid_boot_id_and_det
     with pytest.raises(observer_module.RecoveryEvidenceError, match="unavailable"):
         observer_module.native_epoch()
 
+    # Backward clock adjustment (negative / wrapped 64-bit BootTimeBias) must stay positive and stable.
+    assert observer_module._unbiased_windows_boot_time(134414622995000000, -5_000_000) == 134414623000000000
+    assert (
+        observer_module._unbiased_windows_boot_time(134414622995000000, (1 << 64) - 5_000_000)
+        == 134414623000000000
+    )
+
+    # Non-canonical MachineGuid forms (braced, unhyphenated, whitespace) must fail closed.
+    for bad_guid in (
+        "{" + guid + "}",
+        guid.replace("-", ""),
+        f" {guid} ",
+        f"urn:uuid:{guid}",
+    ):
+        def bad_guid_read(subkey: str, value_name: str, *, _g: str = bad_guid) -> tuple[Any, int]:
+            if value_name == "MachineGuid":
+                return (_g, observer_module._REG_SZ)
+            if value_name == "BootId":
+                return (75, observer_module._REG_DWORD)
+            raise FileNotFoundError((subkey, value_name))
+
+        monkeypatch.setattr(observer_module, "_read_windows_registry_value", bad_guid_read)
+        with pytest.raises(observer_module.RecoveryEvidenceError, match="unavailable"):
+            observer_module.native_epoch()
+
     # Non-positive or wrong-typed BootId must also fail closed.
     def bad_boot(subkey: str, value_name: str) -> tuple[Any, int]:
         if value_name == "MachineGuid":

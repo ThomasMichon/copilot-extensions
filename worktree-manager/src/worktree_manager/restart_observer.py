@@ -78,6 +78,15 @@ def _read_windows_registry_value(subkey: str, value_name: str) -> tuple[Any, int
         return value, int(reg_type)
 
 
+def _unbiased_windows_boot_time(boot_time: int, boot_time_bias: int) -> int:
+    """Compute NTP-compensated Windows boot timestamp, interpreting 64-bit bias as signed."""
+    signed_bias = boot_time_bias - (1 << 64) if boot_time_bias >= (1 << 63) else boot_time_bias
+    unbiased = int(boot_time) - int(signed_bias)
+    if unbiased <= 0:
+        raise ValueError("invalid Windows kernel boot timestamp")
+    return unbiased
+
+
 def _read_windows_boot_time() -> int:
     """Read NTP-bias-compensated kernel boot timestamp via NtQuerySystemInformation(3)."""
     if sys.platform != "win32":
@@ -91,8 +100,8 @@ def _read_windows_boot_time() -> int:
             ("TimeZoneBias", ctypes.c_int64),
             ("TimeZoneId", ctypes.c_uint32),
             ("Reserved", ctypes.c_uint32),
-            ("BootTimeBias", ctypes.c_uint64),
-            ("SleepTimeBias", ctypes.c_uint64),
+            ("BootTimeBias", ctypes.c_int64),
+            ("SleepTimeBias", ctypes.c_int64),
         ]
 
     info = _SystemTimeOfDayInfo()
@@ -101,10 +110,7 @@ def _read_windows_boot_time() -> int:
     status = int(ntdll.NtQuerySystemInformation(3, ctypes.byref(info), ctypes.sizeof(info), ctypes.byref(ret_len)))
     if status != 0:
         raise OSError(f"NtQuerySystemInformation failed with NTSTATUS {status:#x}")
-    unbiased = int(info.BootTime) - int(info.BootTimeBias)
-    if unbiased <= 0:
-        raise ValueError("invalid Windows kernel boot timestamp")
-    return unbiased
+    return _unbiased_windows_boot_time(int(info.BootTime), int(info.BootTimeBias))
 
 
 def _windows_native_epoch() -> HostEpoch:
@@ -128,7 +134,9 @@ def _windows_native_epoch() -> HostEpoch:
         raw_guid, guid_type = _read_windows_registry_value(_WINDOWS_CRYPTO_KEY, "MachineGuid")
         if guid_type != _REG_SZ or not isinstance(raw_guid, str):
             raise ValueError("invalid Windows MachineGuid registry type")
-        environment = str(UUID(raw_guid.strip()))
+        environment = str(UUID(raw_guid))
+        if raw_guid.lower() != environment:
+            raise ValueError("Windows MachineGuid is not a canonical hyphenated UUID")
 
         try:
             raw_boot, boot_type = _read_windows_registry_value(_WINDOWS_PREFETCH_KEY, "BootId")
