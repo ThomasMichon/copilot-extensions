@@ -340,3 +340,88 @@ def test_peer_subscription_manager_with_gateway_and_composite_router(tmp_path: P
             mgr.stop()
     finally:
         server.stop()
+
+
+def test_gateway_review_regressions_redirects_empty_sse_bound_and_idle_cancel() -> None:
+    import io
+    from agent_worktrees.fleet_gateway_transport import _iter_sse_or_ndjson_frames
+    from agent_worktrees.fleet_peer_transport import MAX_LINE_BYTES
+
+    # 1. Repeated empty `data:` lines count newline separators against 256 KiB bound
+    empty_spam = io.BytesIO(b"data:\n" * (MAX_LINE_BYTES + 10))
+    with pytest.raises(PeerTransportError, match="256 KiB"):
+        list(_iter_sse_or_ndjson_frames(empty_spam, stop_event=threading.Event(), content_type="text/event-stream"))
+
+    # 2. HTTP redirects are rejected on stream, publish, and discover (never leaking Authorization)
+    secret = "tok-no-redirect"
+    redirect_server = _StubGatewayServer(expected_token=secret)
+    redirect_server.fail_status = 302
+    redirect_server.start()
+    try:
+        adapter = GatewayHubAdapter(
+            GatewayHubConfig(
+                base_url=redirect_server.base_url,
+                token_provider=lambda: secret,
+                allow_loopback_http=True,
+                read_timeout_s=10.0,
+            )
+        )
+        peer = PeerSpec(origin_env_id="node-a:linux", project="demo-proj", ssh_alias=GATEWAY_PEER_ALIAS)
+        with pytest.raises(PeerTransportError, match="redirect"):
+            list(adapter.open_stream(peer, after_generation=None, after_revision=None, stop_event=threading.Event()))
+        with pytest.raises(PeerTransportError, match="redirect"):
+            adapter.discover_peers("demo-proj")
+    finally:
+        redirect_server.stop()
+
+    # 3. Persistent idle stream cancels promptly (<2s) despite 45s read_timeout_s
+    release_server = threading.Event()
+    stream_connected = threading.Event()
+
+    class _IdleHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b": keepalive\n\n")
+            self.wfile.flush()
+            stream_connected.set()
+            release_server.wait(timeout=10.0)
+
+    idle_httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _IdleHandler)
+    idle_thread = threading.Thread(target=idle_httpd.serve_forever, daemon=True)
+    idle_thread.start()
+    try:
+        port = int(idle_httpd.server_address[1])
+        adapter = GatewayHubAdapter(
+            GatewayHubConfig(
+                base_url=f"http://127.0.0.1:{port}",
+                allow_loopback_http=True,
+                read_timeout_s=45.0,
+            )
+        )
+        peer = PeerSpec(origin_env_id="node-idle:linux", project="demo-proj", ssh_alias=GATEWAY_PEER_ALIAS)
+        stop = threading.Event()
+
+        def _consume() -> None:
+            for _frame in adapter.open_stream(peer, after_generation=None, after_revision=None, stop_event=stop):
+                pass
+
+        consumer = threading.Thread(target=_consume)
+        consumer.start()
+        assert stream_connected.wait(timeout=2.0)
+        t0 = time.monotonic()
+        stop.set()
+        consumer.join(timeout=3.0)
+        elapsed = time.monotonic() - t0
+        assert not consumer.is_alive()
+        assert elapsed < 2.0
+    finally:
+        release_server.set()
+        idle_httpd.shutdown()
+        idle_httpd.server_close()
+        idle_thread.join(timeout=2.0)
+

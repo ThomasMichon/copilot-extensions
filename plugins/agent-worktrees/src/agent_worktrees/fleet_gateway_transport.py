@@ -12,11 +12,10 @@ from __future__ import annotations
 import http.client
 import json
 import math
+import socket
 import ssl
 import threading
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -189,7 +188,9 @@ def _iter_sse_or_ndjson_frames(
             if value.startswith(" "):
                 value = value[1:]
             if field == "data":
-                sse_bytes += len(value.encode("utf-8"))
+                # Count every line's payload plus its newline separator so repeated
+                # empty `data:` lines cannot bypass the 256 KiB event bound.
+                sse_bytes += len(value.encode("utf-8")) + 1
                 if sse_bytes > MAX_LINE_BYTES:
                     raise PeerTransportError("gateway SSE event exceeded 256 KiB bound")
                 sse_data_lines.append(value)
@@ -202,8 +203,10 @@ def _iter_sse_or_ndjson_frames(
             # Tolerate SSE framing even if proxy omitted text/event-stream header.
             is_sse = True
             value = stripped[5:].lstrip(" ")
+            sse_bytes += len(value.encode("utf-8")) + 1
+            if sse_bytes > MAX_LINE_BYTES:
+                raise PeerTransportError("gateway SSE event exceeded 256 KiB bound")
             sse_data_lines.append(value)
-            sse_bytes += len(value.encode("utf-8"))
             continue
         yield _decode_json_object(stripped, context="ndjson")
 
@@ -243,6 +246,31 @@ class GatewayHubAdapter:
             params["after_revision"] = str(after_revision)
         return f"{self.config.base_url}{self.config.stream_path}?{urllib.parse.urlencode(params)}"
 
+    def _open_connection(self, *, timeout_s: float) -> tuple[http.client.HTTPConnection, str]:
+        """Open a direct HTTP/HTTPS connection (never follows redirects)."""
+        parsed = urllib.parse.urlsplit(self.config.base_url)
+        host = parsed.hostname or ""
+        port = parsed.port
+        base_path = parsed.path.rstrip("/")
+        if parsed.scheme.lower() == "https":
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                host,
+                port=port,
+                timeout=timeout_s,
+                context=self.config.ssl_context(),
+            )
+        else:
+            conn = http.client.HTTPConnection(host, port=port, timeout=timeout_s)
+        return conn, base_path
+
+    def _check_status(self, status: int, *, context: str) -> None:
+        if 300 <= status < 400:
+            raise PeerTransportError(f"gateway redirect ({status}) rejected for {context}")
+        if status in {401, 403}:
+            raise PeerTransportError(f"gateway auth rejected ({status}) for {context}")
+        if not 200 <= status < 300:
+            raise PeerTransportError(f"gateway HTTP {status} for {context}")
+
     def open_stream(
         self,
         peer: PeerSpec,
@@ -253,37 +281,56 @@ class GatewayHubAdapter:
     ) -> Iterator[dict[str, Any]]:
         if stop_event.is_set():
             return
-        url = self.stream_url(
-            peer,
-            after_generation=after_generation,
-            after_revision=after_revision,
-        )
+        params: dict[str, str] = {
+            "project": peer.project,
+            "origin_env_id": peer.origin_env_id,
+        }
+        if after_generation:
+            params["after_generation"] = after_generation
+        if after_revision is not None and after_revision >= 0:
+            params["after_revision"] = str(after_revision)
         headers = self._headers({"Accept": "text/event-stream, application/x-ndjson"})
-        req = urllib.request.Request(url, headers=headers, method="GET")
-        ctx = self.config.ssl_context()
+        conn, base_path = self._open_connection(timeout_s=self.config.connect_timeout_s)
+        target = f"{base_path}{self.config.stream_path}?{urllib.parse.urlencode(params)}"
         try:
-            response = urllib.request.urlopen(
-                req,
-                timeout=self.config.read_timeout_s,
-                context=ctx,
-            )
-        except urllib.error.HTTPError as exc:
-            status = exc.code
-            if status in {401, 403}:
-                raise PeerTransportError(f"gateway auth rejected ({status}) for {peer.origin_env_id}") from exc
-            raise PeerTransportError(f"gateway stream HTTP {status} for {peer.origin_env_id}") from exc
-        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+            conn.request("GET", target, headers=headers)
+            response = conn.getresponse()
+        except (OSError, http.client.HTTPException) as exc:
+            conn.close()
             raise PeerTransportError(f"gateway stream connection failed for {peer.origin_env_id}: {exc}") from exc
+
+        try:
+            self._check_status(response.status, context=peer.origin_env_id)
+        except PeerTransportError:
+            response.close()
+            conn.close()
+            raise
+
+        raw_sock = conn.sock
+        if raw_sock is not None:
+            try:
+                raw_sock.settimeout(self.config.read_timeout_s)
+            except OSError:
+                pass
 
         stop_watcher_done = threading.Event()
 
+        def _interrupt_socket() -> None:
+            sock = conn.sock
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
         def _watch_stop() -> None:
             while not stop_watcher_done.is_set():
-                if stop_event.wait(0.1):
-                    try:
-                        response.close()
-                    except Exception:
-                        pass
+                if stop_event.wait(0.05):
+                    _interrupt_socket()
                     return
 
         watcher = threading.Thread(
@@ -293,14 +340,15 @@ class GatewayHubAdapter:
         )
         watcher.start()
         try:
-            content_type = str(response.headers.get("Content-Type") or "")
+            content_type = str(response.getheader("Content-Type") or "")
             yield from _iter_sse_or_ndjson_frames(
                 response,
                 stop_event=stop_event,
                 content_type=content_type,
             )
         except PeerTransportError:
-            raise
+            if not stop_event.is_set():
+                raise
         except (OSError, http.client.HTTPException, ValueError) as exc:
             if not stop_event.is_set():
                 raise PeerTransportError(
@@ -310,6 +358,10 @@ class GatewayHubAdapter:
             stop_watcher_done.set()
             try:
                 response.close()
+            except Exception:
+                pass
+            try:
+                conn.close()
             except Exception:
                 pass
             watcher.join(timeout=1.0)
@@ -334,17 +386,19 @@ class GatewayHubAdapter:
         if len(body) > MAX_PUBLISH_BYTES:
             raise FleetMirrorError("gateway publish frame exceeds 256 KiB bound")
 
-        url = f"{self.config.base_url}{self.config.publish_path}"
         headers = self._headers({"Content-Type": "application/json", "Accept": "application/json"})
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        ctx = self.config.ssl_context()
+        conn, base_path = self._open_connection(timeout_s=self.config.connect_timeout_s)
         try:
-            with urllib.request.urlopen(req, timeout=self.config.connect_timeout_s, context=ctx) as resp:
-                raw = resp.read(MAX_LINE_BYTES)
-        except urllib.error.HTTPError as exc:
-            raise PeerTransportError(f"gateway publish HTTP {exc.code}") from exc
-        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+            conn.request("POST", f"{base_path}{self.config.publish_path}", body=body, headers=headers)
+            resp = conn.getresponse()
+            self._check_status(resp.status, context="publish")
+            raw = resp.read(MAX_LINE_BYTES)
+        except PeerTransportError:
+            raise
+        except (OSError, http.client.HTTPException) as exc:
             raise PeerTransportError(f"gateway publish failed: {exc}") from exc
+        finally:
+            conn.close()
         if not raw.strip():
             return {"ok": True}
         return _decode_json_object(raw.decode("utf-8", errors="replace"), context="publish")
@@ -359,17 +413,19 @@ class GatewayHubAdapter:
         clean_project = validate_project(project)
         local_norm = local_origin_env_id.strip().lower()
         params = urllib.parse.urlencode({"project": clean_project})
-        url = f"{self.config.base_url}{self.config.peers_path}?{params}"
         headers = self._headers({"Accept": "application/json"})
-        req = urllib.request.Request(url, headers=headers, method="GET")
-        ctx = self.config.ssl_context()
+        conn, base_path = self._open_connection(timeout_s=self.config.connect_timeout_s)
         try:
-            with urllib.request.urlopen(req, timeout=self.config.connect_timeout_s, context=ctx) as resp:
-                raw = resp.read(MAX_LINE_BYTES)
-        except urllib.error.HTTPError as exc:
-            raise PeerTransportError(f"gateway peers HTTP {exc.code}") from exc
-        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+            conn.request("GET", f"{base_path}{self.config.peers_path}?{params}", headers=headers)
+            resp = conn.getresponse()
+            self._check_status(resp.status, context="peers")
+            raw = resp.read(MAX_LINE_BYTES)
+        except PeerTransportError:
+            raise
+        except (OSError, http.client.HTTPException) as exc:
             raise PeerTransportError(f"gateway peers discovery failed: {exc}") from exc
+        finally:
+            conn.close()
 
         payload = _decode_json_object(raw.decode("utf-8", errors="replace"), context="peers")
         raw_peers = payload.get("peers")
