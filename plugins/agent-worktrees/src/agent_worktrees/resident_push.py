@@ -200,8 +200,15 @@ class CachedProjectResolver:
             return None
 
     @staticmethod
-    def _config_worktree_roots(project_name: str, cfg_mod: Any) -> list[str]:
-        """Read custom ``repos.*.worktree_root`` paths from a project's ``config.yaml``."""
+    def _config_worktree_roots(
+        project_name: str,
+        cfg_mod: Any,
+        *,
+        repo_registry: Any = None,
+        platform: str = "",
+        project_anchor: str | None = None,
+    ) -> list[str]:
+        """Read the effective/default repo's anchor and worktree_root from ``config.yaml``."""
         try:
             config_path = cfg_mod.project_dir(project_name) / "config.yaml"
             if not config_path.is_file():
@@ -213,18 +220,43 @@ class CachedProjectResolver:
             return []
         if not isinstance(raw, dict):
             return []
-        roots: list[str] = []
-        top_root = raw.get("worktree_root")
-        if isinstance(top_root, str) and top_root:
-            roots.append(top_root)
-        repos_map = raw.get("repos")
-        if isinstance(repos_map, dict):
-            for repo_entry in repos_map.values():
-                if isinstance(repo_entry, dict):
-                    wr = repo_entry.get("worktree_root")
-                    if isinstance(wr, str) and wr:
-                        roots.append(wr)
-        return roots
+        machine_repos = raw.get("repos")
+        if not isinstance(machine_repos, dict):
+            machine_repos = {}
+        repo_name = raw.get("repo_name")
+        default_name = repo_name if isinstance(repo_name, str) and repo_name else project_name
+        names = [n for n in machine_repos if isinstance(n, str) and isinstance(machine_repos[n], dict)]
+        if default_name and default_name not in names:
+            names.append(default_name)
+        reg_repos = getattr(repo_registry, "repos", None)
+        if not isinstance(reg_repos, dict):
+            reg_repos = {}
+        resolved: dict[str, tuple[str, str]] = {}
+        for name in names:
+            entry = machine_repos.get(name)
+            entry_dict = entry if isinstance(entry, dict) else {}
+            anchor = entry_dict.get("anchor")
+            if (not isinstance(anchor, str) or not anchor) and name in reg_repos:
+                anchor = reg_repos[name].local_path(platform)
+            if (not isinstance(anchor, str) or not anchor) and name == default_name and project_anchor:
+                anchor = project_anchor
+            if not isinstance(anchor, str) or not anchor:
+                continue
+            wr = entry_dict.get("worktree_root")
+            resolved[name] = (
+                anchor,
+                wr if isinstance(wr, str) and wr else cfg_mod.derive_worktree_root(anchor),
+            )
+        selected = resolved.get(default_name)
+        if selected is None and len(resolved) == 1:
+            selected = next(iter(resolved.values()))
+        if selected is not None:
+            return [selected[0], selected[1]]
+        if not machine_repos:
+            top_root = raw.get("worktree_root")
+            if isinstance(top_root, str) and top_root:
+                return [top_root]
+        return []
 
     def refresh(self) -> None:
         import time
@@ -267,7 +299,10 @@ class CachedProjectResolver:
             roots: list[str] = []
             if isinstance(anchor, str) and anchor:
                 roots.extend((anchor, entry.get("worktree_root") or cfg.derive_worktree_root(anchor)))
-            roots.extend(self._config_worktree_roots(name, cfg))
+            roots.extend(self._config_worktree_roots(
+                name, cfg, repo_registry=repo_registry, platform=selected_platform,
+                project_anchor=anchor if isinstance(anchor, str) and anchor else None,
+            ))
             try:
                 roots.append(str(cfg.tracking_dir(name)))
             except Exception:
@@ -285,7 +320,10 @@ class CachedProjectResolver:
             roots = []
             if isinstance(anchor, str) and anchor:
                 roots.extend((anchor, cfg.derive_worktree_root(anchor)))
-            roots.extend(self._config_worktree_roots(name, cfg))
+            roots.extend(self._config_worktree_roots(
+                name, cfg, repo_registry=repo_registry, platform=selected_platform,
+                project_anchor=anchor if isinstance(anchor, str) and anchor else None,
+            ))
             try:
                 roots.append(str(cfg.tracking_dir(name)))
             except Exception:

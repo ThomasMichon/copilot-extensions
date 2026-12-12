@@ -294,29 +294,38 @@ class SnapshotRootIndex:
         seen_norm: set[str] = set()
         seen_real: set[str] = set()
         active_raw: set[str] = set()
-        raw_owners: dict[str, set[str]] = {}
+        identity_owners: dict[str, set[str]] = {}
+        raw_identities: dict[str, set[str]] = {}
         for proj, paths in self._project_paths.items():
             for raw in paths:
                 active_raw.add(raw)
-                raw_owners.setdefault(raw, set()).add(proj)
                 norm = os.path.normcase(os.path.normpath(raw)).rstrip("/\\")
-                if norm and norm not in seen_norm:
-                    seen_norm.add(norm)
-                    norm_roots.append((norm, raw))
                 real = self._root_real_cache.get(raw)
-                if real and real not in seen_real:
-                    seen_real.add(real)
-                    real_roots.append((real, raw))
+                ids = raw_identities.setdefault(raw, set())
+                if norm:
+                    ids.add(norm)
+                    identity_owners.setdefault(norm, set()).add(proj)
+                    if norm not in seen_norm:
+                        seen_norm.add(norm)
+                        norm_roots.append((norm, raw))
+                if real:
+                    ids.add(real)
+                    identity_owners.setdefault(real, set()).add(proj)
+                    if real not in seen_real:
+                        seen_real.add(real)
+                        real_roots.append((real, raw))
         for stale in [k for k in self._root_real_cache if k not in active_raw]:
             self._root_real_cache.pop(stale, None)
         norm_roots.sort(key=lambda item: len(item[0]), reverse=True)
         real_roots.sort(key=lambda item: len(item[0]), reverse=True)
         self._norm_roots = tuple(norm_roots)
         self._real_roots = tuple(real_roots)
-        self._root_projects = {
-            raw: next(iter(projs)) if len(projs) == 1 else None
-            for raw, projs in raw_owners.items()
-        }
+        self._root_projects = {}
+        for raw, ids in raw_identities.items():
+            owners: set[str] = set()
+            for ident in ids:
+                owners.update(identity_owners.get(ident, ()))
+            self._root_projects[raw] = next(iter(owners)) if len(owners) == 1 else None
         self._alias_cache.clear()
 
     def set_project(

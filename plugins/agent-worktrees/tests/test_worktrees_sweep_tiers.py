@@ -807,3 +807,74 @@ def test_custom_worktree_root_and_snapshot_root_index_avoid_global_full_fallback
         assert rt.publication_epoch("alpha") != alpha_ep
         assert rt.publication_epoch("beta") == beta_ep
     rt.shutdown()
+
+
+def test_config_worktree_roots_selects_only_effective_default_repo_and_snapshot_root_ambiguity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-repo config.yaml selects only effective repo; equivalent snapshot roots stay ambiguous."""
+    from agent_worktrees import installer, repos, resident_push
+    from agent_worktrees.worktrees_runtime_contract import SnapshotRootIndex
+
+    # 1. Alpha's config.yaml lists BOTH alpha and beta repos; beta's root must NEVER map to alpha.
+    alpha_wt = tmp_path / "wt-alpha"
+    beta_wt = tmp_path / "wt-beta"
+    alpha_wt.mkdir()
+    beta_wt.mkdir()
+    alpha_dir = tmp_path / "projects" / "alpha"
+    beta_dir = tmp_path / "projects" / "beta"
+    alpha_dir.mkdir(parents=True)
+    beta_dir.mkdir(parents=True)
+    (alpha_dir / "config.yaml").write_text(
+        f"repos:\n  alpha:\n    worktree_root: {alpha_wt}\n  beta:\n    anchor: {tmp_path / 'src' / 'beta'}\n    worktree_root: {beta_wt}\n",
+        encoding="utf-8",
+    )
+    (beta_dir / "config.yaml").write_text(
+        f"repos:\n  beta:\n    worktree_root: {beta_wt}\n",
+        encoding="utf-8",
+    )
+    proj_yaml = tmp_path / "projects.yaml"
+    proj_yaml.write_text("projects: {}\n", encoding="utf-8")
+    repos_yaml = tmp_path / "repos.yaml"
+    repos_yaml.write_text("repos: {}\n", encoding="utf-8")
+
+    monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_path / "projects" / str(name or "alpha"))
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: tmp_path / "projects" / str(name or "alpha") / "worktrees")
+    monkeypatch.setattr(cfg, "detect_platform", lambda: "linux")
+    monkeypatch.setattr(installer, "projects_yaml_path", lambda: proj_yaml)
+    monkeypatch.setattr(repos, "_repos_yaml_path", lambda: repos_yaml)
+    monkeypatch.setattr(
+        installer, "read_projects_registry",
+        lambda strict=False: {
+            "projects": {
+                "alpha": {"anchor": str(tmp_path / "src" / "alpha")},
+                "beta": {"anchor": str(tmp_path / "src" / "beta")},
+            }
+        },
+    )
+    monkeypatch.setattr(repos, "read_registry", lambda strict=False: SimpleNamespace(repos={}))
+
+    resolver = resident_push.CachedProjectResolver({}, None)
+    resolver.refresh()
+    assert resolver(str(alpha_wt / "a1")) == "alpha"
+    assert resolver(str(beta_wt / "b1")) == "beta"
+
+    # 2. Equivalent lexical (/shared/wt vs /shared/wt/.) and canonical symlink roots registered
+    #    under two projects must resolve to None (ambiguous), never silently favoring one project.
+    shared = tmp_path / "shared" / "wt"
+    shared.mkdir(parents=True)
+    symlink_wt = tmp_path / "link-wt"
+    symlink_wt.symlink_to(shared)
+
+    idx = SnapshotRootIndex()
+    idx.set_project("alpha", {"a1": {"workspace": str(shared)}})
+    idx.set_project("beta", {"b1": {"workspace": f"{shared}/."}})
+    assert idx.project_for(str(shared / "file.py")) is None
+    assert idx.project_for(f"{shared}/./file.py") is None
+
+    idx2 = SnapshotRootIndex()
+    idx2.set_project("alpha", {"a1": {"workspace": str(shared)}})
+    idx2.set_project("beta", {"b1": {"workspace": str(symlink_wt)}})
+    assert idx2.project_for(str(shared / "file.py")) is None
+    assert idx2.project_for(str(symlink_wt / "file.py")) is None
+
