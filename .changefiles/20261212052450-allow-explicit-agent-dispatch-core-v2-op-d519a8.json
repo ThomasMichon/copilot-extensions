@@ -1,0 +1,9 @@
+{
+  "comment": "Allow explicit AGENT_DISPATCH_CORE_V2 opt-in on retired pool-cohort databases when V1 pool-cohort env flags are inactive.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
