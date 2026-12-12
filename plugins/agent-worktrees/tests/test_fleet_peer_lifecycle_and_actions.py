@@ -403,3 +403,107 @@ def test_execute_remote_action_success_failure_and_timeout() -> None:
     assert timed_out.ok is False
     assert timed_out.exit_code == 124
     assert "timed out" in timed_out.detail
+
+
+def test_remote_action_capability_gating_older_provider_and_devnull_stdin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import fleet_remote_action
+
+    peer = PeerSpec(origin_env_id="node-b:linux", project="demo", ssh_alias="node-b")
+
+    # Cached peer capabilities omitting startup-policy-v1 fail fast without spawning SSH.
+    spawned = False
+
+    def _never_run(_argv: list[str], _timeout: float) -> tuple[int, str, str]:
+        nonlocal spawned
+        spawned = True
+        return 0, "{}", ""
+
+    cap_req = RemoteActionRequest(
+        peer=peer,
+        action="set-startup-policy",
+        worktree_id="wt-1",
+        startup_policy="auto-embody",
+        peer_capabilities=frozenset({"fleet-mirror-v1"}),
+    )
+    cap_res = execute_remote_action(cap_req, runner=_never_run)
+    assert cap_res.ok is False and cap_res.unsupported is True and spawned is False
+
+    # Older remote rejecting --startup-policy with exit 2 maps to unsupported=True.
+    old_req = RemoteActionRequest(
+        peer=peer,
+        action="set-startup-policy",
+        worktree_id="wt-1",
+        startup_policy="auto-embody",
+    )
+    old_res = execute_remote_action(
+        old_req,
+        runner=lambda _argv, _t: (2, "", "agent-worktrees status: error: unrecognized arguments: --startup-policy"),
+    )
+    assert old_res.ok is False and old_res.unsupported is True and "unsupported-remote-operation" in old_res.detail
+
+    # Default runner disconnects stdin with subprocess.DEVNULL.
+    seen_kwargs: dict[str, Any] = {}
+
+    class _FakeProc:
+        returncode = 0
+        stdout = '{"ok": true}'
+        stderr = ""
+
+    def _fake_subprocess_run(_argv: list[str], **kwargs: Any) -> _FakeProc:
+        seen_kwargs.update(kwargs)
+        return _FakeProc()
+
+    monkeypatch.setattr(subprocess, "run", _fake_subprocess_run)
+    rc, _out, _err = fleet_remote_action._default_runner(["ssh", "node-b", "true"], 5.0)
+    assert rc == 0
+    assert seen_kwargs.get("stdin") == subprocess.DEVNULL
+
+
+def test_request_stop_does_not_block_on_concurrent_reconcile(tmp_path: Path) -> None:
+    release_old = threading.Event()
+    entered_old = threading.Event()
+
+    class _SlowReplaceAdapter:
+        def open_stream(
+            self,
+            peer: PeerSpec,
+            *,
+            after_generation: str | None,
+            after_revision: int | None,
+            stop_event: threading.Event,
+        ) -> Iterator[dict[str, Any]]:
+            del peer, after_generation, after_revision
+            entered_old.set()
+            stop_event.wait(timeout=2.0)
+            release_old.wait(timeout=2.0)
+            return iter(())
+
+    runtime = FleetMirrorRuntime(tmp_path / "fleet-concurrent.sqlite3", peer_adapter=_SlowReplaceAdapter())
+    assert runtime.activate(generation="host-gen-c") is True
+    runtime.peer_controller.reconcile_peers(
+        [PeerSpec(origin_env_id="node-b:linux", project="demo", ssh_alias="node-b")]
+    )
+    assert entered_old.wait(timeout=2.0)
+
+    # Start a reconcile that blocks joining the slow worker while removing node-b.
+    reconcile_thread = threading.Thread(
+        target=runtime.peer_controller.reconcile_peers,
+        args=([],),
+        kwargs={"prune_removed": True},
+        daemon=True,
+    )
+    reconcile_thread.start()
+    time.sleep(0.05)
+
+    # Concurrent close()/request_stop() must return promptly without waiting on reconcile_peers().
+    t0 = time.monotonic()
+    runtime.close("shutdown")
+    assert time.monotonic() - t0 < 0.25
+    assert runtime.peer_controller.status()["active"] is False
+
+    release_old.set()
+    reconcile_thread.join(timeout=3.0)
+    assert runtime.wait_closed(timeout=3.0) is True
+

@@ -103,15 +103,18 @@ class FleetPeerController:
             cutover_delay_s=cutover_delay_s,
             join_timeout_s=join_timeout_s,
         )
-        self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._reconcile_lock = threading.RLock()
         self._active = False
         self._desired: list[PeerSpec] = []
 
     def activate(self) -> None:
         """Mark the resident mirror active and start any pre-registered peer subscriptions."""
-        with self._lock:
-            self._active = True
-            self._manager.start(list(self._desired))
+        with self._reconcile_lock:
+            with self._state_lock:
+                self._active = True
+                desired = list(self._desired)
+            self._manager.start(desired)
 
     def reconcile_peers(
         self,
@@ -123,9 +126,10 @@ class FleetPeerController:
         peer_list = list(peers)
         if len(peer_list) > MAX_PEERS:
             raise FleetMirrorError("peer subscription count exceeds MAX_PEERS", code="capacity-exceeded")
-        with self._lock:
+        with self._reconcile_lock:
             self._manager.reconcile_peers(peer_list, prune_removed=prune_removed)
-            self._desired = peer_list
+            with self._state_lock:
+                self._desired = peer_list
             return self.status()
 
     def reconcile_from_machines(
@@ -150,19 +154,20 @@ class FleetPeerController:
 
     def status(self) -> dict[str, Any]:
         """Return a JSON-safe snapshot of current peer subscription state."""
-        with self._lock:
-            peers = self._manager.status()
-            return {
-                "active": self._active,
-                "peer_count": len(peers),
-                "peers": peers,
-            }
+        with self._state_lock:
+            active = self._active
+        peers = self._manager.status()
+        return {
+            "active": active,
+            "peer_count": len(peers),
+            "peers": peers,
+        }
 
     def request_stop(self) -> None:
-        """Signal all peer subscribers to stop without blocking or touching SQLite."""
-        with self._lock:
+        """Signal all peer subscribers to stop without blocking on reconciliation or SQLite."""
+        with self._state_lock:
             self._active = False
-            self._manager.request_stop()
+        self._manager.request_stop()
 
     def wait_stopped(self, *, timeout: float = 5.0) -> bool:
         """Join stopped peer workers and settle their mirror connection states."""

@@ -33,6 +33,7 @@ VALID_REMOTE_STARTUP_POLICIES: tuple[str, ...] = (
     "reopen-tab",
     "auto-embody",
 )
+STARTUP_POLICY_CAPABILITY = "startup-policy-v1"
 DEFAULT_REMOTE_ACTION_TIMEOUT_S = 30.0
 DEFAULT_CONNECT_TIMEOUT_S = 10
 DEFAULT_CONTROL_PERSIST = "10m"
@@ -82,6 +83,7 @@ class RemoteActionRequest:
     startup_policy: str | None = None
     fresh: bool = False
     grace_seconds: int | None = None
+    peer_capabilities: frozenset[str] | None = None
 
     def __post_init__(self) -> None:
         validate_remote_action(self.action)
@@ -120,6 +122,7 @@ class RemoteActionResult:
     stderr: str = ""
     detail: str = ""
     payload: dict[str, Any] | None = None
+    unsupported: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -130,6 +133,8 @@ class RemoteActionResult:
             "worktree_id": self.worktree_id,
             "exit_code": self.exit_code,
         }
+        if self.unsupported:
+            out["unsupported"] = True
         if self.detail:
             out["detail"] = self.detail
         if self.payload is not None:
@@ -229,6 +234,7 @@ ActionRunner = Callable[[list[str], float], tuple[int, str, str]]
 def _default_runner(argv: list[str], timeout_s: float) -> tuple[int, str, str]:
     proc = subprocess.run(
         argv,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=timeout_s,
@@ -267,6 +273,21 @@ def execute_remote_action(
     """Forward one validated remote action over SSH and return a structured result."""
     if timeout_s <= 0:
         raise FleetMirrorError("timeout_s must be positive")
+    if (
+        request.action == "set-startup-policy"
+        and request.peer_capabilities is not None
+        and STARTUP_POLICY_CAPABILITY not in request.peer_capabilities
+    ):
+        return RemoteActionResult(
+            ok=False,
+            action=request.action,
+            origin_env_id=request.peer.origin_env_id,
+            project=request.peer.project,
+            worktree_id=request.worktree_id,
+            exit_code=2,
+            detail="unsupported-remote-operation: peer lacks startup-policy-v1 capability",
+            unsupported=True,
+        )
     argv = build_ssh_action_argv(
         request,
         ssh_binary=ssh_binary,
@@ -302,9 +323,18 @@ def execute_remote_action(
     bounded_err = stderr[:MAX_ACTION_OUTPUT_CHARS]
     payload = _parse_json_object(bounded_out)
     ok = rc == 0 and (payload is None or payload.get("ok") is not False)
+    unsupported = False
     detail = ""
     if not ok:
-        if payload and isinstance(payload.get("error"), str):
+        if (
+            request.action == "set-startup-policy"
+            and rc == 2
+            and "--startup-policy" in bounded_err
+            and "unrecognized arguments" in bounded_err.lower()
+        ):
+            unsupported = True
+            detail = "unsupported-remote-operation: remote agent-worktrees does not support --startup-policy"
+        elif payload and isinstance(payload.get("error"), str):
             detail = payload["error"]
         else:
             detail = (bounded_err.strip() or bounded_out.strip() or f"ssh exited with status {rc}")[:240]
@@ -319,4 +349,5 @@ def execute_remote_action(
         stderr=bounded_err,
         detail=detail,
         payload=payload,
+        unsupported=unsupported,
     )
