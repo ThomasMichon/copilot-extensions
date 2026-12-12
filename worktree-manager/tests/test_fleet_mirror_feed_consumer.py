@@ -489,3 +489,78 @@ def test_lazy_ping_consults_local_mirror_for_offline_peer_without_spawning_ssh(
     assert "host offline" in str(loader._error[source.cache_key])
 
 
+def test_probe_mirror_peer_accepts_large_mirror_response_above_80kib(tmp_path: Path) -> None:
+    from zdd import routing
+
+    root = tmp_path / "monitor-large"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "status-monitor-control.token").write_text("tok-large\n", encoding="utf-8")
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = int(srv.getsockname()[1])
+    routing.publish_active(root / "status-monitor-routing", bind="127.0.0.1", port=port, pid=os.getpid())
+
+    # Build a ~100 KiB fleet-mirror-read payload (above 80 KiB health limit, within 256 KiB mirror limit).
+    large_rows = [
+        {"origin_env_id": "node-b:linux", "project": "demo", "wt": {"id": f"wt-{i}", "summary": "x" * 2000}}
+        for i in range(48)
+    ]
+    mirror_reply = {
+        "version": 1,
+        "result": {
+            "ok": True,
+            "peers": [
+                {
+                    "origin_env_id": "node-b:linux",
+                    "project": "demo",
+                    "conn_state": "live",
+                    "reporting_context": _sample_reporter(),
+                }
+            ],
+            "worktrees": large_rows,
+        },
+    }
+    encoded_reply = (json.dumps(mirror_reply) + "\n").encode("utf-8")
+    assert 80 * 1024 < len(encoded_reply) < 256 * 1024
+
+    def _serve() -> None:
+        srv.settimeout(2.0)
+        for _ in range(4):
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(2.0)
+                raw = b""
+                while b"\n" not in raw:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    raw += chunk
+                if not raw:
+                    continue
+                req = json.loads(raw.decode("utf-8"))
+                if req.get("action") == "health":
+                    reply = {"version": 1, "result": {"status": "ready", "capabilities": ["fleet-mirror-v1"]}}
+                    conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+                elif req.get("action") == "fleet-mirror-read":
+                    conn.sendall(encoded_reply)
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    try:
+        peer = fleet_mirror_transport.probe_mirror_peer(
+            root, "demo", origin_env_id="node-b:linux", timeout=2.0
+        )
+    finally:
+        srv.close()
+        thread.join(timeout=2.0)
+
+    assert peer is not None
+    assert peer["origin_env_id"] == "node-b:linux"
+
+
+

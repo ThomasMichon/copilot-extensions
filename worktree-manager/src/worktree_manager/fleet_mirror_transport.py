@@ -34,6 +34,7 @@ def _health_line(
     *,
     alive: Callable[[], bool],
     deadline: float,
+    max_bytes: int = _MAX_HEALTH_BYTES,
 ) -> bytes | None:
     pending = bytearray()
     while alive():
@@ -47,7 +48,7 @@ def _health_line(
         if not chunk:
             raise FeedUnavailable("resident authentication/health response is missing", retry=False)
         pending.extend(chunk)
-        if len(pending) > _MAX_HEALTH_BYTES:
+        if len(pending) > max_bytes:
             raise FeedUnavailable("resident health response exceeds its bound", retry=False)
         if b"\n" in pending:
             return bytes(pending)
@@ -205,7 +206,9 @@ def probe_mirror_peer(
             (endpoint.client_host, endpoint.port), timeout=min(timeout, 0.25),
         ) as sock:
             sock.sendall(_request(token, "fleet-mirror-read", payload))
-            raw = _health_line(sock, alive=lambda: True, deadline=deadline)
+            raw = _health_line(
+                sock, alive=lambda: True, deadline=deadline, max_bytes=_MAX_MIRROR_FRAME_BYTES
+            )
         if raw is None:
             return None
         decoded = json.loads(raw)
