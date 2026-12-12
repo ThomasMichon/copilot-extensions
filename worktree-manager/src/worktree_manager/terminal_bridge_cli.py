@@ -150,16 +150,23 @@ def _run_jump(
     if panes_resp.get("ok") is not True:
         return {"ok": False, "action": "focus-failed", "worktree_id": worktree_id, "error": panes_resp.get("error")}
 
-    entry_tag = terminal_bridge.format_machine_tag(
-        str(entry.get("machine") or ""),
-        str(entry.get("env") or ""),
-    ).strip("[]").lower()
+    raw_entries = snap.get("entries")
+    all_entries: list[Any] = raw_entries if isinstance(raw_entries, list) else []
+    duplicate_wt_ids, duplicate_tags = terminal_bridge._origin_collision_sets(
+        [e for e in all_entries if isinstance(e, dict)]
+    )
     raw_panes_val = panes_resp.get("panes")
     raw_panes: list[Any] = raw_panes_val if isinstance(raw_panes_val, list) else []
     matching_panes = [
         p for p in raw_panes
         if isinstance(p, dict)
-        and (not p.get("machine") or str(p.get("machine")).strip().lower() == entry_tag)
+        and terminal_bridge.pane_matches_entry(
+            p,
+            entry,
+            duplicate_wt_ids=duplicate_wt_ids,
+            duplicate_tags_for_wt=duplicate_tags,
+            explicit_origin=origin_env_id is not None,
+        )
     ]
     if matching_panes and type(matching_panes[0].get("pane_id")) is int:
         pane_id = matching_panes[0]["pane_id"]

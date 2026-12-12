@@ -316,7 +316,7 @@ def test_plan_and_apply_tab_reconcile() -> None:
     assert [x["worktree_id"] for x in plan.open_background_mux] == ["bg-mux-1111"]
     assert [x["worktree_id"] for x in plan.open_parked_recovery] == ["crashed-wt-2222"]
     assert plan.open_parked_recovery[0]["argv"][1:3] == ["terminal", "parked-prompt"]
-    assert plan.update_titles == ({"op": "set_title", "pane_id": 9, "worktree_id": "open-stale-3333", "title": "[dev] open-stale-3333 NEW"},)
+    assert plan.update_titles == ({"op": "set_title", "pane_id": 9, "worktree_id": "open-stale-3333", "origin_env_id": "", "title": "[dev] open-stale-3333 NEW"},)
 
     # startup_only restores parked tabs without forcing background mux tabs
     startup_plan = terminal_bridge.plan_tab_reconcile(entries, panes, startup_only=True)
@@ -401,3 +401,113 @@ def test_render_wezterm_bridge_lua_and_cli(tmp_path: Path, monkeypatch: pytest.M
     assert jump_res["action"] == "opened"
     assert [c["op"] for c in term_calls] == ["list", "open"]
     assert term_calls[1]["argv"][1:3] == ["terminal", "parked-prompt"]
+
+
+def test_review_round2_pulse_ssh_scoped_roster_origin_matching_and_cache_only_lua(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from machine_transport import parse_machines_yaml
+
+    now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+    fresh_ts = (now - timedelta(seconds=20)).isoformat()
+    stale_ts = (now - timedelta(seconds=180)).isoformat()
+
+    # 1. live_pulse uses live_rest first, with live_intent_at/idle fallback; never triggers on shell-only
+    assert terminal_bridge._derive_live_pulse({"live_rest": "busy", "mux_session": False}, now_utc=now) is True
+    assert terminal_bridge._derive_live_pulse({"live_rest": "idle", "status": "active", "mux_session": True}, now_utc=now) is False
+    assert terminal_bridge._derive_live_pulse({"live_rest": "awaiting-operator", "status": "active", "mux_session": True}, now_utc=now) is False
+    assert terminal_bridge._derive_live_pulse({"status": "active", "mux_session": True}, now_utc=now) is False
+    assert terminal_bridge._derive_live_pulse({"live_intent_at": fresh_ts, "live_intent_idle": False}, now_utc=now) is True
+    assert terminal_bridge._derive_live_pulse({"live_intent_at": fresh_ts, "live_intent_idle": True}, now_utc=now) is False
+    assert terminal_bridge._derive_live_pulse({"live_intent_at": stale_ts, "live_intent_idle": False}, now_utc=now) is False
+
+    # 2. _resolve_peer_ssh rejects incomplete (alias, "") pairs when a machine has no SSH environments
+    no_ssh_roster = parse_machines_yaml(
+        {"machines": {"local-only": {"display_name": "Local Only"}}},
+        require_alias=False,
+    )
+    assert terminal_bridge._resolve_peer_ssh(no_ssh_roster, "local-only", "windows") == (None, None)
+
+    # 3. Scoped CLI process with COPILOT_EXTENSIONS_CONTEXT resolves project machines.yaml without Picker state
+    scoped_reg = tmp_path / "scoped-aw"
+    scoped_reg.mkdir()
+    anchor = tmp_path / "demo-anchor"
+    (anchor / ".agent-worktrees").mkdir(parents=True)
+    (anchor / ".agent-worktrees" / "machines.yaml").write_text(
+        "machines:\n  remote-box:\n    display_name: Remote Box\n    ssh:\n      environments:\n        - name: linux\n          alias: remote-box-ssh\n          shell: bash\n",
+        encoding="utf-8",
+    )
+    (scoped_reg / "repos.yaml").write_text(
+        f"repos:\n  demo-proj:\n    windows: {anchor.as_posix()}\n    linux: {anchor.as_posix()}\n",
+        encoding="utf-8",
+    )
+    (scoped_reg / "projects.yaml").write_text(
+        f"projects:\n  demo-proj:\n    anchor: {anchor.as_posix()}\n",
+        encoding="utf-8",
+    )
+    from worktree_manager import agent_plugin_runtime
+
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", "scoped-test")
+    monkeypatch.setattr(agent_plugin_runtime, "_namespaced_plugin_root", lambda _name: scoped_reg)
+    roster = terminal_bridge._load_project_machine_roster("demo-proj")
+    assert roster is not None
+    assert terminal_bridge._resolve_peer_ssh(roster, "remote-box", "linux") == ("remote-box-ssh", "bash")
+
+    # 4. Origin-aware pane matching never matches unidentified panes for duplicate IDs or explicit --origin-env-id
+    dup_entries = [
+        {
+            "origin_env_id": "box-a:windows", "worktree_id": "shared-wt-1234",
+            "machine": "box-a", "env": "windows", "is_local": True,
+            "status": "active", "state": "clean", "mux_live": True,
+            "tab_title": "[box-a] shared-wt-1234 ✓", "attach_argv": ["psmux", "attach-session", "-t", "wt-shared-wt-1234"],
+        },
+        {
+            "origin_env_id": "box-b:linux", "worktree_id": "shared-wt-1234",
+            "machine": "box-b", "env": "linux", "is_local": False,
+            "status": "active", "state": "clean", "mux_live": True,
+            "tab_title": "[box-b] shared-wt-1234 ✓", "attach_argv": ["ssh", "-t", "box-b", "tmux attach-session -t =wt-shared-wt-1234"],
+        },
+    ]
+    unidentified_pane = {"pane_id": 5, "worktree_id": "shared-wt-1234", "tab_title": "shared-wt-1234"}
+    plan_dup = terminal_bridge.plan_tab_reconcile(dup_entries, [unidentified_pane], include_remote=True)
+    # Neither origin treats the unidentified pane as matching -> both schedule opens and zero conflicting title updates
+    assert len(plan_dup.open_background_mux) == 2
+    assert plan_dup.update_titles == ()
+
+    # Explicit origin_env_id on pane matches ONLY that exact origin
+    origin_pane = {"pane_id": 6, "worktree_id": "shared-wt-1234", "origin_env_id": "box-b:linux", "tab_title": "old"}
+    plan_exact = terminal_bridge.plan_tab_reconcile(dup_entries, [origin_pane], include_remote=True)
+    assert [x["origin_env_id"] for x in plan_exact.open_background_mux] == ["box-a:windows"]
+    assert [(x["pane_id"], x["origin_env_id"]) for x in plan_exact.update_titles] == [(6, "box-b:linux")]
+
+    # jump with --origin-env-id does NOT focus an unidentified pane
+    monkeypatch.setattr(terminal_bridge, "read_warm_snapshot", lambda _p, **kw: {"ok": True, "entries": dup_entries})
+    jump_calls: list[dict[str, Any]] = []
+
+    def fake_jump_ctrl(payload: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        jump_calls.append(payload)
+        if payload["op"] == "list":
+            return {"ok": True, "panes": [unidentified_pane]}
+        return {"ok": True, "pane_id": 99}
+
+    monkeypatch.setattr(terminal_bridge, "call_resident_terminal_control", fake_jump_ctrl)
+    rc_j = terminal_bridge_cli.main([
+        "--json", "jump", "--project", "demo-proj",
+        "--worktree-id", "shared-wt-1234", "--origin-env-id", "box-b:linux",
+    ])
+    assert rc_j == 0
+    assert json.loads(capsys.readouterr().out)["action"] == "opened"
+    assert [c["op"] for c in jump_calls] == ["list", "open"]
+
+    # 5 & 6. Lua bridge disables bare-ID fallback for duplicate worktree IDs and keeps update-status cache-only with backoff
+    lua = wezterm_lua.render_wezterm_bridge_lua("demo-proj")
+    assert "counts[entry.worktree_id] == 1" in lua
+    assert "refresh_live_titles_from_cache" in lua
+    assert "CACHE_NEXT_RETRY_AT" in lua
+    # update-status callback must not spawn Python child processes
+    update_block = lua.split('wezterm.on("update-status"', 1)[1].split("end)", 1)[0]
+    assert "run_child_process" not in update_block
+

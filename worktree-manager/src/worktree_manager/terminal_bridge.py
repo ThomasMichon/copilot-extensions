@@ -25,12 +25,13 @@ from typing import Any
 
 from machine_transport import resolve_machine_selection, resolve_ssh_target
 
-from . import agent_plugin_runtime, machine_roster, remote_terminal_launch
+from . import agent_plugin_runtime, harness_state, machine_roster, remote_terminal_launch
 from .worktree_reporting_contract import parse_reporting_context
 
 _MAX_FRAME_BYTES = 256 * 1024
 _DEFAULT_TIMEOUT_S = 2.0
 _MAX_TAB_TITLE_LEN = 96
+_PULSE_FRESH_SECS = 90.0
 
 _SAFE_MUX_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -412,6 +413,37 @@ def _normalize_env_label(env: str) -> str:
     return norm or ("windows" if os.name == "nt" else "linux")
 
 
+def _parse_pulse_timestamp(raw: object) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _derive_live_pulse(row: Mapping[str, Any], *, now_utc: datetime | None = None) -> bool:
+    """Derive active-work pulse from ``live_rest`` with ``live_intent_at``/``idle`` fallback."""
+    rest = str(row.get("live_rest") or "").strip().lower()
+    if rest == "busy":
+        return True
+    if rest in {"idle", "awaiting-operator"}:
+        return False
+    if row.get("live_pulse") is True or row.get("agent_active") is True:
+        return True
+    if row.get("live_intent_idle"):
+        return False
+    dt = _parse_pulse_timestamp(row.get("live_intent_at"))
+    if dt is None:
+        return False
+    now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    age = max(0.0, (now - dt).total_seconds())
+    return age <= _PULSE_FRESH_SECS
+
+
 def _entry_from_row(
     row: Mapping[str, Any],
     *,
@@ -424,6 +456,7 @@ def _entry_from_row(
     ssh_alias: str | None = None,
     ssh_shell: str | None = None,
     manager_command: Sequence[str] | None = None,
+    now_utc: datetime | None = None,
 ) -> TerminalWorktreeEntry | None:
     wt_id = str(row.get("id") or row.get("worktree_id") or "").strip()
     if not wt_id or not _SAFE_WORKTREE_ID_RE.fullmatch(wt_id):
@@ -469,11 +502,7 @@ def _entry_from_row(
             mux_session_raw = canonical_mux_name
     mux_session = mux_session_raw if mux_session_raw and _SAFE_MUX_SESSION_RE.fullmatch(mux_session_raw) else None
 
-    live_pulse = bool(
-        row.get("live_pulse")
-        or row.get("agent_active")
-        or (mux_live and lifecycle_status in _ACTIVE_STATES)
-    )
+    live_pulse = _derive_live_pulse(row, now_utc=now_utc)
     recovery_candidate = bool(row.get("recovery_candidate", False))
     startup_policy = str(row.get("startup_policy") or "manual").strip().lower()
     if startup_policy not in {"manual", "reopen-tab", "auto-embody"}:
@@ -561,9 +590,79 @@ def _resolve_peer_ssh(
         if selected.entry is None:
             return None, None
         alias, shell = resolve_ssh_target(selected.entry)
-        return (alias or None), (shell or None)
+        # Reject incomplete pairs: resolve_ssh_target returns (entry.key, "") when no SSH env exists.
+        if not alias or not shell:
+            return None, None
+        return alias, shell
     except Exception:
         return None, None
+
+
+def _load_project_machine_roster(project: str, *, runtime_home: Path | None = None) -> Any:
+    """Load the project's machine roster, resolving scoped installs without Picker process state."""
+    try:
+        return machine_roster.selected_entries(project)
+    except Exception:
+        if not os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
+            return None
+    try:
+        home = harness_state.home()
+        registry = (
+            runtime_home
+            if runtime_home is not None
+            else agent_plugin_runtime._namespaced_plugin_root("agent-worktrees")
+        )
+        if registry is None:
+            return None
+        documents: dict[Path, dict[str, Any] | None] = {}
+
+        def read(path: Path) -> dict[str, Any] | None:
+            if path not in documents:
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    if harness_state._has_dangling_link(path):
+                        raise ValueError("Configured source contains a dangling link")
+                    documents[path] = None
+                else:
+                    documents[path] = harness_state._read_yaml(path, strict=True)
+            return documents[path]
+
+        def read_registry(path: Path) -> dict[str, Any]:
+            return read(path) or {}
+
+        inputs = harness_state.ProfileInputRoots(registry, {})
+        selection = harness_state.project_anchor_selection(
+            project, home, reader=read_registry, input_roots=inputs,
+        )
+        anchor = selection.anchor
+        if not anchor or not Path(anchor).is_absolute() or not Path(anchor).is_dir():
+            return None
+
+        projects_doc = read_registry(registry / "projects.yaml")
+        raw_proj = (projects_doc.get("projects") or {}).get(project) if isinstance(projects_doc.get("projects"), dict) else None
+        raw_cfg_dir = raw_proj.get("config_dir") if isinstance(raw_proj, dict) else None
+        project_dir = Path(str(raw_cfg_dir)).expanduser() if raw_cfg_dir else (home / f".{project}")
+
+        def supplier() -> Path:
+            config = read(project_dir / "config.yaml") or {}
+            knowledge = config.get("knowledge_repo")
+            if not isinstance(knowledge, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", knowledge):
+                raise ValueError("Source project has no configured machine registry")
+            overlay = harness_state.project_anchor_selection(
+                knowledge, home, reader=read_registry, require_project=False, input_roots=inputs,
+            )
+            if not overlay.anchor or not Path(overlay.anchor).is_absolute() or not Path(overlay.anchor).is_dir():
+                raise ValueError("Configured machine supplier is unavailable")
+            root = Path(overlay.anchor)
+            for path in (root / ".agent-worktrees" / "machines.yaml", root / "machines.yaml"):
+                if read(path) is not None:
+                    return path
+            raise FileNotFoundError("Configured machine supplier has no registry")
+
+        return machine_roster.read_entries(Path(anchor), read=read, supplier=supplier)
+    except Exception:
+        return None
 
 
 def read_warm_snapshot(
@@ -631,10 +730,7 @@ def read_warm_snapshot(
                             peer_reporters[origin_key] = parse_reporting_context(peer_obj)
                         except ValueError:
                             peer_reporters[origin_key] = None
-        try:
-            roster_entries = machine_roster.selected_entries(safe_project)
-        except Exception:
-            roster_entries = None
+        roster_entries = _load_project_machine_roster(safe_project, runtime_home=runtime_home)
         raw_mirror_rows = mirror_resp.get("worktrees")
         if isinstance(raw_mirror_rows, list):
             for wrapper in raw_mirror_rows:
@@ -711,6 +807,69 @@ class TabReconcilePlan:
         }
 
 
+def pane_matches_entry(
+    pane: Mapping[str, Any],
+    entry: Mapping[str, Any],
+    *,
+    duplicate_wt_ids: set[str] | frozenset[str] = frozenset(),
+    duplicate_tags_for_wt: Mapping[str, set[str]] | None = None,
+    explicit_origin: bool = False,
+) -> bool:
+    """Match a terminal pane to a worktree entry using origin-aware disambiguation."""
+    wt_id = str(entry.get("worktree_id") or "").strip()
+    if not wt_id or str(pane.get("worktree_id") or "").strip() != wt_id:
+        return False
+    entry_origin = str(entry.get("origin_env_id") or "").strip().lower()
+    raw_uv = pane.get("user_vars")
+    uv_origin = str(raw_uv.get("WT_ORIGIN") or "").strip().lower() if isinstance(raw_uv, Mapping) else ""
+    pane_origin = str(pane.get("origin_env_id") or uv_origin or "").strip().lower()
+    if pane_origin:
+        return bool(entry_origin) and pane_origin == entry_origin
+
+    pane_machine = str(pane.get("machine") or "").strip().lower()
+    if pane_machine:
+        entry_tag = format_machine_tag(
+            str(entry.get("machine") or ""),
+            str(entry.get("env") or ""),
+        ).strip("[]").lower()
+        if pane_machine != entry_tag:
+            return False
+        ambig_tags = (duplicate_tags_for_wt or {}).get(wt_id)
+        if ambig_tags and entry_tag in ambig_tags:
+            return False
+        return True
+
+    # Unidentified panes (no origin_env_id and no machine tag) only match unambiguous local entries.
+    if explicit_origin or wt_id in duplicate_wt_ids or not bool(entry.get("is_local", True)):
+        return False
+    return True
+
+
+def _origin_collision_sets(
+    entries: Sequence[Mapping[str, Any]],
+) -> tuple[set[str], dict[str, set[str]]]:
+    origins_by_wt: dict[str, set[str]] = {}
+    tags_by_wt: dict[str, dict[str, set[str]]] = {}
+    for entry in entries:
+        wt_id = str(entry.get("worktree_id") or "").strip()
+        if not wt_id:
+            continue
+        origin = str(entry.get("origin_env_id") or "").strip().lower()
+        origins_by_wt.setdefault(wt_id, set()).add(origin)
+        tag = format_machine_tag(
+            str(entry.get("machine") or ""),
+            str(entry.get("env") or ""),
+        ).strip("[]").lower()
+        tags_by_wt.setdefault(wt_id, {}).setdefault(tag, set()).add(origin)
+    duplicate_wt_ids = {wt for wt, origins in origins_by_wt.items() if len(origins) > 1}
+    duplicate_tags: dict[str, set[str]] = {}
+    for wt, tag_map in tags_by_wt.items():
+        colliding = {tag for tag, origins in tag_map.items() if len(origins) > 1}
+        if colliding:
+            duplicate_tags[wt] = colliding
+    return duplicate_wt_ids, duplicate_tags
+
+
 def plan_tab_reconcile(
     entries: Sequence[Mapping[str, Any]],
     panes: Sequence[Mapping[str, Any]],
@@ -725,6 +884,7 @@ def plan_tab_reconcile(
         if wt_id:
             panes_by_wt.setdefault(wt_id, []).append(pane)
 
+    duplicate_wt_ids, duplicate_tags = _origin_collision_sets(entries)
     open_bg: list[dict[str, Any]] = []
     open_parked: list[dict[str, Any]] = []
     update_titles: list[dict[str, Any]] = []
@@ -742,15 +902,16 @@ def plan_tab_reconcile(
             continue
 
         desired_title = str(entry.get("tab_title") or "").strip()
-        entry_tag = format_machine_tag(
-            str(entry.get("machine") or ""),
-            str(entry.get("env") or ""),
-        ).strip("[]").lower()
+        origin_env_id = str(entry.get("origin_env_id") or "").strip().lower()
         candidates = panes_by_wt.get(wt_id) or []
         existing = [
             pane for pane in candidates
-            if not pane.get("machine")
-            or str(pane.get("machine")).strip().lower() == entry_tag
+            if pane_matches_entry(
+                pane,
+                entry,
+                duplicate_wt_ids=duplicate_wt_ids,
+                duplicate_tags_for_wt=duplicate_tags,
+            )
         ]
         if existing:
             for pane in existing:
@@ -761,6 +922,7 @@ def plan_tab_reconcile(
                         "op": "set_title",
                         "pane_id": pane_id,
                         "worktree_id": wt_id,
+                        "origin_env_id": origin_env_id,
                         "title": desired_title,
                     })
             continue
@@ -775,6 +937,7 @@ def plan_tab_reconcile(
                 open_bg.append({
                     "op": "open",
                     "worktree_id": wt_id,
+                    "origin_env_id": origin_env_id,
                     "tab_title": desired_title or wt_id,
                     "argv": list(attach_argv),
                     "reason": "background-mux",
@@ -785,6 +948,7 @@ def plan_tab_reconcile(
                 open_parked.append({
                     "op": "open",
                     "worktree_id": wt_id,
+                    "origin_env_id": origin_env_id,
                     "tab_title": desired_title or wt_id,
                     "argv": list(parked_argv),
                     "reason": "recovery-candidate" if recovery else "reopen-tab",
@@ -805,45 +969,20 @@ def apply_tab_reconcile(
 ) -> dict[str, Any]:
     """Execute (or preview) a :class:`TabReconcilePlan` via ``terminal-control-v1``."""
     if dry_run:
-        return {
-            "ok": True,
-            "dry_run": True,
-            "plan": plan.to_dict(),
-            "applied": [],
-            "errors": [],
-        }
+        return {"ok": True, "dry_run": True, "plan": plan.to_dict(), "applied": [], "errors": []}
     caller = terminal_caller if terminal_caller is not None else call_resident_terminal_control
     applied: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
-
     for item in (*plan.open_background_mux, *plan.open_parked_recovery):
-        payload: dict[str, Any] = {
-            "op": "open",
-            "argv": item["argv"],
-            "tab_title": item["tab_title"],
-            "worktree_id": item["worktree_id"],
-        }
-        res = caller(payload)
+        res = caller({"op": "open", "argv": item["argv"], "tab_title": item["tab_title"], "worktree_id": item["worktree_id"]})
         if res.get("ok") is True:
             applied.append({"action": item["reason"], "worktree_id": item["worktree_id"], "result": res})
         else:
             errors.append({"action": item["reason"], "worktree_id": item["worktree_id"], "error": res.get("error")})
-
     for item in plan.update_titles:
-        res = caller({
-            "op": "set_title",
-            "pane_id": item["pane_id"],
-            "title": item["title"],
-        })
+        res = caller({"op": "set_title", "pane_id": item["pane_id"], "title": item["title"]})
         if res.get("ok") is True:
             applied.append({"action": "set_title", "pane_id": item["pane_id"], "title": item["title"]})
         else:
             errors.append({"action": "set_title", "pane_id": item["pane_id"], "error": res.get("error")})
-
-    return {
-        "ok": len(errors) == 0,
-        "dry_run": False,
-        "plan": plan.to_dict(),
-        "applied": applied,
-        "errors": errors,
-    }
+    return {"ok": len(errors) == 0, "dry_run": False, "plan": plan.to_dict(), "applied": applied, "errors": errors}

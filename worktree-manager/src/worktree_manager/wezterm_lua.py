@@ -83,10 +83,14 @@ local DEFAULTS = {{
   sync_mods = {q_sync_mods},
   restore_on_startup = {lua_restore},
   refresh_interval_s = {refresh_interval_s},
+  cache_file = nil,
+  max_backoff_s = 300,
 }}
 
 local LIVE_TITLES = {{}}
-local LAST_REFRESH_AT = 0
+local LAST_CACHE_CHECK_AT = 0
+local CACHE_FAIL_COUNT = 0
+local CACHE_NEXT_RETRY_AT = 0
 
 local function merge_opts(opts)
   local merged = {{}}
@@ -101,6 +105,32 @@ local function merge_opts(opts)
   return merged
 end
 
+local function update_live_titles_from_snapshot(snap)
+  if not snap or type(snap.entries) ~= "table" then
+    return false
+  end
+  local counts = {{}}
+  for _, entry in ipairs(snap.entries) do
+    if entry.worktree_id and entry.tab_title then
+      counts[entry.worktree_id] = (counts[entry.worktree_id] or 0) + 1
+    end
+  end
+  local updated = {{}}
+  for _, entry in ipairs(snap.entries) do
+    if entry.worktree_id and entry.tab_title then
+      if entry.origin_env_id then
+        updated[entry.origin_env_id .. "::" .. entry.worktree_id] = entry.tab_title
+      end
+      -- Only populate bare-ID fallback when unambiguous across origins.
+      if counts[entry.worktree_id] == 1 then
+        updated[entry.worktree_id] = entry.tab_title
+      end
+    end
+  end
+  LIVE_TITLES = updated
+  return true
+end
+
 local function fetch_snapshot(opts)
   local ok, stdout, stderr = wezterm.run_child_process({{
     opts.manager_cmd, "terminal", "snapshot", "--project", opts.project, "--json",
@@ -113,31 +143,44 @@ local function fetch_snapshot(opts)
   if not decoded_ok or type(data) ~= "table" then
     return nil
   end
+  update_live_titles_from_snapshot(data)
   return data
 end
 
-local function refresh_live_titles(opts, force)
+-- Cache-only passive refresh: never spawns child Python processes from update-status.
+-- Reads an optional pre-written JSON snapshot file (maintained by a reusable feed owner)
+-- with bounded interval checks and exponential backoff on failure.
+local function refresh_live_titles_from_cache(opts)
+  if not opts.cache_file or #opts.cache_file == 0 then
+    return
+  end
   local now = os.time()
-  if not force and (now - LAST_REFRESH_AT) < (opts.refresh_interval_s or 5) then
+  local interval = opts.refresh_interval_s or 5
+  if now < CACHE_NEXT_RETRY_AT or (now - LAST_CACHE_CHECK_AT) < interval then
     return
   end
-  LAST_REFRESH_AT = now
-  local snap = fetch_snapshot(opts)
-  if not snap or type(snap.entries) ~= "table" then
+  LAST_CACHE_CHECK_AT = now
+  local f = io.open(opts.cache_file, "r")
+  if not f then
+    CACHE_FAIL_COUNT = math.min(CACHE_FAIL_COUNT + 1, 8)
+    CACHE_NEXT_RETRY_AT = now + math.min(opts.max_backoff_s or 300, interval * (2 ^ CACHE_FAIL_COUNT))
     return
   end
-  local updated = {{}}
-  for _, entry in ipairs(snap.entries) do
-    if entry.worktree_id and entry.tab_title then
-      if entry.origin_env_id then
-        updated[entry.origin_env_id .. "::" .. entry.worktree_id] = entry.tab_title
-      end
-      if not updated[entry.worktree_id] or entry.is_local then
-        updated[entry.worktree_id] = entry.tab_title
-      end
-    end
+  local raw = f:read(262144)
+  f:close()
+  if not raw or #raw == 0 then
+    CACHE_FAIL_COUNT = math.min(CACHE_FAIL_COUNT + 1, 8)
+    CACHE_NEXT_RETRY_AT = now + math.min(opts.max_backoff_s or 300, interval * (2 ^ CACHE_FAIL_COUNT))
+    return
   end
-  LIVE_TITLES = updated
+  local decoded_ok, data = pcall(wezterm.json_parse, raw)
+  if decoded_ok and update_live_titles_from_snapshot(data) then
+    CACHE_FAIL_COUNT = 0
+    CACHE_NEXT_RETRY_AT = 0
+  else
+    CACHE_FAIL_COUNT = math.min(CACHE_FAIL_COUNT + 1, 8)
+    CACHE_NEXT_RETRY_AT = now + math.min(opts.max_backoff_s or 300, interval * (2 ^ CACHE_FAIL_COUNT))
+  end
 end
 
 local function extract_worktree_id(text)
@@ -183,7 +226,7 @@ function M.apply_to_config(config, opts)
   local cfg = merge_opts(opts)
 
   wezterm.on("update-status", function(_window, _pane)
-    refresh_live_titles(cfg, false)
+    refresh_live_titles_from_cache(cfg)
   end)
 
   wezterm.on("format-tab-title", function(tab, _tabs, _panes, _config, _hover, max_width)
