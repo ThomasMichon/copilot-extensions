@@ -552,7 +552,12 @@ class QueueClaimQueriesMixin:
         if native_release_pending is not None:
             clauses.append("r.native_release_pending = ?")
             params.append(int(native_release_pending))
-        drive_from_bindings = pool_accountable and task_id is None
+        drive_from_bindings = (
+            pool_accountable
+            and task_id is None
+            and native_release_pending is not True
+            and conclusion_state is None
+        )
         if pool_accountable and not drive_from_bindings:
             clauses.append(
                 "EXISTS (SELECT 1 FROM pool_reservation_bindings p WHERE p.reservation_key = r.key)"

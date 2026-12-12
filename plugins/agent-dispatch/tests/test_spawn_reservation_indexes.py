@@ -47,10 +47,33 @@ def test_spawn_reservation_latest_only_and_pool_accountable_query_plans(tmp_path
     bound_res, ok3 = queue.reserve_spawn(task_ids[0], now=2000.0)
     assert ok3 and bound_res.attempt == 3
     with queue._connect() as conn:
+        # Retain historical bindings across prior attempts so selective reservation
+        # filters (native_release_pending / conclusion_state) must stay on their
+        # reservation indexes instead of scanning retained bindings.
+        prior_keys = [
+            row["key"]
+            for row in conn.execute(
+                "SELECT key FROM spawn_reservations WHERE key != ?",
+                (bound_res.key,),
+            ).fetchall()
+        ]
+        conn.executemany(
+            "INSERT INTO pool_reservation_bindings (reservation_key, registration_id, machine, env, capabilities) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [
+                (key, "declared:test:pool", "host-a", "default", "[]")
+                for key in prior_keys[:60]
+            ],
+        )
         conn.execute(
             "INSERT INTO pool_reservation_bindings (reservation_key, registration_id, machine, env, capabilities) "
             "VALUES (?, ?, ?, ?, ?)",
             (bound_res.key, "declared:test:pool", "host-a", "default", "[]"),
+        )
+        conn.execute(
+            "UPDATE spawn_reservations SET native_release_pending = 1, conclusion_state = 'pending' "
+            "WHERE key = ?",
+            (bound_res.key,),
         )
 
     executed: list[tuple[str, Any]] = []
@@ -81,7 +104,7 @@ def test_spawn_reservation_latest_only_and_pool_accountable_query_plans(tmp_path
         executed.clear()
 
         acct_rows = queue.list_reservations(pool_accountable=True, limit=10)
-        assert len(acct_rows) <= 1
+        assert len(acct_rows) <= 10
         acct_sqls = [(s, p) for s, p in executed if "pool_reservation_bindings" in s and "SELECT r.*" in s]
         executed.clear()
 
@@ -90,12 +113,30 @@ def test_spawn_reservation_latest_only_and_pool_accountable_query_plans(tmp_path
             pool_instance=("declared:test:pool", "host-a", "default"),
             limit=10,
         )
-        assert len(inst_rows) <= 1
+        assert len(inst_rows) <= 10
         inst_sqls = [(s, p) for s, p in executed if "pool_reservation_bindings" in s and "SELECT r.*" in s]
+        executed.clear()
+
+        rel_rows = queue.list_reservations(
+            pool_accountable=True,
+            native_release_pending=True,
+            limit=10,
+        )
+        assert len(rel_rows) <= 1
+        rel_sqls = [(s, p) for s, p in executed if "SELECT r.*" in s and "native_release_pending" in s]
+        executed.clear()
+
+        conc_rows = queue.list_reservations(
+            pool_accountable=True,
+            conclusion_state="pending",
+            limit=10,
+        )
+        assert len(conc_rows) <= 1
+        conc_sqls = [(s, p) for s, p in executed if "SELECT r.*" in s and "conclusion_state" in s]
     finally:
         setattr(queue, "_connect", orig_connect)
 
-    assert latest_sqls and unfiltered_sqls and failed_sqls and acct_sqls and inst_sqls
+    assert latest_sqls and unfiltered_sqls and failed_sqls and acct_sqls and inst_sqls and rel_sqls and conc_sqls
 
     def _explain(sql: str, params: Any) -> str:
         with queue._connect() as conn:
@@ -122,3 +163,9 @@ def test_spawn_reservation_latest_only_and_pool_accountable_query_plans(tmp_path
 
     p_inst = _explain(*inst_sqls[0])
     assert "idx_pool_reservation_identity" in p_inst and "SCAN r" not in p_inst, p_inst
+
+    p_rel = _explain(*rel_sqls[0])
+    assert "idx_spawn_res_native_release_pending" in p_rel and "SCAN p" not in p_rel, p_rel
+
+    p_conc = _explain(*conc_sqls[0])
+    assert "idx_spawn_res_conclusion" in p_conc and "SCAN p" not in p_conc, p_conc
