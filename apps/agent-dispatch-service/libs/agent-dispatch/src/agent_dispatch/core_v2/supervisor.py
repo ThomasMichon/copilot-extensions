@@ -22,7 +22,7 @@ from typing import Any
 
 from .models import (
     BridgeDeliveryTerminalError,
-    BridgePreAdmissionError,
+    BridgeSessionNotFoundError,
     TaskStoreError,
     normalize_labels,
 )
@@ -30,10 +30,12 @@ from .store import (
     CONCLUDED_STATUSES,
     HELD_STATUSES,
     LeaseOwnershipError,
+    TaskRecordV2,
     TaskStatusV2,
     TaskStoreV2,
 )
 from .supervisor_rounds import _SupervisorRoundsMixin
+from .supervisor_submitted import _SupervisorSubmittedMixin
 from .supervisor_types import (
     BridgeSessionRef as BridgeSessionRef,
     BridgeSessionStatus as BridgeSessionStatus,
@@ -53,7 +55,7 @@ _STARTING_SESSION_STATES = frozenset({"created", "starting"})
 _TERMINAL_BRIDGE_STATES = frozenset({"ended", "failed"})
 
 
-class SupervisorV2(_SupervisorRoundsMixin):
+class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
     """Minimal poll-and-reconcile supervisor delegating sessions to ``agent-bridge``."""
 
     def __init__(
@@ -65,15 +67,25 @@ class SupervisorV2(_SupervisorRoundsMixin):
         workspaces: WorkspaceAuthority | None = None,
         repo: str | None = None,
         target: str | None = None,
+        machine: str | None = None,
         labels: Sequence[str] | None = None,
         max_concurrent: int = 4,
         lease_seconds: float = 900.0,
         paused: bool | Callable[[], bool] = False,
+        task_admission_check: Callable[[Any], bool] | None = None,
+        cli_authority_flag: str | None = None,
+        governance: Any | None = None,
         auto_suspend_on_idle: bool = False,
         idle_suspend_grace_seconds: float = 10.0,
         pickup_timeout_seconds: float | None = None,
         review_timeout_seconds: float | None = None,
         max_attempts: int | None = None,
+        prompt_builder: Callable[[TaskRecordV2], str] | None = None,
+        only_v2_managed: bool = False,
+        heartbeat: bool = True,
+        reconcile_any_target: bool = False,
+        active_slots_fn: Callable[[], int] | None = None,
+        execution_project_resolver: Callable[[str | None, str | None], str | None] | None = None,
         suspended_probe_interval_seconds: float = 300.0,
         park_retry_base_seconds: float = 15.0,
         steer_retry_base_seconds: float = 15.0,
@@ -87,11 +99,15 @@ class SupervisorV2(_SupervisorRoundsMixin):
         self._workspaces = workspaces
         self._repo = repo
         self._target = target
+        self._machine = machine
         norm_labels = normalize_labels(labels)
         self._labels: tuple[str, ...] | None = norm_labels or None
         self._max_concurrent = max_concurrent
         self._lease_seconds = lease_seconds
         self._paused = paused
+        self._task_admission_check = task_admission_check
+        self._cli_authority_flag = cli_authority_flag.strip() if cli_authority_flag else None
+        self._governance = governance
         self._auto_suspend_on_idle = bool(auto_suspend_on_idle)
         self._idle_suspend_grace_seconds = max(0.0, float(idle_suspend_grace_seconds))
         self._pickup_timeout_seconds = (
@@ -101,6 +117,13 @@ class SupervisorV2(_SupervisorRoundsMixin):
             float(review_timeout_seconds) if review_timeout_seconds is not None else None
         )
         self._max_attempts = int(max_attempts) if max_attempts is not None else None
+        self._prompt_builder = prompt_builder
+        self._only_v2_managed = bool(only_v2_managed)
+        self._heartbeat = bool(heartbeat)
+        self._reconcile_any_target = bool(reconcile_any_target)
+        self._scope_target: str | None = None if self._reconcile_any_target else target
+        self._active_slots_fn = active_slots_fn
+        self._execution_project_resolver = execution_project_resolver
         self._suspended_probe_interval_seconds = max(0.0, float(suspended_probe_interval_seconds))
         self._park_retry_base_seconds = max(0.0, float(park_retry_base_seconds))
         self._steer_retry_base_seconds = max(0.0, float(steer_retry_base_seconds))
@@ -110,15 +133,27 @@ class SupervisorV2(_SupervisorRoundsMixin):
         self._steer_next_retry: dict[str, float] = {}
         self._steer_failures: dict[str, int] = {}
         self._uncertain_cleanup_misses: dict[str, int] = {}
+        self._idle_nudge_cooldown_seconds = 180.0
+        self._max_idle_nudges = 3
+        self._idle_nudge_last: dict[str, float] = {}
+        self._idle_nudge_counts: dict[tuple[str, int], int] = {}
 
     def _is_paused(self) -> bool:
         return bool(self._paused()) if callable(self._paused) else bool(self._paused)
 
+    def _can_admit_task(self, task: TaskRecordV2) -> bool:
+        if self._task_admission_check is None:
+            return True
+        return bool(self._task_admission_check(task))
+
     def _active_held_count(self) -> int:
+        if self._active_slots_fn is not None:
+            return int(self._active_slots_fn())
         return self._store.count_active_slots(
-            owner=self._supervisor_id,
+            owner=None if self._reconcile_any_target else self._supervisor_id,
             repo=self._repo,
-            target=self._target,
+            target=self._scope_target,
+            machine=self._machine,
             labels=self._labels,
         )
 
@@ -153,84 +188,13 @@ class SupervisorV2(_SupervisorRoundsMixin):
         ts = time.time() if now is None else float(now)
         report = CycleReport()
 
-        # 1a. Drain deferred session-teardown obligations FIRST so a still-running
-        # worker is stopped before its workspace can ever be released underneath it.
-        stop_key_params = inspect.signature(self._bridge.stop_session_by_dedup_key).parameters
-        for pending_dk, tid, known_sid in self._store.list_session_cleanups(
-            repo=self._repo, target=self._target, labels=self._labels
-        ):
-            try:
-                if known_sid is not None:
-                    self._bridge.stop_session(
-                        known_sid,
-                        dedup_key=stop_dedup_key_for(tid, known_sid),
-                    )
-                    self._store.complete_session_cleanup(pending_dk)
-                else:
-                    stop_kwargs: dict[str, Any] = {}
-                    req_data = self._store.get_session_cleanup_request(pending_dk)
-                    if "creation_request" in stop_key_params and req_data is not None:
-                        stop_kwargs["creation_request"] = req_data
-                    if "project" in stop_key_params and self._workspaces is not None:
-                        resolve_fn = getattr(self._workspaces, "resolve_project", None)
-                        req_repo = (
-                            str(req_data["repo"])
-                            if isinstance(req_data, dict) and req_data.get("repo")
-                            else self._repo
-                        )
-                        if callable(resolve_fn) and req_repo:
-                            stop_kwargs["project"] = str(resolve_fn(req_repo))
-                    if "allow_settled_absent" in stop_key_params and isinstance(req_data, dict):
-                        created_at = float(req_data.get("_created_at") or 0.0)
-                        misses = self._uncertain_cleanup_misses.get(pending_dk, 0)
-                        if (
-                            misses >= 1
-                            and (ts - created_at) >= self._uncertain_cleanup_settle_seconds
-                        ):
-                            stop_kwargs["allow_settled_absent"] = True
-                    if self._bridge.stop_session_by_dedup_key(
-                        pending_dk,
-                        stop_dedup_key=stop_dedup_key_for(tid, pending_dk),
-                        **stop_kwargs,
-                    ):
-                        self._uncertain_cleanup_misses.pop(pending_dk, None)
-                        self._store.complete_session_cleanup(pending_dk)
-                    else:
-                        self._uncertain_cleanup_misses[pending_dk] = (
-                            self._uncertain_cleanup_misses.get(pending_dk, 0) + 1
-                        )
-            except Exception as exc:
-                log.warning("Deferred session teardown failed for %s: %s", pending_dk, exc)
-                report.errors.append(f"session_cleanup:{tid}:{exc}")
-
-        # 1b. Drain deferred workspace-cleanup obligations in scope via agent-worktrees
-        # (gated by SQL on no remaining session teardown for the same task).
-        if self._workspaces is not None:
-            for wt_id, tid, cleanup_repo in self._store.list_workspace_cleanups_with_repo(
-                repo=self._repo, target=self._target, labels=self._labels
-            ):
-                try:
-                    if self._release_workspace_scoped(wt_id, task_id=tid, repo=cleanup_repo):
-                        self._store.complete_workspace_cleanup(wt_id)
-                        report.cleaned_attachments.append(tid)
-                except Exception as exc:
-                    log.warning("Deferred workspace release failed for %s: %s", wt_id, exc)
-                    report.errors.append(f"workspace_cleanup:{tid}:{exc}")
-            for ws_dk, tid, cleanup_repo in self._store.list_workspace_key_cleanups_with_repo(
-                repo=self._repo, target=self._target, labels=self._labels
-            ):
-                try:
-                    if self._release_workspace_by_key_scoped(ws_dk, task_id=tid, repo=cleanup_repo):
-                        self._store.complete_workspace_key_cleanup(ws_dk)
-                        report.cleaned_attachments.append(tid)
-                except Exception as exc:
-                    log.warning("Deferred keyed workspace release failed for %s: %s", ws_dk, exc)
-                    report.errors.append(f"workspace_key_cleanup:{tid}:{exc}")
+        # 1a/1b. Drain deferred session-teardown and workspace-cleanup obligations first.
+        self._drain_deferred_cleanups(ts=ts, report=report)
 
         # 2. Reconcile active attachments in scope BEFORE expiring leases so a still-live
         # bridge session surviving a supervisor pause is adopted rather than duplicated.
         for att in self._store.list_active_attachments(
-            repo=self._repo, target=self._target, labels=self._labels
+            repo=self._repo, target=self._scope_target, machine=self._machine, labels=self._labels
         ):
             task = self._store.get_task(att.task_id)
             if task is None:
@@ -252,15 +216,17 @@ class SupervisorV2(_SupervisorRoundsMixin):
                 awaiting_verification = (
                     task.status is TaskStatusV2.SUBMITTED and task.require_verification
                 )
+                if awaiting_verification:
+                    self._reconcile_submitted_attachment(
+                        task, att.id, att.bridge_session_id, ts=ts, report=report
+                    )
+                    continue
                 try:
                     self._bridge.stop_session(
                         att.bridge_session_id,
                         dedup_key=stop_dedup_key_for(task.id, att.bridge_session_id),
                     )
                     self._store.complete_session_cleanup_for_session(task.id, att.bridge_session_id)
-                    if awaiting_verification:
-                        # Retain workspace & attachment until acceptance or abandonment.
-                        continue
                     if att.worktree_id is not None:
                         if self._workspaces is None:
                             # Retain attachment until a workspace authority can adjudicate release.
@@ -268,7 +234,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         released = self._release_workspace_scoped(
                             att.worktree_id,
                             task_id=task.id,
-                            repo=task.repo,
+                            repo=task.execution_project or task.repo,
                         )
                         if not released:
                             continue
@@ -295,7 +261,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                 exhausted = (
                     self._max_attempts is not None
                     and task.pending_launch_attempted
-                    and task.attempt >= self._max_attempts
+                    and task.failure_count >= self._max_attempts
                 )
                 if deadline_reason is not None or exhausted:
                     reclaimed = self._store.reclaim_timed_out_round(
@@ -316,6 +282,17 @@ class SupervisorV2(_SupervisorRoundsMixin):
             if task.status in HELD_STATUSES:
                 expired = task.lease_until is not None and task.lease_until <= ts
                 if task.owner != self._supervisor_id and not expired:
+                    continue
+
+                if task.status is TaskStatusV2.STARTED and task.parked_at is not None:
+                    # Rejected submission awaiting capacity-gated admission in Step 4.
+                    if self._heartbeat and task.owner == self._supervisor_id:
+                        with contextlib.suppress(LeaseOwnershipError):
+                            self._store.adopt_or_renew_lease(
+                                task.id, self._supervisor_id, lease_seconds=self._lease_seconds,
+                                expected_attempt=task.attempt, expected_owner=task.owner,
+                                expected_attachment_id=att.id, now=ts,
+                            )
                     continue
 
                 if task.status is TaskStatusV2.CLAIMED:
@@ -359,20 +336,28 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         if reconciled:
                             report.requeued_lost_sessions.append(task.id)
                         continue
-                    try:
-                        adopted = self._store.adopt_or_renew_lease(
-                            task.id,
-                            self._supervisor_id,
-                            lease_seconds=self._lease_seconds,
-                            expected_attempt=task.attempt,
-                            expected_owner=task.owner,
-                            expected_attachment_id=att.id,
-                            now=ts,
-                        )
-                    except LeaseOwnershipError:
-                        continue
+                    adopted = task
+                    if self._heartbeat or task.owner != self._supervisor_id:
+                        try:
+                            adopted = self._store.adopt_or_renew_lease(
+                                task.id,
+                                self._supervisor_id,
+                                lease_seconds=self._lease_seconds,
+                                expected_attempt=task.attempt,
+                                expected_owner=task.owner,
+                                expected_attachment_id=att.id,
+                                now=ts,
+                            )
+                        except LeaseOwnershipError:
+                            continue
                     if callable(getattr(self._bridge, "submit_prompt", None)) and (
-                        not self._is_paused() or adopted.pending_launch_attempted
+                        adopted.pending_launch_attempted
+                        or (
+                            adopted.hold_reason is None
+                            and not self._is_paused()
+                            and self._can_admit_task(adopted)
+                            and self._governance_ready("pre-mutation:resume-claim")
+                        )
                     ):
                         self._resume_claimed_attachment(
                             adopted,
@@ -432,7 +417,22 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     report.errors.append(f"probe:{task.id}:{exc}")
                     continue
 
-                if status is None or status.state.lower() not in _LIVE_SESSION_STATES:
+                stopped_with_recovery = (
+                    status is not None
+                    and status.state.lower() == "stopped"
+                    and (
+                        task.pending_closeout_delivery_key is not None
+                        or task.pending_delivery_key is not None
+                        or any(
+                            entry.kind in ("rejection", "closeout")
+                            for entry in self._store.peek_unconsumed_inbox(task.id)
+                        )
+                    )
+                )
+                if status is None or (
+                    status.state.lower() not in _LIVE_SESSION_STATES
+                    and not stopped_with_recovery
+                ):
                     reconciled = self._store.reconcile_lost_attachment(
                         task.id,
                         supervisor_id=self._supervisor_id,
@@ -450,6 +450,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     bridge_state = status.state.lower()
                     if (
                         bridge_state not in _STARTING_SESSION_STATES
+                        and bridge_state != "stopped"
                         and task.pickup_confirmed_at is None
                     ):
                         self._store.mark_pickup_confirmed(
@@ -486,29 +487,50 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         continue
 
                     # Adopt/renew the local lease only if attempt, owner, and attachment are unchanged.
-                    with contextlib.suppress(LeaseOwnershipError):
-                        task = self._store.adopt_or_renew_lease(
-                            task.id,
-                            self._supervisor_id,
-                            lease_seconds=self._lease_seconds,
-                            expected_attempt=task.attempt,
-                            expected_owner=task.owner,
-                            expected_attachment_id=att.id,
-                            now=ts,
-                        )
+                    if self._heartbeat or task.owner != self._supervisor_id:
+                        with contextlib.suppress(LeaseOwnershipError):
+                            task = self._store.adopt_or_renew_lease(
+                                task.id,
+                                self._supervisor_id,
+                                lease_seconds=self._lease_seconds,
+                                expected_attempt=task.attempt,
+                                expected_owner=task.owner,
+                                expected_attachment_id=att.id,
+                                now=ts,
+                            )
 
                     pending_inbox = self._store.peek_unconsumed_inbox(task.id)
+                    paused_now = self._is_paused()
+                    task_held = task.hold_reason is not None
+                    admitted_now = not paused_now and not task_held and self._can_admit_task(task)
+                    has_closeout = task.pending_closeout_delivery_key is not None or any(
+                        entry.kind == "closeout" for entry in pending_inbox
+                    )
+                    if not task_held and has_closeout and (not admitted_now or task.pending_closeout_delivery_key is not None):
+                        if self._deliver_closeout_only_inbox(
+                            task,
+                            att.id,
+                            att.bridge_session_id,
+                            ts=ts,
+                            report=report,
+                            bridge_status=status,
+                        ):
+                            fresh_after_closeout = self._store.get_task(task.id)
+                            if fresh_after_closeout is not None:
+                                task = fresh_after_closeout
+                            fresh_att = self._store.active_attachment(task.id)
+                            if fresh_att is not None:
+                                att = fresh_att
+                            pending_inbox = self._store.peek_unconsumed_inbox(task.id)
+
                     if task.pending_delivery_key is not None or pending_inbox:
-                        paused_now = self._is_paused()
-                        # While paused (KillSwitch), never admit fresh steers or issue
-                        # pool-initiated session resumes; still allow settling an already-
-                        # admitted delivery key on a live non-idle/non-stopped child.
-                        can_deliver = not paused_now or (
-                            task.pending_delivery_key is not None
+                        can_deliver = admitted_now or (
+                            not task_held
+                            and task.pending_delivery_key is not None
                             and bridge_state not in {"stopped", "disconnected", "idle"}
                         )
                         submit_fn = getattr(self._bridge, "submit_prompt", None)
-                        if can_deliver and callable(submit_fn):
+                        if can_deliver and callable(submit_fn) and self._governance_ready("pre-mutation:deliver-steer"):
                             if (
                                 task.pending_delivery_key is not None
                                 and task.pending_delivery_prompt is not None
@@ -517,7 +539,9 @@ class SupervisorV2(_SupervisorRoundsMixin):
                                 steer_text = task.pending_delivery_prompt
                                 steer_ids = task.pending_delivery_inbox_ids
                             else:
-                                steer_text = format_inbox_prompt(pending_inbox, "")
+                                steer_text = self._apply_cli_authority_flag(
+                                    format_inbox_prompt(pending_inbox, "")
+                                )
                                 steer_ids = tuple(entry.id for entry in pending_inbox)
                                 steer_key = (
                                     f"dispatch-steer:{task.id}:{steer_ids[0]}-{steer_ids[-1]}"
@@ -528,6 +552,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                                 eff_key = steer_key
                                 try:
                                     self._require_idempotent_delivery_support()
+                                    self._require_resume_support(bridge_state)
                                     persisted = self._store.record_pending_delivery(
                                         task.id,
                                         self._supervisor_id,
@@ -561,6 +586,22 @@ class SupervisorV2(_SupervisorRoundsMixin):
                                     self._steer_failures.pop(eff_key, None)
                                     self._steer_next_retry.pop(eff_key, None)
                                     report.delivered_steers.append(task.id)
+                                except BridgeSessionNotFoundError:
+                                    self._steer_failures.pop(eff_key, None)
+                                    self._steer_next_retry.pop(eff_key, None)
+                                    reconciled = self._store.reconcile_lost_attachment(
+                                        task.id,
+                                        supervisor_id=self._supervisor_id,
+                                        expected_attachment_id=att.id,
+                                        expected_bridge_session_id=att.bridge_session_id,
+                                        expected_attempt=task.attempt,
+                                        expected_owner=task.owner,
+                                        detach_reason="session_gone",
+                                        note="bridge_session_gone",
+                                        now=ts,
+                                    )
+                                    if reconciled:
+                                        report.requeued_lost_sessions.append(task.id)
                                 except BridgeDeliveryTerminalError as exc:
                                     self._steer_failures.pop(eff_key, None)
                                     self._steer_next_retry.pop(eff_key, None)
@@ -641,65 +682,54 @@ class SupervisorV2(_SupervisorRoundsMixin):
                                         report.parked_sessions.append(task.id)
                         except (LeaseOwnershipError, TaskStoreError):
                             pass
+                    elif not self._auto_suspend_on_idle and bridge_state == "idle":
+                        self._maybe_nudge_idle_worker(
+                            task, att.id, att.bridge_session_id, status=status, ts=ts, report=report
+                        )
 
-        # 2b. Enforce pickup/review deadlines and max_attempts for unattached pending
-        # launches backing off in queue so repeated ensure_session failures cannot
-        # retain slots or exclusive keys indefinitely.
-        for pending_task in self._store.list_pending_unattached_launches(
-            repo=self._repo,
-            target=self._target,
-            labels=self._labels,
-            supervisor_id=self._supervisor_id,
-            now=ts,
-        ):
-            deadline_reason = self._resume_deadline_reason(pending_task, ts=ts)
-            exhausted = (
-                self._max_attempts is not None and pending_task.attempt >= self._max_attempts
-            )
-            if deadline_reason is not None or exhausted:
-                reclaimed = self._store.reclaim_timed_out_unattached_launch(
-                    pending_task.id,
-                    supervisor_id=self._supervisor_id,
-                    expected_attempt=pending_task.attempt,
-                    reason=deadline_reason or "launch_max_attempts",
-                    max_attempts=self._max_attempts,
-                    now=ts,
-                )
-                if reclaimed:
-                    report.timed_out_rounds.append(pending_task.id)
+        # 2a/2b. Reconcile unattached obsolete submissions and timed-out/exhausted launches.
+        self._reconcile_unattached_submitted_and_launches(ts=ts, report=report)
 
         # 3. Reclaim remaining unattached expired local leases in scope (attached tasks
         # are already reconciled in step 2, so an inconclusive probe never duplicates them).
         report.expired_leases.extend(
             self._store.release_expired_leases(
                 repo=self._repo,
-                target=self._target,
+                target=self._scope_target,
+                machine=self._machine,
                 labels=self._labels,
                 exclude_attached=True,
+                only_v2_managed=True,
                 now=ts,
             )
         )
 
-        # 4. Respect independent per-pool KillSwitch before admitting new or resumed work
-        # (reconciliation, cleanup, and manual Bridge operations remain completely unaffected).
-        if self._is_paused():
+        # 4. Respect KillSwitch and loop governance before admitting new or resumed work.
+        if self._is_paused() or not self._governance_ready("pre-mutation:admit"):
             report.paused = True
             return report
 
-        # 4a. Retry due unresolved launches first (they already hold a concurrency slot).
-        # 4b. Then dispatch fresh queued tasks (and woken suspended tasks) up to max_concurrent.
-        active_count = self._active_held_count()
+        # 4a. Retry due unresolved launches first (they already hold a concurrency slot),
+        # then resume capacity-gated rejected submissions, then dispatch fresh queued tasks.
+        active_count = self._admit_parked_rejected_submissions(
+            active_count=self._active_held_count(), ts=ts, report=report
+        )
         retrying_pending = True
+        first_fresh_check = True
         while True:
             if retrying_pending:
                 claimed = self._store.claim_next(
                     self._supervisor_id,
                     repo=self._repo,
-                    target=self._target,
+                    target=self._scope_target,
+                    default_target=self._target,
+                    machine=self._machine,
                     labels=self._labels,
                     lease_seconds=self._lease_seconds,
                     pending_only=True,
+                    only_v2_managed=self._only_v2_managed,
                     exclude_pending_cleanups=True,
+                    task_filter=self._task_admission_check,
                     now=ts,
                 )
                 if claimed is None:
@@ -709,13 +739,21 @@ class SupervisorV2(_SupervisorRoundsMixin):
             else:
                 if active_count >= self._max_concurrent:
                     break
+                if not first_fresh_check and not self._governance_ready("pre-mutation:admit"):
+                    report.paused = True
+                    break
+                first_fresh_check = False
                 claimed = self._store.claim_next(
                     self._supervisor_id,
                     repo=self._repo,
-                    target=self._target,
+                    target=self._scope_target,
+                    default_target=self._target,
+                    machine=self._machine,
                     labels=self._labels,
                     lease_seconds=self._lease_seconds,
+                    only_v2_managed=self._only_v2_managed,
                     exclude_pending_cleanups=True,
+                    task_filter=self._task_admission_check,
                     now=ts,
                 )
                 if claimed is None:
@@ -735,15 +773,36 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     active_count += 1
                 continue
             dedup_key = claimed.pending_dedup_key or session_dedup_key_for(claimed)
+            eff_target = claimed.target or self._target
             freshly_allocated_wt: str | None = None
             workspace_attempted = False
             launch_attempted = bool(claimed.pending_launch_attempted)
+            exec_project: str | None = claimed.execution_project
             try:
+                if exec_project is None and self._execution_project_resolver is not None:
+                    resolved = self._execution_project_resolver(claimed.repo, eff_target)
+                    exec_project = resolved.strip() if isinstance(resolved, str) and resolved.strip() else None
+                exec_repo = exec_project or claimed.repo
+                workspace_project: str | None = None
+                if self._workspaces is not None:
+                    resolve_fn = getattr(self._workspaces, "resolve_project", None)
+                    if callable(resolve_fn):
+                        raw_wp = str(resolve_fn(exec_repo)).strip()
+                        workspace_project = raw_wp or None
+                persisted_project = workspace_project or exec_project
                 worktree_id = claimed.pending_worktree_id
                 if worktree_id is None and self._workspaces is not None:
+                    if persisted_project is not None and claimed.execution_project is None:
+                        self._store.record_pending_execution_project(
+                            claimed.id,
+                            self._supervisor_id,
+                            expected_attempt=claimed.attempt,
+                            execution_project=persisted_project,
+                            now=ts,
+                        )
                     workspace_attempted = True
                     worktree_id = self._workspaces.ensure_workspace(
-                        repo=claimed.repo,
+                        repo=exec_repo,
                         task_id=claimed.id,
                         dedup_key=dedup_key,
                     )
@@ -755,14 +814,23 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         self._supervisor_id,
                         expected_attempt=claimed.attempt,
                         worktree_id=worktree_id,
+                        execution_project=persisted_project,
                         now=ts,
                     )
                     freshly_allocated_wt = None
-                workspace_project: str | None = None
-                if self._workspaces is not None:
-                    resolve_fn = getattr(self._workspaces, "resolve_project", None)
-                    if callable(resolve_fn):
-                        workspace_project = str(resolve_fn(claimed.repo))
+                if not launch_attempted and not self._governance_ready("pre-mutation:launch"):
+                    self._store.yield_claimed_attempt(
+                        claimed.id,
+                        self._supervisor_id,
+                        expected_attempt=claimed.attempt,
+                        note="governance_deferred",
+                        retry_after=0.0,
+                        preserve_pending=bool(worktree_id or claimed.pending_worktree_id),
+                        launch_attempted=False,
+                        now=ts,
+                    )
+                    report.paused = True
+                    break
                 ensure_params = inspect.signature(self._bridge.ensure_session).parameters
                 ensure_kwargs: dict[str, Any] = {}
                 if "project" in ensure_params:
@@ -776,7 +844,6 @@ class SupervisorV2(_SupervisorRoundsMixin):
                 # Negotiate Bridge protocol / capability support BEFORE marking a potentially
                 # accepted launch so definitive pre-effect rejections (e.g. old protocol version
                 # or unsupported directory creation) never reserve cleanup capacity or slots.
-                eff_target = claimed.target or self._target
                 is_remote = bool(eff_target and eff_target != "local")
                 check_ws = getattr(self._bridge, "require_workspace_creation_support", None)
                 if callable(check_ws):
@@ -809,11 +876,36 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         if entry.body.strip() == claimed.prompt.strip()
                     )
                 )
+                launch_prompt = (
+                    claimed.pending_launch_prompt
+                    if claimed.pending_launch_prompt is not None
+                    else (
+                        self._prompt_builder(claimed)
+                        if self._prompt_builder is not None
+                        else claimed.prompt
+                    )
+                )
+                raw_bridge_args = getattr(self._bridge, "copilot_args", None)
+                current_copilot_args: tuple[str, ...] = (
+                    tuple(str(a) for a in raw_bridge_args)
+                    if isinstance(raw_bridge_args, (list, tuple))
+                    else ()
+                )
+                launch_copilot_args = (
+                    claimed.pending_launch_copilot_args
+                    if claimed.pending_launch_copilot_args is not None
+                    else current_copilot_args
+                )
+                if "copilot_args" in ensure_params:
+                    ensure_kwargs["copilot_args"] = list(launch_copilot_args)
                 self._store.record_pending_launch_attempted(
                     claimed.id,
                     self._supervisor_id,
                     expected_attempt=claimed.attempt,
                     included_inbox_ids=pre_launch_inbox_ids,
+                    launch_prompt=launch_prompt,
+                    launch_copilot_args=launch_copilot_args,
+                    execution_project=persisted_project,
                     now=ts,
                 )
                 launch_attempted = True
@@ -821,7 +913,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     dedup_key=dedup_key,
                     target=claimed.target or self._target,
                     worktree_id=worktree_id,
-                    prompt=claimed.prompt,
+                    prompt=launch_prompt,
                     task_id=claimed.id,
                     **ensure_kwargs,
                 )
@@ -843,55 +935,24 @@ class SupervisorV2(_SupervisorRoundsMixin):
                     self._store.enqueue_unadopted_workspace_cleanup(
                         freshly_allocated_wt,
                         task_id=claimed.id,
-                        repo=claimed.repo,
+                        repo=exec_project or claimed.repo,
                         target=claimed.target or self._target,
                         now=ts,
                     )
                 continue
             except Exception as exc:
-                log.warning("Keyed dispatch failed for task %s: %s", claimed.id, exc)
-                report.errors.append(f"dispatch:{claimed.id}:{exc}")
-                pre_admission = isinstance(exc, BridgePreAdmissionError)
-                uncertain_remote = bool(claimed.pending_launch_attempted) or (
-                    launch_attempted and not pre_admission
-                )
-                deadline_reason = self._resume_deadline_reason(claimed, ts=ts)
-                exhausted = (
-                    self._max_attempts is not None and claimed.attempt >= self._max_attempts
-                )
-                if (launch_attempted or claimed.pending_launch_attempted) and (
-                    deadline_reason is not None or exhausted
+                if self._handle_launch_failure(
+                    claimed,
+                    exc,
+                    dedup_key=dedup_key,
+                    exec_project=exec_project,
+                    freshly_allocated_wt=freshly_allocated_wt,
+                    workspace_attempted=workspace_attempted,
+                    launch_attempted=launch_attempted,
+                    consumes_new_slot=consumes_new_slot,
+                    ts=ts,
+                    report=report,
                 ):
-                    reclaimed = self._store.reclaim_timed_out_unattached_launch(
-                        claimed.id,
-                        supervisor_id=self._supervisor_id,
-                        expected_attempt=claimed.attempt,
-                        reason=deadline_reason or "launch_max_attempts",
-                        max_attempts=self._max_attempts,
-                        enqueue_session_cleanup=uncertain_remote,
-                        now=ts,
-                    )
-                    if reclaimed:
-                        report.timed_out_rounds.append(claimed.id)
-                        if uncertain_remote and consumes_new_slot:
-                            active_count += 1
-                    continue
-                backoff = min(300.0, 15.0 * (2 ** min(max(claimed.attempt - 1, 0), 5)))
-                preserve_key = (
-                    uncertain_remote or workspace_attempted or bool(claimed.pending_worktree_id)
-                )
-                yielded = self._store.yield_claimed_attempt(
-                    claimed.id,
-                    self._supervisor_id,
-                    expected_attempt=claimed.attempt,
-                    note=f"dispatch_error:{type(exc).__name__}",
-                    retry_after=backoff,
-                    preserve_pending=preserve_key,
-                    launch_attempted=uncertain_remote,
-                    clear_launch_attempted=pre_admission and not uncertain_remote,
-                    now=ts,
-                )
-                if yielded and uncertain_remote and consumes_new_slot:
                     active_count += 1
                 continue
 

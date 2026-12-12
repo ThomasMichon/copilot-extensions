@@ -1,4 +1,4 @@
-"""Opt-in runtime wiring for ``agent-dispatch`` ``core_v2`` (``AGENT_DISPATCH_CORE_V2``)."""
+"""Default-on runtime wiring for ``agent-dispatch`` ``core_v2`` (``AGENT_DISPATCH_CORE_V2``)."""
 
 from __future__ import annotations
 
@@ -8,8 +8,10 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from .bridge_adapter import HttpKeyedBridgeClient
+from .models import TaskRecordV2
 from .store import TaskStoreV2
 from .supervisor import CycleReport, KeyedBridgeClient, SupervisorV2, WorkspaceAuthority
 from .worktree_adapter import WorktreesWorkspaceAuthority
@@ -17,14 +19,23 @@ from .worktree_adapter import WorktreesWorkspaceAuthority
 log = logging.getLogger("agent-dispatch.core-v2.runtime")
 
 CORE_V2_ENV = "AGENT_DISPATCH_CORE_V2"
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
 
 
 def core_v2_enabled_from_env(environ: Mapping[str, str] | None = None) -> bool:
-    """Return whether ``AGENT_DISPATCH_CORE_V2`` opts into ``core_v2`` supervisor wiring."""
+    """Return whether ``AGENT_DISPATCH_CORE_V2`` enables ``core_v2`` supervisor wiring.
+
+    Default-on when unset or blank; set ``AGENT_DISPATCH_CORE_V2`` to ``0``,
+    ``false``, ``no``, or ``off`` to opt back into the legacy supervisor loop.
+    """
     env = os.environ if environ is None else environ
     raw = env.get(CORE_V2_ENV, "")
-    return isinstance(raw, str) and raw.strip().lower() in _TRUTHY
+    if not isinstance(raw, str):
+        return True
+    val = raw.strip().lower()
+    if not val:
+        return True
+    return val not in _FALSY
 
 
 def create_supervisor_v2(
@@ -33,21 +44,33 @@ def create_supervisor_v2(
     supervisor_id: str,
     repo: str | None = None,
     target: str | None = None,
+    machine: str | None = None,
     labels: Sequence[str] | None = None,
     max_concurrent: int = 4,
     lease_seconds: float = 900.0,
     paused: bool | Callable[[], bool] = False,
+    task_admission_check: Callable[[Any], bool] | None = None,
+    cli_authority_flag: str | None = None,
+    governance: Any | None = None,
     auto_suspend_on_idle: bool = False,
     idle_suspend_grace_seconds: float = 10.0,
     pickup_timeout_seconds: float | None = None,
     review_timeout_seconds: float | None = None,
     max_attempts: int | None = None,
+    prompt_builder: Callable[[TaskRecordV2], str] | None = None,
+    only_v2_managed: bool = False,
+    heartbeat: bool = True,
+    reconcile_any_target: bool = False,
+    active_slots_fn: Callable[[], int] | None = None,
+    execution_project_resolver: Callable[[str | None, str | None], str | None] | None = None,
     bridge: KeyedBridgeClient | None = None,
     workspaces: WorkspaceAuthority | None = None,
     with_workspaces: bool = True,
+    workspace_no_pair: bool = True,
     bridge_base_url: str | None = None,
     bridge_token: str | None = None,
     bridge_config_dir: Path | str | None = None,
+    bridge_copilot_args: Sequence[str] | None = None,
 ) -> tuple[TaskStoreV2, SupervisorV2]:
     """Build a wired ``(TaskStoreV2, SupervisorV2)`` using concrete bridge and worktree adapters."""
     store = TaskStoreV2(db_path)
@@ -58,13 +81,25 @@ def create_supervisor_v2(
             base_url=bridge_base_url,
             token=bridge_token,
             config_dir=bridge_config_dir,
+            copilot_args=bridge_copilot_args,
         )
     )
     eff_workspaces: WorkspaceAuthority | None = (
         workspaces
         if workspaces is not None
-        else (WorktreesWorkspaceAuthority() if with_workspaces else None)
+        else (WorktreesWorkspaceAuthority(no_pair=workspace_no_pair) if with_workspaces else None)
     )
+    eff_project_resolver = execution_project_resolver
+    if eff_project_resolver is None and bridge is None:
+        def _resolve_venue_project(_repo: str | None, target_agent: str | None) -> str | None:
+            if not target_agent:
+                return None
+            from ..bridge_agent_registry import registered_agent_project
+
+            return registered_agent_project(target_agent, strict=True)
+
+        eff_project_resolver = _resolve_venue_project
+
     supervisor = SupervisorV2(
         store=store,
         bridge=eff_bridge,
@@ -72,15 +107,25 @@ def create_supervisor_v2(
         supervisor_id=supervisor_id,
         repo=repo,
         target=target,
+        machine=machine,
         labels=labels,
         max_concurrent=max_concurrent,
         lease_seconds=lease_seconds,
         paused=paused,
+        task_admission_check=task_admission_check,
+        cli_authority_flag=cli_authority_flag,
+        governance=governance,
         auto_suspend_on_idle=auto_suspend_on_idle,
         idle_suspend_grace_seconds=idle_suspend_grace_seconds,
         pickup_timeout_seconds=pickup_timeout_seconds,
         review_timeout_seconds=review_timeout_seconds,
         max_attempts=max_attempts,
+        prompt_builder=prompt_builder,
+        only_v2_managed=only_v2_managed,
+        heartbeat=heartbeat,
+        reconcile_any_target=reconcile_any_target,
+        active_slots_fn=active_slots_fn,
+        execution_project_resolver=eff_project_resolver,
     )
     return store, supervisor
 
@@ -93,21 +138,33 @@ def run_supervisor_v2_loop(
     stop_event: threading.Event | None = None,
     sleep_fn: Callable[[float], None] | None = None,
     clock_fn: Callable[[], float] = time.time,
+    governance: Any | None = None,
 ) -> list[CycleReport]:
     """Drive ``supervisor.run_cycle()`` until ``stop_event`` is set or ``max_cycles`` completes."""
     reports: list[CycleReport] = []
     interval = max(0.05, float(poll_interval))
+    eff_gov = governance if governance is not None else getattr(supervisor, "_governance", None)
     cycle = 0
     while True:
         if stop_event is not None and stop_event.is_set():
             break
         if max_cycles is not None and cycle >= max_cycles:
             break
-        try:
-            cycle_report = supervisor.run_cycle(now=clock_fn())
-        except Exception as exc:
-            log.warning("core_v2 supervisor cycle %d failed: %s", cycle, exc, exc_info=True)
-            cycle_report = CycleReport(errors=[f"cycle:{type(exc).__name__}:{exc}"])
+        boundary = eff_gov.recheck("iteration-boundary") if eff_gov is not None else None
+        if boundary is not None and boundary.get("status") != "ready":
+            log.warning(
+                "core_v2 supervisor loop backing off at %s: %s (%s)",
+                boundary.get("checkpoint", "iteration-boundary"),
+                boundary.get("reason"),
+                boundary.get("status"),
+            )
+            cycle_report = CycleReport(paused=True)
+        else:
+            try:
+                cycle_report = supervisor.run_cycle(now=clock_fn())
+            except Exception as exc:
+                log.warning("core_v2 supervisor cycle %d failed: %s", cycle, exc, exc_info=True)
+                cycle_report = CycleReport(errors=[f"cycle:{type(exc).__name__}:{exc}"])
         if max_cycles is None:
             reports = [cycle_report]
         else:

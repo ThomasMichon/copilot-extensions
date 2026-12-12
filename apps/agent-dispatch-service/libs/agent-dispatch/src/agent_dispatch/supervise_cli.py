@@ -761,6 +761,12 @@ def _run_supervise(args: argparse.Namespace) -> int:
     if getattr(args, "placement_provider", None) and not pool:
         print("agent-dispatch supervise: --placement-provider requires --pool", file=sys.stderr)
         return 2
+    from .core_v2.lane_runner import can_run_local_headless_lane_v2, run_local_headless_lane_v2
+
+    if can_run_local_headless_lane_v2(args, repo=repo, managed_scope=managed_scope):
+        return run_local_headless_lane_v2(
+            args, repo=repo, emit=_emit, managed_scope=managed_scope
+        )
     capacity_gate = None
     redrive_fn = None
     spawn_fn: SpawnFn
@@ -923,60 +929,68 @@ def _run_supervise(args: argparse.Namespace) -> int:
                 "terminal tasks across the loop",
                 file=sys.stderr,
             )
-        sup = Supervisor(
-            c,
-            machine=_registration_scope(args)[0],
-            spawn_fn=spawn_fn,
-            repo=repo,
-            labels=args.label or None,
-            reject_labels=getattr(args, "reject_label", None),
-            max_concurrent=args.max_concurrent,
-            max_attempts=args.max_attempts,
-            label_max_attempts=_parse_label_max_attempts(
-                getattr(args, "label_max_attempts", None)
-            ),
-            heartbeat=not args.no_heartbeat,
-            publish_activity=True,
-            reactive=(not bool(getattr(args, "no_reactive", False)) and not bool(args.once)),
-            reactive_interval=getattr(args, "reactive_interval", 2.0) or 2.0,
-            supervisor_id=getattr(args, "supervisor_id", None),
-            pool_instance=(args.supervisor_id, *managed_scope) if managed_scope else None,
-            pool_allocation_enabled=allocation_enabled(),
-            disposable_cli_labels=disposable_cli_labels,
-            idle_nudge_exempt_labels=idle_nudge_exempt_labels,
-            capacity_gate=capacity_gate,
-            evaluator=evaluator,
-            redrive_fn=redrive_fn,
-            evaluator_ref=getattr(args, "evaluator_ref", None),
-            reserving_timeout=max(
-                600.0,
-                float(getattr(args, "verify_timeout", 0) or 0) + 120.0,
-            ),
-            # A one-shot poll exits before any grace window could expire.
-            dormant_grace_seconds=0.0 if args.once else _dormant_grace_seconds(),
-        )
-        if args.once:
-            spawned = sup.poll_once()
-            from .supervisor_relevance_finalize_first import drain as drain_finalize_first
+        from .core_v2.lane_runner import mixed_v2_reconciler
+        from .loop_governance import LoopGovernance
 
-            return _emit({"spawned": spawned, "finalize_first": drain_finalize_first(sup)})
-
-        def _on_cycle(spawned: list[str]) -> None:
-            if spawned:
-                print(
-                    f"agent-dispatch supervise: spawned {len(spawned)} task(s): "
-                    f"{', '.join(spawned)}",
-                    file=sys.stderr,
-                )
-
-        profile = os.environ.pop("AGENT_DISPATCH_SUPERVISOR_PROFILE", None)
-        profile_generation = os.environ.pop("AGENT_DISPATCH_SUPERVISOR_PROFILE_GENERATION", None)
-        if profile:
-            from .supervisor_lane_status import serve_classic
-
-            serve_classic(
-                sup, args.interval, Path(profile), profile_generation, _on_cycle,
+        lane_gov = LoopGovernance()
+        with mixed_v2_reconciler(args, repo=repo, managed_scope=managed_scope, base_capacity_gate=capacity_gate, governance=lane_gov) as (v2_reconcile, eff_capacity_gate):
+            sup = Supervisor(
+                c,
+                machine=_registration_scope(args)[0],
+                spawn_fn=spawn_fn,
+                repo=repo,
+                labels=args.label or None,
+                reject_labels=getattr(args, "reject_label", None),
+                max_concurrent=args.max_concurrent,
+                max_attempts=args.max_attempts,
+                label_max_attempts=_parse_label_max_attempts(
+                    getattr(args, "label_max_attempts", None)
+                ),
+                heartbeat=not args.no_heartbeat,
+                publish_activity=True,
+                reactive=(not bool(getattr(args, "no_reactive", False)) and not bool(args.once)),
+                reactive_interval=getattr(args, "reactive_interval", 2.0) or 2.0,
+                supervisor_id=getattr(args, "supervisor_id", None),
+                pool_instance=(args.supervisor_id, *managed_scope) if managed_scope else None,
+                pool_allocation_enabled=allocation_enabled(),
+                disposable_cli_labels=disposable_cli_labels,
+                idle_nudge_exempt_labels=idle_nudge_exempt_labels,
+                capacity_gate=eff_capacity_gate,
+                evaluator=evaluator,
+                redrive_fn=redrive_fn,
+                evaluator_ref=getattr(args, "evaluator_ref", None),
+                reserving_timeout=max(
+                    600.0,
+                    float(getattr(args, "verify_timeout", 0) or 0) + 120.0,
+                ),
+                # A one-shot poll exits before any grace window could expire.
+                dormant_grace_seconds=0.0 if args.once else _dormant_grace_seconds(),
             )
-        else:
-            sup.serve(interval=args.interval, on_cycle=_on_cycle)
+            sup._governance = lane_gov
+            if args.once:
+                spawned = sup.poll_once()
+                v2_reconcile()
+                from .supervisor_relevance_finalize_first import drain as drain_finalize_first
+
+                return _emit({"spawned": spawned, "finalize_first": drain_finalize_first(sup)})
+
+            def _on_cycle(spawned: list[str]) -> None:
+                v2_reconcile()
+                if spawned:
+                    print(
+                        f"agent-dispatch supervise: spawned {len(spawned)} task(s): "
+                        f"{', '.join(spawned)}",
+                        file=sys.stderr,
+                    )
+
+            profile = os.environ.pop("AGENT_DISPATCH_SUPERVISOR_PROFILE", None)
+            profile_generation = os.environ.pop("AGENT_DISPATCH_SUPERVISOR_PROFILE_GENERATION", None)
+            if profile:
+                from .supervisor_lane_status import serve_classic
+
+                serve_classic(
+                    sup, args.interval, Path(profile), profile_generation, _on_cycle,
+                )
+            else:
+                sup.serve(interval=args.interval, on_cycle=_on_cycle)
     return 0
