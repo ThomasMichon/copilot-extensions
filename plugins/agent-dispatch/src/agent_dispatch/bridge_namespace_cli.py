@@ -241,6 +241,14 @@ def _cmd_namespace_resolve(args: argparse.Namespace) -> int:
             "acquisition_reservation_history": reservation_history,
         },
     }
+    retained_v2_workspace = bool(worktree_id) and (
+        supervisor_lease_owner
+        or (
+            isinstance(active_attachment, dict)
+            and not reservations
+            and active_attachment.get("worktree_id") == worktree_id
+        )
+    )
     if (
         active_allocation
         and isinstance(acquisition_reservation, dict)
@@ -252,12 +260,16 @@ def _cmd_namespace_resolve(args: argparse.Namespace) -> int:
                 print(f"dispatch task {task_id} has an invalid execution project", file=sys.stderr)
                 return _NS_BAD_STATE_EXIT
             spec["project"] = project
-    elif supervisor_lease_owner and worktree_id:
+    elif retained_v2_workspace:
         exec_project = task.get("execution_project")
-        if not isinstance(exec_project, str) or not exec_project.strip():
+        if exec_project is not None:
+            if not isinstance(exec_project, str) or not exec_project.strip():
+                print(f"dispatch task {task_id} has an invalid execution project", file=sys.stderr)
+                return _NS_BAD_STATE_EXIT
+            spec["project"] = exec_project.strip()
+        elif isinstance(owner, str) and owner.startswith(("core_v2:", "declared:")):
             print(f"dispatch task {task_id} has no persisted execution project", file=sys.stderr)
             return _NS_BAD_STATE_EXIT
-        spec["project"] = exec_project.strip()
     print(json.dumps(spec))
     return 0
 

@@ -3879,3 +3879,126 @@ def test_round22_attachment_machine_resolved_outside_transaction(
     assert hist and hist[0].machine == "cached-host"
     s.close()
 
+
+def test_round25_pre_alloc_project_persistence_and_ownerless_retained_v2_namespace_resolve(
+    tmp_path: Path,
+    monkeypatch: Any,
+    capsys: Any,
+) -> None:
+    """Round 24 Findings [1]-[2]: execution_project persisted before ensure_workspace() & namespace resolve preserves project across suspended/submitted/queued."""
+    import contextlib
+    import dataclasses
+    import json
+
+    from agent_dispatch import bridge_namespace_cli
+    from agent_dispatch.identity import resolve_machine
+
+    repo = "forge.example/org/app"
+
+    # --- Finding [1]: Accepted ensure_workspace() whose response is lost replays in original project after restart & venue change ---
+    db1 = tmp_path / "r25-pre-alloc.db"
+    s1 = TaskStoreV2(db1)
+    t1 = s1.create_task(repo=repo, prompt="alloc", labels=["pr-review"], now=10.0).task
+
+    class _LostAllocWorkspaces(_FakeWorkspaces):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_once = True
+            self.seen_repos: list[str] = []
+
+        def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
+            self.seen_repos.append(repo)
+            wt = super().ensure_workspace(repo=repo, task_id=task_id, dedup_key=dedup_key)
+            if self.fail_once:
+                self.fail_once = False
+                raise RuntimeError("response lost after workspace created")
+            return wt
+
+    w1 = _LostAllocWorkspaces()
+    b1 = _FakeBridge()
+    sup1 = SupervisorV2(
+        store=s1, bridge=b1, workspaces=w1, supervisor_id="lane:pa",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+        execution_project_resolver=lambda _r, _t: "orig-harness-proj",
+    )
+    sup1.run_cycle(now=12.0)
+    persisted = s1.get_task(t1.id)
+    assert persisted is not None and persisted.execution_project == "orig-harness-proj"
+    # Restart with a DIFFERENT venue project -> MUST replay orig-harness-proj, NOT new-harness-proj!
+    sup1_restarted = SupervisorV2(
+        store=s1, bridge=b1, workspaces=w1, supervisor_id="lane:pa",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+        execution_project_resolver=lambda _r, _t: "new-harness-proj",
+    )
+    assert sup1_restarted.run_cycle(now=40.0).dispatched == [t1.id]
+    assert w1.seen_repos == ["orig-harness-proj", "orig-harness-proj"]
+    s1.close()
+
+    # --- Finding [2]: Retained V2 task preserves spec['project'] in suspended, queued (woken), and submitted states (owner=None) ---
+    db2 = tmp_path / "r25-ns-states.db"
+    q2 = TaskQueue(db2)
+    s2 = TaskStoreV2(db2)
+    b2 = _FakeBridge()
+    w2 = _FakeWorkspaces()
+    sup2 = SupervisorV2(
+        store=s2, bridge=b2, workspaces=w2,
+        supervisor_id="core_v2:forge.example/org/app:pr-review",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+        execution_project_resolver=lambda _r, _t: "retained-proj",
+    )
+    t2 = q2.create(
+        "NS Lifecycle", repo=repo, prompt="work", labels=["pr-review"],
+        require_verification=True, evaluator_ref="eval-1", now=10.0,
+    )
+    assert isinstance(t2, Task)
+    assert sup2.run_cycle(now=12.0).dispatched == [t2.id]
+    att2 = s2.active_attachment(t2.id)
+    assert att2 is not None and att2.worktree_id is not None
+
+    class _FakeNSClient2:
+        def get(self, tid: str) -> dict[str, Any]:
+            rec = q2.get(tid)
+            assert rec is not None
+            return dict(dataclasses.asdict(rec))
+
+        def attachments(self, tid: str) -> list[dict[str, Any]]:
+            return [dict(dataclasses.asdict(a)) for a in q2.attachment_history(tid)]
+
+        def list_reservations(self, **_kw: Any) -> list[dict[str, Any]]:
+            return []
+
+    class _FakeCore2:
+        @staticmethod
+        def _client(_args: Any) -> Any:
+            return contextlib.nullcontext(_FakeNSClient2())
+
+        @staticmethod
+        def _split_owner(owner: str) -> tuple[str | None, str | None]:
+            head, sep, tail = owner.partition("/")
+            return (head, tail) if sep else (None, owner)
+
+    monkeypatch.setattr(bridge_namespace_cli, "_core", lambda: _FakeCore2())
+    monkeypatch.setattr(bridge_namespace_cli, "_local_machine_name", lambda: resolve_machine())
+
+    def _assert_resolved_project(expected_status: str) -> None:
+        rec = q2.get(t2.id)
+        assert rec is not None and rec.status == expected_status and rec.owner is None
+        capsys.readouterr()
+        assert bridge_namespace_cli._cmd_namespace_resolve(argparse.Namespace(name=t2.id)) == 0
+        spec = json.loads(capsys.readouterr().out)
+        assert spec["type"] == "worktree"
+        assert spec["worktree_id"] == att2.worktree_id
+        assert spec["project"] == "retained-proj"
+
+    # 1. Suspended via V2 auto-suspend (owner=None)
+    s2.suspend_task(t2.id, "core_v2:forge.example/org/app:pr-review", reason="wait", now=14.0)
+    _assert_resolved_project("suspended")
+    # 2. Queued / woken (owner=None)
+    q2.submit_steer(t2.id, fields={"r": 2}, sender="op", wake_requested=True, wake_message="wake", now=16.0)
+    _assert_resolved_project("queued")
+    # 3. Resume -> Submitted awaiting verification (owner=None)
+    assert sup2.run_cycle(now=18.0).resumed_tasks == [t2.id]
+    q2.complete(t2.id, "core_v2:forge.example/org/app:pr-review", result={"ok": True}, now=20.0)
+    _assert_resolved_project("submitted")
+    s2.close()
+

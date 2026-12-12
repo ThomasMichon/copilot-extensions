@@ -793,6 +793,14 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                 persisted_project = workspace_project or exec_project
                 worktree_id = claimed.pending_worktree_id
                 if worktree_id is None and self._workspaces is not None:
+                    if persisted_project is not None and claimed.execution_project is None:
+                        self._store.record_pending_execution_project(
+                            claimed.id,
+                            self._supervisor_id,
+                            expected_attempt=claimed.attempt,
+                            execution_project=persisted_project,
+                            now=ts,
+                        )
                     workspace_attempted = True
                     worktree_id = self._workspaces.ensure_workspace(
                         repo=exec_repo,

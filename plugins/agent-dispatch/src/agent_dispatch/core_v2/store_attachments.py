@@ -26,6 +26,44 @@ if TYPE_CHECKING:
 class _StoreAttachmentsMixin:
     """Inbox, owner-fenced attachments, deferred workspace cleanups, and event reads."""
 
+    def record_pending_execution_project(
+        self,
+        task_id: str,
+        worker: str,
+        *,
+        expected_attempt: int,
+        execution_project: str | None,
+        now: float | None = None,
+    ) -> TaskRecordV2:
+        """Durably persist the resolved execution project before invoking ``ensure_workspace()``."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                if task is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                if task.status not in HELD_STATUSES or task.owner != worker or task.attempt != expected_attempt:
+                    raise LeaseOwnershipError(
+                        f"Task {task_id!r} ownership changed before project persistence"
+                    )
+                if execution_project is not None:
+                    store._conn.execute(
+                        "UPDATE tasks SET execution_project = COALESCE(execution_project, ?), "
+                        "updated_at = ? WHERE id = ?",
+                        (execution_project, ts, task_id),
+                    )
+                updated = store._select_task(task_id)
+                store._conn.execute("COMMIT")
+                if updated is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                return updated
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
     def record_pending_workspace(
         self,
         task_id: str,
