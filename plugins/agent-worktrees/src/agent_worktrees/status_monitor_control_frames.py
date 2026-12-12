@@ -18,6 +18,7 @@ from . import fleet_mirror_transport as fleet_mirror_tx
 from . import owner_observation_transport as observations
 from . import owner_observation_contract as observation_contract
 from . import status_monitor_recovery_contract as guarded_recovery
+from . import terminal_control as terminal_ctrl
 
 
 def handle_control_request(
@@ -77,6 +78,14 @@ def handle_control_request(
                     else fleet_mirror_tx.encode_result(err)
                 )
                 return
+        if action in terminal_ctrl.ACTIONS:
+            try:
+                request = terminal_ctrl.decode_request(raw, action)
+            except terminal_ctrl.TerminalControlError as exc:
+                handler.wfile.write(
+                    terminal_ctrl.encode_result(terminal_ctrl.error_envelope(exc.code, str(exc)))
+                )
+                return
         if action in {"agenda-read", "agenda-publish", "agenda-feed"}:
             from . import agenda_contract
 
@@ -115,7 +124,7 @@ def handle_control_request(
             payload = {}
         owner = server.owner
         if action in {"worktrees-read", "repos-map-read", "picker-bootstrap", "configuration-owner-read",
-                      "agenda-read", "agenda-publish"} | observations.POINT_ACTIONS | fleet_mirror_tx.POINT_ACTIONS:
+                      "agenda-read", "agenda-publish"} | observations.POINT_ACTIONS | fleet_mirror_tx.POINT_ACTIONS | terminal_ctrl.POINT_ACTIONS:
             current_read = "worktrees-read" if action == "picker-bootstrap" else action
             owner._on_current_read_started(current_read)
         if owner.stream_handle is not None and action in {

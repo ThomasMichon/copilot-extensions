@@ -162,6 +162,7 @@ class WorktreesRuntime:
         from .fleet_mirror_transport import FleetMirrorRuntime
         from .owner_observation_adapter import OwnerObservationAdapter
         from .owner_observation_native_intake import NativeIntake
+        from .terminal_control import TerminalControlRuntime
         from .worktrees_incremental import IncrementalPublicationState
         from .worktrees_refresh import RefreshRequests
 
@@ -170,6 +171,7 @@ class WorktreesRuntime:
             self.store.db_path.parent / "worktrees-fleet-mirror.sqlite3",
             read_elected=lambda: True if self._read_elected is None else self._read_elected(),
         )
+        self.terminal_control = TerminalControlRuntime()
         self.observations = OwnerObservationAdapter(self)
         self.native_observations = NativeIntake(self)
         self.refreshes = RefreshRequests()
@@ -226,11 +228,9 @@ class WorktreesRuntime:
                 self._active_claimed.clear(); self._project_claim_edges.clear(); self._dependent_projects.clear(); self._project_dependencies.clear()
                 self.refreshes.clear()
                 self.incremental.clear()
-            self.feed.activate()
-            self.agendas.activate()
+            self.feed.activate(); self.agendas.activate(); self.terminal_control.activate()
             self.fleet_mirror.activate(generation=self.store.generation, authority_check=self._elected)
-            self.observations.activate()
-            self.native_observations.activate()
+            self.observations.activate(); self.native_observations.activate()
             if self.hook_facts is not None:
                 self.hook_facts.activate()
             if self._wake is not None:
@@ -247,10 +247,8 @@ class WorktreesRuntime:
             self._active_claimed.clear(); self._project_claim_edges.clear(); self._dependent_projects.clear(); self._project_dependencies.clear()
             self.refreshes.clear()
             self.incremental.clear()
-        self.feed.close(reason)
-        self.native_observations.close_admission()
-        self.agendas.close(reason)
-        self.fleet_mirror.close(reason)
+        self.feed.close(reason); self.native_observations.close_admission()
+        self.agendas.close(reason); self.fleet_mirror.close(reason); self.terminal_control.close(reason)
         self.observations.close_admission(reason)
         if self.hook_facts is not None:
             self.hook_facts.close()
@@ -265,7 +263,8 @@ class WorktreesRuntime:
                     CAPABILITY, CHARTER_CAPABILITY, FEED_CAPABILITY, BOOTSTRAP_CAPABILITY, REFRESH_CAPABILITY,
                     observations.CAPABILITY, "picker-bootstrap-v1",
                     worktrees_reporting.CAPABILITY,
-                    "worktree-agendas-v1", "worktree-agendas-v2", "worktree-agendas-graph-v1", "fleet-mirror-v1",
+                    "worktree-agendas-v1", "worktree-agendas-v2", "worktree-agendas-graph-v1",
+                    "fleet-mirror-v1", "terminal-control-v1",
                 ],
                 "worktrees": {
                     "contract_version": CONTRACT_VERSION,
@@ -428,6 +427,8 @@ class WorktreesRuntime:
             raise ObservationError("observation requests have not settled", "unavailable")
 
     def agenda_handle(self, action: str, payload: _Document) -> _Document:
+        if action == "terminal-control":
+            return self.terminal_control.handle(payload)
         if action in {"fleet-mirror-read", "fleet-mirror-apply"}:
             return self.fleet_mirror.handle(action, payload)
         return self.agendas.publish(payload) if action == "agenda-publish" else self.agendas.read(payload)
@@ -456,7 +457,7 @@ class WorktreesRuntime:
             "agenda-feed": self.agendas.feed.active_count(),
             "agenda-read": server.current_read_count("agenda-read"),
             "agenda-publish": server.current_read_count("agenda-publish"),
-            **self.fleet_mirror.counts(server),
+            **self.fleet_mirror.counts(server), **self.terminal_control.counts(server),
         }
 
     def agenda_busy(self, server: ControlServer) -> list[str]:

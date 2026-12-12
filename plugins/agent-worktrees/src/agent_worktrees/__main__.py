@@ -6669,6 +6669,7 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
         "reconcile": ("reconcile_cli", "run_reconcile"),
         "delegates": ("delegate_cli", "run_delegates"),
         "startup-reconcile": ("startup_reconcile_cli", "run_startup_reconcile"),
+        "terminal": ("terminal_control_cli", "run_terminal_control"),
     }
     if args_list[0] in _manual_verb_modules:
         mod_name, func_name = _manual_verb_modules[args_list[0]]

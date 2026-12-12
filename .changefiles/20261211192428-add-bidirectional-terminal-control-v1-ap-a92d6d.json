@@ -1,0 +1,9 @@
+{
+  "comment": "Add bidirectional terminal-control-v1 API on status-monitor with pluggable TerminalBackend, headless WezTermCliBackend, and agent-worktrees terminal CLI (#16198)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "minor"
+    }
+  ]
+}

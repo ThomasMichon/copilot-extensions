@@ -1,0 +1,418 @@
+"""Unit and loopback control-plane tests for ``terminal-control-v1``."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_worktrees import (
+    output,
+    status_monitor_cutover,
+    terminal_control,
+    terminal_control_cli,
+    worktrees_runtime,
+)
+
+
+class _FakeTerminalBackend:
+    """In-memory TerminalBackend for runtime, control-server, and CLI tests."""
+
+    def __init__(self, panes: list[terminal_control.TerminalPane] | None = None) -> None:
+        self.panes: list[terminal_control.TerminalPane] = list(panes or [])
+        self.available = True
+        self.focused: list[int] = []
+        self.closed: list[int] = []
+        self.titles: list[tuple[int, str]] = []
+        self.opened: list[dict[str, Any]] = []
+        self._next_pane_id = 100
+
+    @property
+    def name(self) -> str:
+        return "fake-terminal"
+
+    def is_available(self) -> bool:
+        return self.available
+
+    def executable_path(self) -> str | None:
+        return "/fake/bin/terminal" if self.available else None
+
+    def list_panes(self) -> list[terminal_control.TerminalPane]:
+        if not self.available:
+            raise terminal_control.TerminalControlError("backend unavailable", code="backend-unavailable")
+        return list(self.panes)
+
+    def open_pane(
+        self,
+        *,
+        argv: Any = None,
+        cwd: str | None = None,
+        window_id: int | None = None,
+        new_window: bool = False,
+        workspace: str | None = None,
+        tab_title: str | None = None,
+    ) -> dict[str, Any]:
+        if not self.available:
+            raise terminal_control.TerminalControlError("backend unavailable", code="backend-unavailable")
+        pane_id = self._next_pane_id
+        self._next_pane_id += 1
+        win_id = 9 if new_window else (window_id if window_id is not None else 0)
+        tab_id = pane_id + 1000
+        self.opened.append({
+            "pane_id": pane_id,
+            "argv": list(argv) if argv is not None else None,
+            "cwd": cwd,
+            "window_id": win_id,
+            "new_window": new_window,
+            "workspace": workspace,
+            "tab_title": tab_title,
+        })
+        self.panes.append(
+            terminal_control.TerminalPane(
+                pane_id=pane_id,
+                tab_id=tab_id,
+                window_id=win_id,
+                title=tab_title or "",
+                tab_title=tab_title or "",
+                cwd=cwd or "",
+                is_active=True,
+                workspace=workspace or "default",
+                worktree_id=terminal_control.infer_worktree_id(tab_title=tab_title or "", cwd=cwd or ""),
+                machine=terminal_control.infer_machine_tag(tab_title=tab_title or ""),
+            )
+        )
+        return {
+            "pane_id": pane_id,
+            "tab_id": tab_id,
+            "window_id": win_id,
+            "title_applied": bool(tab_title),
+        }
+
+    def focus_pane(self, pane_id: int) -> None:
+        self.focused.append(pane_id)
+
+    def close_pane(self, pane_id: int) -> None:
+        self.closed.append(pane_id)
+        self.panes = [p for p in self.panes if p.pane_id != pane_id]
+
+    def set_tab_title(self, pane_id: int, title: str) -> None:
+        self.titles.append((pane_id, title))
+
+
+def test_normalize_pane_cwd_and_inference() -> None:
+    assert terminal_control.normalize_pane_cwd("file://HOST/C:/Data/Src/project%20a") == "C:/Data/Src/project a"
+    assert terminal_control.normalize_pane_cwd("file://linux-host/home/dev/work") == "/home/dev/work"
+    assert terminal_control.normalize_pane_cwd("  /tmp/plain  ") == "/tmp/plain"
+
+    assert terminal_control.infer_worktree_id(
+        tab_title="[WIN] calm-otter-1a2b +",
+    ) == "calm-otter-1a2b"
+    assert terminal_control.infer_worktree_id(
+        title="wt-brisk-anvil-99fe",
+    ) == "brisk-anvil-99fe"
+    assert terminal_control.infer_worktree_id(
+        cwd="file://HOST/C:/Data/Src/.worktrees/demo/quiet-fox-0a1b/sub",
+    ) == "quiet-fox-0a1b"
+    assert terminal_control.infer_worktree_id(
+        tab_title="unrelated", user_vars={"WT_ID": "pinned-wt-1234"},
+    ) == "pinned-wt-1234"
+    assert terminal_control.infer_worktree_id(tab_title="bash", cwd="/home/dev") is None
+    assert terminal_control.infer_machine_tag(tab_title="[LNX] calm-otter-1a2b") == "LNX"
+    assert terminal_control.infer_machine_tag(tab_title="plain", user_vars={"WT_MACHINE": "node-b"}) == "node-b"
+
+
+def test_discover_wezterm_binary_respects_override_and_env(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "wezterm.exe"
+    fake_bin.write_text("stub", encoding="utf-8")
+
+    assert terminal_control.discover_wezterm_binary(str(fake_bin)) == str(fake_bin)
+    # Explicit nonexistent override must fail closed (never fall back to PATH).
+    assert terminal_control.discover_wezterm_binary(
+        str(tmp_path / "missing-wezterm"),
+        which=lambda _: str(fake_bin),
+    ) is None
+    assert terminal_control.discover_wezterm_binary(
+        None,
+        which=lambda _: None,
+        env={terminal_control.ENV_WEZTERM_BIN: str(fake_bin)},
+    ) == str(fake_bin)
+    assert terminal_control.discover_wezterm_binary(
+        None,
+        which=lambda name: str(fake_bin) if name == "wezterm" else None,
+        env={},
+    ) == str(fake_bin)
+
+
+def test_wezterm_cli_backend_list_open_focus_close_and_headless_kwargs(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "wezterm"
+    fake_bin.write_text("stub", encoding="utf-8")
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    list_payload = [
+        {
+            "pane_id": 7,
+            "tab_id": 2,
+            "window_id": 1,
+            "title": "copilot",
+            "tab_title": "[WIN] calm-otter-1a2b +",
+            "cwd": "file://HOST/C:/src/.worktrees/demo/calm-otter-1a2b",
+            "is_active": True,
+            "workspace": "work",
+        },
+        {
+            "pane_id": 12,
+            "tab_id": 4,
+            "window_id": 1,
+            "title": "shell",
+            "tab_title": "[LNX] crisp-fern-22cc",
+            "cwd": "file://linux/home/dev",
+            "is_active": False,
+            "workspace": "work",
+        },
+    ]
+
+    def fake_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append((list(argv), dict(kwargs)))
+        assert kwargs.get("stdin") is subprocess.DEVNULL
+        assert kwargs.get("capture_output") is True
+        if argv[1:3] == ["cli", "list"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(list_payload), "")
+        if argv[1:3] == ["cli", "spawn"]:
+            return subprocess.CompletedProcess(argv, 0, "12\n", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    backend = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=fake_runner)
+    panes = backend.list_panes()
+    assert [p.pane_id for p in panes] == [7, 12]
+    assert panes[0].worktree_id == "calm-otter-1a2b"
+    assert panes[0].machine == "WIN"
+    assert panes[0].cwd == "C:/src/.worktrees/demo/calm-otter-1a2b"
+
+    opened = backend.open_pane(
+        argv=["tmux", "attach-session", "-t", "=wt-crisp-fern-22cc"],
+        cwd="/home/dev",
+        new_window=True,
+        workspace="work",
+        tab_title="-leading-dash-title",
+    )
+    assert opened == {"pane_id": 12, "tab_id": 4, "window_id": 1, "title_applied": True}
+    spawn_argv = calls[1][0]
+    assert spawn_argv == [
+        str(fake_bin),
+        "cli",
+        "spawn",
+        "--new-window",
+        "--workspace",
+        "work",
+        "--cwd",
+        "/home/dev",
+        "--",
+        "tmux",
+        "attach-session",
+        "-t",
+        "=wt-crisp-fern-22cc",
+    ]
+    title_argv = calls[2][0]
+    assert title_argv == [
+        str(fake_bin),
+        "cli",
+        "set-tab-title",
+        "--pane-id",
+        "12",
+        "--",
+        "-leading-dash-title",
+    ]
+
+    backend.focus_pane(7)
+    backend.close_pane(12)
+    assert calls[-2][0] == [str(fake_bin), "cli", "activate-pane", "--pane-id", "7"]
+    assert calls[-1][0] == [str(fake_bin), "cli", "kill-pane", "--pane-id", "12"]
+
+
+def test_wezterm_cli_backend_error_modes(tmp_path: Path) -> None:
+    missing = terminal_control.WezTermCliBackend(executable=str(tmp_path / "missing"))
+    assert missing.is_available() is False
+    with pytest.raises(terminal_control.TerminalControlError) as exc_info:
+        missing.list_panes()
+    assert exc_info.value.code == "backend-unavailable"
+
+    fake_bin = tmp_path / "wezterm"
+    fake_bin.write_text("stub", encoding="utf-8")
+
+    def timeout_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(argv, timeout=1.0)
+
+    timed_out = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=timeout_runner)
+    with pytest.raises(terminal_control.TerminalControlError) as exc_info:
+        timed_out.focus_pane(1)
+    assert exc_info.value.code == "timeout"
+
+    def fail_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 1, "", "mux server not running")
+
+    failed = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=fail_runner)
+    with pytest.raises(terminal_control.TerminalControlError) as exc_info:
+        failed.list_panes()
+    assert exc_info.value.code == "command-failed"
+    assert "mux server not running" in str(exc_info.value)
+
+
+def test_runtime_ops_validation_and_ambiguous_worktree_rejection() -> None:
+    pane_a = terminal_control.TerminalPane(
+        pane_id=1, tab_id=10, window_id=0, title="a", tab_title="[WIN] solo-wt-1111",
+        cwd="", is_active=True, workspace="main", worktree_id="solo-wt-1111", machine="WIN",
+    )
+    pane_dup1 = terminal_control.TerminalPane(
+        pane_id=2, tab_id=11, window_id=0, title="d1", tab_title="[WIN] dup-wt-2222",
+        cwd="", is_active=False, workspace="main", worktree_id="dup-wt-2222", machine="WIN",
+    )
+    pane_dup2 = terminal_control.TerminalPane(
+        pane_id=3, tab_id=12, window_id=0, title="d2", tab_title="[WIN] dup-wt-2222",
+        cwd="", is_active=False, workspace="main", worktree_id="dup-wt-2222", machine="WIN",
+    )
+    backend = _FakeTerminalBackend([pane_a, pane_dup1, pane_dup2])
+    runtime = terminal_control.TerminalControlRuntime(backend=backend)
+
+    # Closed before activate -> unavailable
+    closed_res = runtime.handle({"contract_version": 1, "op": "list"})
+    assert closed_res["ok"] is False
+    assert closed_res["error"]["code"] == "unavailable"
+
+    runtime.activate()
+
+    cap = runtime.handle({"contract_version": 1, "op": "capabilities"})
+    assert cap["ok"] is True
+    assert cap["capability"] == "terminal-control-v1"
+    assert cap["backend"] == "fake-terminal"
+    assert cap["available"] is True
+
+    listed = runtime.handle({"contract_version": 1, "op": "list", "worktree_id": "solo-wt-1111"})
+    assert listed["ok"] is True
+    assert [p["pane_id"] for p in listed["panes"]] == [1]
+
+    # Unambiguous focus by worktree_id succeeds
+    focused = runtime.handle({"contract_version": 1, "op": "focus", "worktree_id": "solo-wt-1111"})
+    assert focused["ok"] is True
+    assert focused["pane_id"] == 1
+    assert backend.focused == [1]
+
+    # Ambiguous worktree_id fails closed
+    ambig = runtime.handle({"contract_version": 1, "op": "close", "worktree_id": "dup-wt-2222"})
+    assert ambig["ok"] is False
+    assert ambig["error"]["code"] == "ambiguous-target"
+    assert backend.closed == []
+
+    # Missing worktree_id -> not-found
+    missing = runtime.handle({"contract_version": 1, "op": "focus", "worktree_id": "none-wt-9999"})
+    assert missing["ok"] is False
+    assert missing["error"]["code"] == "not-found"
+
+    # Strict validation rejects booleans as ints, extra keys, both targets, multiline titles
+    assert runtime.handle({"contract_version": 1, "op": "focus", "pane_id": True})["error"]["code"] == "invalid-request"
+    assert runtime.handle({"contract_version": 1, "op": "focus", "pane_id": 1, "worktree_id": "solo-wt-1111"})["error"]["code"] == "invalid-request"
+    assert runtime.handle({"contract_version": 1, "op": "set_title", "pane_id": 1, "title": "bad\nline"})["error"]["code"] == "invalid-request"
+    assert runtime.handle({"contract_version": 1, "op": "open", "workspace": "w"})["error"]["code"] == "invalid-request"
+    assert runtime.handle({"contract_version": 1, "op": "open", "argv": [""]})["error"]["code"] == "invalid-request"
+
+    # Open + set_title + close happy path
+    opened = runtime.handle({
+        "contract_version": 1,
+        "op": "open",
+        "argv": ["psmux", "attach-session", "-t", "=wt-new-wt-3333"],
+        "tab_title": "[WIN] new-wt-3333 +",
+    })
+    assert opened["ok"] is True
+    new_id = opened["pane_id"]
+    titled = runtime.handle({"contract_version": 1, "op": "set_title", "pane_id": new_id, "title": "[WIN] new-wt-3333 ok"})
+    assert titled["ok"] is True
+    closed = runtime.handle({"contract_version": 1, "op": "close", "pane_id": new_id})
+    assert closed["ok"] is True
+    assert backend.closed == [new_id]
+
+
+def test_control_server_loopback_roundtrip_and_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = worktrees_runtime.WorktreesRuntime(tmp_path / "worktrees.sqlite3")
+    fake_backend = _FakeTerminalBackend([
+        terminal_control.TerminalPane(
+            pane_id=42, tab_id=7, window_id=0, title="shell", tab_title="[WIN] test-wt-4242 +",
+            cwd="/tmp", is_active=True, workspace="default", worktree_id="test-wt-4242", machine="WIN",
+        )
+    ])
+    runtime.terminal_control.set_backend(fake_backend)
+    runtime.activate()
+
+    assert "terminal-control-v1" in runtime.health()["capabilities"]
+
+    token = "test-control-token-1234"
+    (tmp_path / "status-monitor-control.token").write_text(token, encoding="utf-8")
+
+    def dispatch(action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if action == "health":
+            return runtime.health()
+        if action == "terminal-control":
+            return runtime.agenda_handle(action, payload)
+        return {"ok": False, "error": f"unsupported {action}"}
+
+    server = status_monitor_cutover.ControlServer(dispatch, token=token)
+    server.start()
+    try:
+        from zdd import routing
+
+        routing.publish_active(
+            tmp_path / "status-monitor-routing",
+            bind="127.0.0.1",
+            port=server.port,
+            pid=os.getpid(),
+            version=None,
+            demote_existing=True,
+        )
+
+        # Malformed frame returns structured error without crashing server
+        with socket.create_connection(("127.0.0.1", server.port), timeout=2.0) as sock:
+            bad = json.dumps({"version": 1, "token": token, "action": "terminal-control", "payload": {}, "extra": 1}).encode() + b"\n"
+            sock.sendall(bad)
+            raw_err = sock.recv(4096)
+        parsed_err = json.loads(raw_err.decode("utf-8"))
+        assert parsed_err["result"]["ok"] is False
+        assert parsed_err["result"]["error"]["code"] == "invalid-request"
+
+        # Valid call_terminal_control roundtrip
+        listed = terminal_control.call_terminal_control({"op": "list"}, runtime_home=tmp_path)
+        assert listed["ok"] is True
+        assert [p["pane_id"] for p in listed["panes"]] == [42]
+
+        # CLI routes through call_terminal_control cleanly
+        emitted: list[str] = []
+        monkeypatch.setattr(output, "write_real_stdout", emitted.append)
+        monkeypatch.setattr(
+            terminal_control,
+            "call_terminal_control",
+            lambda payload, **kw: runtime.agenda_handle("terminal-control", {"contract_version": 1, **payload}),
+        )
+        rc = terminal_control_cli.run_terminal_control(["--json", "list", "--worktree-id", "test-wt-4242"])
+        assert rc == 0
+        out = json.loads(emitted.pop())
+        assert out["ok"] is True
+        assert out["panes"][0]["pane_id"] == 42
+
+        rc_focus = terminal_control_cli.run_terminal_control(["--json", "focus", "--worktree-id", "test-wt-4242"])
+        assert rc_focus == 0
+        out_focus = json.loads(emitted.pop())
+        assert out_focus["ok"] is True
+        assert fake_backend.focused == [42]
+
+        rc_open = terminal_control_cli.run_terminal_control([
+            "--json", "open", "--tab-title", "[WIN] demo-wt-abcd", "--", "psmux", "attach",
+        ])
+        assert rc_open == 0
+        out_open = json.loads(emitted.pop())
+        assert out_open["ok"] is True
+        assert fake_backend.opened[-1]["argv"] == ["psmux", "attach"]
+    finally:
+        server.close()
+        runtime.shutdown()
