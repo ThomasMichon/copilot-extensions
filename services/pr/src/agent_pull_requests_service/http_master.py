@@ -140,6 +140,11 @@ class HttpMasterConfig:
             raise ValueError("invalid master port")
         if not self.require_capability and self.host != "127.0.0.1":
             raise ValueError("unauthenticated HTTP master is permitted only on 127.0.0.1")
+        if self.require_capability and self.capability is None:
+            raise ValueError(
+                "HTTP master requires a capability (--capability-file or "
+                "--capability-command-arg), or explicit --allow-loopback-unauthenticated on 127.0.0.1"
+            )
         if self.capability is not None:
             _validate_capability(self.capability)
         if not isinstance(self.auth_header, str) or not re.fullmatch(
@@ -176,6 +181,52 @@ def _derive_capabilities(
         "target": target,
         "identity": identity,
     }
+
+
+class _DeadlineReader:
+    """Bounded-deadline byte stream preventing slow-trickle header/body slot monopolization."""
+
+    def __init__(self, raw: Any, sock: Any, deadline: float) -> None:
+        self._raw = raw
+        self._sock = sock
+        self.deadline = deadline
+
+    def _apply_budget(self) -> None:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request receive deadline expired")
+        self._sock.settimeout(remaining)
+
+    def readline(self, limit: int = -1) -> bytes:
+        buf = bytearray()
+        while True:
+            self._apply_budget()
+            if limit >= 0 and len(buf) >= limit:
+                return bytes(buf)
+            chunk = self._raw.read1(1) if hasattr(self._raw, "read1") else self._raw.read(1)
+            if not chunk:
+                return bytes(buf)
+            buf.extend(chunk)
+            if chunk == b"\n":
+                return bytes(buf)
+
+    def read(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        buf = bytearray()
+        while size < 0 or len(buf) < size:
+            self._apply_budget()
+            want = 4096 if size < 0 else min(4096, size - len(buf))
+            chunk = (
+                self._raw.read1(want) if hasattr(self._raw, "read1") else self._raw.read(want)
+            )
+            if not chunk:
+                break
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def close(self) -> None:
+        self._raw.close()
 
 
 class _BoundedHTTPServer(ThreadingHTTPServer):
@@ -344,6 +395,15 @@ class HttpMasterServer:
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
+            def setup(self) -> None:
+                super().setup()
+                header_deadline = time.monotonic() + min(
+                    DEFAULT_HEADER_TIMEOUT_SECONDS, owner.config.read_deadline_seconds,
+                )
+                self.rfile = _DeadlineReader(  # type: ignore[assignment]
+                    self.rfile, self.connection, header_deadline,
+                )
+
             def log_message(self, _fmt: str, *_args: Any) -> None:
                 return
 
@@ -419,8 +479,16 @@ class HttpMasterServer:
                     self._send_json(413, {"error": "repository_request_limit"})
                     return
                 deadline = time.monotonic() + owner.config.read_deadline_seconds
-                self.connection.settimeout(min(5.0, owner.config.read_deadline_seconds))
-                raw_body = self.rfile.read(raw_len)
+                body_deadline = min(deadline, time.monotonic() + 5.0)
+                if isinstance(self.rfile, _DeadlineReader):
+                    self.rfile.deadline = body_deadline
+                else:
+                    self.connection.settimeout(min(5.0, owner.config.read_deadline_seconds))
+                try:
+                    raw_body = self.rfile.read(raw_len)
+                except TimeoutError:
+                    self._send_json(408, {"error": "request_timeout"})
+                    return
                 try:
                     body = json.loads(raw_body.decode("utf-8"))
                 except (UnicodeDecodeError, ValueError):

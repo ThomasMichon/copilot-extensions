@@ -237,6 +237,17 @@ def test_http_master_security_boundaries_and_local_socket_reader() -> None:
                 port=8080,
                 require_capability=False,
             )
+
+        # require_capability=True with capability=None must refuse before binding.
+        with pytest.raises(ValueError, match="--capability-file"):
+            HttpMasterConfig(
+                namespace="pr-master-ns",
+                targets=("project",),
+                host="127.0.0.1",
+                port=8080,
+                capability=None,
+                require_capability=True,
+            )
     finally:
         server.close()
         thread.join(timeout=5)

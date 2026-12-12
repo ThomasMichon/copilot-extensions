@@ -78,7 +78,6 @@ class ReviewerEmitterConfig:
     reviewer: str
     task_label: str
     dispatch_repo: str
-    evaluator_ref: str | None = None
     max_age_seconds: int = 1800
     change_ref: str | None = None
     expected_repo: str | None = None
@@ -92,8 +91,6 @@ class ReviewerEmitterConfig:
             not _non_empty_text(val)
             for val in (self.target, self.reviewer, self.task_label, self.dispatch_repo)
         ):
-            raise MasterUnavailableError("invalid_emitter_scope")
-        if self.evaluator_ref is not None and not _non_empty_text(self.evaluator_ref):
             raise MasterUnavailableError("invalid_emitter_scope")
         if type(self.max_age_seconds) is not int or not 1 <= self.max_age_seconds <= 86400:
             raise MasterUnavailableError("invalid_emitter_scope")
@@ -184,12 +181,15 @@ def build_task_spec(
     observed_at = _nonneg_int(action.get("observed_at"))
     expires_at = _nonneg_int(action.get("expires_at"))
 
-    key_input = {**identity, "reviewer": config.reviewer, "pr": number}
+    key_input = {**identity, "reviewer": config.reviewer.casefold(), "pr": number}
     key = "pr-review:" + _digest(key_input)
     repo = identity["repo"]
     parsed_ep = urlsplit(identity["endpoint"])
     base_prefix = parsed_ep.path.rstrip("/")
-    target_repo = f"{parsed_ep.netloc}{base_prefix}/{repo}"
+    if identity["provider"] == "github" and parsed_ep.netloc.casefold() == "api.github.com":
+        target_repo = f"github.com/{repo}"
+    else:
+        target_repo = f"{parsed_ep.netloc}{base_prefix}/{repo}"
     descriptor = {
         "kind": "pr-reviewer-action",
         "version": 1,
@@ -203,7 +203,7 @@ def build_task_spec(
         "observed_at": observed_at,
         "expires_at": expires_at,
     }
-    spec: dict[str, Any] = {
+    return {
         "title": f"Review {repo}#{number}: {action['action']}",
         "repo": config.dispatch_repo,
         "target_repo": target_repo,
@@ -225,11 +225,6 @@ def build_task_spec(
             "confirms completion; a verdict alone suspends this assignment."
         ),
     }
-    # Dispatch's emitter declaration owns `evaluator_ref` at authoring time; emit it
-    # only when explicitly supplied for callers that inspect standalone specs.
-    if config.evaluator_ref is not None:
-        spec["evaluator_ref"] = config.evaluator_ref
-    return spec
 
 
 def build_retained_steer_request(

@@ -102,6 +102,31 @@ def test_collect_reviewer_tasks_pages_base_path_and_steer_helper() -> None:
     assert newer is not None
     assert newer["dedup_key"] == tasks[0]["dedup_key"] == newer["exclusive_key"]
 
+    # Case-insensitive reviewer names must hash to the identical dedup/exclusive key.
+    upper_cfg = ReviewerEmitterConfig(
+        target="project",
+        reviewer="REVIEWER",
+        task_label="review-worker",
+        dispatch_repo="harness-lane",
+        max_age_seconds=300,
+    )
+    upper_task = build_task_spec(subpath_id, upper_cfg, _action(1))
+    assert upper_task is not None
+    assert upper_task["dedup_key"] == tasks[0]["dedup_key"]
+
+    # GitHub API endpoint maps to github.com in target_repo while keeping original identity.
+    gh_id = {
+        "namespace": "cache-main",
+        "provider": "github",
+        "endpoint": "https://api.github.com",
+        "account": "observer",
+        "repo": "owner/project",
+    }
+    gh_task = build_task_spec(gh_id, cfg, _action(1))
+    assert gh_task is not None
+    assert gh_task["target_repo"] == "github.com/owner/project"
+    assert json.loads(gh_task["payload_inline"])["identity"]["endpoint"] == "https://api.github.com"
+
     # Retained/suspended task steering: new head wakes suspended task; same head or hold is no-op.
     retained = {
         "id": "task-1",
