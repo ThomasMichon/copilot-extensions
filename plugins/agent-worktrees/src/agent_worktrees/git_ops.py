@@ -248,6 +248,9 @@ def git(
     return result
 
 
+_DEFAULT_GIT = git
+
+
 def refine_state_with_session(state: WorktreeState, turns: int) -> WorktreeState:
     """Layer the session-derived ``CONVO`` refinement onto a git ``state``.
 
@@ -297,7 +300,7 @@ def _get_current_branch_safe(
     """Return the worktree's current branch, or None if detached/unreadable."""
     return _probe_current_branch(
         cwd, timeout=timeout, kill_tree=kill_tree, observation_deadline=observation_deadline,
-        run=cast(_TextRunner, git),
+        run=cast(_TextRunner, git), use_file_probe=git is _DEFAULT_GIT,
     )
 
 

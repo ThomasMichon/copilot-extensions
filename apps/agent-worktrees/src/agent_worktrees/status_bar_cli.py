@@ -9,12 +9,16 @@ from collections.abc import Callable
 import dataclasses
 import os
 import subprocess
+import time
 from pathlib import Path
 from types import ModuleType
 from typing import Any, ParamSpec, Protocol, TypedDict, TypeVar, cast
 
 from . import config as cfg
-from . import closure_descriptor, git_ops, prune, push_timeout, session_lease, sessions, tracking
+from . import (
+    closure_descriptor, git_classification_memo, git_ops, prune, push_timeout,
+    session_lease, sessions, tracking,
+)
 from . import tracking_claims, tracking_session_registry
 from . import output
 from . import worktree_identity
@@ -161,7 +165,9 @@ _SEGMENT_TITLE_MAX = 48
 _DEFAULT_LIST_RECORDS = tracking.list_records
 
 
-def _find_record_for_path(path: str) -> tracking.WorktreeRecord | None:
+def _find_record_for_path(
+    path: str, *, copy_result: bool = True,
+) -> tracking.WorktreeRecord | None:
     """Return the tracking record whose worktree path matches ``path``."""
     override = _core_helper("_find_record_for_path", _find_record_for_path)
     if override is not _find_record_for_path:
@@ -182,6 +188,8 @@ def _find_record_for_path(path: str) -> tracking.WorktreeRecord | None:
                     if candidate.is_file():
                         direct = tracking.load_record(candidate, copy_result=False)
                         if direct.worktree_path and sessions._normalize_path(direct.worktree_path) == norm:
+                            if not copy_result:
+                                return direct
                             return tracking.load_record(
                                 direct.yaml_path, reporting_context=direct._reporting_context,
                             )
@@ -191,10 +199,15 @@ def _find_record_for_path(path: str) -> tracking.WorktreeRecord | None:
         # served pane, and copying every record dominated each sweep.
         for r in tracking.list_records(tracking_dir, copy_records=False):
             if r.worktree_path and sessions._normalize_path(r.worktree_path) == norm:
+                if not copy_result:
+                    return r
                 return tracking.load_record(r.yaml_path, reporting_context=r._reporting_context)
     except Exception:
         pass
     return None
+
+
+_DEFAULT_FIND_RECORD_FOR_PATH = _find_record_for_path
 
 
 def _resolve_remote_default_branch(
@@ -238,6 +251,18 @@ def _resolve_remote_default_branch(
         git_ops._observation_deadline(observation_deadline)
         if git_ops._windows_observation() else None
     )
+
+    default_git = getattr(git_ops, "_DEFAULT_GIT", None)
+    if (
+        default_git is not None
+        and git_ops.git is default_git
+        and (deadline is None or time.monotonic() < deadline)
+    ):
+        resolved, local_branch = git_classification_memo.resolve_remote_default_branch_local(
+            Path(path), remote, config_default=config_default, check_candidates=not allow_remote,
+        )
+        if resolved:
+            return local_branch
 
     def _options(cap: float | None = None) -> _GitProbeOptions:
         return (
@@ -398,8 +423,29 @@ def _persist_segment_title(
     if (rec.title or "") == summary:
         return
     try:
-        rec.title = summary
-        tracking.save_record(rec)
+        if rec.yaml_path is not None and rec.yaml_path.is_file():
+            from . import record_machine_identity
+
+            writable = tracking.load_record(
+                rec.yaml_path, reporting_context=rec._reporting_context,
+            )
+            if (
+                record_machine_identity.subject_fence(writable, rec.yaml_path)
+                != record_machine_identity.subject_fence(rec, rec.yaml_path)
+                or writable.creation_nonce != rec.creation_nonce
+            ):
+                return
+            if getattr(writable, "title_asserted", False):
+                return
+            if (writable.status or "").lower() in ("finalized", "complete", "completed"):
+                return
+            if (writable.title or "") == summary:
+                return
+            writable.title = summary
+            tracking.save_record(writable)
+        else:
+            rec.title = summary
+            tracking.save_record(rec)
     except Exception:
         pass
 
@@ -414,7 +460,11 @@ def _segment_git_observation(
         anchor = getattr(repo, "anchor", None)
     except Exception:
         pass
-    rec = _find_record_for_path(target)
+    rec = (
+        _find_record_for_path(target, copy_result=False)
+        if _find_record_for_path is _DEFAULT_FIND_RECORD_FOR_PATH
+        else _find_record_for_path(target)
+    )
 
     def observe() -> _ObservationResult:
         branch = rec.branch if rec else "HEAD"
