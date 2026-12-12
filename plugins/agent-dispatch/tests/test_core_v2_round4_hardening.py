@@ -4816,6 +4816,11 @@ def test_worktree_backed_launch_forwards_resolved_worktree_dir_to_bridge_core_v2
         def release_workspace(self, worktree_id: str, *, task_id: str, repo: str | None = None) -> bool:
             return True
 
+        def release_workspace_by_dedup_key(
+            self, dedup_key: str, *, task_id: str, repo: str | None = None
+        ) -> bool:
+            return True
+
     db_race = tmp_path / "wt-cap-race.db"
     store_race = TaskStoreV2(db_race)
     sup_race = SupervisorV2(
