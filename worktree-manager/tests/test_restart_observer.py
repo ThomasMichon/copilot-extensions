@@ -797,6 +797,52 @@ def test_native_epoch_windows_live_host_reads_canonical_guid_and_boot_id(
     assert len(epoch.environment_id) == 36
     assert epoch.boot_id.startswith(("win-boot-id:", "win-boot-time:"))
     assert int(epoch.boot_id.split(":", 1)[1]) > 0
+    assert observer_module._read_windows_boot_time() > 0
+
+
+def test_read_windows_boot_time_decodes_struct_bias_and_errors(
+    observer_module: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+    from types import SimpleNamespace
+
+    state: dict[str, int] = {"status": 0, "boot": 134414623000000000, "bias": 0}
+
+    def fake_nt_query(info_class: int, buf_ptr: Any, buf_len: int, ret_len_ptr: Any) -> int:
+        assert info_class == 3
+        assert buf_len == 48
+        # Populate SYSTEM_TIMEOFDAY_INFORMATION fields (BootTime@0, BootTimeBias@32) via raw bytes.
+        raw = bytearray(buf_len)
+        raw[0:8] = int(state["boot"]).to_bytes(8, "little", signed=True)
+        raw[32:40] = int(state["bias"]).to_bytes(8, "little", signed=True)
+        ctypes.memmove(buf_ptr, (ctypes.c_char * buf_len).from_buffer(raw), buf_len)
+        return state["status"]
+
+    fake_windll = SimpleNamespace(ntdll=SimpleNamespace(NtQuerySystemInformation=fake_nt_query))
+    monkeypatch.setattr(observer_module.sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+
+    base_ts = observer_module._read_windows_boot_time()
+    assert base_ts == 134414623000000000
+
+    # Paired forward and backward clock adjustments must yield the identical unbiased boot timestamp.
+    state["boot"] = 134414623005000000
+    state["bias"] = 5_000_000
+    assert observer_module._read_windows_boot_time() == base_ts
+    state["boot"] = 134414622995000000
+    state["bias"] = -5_000_000
+    assert observer_module._read_windows_boot_time() == base_ts
+
+    # Non-positive compensated timestamp must raise ValueError.
+    state["boot"] = 100
+    state["bias"] = 200
+    with pytest.raises(ValueError, match="boot timestamp"):
+        observer_module._read_windows_boot_time()
+
+    # Nonzero NTSTATUS must raise OSError.
+    state["status"] = -1073741823
+    with pytest.raises(OSError, match="NTSTATUS"):
+        observer_module._read_windows_boot_time()
 
 
 @pytest.mark.parametrize("platform", ["linux", "wsl"])
