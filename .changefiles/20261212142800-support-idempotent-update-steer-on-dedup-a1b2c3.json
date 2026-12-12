@@ -1,0 +1,9 @@
+{
+  "comment": "Support idempotent update_steer on deduplicated command-emitter tasks so updated candidate payloads wake suspended or active tasks",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

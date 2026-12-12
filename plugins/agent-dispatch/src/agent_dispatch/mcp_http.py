@@ -413,7 +413,7 @@ def build_coordinator_mcp(
         """Substring-search task titles/prompts in the lane -- a quick dedup probe."""
         return [
             _bulk_task_dict(t)
-            for t in cast(list[Task], queue.find(query, repo=_repo(ctx, repo), limit=limit, category=category))
+            for t in queue.find(query, repo=_repo(ctx, repo), limit=limit, category=category)
         ]
 
     @mcp.tool(name="dispatch_sweep")
@@ -422,7 +422,7 @@ def build_coordinator_mcp(
         """The dedup corpus for the lane: every non-abandoned task, newest first."""
         return [
             _bulk_task_dict(t)
-            for t in cast(list[Task], queue.sweep(repo=_repo(ctx, repo), limit=limit, category=category))
+            for t in queue.sweep(repo=_repo(ctx, repo), limit=limit, category=category)
         ]
 
     # -- recipes -------------------------------------------------------------
@@ -558,6 +558,9 @@ def build_coordinator_mcp(
                 return {"error": f"remote side-load returned invalid JSON: {exc}"}
 
         class _QueueClient:
+            def health(self) -> dict[str, Any]:
+                return {"steer_idempotency_key": True}
+
             def create(self, title: str, **fields: Any) -> dict[str, Any]:
                 proposed = bool(fields.pop("proposed", False))
                 task = (
@@ -567,6 +570,28 @@ def build_coordinator_mcp(
                 )
                 result = asdict(task)
                 _emit("task.proposed" if proposed else "task.created", result)
+                return result
+
+            def steer(
+                self,
+                task_id: str,
+                *,
+                fields: dict[str, Any],
+                sender: str | None = None,
+                wake: bool = True,
+                message: str | None = None,
+                idempotency_key: str | None = None,
+            ) -> dict[str, Any]:
+                task = queue.submit_steer(
+                    task_id,
+                    fields=fields,
+                    sender=sender,
+                    wake_requested=wake,
+                    wake_message=message,
+                    idempotency_key=idempotency_key,
+                )
+                result = asdict(task)
+                _emit("task.steered", result)
                 return result
 
         try:
