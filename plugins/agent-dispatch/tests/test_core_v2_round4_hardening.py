@@ -2674,3 +2674,67 @@ def test_round15_retained_legacy_resources_detected_on_concluded_tasks(
             is True
         )
 
+
+def test_round16_pending_native_release_blocks_same_and_cross_task_claims(
+    tmp_path: Path,
+) -> None:
+    """Round 15 Finding [1]: failed/settled reservations with native_release_pending block same-task and exclusive_key claims."""
+    import sqlite3
+
+    repo = "forge.example/org/app"
+
+    for res_state in ("failed", "settled"):
+        db_path = tmp_path / f"r16-{res_state}.db"
+        q = TaskQueue(db_path)
+        s = TaskStoreV2(db_path)
+        t_leg = q.create(
+            f"Legacy retiring {res_state}",
+            repo=repo,
+            prompt="leg",
+            labels=["pr-review"],
+            exclusive_key="pr:r16",
+            now=10.0,
+        )
+        t_other = q.create(
+            f"Same exclusive key {res_state}",
+            repo=repo,
+            prompt="other",
+            labels=["pr-review"],
+            exclusive_key="pr:r16",
+            now=11.0,
+        )
+        assert isinstance(t_leg, Task) and isinstance(t_other, Task)
+        res, _ = q.reserve_spawn(t_leg.id, reserved_by="legacy-sup", now=12.0)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute(
+                "UPDATE spawn_reservations SET state = ?, native_release_pending = 1 WHERE key = ?",
+                (res_state, res.key),
+            )
+            conn.commit()
+
+        # With spare capacity (max_concurrent=4), NEITHER the same task NOR a sibling sharing
+        # exclusive_key may be claimed while native_release_pending=1!
+        sup = SupervisorV2(
+            store=s,
+            bridge=_FakeBridge(),
+            workspaces=_FakeWorkspaces(),
+            supervisor_id="lane:r16",
+            repo=repo,
+            target="pr-reviewer",
+            labels=["pr-review"],
+            max_concurrent=4,
+        )
+        assert sup.run_cycle(now=15.0).dispatched == []
+        assert s.claim_next("lane:r16", repo=repo, labels=["pr-review"], now=16.0) is None
+
+        # Once native release completes (native_release_pending=0), claim succeeds normally.
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute(
+                "UPDATE spawn_reservations SET native_release_pending = 0 WHERE key = ?",
+                (res.key,),
+            )
+            conn.commit()
+        claimed = s.claim_next("lane:r16", repo=repo, labels=["pr-review"], now=20.0)
+        assert claimed is not None and claimed.id == t_leg.id
+        s.close()
+

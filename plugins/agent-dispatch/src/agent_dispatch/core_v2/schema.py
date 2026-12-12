@@ -326,10 +326,20 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 ).fetchone()
                 is not None
             )
+            sr_cols = (
+                {str(r[1]) for r in conn.execute("PRAGMA table_info(spawn_reservations)")}
+                if has_spawn_res
+                else set()
+            )
+            pending_rel = (
+                " OR COALESCE(sr.native_release_pending, 0) != 0"
+                if "native_release_pending" in sr_cols
+                else ""
+            )
             no_active_legacy = (
                 "AND NOT EXISTS (SELECT 1 FROM spawn_reservations sr "
                 " WHERE sr.task_id = tasks.id "
-                "   AND sr.state IN ('reserving', 'spawned', 'cold', 'releasing'))"
+                f"   AND (sr.state IN ('reserving', 'spawned', 'cold', 'releasing'){pending_rel}))"
                 if has_spawn_res
                 else ""
             )

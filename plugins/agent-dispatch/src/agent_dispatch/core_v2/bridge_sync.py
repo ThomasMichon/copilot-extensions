@@ -55,9 +55,15 @@ def is_core_v2_managed_task(conn: sqlite3.Connection, task_id: str) -> bool:
     if owner_row is None or not int(owner_row["core_v2_managed"] or 0):
         return False
     if _table_exists(conn, "spawn_reservations"):
+        pending_rel = (
+            " OR COALESCE(native_release_pending, 0) != 0"
+            if _column_exists(conn, "spawn_reservations", "native_release_pending")
+            else ""
+        )
         legacy = conn.execute(
             "SELECT 1 FROM spawn_reservations "
-            "WHERE task_id = ? AND state IN ('reserving', 'spawned', 'cold', 'releasing') LIMIT 1",
+            "WHERE task_id = ? "
+            f"AND (state IN ('reserving', 'spawned', 'cold', 'releasing'){pending_rel}) LIMIT 1",
             (task_id,),
         ).fetchone()
         if legacy is not None:

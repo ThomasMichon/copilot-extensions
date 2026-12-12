@@ -37,15 +37,27 @@ def has_table(conn: sqlite3.Connection, table_name: str) -> bool:
     )
 
 
+def _active_legacy_reservation_predicate(conn: sqlite3.Connection, alias: str = "sr") -> str:
+    """Return the SQL predicate for a legacy ``spawn_reservations`` row whose body has not retired."""
+    sr_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(spawn_reservations)")}
+    pending_rel = (
+        f" OR COALESCE({alias}.native_release_pending, 0) != 0"
+        if "native_release_pending" in sr_cols
+        else ""
+    )
+    return f"({alias}.state IN {ACTIVE_LEGACY_RESERVATION_STATES_SQL}{pending_rel})"
+
+
 def no_active_legacy_reservation_sql(conn: sqlite3.Connection, table_alias: str = "tasks") -> str:
     """Return a SQL AND-clause excluding rows with active legacy ``spawn_reservations``."""
     if not has_table(conn, "spawn_reservations"):
         return ""
+    pred = _active_legacy_reservation_predicate(conn, "sr")
     return (
         "AND NOT EXISTS ("
         "  SELECT 1 FROM spawn_reservations sr "
         f"  WHERE sr.task_id = {table_alias}.id "
-        f"    AND sr.state IN {ACTIVE_LEGACY_RESERVATION_STATES_SQL}"
+        f"    AND {pred}"
         ") "
     )
 
@@ -54,11 +66,12 @@ def or_active_legacy_reservation_sql(conn: sqlite3.Connection, table_alias: str 
     """Return a SQL OR-clause matching rows with active legacy ``spawn_reservations``."""
     if not has_table(conn, "spawn_reservations"):
         return ""
+    pred = _active_legacy_reservation_predicate(conn, "sr")
     return (
         " OR EXISTS ("
         "  SELECT 1 FROM spawn_reservations sr "
         f"  WHERE sr.task_id = {table_alias}.id "
-        f"    AND sr.state IN {ACTIVE_LEGACY_RESERVATION_STATES_SQL}"
+        f"    AND {pred}"
         ")"
     )
 
