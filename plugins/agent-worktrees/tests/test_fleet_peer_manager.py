@@ -821,4 +821,106 @@ def test_retiring_worker_deduplicated_across_timed_out_stop_and_restart(tmp_path
         mgr.stop()
 
 
+def test_heartbeat_updates_reporting_context_for_rename_and_unavailable_without_delta(
+    tmp_path: Path,
+) -> None:
+    clock = [5000.0]
+    notified: list[int] = []
+    store = FleetMirrorStore(tmp_path / "mirror.sqlite3", now=lambda: clock[0], on_change=notified.append)
+    peer = PeerSpec(origin_env_id="peer-hb:linux", project="demo", ssh_alias="peer-hb")
+
+    ctx_initial = {
+        "version": 1,
+        "status": "resolved",
+        "hostname": "peer-hb",
+        "machine": "peer-hb",
+        "environment": "linux",
+        "execution_machine": "peer-hb",
+    }
+    ctx_renamed = {
+        "version": 1,
+        "status": "resolved",
+        "hostname": "peer-hb-renamed",
+        "machine": "peer-hb-renamed",
+        "environment": "linux",
+        "execution_machine": "peer-hb-renamed",
+    }
+    ctx_unavail = {"version": 1, "status": "unavailable"}
+
+    pub = {
+        "contract_version": 1,
+        "reporting_context": ctx_initial,
+        "projection": {"schema_version": 1, "generation": "g-hb", "revision": 7, "observed_at": 4990.0},
+        "worktrees": [_sample_row("wt-hb-1")],
+    }
+    step_events = [threading.Event(), threading.Event(), threading.Event(), threading.Event()]
+
+    def attempt(
+        _peer: PeerSpec, _gen: str | None, _rev: int | None, stop_event: threading.Event
+    ) -> Iterator[dict[str, Any]]:
+        yield from publication_frames(pub, previous=None)
+        step_events[0].wait(timeout=3.0)
+        # 1. Identical heartbeat: must be a no-op (no seq bump, no notify).
+        yield {"type": "heartbeat", "generation": "g-hb", "cursor": 7, "reporting_context": ctx_initial}
+        # 2. Mismatched generation/cursor heartbeat: must be ignored.
+        yield {"type": "heartbeat", "generation": "g-other", "cursor": 7, "reporting_context": ctx_renamed}
+        yield {"type": "heartbeat", "generation": "g-hb", "cursor": 8, "reporting_context": ctx_renamed}
+        step_events[1].wait(timeout=3.0)
+        # 3. Matching rename heartbeat without any delta.
+        yield {"type": "heartbeat", "generation": "g-hb", "cursor": 7, "reporting_context": ctx_renamed}
+        step_events[2].wait(timeout=3.0)
+        # 4. Matching unavailable heartbeat without any delta.
+        yield {"type": "heartbeat", "generation": "g-hb", "cursor": 7, "reporting_context": ctx_unavail}
+        step_events[3].wait(timeout=3.0)
+        stop_event.wait(timeout=3.0)
+
+    manager = PeerSubscriptionManager(store, _ScriptedAdapter([attempt]), initial_backoff_s=0.02)
+    manager.start([peer])
+    try:
+        _wait_until(lambda: (c := store.cursor("peer-hb:linux", "demo")) is not None and c["origin_revision"] == 7)
+        snap0 = store.read_fleet(project="demo", origin_env_id="peer-hb:linux")
+        p0 = snap0["peers"][0]
+        assert p0["reporting_context"] == ctx_initial
+        seq0 = store.current_seq()
+        notified_count0 = len(notified)
+
+        # Advance clock before heartbeats to verify observed_at/last_seen_at/origin_revision stay unchanged.
+        clock[0] = 5500.0
+        step_events[0].set()
+        time.sleep(0.08)
+        assert store.current_seq() == seq0
+        assert len(notified) == notified_count0
+        assert store.read_fleet(project="demo", origin_env_id="peer-hb:linux")["peers"][0]["reporting_context"] == ctx_initial
+
+        # Rename via heartbeat alone.
+        step_events[1].set()
+        _wait_until(
+            lambda: store.read_fleet(project="demo", origin_env_id="peer-hb:linux")["peers"][0].get("reporting_context")
+            == ctx_renamed
+        )
+        p1 = store.read_fleet(project="demo", origin_env_id="peer-hb:linux")["peers"][0]
+        assert p1["origin_revision"] == 7
+        assert p1["observed_at"] == p0["observed_at"]
+        assert p1["last_seen_at"] == p0["last_seen_at"]
+        assert len(notified) == notified_count0 + 1
+
+        # Unavailable transition via heartbeat alone.
+        clock[0] = 6000.0
+        step_events[2].set()
+        _wait_until(
+            lambda: store.read_fleet(project="demo", origin_env_id="peer-hb:linux")["peers"][0].get("reporting_context")
+            == ctx_unavail
+        )
+        p2 = store.read_fleet(project="demo", origin_env_id="peer-hb:linux")["peers"][0]
+        assert p2["origin_revision"] == 7
+        assert p2["observed_at"] == p0["observed_at"]
+        assert p2["last_seen_at"] == p0["last_seen_at"]
+        assert len(notified) == notified_count0 + 2
+    finally:
+        for ev in step_events:
+            ev.set()
+        manager.stop()
+
+
+
 

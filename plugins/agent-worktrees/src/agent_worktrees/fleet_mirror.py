@@ -14,7 +14,6 @@ ownership during overlapping handover.
 
 from __future__ import annotations
 
-import json
 import math
 import sqlite3
 import threading
@@ -26,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config as cfg
-from . import worktrees_reporting
+from . import fleet_mirror_staging as _staging
 from .worktrees_projection import _decode_row, _encode_row, _identity
 from .worktrees_projection_index import ProjectionError
 
@@ -216,34 +215,6 @@ def _projection_tuple(frame: Mapping[str, Any], *, label: str) -> tuple[str, int
         _validate_revision(proj.get("revision")),
         _validate_timestamp(proj.get("observed_at"), name="observed_at"),
     )
-
-
-def _encode_reporting_context(value: object) -> str | None:
-    if value is None:
-        return None
-    if not isinstance(value, Mapping):
-        raise FleetMirrorError("reporting_context must be an object")
-    plain = dict(value)
-    try:
-        worktrees_reporting.validate(plain)
-    except ProjectionError as exc:
-        raise FleetMirrorError(str(exc)) from exc
-    return json.dumps(plain, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-
-
-def _decode_reporting_context(raw: object) -> dict[str, Any] | None:
-    if raw is None:
-        return None
-    if not isinstance(raw, str):
-        raise FleetMirrorError("corrupt reporting_context payload", code="corrupt-mirror")
-    try:
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
-            raise ProjectionError("reporting_context must be an object")
-        worktrees_reporting.validate(parsed)
-    except (ValueError, ProjectionError) as exc:
-        raise FleetMirrorError(str(exc), code="corrupt-mirror") from exc
-    return parsed
 
 
 class FleetMirrorStore:
@@ -462,7 +433,7 @@ class FleetMirrorStore:
         observed_at = _validate_timestamp(observed_at, name="observed_at")
         clean_conn_state = _validate_conn_state(conn_state)
         clean_error = _validate_error(error)
-        encoded_ctx = _encode_reporting_context(reporting_context)
+        encoded_ctx = _staging.encode_reporting_context(reporting_context)
         checked_expected = (
             None if expected_count is None else _validate_count(expected_count, name="expected_count")
         )
@@ -597,7 +568,7 @@ class FleetMirrorStore:
         observed_at = _validate_timestamp(observed_at, name="observed_at")
         clean_conn_state = _validate_conn_state(conn_state)
         clean_error = _validate_error(error)
-        encoded_ctx = _encode_reporting_context(reporting_context)
+        encoded_ctx = _staging.encode_reporting_context(reporting_context)
         checked_expected = (
             None if expected_count is None else _validate_count(expected_count, name="expected_count")
         )
@@ -870,6 +841,16 @@ class FleetMirrorStore:
             self._notify(seq)
         return seq
 
+    def update_reporting_context(
+        self, origin_env_id: str, project: str, *,
+        generation: str, revision: int, reporting_context: Mapping[str, Any],
+    ) -> int:
+        """Persist heartbeat reporting_context for matching generation/revision without altering freshness."""
+        return _staging.update_reporting_context(
+            self, origin_env_id, project,
+            generation=generation, revision=revision, reporting_context=reporting_context,
+        )
+
     def remove_peer(self, origin_env_id: str, project: str) -> int:
         """Explicitly remove a decommissioned peer's mirrored rows and metadata."""
         origin_env_id = validate_origin_env_id(origin_env_id)
@@ -950,7 +931,7 @@ class FleetMirrorStore:
                 "last_error": r[7],
                 "row_count": int(r[8]),
             }
-            ctx = _decode_reporting_context(r[9])
+            ctx = _staging.decode_reporting_context(r[9])
             if ctx is not None:
                 entry["reporting_context"] = ctx
             peers.append(entry)
