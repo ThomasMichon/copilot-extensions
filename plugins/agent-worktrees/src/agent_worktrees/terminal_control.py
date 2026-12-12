@@ -304,13 +304,13 @@ class TerminalControlRuntime:
         pane_id: Any,
         worktree_id: Any,
         deadline: float | None = None,
-    ) -> tuple[int, str | None]:
+    ) -> tuple[int, str | None, str | None]:
         has_pane = pane_id is not None
         has_wt = worktree_id is not None
         if has_pane == has_wt:
             raise TerminalControlError("specify exactly one of pane_id or worktree_id")
         if has_pane:
-            return _require_nonneg_int(pane_id, "pane_id"), None
+            return _require_nonneg_int(pane_id, "pane_id"), None, backend.incarnation()
         wt = _validate_single_line_str(worktree_id, "worktree_id", max_len=128)
         list_timeout: float | None = None
         if deadline is not None:
@@ -322,6 +322,7 @@ class TerminalControlRuntime:
                 )
             list_timeout = rem
         matches = [pane for pane in backend.list_panes(timeout_s=list_timeout) if pane.worktree_id == wt]
+        lookup_inc = backend.incarnation()
         if not matches:
             raise TerminalControlError(
                 f"no terminal pane found for worktree_id {wt!r}",
@@ -333,7 +334,7 @@ class TerminalControlRuntime:
                 f"multiple terminal panes ({ids}) match worktree_id {wt!r}; pass pane_id explicitly",
                 code="ambiguous-target",
             )
-        return matches[0].pane_id, wt
+        return matches[0].pane_id, wt, lookup_inc
 
     def _handle_open(self, backend: TerminalBackend, payload: dict[str, Any]) -> dict[str, Any]:
         if set(payload) - _OPEN_FIELDS:
@@ -687,19 +688,9 @@ class TerminalControlRuntime:
                     return unk_err
                 claimed_key = True
 
-            inc_before = backend.incarnation()
-            resolved_pane_id, resolved_wt = self._resolve_target_pane_id(
+            resolved_pane_id, resolved_wt, lookup_inc = self._resolve_target_pane_id(
                 backend, pane_id=req_pane_id, worktree_id=req_wt, deadline=deadline,
             )
-            inc_after = backend.incarnation()
-            if inc_before is not None and inc_after != inc_before:
-                if claimed_key and scoped_key is not None:
-                    self._release_unattempted_key(scoped_key, deadline=deadline)
-                    claimed_key = False
-                raise TerminalControlError(
-                    "terminal mux changed during close target lookup; inspect terminal.list and retry",
-                    code="unavailable",
-                )
             _, recheck_err = self._check_admitted()
             if recheck_err is not None:
                 if claimed_key and scoped_key is not None:
@@ -721,7 +712,7 @@ class TerminalControlRuntime:
                 )
 
             attempted_close = True
-            backend.close_pane(resolved_pane_id, timeout_s=close_rem)
+            backend.close_pane(resolved_pane_id, timeout_s=close_rem, expected_incarnation=lookup_inc)
             result: dict[str, Any] = {
                 "ok": True,
                 "contract_version": CONTRACT_VERSION,
@@ -851,13 +842,13 @@ class TerminalControlRuntime:
             if op == "focus":
                 if set(payload) - _TARGET_FIELDS:
                     raise TerminalControlError("unexpected fields for focus")
-                pane_id, resolved_wt = self._resolve_target_pane_id(
+                pane_id, resolved_wt, lookup_inc = self._resolve_target_pane_id(
                     backend, pane_id=payload.get("pane_id"), worktree_id=payload.get("worktree_id"),
                 )
                 _, recheck_err = self._check_admitted()
                 if recheck_err is not None:
                     return recheck_err
-                backend.focus_pane(pane_id)
+                backend.focus_pane(pane_id, expected_incarnation=lookup_inc)
                 return {
                     "ok": True,
                     "contract_version": CONTRACT_VERSION,
@@ -872,13 +863,13 @@ class TerminalControlRuntime:
             if set(payload) - _SET_TITLE_FIELDS:
                 raise TerminalControlError("unexpected fields for set_title")
             title = _validate_single_line_str(payload.get("title"), "title")
-            pane_id, resolved_wt = self._resolve_target_pane_id(
+            pane_id, resolved_wt, lookup_inc = self._resolve_target_pane_id(
                 backend, pane_id=payload.get("pane_id"), worktree_id=payload.get("worktree_id"),
             )
             _, recheck_err = self._check_admitted()
             if recheck_err is not None:
                 return recheck_err
-            backend.set_tab_title(pane_id, title)
+            backend.set_tab_title(pane_id, title, expected_incarnation=lookup_inc)
             return {
                 "ok": True,
                 "contract_version": CONTRACT_VERSION,

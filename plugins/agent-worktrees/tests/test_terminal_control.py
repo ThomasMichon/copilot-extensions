@@ -99,14 +99,20 @@ class _FakeTerminalBackend:
             "title_applied": bool(tab_title),
         }
 
-    def focus_pane(self, pane_id: int) -> None:
+    def focus_pane(self, pane_id: int, *, expected_incarnation: str | None = None) -> None:
         self.focused.append(pane_id)
 
-    def close_pane(self, pane_id: int, *, timeout_s: float | None = None) -> None:
+    def close_pane(
+        self,
+        pane_id: int,
+        *,
+        timeout_s: float | None = None,
+        expected_incarnation: str | None = None,
+    ) -> None:
         self.closed.append(pane_id)
         self.panes = [p for p in self.panes if p.pane_id != pane_id]
 
-    def set_tab_title(self, pane_id: int, title: str) -> None:
+    def set_tab_title(self, pane_id: int, title: str, *, expected_incarnation: str | None = None) -> None:
         self.titles.append((pane_id, title))
 
 
@@ -154,7 +160,12 @@ def test_discover_wezterm_binary_respects_override_and_env(tmp_path: Path) -> No
     ) == str(fake_bin)
 
 
-def test_wezterm_cli_backend_list_open_focus_close_and_headless_kwargs(tmp_path: Path) -> None:
+def test_wezterm_cli_backend_list_open_focus_close_and_headless_kwargs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "empty-xdg"))
     fake_bin = tmp_path / "wezterm"
     fake_bin.write_text("stub", encoding="utf-8")
     calls: list[tuple[list[str], dict[str, Any]]] = []
@@ -846,8 +857,14 @@ def test_review_round3_keyed_close_knowledge_sibling_and_incarnation_parity(
 
     # Timed-out close persists outcome-unknown so retry never kills a replacement pane
     class _TimeoutCloseBackend(_FakeTerminalBackend):
-        def close_pane(self, pane_id: int, *, timeout_s: float | None = None) -> None:
-            super().close_pane(pane_id, timeout_s=timeout_s)
+        def close_pane(
+            self,
+            pane_id: int,
+            *,
+            timeout_s: float | None = None,
+            expected_incarnation: str | None = None,
+        ) -> None:
+            super().close_pane(pane_id, timeout_s=timeout_s, expected_incarnation=expected_incarnation)
             raise terminal_control.TerminalControlError("close timed out", code="timeout")
 
     to_backend = _TimeoutCloseBackend()

@@ -67,16 +67,22 @@ class _BlockingFakeBackend:
         )
         return {"pane_id": pid, "tab_id": pid, "window_id": 0, "title_applied": True}
 
-    def focus_pane(self, pane_id: int) -> None:
+    def focus_pane(self, pane_id: int, *, expected_incarnation: str | None = None) -> None:
         pass
 
-    def close_pane(self, pane_id: int, *, timeout_s: float | None = None) -> None:
+    def close_pane(
+        self,
+        pane_id: int,
+        *,
+        timeout_s: float | None = None,
+        expected_incarnation: str | None = None,
+    ) -> None:
         self._entered.set()
         self._release.wait(timeout=5.0)
         self.closed.append(pane_id)
         self.panes = [p for p in self.panes if p.pane_id != pane_id]
 
-    def set_tab_title(self, pane_id: int, title: str) -> None:
+    def set_tab_title(self, pane_id: int, title: str, *, expected_incarnation: str | None = None) -> None:
         pass
 
 
@@ -306,7 +312,13 @@ def test_close_budget_exhaustion_refuses_mutation_after_slow_lookup() -> None:
             time.sleep(0.22)
             return list(self.panes)
 
-        def close_pane(self, pane_id: int, *, timeout_s: float | None = None) -> None:
+        def close_pane(
+            self,
+            pane_id: int,
+            *,
+            timeout_s: float | None = None,
+            expected_incarnation: str | None = None,
+        ) -> None:
             self.closed.append(pane_id)
 
     backend = _SlowLookupBackend(entered=threading.Event(), release=threading.Event())
@@ -370,7 +382,13 @@ def test_finalize_persistence_failure_reports_error_and_preserves_pane_id(
             self.opened.append(dict(kwargs))
             return {"pane_id": pid, "tab_id": 7, "window_id": 0, "title_applied": True}
 
-        def close_pane(self, pane_id: int, *, timeout_s: float | None = None) -> None:
+        def close_pane(
+            self,
+            pane_id: int,
+            *,
+            timeout_s: float | None = None,
+            expected_incarnation: str | None = None,
+        ) -> None:
             self.closed.append(pane_id)
 
     backend = _FastBackend(entered=threading.Event(), release=threading.Event())
@@ -492,5 +510,54 @@ def test_open_replay_rejects_mux_switch_during_list_and_pins_post_spawn_and_retr
     b_budget.list_panes(timeout_s=0.35)
     assert len(seen_timeouts) == 2
     assert seen_timeouts[1] < seen_timeouts[0] - 0.08
+
+
+def test_pane_mutations_fail_closed_if_lookup_mux_disappears(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wez_dir = tmp_path / "xdg" / "wezterm"
+    wez_dir.mkdir(parents=True)
+    mux_a = wez_dir / "gui-sock-a"
+    mux_b = wez_dir / "gui-sock-b"
+    mux_a.write_text("", encoding="utf-8")
+    mux_b.write_text("", encoding="utf-8")
+    fake_bin = tmp_path / "wezterm"
+    fake_bin.write_text("stub", encoding="utf-8")
+
+    mutated: list[list[str]] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "list" in argv:
+            # Simulate mux A disappearing immediately after target lookup returns pane 42
+            if mux_a.exists():
+                mux_a.unlink()
+            return subprocess.CompletedProcess(
+                argv, 0,
+                json.dumps([{"pane_id": 42, "tab_id": 1, "window_id": 0, "title": "sh", "tab_title": "[WIN] calm-otter-1a2b"}]),
+                "",
+            )
+        mutated.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "xdg"))
+    monkeypatch.setenv("WEZTERM_UNIX_SOCKET", str(mux_a))
+    backend = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=runner)
+    inc_a = backend.incarnation()
+    assert inc_a is not None
+
+    # After mux A disappears, direct close/focus/set_tab_title bound to inc_a fail closed without touching mux B
+    mux_a.unlink()
+    with pytest.raises(terminal_control.TerminalControlError) as exc1:
+        backend.close_pane(42, expected_incarnation=inc_a)
+    assert exc1.value.code == "unavailable"
+    with pytest.raises(terminal_control.TerminalControlError) as exc2:
+        backend.focus_pane(42, expected_incarnation=inc_a)
+    assert exc2.value.code == "unavailable"
+    with pytest.raises(terminal_control.TerminalControlError) as exc3:
+        backend.set_tab_title(42, "new", expected_incarnation=inc_a)
+    assert exc3.value.code == "unavailable"
+    assert mutated == []
+
 
 

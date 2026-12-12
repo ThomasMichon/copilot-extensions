@@ -173,11 +173,23 @@ class TerminalBackend(Protocol):
         timeout_s: float | None = None,
     ) -> dict[str, Any]: ...
 
-    def focus_pane(self, pane_id: int) -> None: ...
+    def focus_pane(self, pane_id: int, *, expected_incarnation: str | None = None) -> None: ...
 
-    def close_pane(self, pane_id: int, *, timeout_s: float | None = None) -> None: ...
+    def close_pane(
+        self,
+        pane_id: int,
+        *,
+        timeout_s: float | None = None,
+        expected_incarnation: str | None = None,
+    ) -> None: ...
 
-    def set_tab_title(self, pane_id: int, title: str) -> None: ...
+    def set_tab_title(
+        self,
+        pane_id: int,
+        title: str,
+        *,
+        expected_incarnation: str | None = None,
+    ) -> None: ...
 
 
 def discover_wezterm_binary(
@@ -373,6 +385,7 @@ class WezTermCliBackend:
         allow_socket_rediscovery: bool = True,
         pinned_env: dict[str, str] | None = None,
         use_pinned_env: bool = False,
+        expected_incarnation: str | None = None,
     ) -> str:
         binary = self.executable_path()
         if not binary:
@@ -384,7 +397,18 @@ class WezTermCliBackend:
         call_deadline = time.monotonic() + effective_timeout
         prefix = [binary, "cli", "--no-auto-start"] if no_auto_start else [binary, "cli"]
         argv = [*prefix, *subargs]
-        if use_pinned_env:
+        if expected_incarnation is not None:
+            sock_path, current_inc, _ = self._select_socket()
+            if sock_path is None or current_inc != expected_incarnation:
+                raise TerminalControlError(
+                    "terminal mux changed or disappeared after target lookup; inspect terminal.list and retry",
+                    code="unavailable",
+                )
+            env_bound = dict(os.environ)
+            env_bound["WEZTERM_UNIX_SOCKET"] = str(sock_path.resolve())
+            child_env: dict[str, str] | None = env_bound
+            active_key: str | None = None
+        elif use_pinned_env:
             child_env, active_key = pinned_env, None
         else:
             child_env, active_key = self._build_subprocess_env()
@@ -585,24 +609,39 @@ class WezTermCliBackend:
             result["title_error"] = title_error
         return result
 
-    def focus_pane(self, pane_id: int) -> None:
+    def focus_pane(self, pane_id: int, *, expected_incarnation: str | None = None) -> None:
         self._run_cli(
             ["activate-pane", "--pane-id", str(pane_id)],
             no_auto_start=True,
             allow_socket_rediscovery=False,
+            expected_incarnation=expected_incarnation,
         )
 
-    def close_pane(self, pane_id: int, *, timeout_s: float | None = None) -> None:
+    def close_pane(
+        self,
+        pane_id: int,
+        *,
+        timeout_s: float | None = None,
+        expected_incarnation: str | None = None,
+    ) -> None:
         self._run_cli(
             ["kill-pane", "--pane-id", str(pane_id)],
             no_auto_start=True,
             timeout_s=timeout_s,
             allow_socket_rediscovery=False,
+            expected_incarnation=expected_incarnation,
         )
 
-    def set_tab_title(self, pane_id: int, title: str) -> None:
+    def set_tab_title(
+        self,
+        pane_id: int,
+        title: str,
+        *,
+        expected_incarnation: str | None = None,
+    ) -> None:
         self._run_cli(
             ["set-tab-title", "--pane-id", str(pane_id), "--", title],
             no_auto_start=True,
             allow_socket_rediscovery=False,
+            expected_incarnation=expected_incarnation,
         )
