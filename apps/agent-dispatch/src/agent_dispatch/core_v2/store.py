@@ -567,6 +567,7 @@ class TaskStoreV2(
         pending_only: bool = False,
         only_v2_managed: bool = False,
         exclude_pending_cleanups: bool = False,
+        allow_retired_cohort: bool = False,
         task_filter: Callable[[sqlite3.Row], bool] | None = None,
         now: float | None = None,
     ) -> TaskRecordV2 | None:
@@ -598,7 +599,7 @@ class TaskStoreV2(
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                cohort_active = _cohort_revision_active_conn(self._conn)
+                cohort_active = False if allow_retired_cohort else _cohort_revision_active_conn(self._conn)
                 cur_task_cols = {
                     str(r["name"]) for r in self._conn.execute("PRAGMA table_info(tasks)")
                 }

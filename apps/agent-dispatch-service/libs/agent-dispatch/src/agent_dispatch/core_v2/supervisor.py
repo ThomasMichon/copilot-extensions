@@ -84,6 +84,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
         only_v2_managed: bool = False,
         heartbeat: bool = True,
         reconcile_any_target: bool = False,
+        allow_retired_cohort: bool = False,
         active_slots_fn: Callable[[], int] | None = None,
         execution_project_resolver: Callable[[str | None, str | None], str | None] | None = None,
         suspended_probe_interval_seconds: float = 300.0,
@@ -121,6 +122,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
         self._only_v2_managed = bool(only_v2_managed)
         self._heartbeat = bool(heartbeat)
         self._reconcile_any_target = bool(reconcile_any_target)
+        self._allow_retired_cohort = bool(allow_retired_cohort)
         self._scope_target: str | None = None if self._reconcile_any_target else target
         self._active_slots_fn = active_slots_fn
         self._execution_project_resolver = execution_project_resolver
@@ -729,6 +731,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                     pending_only=True,
                     only_v2_managed=self._only_v2_managed,
                     exclude_pending_cleanups=True,
+                    allow_retired_cohort=self._allow_retired_cohort,
                     task_filter=self._task_admission_check,
                     now=ts,
                 )
@@ -753,6 +756,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                     lease_seconds=self._lease_seconds,
                     only_v2_managed=self._only_v2_managed,
                     exclude_pending_cleanups=True,
+                    allow_retired_cohort=self._allow_retired_cohort,
                     task_filter=self._task_admission_check,
                     now=ts,
                 )

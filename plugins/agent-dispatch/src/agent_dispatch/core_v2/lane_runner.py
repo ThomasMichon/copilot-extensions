@@ -9,7 +9,7 @@ import os
 import signal
 import sys
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -122,6 +122,16 @@ def _effective_authority_is_local(
     return True
 
 
+def _pool_cohort_env_active(environ: Mapping[str, str] | None = None) -> bool:
+    """Return ``True`` when V1 pool-cohort publication or allocation is configured in env."""
+    env = os.environ if environ is None else environ
+    pub = str(env.get("AGENT_DISPATCH_POOL_PUBLICATION", "") or "").strip().lower()
+    if pub in {"1", "true", "yes", "on"}:
+        return True
+    alloc = str(env.get("AGENT_DISPATCH_POOL_ALLOCATION", "") or "").strip()
+    return bool(alloc) and alloc.lower() not in {"0", "false", "no", "off"}
+
+
 def can_run_local_headless_lane_v2(
     args: argparse.Namespace,
     *,
@@ -160,9 +170,12 @@ def can_run_local_headless_lane_v2(
         if db_path is not None
         else (Path(raw_db).expanduser() if raw_db else Path(load_config().db_path).expanduser())
     )
-    if has_configured_pool_cohort(eff_db):
+    forced_v2 = _is_explicitly_forced_v2(environ)
+    if _pool_cohort_env_active(environ):
         return False
-    if not _is_explicitly_forced_v2(environ):
+    if not forced_v2 and has_configured_pool_cohort(eff_db):
+        return False
+    if not forced_v2:
         canonical_repo = canonicalize_remote(repo) if repo else None
         eff_machine = (
             machine
@@ -397,6 +410,7 @@ def run_local_headless_lane_v2(
         governance=eff_governance,
         heartbeat=not bool(getattr(args, "no_heartbeat", False)),
         reconcile_any_target=True,
+        allow_retired_cohort=_is_explicitly_forced_v2() and not _pool_cohort_env_active(),
         auto_suspend_on_idle=auto_suspend_on_idle,
         idle_suspend_grace_seconds=DEFAULT_IDLE_SUSPEND_GRACE_SECONDS,
         pickup_timeout_seconds=DEFAULT_PICKUP_TIMEOUT_SECONDS,
@@ -633,6 +647,9 @@ def mixed_v2_reconciler(
             governance=eff_governance,
             heartbeat=heartbeat,
             reconcile_any_target=True,
+            allow_retired_cohort=(
+                _is_explicitly_forced_v2(environ) and not _pool_cohort_env_active(environ)
+            ),
             active_slots_fn=_lane_active_slots,
             auto_suspend_on_idle=auto_suspend,
             idle_suspend_grace_seconds=DEFAULT_IDLE_SUSPEND_GRACE_SECONDS,
