@@ -45,7 +45,7 @@ from agent_procutil import (
     windowless_daemon_kwargs,
 )
 
-from .. import winjob
+from .. import windows_env, winjob
 from ..session_preferences import execution_receipt
 from . import protocol as proto
 from .child_io import capture_stderr, finish_stderr_capture, stderr_mode, take_child_options
@@ -413,7 +413,7 @@ def _launch_in(
         if acquisition_launch is not None:
             acquisition_launch.begin_host()
         proc, startup_output = spawn_host(
-            host_argv, cwd=cwd, environment=child_env, state_dir=sd, phase=phase,
+            host_argv, cwd=cwd, environment=windows_env.windows_spawn_env(child_env), state_dir=sd, phase=phase,
         )
         crash_tail = _CrashTailCapture(startup_output)
         if acquisition_launch is not None:
@@ -600,7 +600,7 @@ async def _spawn_child(
         stdout=asyncio.subprocess.PIPE,
         stderr=stderr_mode(stderr_log),
         cwd=cwd or None,
-        env=child_env,
+        env=windows_env.windows_spawn_env(child_env),
         limit=_ACP_STDIO_LIMIT_BYTES,
         preexec_fn=preexec,
         creationflags=no_window_flags(),

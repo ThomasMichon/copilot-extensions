@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from typing import Any
+
 import pytest
 
 
 from agent_bridge import related_plugins as rp
 from agent_bridge.transport import PluginRef
+
+
+@pytest.fixture(autouse=True)
+def copilot_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Keep plugin activation away from the real user profile."""
+    home = tmp_path_factory.mktemp("home")
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(home))
+    monkeypatch.setenv("COPILOT_HOME", str(home / ".copilot"))
+    return home / ".copilot"
 
 
 def _write_related(anchor: Path, body: str) -> None:
@@ -35,7 +48,7 @@ related:
 """
 
 
-def test_explicit_missing_override_survives_related_selection(tmp_path):
+def test_explicit_missing_override_survives_related_selection(tmp_path: Path) -> None:
     _write_related(tmp_path, """related:
   sample:
     plugins:
@@ -50,7 +63,7 @@ def test_explicit_missing_override_survives_related_selection(tmp_path):
         rp._parse_plugin_items([{"source": "retired@local", "allow_missing": "true"}])
 
 
-def test_match_by_codespace_repo(tmp_path: Path):
+def test_match_by_codespace_repo(tmp_path: Path) -> None:
     _write_related(tmp_path, _RELATED)
     refs = rp.related_plugins_for_repo(
         "example-org/example-web-codespaces", anchors=[tmp_path]
@@ -61,7 +74,7 @@ def test_match_by_codespace_repo(tmp_path: Path):
     ]
 
 
-def test_match_is_case_insensitive(tmp_path: Path):
+def test_match_is_case_insensitive(tmp_path: Path) -> None:
     _write_related(tmp_path, _RELATED)
     refs = rp.related_plugins_for_repo(
         "Example-Org/Example-Web-Codespaces", anchors=[tmp_path]
@@ -71,23 +84,23 @@ def test_match_is_case_insensitive(tmp_path: Path):
     ]
 
 
-def test_entry_without_plugins_returns_empty(tmp_path: Path):
+def test_entry_without_plugins_returns_empty(tmp_path: Path) -> None:
     _write_related(tmp_path, _RELATED)
     assert rp.related_plugins_for_repo("org/other-codespaces", anchors=[tmp_path]) == []
 
 
-def test_unknown_repo_returns_empty(tmp_path: Path):
+def test_unknown_repo_returns_empty(tmp_path: Path) -> None:
     _write_related(tmp_path, _RELATED)
     assert rp.related_plugins_for_repo("org/nope", anchors=[tmp_path]) == []
 
 
-def test_none_or_missing_file_returns_empty(tmp_path: Path):
+def test_none_or_missing_file_returns_empty(tmp_path: Path) -> None:
     assert rp.related_plugins_for_repo(None, anchors=[tmp_path]) == []
     # No related.yaml written under tmp_path -> empty.
     assert rp.related_plugins_for_repo("any/repo", anchors=[tmp_path]) == []
 
 
-def test_container_repo_also_matches(tmp_path: Path):
+def test_container_repo_also_matches(tmp_path: Path) -> None:
     _write_related(
         tmp_path,
         "related:\n"
@@ -101,7 +114,7 @@ def test_container_repo_also_matches(tmp_path: Path):
     assert [r.source for r in refs] == ["only@mkt"]
 
 
-def test_entry_key_matches_for_local_ssh_targets(tmp_path: Path):
+def test_entry_key_matches_for_local_ssh_targets(tmp_path: Path) -> None:
     # A static-registry local/SSH target has no codespace/container repo
     # coordinate of its own -- only the related.yaml entry's own registry
     # key, which is what a local-loopback/SSH dispatch's ``project`` is.
@@ -119,7 +132,7 @@ def test_entry_key_matches_for_local_ssh_targets(tmp_path: Path):
     assert [r.source for r in refs] == ["only@mkt"]
 
 
-def test_entry_key_match_is_case_insensitive(tmp_path: Path):
+def test_entry_key_match_is_case_insensitive(tmp_path: Path) -> None:
     _write_related(
         tmp_path,
         "related:\n"
@@ -132,7 +145,7 @@ def test_entry_key_match_is_case_insensitive(tmp_path: Path):
     assert [r.source for r in refs] == ["only@mkt"]
 
 
-def test_non_string_yaml_key_does_not_crash_other_entries(tmp_path: Path):
+def test_non_string_yaml_key_does_not_crash_other_entries(tmp_path: Path) -> None:
     # YAML deserializes an unquoted `42:`/`true:` key as int/bool, not str --
     # a bare .lower() on that key must not raise and drop every later entry.
     _write_related(
@@ -149,7 +162,7 @@ def test_non_string_yaml_key_does_not_crash_other_entries(tmp_path: Path):
     assert [r.source for r in refs] == ["only@mkt"]
 
 
-def test_non_string_yaml_key_never_matches_its_string_form(tmp_path: Path):
+def test_non_string_yaml_key_never_matches_its_string_form(tmp_path: Path) -> None:
     # Regression: a non-string key must be SKIPPED, not coerced via str() --
     # a repo literally named "42" must not match a YAML int key 42.
     _write_related(
@@ -163,7 +176,7 @@ def test_non_string_yaml_key_never_matches_its_string_form(tmp_path: Path):
     assert rp.related_plugins_for_repo("42", anchors=[tmp_path]) == []
 
 
-def test_control_plane_anchors_from_topology(tmp_path, monkeypatch):
+def test_control_plane_anchors_from_topology(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # A topology whose machines_yaml lives at an anchor with related.yaml.
     _write_related(tmp_path, _RELATED)
     (tmp_path / "machines.yaml").write_text("machines: {}\n", encoding="utf-8")
@@ -179,7 +192,7 @@ def test_control_plane_anchors_from_topology(tmp_path, monkeypatch):
     assert tmp_path in anchors
 
 
-def test_harness_plugins_are_never_propagated(tmp_path: Path):
+def test_harness_plugins_are_never_propagated(tmp_path: Path) -> None:
     # A mis-declared harness plugin in related.plugins must be filtered out.
     _write_related(
         tmp_path,
@@ -196,7 +209,7 @@ def test_harness_plugins_are_never_propagated(tmp_path: Path):
     assert [r.source for r in refs] == ["example-web-agent@example-marketplace"]
 
 
-def test_is_harness_plugin():
+def test_is_harness_plugin() -> None:
     assert rp.is_harness_plugin("example-web-harness@example-marketplace") is True
     assert rp.is_harness_plugin("example-web-harness-status@m") is True
     assert rp.is_harness_plugin("example-web-agent@m") is False
@@ -204,7 +217,7 @@ def test_is_harness_plugin():
     assert rp.is_harness_plugin("agent-bridge@copilot-extensions") is False
 
 
-def test_control_plane_anchors_registry_fallback(tmp_path, monkeypatch):
+def test_control_plane_anchors_registry_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # machines_yaml points at a stale/missing worktree; the repos-registry
     # canonical anchor (by topology name) is used instead.
     canonical = tmp_path / "canonical"
@@ -224,3 +237,108 @@ def test_control_plane_anchors_registry_fallback(tmp_path, monkeypatch):
     )
     anchors = rp.control_plane_anchors()
     assert canonical in anchors
+
+
+def _write_canonical(root: Path, body: str) -> None:
+    d = root / ".copilot-extensions" / "agent-worktrees"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "related.yaml").write_text(body, encoding="utf-8")
+
+
+def test_canonical_related_yaml_wins_over_legacy(tmp_path: Path) -> None:
+    _write_related(tmp_path, "related:\n  sample:\n    plugins: [legacy@local]\n")
+    _write_canonical(tmp_path, "related:\n  sample:\n    plugins: [canonical@local]\n")
+    assert rp.related_plugins_for_repo("sample", anchors=[tmp_path]) == [PluginRef("canonical@local")]
+
+
+_OPTIONAL = """related:
+  sample:
+    plugins:
+      - {source: optional@local, allow_missing: true}
+"""
+
+
+def _contributor(anchor: Path, copilot_home: Path, install: str) -> None:
+    """Make ``anchor`` enable a ``contrib`` plugin whose payload ships ``_OPTIONAL``."""
+    settings: dict[str, Any]
+    if install == "installed":
+        payload = copilot_home / "installed-plugins" / "catalog" / "contrib"
+        settings = {"enabledPlugins": {"contrib@catalog": True}}
+    else:
+        payload = anchor / ".ai" / "contrib"
+        settings = {
+            "enabledPlugins": {"contrib@local": True},
+            "extraKnownMarketplaces": {"local": {"source": {"source": "directory", "path": "./.ai"}}},
+        }
+    payload.mkdir(parents=True)
+    (payload / "plugin.json").write_text(json.dumps({"name": "contrib", "version": "1.0.0"}), encoding="utf-8")
+    if install != "installed":
+        (payload.parent / "marketplace.json").write_text(json.dumps({
+            "name": "local", "owner": {"name": "Synthetic Publisher"},
+            "plugins": [{"name": "contrib", "source": "contrib"}],
+        }), encoding="utf-8")
+    (anchor / ".github" / "copilot").mkdir(parents=True)
+    (anchor / ".github" / "copilot" / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    _write_related(payload, _OPTIONAL)
+
+
+@pytest.mark.parametrize("install", ["marketplace", "installed"])
+def test_plugin_contributed_related_yaml_fills_repos_the_anchor_omits(
+    tmp_path: Path, copilot_home: Path, install: str,
+) -> None:
+    _contributor(tmp_path, copilot_home, install)
+    _write_canonical(tmp_path, "related: {}\n")
+    assert rp.related_plugins_for_repo("sample", anchors=[tmp_path]) == [
+        PluginRef("optional@local", allow_missing=True),
+    ]
+
+
+def test_anchor_related_entry_beats_plugin_contributed_entry(tmp_path: Path, copilot_home: Path) -> None:
+    _contributor(tmp_path, copilot_home, "marketplace")
+    _write_canonical(tmp_path, "related:\n  sample:\n    plugins: [own@local]\n")
+    assert rp.related_plugins_for_repo("sample", anchors=[tmp_path]) == [PluginRef("own@local")]
+
+
+def test_topology_anchor_may_delegate_all_related_entries_to_a_plugin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, copilot_home: Path,
+) -> None:
+    _contributor(tmp_path, copilot_home, "marketplace")
+    (tmp_path / "machines.yaml").write_text("machines: {}\n", encoding="utf-8")
+
+    class _Prof:
+        machines_yaml = str(tmp_path / "machines.yaml")
+
+    class _Cfg:
+        topologies = {"dotfiles": _Prof()}
+
+    monkeypatch.setattr(rp, "load_config", lambda: _Cfg())
+    monkeypatch.setattr(rp, "_registry_anchor", lambda name: None)
+    assert rp.control_plane_anchors() == [tmp_path]
+    assert rp.related_plugins_for_repo("sample") == [PluginRef("optional@local", allow_missing=True)]
+
+
+def test_user_scope_plugins_contribute_without_any_anchor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_related(tmp_path, _OPTIONAL)
+    scopes: list[Path | None] = []
+
+    def plugin_roots(scope: Path | None) -> list[Path]:
+        scopes.append(scope)
+        return [tmp_path]
+
+    monkeypatch.setattr(rp, "control_plane_anchors", lambda: [])
+    monkeypatch.setattr(rp, "_plugin_roots", plugin_roots)
+    assert rp.related_plugins_for_repo("sample") == [PluginRef("optional@local", allow_missing=True)]
+    assert scopes == [None]
+
+
+def test_empty_anchor_list_consults_user_scope_installed_plugins(copilot_home: Path) -> None:
+    payload = copilot_home / "installed-plugins" / "catalog" / "contrib"
+    payload.mkdir(parents=True)
+    (payload / "plugin.json").write_text(json.dumps({"name": "contrib"}), encoding="utf-8")
+    (copilot_home / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"contrib@catalog": True}}), encoding="utf-8",
+    )
+    _write_related(payload, _OPTIONAL)
+    assert rp.related_plugins_for_repo("sample", anchors=[]) == [PluginRef("optional@local", allow_missing=True)]

@@ -2,10 +2,12 @@
 
 agent-bridge owns the **related-repo** plugin lane: given a dispatch target's
 workspace repo, it returns the plugins the control plane declares for that
-related repo (the ``plugins:`` block of the entry in
-``<anchor>/.agent-worktrees/related.yaml``), so a namespace resolver can fold
-them into the dispatched agent's launch. This is distinct from a CodeSpace's
-own ``codespacePlugins`` (owned by agent-codespaces).
+related repo (the ``plugins:`` block of the entry in the anchor's
+``related.yaml``), so a namespace resolver can fold them into the dispatched
+agent's launch. An anchor's own entries win; a ``related.yaml`` shipped by a
+plugin active for the anchor only fills repos the anchor omits.
+This is distinct from a CodeSpace's own ``codespacePlugins`` (owned by
+agent-codespaces).
 
 Kept **dependency-free of agent-worktrees** (which is not installed in the
 bridge daemon venv): a minimal, guarded YAML read of the same committed files.
@@ -15,9 +17,12 @@ exception into the dispatch path.
 
 from __future__ import annotations
 
+import itertools
 import logging
+import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -27,7 +32,10 @@ from .transport import PluginRef
 log = logging.getLogger("agent-bridge")
 
 _AWT = ".agent-worktrees"  # marketplace-isolation: allow registry
-_RELATED_REL = Path(_AWT) / "related.yaml"
+# Canonical location first, then the legacy one.
+_RELATED_RELS = (
+    Path(".copilot-extensions") / "agent-worktrees" / "related.yaml", Path(_AWT) / "related.yaml",
+)
 _REPOS_YAML = Path(f"~/{_AWT}/repos.yaml").expanduser()
 
 
@@ -39,7 +47,7 @@ def _platform_keys() -> tuple[str, ...]:
     return ("linux", "wsl")
 
 
-def _load_yaml(path: Path) -> dict | None:
+def _load_yaml(path: Path) -> dict[str, Any] | None:
     try:
         if not path.is_file():
             return None
@@ -47,6 +55,45 @@ def _load_yaml(path: Path) -> dict | None:
         return data if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+def _related_doc(root: Path) -> dict[str, Any] | None:
+    """The first ``related.yaml`` document under ``root`` (canonical first)."""
+    for rel in _RELATED_RELS:
+        data = _load_yaml(root / rel)
+        if data is not None:
+            return data
+    return None
+
+
+def _has_related(root: Path) -> bool:
+    return any((root / rel).is_file() for rel in _RELATED_RELS)
+
+
+def _plugin_roots(anchor: Path | None) -> list[Path]:
+    """Live roots of plugins active for ``anchor`` (user scope only for ``None``).
+
+    Same activation resolver as the launch path, so installed and local
+    marketplace plugins both count. Sorted by source; indeterminate -> ``[]``.
+    """
+    try:
+        from dropin_registry import ScanAuthority
+        from plugin_activation import resolve_active_plugins
+
+        from .local_launch_env import _copilot_home_from_env
+
+        report = resolve_active_plugins(
+            copilot_home=_copilot_home_from_env(dict(os.environ)),
+            include_projects=False, project_root=anchor,
+        )
+        if report.authority is ScanAuthority.INDETERMINATE:
+            return []
+        active = report.active
+        return list(dict.fromkeys(
+            Path(selected.root) for source in sorted(active) for selected in active[source].live_roots
+        ))
+    except Exception:
+        return []
 
 
 def _registry_anchor(repo_name: str) -> Path | None:
@@ -67,7 +114,7 @@ def _registry_anchor(repo_name: str) -> Path | None:
 
 
 def control_plane_anchors() -> list[Path]:
-    """Anchors whose ``<anchor>/.agent-worktrees/related.yaml`` exists.
+    """Anchors with their own ``related.yaml`` or an active plugin shipping one.
 
     Derived from the bridge's configured **topologies**: for each topology, try
     the ``machines_yaml``'s parent directory; if that worktree is gone (a stale
@@ -81,9 +128,8 @@ def control_plane_anchors() -> list[Path]:
     def _add(anchor: Path | None) -> None:
         if anchor is None:
             return
-        rel = anchor / _RELATED_REL
         try:
-            if rel.is_file():
+            if _has_related(anchor) or (anchor.is_dir() and any(map(_has_related, _plugin_roots(anchor)))):
                 key = str(anchor.resolve())
                 if key not in seen:
                     seen.add(key)
@@ -108,7 +154,7 @@ def control_plane_anchors() -> list[Path]:
     return anchors
 
 
-def _entry_repos(entry: dict) -> list[str]:
+def _entry_repos(entry: dict[str, Any]) -> list[str]:
     """The venue repos an entry maps to (locus.codespace/container ``repo``)."""
     locus = entry.get("locus")
     if not isinstance(locus, dict):
@@ -225,8 +271,14 @@ def related_plugins_for_repo(
     target = repo.strip().lower()
     project = _registered_project(repo.strip()) if match_registered_remote else None
     targets = {target, *([project.lower()] if project else [])}
-    for anchor in (anchors if anchors is not None else control_plane_anchors()):
-        data = _load_yaml(anchor / _RELATED_REL)
+    roots = anchors if anchors is not None else control_plane_anchors()
+    # With no anchor at all, user-scope active plugins still count.
+    scopes: list[Path | None] = [*roots] if roots else [None]
+    documents = itertools.chain(
+        map(_related_doc, roots),
+        (_related_doc(plugin) for scope in scopes for plugin in _plugin_roots(scope)),
+    )
+    for data in documents:
         if not data:
             continue
         related = data.get("related")
