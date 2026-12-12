@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from zdd import routing
 
 from . import locks
-from .handoff_prompt_receipt_control import unique_object
+from .json_contract import unique_object
 
 if TYPE_CHECKING:
     from .status_monitor_cutover import ControlClient
@@ -314,14 +314,14 @@ def retire_failed_predecessor(
 
 
 def monitor_health(
-    worktrees_runtime, receipts, repositories_runtime, *, allocations,
+    worktrees_runtime, repositories_runtime, *, allocations,
     shutdown: bool, draining: bool, published: bool,
 ) -> dict:
     """Add the receiver capability to the monitor's canonical domain health."""
     from .status_monitor_health import response
 
     health = response(
-        worktrees=worktrees_runtime, receipts=receipts, repositories=repositories_runtime,
+        worktrees=worktrees_runtime, repositories=repositories_runtime,
         allocations=allocations, shutdown=shutdown, admission_closed=draining, published=published,
     )
     health["capabilities"].append(CAPABILITY)

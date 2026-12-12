@@ -28,7 +28,6 @@ from .status_monitor_drain import DrainTrace
 from .status_monitor_python import direct_monitor_python
 from .status_monitor_control_frames import handle_control_request
 from .status_monitor_health import env_timeout as _env_timeout
-from .handoff_prompt_receipt_control import ACTION as RECEIPT_ACTION, FRAME_BYTES, unique_object
 
 _BIND = "127.0.0.1"
 _READ_TIMEOUT_S = 5.0
@@ -90,10 +89,7 @@ class _ControlServer(socketserver.ThreadingTCPServer):
 
 class _ControlHandler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
-        handle_control_request(
-            self, read_timeout_s=_READ_TIMEOUT_S, receipt_action=RECEIPT_ACTION,
-            frame_bytes=FRAME_BYTES, unique_object=unique_object,
-        )
+        handle_control_request(self, read_timeout_s=_READ_TIMEOUT_S)
 
 
 class ControlServer:

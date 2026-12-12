@@ -77,7 +77,6 @@ def test_health_retains_existing_surfaces_and_reports_private_linker_counts_only
 
     result = status_monitor_health.response(
         worktrees=surface("worktrees-current-v1", worktrees={"status": "ready"}),
-        receipts=surface("receipts-v1", promptReceipt={"status": "ready"}),
         repositories=surface("repos-map-v1", repositories={"admitting": True}),
         allocations=surface("worktree-allocation-linker-v1", allocationLinker={
             "admitting": not draining, "pending": 1, "active": 0, "discovering": False, "errors": 0,
@@ -89,5 +88,5 @@ def test_health_retains_existing_surfaces_and_reports_private_linker_counts_only
     assert result["allocationLinker"]["pending"] == 1
     assert result["allocationLinker"]["admitting"] is not draining
     assert result["capabilities"] == [
-        "worktrees-current-v1", "receipts-v1", "repos-map-v1", "worktree-allocation-linker-v1",
+        "worktrees-current-v1", "repos-map-v1", "worktree-allocation-linker-v1",
     ]

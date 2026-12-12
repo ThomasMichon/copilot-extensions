@@ -150,17 +150,16 @@ def process_memory(status_path: Path = Path("/proc/self/status")) -> dict[str, i
 
 
 def response(
-    *, worktrees: HealthSurface, receipts: HealthSurface,
+    *, worktrees: HealthSurface,
     repositories: HealthSurface, allocations: HealthSurface,
     admission_closed: bool, published: bool, shutdown: bool,
     retirements: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     roster = worktrees.health()
-    receipt = receipts.health()
     repository = repositories.health()
     allocation = allocations.health()
     roster["capabilities"] = [
-        *roster["capabilities"], *receipt["capabilities"],
+        *roster["capabilities"],
         *repository["capabilities"], *allocation["capabilities"],
         CAPABILITY, GRACE_CAPABILITY,
     ]
@@ -173,7 +172,6 @@ def response(
         "status": "draining" if admission_closed else ("ready" if ready else "unavailable"),
         "published": published, "pid": os.getpid(), **roster,
         "process_start_time": diagnostics.process_start_time(os.getpid()),
-        "promptReceipt": receipt["promptReceipt"],
         "repositories": repository["repositories"],
         "allocationLinker": allocation["allocationLinker"],
         "runtime_generation": PROCESS_GENERATION, "version": PROCESS_VERSION,
