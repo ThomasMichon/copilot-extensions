@@ -1,0 +1,9 @@
+{
+  "comment": "Add spawn_reservations(task_id, attempt DESC), (reserved_at DESC), and (state, reserved_at DESC) indexes and drive pool_accountable queries from pool_reservation_bindings",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

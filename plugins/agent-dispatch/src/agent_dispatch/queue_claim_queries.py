@@ -12,10 +12,13 @@ multiple inheritance; it relies on the storage mixin for
 
 from __future__ import annotations
 
+import builtins
 import hashlib
 import json
 import sqlite3
 from collections.abc import Iterable, Sequence
+from contextlib import AbstractContextManager
+from typing import TYPE_CHECKING, Any, cast
 
 from .queue_common import (
     ClaimOutcome,
@@ -31,9 +34,34 @@ from .queue_dedup import find_live_dedup_task
 from .queue_execution_handoff import closed_execution, require_execution_admission
 from .assignment_workspace import AssignmentWorkspace
 
+if TYPE_CHECKING:
+    from .queue import TaskQueue
+
 
 class QueueClaimQueriesMixin:
     """Claim, inbox, query, and reservation lookup methods for ``TaskQueue``."""
+
+    if TYPE_CHECKING:
+        lease_seconds: int
+        eval_lease_seconds: int
+        SWEEP_STATES: tuple[str, ...]
+
+        def _connect(self) -> AbstractContextManager[sqlite3.Connection]: ...
+        def _canonical_repo(self, repo: str | None) -> str | None: ...
+        def _canonical_selector_tokens(
+            self, values: Iterable[str], *, strict: bool = False,
+        ) -> builtins.list[str]: ...
+        def _now(self, now: float | None = None) -> float: ...
+        def _fetch(self, conn: sqlite3.Connection, task_id: str) -> Task | None: ...
+        def _audit(self, conn: sqlite3.Connection, task_id: str, **kwargs: Any) -> None: ...
+        def require_worker_admission(self) -> None: ...
+        def _replay_relationship_claim(self, *args: Any, **kwargs: Any) -> Any: ...
+        def _relationship_writer(self, *args: Any, **kwargs: Any) -> Any: ...
+        def _retain_task_relationship(self, *args: Any, **kwargs: Any) -> Any: ...
+        def _claim_fence_rejection(self, *args: Any, **kwargs: Any) -> Any: ...
+        def _record_claim_rejection(self, *args: Any, **kwargs: Any) -> Any: ...
+        def _notify_owned_transition(self, *args: Any, **kwargs: Any) -> None: ...
+        def _acknowledge_relationship_claim(self, *args: Any, **kwargs: Any) -> Task | None: ...
 
     def claim_one(
         self,
@@ -72,7 +100,7 @@ class QueueClaimQueriesMixin:
         else:
             lease = self.lease_seconds
         from .ci_repair_spawn import authority_snapshot, claim_admissions
-        ci_admissions = claim_admissions(self, worker_id, full_caps, repo, task_id)
+        ci_admissions = claim_admissions(cast("TaskQueue", self), worker_id, full_caps, repo, task_id)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if task_id is not None:
@@ -121,7 +149,7 @@ class QueueClaimQueriesMixin:
                     continue
                 if row["source"] == "ci-repair":
                     task = self._fetch(conn, row["id"])
-                    if ci_admissions.get(task.id) != authority_snapshot(conn, task):
+                    if task is None or ci_admissions.get(task.id) != authority_snapshot(conn, task):
                         continue
                 rejection = self._claim_fence_rejection(conn, row)
                 if rejection is not None:
@@ -215,7 +243,7 @@ class QueueClaimQueriesMixin:
             conn.execute("COMMIT")
         if task is not None:
             self._notify_owned_transition()
-        if relationship_event is not None:
+        if relationship_event is not None and task is not None:
             task = self._acknowledge_relationship_claim(
                 task.id, worker_id, task.generation, event_id=relationship_event,
             )
@@ -239,7 +267,7 @@ class QueueClaimQueriesMixin:
         repo = self._canonical_repo(repo)
         owner = worker_id_for(machine, worktree)
         repo_clause = " AND repo = ?" if repo is not None else ""
-        repo_param: tuple = (repo,) if repo is not None else ()
+        repo_param: tuple[str, ...] = (repo,) if repo is not None else ()
         with self._connect() as conn:
             assigned_rows = conn.execute(
                 f"SELECT {_TASK_BULK_SELECT} FROM tasks WHERE status = ? AND ("  # noqa: S608
@@ -389,16 +417,16 @@ class QueueClaimQueriesMixin:
             return find_live_dedup_task(conn, canonical_repo, dedup_key)
 
     def find(self, text: str, *, repo: str | None = None, limit: int = 50,
-             category: str | None = None) -> list[Task]:
+             category: str | None = None) -> builtins.list[Task]:
         """Substring search over title/prompt."""
         repo = self._canonical_repo(repo)
         like = f"%{text}%"
         repo_clause = " AND repo = ?" if repo is not None else ""
-        repo_param: tuple = (repo,) if repo is not None else ()
+        repo_param: tuple[str, ...] = (repo,) if repo is not None else ()
         from .task_categories import category_value
         category = category_value(category, selection=True)
         category_clause = " AND category = ?" if category else ""
-        category_param: tuple = (category,) if category else ()
+        category_param: tuple[str, ...] = (category,) if category else ()
         with self._connect() as conn:
             rows = conn.execute(
                 f"SELECT {_TASK_BULK_SELECT} FROM tasks "
@@ -411,11 +439,11 @@ class QueueClaimQueriesMixin:
         return [Task._from_row(r) for r in rows]
 
     def sweep(self, *, repo: str | None = None, limit: int = 500,
-              category: str | None = None) -> list[Task]:
+              category: str | None = None) -> builtins.list[Task]:
         """Return the dedup corpus: every non-abandoned task, newest first."""
         return self.list(repo=repo, status=self.SWEEP_STATES, limit=limit, category=category)
 
-    def events(self, task_id: str) -> list[dict[str, object]]:
+    def events(self, task_id: str) -> builtins.list[dict[str, object]]:
         """Return the append-only audit trail for a task, oldest first."""
         with self._connect() as conn:
             rows = conn.execute(
@@ -425,7 +453,7 @@ class QueueClaimQueriesMixin:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def progress_log(self, task_id: str) -> list[dict[str, object]]:
+    def progress_log(self, task_id: str) -> builtins.list[dict[str, object]]:
         """Return the accumulated append-only progress log for a task."""
         with self._connect() as conn:
             rows = conn.execute(
@@ -465,7 +493,7 @@ class QueueClaimQueriesMixin:
         task_status: str | Sequence[str] | None = None,
         latest_only: bool = False,
         limit: int = 200,
-    ) -> list[SpawnReservation]:
+    ) -> builtins.list[SpawnReservation]:
         """List spawn reservations, newest first, optionally filtered.
 
         ``latest_only`` restricts the result to each task's single
@@ -497,8 +525,10 @@ class QueueClaimQueriesMixin:
         if task_id is not None:
             clauses.append("r.task_id = ?")
             params.append(task_id)
+        single_state = False
         if state is not None:
             states = [state] if isinstance(state, str) else list(state)
+            single_state = len(states) == 1
             clauses.append(f"r.state IN ({','.join('?' * len(states))})")
             params.extend(states)
         if latest_only:
@@ -524,7 +554,14 @@ class QueueClaimQueriesMixin:
         if native_release_pending is not None:
             clauses.append("r.native_release_pending = ?")
             params.append(int(native_release_pending))
-        if pool_accountable:
+        drive_from_bindings = (
+            pool_accountable
+            and task_id is None
+            and native_release_pending is not True
+            and conclusion_state is None
+            and not single_state
+        )
+        if pool_accountable and not drive_from_bindings:
             clauses.append(
                 "EXISTS (SELECT 1 FROM pool_reservation_bindings p WHERE p.reservation_key = r.key)"
             )
@@ -533,11 +570,14 @@ class QueueClaimQueriesMixin:
             if len(pool_instance) != 3:
                 raise TaskError("reservation query requires an exact pool instance")
             pool_instance_identity(dict(zip(("registration_id", "machine", "env"), pool_instance)))
-            clauses.append(
-                "(NOT EXISTS (SELECT 1 FROM pool_reservation_bindings p WHERE p.reservation_key = r.key) "
-                "OR EXISTS (SELECT 1 FROM pool_reservation_bindings p WHERE p.reservation_key = r.key "
-                "AND p.registration_id = ? AND p.machine = ? AND p.env = ?))"
-            )
+            if drive_from_bindings:
+                clauses.append("p.registration_id = ? AND p.machine = ? AND p.env = ?")
+            else:
+                clauses.append(
+                    "(NOT EXISTS (SELECT 1 FROM pool_reservation_bindings p WHERE p.reservation_key = r.key) "
+                    "OR EXISTS (SELECT 1 FROM pool_reservation_bindings p WHERE p.reservation_key = r.key "
+                    "AND p.registration_id = ? AND p.machine = ? AND p.env = ?))"
+                )
             params.extend(pool_instance)
         if resume_requested is not None:
             clauses.append("t.resume_requested = ?")
@@ -547,12 +587,17 @@ class QueueClaimQueriesMixin:
             clauses.append(f"t.status IN ({','.join('?' * len(statuses))})")
             params.extend(statuses)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        from_clause = (
+            "FROM pool_reservation_bindings p CROSS JOIN spawn_reservations r ON r.key = p.reservation_key "
+            if drive_from_bindings
+            else "FROM spawn_reservations r "
+        )
         with self._connect() as conn:
             if pool_accountable:
                 # All classification reads must share the reservation snapshot.
                 conn.execute("BEGIN")
             query = (
-                "SELECT r.* FROM spawn_reservations r "
+                f"SELECT r.* {from_clause}"
                 f"{'JOIN tasks t ON t.id = r.task_id ' if join_tasks else ''}"
                 f"{where} ORDER BY r.reserved_at DESC"
             )
