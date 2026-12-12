@@ -1,0 +1,9 @@
+{
+  "comment": "Persist and serve peer reporting_context in FleetMirrorStore across feed transactions and legacy DB upgrades",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

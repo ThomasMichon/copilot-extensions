@@ -14,6 +14,7 @@ ownership during overlapping handover.
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 import threading
@@ -25,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config as cfg
+from . import worktrees_reporting
 from .worktrees_projection import _decode_row, _encode_row, _identity
 from .worktrees_projection_index import ProjectionError
 
@@ -59,6 +61,7 @@ CREATE TABLE IF NOT EXISTS fleet_mirror_peer (
     last_seen_at REAL NOT NULL,
     last_error TEXT,
     row_count INTEGER NOT NULL,
+    reporting_context_json TEXT,
     PRIMARY KEY (origin_env_id, project)
 );
 CREATE TABLE IF NOT EXISTS fleet_mirror_row (
@@ -215,6 +218,34 @@ def _projection_tuple(frame: Mapping[str, Any], *, label: str) -> tuple[str, int
     )
 
 
+def _encode_reporting_context(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise FleetMirrorError("reporting_context must be an object")
+    plain = dict(value)
+    try:
+        worktrees_reporting.validate(plain)
+    except ProjectionError as exc:
+        raise FleetMirrorError(str(exc)) from exc
+    return json.dumps(plain, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _decode_reporting_context(raw: object) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise FleetMirrorError("corrupt reporting_context payload", code="corrupt-mirror")
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ProjectionError("reporting_context must be an object")
+        worktrees_reporting.validate(parsed)
+    except (ValueError, ProjectionError) as exc:
+        raise FleetMirrorError(str(exc), code="corrupt-mirror") from exc
+    return parsed
+
+
 class FleetMirrorStore:
     """Thread-safe, ownership-fenced SQLite mirror of peer environment rosters."""
 
@@ -247,6 +278,13 @@ class FleetMirrorStore:
         conn.execute("PRAGMA busy_timeout=5000")
         if not self._initialized:
             conn.executescript(_SCHEMA)
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(fleet_mirror_peer)").fetchall()}
+            if "reporting_context_json" not in cols:
+                try:
+                    conn.execute("ALTER TABLE fleet_mirror_peer ADD COLUMN reporting_context_json TEXT")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc).lower():
+                        raise
             conn.execute(
                 "INSERT OR IGNORE INTO fleet_mirror_meta (singleton, schema_version, mirror_seq) "
                 "VALUES (1, ?, 0)",
@@ -414,6 +452,7 @@ class FleetMirrorStore:
         expected_count: int | None = None,
         conn_state: str = "live",
         error: str | None = None,
+        reporting_context: Mapping[str, Any] | None = None,
     ) -> int:
         """Atomically replace one peer environment's mirrored project roster."""
         origin_env_id = validate_origin_env_id(origin_env_id)
@@ -423,6 +462,7 @@ class FleetMirrorStore:
         observed_at = _validate_timestamp(observed_at, name="observed_at")
         clean_conn_state = _validate_conn_state(conn_state)
         clean_error = _validate_error(error)
+        encoded_ctx = _encode_reporting_context(reporting_context)
         checked_expected = (
             None if expected_count is None else _validate_count(expected_count, name="expected_count")
         )
@@ -460,8 +500,8 @@ class FleetMirrorStore:
                     conn.execute(
                         "INSERT INTO fleet_mirror_peer "
                         "(origin_env_id, project, origin_generation, origin_revision, conn_state, "
-                        "observed_at, last_seen_at, last_error, row_count) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                        "observed_at, last_seen_at, last_error, row_count, reporting_context_json) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                         "ON CONFLICT(origin_env_id, project) DO UPDATE SET "
                         "origin_generation = excluded.origin_generation, "
                         "origin_revision = excluded.origin_revision, "
@@ -469,10 +509,11 @@ class FleetMirrorStore:
                         "observed_at = excluded.observed_at, "
                         "last_seen_at = excluded.last_seen_at, "
                         "last_error = excluded.last_error, "
-                        "row_count = excluded.row_count",
+                        "row_count = excluded.row_count, "
+                        "reporting_context_json = excluded.reporting_context_json",
                         (
                             origin_env_id, project, generation, revision, clean_conn_state,
-                            observed_at, seen_at, clean_error, len(encoded_rows),
+                            observed_at, seen_at, clean_error, len(encoded_rows), encoded_ctx,
                         ),
                     )
                     seq = self._bump_seq(conn)
@@ -543,6 +584,7 @@ class FleetMirrorStore:
         expected_ids: set[str] | None = None,
         conn_state: str = "live",
         error: str | None = None,
+        reporting_context: Mapping[str, Any] | None = None,
     ) -> int:
         """Apply a cursor-checked incremental delta to one peer's mirrored roster."""
         origin_env_id = validate_origin_env_id(origin_env_id)
@@ -555,6 +597,7 @@ class FleetMirrorStore:
         observed_at = _validate_timestamp(observed_at, name="observed_at")
         clean_conn_state = _validate_conn_state(conn_state)
         clean_error = _validate_error(error)
+        encoded_ctx = _encode_reporting_context(reporting_context)
         checked_expected = (
             None if expected_count is None else _validate_count(expected_count, name="expected_count")
         )
@@ -626,11 +669,12 @@ class FleetMirrorStore:
                         raise FleetMirrorError("delta resulting row identities do not match declared order")
                     conn.execute(
                         "UPDATE fleet_mirror_peer SET origin_revision = ?, conn_state = ?, "
-                        "observed_at = ?, last_seen_at = ?, last_error = ?, row_count = ? "
+                        "observed_at = ?, last_seen_at = ?, last_error = ?, row_count = ?, "
+                        "reporting_context_json = COALESCE(?, reporting_context_json) "
                         "WHERE origin_env_id = ? AND project = ?",
                         (
                             revision, clean_conn_state, observed_at, seen_at,
-                            clean_error, row_count, origin_env_id, project,
+                            clean_error, row_count, encoded_ctx, origin_env_id, project,
                         ),
                     )
                     seq = self._bump_seq(conn)
@@ -728,6 +772,12 @@ class FleetMirrorStore:
                 tx_conn_state = "stale"
                 raw_reason = raw_avail.get("reason")
                 tx_error = raw_reason if isinstance(raw_reason, str) and raw_reason else f"peer availability {avail_status}"
+        tx_reporting_context: Mapping[str, Any] | None = None
+        if "reporting_context" in head_frame:
+            raw_ctx = head_frame["reporting_context"]
+            if not isinstance(raw_ctx, Mapping):
+                raise FleetMirrorError("feed header reporting_context must be an object")
+            tx_reporting_context = raw_ctx
         if kind == "begin":
             if deletes:
                 raise FleetMirrorError("snapshot ('begin') transaction cannot contain delete frames")
@@ -741,6 +791,7 @@ class FleetMirrorStore:
                 expected_count=selected_count,
                 conn_state=tx_conn_state,
                 error=tx_error,
+                reporting_context=tx_reporting_context,
             )
         base_cursor = head_frame.get("base_cursor")
         if type(base_cursor) is not int:
@@ -758,6 +809,7 @@ class FleetMirrorStore:
             expected_ids=seen_order_ids if saw_order else None,
             conn_state=tx_conn_state,
             error=tx_error,
+            reporting_context=tx_reporting_context,
         )
 
     def set_connection_state(
@@ -872,7 +924,8 @@ class FleetMirrorStore:
                     mirror_seq = int(meta[1]) if meta is not None else 0
                     peer_rows = conn.execute(
                         "SELECT origin_env_id, project, origin_generation, origin_revision, "
-                        "conn_state, observed_at, last_seen_at, last_error, row_count "
+                        "conn_state, observed_at, last_seen_at, last_error, row_count, "
+                        "reporting_context_json "
                         f"FROM fleet_mirror_peer{where} ORDER BY origin_env_id, project",
                         params,
                     ).fetchall()
@@ -884,8 +937,9 @@ class FleetMirrorStore:
                 finally:
                     if conn.in_transaction:
                         conn.execute("COMMIT")
-        peers = [
-            {
+        peers: list[dict[str, Any]] = []
+        for r in peer_rows:
+            entry: dict[str, Any] = {
                 "origin_env_id": str(r[0]),
                 "project": str(r[1]),
                 "origin_generation": str(r[2]),
@@ -896,8 +950,10 @@ class FleetMirrorStore:
                 "last_error": r[7],
                 "row_count": int(r[8]),
             }
-            for r in peer_rows
-        ]
+            ctx = _decode_reporting_context(r[9])
+            if ctx is not None:
+                entry["reporting_context"] = ctx
+            peers.append(entry)
         worktrees: list[dict[str, Any]] = []
         for origin, proj_name, wid, payload in wt_rows:
             try:
