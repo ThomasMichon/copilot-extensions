@@ -245,10 +245,12 @@ class WezTermCliBackend:
         executable: str | None = None,
         timeout_s: float = DEFAULT_COMMAND_TIMEOUT_S,
         runner: SubprocessRunner = subprocess.run,
+        strip_pane_hint: bool = True,
     ) -> None:
         self._executable = executable
         self._timeout_s = max(0.5, float(timeout_s))
         self._runner = runner
+        self._strip_pane_hint = bool(strip_pane_hint)
         self._dead_sockets: set[str] = set()
 
     @property
@@ -335,6 +337,13 @@ class WezTermCliBackend:
         effective_timeout: float,
         env: dict[str, str] | None,
     ) -> subprocess.CompletedProcess[str]:
+        effective_env = env
+        if self._strip_pane_hint:
+            source_env = effective_env if effective_env is not None else os.environ
+            if "WEZTERM_PANE" in source_env:
+                cleaned = dict(source_env)
+                cleaned.pop("WEZTERM_PANE", None)
+                effective_env = cleaned
         run_kwargs: dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
             "capture_output": True,
@@ -344,8 +353,8 @@ class WezTermCliBackend:
             "timeout": effective_timeout,
             **no_window_kwargs(),
         }
-        if env is not None:
-            run_kwargs["env"] = env
+        if effective_env is not None:
+            run_kwargs["env"] = effective_env
         try:
             return self._runner(argv, **run_kwargs)
         except subprocess.TimeoutExpired as exc:

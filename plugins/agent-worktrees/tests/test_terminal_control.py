@@ -97,6 +97,7 @@ class _FakeTerminalBackend:
             "tab_id": tab_id,
             "window_id": win_id,
             "title_applied": bool(tab_title),
+            "_incarnation": self._incarnation,
         }
 
     def focus_pane(self, pane_id: int, *, expected_incarnation: str | None = None) -> None:

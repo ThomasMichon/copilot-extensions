@@ -554,7 +554,7 @@ class TerminalControlRuntime:
                     payload={
                         "result": result,
                         "request_fingerprint": request_fingerprint,
-                        "incarnation": created_inc if created_inc is not None else backend.incarnation(),
+                        "incarnation": created_inc,
                         "tab_title": tab_title,
                         "worktree_id": worktree_id,
                     },

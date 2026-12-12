@@ -126,7 +126,7 @@ def _build_payload(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _dispatch_direct(payload: dict[str, Any], *, timeout: float) -> dict[str, Any]:
-    backend = terminal_control.WezTermCliBackend(timeout_s=timeout)
+    backend = terminal_control.WezTermCliBackend(timeout_s=timeout, strip_pane_hint=False)
     runtime = terminal_control.TerminalControlRuntime(backend=backend)
     runtime.activate()
     wire: dict[str, Any] = {"contract_version": terminal_control.CONTRACT_VERSION, **payload}

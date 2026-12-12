@@ -65,7 +65,7 @@ class _BlockingFakeBackend:
                 cwd=str(kwargs.get("cwd") or "/tmp"), is_active=False, workspace="default",
             )
         )
-        return {"pane_id": pid, "tab_id": pid, "window_id": 0, "title_applied": True}
+        return {"pane_id": pid, "tab_id": pid, "window_id": 0, "title_applied": True, "_incarnation": "fake-inc-1"}
 
     def focus_pane(self, pane_id: int, *, expected_incarnation: str | None = None) -> None:
         pass
@@ -590,6 +590,40 @@ def test_pane_mutations_fail_closed_if_lookup_mux_disappears(
     assert opened_unpinned["title_applied"] is False
     assert "unpinned" in str(opened_unpinned.get("title_error") or "")
     assert len(follow_calls) == 1
+
+    # Unpinned keyed open preserves incarnation=None even if another mux becomes discoverable afterward
+    rt_unpinned = terminal_control.TerminalControlRuntime(backend=b_multi, state_path=tmp_path / "unpinned.sqlite3")
+    rt_unpinned.activate()
+    unpinned_open = rt_unpinned.handle({
+        "contract_version": 1, "op": "open", "argv": ["echo"], "operation_key": "unpinned-k1",
+    })
+    assert unpinned_open["ok"] is True
+    # Remove mux_a so only mux_b is discoverable, then replay: must fail closed with stale-receipt
+    mux_a.unlink()
+    replay_after_unpinned = rt_unpinned.handle({
+        "contract_version": 1, "op": "open", "argv": ["echo"], "operation_key": "unpinned-k1",
+    })
+    assert replay_after_unpinned["ok"] is False
+    assert replay_after_unpinned["error"]["code"] == "stale-receipt"
+
+    # Resident backend strips inherited WEZTERM_PANE while --direct (strip_pane_hint=False) preserves it
+    import os as _os_env
+
+    monkeypatch.setenv("WEZTERM_PANE", "99")
+    seen_pane_envs: list[str | None] = []
+
+    def pane_env_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        env = kwargs.get("env")
+        seen_pane_envs.append(env.get("WEZTERM_PANE") if isinstance(env, dict) else _os_env.environ.get("WEZTERM_PANE"))
+        return subprocess.CompletedProcess(argv, 0, "88\n", "")
+
+    b_res = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=pane_env_runner, strip_pane_hint=True)
+    b_res.open_pane(argv=["echo"])
+    b_dir = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=pane_env_runner, strip_pane_hint=False)
+    b_dir.open_pane(argv=["echo"])
+    assert _os_env.environ.get("WEZTERM_PANE") == "99"
+    assert seen_pane_envs == [None, None, "99", "99"]
+
 
 
 
