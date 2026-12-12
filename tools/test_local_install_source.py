@@ -810,14 +810,14 @@ def test_native_archive_writes_owned_file_without_captured_binary(
     deadline = time.monotonic() + 30
 
     def run(argv: list[str], **options: Any) -> subprocess.CompletedProcess[bytes]:
-        output = next(argument.removeprefix("--output=") for argument in argv
-                      if argument.startswith("--output="))
-        assert Path(output).is_absolute()
-        assert Path(output).samefile(archive)
-        assert "stdout" not in options and options["capture_output"] is True
+        assert not any(argument.startswith("--output=") for argument in argv)
+        stream = options["stdout"]
+        assert stream is not None
+        assert os.path.samestat(os.fstat(stream.fileno()), archive.lstat())
+        assert "capture_output" not in options
         assert options["deadline"] == deadline
         result = original(argv, **options)
-        assert not result.stdout
+        assert result.stdout is None
         observed.append(result.returncode)
         return cast("subprocess.CompletedProcess[bytes]", result)
 
@@ -903,6 +903,51 @@ def test_native_archive_refuses_replacement_capable_directories(
         assert fresh_archive.is_file()
     finally:
         (parent if shared == "parent" else root).chmod(0o700)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink substitution test")
+@pytest.mark.parametrize("use_deadline", [False, True])
+def test_native_archive_streams_to_open_descriptor_when_path_is_substituted_at_launch(
+    repository: tuple[Path, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_deadline: bool,
+) -> None:
+    repo, commit = repository
+    parent = tmp_path / "shared"
+    parent.mkdir(mode=0o700)
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"untouched")
+    archive = parent / "source.tar"
+    parent.chmod(0o775)
+    substituted = [False]
+    try:
+        if use_deadline:
+            original = preparation_process.run
+
+            def run_with_swap(argv: list[str], **options: Any) -> subprocess.CompletedProcess[bytes]:
+                if not substituted[0]:
+                    substituted[0] = True
+                    archive.unlink()
+                    archive.symlink_to(victim)
+                return cast("subprocess.CompletedProcess[bytes]", original(argv, **options))
+
+            monkeypatch.setattr(preparation_process, "run", run_with_swap)
+            preparation._archive(repo, commit, archive, deadline=time.monotonic() + 30)
+        else:
+            original_sub = subprocess.run
+
+            def sub_with_swap(argv: list[str], **options: Any) -> subprocess.CompletedProcess[Any]:
+                if not substituted[0]:
+                    substituted[0] = True
+                    archive.unlink()
+                    archive.symlink_to(victim)
+                return original_sub(argv, **options)
+
+            monkeypatch.setattr(subprocess, "run", sub_with_swap)
+            preparation._archive(repo, commit, archive)
+        assert substituted[0] is True
+        assert archive.is_symlink()
+        assert victim.read_bytes() == b"untouched"
+    finally:
+        parent.chmod(0o700)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX umask; Windows uses private directory creation")

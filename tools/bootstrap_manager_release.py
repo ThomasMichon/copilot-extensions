@@ -266,9 +266,8 @@ def prepare_snapshot(checkout: Path, commit: str, repository: str, output: Path,
         raise ReleaseInputsUnavailable("Selected source predates the published wheel channel")
     if provenance != PIPELINE_STATE_PATH:
         raise ValueError("Selected source returned ambiguous promotion provenance")
-    if output.exists() or output.is_symlink():
-        raise FileExistsError(f"Snapshot output directory already exists: {output}")
-    source.preparation._private_output_directory(output)
+    source.preparation._private_output_directory(output.parent)
+    source.preparation_process.procutil_module("_daemon_instance_owner").mkdir_private(output)
     release = output / "release"
     release.mkdir()
     access: _ReleaseAccess = {
