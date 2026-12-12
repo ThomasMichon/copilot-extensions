@@ -52,7 +52,10 @@ class _StoreReclaimMixin:
                     store._conn.execute("COMMIT")
                     return False
                 preserved_rejection = has_retained_rejection_for_session(
-                    store._conn, task_id, expected_bridge_session_id
+                    store._conn,
+                    task_id,
+                    expected_bridge_session_id,
+                    attachment_id=expected_attachment_id,
                 )
                 retained_wt = (
                     str(active["worktree_id"])
@@ -156,7 +159,10 @@ class _StoreReclaimMixin:
                     store._conn.execute("COMMIT")
                     return False
                 preserved_rejection = has_retained_rejection_for_session(
-                    store._conn, task_id, str(active["bridge_session_id"] or "")
+                    store._conn,
+                    task_id,
+                    str(active["bridge_session_id"] or ""),
+                    attachment_id=expected_attachment_id,
                 )
                 retained_wt = (
                     str(active["worktree_id"])
@@ -296,7 +302,10 @@ class _StoreReclaimMixin:
                         ),
                     )
                 preserved_rejection = has_retained_rejection_for_session(
-                    store._conn, task_id, expected_bridge_session_id
+                    store._conn,
+                    task_id,
+                    expected_bridge_session_id,
+                    attachment_id=expected_attachment_id,
                 )
                 retained_wt = (
                     str(active["worktree_id"])

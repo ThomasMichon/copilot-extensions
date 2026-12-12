@@ -177,13 +177,62 @@ def normalized_machine_pin(raw: object) -> str | None:
     return stripped or None
 
 
+def _attachment_handoff_session_ids(
+    conn: sqlite3.Connection,
+    task_id: str,
+    bridge_session_id: str,
+    *,
+    attachment_id: int | None = None,
+) -> set[str]:
+    """Return ``bridge_session_id`` plus all contiguous ``handoff_successor`` predecessor sessions."""
+    session_ids: set[str] = {bridge_session_id} if bridge_session_id else set()
+    if not has_table(conn, "task_attachments"):
+        return session_ids
+    att_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(task_attachments)")}
+    if "bridge_session_id" not in att_cols or "detach_reason" not in att_cols:
+        return session_ids
+    rows = conn.execute(
+        "SELECT id, bridge_session_id, detach_reason FROM task_attachments "
+        "WHERE task_id = ? ORDER BY id DESC",
+        (task_id,),
+    ).fetchall()
+    start_idx: int | None = None
+    for idx, row in enumerate(rows):
+        if attachment_id is not None:
+            if int(row["id"]) == attachment_id:
+                start_idx = idx
+                break
+        elif str(row["bridge_session_id"] or "") == bridge_session_id:
+            start_idx = idx
+            break
+    if start_idx is None:
+        return session_ids
+    cur_sid = str(rows[start_idx]["bridge_session_id"] or "")
+    if cur_sid:
+        session_ids.add(cur_sid)
+    for prev in rows[start_idx + 1 :]:
+        if str(prev["detach_reason"] or "") != "handoff_successor":
+            break
+        prev_sid = str(prev["bridge_session_id"] or "")
+        if prev_sid:
+            session_ids.add(prev_sid)
+    return session_ids
+
+
 def has_retained_rejection_for_session(
     conn: sqlite3.Connection,
     task_id: str,
     bridge_session_id: str,
+    *,
+    attachment_id: int | None = None,
 ) -> bool:
-    """Return ``True`` when ``task_id`` has an evaluator rejection bound to ``bridge_session_id``."""
+    """Return ``True`` when ``task_id`` has an evaluator rejection bound to ``bridge_session_id`` or its handoff lineage."""
     if not bridge_session_id or not has_table(conn, "task_steer"):
+        return False
+    lineage_sids = _attachment_handoff_session_ids(
+        conn, task_id, bridge_session_id, attachment_id=attachment_id
+    )
+    if not lineage_sids:
         return False
     rows = conn.execute(
         "SELECT fields FROM task_steer "
@@ -205,7 +254,7 @@ def has_retained_rejection_for_session(
         if not isinstance(rej, dict):
             continue
         sub = rej.get("submission")
-        if isinstance(sub, dict) and str(sub.get("owner_session_id") or "") == bridge_session_id:
+        if isinstance(sub, dict) and str(sub.get("owner_session_id") or "") in lineage_sids:
             return True
     return False
 

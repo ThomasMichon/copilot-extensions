@@ -4280,3 +4280,85 @@ def test_round28_label_hold_blocks_idle_nudges_and_reject_before_reconcile_prese
     s3.close()
 
 
+def test_round29_reject_handoff_s1_to_s2_session_loss_preserves_workspace(tmp_path: Path) -> None:
+    """Round 28 Finding [1]: reject -> handoff (S1 -> S2) -> S2 loss follows handoff chain and preserves workspace."""
+    repo = "forge.example/org/app"
+
+    class _HandoffBridge(_FakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.handoff_target: str | None = None
+
+        def submit_prompt(
+            self,
+            bridge_session_id: str,
+            prompt: str,
+            *,
+            queue: bool = True,
+            caller_id: str | None = None,
+            idempotency_key: str | None = None,
+        ) -> dict[str, Any]:
+            res = super().submit_prompt(
+                bridge_session_id,
+                prompt,
+                queue=queue,
+                caller_id=caller_id,
+                idempotency_key=idempotency_key,
+            )
+            if self.handoff_target is not None:
+                successor = self.handoff_target
+                self.handoff_target = None
+                self.sessions[successor] = "running"
+                res["session_id"] = successor
+            return res
+
+    db = tmp_path / "r29-handoff-loss.db"
+    q = TaskQueue(db)
+    s = TaskStoreV2(db)
+    b = _HandoffBridge()
+    w = _FakeWorkspaces()
+    sup = SupervisorV2(
+        store=s, bridge=b, workspaces=w, supervisor_id="lane:r29",
+        repo=repo, target="pr-reviewer", labels=["pr-review"],
+    )
+    t = q.create(
+        "Reject Handoff Loss", repo=repo, prompt="orig goal", labels=["pr-review"],
+        require_verification=True, evaluator_ref="eval-1", now=10.0,
+    )
+    assert isinstance(t, Task)
+    assert sup.run_cycle(now=12.0).dispatched == [t.id]
+    att1 = s.active_attachment(t.id)
+    assert att1 is not None and att1.worktree_id is not None
+    s1_id = att1.bridge_session_id
+    sub = q.complete(t.id, "lane:r29", result={"ok": True}, now=14.0)
+
+    # Evaluator rejects S1's submission; rejection delivery hands off S1 -> S2!
+    q.reject_submission(
+        t.id,
+        reason="Add edge-case proof",
+        expected_generation=sub.generation,
+        expected_owner_session_id=s1_id,
+        expected_completed_by="lane:r29",
+        expected_updated_at=sub.updated_at,
+        now=16.0,
+    )
+    s2_id = "v2-r29-handoff-s2"
+    b.handoff_target = s2_id
+    assert sup.run_cycle(now=18.0).delivered_steers == [t.id]
+    att2 = s.active_attachment(t.id)
+    assert att2 is not None and att2.bridge_session_id == s2_id
+    assert att2.worktree_id == att1.worktree_id
+
+    # Now S2 vanishes from Bridge -> supervisor MUST follow S2 -> S1 handoff lineage,
+    # dead-letter without requeuing, and preserve the rejected worktree!
+    b.sessions.pop(s2_id)
+    sup.run_cycle(now=22.0)
+    sup.run_cycle(now=25.0)
+    rec = s.get_task(t.id)
+    assert rec is not None and rec.status.value == "dead_letter"
+    assert att1.worktree_id not in w.released
+    assert s.list_workspace_cleanups(repo=repo) == []
+    assert len(b.ensure_calls) == 1
+    s.close()
+
+
