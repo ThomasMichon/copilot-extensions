@@ -18,24 +18,30 @@ This module implements two strictly separated responsibilities:
 
 from __future__ import annotations
 
-import shutil
+import json
+import os
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+from uuid import UUID
 
 from agent_procutil import no_window_kwargs
 
 from . import config as cfg
-from . import sessions, startup_policy, tracking
+from . import native_source_context, peer_launch_adapter, reconcile, sessions, startup_policy, tracking
+from ._peer_launch import ContextRefused
 from .session_liveness import session_liveness
 from .status_monitor_reap_stale import current_runtime_python
 
 DEFAULT_STAGGER_SECONDS = 2.0
 DEFAULT_LAUNCH_TIMEOUT_SECONDS = 90.0
+DEFAULT_AUTH_CHECK_TIMEOUT_SECONDS = 5.0
 _TERMINAL_STATUSES = frozenset({"complete", "completed", "finalized", "orphaned", "archived"})
+_COPILOT_TOKEN_ENV_VARS = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
 
 LivenessProbe = Callable[[str], str]
 MuxListProbe = Callable[[], set[str] | None]
@@ -191,12 +197,163 @@ def _default_acp_live_probe(record: tracking.WorktreeRecord) -> bool | None:
     return None
 
 
-def _default_auth_readiness_check() -> tuple[bool, str]:
-    """Conservative non-interactive auth readiness check without prompting or reading secrets."""
-    copilot_home = Path.home() / ".copilot"
+def resolve_local_boot_epoch() -> str:
+    """Derive a stable local host boot-epoch identifier for per-boot idempotency.
+
+    Returns an empty string when the host platform's boot epoch cannot be
+    confirmed reliably (callers should fail closed on ``--apply`` unless
+    ``--epoch`` or ``--force`` was explicitly provided).
+    """
+    if sys.platform.startswith("linux"):
+        try:
+            observed = native_source_context.epoch()
+        except (OSError, ValueError):
+            return ""
+        return f"{observed['platform']}:{observed['environment_id']}:{observed['boot_id']}"
+    if sys.platform == "win32":
+        return _resolve_windows_boot_epoch()
+    return ""
+
+
+def _resolve_windows_boot_epoch() -> str:
+    if sys.platform != "win32":
+        return ""
+    try:
+        import winreg
+
+        flags = winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Cryptography",
+            0,
+            flags,
+        ) as key:
+            raw_guid, _ = winreg.QueryValueEx(key, "MachineGuid")
+        if not isinstance(raw_guid, str):
+            return ""
+        env_id = UUID(raw_guid.strip()).hex
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters",
+            0,
+            flags,
+        ) as key:
+            raw_boot_id, _ = winreg.QueryValueEx(key, "BootId")
+        if type(raw_boot_id) is not int or raw_boot_id <= 0:
+            return ""
+        return f"windows:{env_id}:bootid-{raw_boot_id}"
+    except (OSError, ValueError, ImportError):
+        return ""
+
+
+def _resolve_legacy_peer_launcher(peer: str) -> list[str] | None:
+    """Resolve an installed legacy/application peer binary without PATH lookup."""
+    bin_name = f"{peer}.cmd" if os.name == "nt" else peer
+    try:
+        payload_root = reconcile.core_installed_payload_dir(peer)
+        if payload_root is None:
+            return None
+        installation = reconcile.resolve_runtime_installation(peer, payload_root)
+        if (
+            installation.actual_mode not in {"legacy", "application"}
+            or installation.desired_mode != installation.actual_mode
+            or installation.status != "ready"
+            or installation.context is not None
+        ):
+            return None
+        launcher = (payload_root / "bin" / bin_name).resolve()
+        if not launcher.is_file():
+            return None
+        return [str(launcher)]
+    except (OSError, ValueError, RuntimeError, ImportError):
+        return None
+
+
+def _has_copilot_auth_evidence(copilot_home: Path) -> bool:
+    """Check non-interactive Copilot CLI credential evidence without reading secrets."""
+    if any(os.environ.get(var, "").strip() for var in _COPILOT_TOKEN_ENV_VARS):
+        return True
     if not copilot_home.is_dir():
-        return False, "copilot-home-missing"
+        return False
+    config_file = copilot_home / "config.json"
+    if config_file.is_file():
+        try:
+            loaded = json.loads(config_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            loaded = None
+        if isinstance(loaded, dict):
+            users = loaded.get("logged_in_users")
+            if isinstance(users, list) and len(users) > 0:
+                return True
+            last_user = loaded.get("last_logged_in_user")
+            if isinstance(last_user, dict) and bool(last_user):
+                return True
+    for name in ("hosts.json", "apps.json"):
+        auth_file = copilot_home / name
+        if auth_file.is_file():
+            try:
+                loaded = json.loads(auth_file.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                loaded = None
+            if isinstance(loaded, dict) and len(loaded) > 0:
+                return True
+    return False
+
+
+def _interpret_vault_status(returncode: int, stdout: str) -> tuple[bool, str]:
+    if returncode != 0:
+        return False, f"vault-status-exit-{returncode}"
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        return False, "vault-status-invalid-json"
+    if not isinstance(data, dict):
+        return False, "vault-status-invalid-payload"
+    if data.get("locked") is True or data.get("needs_unlock") is True:
+        return False, "vault-locked"
+    if data.get("unlocked") is False or data.get("ready") is False:
+        return False, "vault-not-ready"
+    status_text = str(data.get("status", "") or "").strip().lower()
+    if status_text in {"locked", "needs_unlock", "unavailable", "error"}:
+        return False, f"vault-{status_text}"
     return True, ""
+
+
+def _check_vault_readiness(*, timeout_seconds: float = DEFAULT_AUTH_CHECK_TIMEOUT_SECONDS) -> tuple[bool, str]:
+    """Check installed ``agent-vault`` readiness non-interactively; no-op if vault is not installed."""
+    if peer_launch_adapter.explicit_context():
+        try:
+            proc = peer_launch_adapter.run("agent-vault", "status", "--json", timeout=timeout_seconds)
+        except ContextRefused:
+            return False, "vault-peer-context-refused"
+        if proc is None:
+            return True, ""
+        return _interpret_vault_status(int(proc.returncode), proc.stdout or "")
+
+    argv = _resolve_legacy_peer_launcher("agent-vault")
+    if argv is None:
+        return True, ""
+    try:
+        proc = subprocess.run(
+            [*argv, "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+            **no_window_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return False, "vault-status-timeout"
+    except OSError:
+        return False, "vault-status-os-error"
+    return _interpret_vault_status(int(proc.returncode), proc.stdout or "")
+
+
+def _default_auth_readiness_check() -> tuple[bool, str]:
+    """Non-interactive credential readiness check covering Copilot auth and installed vault."""
+    if not _has_copilot_auth_evidence(Path.home() / ".copilot"):
+        return False, "copilot-auth-unavailable"
+    return _check_vault_readiness()
 
 
 def _default_cli_launcher(
@@ -243,24 +400,31 @@ def _default_acp_launcher(
     *,
     timeout_seconds: float = DEFAULT_LAUNCH_TIMEOUT_SECONDS,
 ) -> tuple[bool, str]:
-    """Resume an ACP worktree strictly via ``agent-bridge`` (never starting a fresh replacement)."""
+    """Resume an ACP worktree strictly via the selected cell/installed ``agent-bridge``.
+
+    Uses exact-worktree strict resume without ``--project`` (which legacy strict
+    Bridge resume rejects) and never resolves ``agent-bridge`` through ``PATH``.
+    """
     del head_session_id  # bridge resolves and enforces exact head identity under --strict
-    bridge_bin = shutil.which("agent-bridge")
-    if not bridge_bin:
-        return False, "agent-bridge-not-found"
-    argv = [
-        bridge_bin,
-        "--json",
-        "--project",
-        record.repo,
-        "resume",
-        "--worktree-id",
-        record.worktree_id,
-        "--strict",
-    ]
+    bridge_args = ("--json", "resume", "--worktree-id", record.worktree_id, "--strict")
+    if peer_launch_adapter.explicit_context():
+        try:
+            proc = peer_launch_adapter.run("agent-bridge", *bridge_args, timeout=timeout_seconds)
+        except ContextRefused as exc:
+            return False, f"acp-peer-context-refused: {exc}"
+        if proc is None:
+            return False, "agent-bridge-absent-from-cell"
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()[:240]
+            return False, f"acp-resume-exit-{proc.returncode}: {detail}"
+        return True, "acp-resumed-strict"
+
+    launcher = _resolve_legacy_peer_launcher("agent-bridge")
+    if launcher is None:
+        return False, "agent-bridge-not-installed"
     try:
         proc = subprocess.run(
-            argv,
+            [*launcher, *bridge_args],
             capture_output=True,
             text=True,
             timeout=timeout_seconds,
@@ -394,6 +558,75 @@ def detect_recovery_candidates(
                 CrashDetectionEntry(wid, "flagged", reason, head_session_id=head_id, epoch=current_epoch)
             )
     return report
+
+
+def _revalidate_launch_admission(
+    tracking_dir: Path,
+    worktree_id: str,
+    *,
+    current_epoch: str,
+    local_machine: str,
+    local_platform: str,
+    force: bool,
+    resolve_liveness: LivenessProbe,
+    resolve_mux: MuxListProbe,
+    resolve_acp_live: AcpLiveProbe,
+) -> tuple[tracking.WorktreeRecord | None, startup_policy.WorktreeStartupState, str | None, ReconcileOutcome | None]:
+    """Re-read tracking YAML and sidecar right before launching to avoid stale-snapshot launches."""
+    yaml_path = tracking_dir / f"{worktree_id}.yaml"
+    state = startup_policy.load_startup_state(tracking_dir, worktree_id, use_batch_cache=False)
+    try:
+        rec = tracking.load_record(yaml_path)
+    except (FileNotFoundError, OSError, ValueError):
+        return (
+            None,
+            state,
+            None,
+            ReconcileOutcome(worktree_id, state.startup_policy, "cli", "skipped", "record-disappeared", None),
+        )
+    iface = rec.resolved_interface
+    head_id = rec.resolved_head_session or sessions.resolve_resume_target(rec)
+
+    if not is_local_record(rec, local_machine=local_machine, local_platform=local_platform):
+        return None, state, head_id, ReconcileOutcome(worktree_id, state.startup_policy, iface, "skipped", "foreign-environment", head_id)
+    if rec.status != "active" or rec.completed_at is not None or rec.status in _TERMINAL_STATUSES:
+        return None, state, head_id, ReconcileOutcome(worktree_id, state.startup_policy, iface, "skipped", "non-active-status", head_id)
+    if rec.paused:
+        return None, state, head_id, ReconcileOutcome(worktree_id, state.startup_policy, iface, "skipped", "paused", head_id)
+    if not Path(rec.worktree_path).is_dir():
+        return None, state, head_id, ReconcileOutcome(worktree_id, state.startup_policy, iface, "skipped", "missing-checkout", head_id)
+    if state.startup_policy != "auto-embody":
+        return None, state, head_id, ReconcileOutcome(
+            worktree_id, state.startup_policy, iface, "skipped", f"policy-changed-{state.startup_policy}", head_id
+        )
+    if rec.pending_handoffs:
+        return None, state, head_id, ReconcileOutcome(worktree_id, state.startup_policy, iface, "skipped", "pending-handoff", head_id)
+    if not force and current_epoch and state.last_reconciled_epoch == current_epoch and not state.pending_auth:
+        return None, state, head_id, ReconcileOutcome(
+            worktree_id, state.startup_policy, iface, "skipped", "already-reconciled-this-epoch", head_id
+        )
+    if head_id:
+        live_state = resolve_liveness(head_id)
+        if live_state == "live":
+            return None, state, head_id, ReconcileOutcome(worktree_id, state.startup_policy, iface, "skipped", "already-live", head_id)
+        if live_state != "dead":
+            return None, state, head_id, ReconcileOutcome(
+                worktree_id, state.startup_policy, iface, "skipped", "liveness-unknown", head_id,
+                detail=f"session_liveness={live_state}",
+            )
+    if iface == "cli":
+        fresh_mux = resolve_mux()
+        if fresh_mux is None:
+            return None, state, head_id, ReconcileOutcome(worktree_id, state.startup_policy, iface, "skipped", "mux-state-unknown", head_id)
+        if sessions.mux_session_name(worktree_id) in fresh_mux:
+            return None, state, head_id, ReconcileOutcome(worktree_id, state.startup_policy, iface, "skipped", "mux-already-live", head_id)
+    else:
+        acp_live = resolve_acp_live(rec)
+        if acp_live is True:
+            return None, state, head_id, ReconcileOutcome(worktree_id, state.startup_policy, iface, "skipped", "acp-already-live", head_id)
+        if acp_live is None:
+            return None, state, head_id, ReconcileOutcome(worktree_id, state.startup_policy, iface, "skipped", "acp-liveness-unknown", head_id)
+    return rec, state, head_id, None
 
 
 def reconcile_startup_policies(
@@ -629,37 +862,54 @@ def reconcile_startup_policies(
         if launch_index > 0 and stagger_seconds > 0:
             resolve_sleep(stagger_seconds)
 
-        launcher = resolve_cli_launcher if iface == "cli" else resolve_acp_launcher
-        ok, detail = launcher(rec, head_id)
+        fresh_rec, fresh_state, fresh_head_id, skip_outcome = _revalidate_launch_admission(
+            tracking_dir,
+            rec.worktree_id,
+            current_epoch=current_epoch,
+            local_machine=machine,
+            local_platform=platform_name,
+            force=force,
+            resolve_liveness=resolve_liveness,
+            resolve_mux=resolve_mux,
+            resolve_acp_live=resolve_acp_live,
+        )
+        if skip_outcome is not None or fresh_rec is None:
+            if skip_outcome is not None:
+                skipped.append(skip_outcome)
+            continue
+
+        fresh_iface = fresh_rec.resolved_interface
+        launcher = resolve_cli_launcher if fresh_iface == "cli" else resolve_acp_launcher
+        ok, detail = launcher(fresh_rec, fresh_head_id)
         launch_index += 1
         if ok:
             startup_policy.record_reconcile_outcome(
                 tracking_dir,
-                rec.worktree_id,
+                fresh_rec.worktree_id,
                 epoch=current_epoch,
                 pending_auth=False,
                 clear_recovery=True,
             )
             launched.append(
                 ReconcileOutcome(
-                    rec.worktree_id,
-                    state.startup_policy,
-                    iface,
+                    fresh_rec.worktree_id,
+                    fresh_state.startup_policy,
+                    fresh_iface,
                     "launched",
                     "auto-embodied",
-                    head_id,
+                    fresh_head_id,
                     detail=detail,
                 )
             )
         else:
             failed.append(
                 ReconcileOutcome(
-                    rec.worktree_id,
-                    state.startup_policy,
-                    iface,
+                    fresh_rec.worktree_id,
+                    fresh_state.startup_policy,
+                    fresh_iface,
                     "failed",
                     "launch-failed",
-                    head_id,
+                    fresh_head_id,
                     detail=detail,
                 )
             )

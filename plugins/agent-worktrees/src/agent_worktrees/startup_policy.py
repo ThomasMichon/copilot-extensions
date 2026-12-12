@@ -24,7 +24,7 @@ from typing import Any, Literal, cast
 
 import yaml
 
-from . import config_cache, resident_push, tracking
+from . import config_cache, tracking, worktree_notifications
 
 StartupPolicy = Literal["manual", "reopen-tab", "auto-embody"]
 VALID_STARTUP_POLICIES: tuple[StartupPolicy, ...] = (
@@ -225,11 +225,29 @@ def _dir_startup_names(tracking_dir: Path) -> frozenset[str] | None:
     return names
 
 
-def load_startup_state(tracking_dir: Path, worktree_id: str) -> WorktreeStartupState:
+def _update_dir_startup_cache(tracking_dir: Path, worktree_id: str, *, present: bool) -> None:
+    scope = _STARTUP_DIR_SCOPE.get()
+    if scope is None:
+        return
+    key = os.path.normcase(str(tracking_dir))
+    names = scope.get(key)
+    if names is None:
+        return
+    entry = f"{worktree_id.strip()}.startup".casefold()
+    scope[key] = (names | {entry}) if present else (names - {entry})
+
+
+def load_startup_state(
+    tracking_dir: Path,
+    worktree_id: str,
+    *,
+    use_batch_cache: bool = True,
+) -> WorktreeStartupState:
     """Read one worktree's startup sidecar in O(1), degrading to defaults when absent/invalid."""
-    names = _dir_startup_names(tracking_dir)
-    if names is not None and f"{worktree_id.strip()}.startup".casefold() not in names:
-        return WorktreeStartupState()
+    if use_batch_cache:
+        names = _dir_startup_names(tracking_dir)
+        if names is not None and f"{worktree_id.strip()}.startup".casefold() not in names:
+            return WorktreeStartupState()
     try:
         path = startup_path(tracking_dir, worktree_id)
     except ValueError:
@@ -344,7 +362,7 @@ def update_startup_state(
                     f"Worktree {worktree_id} is terminal and managed; cannot change startup policy."
                 )
 
-        existing = load_startup_state(tracking_dir, worktree_id)
+        existing = load_startup_state(tracking_dir, worktree_id, use_batch_cache=False)
         next_policy = validated_policy if validated_policy is not None else existing.startup_policy
 
         if recovery_candidate is True:
@@ -403,9 +421,10 @@ def update_startup_state(
             updated_at=now,
         )
         _write_sidecar_atomic(tracking_dir, sidecar, merged)
+        _update_dir_startup_cache(tracking_dir, worktree_id, present=not merged.is_default)
 
     if notify_path:
-        resident_push.notify(notify_path)
+        worktree_notifications.notify_worktree_changed(notify_path)
     return merged
 
 

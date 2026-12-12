@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -15,13 +14,14 @@ from agent_worktrees import (
     __main__ as core,
     config as cfg,
     output,
-    resident_push,
+    peer_launch_adapter,
     startup_policy,
     startup_reconcile,
     startup_reconcile_cli,
     status_cli,
     tracking,
     worktree_identity,
+    worktree_notifications,
     worktrees_current_rows,
     worktrees_projection,
 )
@@ -99,7 +99,12 @@ def test_startup_sidecar_crud_confinement_and_projection(tmp_path: Path, monkeyp
     assert "recovery_candidate" not in core._worktree_to_dict(rec)
 
     pushed: list[str] = []
-    monkeypatch.setattr(resident_push, "notify", lambda path: pushed.append(str(path)))
+
+    def _record_notify(path: str | None) -> bool:
+        pushed.append(str(path))
+        return True
+
+    monkeypatch.setattr(worktree_notifications, "notify_worktree_changed", _record_notify)
 
     updated = startup_policy.update_startup_state(
         tmp_path, "wt-start-1", startup_policy="auto-embody"
@@ -536,24 +541,163 @@ def test_default_launchers_and_max_launches_cap(
         return _FakeCompleted()
 
     monkeypatch.setattr(subprocess, "run", _fake_run)
-    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(peer_launch_adapter, "explicit_context", lambda: False)
+    monkeypatch.setattr(startup_reconcile, "_resolve_legacy_peer_launcher", lambda peer: [f"/opt/{peer}/bin/{peer}"])
 
     ok_cli, detail_cli = startup_reconcile._default_cli_launcher(rec_cli, None)
     assert ok_cli is True and detail_cli == "embody-detached"
-    assert seen_calls[0][0][-5:] == ["--project", "example-repo", "embody", "--worktree-id", "wt-cap-1"] or (
-        "embody" in seen_calls[0][0] and "--worktree-id" in seen_calls[0][0] and "wt-cap-1" in seen_calls[0][0]
-    )
+    assert "embody" in seen_calls[0][0] and "--worktree-id" in seen_calls[0][0] and "wt-cap-1" in seen_calls[0][0]
 
+    # Legacy non-cell ACP launch uses installed payload launcher and exact strict resume without --project.
     ok_acp, detail_acp = startup_reconcile._default_acp_launcher(rec_acp, None)
     assert ok_acp is True and detail_acp == "acp-resumed-strict"
     assert seen_calls[1][0] == [
-        "/usr/bin/agent-bridge",
+        "/opt/agent-bridge/bin/agent-bridge",
         "--json",
-        "--project",
-        "example-repo",
         "resume",
         "--worktree-id",
         "wt-cap-2",
         "--strict",
     ]
+    assert "--project" not in seen_calls[1][0]
+
+    # Same-cell ACP launch routes explicitly through peer_launch_adapter (never PATH).
+    peer_calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def _fake_peer_run(peer: str, *args: str, timeout: float, cwd: str | None = None) -> subprocess.CompletedProcess[str]:
+        del timeout, cwd
+        peer_calls.append((peer, args))
+        return subprocess.CompletedProcess(args=[peer, *args], returncode=0, stdout='{"ok": true}', stderr="")
+
+    monkeypatch.setattr(peer_launch_adapter, "explicit_context", lambda: True)
+    monkeypatch.setattr(peer_launch_adapter, "run", _fake_peer_run)
+    ok_cell, detail_cell = startup_reconcile._default_acp_launcher(rec_acp, None)
+    assert ok_cell is True and detail_cell == "acp-resumed-strict"
+    assert peer_calls == [
+        ("agent-bridge", ("--json", "resume", "--worktree-id", "wt-cap-2", "--strict"))
+    ]
+
+
+def test_locked_update_bypasses_stale_batch_cache(tmp_path: Path) -> None:
+    _make_record(tmp_path, "wt-batch-race")
+    with startup_policy.startup_batch_scope():
+        # Prime the batch cache while no sidecar exists yet.
+        assert startup_policy.load_startup_state(tmp_path, "wt-batch-race").is_default
+        # Simulate another process creating the sidecar on disk after the batch scan.
+        sidecar = startup_policy.startup_path(tmp_path, "wt-batch-race")
+        sidecar.write_text("startup_policy: auto-embody\n", encoding="utf-8")
+        # Flagging recovery inside the same batch scope must preserve startup_policy.
+        merged = startup_policy.flag_recovery_candidate(
+            tmp_path, "wt-batch-race", reason="host-epoch-changed", epoch="e-race"
+        )
+        assert merged.startup_policy == "auto-embody"
+        assert merged.recovery_candidate is True
+        # Subsequent batch reads in the same scope also see the newly persisted sidecar.
+        assert startup_policy.load_startup_state(tmp_path, "wt-batch-race").startup_policy == "auto-embody"
+
+
+def test_reconcile_revalidates_eligibility_after_stagger(tmp_path: Path) -> None:
+    rec1 = _make_record(tmp_path, "wt-stag-1", interface="cli", head_session_id="66666666-6666-4666-8666-666666666601")
+    _make_record(tmp_path, "wt-stag-2", interface="cli", head_session_id="66666666-6666-4666-8666-666666666602")
+    startup_policy.update_startup_state(tmp_path, "wt-stag-1", startup_policy="auto-embody")
+    startup_policy.update_startup_state(tmp_path, "wt-stag-2", startup_policy="auto-embody")
+
+    launched: list[str] = []
+
+    def _revoke_second(_delay: float) -> None:
+        # Operator switches wt-stag-2 back to manual during stagger delay.
+        startup_policy.update_startup_state(tmp_path, "wt-stag-2", startup_policy="manual")
+
+    def _launch(rec: tracking.WorktreeRecord, _sid: str | None) -> tuple[bool, str]:
+        launched.append(rec.worktree_id)
+        return True, "detached"
+
+    report = startup_reconcile.reconcile_startup_policies(
+        tmp_path,
+        current_epoch="e-stag",
+        local_machine=rec1.execution_machine,
+        local_platform=rec1.platform,
+        dry_run=False,
+        stagger_seconds=1.0,
+        liveness_probe=lambda _sid: "dead",
+        mux_probe=lambda: set(),
+        auth_readiness_check=lambda: (True, ""),
+        cli_launcher=_launch,
+        sleep_fn=_revoke_second,
+    )
+    assert launched == ["wt-stag-1"]
+    assert any(s.worktree_id == "wt-stag-2" and s.reason == "policy-changed-manual" for s in report.skipped)
+
+
+def test_default_auth_readiness_checks_copilot_and_vault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "home"
+    (fake_home / ".copilot").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+    for var in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(peer_launch_adapter, "explicit_context", lambda: False)
+    monkeypatch.setattr(startup_reconcile, "_resolve_legacy_peer_launcher", lambda _peer: None)
+
+    # Empty ~/.copilot directory without auth evidence must fail closed.
+    ready, reason = startup_reconcile._default_auth_readiness_check()
+    assert ready is False and reason == "copilot-auth-unavailable"
+
+    # Populate logged_in_users in config.json -> Copilot auth passes; absent vault passes.
+    (fake_home / ".copilot" / "config.json").write_text(
+        '{"logged_in_users": [{"login": "example-user"}]}', encoding="utf-8"
+    )
+    ready, reason = startup_reconcile._default_auth_readiness_check()
+    assert ready is True and reason == ""
+
+    # Installed vault reporting locked must fail closed into pending_auth.
+    monkeypatch.setattr(peer_launch_adapter, "explicit_context", lambda: True)
+    monkeypatch.setattr(
+        peer_launch_adapter,
+        "run",
+        lambda peer, *args, timeout, cwd=None: subprocess.CompletedProcess(
+            args=[peer, *args], returncode=0, stdout='{"locked": true}', stderr=""
+        ),
+    )
+    ready, reason = startup_reconcile._default_auth_readiness_check()
+    assert ready is False and reason == "vault-locked"
+
+
+def test_startup_reconcile_cli_derives_epoch_and_enforces_idempotency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rec = _make_record(tmp_path, "wt-ep-1", head_session_id="77777777-7777-4777-8777-777777777701")
+    startup_policy.update_startup_state(tmp_path, "wt-ep-1", startup_policy="auto-embody")
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
+    monkeypatch.setattr(cfg, "detect_machine", lambda: rec.execution_machine)
+    monkeypatch.setattr(cfg, "detect_platform", lambda: rec.platform)
+    monkeypatch.setattr(startup_reconcile, "session_liveness", lambda _sid: "dead")
+    monkeypatch.setattr(startup_reconcile, "_default_mux_probe", lambda: set())
+    monkeypatch.setattr(startup_reconcile, "_default_auth_readiness_check", lambda: (True, ""))
+    launches: list[str] = []
+
+    def _fake_cli_launch(record: tracking.WorktreeRecord, _sid: str | None) -> tuple[bool, str]:
+        launches.append(record.worktree_id)
+        return True, "detached"
+
+    monkeypatch.setattr(startup_reconcile, "_default_cli_launcher", _fake_cli_launch)
+    emitted: list[dict[str, Any]] = []
+    monkeypatch.setattr(output, "_json_output", emitted.append)
+
+    # When local boot epoch cannot be derived, --apply fails closed unless --force or --epoch is given.
+    monkeypatch.setattr(startup_reconcile, "resolve_local_boot_epoch", lambda: "")
+    assert startup_reconcile_cli.run_startup_reconcile(["--apply", "--json"]) == 1
+    assert launches == []
+
+    # When local boot epoch is derived, first --apply launches once and second --apply is idempotent.
+    monkeypatch.setattr(startup_reconcile, "resolve_local_boot_epoch", lambda: "linux:env1:boot42")
+    emitted.clear()
+    assert startup_reconcile_cli.run_startup_reconcile(["--apply", "--stagger", "0", "--json"]) == 0
+    assert launches == ["wt-ep-1"]
+    assert emitted[-1]["epoch"] == "linux:env1:boot42"
+
+    assert startup_reconcile_cli.run_startup_reconcile(["--apply", "--stagger", "0", "--json"]) == 0
+    assert launches == ["wt-ep-1"]  # not launched a second time in the same boot epoch
+
 

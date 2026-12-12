@@ -83,14 +83,26 @@ def run_startup_reconcile(argv: list[str]) -> int:
         return 2
 
     dry_run = not args.apply
+    resolved_epoch = str(args.epoch or "").strip() or startup_reconcile.resolve_local_boot_epoch()
+    if args.apply and not args.detect_only and not resolved_epoch and not args.force:
+        msg = (
+            "Could not determine local boot epoch for per-boot idempotency; "
+            "pass --epoch or --force to apply startup reconciliation."
+        )
+        if args.json:
+            output._json_output({"ok": False, "dry_run": False, "epoch": "", "error": msg})
+        else:
+            output.err(msg)
+        return 1
+
     tracking_dir = cfg.tracking_dir()
-    payload: dict[str, Any] = {"ok": True, "dry_run": dry_run, "epoch": args.epoch}
+    payload: dict[str, Any] = {"ok": True, "dry_run": dry_run, "epoch": resolved_epoch}
 
     crash_report = None
     if args.detect_crash or args.detect_only:
         crash_report = startup_reconcile.detect_recovery_candidates(
             tracking_dir,
-            current_epoch=args.epoch,
+            current_epoch=resolved_epoch,
             dry_run=dry_run,
         )
         payload["crash_detection"] = crash_report.to_dict()
@@ -99,7 +111,7 @@ def run_startup_reconcile(argv: list[str]) -> int:
     if not args.detect_only:
         reconcile_report = startup_reconcile.reconcile_startup_policies(
             tracking_dir,
-            current_epoch=args.epoch,
+            current_epoch=resolved_epoch,
             dry_run=dry_run,
             force=args.force,
             stagger_seconds=args.stagger,

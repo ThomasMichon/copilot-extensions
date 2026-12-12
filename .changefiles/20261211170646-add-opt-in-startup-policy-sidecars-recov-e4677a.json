@@ -1,0 +1,9 @@
+{
+  "comment": "Add opt-in startup_policy sidecars, recovery_candidate crash detection, and local login auto-embody reconciliation.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "minor"
+    }
+  ]
+}
