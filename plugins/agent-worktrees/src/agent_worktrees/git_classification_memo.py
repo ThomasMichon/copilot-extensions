@@ -42,8 +42,9 @@ import stat
 import subprocess
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from .git_repository_environment import _REPOSITORY_CONTEXT_ENV
@@ -90,6 +91,10 @@ _GitDirStamp = tuple[int, int, int, int, int]
 _git_dirs_cache: collections.OrderedDict[
     str, tuple[bool, _GitDirStamp, _GitDirStamp | None, Path, Path]
 ] = collections.OrderedDict()
+_packed_refs_cache: collections.OrderedDict[
+    str, tuple[_GitDirStamp, Mapping[str, str], bool]
+] = collections.OrderedDict()
+_EMPTY_PACKED_REFS: Mapping[str, str] = MappingProxyType({})
 _GIT_DIR_SETTLE_NS = 1_000_000_000
 
 
@@ -176,8 +181,11 @@ def key(path: Path, branch: str, upstream: str, dirty: bool) -> Key | None:
     settings = _settings(git_dir, common)
     if settings is None:
         return None
-    packed = _packed_refs(common)
-    if packed is None or any(name.startswith("refs/replace/") for name in packed):
+    packed_entry = _packed_refs_entry(common)
+    if packed_entry is None:
+        return None
+    packed, has_replace = packed_entry
+    if has_replace:
         return None
     branch_ref = _resolve(branch, git_dir, common, packed)
     upstream_ref = _resolve(upstream, git_dir, common, packed)
@@ -528,6 +536,7 @@ def clear() -> None:
         _fetch_backoff.clear()
         _recent_fetches.clear()
         _git_dirs_cache.clear()
+        _packed_refs_cache.clear()
     _cached_packed_refs.cache_clear()
 
 
@@ -666,35 +675,234 @@ def _git_dirs(path: Path) -> tuple[Path, Path] | None:
     return git_dir, common
 
 
-def _packed_refs(common: Path) -> dict[str, str] | None:
+def _packed_refs_entry(common: Path) -> tuple[Mapping[str, str], bool] | None:
+    packed_path = common / "packed-refs"
+    cache_key = os.path.normcase(str(packed_path))
+    use_stat_cache = os.name != "nt"
+    if use_stat_cache:
+        pre_now_ns = time.time_ns()
+        st_info = _stat_stamp(packed_path)
+        if st_info is None:
+            with _lock:
+                _packed_refs_cache.pop(cache_key, None)
+            if not packed_path.exists():
+                return _EMPTY_PACKED_REFS, False
+            return None
+        st, stamp = st_info
+        if (
+            stat.S_ISREG(st.st_mode)
+            and pre_now_ns - max(st.st_mtime_ns, st.st_ctime_ns) >= _GIT_DIR_SETTLE_NS
+        ):
+            with _lock:
+                cached = _packed_refs_cache.get(cache_key)
+                if cached is not None and cached[0] == stamp:
+                    _packed_refs_cache.move_to_end(cache_key)
+                    return cached[1], cached[2]
+    read_now_ns = time.time_ns()
     try:
-        text = (common / "packed-refs").read_text(encoding="utf-8")
+        with open(packed_path, "rb") as handle:
+            fst = os.fstat(handle.fileno())
+            raw = handle.read()
+        text = raw.decode("utf-8")
     except FileNotFoundError:
-        return {}
+        with _lock:
+            _packed_refs_cache.pop(cache_key, None)
+        return _EMPTY_PACKED_REFS, False
     except (OSError, UnicodeDecodeError):
         return None
     if len(text) > _PACKED_REFS_MAX_CHARS:
-        return _parse_packed_refs(text)
-    return _cached_packed_refs(text).copy()
+        refs_map, has_replace = _parse_packed_refs_entry(text)
+        return refs_map, has_replace
+    refs_map, has_replace = _cached_packed_refs(text)
+    if (
+        use_stat_cache
+        and stat.S_ISREG(fst.st_mode)
+        and read_now_ns - max(fst.st_mtime_ns, fst.st_ctime_ns) >= _GIT_DIR_SETTLE_NS
+    ):
+        fstamp: _GitDirStamp = (
+            fst.st_ino, fst.st_dev, fst.st_size, fst.st_mtime_ns, fst.st_ctime_ns,
+        )
+        with _lock:
+            _packed_refs_cache[cache_key] = (fstamp, refs_map, has_replace)
+            _packed_refs_cache.move_to_end(cache_key)
+            while len(_packed_refs_cache) > MAX_ENTRIES:
+                _packed_refs_cache.popitem(last=False)
+    elif use_stat_cache:
+        with _lock:
+            _packed_refs_cache.pop(cache_key, None)
+    return refs_map, has_replace
+
+
+def _packed_refs(common: Path) -> Mapping[str, str] | None:
+    entry = _packed_refs_entry(common)
+    return None if entry is None else entry[0]
 
 
 @functools.lru_cache(maxsize=2)
-def _cached_packed_refs(text: str) -> dict[str, str]:
-    # Cache only the pure parse; every caller still reads and owns its result.
-    return _parse_packed_refs(text)
+def _cached_packed_refs(text: str) -> tuple[Mapping[str, str], bool]:
+    # Cache only the pure parse; MappingProxyType keeps callers read-only without copying.
+    return _parse_packed_refs_entry(text)
 
 
-def _parse_packed_refs(text: str) -> dict[str, str]:
+def _parse_packed_refs_entry(text: str) -> tuple[Mapping[str, str], bool]:
     refs: dict[str, str] = {}
+    has_replace = False
     for line in text.split("\n"):
         oid, _, name = line.partition(" ")
         if _is_object_id(oid) and name:
             refs[name] = oid
-    return refs
+            if not has_replace and name.startswith("refs/replace/"):
+                has_replace = True
+    return MappingProxyType(refs), has_replace
+
+
+def _parse_packed_refs(text: str) -> dict[str, str]:
+    refs, _ = _parse_packed_refs_entry(text)
+    return dict(refs)
+
+
+def _loose_ref_is_oid(common: Path, refname: str) -> bool | None:
+    """True when loose ``refname`` is an OID, False if absent, None on symref/error."""
+    loose = common / refname
+    try:
+        if loose.is_dir():
+            return None
+        value = loose.read_text(encoding="utf-8").strip(_WS)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, UnicodeDecodeError):
+        return None
+    return True if _is_object_id(value) else None
+
+
+def read_current_branch(path: Path) -> tuple[bool, str | None]:
+    """Read the checked-out branch from ``.git/HEAD`` without spawning ``git``.
+
+    Returns ``(True, branch)`` for a born branch or ``(True, None)`` for a
+    detached OID HEAD. Returns ``(False, None)`` whenever environment overrides,
+    reftable storage, unborn/symbolic chains, or I/O errors require falling back
+    to ``git rev-parse --abbrev-ref HEAD``.
+    """
+    if _inherited_config() is None:
+        return False, None
+    dirs = _git_dirs(path)
+    if dirs is None:
+        return False, None
+    git_dir, common = dirs
+    if (common / "reftable").exists():
+        return False, None
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip(_WS)
+    except (OSError, UnicodeDecodeError):
+        return False, None
+    if head.startswith("ref:"):
+        target = head[len("ref:"):].strip(_WS)
+        if not target.startswith("refs/heads/") or any(tok in target for tok in _UNSAFE):
+            return False, None
+        branch = target[len("refs/heads/"):]
+        if not branch:
+            return False, None
+        loose_ok = _loose_ref_is_oid(common, target)
+        if loose_ok is True:
+            return True, branch
+        if loose_ok is None:
+            return False, None
+        entry = _packed_refs_entry(common)
+        if entry is not None and target in entry[0]:
+            return True, branch
+        return False, None
+    if _is_object_id(head):
+        return True, None
+    return False, None
+
+
+def resolve_remote_default_branch_local(
+    path: Path,
+    remote: str,
+    *,
+    config_default: str | None = None,
+    check_candidates: bool = True,
+) -> tuple[bool, str | None]:
+    """Resolve a remote's default branch from local Git refs without spawning ``git``.
+
+    Returns ``(True, branch)`` only on a positive local match in exact parity
+    with ``_resolve_remote_default_branch`` (1. ``config_default``, 2.
+    ``refs/remotes/<remote>/HEAD``, 4. ``main``/``master`` when
+    ``check_candidates`` is True). Any ambiguity, reftable, env override, or
+    miss returns ``(False, None)`` so the caller falls back to ``git``.
+    """
+    if (
+        not remote or remote.startswith("-")
+        or any(tok in remote for tok in _UNSAFE) or "/" in remote or "\\" in remote
+        or _inherited_config() is None
+    ):
+        return False, None
+    dirs = _git_dirs(path)
+    if dirs is None:
+        return False, None
+    _git_dir, common = dirs
+    if (common / "reftable").exists():
+        return False, None
+    packed_loaded = False
+    packed_map: Mapping[str, str] | None = None
+
+    def _has_remote_ref(branch: str) -> bool | None:
+        nonlocal packed_loaded, packed_map
+        if (
+            not branch or branch.startswith("-")
+            or any(tok in branch for tok in _UNSAFE) or "\\" in branch
+        ):
+            return None
+        refname = f"refs/remotes/{remote}/{branch}"
+        loose_ok = _loose_ref_is_oid(common, refname)
+        if loose_ok is True:
+            return True
+        if loose_ok is None:
+            return None
+        if not packed_loaded:
+            entry = _packed_refs_entry(common)
+            packed_map = None if entry is None else entry[0]
+            packed_loaded = True
+        if packed_map is None:
+            return None
+        return refname in packed_map
+
+    if config_default:
+        hit = _has_remote_ref(config_default)
+        if hit is True:
+            return True, config_default
+        if hit is None:
+            return False, None
+
+    head_path = common / "refs" / "remotes" / remote / "HEAD"
+    try:
+        head_text = head_path.read_text(encoding="utf-8").strip(_WS)
+    except (FileNotFoundError, NotADirectoryError):
+        head_text = None
+    except (OSError, UnicodeDecodeError):
+        return False, None
+    if head_text is not None:
+        if not head_text.startswith("ref:"):
+            return False, None
+        target = head_text[len("ref:"):].strip(_WS)
+        if target.startswith("refs/") and not any(tok in target for tok in _UNSAFE):
+            resolved = target.rsplit("/", 1)[-1]
+            if resolved:
+                return True, resolved
+        return False, None
+
+    if check_candidates:
+        for cand in ("main", "master"):
+            hit = _has_remote_ref(cand)
+            if hit is True:
+                return True, cand
+            if hit is None:
+                return False, None
+    return False, None
 
 
 def _resolve(
-    name: str, git_dir: Path, common: Path, packed: dict[str, str],
+    name: str, git_dir: Path, common: Path, packed: Mapping[str, str],
 ) -> tuple[str, str] | None:
     """``(refname, oid)`` for an unambiguous direct ref, else ``None``."""
     if not name or name.startswith("-") or _is_object_id(name) or any(
