@@ -40,6 +40,8 @@ def print_help() -> None:
     print("  worktrees [<project>]  live worktrees via the agent-worktrees engine (--json)")
     print("  launch-attempts [ID] [--json] [--include-input] [--sweep-project NAME --source-machine ID]")
     print("                         read local intent/receipts or explicit configured SSH metadata; never retry")
+    print("  terminal <snapshot|attach-argv|jump|reconcile|emit-lua|parked-prompt> [--project P] [--json]")
+    print("                         WezTerm/terminal bridge over local status-monitor warm feeds")
     print("  terminal-fragment <project> [--machine K] [--explain|--doctor|--migrate-selections]")
     print("                         preview the Windows Terminal fragment a project would emit")
     print("  profiles <project> get|apply [--machine K] [--set '<json>'] [--json]")
