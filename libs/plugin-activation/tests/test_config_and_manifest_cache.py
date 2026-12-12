@@ -293,3 +293,24 @@ def test_load_json_object_caches_settled_files_and_invalidates_on_change(
     auth4, data4, findings4, st4 = _config_io._load_json_object_with_stat(path)
     assert auth4 is ScanAuthority.ABSENT and data4 == {} and findings4 == [] and st4 is None
 
+
+def test_load_json_object_bypasses_deeply_nested_json_without_recursion_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "deep-settings.json"
+    deep_arrays = ("[" * 600) + ("]" * 600)
+    path.write_text(
+        f'{{"enabledPlugins": {{"demo@mp": true}}, "extra": {deep_arrays}}}\n',
+        encoding="utf-8",
+    )
+    future_ns = time.time_ns() + 10_000_000_000
+    monkeypatch.setattr(time, "time_ns", lambda: future_ns)
+
+    auth1, data1, findings1, _st1 = _config_io._load_json_object_with_stat(path)
+    auth2, data2, findings2, _st2 = _config_io._load_json_object_with_stat(path)
+    assert auth1 is ScanAuthority.COMPLETE and findings1 == []
+    assert auth2 is ScanAuthority.COMPLETE and findings2 == []
+    assert data1["enabledPlugins"]["demo@mp"] is True
+    assert data2["enabledPlugins"]["demo@mp"] is True
+
+

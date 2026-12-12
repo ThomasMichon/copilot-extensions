@@ -60,6 +60,13 @@ def clear_caches() -> None:
         _manifest_name_cache.clear()
 
 
+def _safe_deepcopy_dict(data: dict[str, Any]) -> dict[str, Any] | None:
+    try:
+        return copy.deepcopy(data)
+    except RecursionError:
+        return None
+
+
 @dataclass(frozen=True)
 class MarketplacePlugin:
     """One entry in a marketplace's ``plugins`` array."""
@@ -101,11 +108,18 @@ def _load_json(path: Path) -> dict[str, Any] | None:
             return None
         stat_key = _stat_key(st)
         if _is_settled(st, now_ns):
+            cached_val: dict[str, Any] | None = None
             with _cache_lock:
                 cached = _json_cache.get(cache_key)
                 if cached is not None and cached[0] == stat_key:
                     _json_cache.move_to_end(cache_key)
-                    return copy.deepcopy(cached[1])
+                    cached_val = cached[1]
+            if cached_val is not None:
+                copied = _safe_deepcopy_dict(cached_val)
+                if copied is not None:
+                    return copied
+                with _cache_lock:
+                    _json_cache.pop(cache_key, None)
     try:
         if not use_cache and not path.is_file():
             return None
@@ -129,11 +143,15 @@ def _load_json(path: Path) -> dict[str, Any] | None:
         and _stat_key(st_read) == stat_key
         and _is_settled(st_read, now_ns)
     ):
+        stored = _safe_deepcopy_dict(data)
         with _cache_lock:
-            _json_cache[cache_key] = (stat_key, copy.deepcopy(data))
-            _json_cache.move_to_end(cache_key)
-            while len(_json_cache) > _CACHE_MAX:
-                _json_cache.popitem(last=False)
+            if stored is not None:
+                _json_cache[cache_key] = (stat_key, stored)
+                _json_cache.move_to_end(cache_key)
+                while len(_json_cache) > _CACHE_MAX:
+                    _json_cache.popitem(last=False)
+            else:
+                _json_cache.pop(cache_key, None)
     elif use_cache:
         with _cache_lock:
             _json_cache.pop(cache_key, None)

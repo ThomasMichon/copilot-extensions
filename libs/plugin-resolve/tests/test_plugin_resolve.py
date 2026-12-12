@@ -547,3 +547,27 @@ def test_marketplace_and_plugin_manifest_stat_caches_hit_invalidate_and_reject_s
     assert mp_mod.load_marketplace(mp_root) is not None
     assert loads == before + 2
 
+
+def test_marketplace_cache_bypasses_deeply_nested_json_without_recursion_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as _time
+    from plugin_resolve import marketplace as mp_mod
+
+    mp_mod.clear_caches()
+    mp_root = tmp_path / "deep-mp"
+    (mp_root / ".github" / "plugin").mkdir(parents=True)
+    deep_arrays = ("[" * 600) + ("]" * 600)
+    (mp_root / ".github" / "plugin" / "marketplace.json").write_text(
+        f'{{"name": "deep-mp", "plugins": [], "extra": {deep_arrays}}}\n',
+        encoding="utf-8",
+    )
+    future_ns = _time.time_ns() + 10_000_000_000
+    monkeypatch.setattr(_time, "time_ns", lambda: future_ns)
+
+    mp1 = mp_mod.load_marketplace(mp_root)
+    mp2 = mp_mod.load_marketplace(mp_root)
+    assert mp1 is not None and mp1.name == "deep-mp"
+    assert mp2 is not None and mp2.name == "deep-mp"
+
+
