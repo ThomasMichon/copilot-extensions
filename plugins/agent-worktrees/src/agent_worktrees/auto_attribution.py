@@ -299,7 +299,7 @@ def _find_target_pr_and_owner(
             if rec.branch == clean_head and branch_only_match is None:
                 branch_only_match = rec
         if terminal_match is not None:
-            return terminal_match
+            return terminal_match[0], None
         if branch_only_match is not None:
             return branch_only_match, None
     return None, None

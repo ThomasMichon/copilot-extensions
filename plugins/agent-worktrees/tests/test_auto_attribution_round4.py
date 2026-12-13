@@ -967,5 +967,55 @@ def test_false_boolean_flags_do_not_bypass_sanitization_and_reused_foreign_opt_o
     )
     assert "private-custom-alias" not in stamped_cross
 
+    # Creating a new PR from a reused branch whose only prior PR is `closed` must NOT
+    # inherit the closed PR's frozen attribution policy over current `source_attribution: false`!
+    for y in tmp_path.rglob("bright-sprocket-3c4d.yaml"):
+        rec = tracking.load_record(y)
+        rec.codename = "bright-sprocket-3c4d"
+        rec.codename_source = "built-in"
+        rec.prs = [
+            tracking.PRRecord(
+                number=12,
+                repo="example/target-repo",
+                branch="pr/closed-reused",
+                state="closed",
+                closed_at="2026-12-12T00:00:00Z",
+                provider="github",
+                attribution_mode="codename",
+                attribution_explicit=True,
+            )
+        ]
+        tracking.save_record(rec, y)
+    opted_out_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="target-repo",
+        repos={
+            "target-repo": cfg.RepoConfig(
+                anchor=str(tmp_path / "target-anchor"),
+                worktree_root=str(source_dir.parent),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="github",
+                    repository="example/target-repo",
+                    source_attribution=False,
+                    source_attribution_configured=True,
+                ),
+            )
+        },
+    )
+    monkeypatch.setattr(cfg, "load_project_config", lambda _name: opted_out_cfg)
+    new_pr_stamped = auto_attribution.stamp_body(
+        "New PR on reused branch",
+        "example/target-repo",
+        head_branch="pr/closed-reused",
+        cwd=source_dir,
+        config=opted_out_cfg,
+    )
+    assert new_pr_stamped == "New PR on reused branch"
+    assert "agent-worktrees:source" not in new_pr_stamped
+
+
 
 
