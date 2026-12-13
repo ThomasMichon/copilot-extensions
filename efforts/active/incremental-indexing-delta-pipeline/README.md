@@ -129,10 +129,12 @@ After the reviewed proposal, the operator admitted execution:
   with bounded batch lookups and resumable coverage/backfill.
 - [x] Delay expensive model readiness until a nonempty embedding plan exists.
   Keep search availability independent of indexing-engine lifecycle.
-- [ ] Preserve store-before-checkpoint ordering, partial-write recovery,
-  source isolation and compatibility with #4222/#4220. The bounded native
-  canonical-alias revert qualification is tracked in #14684; broader ownership
-  acceptance remains with the existing receiving effort.
+- [x] Preserve store-before-checkpoint ordering, partial-write recovery,
+  source isolation and compatibility with #4222/#4220 (#4222 and #14684 closed;
+  verified on `03d7ffa781` in
+  [2026-12-12 correctness reconciliation](journal/2026/12.12%20correctness-and-freshness-reconciliation.md);
+  remaining #4220 operational cutover ownership remains transferred to #5768
+  section I4220).
 
 ### Phase 3 - Delta-bounded discovery and reconciliation
 
@@ -309,8 +311,12 @@ separately budgeted reconciliation; this proposal authorizes no live operation.
 - [x] Scope cluster invalidation by affected model/bucket where safe. Keep
   inherently global repair/compaction explicit and amortized rather than
   claiming every maintenance algorithm can be strictly local.
-- [ ] Coordinate store-reader freshness with #8733 and missing-vector repair
-  with #5302; do not invent parallel authorities.
+- [x] Coordinate store-reader freshness with #8733 and missing-vector repair
+  with #5302; do not invent parallel authorities (#8733 closed and verified on
+  `03d7ffa781`; resumable `embedding_backfill` verified with no parallel
+  authority; remaining #5302 historical-store data repair stays owned by #5768
+  section I5302 — see
+  [2026-12-12 correctness reconciliation](journal/2026/12.12%20correctness-and-freshness-reconciliation.md)).
 - [x] Connect explicitly budgeted point/file-index preparation and bounded
   upkeep/consolidation to ordinary ingestion. Equal API counts and a prepared
   fixture do not qualify an unprepared store or an ever-growing unindexed tail.
@@ -362,8 +368,11 @@ separately budgeted reconciliation; this proposal authorizes no live operation.
   ([2026-12-12 LanceDB 0.42.1 native matrix verification](journal/2026/12.12%20native-matrix-lancedb-042.md):
   all eight opt-in native 100 / 10,000 / 100,000 matrix files passed with
   `measure_round()` hooking both `to_arrow()` and `to_batches()`).
-- [ ] Preserve metadata freshness, tombstones/renames, model backfill, complete
-  checkpoint advancement, interrupted-run recovery and source/account isolation.
+- [x] Preserve metadata freshness, tombstones/renames, model backfill, complete
+  checkpoint advancement, interrupted-run recovery and source/account isolation
+  (verified on `03d7ffa781` across all eight 100 / 10,000 / 100,000 native
+  matrices and 340 supervised contract/recovery/ownership/snapshot cases in
+  [2026-12-12 correctness reconciliation](journal/2026/12.12%20correctness-and-freshness-reconciliation.md)).
 - [x] Demonstrate duplicate and active-round event bursts are losslessly
   coalesced with bounded unique-item fetches.
 - [x] Prove no-op rounds produce zero embedding requests, content/vector writes
@@ -395,6 +404,15 @@ Implementation should use dependency-ordered, reviewable PRs, with explicit
 source-owner coordination rather than one large rewrite.
 
 ## Journal
+
+### 2026-12-12 - Correctness, freshness, and recovery reconciliation
+
+[Correctness and freshness reconciliation](journal/2026/12.12%20correctness-and-freshness-reconciliation.md)
+records 340 passing supervised contract, reader-freshness, native source-writer
+exclusion, resumable backfill, and budgeted snapshot controls on `03d7ffa781`,
+closing the Phase 2 checkpoint/isolation item, Phase 4 #8733/#5302 coordination
+item (preserving #5768 I4220/I5302 transfer ownership), and the Validation Plan
+correctness/isolation item. Four parent items remain open.
 
 ### 2026-12-12 - Native 100 / 10,000 / 100,000 scale matrix on LanceDB 0.42.1
 
