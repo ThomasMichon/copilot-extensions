@@ -24,6 +24,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Invoke the local terminal backend directly instead of routing through status-monitor",
     )
     parser.add_argument(
+        "--driver",
+        default=None,
+        choices=("auto", *terminal_control.DRIVER_NAMES),
+        help="Terminal driver for --direct mode (default: AGENT_WORKTREES_TERMINAL_DRIVER or auto)",
+    )
+    parser.add_argument(
         "--timeout",
         type=float,
         default=terminal_control.DEFAULT_COMMAND_TIMEOUT_S,
@@ -125,8 +131,17 @@ def _build_payload(args: argparse.Namespace) -> dict[str, Any]:
     return payload
 
 
-def _dispatch_direct(payload: dict[str, Any], *, timeout: float) -> dict[str, Any]:
-    backend = terminal_control.WezTermCliBackend(timeout_s=timeout, strip_pane_hint=False)
+def _dispatch_direct(
+    payload: dict[str, Any],
+    *,
+    timeout: float,
+    driver: str | None = None,
+) -> dict[str, Any]:
+    backend = terminal_control.resolve_terminal_backend(
+        driver=driver,
+        timeout_s=timeout,
+        strip_pane_hint=False,
+    )
     runtime = terminal_control.TerminalControlRuntime(backend=backend)
     runtime.activate()
     wire: dict[str, Any] = {"contract_version": terminal_control.CONTRACT_VERSION, **payload}
@@ -147,7 +162,9 @@ def _print_human(subcommand: str, result: dict[str, Any]) -> None:
         status = "available" if result.get("available") else "unavailable"
         exe = result.get("executable") or "-"
         ops = ", ".join(result.get("ops") or [])
-        print(f"backend={result.get('backend')} status={status} executable={exe} ops=[{ops}]")
+        drivers = ", ".join(result.get("available_drivers") or [])
+        suffix = f" drivers=[{drivers}]" if drivers else ""
+        print(f"backend={result.get('backend')} status={status} executable={exe} ops=[{ops}]{suffix}")
         return
     if subcommand == "list":
         panes = result.get("panes") or []
@@ -195,7 +212,7 @@ def run_terminal_control(argv: list[str]) -> int:
             else:
                 _print_human(str(args.subcommand), err)
             return 2
-        result = _dispatch_direct(payload, timeout=args.timeout)
+        result = _dispatch_direct(payload, timeout=args.timeout, driver=args.driver)
     else:
         result = terminal_control.call_terminal_control(payload, timeout=args.timeout)
 
