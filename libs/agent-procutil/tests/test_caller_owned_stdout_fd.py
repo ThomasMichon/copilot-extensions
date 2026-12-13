@@ -120,8 +120,13 @@ def test_run_caller_owned_stdout_fd_retires_descendant_on_caller_death(
             time.sleep(0.05)
         recorded = json.loads(id_file.read_text(encoding="utf-8"))
         child_pid = int(recorded["pid"])
-        child_fd = open_pidfd(child_pid)
-        assert _linux_birth(child_pid) == recorded["birth"]
+        candidate_fd = open_pidfd(child_pid)
+        try:
+            assert _linux_birth(child_pid) == recorded["birth"]
+        except BaseException:
+            os.close(candidate_fd)
+            raise
+        child_fd = candidate_fd
 
         caller.send_signal(sigkill)
         caller.wait(timeout=5.0)
