@@ -72,6 +72,7 @@ def test_detect_version_drift_grace_exemptions_and_home_scoping(tmp_path: Path) 
     user_home = tmp_path / "copilot"  # Account name contains 'copilot' -- must NOT exempt stale daemons!
     other_home = tmp_path / "other-user"
     for root, ver, age in (
+        (".worktree-manager", "0.14.2-dev1", 3600.0),
         (".agent-bridge", "0.20.4-dev1", 3600.0),
         (".agent-dispatch", "0.25.19-dev1", 120.0),
         (".agent-worktrees", "1.42.2-dev1", 3600.0),
@@ -90,6 +91,7 @@ def test_detect_version_drift_grace_exemptions_and_home_scoping(tmp_path: Path) 
         (104, f"{user_home}/.agent-worktrees/versions/1.30.0-dev1/bin/python -m agent_worktrees.normalized_backend -- copilot"),
         (105, f"{user_home}/.agent-bridge/versions/0.19.0-dev1/bin/python -m agent_bridge session-host-agent"),
         (106, f"{user_home}/.agent-mcp/versions/0.4.18-dev1/.venv/bin/python -m agent_mcp forward --config demo.yaml"),
+        (108, f"bash {user_home}/.worktree-manager/versions/0.12.3-dev1/payload/bin/launch-session.sh --project demo"),
         # Shared-host process belonging to a DIFFERENT home directory -> MUST be ignored!
         (107, f"{other_home}/.agent-bridge/versions/0.18.0-dev1/bin/python -m agent_bridge.server"),
     ]
@@ -97,7 +99,7 @@ def test_detect_version_drift_grace_exemptions_and_home_scoping(tmp_path: Path) 
         home=user_home, processes=processes, grace_seconds=900.0, now_epoch=now,
     )
     assert [p["pid"] for p in stale] == [101]
-    assert {p["pid"] for p in exempted} == {104, 105, 106}
+    assert {p["pid"] for p in exempted} == {104, 105, 106, 108}
 
 
 def test_analyze_picker_captures_clean_mux_unknown_and_traceback() -> None:

@@ -75,6 +75,9 @@ _EXEMPT_EXECUTABLES: frozenset[str] = frozenset({
     "psmux",
     "psmux.exe",
     "pane-wrapper.sh",
+    "pane-wrapper.ps1",
+    "launch-session.sh",
+    "launch-session.ps1",
     "runtime-smoke-test",
     "runtime_smoke_test.py",
 })
@@ -422,7 +425,14 @@ def _is_drift_exempt_process(tokens: Sequence[str]) -> bool:
             return False
     for tok in tokens[1:4]:
         low = tok.lower()
-        if Path(tok).name.lower() in {"pane-wrapper.sh", "runtime_smoke_test.py", "session-host"}:
+        if Path(tok).name.lower() in {
+            "pane-wrapper.sh",
+            "pane-wrapper.ps1",
+            "launch-session.sh",
+            "launch-session.ps1",
+            "runtime_smoke_test.py",
+            "session-host",
+        }:
             return True
         if low in _EXEMPT_ROLE_SUBCOMMANDS:
             return True
