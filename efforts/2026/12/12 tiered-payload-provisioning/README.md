@@ -4,7 +4,7 @@
 - **Repo:** copilot-extensions
 - **Branch(es):** `copilot-extensions create` per phase; never the anchor
 - **Created:** 2026-09-09
-- **Status:** Draft
+- **Status:** Superseded (retired paradigm — see `docs/COMPATIBILITY.md` and #16260)
 - **Vision:** `visions/plugin-services` §Features/`self-provisioning-runtime`,
   §Behaviors/`hooks-and-callbacks-are-transient`; extends
   `docs/install-contract.md` rule 10 (stamp + deferred provision) to cover

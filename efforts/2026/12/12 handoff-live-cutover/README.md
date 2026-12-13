@@ -23,7 +23,7 @@ visions:
   `agent-worktrees` plugins
 - **Branch(es):** _historical source branch omitted (private identifier)_
 - **Created:** 2026-07-10
-- **Status:** Active — core complete (MVP + Phase 5 live cutover / continue_handoff / agent-dispatch consume); only tmux/fleet stretch validation remains (#2261†/#2262†).
+- **Status:** Superseded (retired paradigm — see `docs/COMPATIBILITY.md` and #16260)
   The automatic live-cutover handoff works end-to-end on psmux/Windows:
   `/handoff-continue` stored the handoff as an agent-dispatch task, spawned a
   successor in a new window of the same mux session, cut the operator over, and

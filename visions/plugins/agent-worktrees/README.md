@@ -69,8 +69,10 @@ contention while keeping [*process-count-scales-with-services-not-sessions*](../
 - **Not a session transport:** Launching and messaging live Copilot processes
   belongs to [`agent-remote-driver`](../agent-remote-driver/README.md) and
   [`agent-bridge`](../agent-bridge/README.md).
-- **Never mutate anchor checkouts:** Anchor directories are read-only reference
-  clones fast-forwarded only on clean default branches (`docs/INVARIANTS.md`).
+- **Keep anchor checkouts clean in normal operation:** Ordinary agent work uses
+  isolated worktrees and fast-forwards anchors only on clean default branches,
+  while preserving manual break-glass editing and emergency merges directly in
+  an anchor when the toolkit is stopped (`docs/INVARIANTS.md` § 6).
 
 ## See Also
 

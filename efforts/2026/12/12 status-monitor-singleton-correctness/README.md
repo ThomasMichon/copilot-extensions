@@ -4,7 +4,7 @@
 - **Repo:** copilot-extensions
 - **Branch(es):** Sequential phase branches, one reviewed PR per phase
 - **Created:** 2026-10-06
-- **Status:** Draft
+- **Status:** Superseded (retired paradigm — see `docs/COMPATIBILITY.md` and #16260)
 - **Vision:** [Status-monitor singleton correctness](../../../visions/plugins/agent-worktrees/status-monitor-singleton/README.md)
 - **Umbrella issue:** _none — this README is the umbrella; see Sub-issues_
 - **Sub-issues:** #5453 (replacement and promotion/cutover exclusivity) · #5512 (restart-seam exclusivity)

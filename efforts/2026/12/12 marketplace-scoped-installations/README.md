@@ -5,7 +5,7 @@
 - **Branch(es):** independent per-phase PRs; every implementation PR preserves
   Windows and POSIX compatibility or is an explicitly non-operative foundation
 - **Created:** 2026-08-25
-- **Status:** Blocked - parked by maintainer direction; delivered source credited,
+- **Status:** Superseded (retired paradigm — see `docs/COMPATIBILITY.md` and #16260)
   complete acceptance retained, explicit resumption required
 - **Vision:** extends
   [`visions/plugin-services/installation-cells`](../../../visions/plugin-services/installation-cells/README.md)

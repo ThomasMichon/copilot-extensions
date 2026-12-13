@@ -39,6 +39,11 @@ the worktree across suspend/resume cycles (e.g., waiting for PR checks or
 conflict resolution) without holding an idle LLM session open
 ([*process-count-scales-with-services-not-sessions*](../../plugin-services/README.md#process-count-scales-with-services-not-sessions)).
 
+### Logical machines and local execution authority
+
+Self-contained container and remote environments register explicit supervisor
+execution boundaries without implying implicit coordinator-to-coordinator federation.
+
 ### Standing charters and linked consultations
 
 Sustained reactive and scheduled roles (such as PR reviewers, CI fixers, or

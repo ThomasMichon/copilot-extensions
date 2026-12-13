@@ -22,7 +22,7 @@ visions:
   `context-handoff` plugins and the Copilot CLI runtime.
 - **Branch(es):** _historical source branch omitted (private identifier)_
 - **Created:** 2026-08-20
-- **Status:** Active — **Sub B (bash-first seed) shipped & deployed** (context-handoff
+- **Status:** Superseded (retired paradigm — see `docs/COMPATIBILITY.md` and #16260)
   `0.1.0-dev36`, the primary facility dev host), the effective fix, now **covered by unit tests + a
   clean-room scenario** (`context-handoff-cutover`, 11/0 on a fresh box). **Sub A
   closed as not-viable plugin-side** (see Phase 2) — deferred to runtime **Sub C**
