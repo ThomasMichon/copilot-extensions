@@ -1,5 +1,5 @@
 {
-  "comment": "Suppress live_sessions registration inside Bridge-owned headless ACP children, deregister core_v2 ACP native IDs on Host reap/end, and unfence warm-supersession daemon maintenance loops",
+  "comment": "Suppress live_sessions registration inside Bridge-owned headless ACP children and unfence warm-supersession daemon maintenance loops",
   "changes": [
     {
       "plugin": "agent-bridge",

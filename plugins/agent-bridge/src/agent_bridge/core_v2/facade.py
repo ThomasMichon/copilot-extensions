@@ -392,9 +392,6 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
         adopt: bool,
     ) -> str | None:
         driver = actor.driver
-        self._capture_local_child_identity(
-            actor.session_id, self._registry.get(actor.session_id), actor
-        )
         connect = getattr(driver, "connect", None) if driver is not None else None
         if not callable(connect):
             return None
@@ -855,23 +852,17 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
                 or bool(getattr(client, "adopted_hosted_turn", False))
                 or actor.reattached_host
             )
-            self._capture_local_child_identity(sid, record, actor)
             snap = await actor.detach(cancel_turn=cancel_turn, force_cancel=force_adopted)
             self._adopted_hosts.discard(sid)
             self._sync_record(snap, background_recovery_enabled=bg_recovery)
             return self._view_from_record(self._require_record(sid), snapshot=snap)
 
-        child_identity = self._capture_local_child_identity(sid, record, actor)
         snap = await actor.stop(dedup_key=dedup_key)
-        return self._finish_reaped_stop(sid, record, snap, child_identity)
+        self._adopted_hosts.discard(sid)
+        self._sync_record(snap, background_recovery_enabled=False)
+        return self._view_from_record(self._require_record(sid), snapshot=snap)
 
-    def _retire_ended_session(
-        self,
-        sid: str,
-        snap: SessionSnapshot,
-        *,
-        child_identity: tuple[int, str, float | None] | None = None,
-    ) -> CoreV2SessionView:
+    def _retire_ended_session(self, sid: str, snap: SessionSnapshot) -> CoreV2SessionView:
         """Remove a confirmed-ended session from active registries and clean up state."""
         from agent_bridge.session_status import SessionStatus
 
@@ -890,11 +881,6 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
         self._pending_meta_patches.pop(sid, None)
         self._crossed_thresholds.pop(sid, None)
         self._adopted_hosts.discard(sid)
-        cached_id = self._pop_local_child_identity(sid)
-        self._deregister_acp_live_session(
-            final_view.acp_session_id, snap=snap,
-            child_identity=child_identity if child_identity is not None else cached_id,
-        )
         db = self._legacy_db()
         if db is not None and callable(getattr(db, "delete_session", None)):
             with contextlib.suppress(Exception):
@@ -978,7 +964,6 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
                 ):
                     from agent_bridge.session_manager import SessionBusyError
                     raise SessionBusyError(sid, [])
-                child_identity = self._capture_local_child_identity(sid, fresh, actor)
                 snap = await actor.stop_if_idle(
                     dedup_key=dedup_key,
                     extra_busy_check=lambda: (
@@ -991,7 +976,7 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
                         or sid in self._adopted_hosts
                     ),
                 )
-                return self._retire_ended_session(sid, snap, child_identity=child_identity)
+                return self._retire_ended_session(sid, snap)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._legacy, name)

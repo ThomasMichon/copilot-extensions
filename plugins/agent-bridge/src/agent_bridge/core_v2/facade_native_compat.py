@@ -5,234 +5,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import math
 import time
 from typing import TYPE_CHECKING, Any, cast
 
-from .actor import SessionSnapshot, SessionState
+from .actor import SessionState
 from .session_view import STATE_TO_STATUS
 
 if TYPE_CHECKING:
-    from .actor import SessionActor
     from .facade import CoreV2SessionFacade
-    from .session_view import CoreV2SessionRecord
-
-_CHILD_IDENTITY_META_KEY = "_local_child_identity"
-
-
-def _local_process_birth_token(pid: int) -> str | None:
-    """Return the OS-native birth token for a live local *pid*, or ``None``."""
-    if pid <= 0:
-        return None
-    try:
-        from zdd.diagnostics import process_start_time
-
-        token = process_start_time(pid)
-    except Exception:
-        return None
-    return token if isinstance(token, str) and token else None
 
 
 class _FacadeNativeCompatMixin:
     """Exact-end and native-bound send/settlement routes adapted onto ``core_v2``."""
-
-    def _persisted_child_identity(
-        self,
-        record: CoreV2SessionRecord | None,
-    ) -> tuple[int, str, float | None] | None:
-        if record is None or not record.venue_id.startswith("local"):
-            return None
-        raw = record.metadata.get(_CHILD_IDENTITY_META_KEY)
-        if not isinstance(raw, dict):
-            return None
-        saved_launch = raw.get("launch_id")
-        if (
-            record.launch_id is not None
-            and isinstance(saved_launch, str)
-            and saved_launch
-            and saved_launch != record.launch_id
-        ):
-            return None
-        pid = raw.get("pid")
-        birth_token = raw.get("birth_token")
-        reg_started = raw.get("registered_started_at")
-        if (
-            not isinstance(pid, int)
-            or pid <= 0
-            or not isinstance(birth_token, str)
-            or not birth_token
-        ):
-            return None
-        reg_val = (
-            float(reg_started)
-            if isinstance(reg_started, (int, float))
-            and math.isfinite(float(reg_started))
-            and float(reg_started) > 0
-            else None
-        )
-        return (pid, birth_token, reg_val)
-
-    def _lookup_live_registered_started_at(
-        self,
-        acp_session_id: str | None,
-        pid: int,
-        birth_token: str,
-    ) -> float | None:
-        """Read ``process_started_at`` only while *pid* still matches *birth_token* live."""
-        if not acp_session_id:
-            return None
-        facade = cast("CoreV2SessionFacade", self)
-        db = facade._legacy_db()
-        if db is None or not callable(getattr(db, "get_live_session", None)):
-            return None
-        with contextlib.suppress(Exception):
-            row = db.get_live_session(acp_session_id)
-            if not isinstance(row, dict) or row.get("pid") != pid:
-                return None
-            # Confirm our exact child incarnation is still alive before accepting its row.
-            if _local_process_birth_token(pid) != birth_token:
-                return None
-            reg = row.get("process_started_at")
-            if isinstance(reg, (int, float)) and math.isfinite(float(reg)) and float(reg) > 0:
-                return float(reg)
-        return None
-
-    def _capture_local_child_identity(
-        self,
-        sid: str,
-        record: CoreV2SessionRecord | None,
-        actor: SessionActor | None,
-    ) -> tuple[int, str, float | None] | None:
-        """Capture and persist ``(child_pid, birth_token, registered_started_at)`` while live."""
-        facade = cast("CoreV2SessionFacade", self)
-        identities: dict[str, tuple[int, str, float | None]] = facade.__dict__.setdefault(
-            "_local_child_identities", {}
-        )
-        if record is None or not record.venue_id.startswith("local"):
-            return None
-        driver = actor.driver if actor is not None else None
-        raw_pid: Any = None
-        if driver is not None:
-            connected = getattr(driver, "_connected", None)
-            hello = getattr(getattr(connected, "attachment", None), "hello", None)
-            raw_pid = getattr(hello, "child_pid", None)
-        if isinstance(raw_pid, int) and raw_pid > 0:
-            cached = identities.get(sid)
-            if cached is not None and cached[0] == raw_pid:
-                birth_token = cached[1]
-                reg_started = cached[2]
-            else:
-                birth_opt = _local_process_birth_token(raw_pid)
-                if birth_opt is None:
-                    return None
-                birth_token = birth_opt
-                reg_started = None
-            if reg_started is None:
-                reg_started = self._lookup_live_registered_started_at(
-                    record.acp_session_id, raw_pid, birth_token
-                )
-            ident = (raw_pid, birth_token, reg_started)
-            identities[sid] = ident
-            live_launch_id = (
-                actor.snapshot().launch_id
-                if actor is not None and actor.snapshot().launch_id is not None
-                else record.launch_id
-            )
-            with contextlib.suppress(Exception):
-                facade._registry.merge_metadata(
-                    sid,
-                    {
-                        _CHILD_IDENTITY_META_KEY: {
-                            "launch_id": live_launch_id,
-                            "pid": raw_pid,
-                            "birth_token": birth_token,
-                            "registered_started_at": reg_started,
-                        }
-                    },
-                )
-            return ident
-        cached = identities.get(sid)
-        if cached is not None:
-            return cached
-        persisted = self._persisted_child_identity(record)
-        if persisted is not None:
-            identities[sid] = persisted
-        return persisted
-
-    def _pop_local_child_identity(
-        self,
-        sid: str,
-        *,
-        clear_persisted: bool = False,
-    ) -> tuple[int, str, float | None] | None:
-        facade = cast("CoreV2SessionFacade", self)
-        identities = facade.__dict__.get("_local_child_identities")
-        popped: tuple[int, str, float | None] | None = None
-        if isinstance(identities, dict):
-            val = identities.pop(sid, None)
-            if isinstance(val, tuple) and len(val) == 3:
-                popped = cast("tuple[int, str, float | None]", val)
-        if clear_persisted:
-            with contextlib.suppress(Exception):
-                if facade._registry.get(sid) is not None:
-                    facade._registry.merge_metadata(sid, {_CHILD_IDENTITY_META_KEY: None})
-        return popped
-
-    def _deregister_acp_live_session(
-        self,
-        acp_session_id: str | None,
-        *,
-        snap: SessionSnapshot,
-        child_identity: tuple[int, str, float | None] | None,
-    ) -> None:
-        """Deregister a stopped local ACP child using only its verified live registration identity."""
-        if (
-            not acp_session_id
-            or snap.state is not SessionState.STOPPED
-            or snap.launch_id is not None
-            or child_identity is None
-        ):
-            return
-        pid, _birth_token, reg_started_at = child_identity
-        if (
-            pid <= 0
-            or reg_started_at is None
-            or not math.isfinite(reg_started_at)
-            or reg_started_at <= 0
-        ):
-            return
-        facade = cast("CoreV2SessionFacade", self)
-        db = facade._legacy_db()
-        if db is None or not callable(getattr(db, "deregister_live_session", None)):
-            return
-        with contextlib.suppress(Exception):
-            db.deregister_live_session(
-                acp_session_id,
-                pid=pid,
-                process_started_at=reg_started_at,
-            )
-
-    def _finish_reaped_stop(
-        self,
-        sid: str,
-        record: CoreV2SessionRecord,
-        snap: SessionSnapshot,
-        child_identity: tuple[int, str, float | None] | None,
-    ) -> Any:
-        facade = cast("CoreV2SessionFacade", self)
-        if snap.state is SessionState.STOPPED and snap.launch_id is None:
-            facade._adopted_hosts.discard(sid)
-            facade._pop_local_child_identity(sid, clear_persisted=True)
-            facade._sync_record(snap, background_recovery_enabled=False)
-            updated = facade._require_record(sid)
-            facade._deregister_acp_live_session(
-                updated.acp_session_id or record.acp_session_id,
-                snap=snap,
-                child_identity=child_identity,
-            )
-            return facade._view_from_record(updated, snapshot=snap)
-        facade._sync_record(snap)
-        return facade._view_from_record(facade._require_record(sid), snapshot=snap)
 
     async def end_session_exact_v2(
         self,
@@ -290,7 +74,6 @@ class _FacadeNativeCompatMixin:
             if bg_tasks:
                 raise SessionBusyError(sid, bg_tasks)
 
-            child_identity: tuple[int, str, float | None] | None = None
             if if_idle:
                 if actor.driver is None and (
                     fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
@@ -325,7 +108,6 @@ class _FacadeNativeCompatMixin:
                     or await facade._is_adopted_turn_live(sid, actor)
                 ):
                     raise ValueError("native_end_not_idle")
-                child_identity = facade._capture_local_child_identity(sid, fresh, actor)
                 try:
                     snap = await asyncio.wait_for(
                         actor.stop_if_idle(
@@ -381,7 +163,7 @@ class _FacadeNativeCompatMixin:
                     db.delete_session(sid)
                 except Exception as exc:
                     raise RuntimeError("native_end_unconfirmed") from exc
-            facade._retire_ended_session(sid, snap, child_identity=child_identity)
+            facade._retire_ended_session(sid, snap)
         finally:
             if acquired:
                 lock.release()
