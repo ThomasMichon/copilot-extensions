@@ -36,6 +36,13 @@
       "introduced_on": "2026-12-13",
       "bake_days": 14,
       "summary": "Enable agent-worktrees job outer-script ledger, space NDJSON pipelines, and automatic $CE_JOB_ID emergent-artifact recording"
+    },
+    {
+      "guid": "4e9a2c71-8b35-4d60-a1f4-9c2d7e5b8012",
+      "component": "agent-worktrees",
+      "introduced_on": "2026-12-12",
+      "bake_days": 14,
+      "summary": "Enforce automatic source-worktree and agent-worktree attribution on PR/issue descriptions and comments, and restore attribution on description rewrites"
     }
   ]
 }
