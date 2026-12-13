@@ -29,6 +29,13 @@
       "introduced_on": "2026-12-12",
       "bake_days": 14,
       "summary": "Reap local Session Hosts on ACP disconnect, reap dormant stopped local Hosts, and idle-end unwatched zero-turn orphan sessions"
+    },
+    {
+      "guid": "c3a9f418-7d2e-4b65-8e13-6a9c0f5b2d81",
+      "component": "agent-worktrees",
+      "introduced_on": "2026-12-13",
+      "bake_days": 14,
+      "summary": "Enable agent-worktrees job outer-script ledger, space NDJSON pipelines, and automatic $CE_JOB_ID emergent-artifact recording"
     }
   ]
 }

@@ -717,13 +717,9 @@ def _resolve_json_mode(state: ResolveCommandState) -> int:
         launch_preflight = _preflight_launch(config, state.args, work_dir)
         if launch_preflight.error:
             return output._json_error(launch_preflight.error, exit_code=3)
-        try:
-            local_cache_refresh.prepare_admitted_launch(
-                work_dir, dry_run=getattr(state.args, "dry_run", False),
-                defer_projections=getattr(state.args, "defer_projections", False), config=config,
-            )
-        except local_cache_refresh.ToolRosterAdmissionError as exc:
-            return output._json_error(str(exc), exit_code=3)
+        from .resolve_launch_cli import prepare_base_admitted_launch
+        if prep_err := prepare_base_admitted_launch(work_dir, state.args, config):
+            return output._json_error(prep_err, exit_code=3)
         launch_cmd = _build_launch_cmd(
             config,
             state.args,

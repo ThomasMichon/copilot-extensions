@@ -74,6 +74,10 @@ _NO_PROJECT_COMMANDS = {
     "activity-prune-worker",
     "killswitch",
     "killswitches",
+    "job",
+    "jobs",
+    "space",
+    "spaces",
 }
 
 

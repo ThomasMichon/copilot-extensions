@@ -31,6 +31,8 @@ MIGRATION_MAP: dict[str, tuple[str, ...]] = {
     "claims-show": ("claims", "show"),
     "claims-sweep": ("claims", "sweep"),
     "killswitches": ("killswitch",),
+    "jobs": ("job",),
+    "spaces": ("space",),
 }
 
 # Silent permanent aliases that predate MIGRATION_MAP and do not emit a notice.
@@ -61,6 +63,9 @@ _PR_WATCH_SUBVERBS = frozenset(
 _QUICK_PALETTE: dict[str, tuple[str, ...]] = {
     "DATA": (
         "list --json",
+        "space list --format jsonl",
+        "space at-rest --stdin --format jsonl",
+        "space join-prs --stdin --format jsonl",
         "status --json",
         "pr-status --json",
         "pr-watch wait <owner/repo> <pr> --json",
@@ -68,6 +73,9 @@ _QUICK_PALETTE: dict[str, tuple[str, ...]] = {
         "repos list --json",
     ),
     "PROC": (
+        "job run [--name <n>] [--claim-ref <ref>] -- <cmd...>",
+        "job <status|artifacts|collect> [job_id] --json",
+        "space finalize-batch --stdin [--dry-run] --json",
         "create --json",
         "push-changes --json",
         "create-pr --title <t> --body-file <f> --json",
@@ -394,6 +402,23 @@ def cmd_killswitch_dispatch(rest: Sequence[str]) -> int:
         prog="agent-worktrees killswitch",
         registry_path=default_registry_path(),
     )
+
+
+def dispatch_orchestration_verb(args_list: Sequence[str]) -> int | None:
+    if not args_list:
+        return None
+    head, tail = args_list[0], list(args_list[1:])
+    if head == "killswitch":
+        return cmd_killswitch_dispatch(tail)
+    if head == "job":
+        from . import job_orchestration_cli
+
+        return job_orchestration_cli.cmd_job_dispatch(tail)
+    if head == "space":
+        from . import space_pipeline_cli
+
+        return space_pipeline_cli.cmd_space_dispatch(tail)
+    return None
 
 
 def run_bare_front_door(
