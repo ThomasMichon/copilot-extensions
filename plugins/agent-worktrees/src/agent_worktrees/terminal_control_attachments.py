@@ -385,17 +385,20 @@ class TerminalAttachmentStore:
                         f"attachment_id {rec.attachment_id!r} is already bound to a different owner or terminal anchor",
                         code="invalid-request",
                     )
-                # Replace any older attachment bound to the exact same terminal pane anchor;
-                # retain dead/released pending-cleanup rows on other panes until reap finishes.
+                # Supersede any older attachment bound to the exact same terminal pane anchor:
+                # mark titled predecessors non-live pending-cleanup (wrapper_pid=0) until cleared/replaced.
                 if rec.anchor_driver and rec.anchor_incarnation and rec.anchor_pane_id is not None:
-                    stale_ids = [
-                        k for k, v in self._memory.items()
-                        if v.anchor_driver == rec.anchor_driver
-                        and v.anchor_incarnation == rec.anchor_incarnation
-                        and v.anchor_pane_id == rec.anchor_pane_id
-                    ]
-                    for k in stale_ids:
-                        self._memory.pop(k, None)
+                    for k, v in list(self._memory.items()):
+                        if (
+                            k != rec.attachment_id
+                            and v.anchor_driver == rec.anchor_driver
+                            and v.anchor_incarnation == rec.anchor_incarnation
+                            and v.anchor_pane_id == rec.anchor_pane_id
+                        ):
+                            if v.tab_title:
+                                self._memory[k] = replace(v, wrapper_pid=0)
+                            else:
+                                self._memory.pop(k, None)
                 self._memory[rec.attachment_id] = rec
                 if len(self._memory) > _MAX_ATTACHMENTS:
                     oldest = sorted(self._memory.values(), key=lambda x: x.updated_at)[: len(self._memory) - _MAX_ATTACHMENTS]
@@ -419,9 +422,16 @@ class TerminalAttachmentStore:
                         )
                 if rec.anchor_driver and rec.anchor_incarnation and rec.anchor_pane_id is not None:
                     conn.execute(
+                        "UPDATE terminal_attachments SET wrapper_pid = 0 "
+                        "WHERE anchor_driver = ? AND anchor_incarnation = ? AND anchor_pane_id = ? "
+                        "AND attachment_id != ? AND tab_title != ''",
+                        (rec.anchor_driver, rec.anchor_incarnation, rec.anchor_pane_id, rec.attachment_id),
+                    )
+                    conn.execute(
                         "DELETE FROM terminal_attachments "
-                        "WHERE anchor_driver = ? AND anchor_incarnation = ? AND anchor_pane_id = ?",
-                        (rec.anchor_driver, rec.anchor_incarnation, rec.anchor_pane_id),
+                        "WHERE anchor_driver = ? AND anchor_incarnation = ? AND anchor_pane_id = ? "
+                        "AND attachment_id != ? AND tab_title = ''",
+                        (rec.anchor_driver, rec.anchor_incarnation, rec.anchor_pane_id, rec.attachment_id),
                     )
                 conn.execute(
                     f"INSERT OR REPLACE INTO terminal_attachments({_SELECT_COLS}) "
@@ -648,6 +658,25 @@ def dispatch_attach_op(
         )
         stored = store.register(att)
         title_applied = apply_attachment_title(store, backend, stored) if stored.tab_title else False
+        if stored.anchor_driver and stored.anchor_incarnation and stored.anchor_pane_id is not None:
+            try:
+                _, dead_all = store.list_live(delete_dead=False)
+                same_pane_pending = [
+                    d for d in dead_all
+                    if d.attachment_id != stored.attachment_id
+                    and d.anchor_driver == stored.anchor_driver
+                    and d.anchor_incarnation == stored.anchor_incarnation
+                    and d.anchor_pane_id == stored.anchor_pane_id
+                ]
+                if same_pane_pending:
+                    if title_applied:
+                        store.delete_dead(same_pane_pending)
+                    elif not stored.tab_title:
+                        _reap_dead_attachments(
+                            store, backend, same_pane_pending, deadline=time.monotonic() + 1.5,
+                        )
+            except TerminalControlError:
+                pass
         return {
             "ok": True,
             "contract_version": contract_version,

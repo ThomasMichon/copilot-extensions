@@ -1151,3 +1151,74 @@ def test_konsole_pending_cleanup_suppression_pending_id_reuse_and_ambiguous_wezt
     assert listed["ok"] is True
     assert listed["panes"][0]["worktree_id"] is None
     assert listed["panes"][0]["machine"] is None
+
+
+@pytest.mark.parametrize("use_sqlite", [False, True])
+def test_replacing_pane_lease_preserves_superseded_title_cleanup_and_suppression(
+    tmp_path: Path,
+    use_sqlite: bool,
+) -> None:
+    fail_title = [False]
+
+    class _FlakyReplaceBackend(_FakeDriverBackend):
+        def set_tab_title(self, pane_id: int, title: str, *, expected_incarnation: str | None = None) -> None:
+            if fail_title[0]:
+                raise terminal_control.TerminalControlError("transient title error", code="command-failed")
+            super().set_tab_title(pane_id, title, expected_incarnation=expected_incarnation)
+
+    backend = _FlakyReplaceBackend()
+    backend.panes = [
+        TerminalPane(
+            pane_id=8, tab_id=3, window_id=0, title="ssh.exe",
+            tab_title="[host/lin] old-wt-1111", cwd="", is_active=True, workspace="default",
+            worktree_id="old-wt-1111", machine="host/lin",
+            worktree_from_tab_title=True, machine_from_tab_title=True,
+        ),
+        TerminalPane(
+            pane_id=9, tab_id=3, window_id=0, title="pwsh.exe",
+            tab_title="[host/lin] old-wt-1111", cwd="", is_active=False, workspace="default",
+            worktree_id="old-wt-1111", machine="host/lin",
+            worktree_from_tab_title=True, machine_from_tab_title=True,
+        ),
+    ]
+    store = terminal_control.TerminalAttachmentStore(
+        (tmp_path / "replace-sup.sqlite3") if use_sqlite else None,
+        pid_alive=lambda _pid: True,
+    )
+    rt = terminal_control.TerminalControlRuntime(backend=backend)
+    rt._attachments = store
+    rt.activate()
+
+    assert rt.handle({
+        "contract_version": 1, "op": "attach_register", "attachment_id": "att-r1",
+        "worktree_id": "old-wt-1111", "tab_title": "[host/lin] old-wt-1111",
+        "wrapper_pid": 9501, "anchor_driver": "wezterm",
+        "anchor_incarnation": backend.incarnation(), "anchor_pane_id": 8, "anchor_tab_id": 3,
+    })["ok"] is True
+
+    # Replace pane 8 with an untitled lease while set_tab_title transiently fails:
+    # superseded att-r1 must remain pending-cleanup and suppress old-wt-1111 on split pane 9.
+    fail_title[0] = True
+    reg2 = rt.handle({
+        "contract_version": 1, "op": "attach_register", "attachment_id": "att-r2",
+        "worktree_id": "new-wt-2222", "tab_title": "",
+        "wrapper_pid": 9502, "anchor_driver": "wezterm",
+        "anchor_incarnation": backend.incarnation(), "anchor_pane_id": 8, "anchor_tab_id": 3,
+    })
+    assert reg2["ok"] is True
+    _, pending = store.list_live(delete_dead=False)
+    assert [a.attachment_id for a in pending] == ["att-r1"]
+
+    listed = rt.handle({"contract_version": 1, "op": "list"})
+    by_id = {p["pane_id"]: p for p in listed["panes"]}
+    assert by_id[8]["worktree_id"] == "new-wt-2222"
+    assert by_id[9]["worktree_id"] is None
+    close_old = rt.handle({"contract_version": 1, "op": "close", "worktree_id": "old-wt-1111"})
+    assert close_old["ok"] is False and close_old["error"]["code"] == "not-found"
+
+    # Once backend recovers, attach_list clears the stale title and retires att-r1.
+    fail_title[0] = False
+    alist = rt.handle({"contract_version": 1, "op": "attach_list"})
+    assert alist["reaped_count"] == 1
+    assert (8, "", backend.incarnation()) in backend.titles
+    assert store.list_live(delete_dead=False)[1] == []
