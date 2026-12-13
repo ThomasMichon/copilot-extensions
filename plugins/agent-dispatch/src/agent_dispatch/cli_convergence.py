@@ -25,6 +25,8 @@ from ._dispatch_key_ledger import (
 )
 from ._dispatch_key_ledger import (
     ReconcileResult,
+    canonicalize_exclusive_key,
+    canonicalize_selector_list,
     compare_normalized_create_request,
     lookup_historical_or_live_dedup,
 )
@@ -361,7 +363,7 @@ def _prepare_normalized_create_request(
     if remote_dispatch.is_cross_machine(args):
         print(
             "agent-dispatch create: --key is not supported with cross-machine --spawn; "
-            "enqueue with --target-machine without --spawn or run create on the target coordinator",
+            "enqueue with --target-machine without --spawn or run on the target coordinator",
             file=sys.stderr,
         )
         return None, 2
@@ -441,6 +443,14 @@ def _prepare_normalized_create_request(
         if callable(parse_aff)
         else list(getattr(args, "affinity", None) or [])
     )
+    norm_exclusive = canonicalize_exclusive_key(getattr(args, "exclusive_key", None))
+    if getattr(args, "supersede_exclusive_key", False) and norm_exclusive is None:
+        print(
+            "agent-dispatch create: --supersede-exclusive-key requires non-empty --exclusive-key",
+            file=sys.stderr,
+        )
+        return None, 2
+
     normalized: dict[str, object] = {
         "repo": repo,
         "title": getattr(args, "title", None),
@@ -448,8 +458,8 @@ def _prepare_normalized_create_request(
         "category": getattr(args, "category", "work") or "work",
         "execution_mode": getattr(args, "execution_mode", "legacy") or "legacy",
         "proposed": bool(getattr(args, "proposed", False)),
-        "requires": list(getattr(args, "require", None) or []),
-        "excludes": list(getattr(args, "exclude", None) or []),
+        "requires": canonicalize_selector_list(list(getattr(args, "require", None) or [])),
+        "excludes": canonicalize_selector_list(list(getattr(args, "exclude", None) or [])),
         "affinity": affinity,
         "labels": labels,
         "payload_ref": getattr(args, "payload_ref", None),
@@ -457,7 +467,7 @@ def _prepare_normalized_create_request(
         "target_machine": getattr(args, "target_machine", None),
         "target_worktree": getattr(args, "target_worktree", None),
         "target_repo": getattr(args, "target_repo", None),
-        "exclusive_key": getattr(args, "exclusive_key", None),
+        "exclusive_key": norm_exclusive,
         "supersede_exclusive_key": bool(getattr(args, "supersede_exclusive_key", False)),
         "source": getattr(args, "source", None),
         "origin_ref": getattr(args, "origin_ref", None),
@@ -554,7 +564,10 @@ def run_keyed_or_tracked_create(
                         f"agent-dispatch create: idempotency --key {clean_key!r} was already "
                         "used with different parameters"
                         if cmp == "mismatch"
-                        else f"agent-dispatch create: could not verify payload for --key {clean_key!r}"
+                        else (
+                            f"agent-dispatch create: could not verify payload for "
+                            f"--key {clean_key!r}"
+                        )
                     )
                     print(msg, file=sys.stderr)
                     return 2
@@ -572,7 +585,8 @@ def run_keyed_or_tracked_create(
     except Exception as exc:
         ledger.release_uncommitted(scope, clean_key, token)
         print(
-            f"agent-dispatch create: failed to reconcile --key {clean_key!r} before create ({exc})",
+            f"agent-dispatch create: failed to reconcile --key {clean_key!r} "
+            f"before create ({exc})",
             file=sys.stderr,
         )
         return 2
@@ -739,6 +753,10 @@ def cmd_bind(args: argparse.Namespace) -> int:
             )
             return 1
 
+    from .client_authority import qualify_task
+
+    qualified = qualify_task(args, bound_task)
+    task_claim_ref = str(qualified.get("claim_ref") or f"dispatch-task:{args.task_id}")
     allocate = bool(getattr(args, "allocate", False))
     bridge_ref = getattr(args, "bridge_ref", None)
     parent_ref = os.environ.get("CE_PARENT_CLAIM_REF", "").strip()
@@ -750,15 +768,15 @@ def cmd_bind(args: argparse.Namespace) -> int:
 
         record_emergent_artifact(
             "dispatch-task",
-            str(args.task_id),
-            metadata={"owner": worker_id, "bridge_ref": bridge_ref},
+            task_claim_ref,
+            metadata={"owner": worker_id, "bridge_ref": bridge_ref, "task_id": str(args.task_id)},
         )
         if parent_ref:
             note = f"task:{args.task_id}" + (f" bridge:{bridge_ref}" if bridge_ref else "")
             claim_recorded, claim_deferred, detail = _journal_parent_claim(
                 parent_ref,
                 kind="task",
-                ref=str(args.task_id),
+                ref=task_claim_ref,
                 note=note,
                 worktrees_cmd=getattr(args, "worktrees_command", None),
             )
@@ -767,9 +785,10 @@ def cmd_bind(args: argparse.Namespace) -> int:
             elif detail:
                 claim_warning = detail
     result: dict[str, Any] = {
-        **dict(core._enrich(bound_task)),
+        **dict(core._enrich(qualified)),
         "bound": True,
         "allocated": allocate,
+        "claim_ref": task_claim_ref,
         "parent_claim_ref": parent_ref or None,
         "claim_recorded": claim_recorded,
         "claim_deferred": claim_deferred,

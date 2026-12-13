@@ -275,7 +275,7 @@ def test_dispatch_cli_convergence_drill2_ndjson_dry_run_key_and_killswitch(
         "claims",
         "add",
         "task",
-        task_id,
+        f"dispatch-task:{task_id}",
     ]
     assert "--owner-ref" in claimed_calls[0] and "host-alpha/control/wt-parent" in claimed_calls[0]
 
@@ -557,3 +557,135 @@ def test_dispatch_round2_scope_completed_dedup_spawn_deferred_claims_and_peer_bo
     monkeypatch.setattr(cli, "_client", lambda *_a, **_k: _RacingConflictClient({}))
     assert cli.main(["create", "Loser title", "--prompt", "Mine", "--key", "race-k1"]) == 2
     capsys.readouterr()
+
+    # 9. Spilled `blob:<sha256>` payload (>4096B), canonicalized `--require repo:...` + trimmed
+    #    `--exclusive-key`, `--local` qualified claim ref (`dispatch-local-task:<id>`), and
+    #    task-worker `show --format jsonl`:
+    import hashlib
+
+    spilled_store: dict[str, dict[str, Any]] = {}
+
+    class _SpilledCanonicalClient(_FakeDispatchClient):
+        def create(self, title: str, **kwargs: Any) -> dict[str, Any]:
+            row = super().create(title, **kwargs)
+            inline = row.get("payload_inline")
+            if isinstance(inline, str) and len(inline) > 4096:
+                digest = hashlib.sha256(inline.encode("utf-8")).hexdigest()
+                spilled_store[row["id"]] = dict(row)
+                row = {
+                    **row,
+                    "payload_ref": f"blob:{digest}",
+                    "payload_inline": None,
+                }
+                row.pop("has_payload", None)
+                self._store[row["id"]] = {**row, "_blob_body": inline}
+            return row
+
+        def payload(self, task_id: str) -> dict[str, Any]:
+            stored = self._store[task_id]
+            return {"payload": stored.get("_blob_body") or stored.get("payload_inline")}
+
+    real_spilled = _SpilledCanonicalClient(local_store)
+    monkeypatch.setattr(cli, "_client", lambda *_a, **_k: real_spilled)
+    big_body = "X" * 5000
+    assert (
+        cli.main(
+            [
+                "create",
+                "Spilled task",
+                "--prompt",
+                "Run big",
+                "--payload-inline",
+                big_body,
+                "--require",
+                "repo:https://github.com/acme/control.git",
+                "--exclusive-key",
+                "  lock-trim  ",
+                "--key",
+                "spill-k1",
+            ]
+        )
+        == 0
+    )
+    sp_out = json.loads(capsys.readouterr().out)
+    assert sp_out["created"] is True and str(sp_out.get("payload_ref", "")).startswith("blob:")
+
+    # Wipe local DB to force coordinator reconciliation against spilled `blob:` + canonical fields:
+    for db_file in durable.rglob("*.sqlite3*"):
+        db_file.unlink()
+    assert (
+        cli.main(
+            [
+                "create",
+                "Spilled task",
+                "--prompt",
+                "Run big",
+                "--payload-inline",
+                big_body,
+                "--require",
+                "repo:https://github.com/acme/control.git",
+                "--exclusive-key",
+                "  lock-trim  ",
+                "--key",
+                "spill-k1",
+            ]
+        )
+        == 0
+    )
+    sp_rep = json.loads(capsys.readouterr().out)
+    assert sp_rep["replayed"] is True and sp_rep["id"] == sp_out["id"]
+
+    # Authority-qualified `bind --local --allocate` journals `dispatch-local-task:<id>`:
+    qual_calls: list[list[str]] = []
+
+    def _rec_qual(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        qual_calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout='{"ok": true}\n', stderr="")
+
+    monkeypatch.setattr(cli_convergence, "_run_claims_subprocess", _rec_qual)
+    assert (
+        cli.main(
+            [
+                "--local",
+                "bind",
+                str(sp_out["id"]),
+                "--allocate",
+                "--machine",
+                "host-b",
+                "--worktree",
+                "wt-b",
+                "--worktrees-command",
+                "/fake/agent-worktrees",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert f"dispatch-local-task:{sp_out['id']}" in qual_calls[0]
+
+    # Projected task-worker `show --format jsonl` emits single-line NDJSON and honors KillSwitch:
+    from agent_dispatch import task_worker_cli
+
+    monkeypatch.setattr(task_worker_cli.TaskWorker, "client", lambda _self: real_spilled)
+    assert (
+        cli.main(
+            [
+                "--task-token",
+                "tok-w1",
+                "--task-scope",
+                str(sp_out["id"]),
+                "--task-url",
+                "http://127.0.0.1:4771",
+                "--task-worker",
+                "host-b:wt-b",
+                "task",
+                "show",
+                str(sp_out["id"]),
+                "--format",
+                "jsonl",
+            ]
+        )
+        == 0
+    )
+    tw_lines = capsys.readouterr().out.strip().splitlines()
+    assert len(tw_lines) == 1 and json.loads(tw_lines[0])["id"] == sp_out["id"]

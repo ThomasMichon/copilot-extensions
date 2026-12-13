@@ -514,7 +514,7 @@ from .session_targeting_cli import (  # noqa: F401
     _read_prompt_from_file,
     _resolve_prompt,
     _resolve_target,
-    _submit_and_stream,
+    _submit_and_stream as _submit_and_stream,
     _write_session_id_file,
     register_session_targeting_commands,
 )

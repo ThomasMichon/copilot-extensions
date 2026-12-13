@@ -106,8 +106,8 @@ def test_bridge_cli_convergence_drill2_feed_ndjson_dry_run_key_and_killswitch(
     follow_rows = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines()]
     assert [r["event"] for r in follow_rows] == ["turn_started", "turn_complete"]
 
-    # 3. `MIGRATION_MAP` legacy alias (`list-sessions`) emits `[CLI-RELEARN]` and streams JSONL:
-    cli.main(["list-sessions", "--format", "jsonl"])
+    # 3. `MIGRATION_MAP` legacy alias (`list-sessions --owned-only`) emits `[CLI-RELEARN]`:
+    cli.main(["list-sessions", "--owned-only", "--format", "jsonl"])
     cap = capsys.readouterr()
     assert "[CLI-RELEARN]" in cap.err
     sess_rows = [json.loads(ln) for ln in cap.out.strip().splitlines()]
@@ -191,13 +191,48 @@ def test_bridge_round2_routing_fingerprint_streaming_recovery_and_catalog(
     assert bad_follow_tbl.value.code == 2
     capsys.readouterr()
 
-    # 2. `sessions --all-sources --format jsonl` preserves multi-source catalog targets:
-    from agent_bridge import local_session_catalog
+    # 2. Ordinary `sessions --format jsonl` preserves the default multi-source catalog:
+    from agent_bridge import local_session_catalog, workspace_creation_cli
 
     monkeypatch.setattr(local_session_catalog, "complete_catalog", lambda _c, res: res)
-    cli.main(["sessions", "--all-sources", "--format", "jsonl"])
+    cli.main(["sessions", "--format", "jsonl"])
     cat_rows = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines()]
     assert [r["handle"] for r in cat_rows] == ["sess-101", "wt-live-1"]
+
+    # 2b. `create --creation-key` records `$CE_JOB_ID` emergent session artifact (fresh + retry):
+    job_ledger = JobLedger(db_path=default_jobs_db_path())
+    monkeypatch.setenv(CE_JOB_ID, "job-ck-1")
+    fake_client.start_session = lambda **_k: {
+        "session_id": "sess-ck-77",
+        "creation": {
+            "status": "complete",
+            "native_session_id": "nat-ck-77",
+            "worktree": {"id": "wt-ck", "path": str(tmp_path)},
+        },
+    }
+    fake_client.get_session = lambda _sid: {"status": "idle", "turn_count": 0}
+    monkeypatch.setattr(cli, "_get_caller_session_id", lambda: None)
+    monkeypatch.setattr(cli, "_worktrees_get", lambda _f: None)
+    monkeypatch.setattr(cli, "_startup_request_timeout", lambda **_k: 30.0)
+    monkeypatch.setattr(cli, "_connection_identity", lambda *_a: {})
+    monkeypatch.setattr(session_targeting_cli, "_hold_protocol_floor", lambda *_a: None)
+    from agent_bridge import session_start_cli
+
+    monkeypatch.setattr(session_start_cli, "_read_agent_inventory", lambda _c: {})
+    monkeypatch.setattr(
+        session_start_cli,
+        "_prepare_sender_preference",
+        lambda *_a, **_k: type("_Pref", (), {"project": "repo-alpha"})(),
+    )
+    ck_args = cli.build_parser().parse_args(
+        ["--json", "create", "agent-a", "--creation-key", "ck-1", "--worktree-id", "wt-ck"]
+    )
+    workspace_creation_cli.create(ck_args, fake_client, caller_id="caller-test")
+    workspace_creation_cli.create(ck_args, fake_client, caller_id="caller-test")
+    capsys.readouterr()
+    ck_arts = [a for a in job_ledger.list_artifacts(job_id="job-ck-1") if a.ref == "sess-ck-77"]
+    assert len(ck_arts) == 1 and ck_arts[0].kind == "bridge-session"
+    monkeypatch.delenv(CE_JOB_ID, raising=False)
 
     # 3. Effective routing scope (`--host`) and intent (`--notify`, `--sender`) isolate keys:
     seen: list[tuple[str | None, str | None, bool, str | None]] = []

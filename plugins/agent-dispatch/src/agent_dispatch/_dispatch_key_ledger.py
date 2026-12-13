@@ -539,13 +539,37 @@ def lookup_historical_or_live_dedup(
     return "truncated", None
 
 
+def canonicalize_selector_list(values: list[str] | tuple[str, ...] | None) -> list[str]:
+    """Apply coordinator ``repo:`` remote canonicalization to selector tokens."""
+    from .identity import canonicalize_remote
+
+    out: list[str] = []
+    for tok in values or ():
+        if not isinstance(tok, str):
+            continue
+        if tok.startswith("repo:"):
+            canon = canonicalize_remote(tok.removeprefix("repo:"))
+            if canon:
+                out.append(f"repo:{canon}")
+                continue
+        out.append(tok)
+    return out
+
+
+def canonicalize_exclusive_key(raw: object) -> str | None:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    return cleaned or None
+
+
 def compare_normalized_create_request(
     existing: Mapping[str, Any],
     req: Mapping[str, Any],
     *,
     client: Any = None,
 ) -> RequestMatchState:
-    """Compare an existing task against ``req``, returning ``unreadable`` if payload cannot be read."""
+    """Compare an existing task against ``req``, handling spilled ``blob:`` payloads."""
     if str(existing.get("title") or "") != str(req.get("title") or ""):
         return "mismatch"
     if str(existing.get("prompt") or "") != str(req.get("prompt") or ""):
@@ -556,21 +580,23 @@ def compare_normalized_create_request(
         req.get("execution_mode") or "legacy"
     ):
         return "mismatch"
-    for list_field in ("requires", "excludes", "labels"):
-        ex_list = list(existing.get(list_field) or [])
-        req_list = list(req.get(list_field) or [])
-        if ex_list != req_list:
+    for sel_field in ("requires", "excludes"):
+        ex_sel = canonicalize_selector_list(list(existing.get(sel_field) or []))
+        req_sel = canonicalize_selector_list(list(req.get(sel_field) or []))
+        if ex_sel != req_sel:
             return "mismatch"
-    ex_aff = dict(existing.get("affinity") or {})
-    req_aff = dict(req.get("affinity") or {})
-    if ex_aff != req_aff:
+    if list(existing.get("labels") or []) != list(req.get("labels") or []):
+        return "mismatch"
+    if dict(existing.get("affinity") or {}) != dict(req.get("affinity") or {}):
+        return "mismatch"
+    if canonicalize_exclusive_key(existing.get("exclusive_key")) != canonicalize_exclusive_key(
+        req.get("exclusive_key")
+    ):
         return "mismatch"
     for opt_field in (
-        "payload_ref",
         "target_machine",
         "target_worktree",
         "target_repo",
-        "exclusive_key",
         "source",
         "origin_ref",
         "evaluator_ref",
@@ -588,12 +614,32 @@ def compare_normalized_create_request(
     req_nb = float(req.get("not_before") or 0.0)
     if abs(ex_nb - req_nb) > 1e-6:
         return "mismatch"
+
+    ex_ref = existing.get("payload_ref") or None
+    req_ref = req.get("payload_ref") or None
     req_inline = req.get("payload_inline")
-    has_payload = bool(existing.get("has_payload") or existing.get("payload_inline") is not None)
+    spilled_inline = (
+        req_ref is None
+        and isinstance(req_inline, str)
+        and isinstance(ex_ref, str)
+        and ex_ref.startswith("blob:")
+    )
+    if not spilled_inline and ex_ref != req_ref:
+        return "mismatch"
+
+    has_payload = bool(
+        existing.get("has_payload")
+        or existing.get("payload_inline") is not None
+        or (req_ref is None and isinstance(ex_ref, str) and ex_ref.startswith("blob:"))
+    )
     if req_inline is None:
         return "mismatch" if has_payload else "match"
     if "payload_inline" in existing and existing.get("payload_inline") is not None:
         return "match" if str(existing.get("payload_inline")) == str(req_inline) else "mismatch"
+    if spilled_inline and isinstance(ex_ref, str):
+        expected_blob = "blob:" + hashlib.sha256(str(req_inline).encode("utf-8")).hexdigest()
+        if ex_ref != expected_blob:
+            return "mismatch"
     if not has_payload:
         return "mismatch"
     payload_fn = getattr(client, "payload", None)

@@ -15,9 +15,10 @@ from typing import Any, cast
 
 from . import workspace_creation_cli
 from .cli_mode_provider import _cmd_create_cli, _portable_provider_run as _portable_provider_run
-from .client_protocol_floor import connection_refused, hold_protocol_floor as _hold_protocol_floor
+from .client_protocol_floor import connection_refused, hold_protocol_floor
 
 _connection_refused = connection_refused
+_hold_protocol_floor = hold_protocol_floor
 
 _COMPANION_SEED_HEADS_UP = (
     "Heads-up: you are an agent-bridge companion agent, not an agent-dispatch "
