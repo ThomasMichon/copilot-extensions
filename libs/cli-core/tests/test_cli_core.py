@@ -918,6 +918,8 @@ def test_posix_ownership_loss_cached_owner_probe_and_long_settling_replay(
     def fake_ps(
         cmd: list[str], *a: object, **kw: object
     ) -> subprocess.CompletedProcess[str]:
+        if len(cmd) >= 3 and cmd[2] == "ppid=":
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{os.getpid()}\n", stderr="")
         ps_owner_calls.append(int(cmd[4]))
         state = "Z\n" if child_zombie[0] else "S\n"
         return subprocess.CompletedProcess(cmd, 0, stdout=state, stderr="")
@@ -941,6 +943,38 @@ def test_posix_ownership_loss_cached_owner_probe_and_long_settling_replay(
     zt.join(timeout=2.0)
     assert rc_ok == 0 and lost2 == [False]
     assert 1 <= len(ps_owner_calls) <= 2
+    monkeypatch.undo()
+
+    # 2b. External reaper consuming child DURING `on_settling()` sets `ownership_lost=True`
+    #     and skips `os.killpg` instead of signaling a potentially reused PGID!
+    settling_killpg: list[int] = []
+    reaped_in_callback = [False]
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(
+        os, "killpg", lambda pgid, _sig: settling_killpg.append(pgid), raising=False
+    )
+    monkeypatch.setattr(os, "P_PID", 1, raising=False)
+    monkeypatch.setattr(os, "WEXITED", 4, raising=False)
+    monkeypatch.setattr(os, "WNOWAIT", 0x01000000, raising=False)
+
+    def waitid_until_callback(*_a: object) -> object:
+        if reaped_in_callback[0]:
+            raise ChildProcessError()
+        return SimpleNamespace(si_pid=765432)
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(os, "waitid", waitid_until_callback, raising=False)
+    lost_cb = [False]
+    rc_cb = jobs_mod._wait_and_settle_posix_scope(
+        _DummyPosixProc(),  # type: ignore[arg-type]
+        None,
+        timeout=1.0,
+        command=["cmd"],
+        ownership_lost=lost_cb,
+        on_settling=lambda: reaped_in_callback.__setitem__(0, True),
+    )
+    assert lost_cb == [True] and rc_cb is None and settling_killpg == []
     monkeypatch.undo()
 
     # 3. Same-key replay waits through an active `settling = 1` drain longer than 450 ms
@@ -1048,7 +1082,6 @@ def test_posix_ownership_loss_cached_owner_probe_and_long_settling_replay(
             return 0
 
     import ctypes
-    from types import SimpleNamespace
 
     fake_windll = SimpleNamespace(kernel32=_FakeK32())
     monkeypatch.setattr(sys, "platform", "win32")
@@ -1228,33 +1261,53 @@ def test_active_job_lock_abandoned_owner_and_cleanup_exception_receipt(
     receipt = json.loads(ledger._outcome_receipt_path(dead_row.job_id).read_text("utf-8"))
     assert receipt["status"] == "failed"
 
-    # 3b. When `_terminate_process_scope` raises while a child is STILL running, the outcome
-    #     stays unsettled (`running`) until the child actually exits!
+    # 3b. Pre-`_update_pid` failure prevents the gated child from ever executing effects
+    #     even if `_terminate_process_scope` also raises!
     def boom_terminate_leave_alive(*_a: object, **_kw: object) -> None:
         raise TimeoutError("simulated cleanup failure leaving child alive")
 
-    def resume_then_boom(_jid: str, _pid: int) -> None:
-        raise RuntimeError("trigger except with live child")
+    never_started = tmp_path / "gated-pre-pid-effect.txt"
+    gated_cmd = [
+        sys.executable,
+        "-c",
+        f"import pathlib; pathlib.Path({str(never_started)!r}).write_text('ran')",
+    ]
+    monkeypatch.setattr(ledger, "_update_pid", boom_update)
+    monkeypatch.setattr(jobs_mod, "_terminate_process_scope", boom_terminate_leave_alive)
+    with pytest.raises(TimeoutError, match="leaving child alive"):
+        ledger.run_command(gated_cmd, idempotency_key="gated-pre-pid-key")
+    monkeypatch.undo()
+    time.sleep(0.25)
+    assert not never_started.exists()
 
-    orig_assign = jobs_mod._WindowsJobScope.assign
-
-    def assign_and_resume(
-        self: jobs_mod._WindowsJobScope, proc: subprocess.Popen[bytes]
-    ) -> None:
-        orig_assign(self, proc)
-        self.resume(proc)
-
-    surviving_cmd = [sys.executable, "-c", "import time; time.sleep(0.35)"]
-    monkeypatch.setattr(jobs_mod._WindowsJobScope, "assign", assign_and_resume)
+    # 3c. Post-`_update_pid` failure (child already resumed with recorded `pid` in SQLite)
+    #     when `_terminate_process_scope` raises keeps the outcome unsettled (`running`)
+    #     until the surviving child actually exits!
+    surviving_cmd = [sys.executable, "-c", "import time; time.sleep(0.45)"]
     monkeypatch.setattr(jobs_mod._WindowsJobScope, "close", lambda _self: None)
-    monkeypatch.setattr(ledger, "_update_pid", resume_then_boom)
+    if sys.platform == "win32":
+        orig_resume = jobs_mod._WindowsJobScope.resume
+
+        def resume_and_fail(
+            self: jobs_mod._WindowsJobScope, proc: subprocess.Popen[bytes]
+        ) -> None:
+            orig_resume(self, proc)
+            raise RuntimeError("trigger except after pid persisted and child resumed")
+
+        monkeypatch.setattr(jobs_mod._WindowsJobScope, "resume", resume_and_fail)
+    else:
+        def wait_and_fail(*_a: object, **_kw: object) -> int | None:
+            raise RuntimeError("trigger except after pid persisted and child resumed")
+
+        monkeypatch.setattr(jobs_mod, "_wait_and_settle_posix_scope", wait_and_fail)
     monkeypatch.setattr(jobs_mod, "_terminate_process_scope", boom_terminate_leave_alive)
     with pytest.raises(TimeoutError, match="leaving child alive"):
         ledger.run_command(surviving_cmd, idempotency_key="cleanup-live-child-key")
     monkeypatch.undo()
 
     live_row = next(j for j in ledger.list_jobs() if j.idempotency_key == "cleanup-live-child-key")
-    if live_row.pid is not None and jobs_mod.pid_is_alive(live_row.pid):
+    assert live_row.pid is not None
+    if jobs_mod.pid_is_alive(live_row.pid):
         assert live_row.status == "running" and live_row.ended_at is None
         assert not ledger._outcome_receipt_path(live_row.job_id).exists()
     settled_live, _ = ledger.run_command(

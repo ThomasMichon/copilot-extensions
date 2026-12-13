@@ -52,6 +52,20 @@ from ._job_models import (
 _CREATE_NO_WINDOW = 0x08000000
 _CREATE_SUSPENDED = 0x00000004
 _STILL_ACTIVE = 259
+_POSIX_GATE_TRAMPOLINE = (
+    "import os, sys\n"
+    "gf, ef = int(sys.argv[1]), int(sys.argv[2])\n"
+    "os.set_inheritable(ef, False)\n"
+    "tok = os.read(gf, 1)\n"
+    "os.close(gf)\n"
+    "if tok != b'1':\n"
+    "    raise SystemExit(125)\n"
+    "try:\n"
+    "    os.execvp(sys.argv[3], sys.argv[3:])\n"
+    "except OSError as exc:\n"
+    "    os.write(ef, f'{exc.errno or 2}:{exc.strerror or str(exc)}'.encode('utf-8'))\n"
+    "    raise SystemExit(127)\n"
+)
 
 
 _HAS_PROCFS: bool = sys.platform != "win32" and Path("/proc/self/stat").is_file()
@@ -274,6 +288,10 @@ def _wait_and_settle_posix_scope(
     if on_settling is not None:
         with contextlib.suppress(OSError, sqlite3.Error):
             on_settling()
+
+    if sys.platform != "win32" and proc.returncode is None and not ownership_lost[0]:
+        if not _posix_child_still_owned(proc.pid):
+            ownership_lost[0] = True
 
     if ownership_lost[0]:
         _drain_sentinel_pipe(sentinel_r, max_wait=2.0)
@@ -770,6 +788,9 @@ class JobLedger:
             proc: subprocess.Popen[bytes] | None = None
             sentinel_r: int | None = None
             sentinel_w: int | None = None
+            gate_w: int | None = None
+            err_r: int | None = None
+            posix_released = False
             ownership_lost: list[bool] = [False]
             win_job = _WindowsJobScope(0)
             try:
@@ -803,22 +824,47 @@ class JobLedger:
                             status = "timed_out"
                     else:
                         sentinel_r, sentinel_w = os.pipe()
+                        gate_r, gate_w = os.pipe()
+                        err_r, err_w = os.pipe()
                         os.set_inheritable(sentinel_w, True)
+                        os.set_inheritable(gate_r, True)
+                        os.set_inheritable(err_w, True)
                         try:
                             proc = subprocess.Popen(
-                                list(command),
+                                [
+                                    sys.executable,
+                                    "-c",
+                                    _POSIX_GATE_TRAMPOLINE,
+                                    str(gate_r),
+                                    str(err_w),
+                                    *command,
+                                ],
                                 cwd=work_dir,
                                 env=child_env,
                                 stdin=subprocess.DEVNULL,
                                 stdout=out_fh,
                                 stderr=err_fh,
                                 start_new_session=True,
-                                pass_fds=(sentinel_w,),
+                                pass_fds=(sentinel_w, gate_r, err_w),
                             )
                         finally:
-                            os.close(sentinel_w)
+                            for child_fd in (sentinel_w, gate_r, err_w):
+                                with contextlib.suppress(OSError):
+                                    os.close(child_fd)
                             sentinel_w = None
                         self._update_pid(job_id, proc.pid)
+                        os.write(gate_w, b"1")
+                        os.close(gate_w)
+                        gate_w = None
+                        posix_released = True
+                        exec_err = os.read(err_r, 4096)
+                        os.close(err_r)
+                        err_r = None
+                        if exec_err:
+                            _reap_owned_posix_child(proc, ownership_lost)
+                            code_str, _, msg = exec_err.decode("utf-8", errors="replace").partition(":")
+                            err_no = int(code_str) if code_str.isdigit() else 2
+                            raise OSError(err_no, msg or "execvp failed", command[0])
                         try:
                             rc = _wait_and_settle_posix_scope(
                                 proc,
@@ -843,6 +889,10 @@ class JobLedger:
                             rc = 124
                             status = "timed_out"
             except BaseException:
+                if gate_w is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(gate_w)
+                    gate_w = None
                 cleanup_failed = False
                 try:
                     _terminate_process_scope(
@@ -853,6 +903,9 @@ class JobLedger:
                     raise
                 finally:
                     win_job.close()
+                    if sys.platform != "win32" and proc is not None and not posix_released:
+                        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                            proc.wait(timeout=2)
                     child_still_running = (
                         cleanup_failed
                         and proc is not None
@@ -868,12 +921,10 @@ class JobLedger:
                             terminal_persisted = True
                 raise
             finally:
-                if sentinel_w is not None:
-                    with contextlib.suppress(OSError):
-                        os.close(sentinel_w)
-                if sentinel_r is not None:
-                    with contextlib.suppress(OSError):
-                        os.close(sentinel_r)
+                for leftover_fd in (gate_w, err_r, sentinel_w, sentinel_r):
+                    if leftover_fd is not None:
+                        with contextlib.suppress(OSError):
+                            os.close(leftover_fd)
                 win_job.close()
 
             ended_ts = _utc_now_iso()
