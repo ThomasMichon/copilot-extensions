@@ -13,7 +13,7 @@ FORBIDDEN = (
 )
 
 
-def test_borrowing_containers_skill_contract():
+def test_borrowing_containers_skill_contract() -> None:
     assert SKILL.is_file()
     text = SKILL.read_text(encoding="utf-8")
     lowered = text.lower()
