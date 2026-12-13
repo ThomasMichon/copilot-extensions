@@ -4,14 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
-import pytest
 from fleet_manager.gateway_service_handler import (
     BoundedServiceResponse,
     CallerContext,
@@ -159,6 +155,7 @@ def test_watch_gateway_and_repository_gateway_accept_webhook_ping(tmp_path: Path
         now = 1_700_000_000
         # 1. Fleet Gateway channel (/v1/watch/<target>/webhook-ping)
         store_gw = ReplayStore(tmp_path / "gw", "ns-gw", clock=lambda: now)
+        store_gw.provision()
         scope = ConsumerScope("consumer-1", "acc-1", "owner/project")
         wakes: list[str] = []
 
@@ -174,6 +171,38 @@ def test_watch_gateway_and_repository_gateway_accept_webhook_ping(tmp_path: Path
             bindings=(WatchScopeBinding("caller-1", "project", scope),),
             on_wake=record_gw_wake,
         )
+        # Fleet capabilities advertises webhook-ping via header while preserving legacy JSON body.
+        gw_cap_req = ServiceRequest(
+            CallerContext("fleet-a", "gw-a", "slot-a", "caller-1", now + 60),
+            "GET",
+            "/v1/watch/project/capabilities",
+            (),
+            b"",
+        )
+        gw_cap_resp = await gw.handle(gw_cap_req)
+        assert isinstance(gw_cap_resp, ServiceResponse)
+        assert gw_cap_resp.status == 200
+        ct = dict(gw_cap_resp.headers).get("content-type", "")
+        assert ct.startswith("application/json")
+        assert 'webhook-ping="v1"' in ct
+        assert set(json.loads(gw_cap_resp.body)) == {
+            "protocol", "operations", "max_batch", "max_batch_bytes", "receipt_retention_seconds",
+        }
+
+        # Legacy Fleet peer (on_wake=None) omits webhook-ping param and returns 503.
+        gw_legacy = WatchGateway(
+            store_gw,
+            fleet="fleet-a",
+            gateway="gw-a",
+            slot="slot-a",
+            bindings=(WatchScopeBinding("caller-1", "project", scope),),
+            on_wake=None,
+        )
+        legacy_cap = await gw_legacy.handle(gw_cap_req)
+        assert isinstance(legacy_cap, ServiceResponse)
+        assert legacy_cap.status == 200
+        assert "webhook-ping=" not in dict(legacy_cap.headers).get("content-type", "")
+
         req = ServiceRequest(
             CallerContext("fleet-a", "gw-a", "slot-a", "caller-1", now + 60),
             "POST",
@@ -181,6 +210,11 @@ def test_watch_gateway_and_repository_gateway_accept_webhook_ping(tmp_path: Path
             (("content-type", "application/json"),),
             json.dumps({"event": "pull_request", "delivery_id": "d-1"}).encode("utf-8"),
         )
+        legacy_ping = await gw_legacy.handle(req)
+        assert isinstance(legacy_ping, ServiceResponse)
+        assert legacy_ping.status == 503
+        assert json.loads(legacy_ping.body)["error"] == "webhook_ping_unavailable"
+
         resp = await gw.handle(req)
         assert isinstance(resp, (ServiceResponse, BoundedServiceResponse))
         assert resp.status == 202
@@ -258,116 +292,5 @@ def test_watch_gateway_and_repository_gateway_accept_webhook_ping(tmp_path: Path
         parsed = json.loads(loc_resp.body)
         assert parsed["result"] == {"accepted": True, "coalesced": False, "target": "project"}
         assert loc_wakes == ["project"]
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux private local ingress required")
-def test_local_client_webhook_ping_over_real_ingress_new_and_legacy_peer(tmp_path: Path) -> None:
-    from agent_pull_requests_service.local_client import LocalClient, LocalWebhookUnsupported
-
-    from agent_pull_requests.watch_local import LocalIngress
-
-    async def scenario() -> None:
-        now = int(time.time())
-        identity = RepositoryIdentity(
-            namespace="ns-unix",
-            provider="gitea",
-            endpoint="https://forge.example",
-            account="observer",
-            repo="owner/project",
-        )
-        loc_scope = ConsumerScope("consumer-1", identity.key, "owner/project")
-
-        # 1. Modern peer advertises webhook_ping and accepts bound POST -> 202.
-        store_new = ReplayStore(
-            tmp_path / "new",
-            "ns-unix",
-            clock=lambda: now,
-            repository_cache=True,
-            repository_continuing=True,
-            repository_activity=True,
-        )
-        proj_new = RepositoryProjection(store_new, (identity,))
-        wakes: list[str] = []
-
-        def record_wake(target: str) -> dict[str, Any]:
-            wakes.append(target)
-            return {"accepted": True, "coalesced": False, "target": target}
-
-        gw_new = WatchGateway(
-            store_new,
-            fleet=None,
-            gateway=None,
-            slot=None,
-            bindings=(WatchScopeBinding("caller-1", "project", loc_scope),),
-            local=True,
-            repositories=proj_new,
-            on_wake=record_wake,
-        )
-        with tempfile.TemporaryDirectory(prefix="aprwh-") as sock_dir:
-            sock_path = Path(sock_dir) / "new.sock"
-            ingress = LocalIngress(
-                path=sock_path,
-                namespace="ns-unix",
-                peers=((os.getuid(), "caller-1"),),
-                handler=gw_new.handle_local,
-                operation_seconds=30,
-            )
-            stop = asyncio.Event()
-            task = asyncio.create_task(ingress.run(stop))
-            try:
-                await asyncio.wait_for(ingress.connected.wait(), timeout=5.0)
-                client = LocalClient(sock_path, "ns-unix", "project")
-                result = await asyncio.to_thread(
-                    client.webhook_ping, event="pull_request", delivery_id="unix-1",
-                )
-                assert client.webhook_ping_supported is True
-                assert result == {"accepted": True, "coalesced": False, "target": "project"}
-                assert wakes == ["project"]
-            finally:
-                stop.set()
-                await task
-
-        # 2. Legacy peer omits webhook_ping capability -> explicit LocalWebhookUnsupported.
-        store_old = ReplayStore(
-            tmp_path / "old",
-            "ns-unix",
-            clock=lambda: now,
-            repository_cache=True,
-            repository_continuing=True,
-            repository_activity=True,
-        )
-        proj_old = RepositoryProjection(store_old, (identity,))
-        gw_old = WatchGateway(
-            store_old,
-            fleet=None,
-            gateway=None,
-            slot=None,
-            bindings=(WatchScopeBinding("caller-1", "project", loc_scope),),
-            local=True,
-            repositories=proj_old,
-            on_wake=None,
-        )
-        with tempfile.TemporaryDirectory(prefix="aprwh-") as sock_dir:
-            sock_path = Path(sock_dir) / "old.sock"
-            ingress = LocalIngress(
-                path=sock_path,
-                namespace="ns-unix",
-                peers=((os.getuid(), "caller-1"),),
-                handler=gw_old.handle_local,
-                operation_seconds=30,
-            )
-            stop = asyncio.Event()
-            task = asyncio.create_task(ingress.run(stop))
-            try:
-                await asyncio.wait_for(ingress.connected.wait(), timeout=5.0)
-                client = LocalClient(sock_path, "ns-unix", "project")
-                with pytest.raises(LocalWebhookUnsupported):
-                    await asyncio.to_thread(client.webhook_ping, event="pull_request")
-                assert client.webhook_ping_supported is False
-            finally:
-                stop.set()
-                await task
 
     asyncio.run(scenario())

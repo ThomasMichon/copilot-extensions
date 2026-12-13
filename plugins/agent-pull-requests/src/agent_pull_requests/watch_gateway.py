@@ -468,6 +468,8 @@ class WatchGateway:
             media_type = content_type(
                 self.store.registration_admission if operation == "capabilities" else None,
             )
+            if operation == "capabilities" and self.on_wake is not None:
+                media_type = f'{media_type}; webhook-ping="v1"'
         except ReplayBindingMismatch:
             return _response(409, {"error": "watch_binding_mismatch"})
         except RequestDisconnected:

@@ -20,6 +20,9 @@ MAX_WEBHOOK_BYTES = 262_144
 REFRESH_EVENTS: frozenset[str] = frozenset(
     {
         "pull_request",
+        "pull_request_approved",
+        "pull_request_rejected",
+        "pull_request_comment",
         "pull_request_review",
         "pull_request_review_comment",
         "pull_request_review_thread",

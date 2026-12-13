@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
+import os
+import sys
+import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -91,6 +97,9 @@ def test_verify_webhook_signature_github_and_gitea_and_fail_closed() -> None:
     )
     assert classify_webhook_event("ping") == "ping"
     assert classify_webhook_event("pull_request") == "refresh"
+    assert classify_webhook_event("pull_request_approved") == "refresh"
+    assert classify_webhook_event("pull_request_rejected") == "refresh"
+    assert classify_webhook_event("pull_request_comment") == "refresh"
     assert classify_webhook_event("pull_request_review") == "refresh"
     assert classify_webhook_event("star") == "ignore"
 
@@ -135,6 +144,28 @@ def test_http_master_webhook_routes_end_to_end() -> None:
             assert doc["event"] == "pull_request"
         assert reader.pings == [("pull_request", "gitea-deliv-1")]
 
+        # 1b. Gitea review event names (pull_request_approved/rejected/comment) wake observer.
+        for idx, gitea_ev in enumerate(
+            ("pull_request_approved", "pull_request_rejected", "pull_request_comment"), start=2,
+        ):
+            ev_body = json.dumps({"action": "reviewed", "number": 7}).encode("utf-8")
+            ev_req = urllib.request.Request(
+                server.url + "/v1/webhooks/project",
+                data=ev_body,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Gitea-Event": gitea_ev,
+                    "X-Gitea-Delivery": f"gitea-deliv-{idx}",
+                    "X-Gitea-Signature": _hmac_hex(secret, ev_body),
+                },
+            )
+            with urllib.request.urlopen(ev_req, timeout=5) as resp:
+                assert resp.status == 202
+                ev_doc = json.loads(resp.read().decode("utf-8"))
+                assert ev_doc["accepted"] is True and ev_doc["event"] == gitea_ev
+        assert len(reader.pings) == 4
+
         # 2. Valid GitHub ping event returns 200 pong without waking a cycle.
         ping_body = b'{"zen":"keep it fast"}'
         req_ping = urllib.request.Request(
@@ -150,7 +181,7 @@ def test_http_master_webhook_routes_end_to_end() -> None:
         with urllib.request.urlopen(req_ping, timeout=5) as resp:
             assert resp.status == 200
             assert json.loads(resp.read().decode("utf-8"))["pong"] is True
-        assert len(reader.pings) == 1
+        assert len(reader.pings) == 4
 
         # 3. Ignored event (e.g. star) returns 202 ignored without waking.
         star_body = b'{"action":"created"}'
@@ -167,7 +198,7 @@ def test_http_master_webhook_routes_end_to_end() -> None:
         with urllib.request.urlopen(req_star, timeout=5) as resp:
             assert resp.status == 202
             assert json.loads(resp.read().decode("utf-8"))["ignored"] is True
-        assert len(reader.pings) == 1
+        assert len(reader.pings) == 4
 
         # 4. Invalid signature -> 401; Origin -> 403; oversized -> 413; unknown target -> 403.
         for path, data, hdrs, expected_code in [
@@ -347,3 +378,121 @@ def test_http_master_unconfigured_webhook_returns_404() -> None:
     finally:
         server.close()
         thread.join(timeout=5)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux private local ingress required")
+def test_local_client_webhook_ping_over_real_ingress_new_and_legacy_peer(tmp_path: Path) -> None:
+    if sys.platform != "linux":
+        return
+    from agent_pull_requests.repository_contract import RepositoryIdentity
+    from agent_pull_requests.repository_projection import RepositoryProjection
+    from agent_pull_requests.watch_gateway import WatchGateway, WatchScopeBinding
+    from agent_pull_requests.watch_local import LocalIngress
+    from agent_pull_requests.watch_replay import ConsumerScope
+    from agent_pull_requests.watch_replay_store import ReplayStore
+
+    from agent_pull_requests_service.local_client import LocalClient
+
+    async def scenario() -> None:
+        now = int(time.time())
+        identity = RepositoryIdentity(
+            namespace="ns-unix",
+            provider="gitea",
+            endpoint="https://forge.example",
+            account="observer",
+            repo="owner/project",
+        )
+        loc_scope = ConsumerScope("consumer-1", identity.key, "owner/project")
+
+        # 1. Modern peer advertises webhook_ping and accepts bound POST -> 202.
+        store_new = ReplayStore(
+            tmp_path / "new",
+            "ns-unix",
+            clock=lambda: now,
+            repository_cache=True,
+            repository_continuing=True,
+            repository_activity=True,
+        )
+        proj_new = RepositoryProjection(store_new, (identity,))
+        wakes: list[str] = []
+
+        def record_wake(target: str) -> dict[str, Any]:
+            wakes.append(target)
+            return {"accepted": True, "coalesced": False, "target": target}
+
+        gw_new = WatchGateway(
+            store_new,
+            fleet=None,
+            gateway=None,
+            slot=None,
+            bindings=(WatchScopeBinding("caller-1", "project", loc_scope),),
+            local=True,
+            repositories=proj_new,
+            on_wake=record_wake,
+        )
+        with tempfile.TemporaryDirectory(prefix="aprwh-") as sock_dir:
+            sock_path = Path(sock_dir) / "new.sock"
+            ingress = LocalIngress(
+                path=sock_path,
+                namespace="ns-unix",
+                peers=((os.getuid(), "caller-1"),),
+                handler=gw_new.handle_local,
+                operation_seconds=30,
+            )
+            stop = asyncio.Event()
+            task = asyncio.create_task(ingress.run(stop))
+            try:
+                await asyncio.wait_for(ingress.connected.wait(), timeout=5.0)
+                client = LocalClient(sock_path, "ns-unix", "project")
+                result = await asyncio.to_thread(
+                    client.webhook_ping, event="pull_request", delivery_id="unix-1",
+                )
+                assert client.webhook_ping_supported is True
+                assert result == {"accepted": True, "coalesced": False, "target": "project"}
+                assert wakes == ["project"]
+            finally:
+                stop.set()
+                await task
+
+        # 2. Legacy peer omits webhook_ping capability -> explicit LocalWebhookUnsupported.
+        store_old = ReplayStore(
+            tmp_path / "old",
+            "ns-unix",
+            clock=lambda: now,
+            repository_cache=True,
+            repository_continuing=True,
+            repository_activity=True,
+        )
+        proj_old = RepositoryProjection(store_old, (identity,))
+        gw_old = WatchGateway(
+            store_old,
+            fleet=None,
+            gateway=None,
+            slot=None,
+            bindings=(WatchScopeBinding("caller-1", "project", loc_scope),),
+            local=True,
+            repositories=proj_old,
+            on_wake=None,
+        )
+        with tempfile.TemporaryDirectory(prefix="aprwh-") as sock_dir:
+            sock_path = Path(sock_dir) / "old.sock"
+            ingress = LocalIngress(
+                path=sock_path,
+                namespace="ns-unix",
+                peers=((os.getuid(), "caller-1"),),
+                handler=gw_old.handle_local,
+                operation_seconds=30,
+            )
+            stop = asyncio.Event()
+            task = asyncio.create_task(ingress.run(stop))
+            try:
+                await asyncio.wait_for(ingress.connected.wait(), timeout=5.0)
+                client = LocalClient(sock_path, "ns-unix", "project")
+                with pytest.raises(LocalWebhookUnsupported):
+                    await asyncio.to_thread(client.webhook_ping, event="pull_request")
+                assert client.webhook_ping_supported is False
+            finally:
+                stop.set()
+                await task
+
+    asyncio.run(scenario())
