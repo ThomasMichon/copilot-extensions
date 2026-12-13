@@ -26,17 +26,17 @@ from agent_cli_core import (
 )
 from agent_killswitch import tripped
 
-from .cli_idempotency import (
-    IdempotencyLedger,
-    ReconcileResult,
-    reconcile_github_create,
-    reconcile_github_merge,
-)
+from .cli_idempotency import IdempotencyLedger, ReconcileResult
 from .cli_mentions import (
     prepare_sanitized_namespace as prepare_sanitized_namespace,
 )
 from .cli_mentions import (
     sanitize_outbound_mentions as sanitize_outbound_mentions,
+)
+from .cli_reconcile import (
+    capture_github_create_attempt_meta,
+    reconcile_github_create,
+    reconcile_github_merge,
 )
 from .github_contract import parse_repo_slug, validate_repo_slug
 from .github_peer import graphql_pr_args
@@ -564,6 +564,7 @@ def run_converged_create(
                 claimant_dir=claimant_dir,
                 journal_claim=journal_claim,
                 raw_key=raw_key,
+                attempt_meta=ledger.get_attempt_meta(scope, raw_key),
             )
 
         try:
@@ -582,7 +583,17 @@ def run_converged_create(
 
     try:
         if ledger is not None:
-            ledger.mark_dispatched(scope, raw_key, token)
+            attempt_meta = capture_github_create_attempt_meta(
+                args.repo,
+                args.head,
+                args.base,
+                eff_title,
+                eff_body,
+                bool(args.draft),
+            )
+            ledger.mark_dispatched(
+                scope, raw_key, token, attempt_meta=attempt_meta
+            )
         result = github_create(
             args.repo, args.head, args.base, eff_title, eff_body, bool(args.draft)
         )

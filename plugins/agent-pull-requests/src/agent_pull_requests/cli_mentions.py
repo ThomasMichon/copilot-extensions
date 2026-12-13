@@ -18,19 +18,18 @@ _MENTION_AT_RE = re.compile(
 _NON_MENTION_PREFIX = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.-+"
 )
-_PARAGRAPH_SPLIT_RE = re.compile(r"(\r?\n[ \t]*\r?\n+)")
+_BLANK_LINE_RE = re.compile(r"\r?\n[ \t]*\r?\n")
 
 
-def _find_code_span_close(paragraph: str, start: int, tick_len: int) -> int:
-    """Find matching exact-length closing backtick run in ``paragraph`` per CommonMark."""
-    n = len(paragraph)
+def _find_code_span_close(chunk: str, start: int, tick_len: int, limit: int) -> int:
+    """Find matching exact-length closing backtick run before ``limit`` per CommonMark."""
     pos = start
-    while pos < n:
-        nxt = paragraph.find("`", pos)
+    while pos < limit:
+        nxt = chunk.find("`", pos, limit)
         if nxt == -1:
             return -1
         run_end = nxt
-        while run_end < n and paragraph[run_end] == "`":
+        while run_end < limit and chunk[run_end] == "`":
             run_end += 1
         if (run_end - nxt) == tick_len:
             return run_end
@@ -51,65 +50,69 @@ def _consume_url_end(paragraph: str, start: int, raw_end: int) -> int:
     return end
 
 
-def _sanitize_paragraph(paragraph: str) -> str:
-    if not paragraph or "@" not in paragraph:
-        return paragraph
+def _sanitize_unfenced_chunk(chunk: str) -> str:
+    """Scan escapes, HTML comments, code spans, URLs, and ``@mentions`` in one pass."""
+    if not chunk or "@" not in chunk:
+        return chunk
     out: list[str] = []
-    n = len(paragraph)
+    n = len(chunk)
     idx = 0
     prev_unescaped_tick = False
     while idx < n:
-        ch = paragraph[idx]
-        if ch == "\\" and (idx + 1) < n and paragraph[idx + 1] in _ASCII_PUNCT:
-            out.append(paragraph[idx : idx + 2])
+        ch = chunk[idx]
+        if ch == "\\" and (idx + 1) < n and chunk[idx + 1] in _ASCII_PUNCT:
+            out.append(chunk[idx : idx + 2])
             idx += 2
             prev_unescaped_tick = False
             continue
-        if paragraph.startswith("<!--", idx):
-            comment_end = paragraph.find("-->", idx + 4)
+        if chunk.startswith("<!--", idx):
+            comment_end = chunk.find("-->", idx + 4)
             if comment_end != -1:
-                out.append(paragraph[idx : comment_end + 3])
+                out.append(chunk[idx : comment_end + 3])
                 idx = comment_end + 3
                 prev_unescaped_tick = False
                 continue
         if ch == "`":
             run_end = idx
-            while run_end < n and paragraph[run_end] == "`":
+            while run_end < n and chunk[run_end] == "`":
                 run_end += 1
-            span_close = _find_code_span_close(paragraph, run_end, run_end - idx)
+            blank_m = _BLANK_LINE_RE.search(chunk, run_end)
+            para_limit = blank_m.start() if blank_m is not None else n
+            span_close = _find_code_span_close(
+                chunk, run_end, run_end - idx, para_limit
+            )
             if span_close != -1:
-                out.append(paragraph[idx:span_close])
+                out.append(chunk[idx:span_close])
                 idx = span_close
-                prev_unescaped_tick = False
             else:
-                out.append(paragraph[idx:run_end])
+                out.append(chunk[idx:run_end])
                 idx = run_end
-                prev_unescaped_tick = True
+            prev_unescaped_tick = True
             continue
         if ch == "<":
-            auto_m = _AUTOLINK_AT_RE.match(paragraph, idx)
+            auto_m = _AUTOLINK_AT_RE.match(chunk, idx)
             if auto_m is not None:
                 out.append(auto_m.group(0))
                 idx = auto_m.end()
                 prev_unescaped_tick = False
                 continue
         if ch == "h" and (
-            paragraph.startswith("https://", idx) or paragraph.startswith("http://", idx)
+            chunk.startswith("https://", idx) or chunk.startswith("http://", idx)
         ):
-            url_m = _URL_AT_RE.match(paragraph, idx)
+            url_m = _URL_AT_RE.match(chunk, idx)
             if url_m is not None:
-                url_end = _consume_url_end(paragraph, idx, url_m.end())
-                out.append(paragraph[idx:url_end])
+                url_end = _consume_url_end(chunk, idx, url_m.end())
+                out.append(chunk[idx:url_end])
                 idx = url_end
                 prev_unescaped_tick = False
                 continue
         if ch == "@":
-            prev_ch = paragraph[idx - 1] if idx > 0 else ""
+            prev_ch = chunk[idx - 1] if idx > 0 else ""
             if not prev_ch or prev_ch not in _NON_MENTION_PREFIX:
-                men_m = _MENTION_AT_RE.match(paragraph, idx)
+                men_m = _MENTION_AT_RE.match(chunk, idx)
                 if men_m is not None:
                     men_end = men_m.end()
-                    next_is_unescaped_tick = men_end < n and paragraph[men_end] == "`"
+                    next_is_unescaped_tick = men_end < n and chunk[men_end] == "`"
                     prefix_pad = " " if prev_unescaped_tick else ""
                     suffix_pad = " " if next_is_unescaped_tick else ""
                     out.append(f"{prefix_pad}`@{men_m.group(1)}`{suffix_pad}")
@@ -119,32 +122,6 @@ def _sanitize_paragraph(paragraph: str) -> str:
         out.append(ch)
         idx += 1
         prev_unescaped_tick = False
-    return "".join(out)
-
-
-def _sanitize_unfenced_chunk(chunk: str) -> str:
-    if not chunk or "@" not in chunk:
-        return chunk
-    out: list[str] = []
-    pos = 0
-    n = len(chunk)
-    while pos < n:
-        c_start = chunk.find("<!--", pos)
-        c_end = chunk.find("-->", c_start + 4) if c_start != -1 else -1
-        if c_start != -1 and c_end != -1:
-            before = chunk[pos:c_start]
-            if before:
-                parts = _PARAGRAPH_SPLIT_RE.split(before)
-                for p_idx, part in enumerate(parts):
-                    out.append(_sanitize_paragraph(part) if p_idx % 2 == 0 else part)
-            out.append(chunk[c_start : c_end + 3])
-            pos = c_end + 3
-        else:
-            rest = chunk[pos:]
-            parts = _PARAGRAPH_SPLIT_RE.split(rest)
-            for p_idx, part in enumerate(parts):
-                out.append(_sanitize_paragraph(part) if p_idx % 2 == 0 else part)
-            break
     return "".join(out)
 
 

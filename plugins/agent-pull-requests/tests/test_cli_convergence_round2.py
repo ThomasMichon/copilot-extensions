@@ -513,7 +513,7 @@ def test_round3_live_locks_uncertain_retention_owner_binding_and_markdown_spans(
     # 4. Crashed/abandoned `'dispatched'` reservation invokes `reconcile_fn` before redispatch:
     tok_crash, _ = ledger.acquire_or_wait("merge:github:owner/demo:9", "k-crash", "fp-c")
     ledger.mark_dispatched("merge:github:owner/demo:9", "k-crash", tok_crash)
-    _release_token_lock(tok_crash, remove_file=False)  # simulate process exit releasing OS lock
+    _release_token_lock(tok_crash)  # simulate process exit releasing OS lock
     reconcile_calls = 0
 
     def _reconcile_applied() -> tuple[str, dict[str, Any]]:
@@ -780,4 +780,211 @@ def test_round3_live_locks_uncertain_retention_owner_binding_and_markdown_spans(
         )
         assert rc_bad_m == 1
         assert "not supported" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_round4_persistent_locks_closed_reconcile_attempt_correlation_and_code_comments(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home = tmp_path / "home4"
+    home.mkdir()
+    monkeypatch.setenv("AGENT_HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+
+    # 1. Code-span context is preserved across `<!-- ... -->` substrings:
+    span_with_comment = "`prefix <!-- note --> @alice`"
+    assert cli_convergence.sanitize_outbound_mentions(span_with_comment) == span_with_comment
+    adjacent_after_comment = "`prefix <!-- note --> `@alice"
+    assert (
+        cli_convergence.sanitize_outbound_mentions(adjacent_after_comment)
+        == "`prefix <!-- note --> ` `@alice`"
+    )
+
+    # 2. Per-key lock files remain persistent on disk across release_not_attempted and complete:
+    db_path = tmp_path / "r4.sqlite3"
+    ledger = IdempotencyLedger(db_path=db_path)
+    tok_a, _ = ledger.acquire_or_wait("create:github:owner/r", "k-persist", "fp-a")
+    _, lock_file = ledger._lock_identity("create:github:owner/r", "k-persist")
+    assert lock_file.is_file()
+    ledger.release_not_attempted("create:github:owner/r", "k-persist", tok_a)
+    assert lock_file.is_file()
+    tok_b, _ = ledger.acquire_or_wait("create:github:owner/r", "k-persist", "fp-a")
+    ledger.complete(
+        "create:github:owner/r",
+        "k-persist",
+        tok_b,
+        {"repo": "owner/r", "number": 1, "url": "https://example.invalid/1", "created": True},
+    )
+    assert lock_file.is_file()
+
+    # 3. GitHub create reconciliation:
+    #    (a) Ignores historical MERGED PR (#12) captured in pre-dispatch baseline when a new
+    #        create fails before writing, allowing the retry to create PR #51!
+    #    (b) Matches a newly created PR (#50) even if it was CLOSED before the retry,
+    #        replaying #50 instead of creating a duplicate!
+    monkeypatch.setattr(cli, "_resolve_claimant_worktree_id", lambda **_k: "wt-r4")
+    monkeypatch.setattr(cli, "_journal_pr_claim", lambda *_a, **_k: None)
+
+    remote_prs: list[dict[str, Any]] = [
+        {
+            "number": 12,
+            "url": "https://github.com/owner/demo-repo/pull/12",
+            "title": "New Feature",
+            "body": "Body text",
+            "isDraft": False,
+            "headRefName": "feat/reuse",
+            "baseRefName": "main",
+            "state": "MERGED",
+            "createdAt": "2026-12-01T00:00:00Z",
+        }
+    ]
+
+    def fake_gh(_repo: str, _gh_args: list[str], **_kw: Any) -> dict[str, Any]:
+        return {"data": {"repository": {"pullRequests": {"nodes": list(remote_prs)}}}}
+
+    monkeypatch.setattr(cli, "_run_agent_worktrees_gh", fake_gh)
+
+    create_invocations = 0
+
+    def fail_before_write(*_a: Any) -> dict[str, Any]:
+        nonlocal create_invocations
+        create_invocations += 1
+        raise RuntimeError("transient connection failure before write")
+
+    monkeypatch.setattr(cli, "_github_create", fail_before_write)
+    assert (
+        cli.main(
+            [
+                "create",
+                "--repo",
+                "owner/demo-repo",
+                "--head",
+                "feat/reuse",
+                "--title",
+                "New Feature",
+                "--body",
+                "Body text",
+                "--key",
+                "k-hist-branch",
+                "--json",
+            ]
+        )
+        == 1
+    )
+    capsys.readouterr()
+
+    def succeed_create(
+        repo: str, head: str, base: str | None, title: str, _body: str, draft: bool
+    ) -> dict[str, Any]:
+        nonlocal create_invocations
+        create_invocations += 1
+        return {
+            "repo": repo,
+            "number": 51,
+            "url": "https://github.com/owner/demo-repo/pull/51",
+            "title": title,
+            "head": head,
+            "base": base,
+            "isDraft": draft,
+        }
+
+    monkeypatch.setattr(cli, "_github_create", succeed_create)
+    assert (
+        cli.main(
+            [
+                "create",
+                "--repo",
+                "owner/demo-repo",
+                "--head",
+                "feat/reuse",
+                "--title",
+                "New Feature",
+                "--body",
+                "Body text",
+                "--key",
+                "k-hist-branch",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    created_51 = json.loads(capsys.readouterr().out)
+    assert created_51["number"] == 51
+    assert create_invocations == 2
+
+    # Case (b): Create succeeds on GitHub (#50), response is lost, and #50 is CLOSED before retry:
+    def create_then_lose_response(
+        _repo: str, head: str, base: str | None, title: str, body: str, draft: bool
+    ) -> dict[str, Any]:
+        nonlocal create_invocations
+        create_invocations += 1
+        remote_prs.insert(
+            0,
+            {
+                "number": 50,
+                "url": "https://github.com/owner/demo-repo/pull/50",
+                "title": title,
+                "body": body,
+                "isDraft": draft,
+                "headRefName": head,
+                "baseRefName": base or "main",
+                "state": "CLOSED",
+                "createdAt": "2026-12-13T20:30:00Z",
+            },
+        )
+        raise RuntimeError("socket closed after server committed PR #50")
+
+    monkeypatch.setattr(cli, "_github_create", create_then_lose_response)
+    assert (
+        cli.main(
+            [
+                "create",
+                "--repo",
+                "owner/demo-repo",
+                "--head",
+                "feat/reuse",
+                "--title",
+                "Lost Response PR",
+                "--body",
+                "Closed before retry",
+                "--key",
+                "k-closed-reconcile",
+                "--json",
+            ]
+        )
+        == 1
+    )
+    capsys.readouterr()
+
+    monkeypatch.setattr(
+        cli, "_github_create", lambda *_a: pytest.fail("must reconcile #50, not duplicate")
+    )
+    assert (
+        cli.main(
+            [
+                "create",
+                "--repo",
+                "owner/demo-repo",
+                "--head",
+                "feat/reuse",
+                "--title",
+                "Lost Response PR",
+                "--body",
+                "Closed before retry",
+                "--key",
+                "k-closed-reconcile",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    replayed_50 = json.loads(capsys.readouterr().out)
+    assert replayed_50["number"] == 50
+    assert replayed_50["state"] == "closed"
+    assert replayed_50["replayed"] is True
+    assert replayed_50["created"] is False
+
 

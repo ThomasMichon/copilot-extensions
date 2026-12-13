@@ -28,6 +28,32 @@ _HELD_LOCKS_MUTEX = threading.Lock()
 _HELD_TOKEN_LOCKS: dict[str, _ActiveIdempotencyLock] = {}
 
 
+def _ensure_private_dir(path: Path, *, created_only: bool = False) -> None:
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists():
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    path.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "win32" and os.name != "nt":
+        targets = missing if created_only else [path, *missing]
+        for target in targets:
+            with contextlib.suppress(OSError):
+                os.chmod(target, 0o700)
+
+
+def _harden_sqlite_permissions(db_path: Path) -> None:
+    if sys.platform == "win32" or os.name == "nt":
+        return
+    for candidate in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+        if candidate.is_file():
+            with contextlib.suppress(OSError):
+                os.chmod(candidate, 0o600)
+
+
 def _lock_fd_nonblocking(fd: int) -> None:
     os.lseek(fd, 0, os.SEEK_SET)
     if sys.platform == "win32":
@@ -67,9 +93,14 @@ class _ActiveIdempotencyLock:
         with _ACTIVE_LOCK_MUTEX:
             if lock_key in _ACTIVE_LOCK_KEYS:
                 raise BlockingIOError("idempotency lock held in current process")
-            path.parent.mkdir(parents=True, exist_ok=True)
+            _ensure_private_dir(path.parent, created_only=False)
             flags = os.O_RDWR | os.O_CREAT
-            fd = os.open(path, flags, 0o600) if os.name != "nt" else os.open(path, flags)
+            if sys.platform != "win32" and os.name != "nt":
+                fd = os.open(path, flags, 0o600)
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, 0o600)
+            else:
+                fd = os.open(path, flags)
             try:
                 os.lseek(fd, 0, os.SEEK_SET)
                 os.write(fd, b"1")
@@ -81,7 +112,8 @@ class _ActiveIdempotencyLock:
             _ACTIVE_LOCK_KEYS.add(lock_key)
             return cls(lock_key, path, fd)
 
-    def release(self, *, remove_file: bool = False) -> None:
+    def release(self) -> None:
+        """Release the OS lock and fd while keeping the per-key lock file persistent."""
         with _ACTIVE_LOCK_MUTEX:
             fd = self._fd
             self._fd = None
@@ -92,9 +124,6 @@ class _ActiveIdempotencyLock:
                 finally:
                     with contextlib.suppress(OSError):
                         os.close(fd)
-            if remove_file:
-                with contextlib.suppress(OSError):
-                    self._path.unlink(missing_ok=True)
 
     @staticmethod
     def probe_state(lock_key: str, path: Path) -> str:
@@ -124,11 +153,11 @@ def _store_token_lock(token: str, lock: _ActiveIdempotencyLock) -> None:
         _HELD_TOKEN_LOCKS[token] = lock
 
 
-def _release_token_lock(token: str, *, remove_file: bool = False) -> None:
+def _release_token_lock(token: str) -> None:
     with _HELD_LOCKS_MUTEX:
         held = _HELD_TOKEN_LOCKS.pop(token, None)
     if held is not None:
-        held.release(remove_file=remove_file)
+        held.release()
 
 
 class IdempotencyLedger:
@@ -148,7 +177,14 @@ class IdempotencyLedger:
         return digest, self._db_path.parent / "idempotency-locks" / f"{digest}.lock"
 
     def _connect(self) -> sqlite3.Connection:
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(self._db_path.parent, created_only=False)
+        if sys.platform != "win32" and os.name != "nt" and not self._db_path.is_dir():
+            fd = os.open(self._db_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
         conn = sqlite3.connect(str(self._db_path), timeout=5.0, isolation_level=None)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
@@ -160,6 +196,7 @@ class IdempotencyLedger:
             "state TEXT NOT NULL DEFAULT 'completed', "
             "owner_token TEXT NOT NULL DEFAULT '', "
             "owner_pid INTEGER NOT NULL DEFAULT 0, "
+            "attempt_json TEXT NOT NULL DEFAULT '{}', "
             "response_json TEXT NOT NULL, "
             "recorded_at REAL NOT NULL, "
             "PRIMARY KEY (scope, idem_key))"
@@ -183,6 +220,12 @@ class IdempotencyLedger:
                 "ALTER TABLE mutation_receipts "
                 "ADD COLUMN owner_pid INTEGER NOT NULL DEFAULT 0"
             )
+        if "attempt_json" not in cols:
+            conn.execute(
+                "ALTER TABLE mutation_receipts "
+                "ADD COLUMN attempt_json TEXT NOT NULL DEFAULT '{}'"
+            )
+        _harden_sqlite_permissions(self._db_path)
         return conn
 
     @staticmethod
@@ -318,7 +361,7 @@ class IdempotencyLedger:
                             )
                         if state == "completed":
                             conn.execute("COMMIT")
-                            active_lock.release(remove_file=True)
+                            active_lock.release()
                             replay = self._format_replay(scope, raw_json)
                             if replay is not None:
                                 return "", replay
@@ -375,7 +418,7 @@ class IdempotencyLedger:
                                 with contextlib.suppress(sqlite3.Error):
                                     conn.execute("ROLLBACK")
                                 raise
-                        active_lock.release(remove_file=True)
+                        active_lock.release()
                         replay = self._format_replay(scope, serialized)
                         if replay is not None:
                             return "", replay
@@ -387,7 +430,8 @@ class IdempotencyLedger:
                                 conn.execute(
                                     "UPDATE mutation_receipts "
                                     "SET state = 'reserved', owner_token = ?, "
-                                    "owner_pid = ?, response_json = '{}', recorded_at = ? "
+                                    "owner_pid = ?, attempt_json = '{}', "
+                                    "response_json = '{}', recorded_at = ? "
                                     "WHERE scope = ? AND idem_key = ?",
                                     (token, os.getpid(), time.time(), scope, clean_key),
                                 )
@@ -431,18 +475,48 @@ class IdempotencyLedger:
                     active_lock.release()
                 raise
 
-    def mark_dispatched(self, scope: str, idem_key: str, owner_token: str) -> None:
+    def get_attempt_meta(self, scope: str, idem_key: str) -> dict[str, Any]:
+        clean_key = idem_key.strip()
+        if not clean_key:
+            return {}
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT attempt_json FROM mutation_receipts "
+                "WHERE scope = ? AND idem_key = ?",
+                (scope, clean_key),
+            ).fetchone()
+        if row is None:
+            return {}
+        with contextlib.suppress(ValueError, TypeError):
+            parsed = json.loads(str(row[0] or "{}"))
+            if isinstance(parsed, dict):
+                return parsed
+        return {}
+
+    def mark_dispatched(
+        self,
+        scope: str,
+        idem_key: str,
+        owner_token: str,
+        *,
+        attempt_meta: Mapping[str, object] | None = None,
+    ) -> None:
         clean_key = idem_key.strip()
         if not clean_key or not owner_token:
             return
+        now = time.time()
+        meta_dict: dict[str, object] = {"dispatched_at": now}
+        if attempt_meta is not None:
+            meta_dict.update(attempt_meta)
+        attempt_str = json.dumps(meta_dict, sort_keys=True)
         with contextlib.closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute(
                     "UPDATE mutation_receipts "
-                    "SET state = 'dispatched', recorded_at = ? "
+                    "SET state = 'dispatched', attempt_json = ?, recorded_at = ? "
                     "WHERE scope = ? AND idem_key = ? AND owner_token = ?",
-                    (time.time(), scope, clean_key, owner_token),
+                    (attempt_str, now, scope, clean_key, owner_token),
                 )
                 conn.execute("COMMIT")
             except Exception:
@@ -484,7 +558,7 @@ class IdempotencyLedger:
                         conn.execute("ROLLBACK")
                     raise
         finally:
-            _release_token_lock(owner_token, remove_file=True)
+            _release_token_lock(owner_token)
 
     def mark_uncertain(
         self, scope: str, idem_key: str, owner_token: str, detail: str = ""
@@ -512,7 +586,7 @@ class IdempotencyLedger:
                         conn.execute("ROLLBACK")
                     raise
         finally:
-            _release_token_lock(owner_token, remove_file=False)
+            _release_token_lock(owner_token)
 
     def release_not_attempted(self, scope: str, idem_key: str, owner_token: str) -> None:
         """Delete a reservation ONLY when confirmed that no provider write was attempted."""
@@ -535,7 +609,7 @@ class IdempotencyLedger:
                         conn.execute("ROLLBACK")
                     raise
         finally:
-            _release_token_lock(owner_token, remove_file=True)
+            _release_token_lock(owner_token)
 
     def release_failed(self, scope: str, idem_key: str, owner_token: str) -> None:
         """Alias for confirmed pre-dispatch cleanup."""
@@ -794,124 +868,3 @@ def run_keyed_native_mutation(
             str(payload.get("error") or f"native {args.command} exited {code}"),
         )
     return code, payload
-
-
-_RECONCILE_CREATE_QUERY = (
-    "query($owner: String!, $name: String!, $head: String!) { "
-    "repository(owner: $owner, name: $name) { "
-    "pullRequests(first: 10, headRefName: $head, states: [OPEN, MERGED], "
-    "orderBy: {field: CREATED_AT, direction: DESC}) { "
-    "nodes { number url title isDraft headRefName baseRefName state } } } }"
-)
-
-
-def reconcile_github_create(
-    repo: str,
-    head: str,
-    base: str | None,
-    *,
-    worktree_id: str,
-    claimant_dir: Path | None,
-    journal_claim: Callable[..., str | None],
-    raw_key: str,
-) -> ReconcileResult:
-    from . import __main__ as main_mod
-    from .cli_convergence import record_created_pr_artifact
-    from .github_contract import parse_repo_slug
-
-    owner, name = parse_repo_slug(repo)
-    gh_args = [
-        "api",
-        "graphql",
-        "-F",
-        f"owner={owner}",
-        "-F",
-        f"name={name}",
-        "-F",
-        f"head={head}",
-        "-f",
-        f"query={_RECONCILE_CREATE_QUERY}",
-    ]
-    try:
-        payload = main_mod._run_agent_worktrees_gh(repo, gh_args, timeout=20.0)
-        data = payload.get("data")
-        repo_node = data.get("repository") if isinstance(data, Mapping) else None
-        prs = repo_node.get("pullRequests") if isinstance(repo_node, Mapping) else None
-        nodes = prs.get("nodes") if isinstance(prs, Mapping) else None
-        if not isinstance(nodes, list):
-            raise RuntimeError("missing pullRequests.nodes in reconciliation response")
-    except Exception as exc:
-        return (
-            "uncertain",
-            f"previous GitHub create with --key {raw_key!r} left an unconfirmed "
-            f"outcome and reconciliation failed ({exc}); check PR status before retrying",
-        )
-    for node in nodes:
-        if not isinstance(node, Mapping):
-            continue
-        if base is not None and str(node.get("baseRefName") or "") != base:
-            continue
-        num = int(node.get("number") or 0)
-        url = str(node.get("url") or "")
-        if num <= 0 or not url:
-            continue
-        claim_note = f"PR #{num} ({repo})"
-        claim_err = (
-            journal_claim(worktree_id, url, note=claim_note, claimant_dir=claimant_dir)
-            if claimant_dir is not None
-            else journal_claim(worktree_id, url, note=claim_note)
-        )
-        record_created_pr_artifact(repo, num, url)
-        reconciled: dict[str, Any] = {
-            "repo": repo,
-            "number": num,
-            "url": url,
-            "head": str(node.get("headRefName") or head),
-            "base": str(node.get("baseRefName") or base or ""),
-            "title": str(node.get("title") or ""),
-            "draft": bool(node.get("isDraft", False)),
-            "claimed_by": worktree_id if claim_err is None else None,
-            "created": True,
-        }
-        return ("applied", reconciled)
-    return ("not_applied", None)
-
-
-def reconcile_github_merge(
-    repo: str,
-    number: int,
-    method: str,
-    auto: bool,
-    *,
-    raw_key: str,
-) -> ReconcileResult:
-    from . import __main__ as main_mod
-
-    try:
-        status = main_mod._github_status(repo, number)
-    except Exception as exc:
-        return (
-            "uncertain",
-            f"previous GitHub merge with --key {raw_key!r} left an unconfirmed "
-            f"outcome and reconciliation failed ({exc}); check PR status before retrying",
-        )
-    pr_state = str(status.get("state") or "").lower()
-    if bool(status.get("merged")) or pr_state == "merged":
-        return (
-            "applied",
-            {
-                "repo": repo,
-                "number": number,
-                "merged": True,
-                "method": method,
-                "auto": auto,
-                "message": f"reconciled merged PR {repo}#{number}",
-            },
-        )
-    if pr_state == "open" and not auto:
-        return ("not_applied", None)
-    return (
-        "uncertain",
-        f"previous GitHub merge with --key {raw_key!r} left PR {repo}#{number} in "
-        f"state {pr_state!r}; reconcile before retrying",
-    )
