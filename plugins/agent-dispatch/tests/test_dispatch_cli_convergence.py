@@ -522,8 +522,10 @@ def test_dispatch_round2_scope_completed_dedup_spawn_deferred_claims_and_peer_bo
         "has_payload": True,
         "dedup_key": "unread-k1",
     }
+    from agent_dispatch._dispatch_key_ledger import compare_normalized_create_request
+
     assert (
-        cli_convergence.compare_normalized_create_request(
+        compare_normalized_create_request(
             local_store["unreadable-1"],
             {"title": "Has remote payload", "prompt": "Go", "payload_inline": "anything"},
             client=object(),
@@ -535,11 +537,12 @@ def test_dispatch_round2_scope_completed_dedup_spawn_deferred_claims_and_peer_bo
     class _RacingConflictClient(_FakeDispatchClient):
         last_create_disposition: str | None = "deduplicated"
 
-        def lookup_dedup(self, _dedup_key: str, *, repo: str | None) -> list[dict[str, Any]]:
-            del repo
+        def lookup_dedup(self, dedup_key: str, *, repo: str | None) -> list[dict[str, Any]]:
+            del dedup_key, repo
             return []
 
-        def create(self, _title: str, **_kwargs: Any) -> dict[str, Any]:
+        def create(self, title: str, **kwargs: Any) -> dict[str, Any]:
+            del title, kwargs
             return {
                 "id": "race-winner",
                 "title": "OTHER HOST WINNER TITLE",

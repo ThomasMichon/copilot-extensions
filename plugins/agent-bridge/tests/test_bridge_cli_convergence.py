@@ -332,10 +332,10 @@ def test_bridge_round2_routing_fingerprint_streaming_recovery_and_catalog(
     monkeypatch.setattr(
         cli, "_caller_id_for", lambda a: getattr(a, "caller", None) or "caller-default"
     )
-    cli.main(["--json", "--caller", "caller-A", "send", "wt-1", "Msg", "--key", "cal-k1"])
+    cli.main(["--json", "send", "--caller", "caller-A", "wt-1", "Msg", "--key", "cal-k1"])
     capsys.readouterr()
     with pytest.raises(SystemExit) as caller_conflict:
-        cli.main(["--json", "--caller", "caller-B", "send", "wt-1", "Msg", "--key", "cal-k1"])
+        cli.main(["--json", "send", "--caller", "caller-B", "wt-1", "Msg", "--key", "cal-k1"])
     assert caller_conflict.value.code == 2
     capsys.readouterr()
 
