@@ -148,6 +148,17 @@ def test_unkeyed_job_projects_outcome_receipt_in_get_list_and_collect_without_re
     col_fail = json.loads(capsys.readouterr().out)
     assert col_fail["ok"] is False and col_fail["job"]["status"] == "failed"
 
+    # `record-artifact --json` with invalid `--meta` returns a JSON failure envelope and exit 2.
+    bad_rc = run_job_cli(
+        ["record-artifact", "--kind", "pr", "--ref", "acme/repo#1", "--meta", "{", "--json"],
+        db_path=db,
+    )
+    captured = capsys.readouterr()
+    assert bad_rc == 2
+    assert captured.err == ""
+    bad_json = json.loads(captured.out)
+    assert bad_json["ok"] is False and "Invalid --meta JSON" in str(bad_json["error"])
+
 
 def test_posix_external_reaper_with_closed_sentinel_descendant_keeps_job_unsettled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -442,3 +453,90 @@ def test_windows_exited_root_live_descendant_and_failed_or_unknown_drain_retains
 
     for mode_name in ("active-descendant", "unknown-accounting"):
         run_sim_win_mode(mode_name)
+
+
+def test_windows_separate_process_replay_waits_for_retained_job_settlement(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "state" / "jobs.sqlite3"
+    ledger = JobLedger(db_path=db)
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+
+    if sys.platform == "win32":
+        ready_marker = tmp_path / "cross-win-ready.json"
+        allow_drain_file = tmp_path / "allow-win-drain.txt"
+        done_file = tmp_path / "owner-exit.txt"
+        desc_script = "import time; time.sleep(1.5)"
+        root_script = (
+            "import subprocess, sys; "
+            f"subprocess.Popen([sys.executable, '-c', {desc_script!r}])"
+        )
+        target_cmd = [sys.executable, "-c", root_script]
+        owner_driver = "\n".join(
+            (
+                "import json, pathlib, sys, time",
+                f"sys.path.insert(0, {src_dir!r})",
+                "from agent_cli_core import JobLedger, _job_models as jm",
+                f"allow = pathlib.Path({str(allow_drain_file)!r})",
+                "orig = jm._WindowsJobScope.terminate_and_close",
+                "def gated_term(self, timeout_seconds=5.0):",
+                "    if not allow.exists():",
+                "        raise OSError('simulated cross-proc drain failure')",
+                "    return orig(self, timeout_seconds)",
+                "jm._WindowsJobScope.terminate_and_close = gated_term",
+                f"led = JobLedger(db_path=pathlib.Path({str(db)!r}))",
+                "try:",
+                f"    led.run_command({target_cmd!r}, idempotency_key='cross-win-key')",
+                "except OSError:",
+                "    pass",
+                "jid = led.list_jobs()[0].job_id",
+                f"pathlib.Path({str(ready_marker)!r}).write_text(json.dumps({{'job_id': jid}}))",
+                f"stop = pathlib.Path({str(done_file)!r})",
+                "while not stop.exists():",
+                "    time.sleep(0.05)",
+            )
+        )
+        owner_proc = subprocess.Popen([sys.executable, "-c", owner_driver])
+        try:
+            for _ in range(80):
+                if ready_marker.is_file():
+                    break
+                time.sleep(0.05)
+            assert ready_marker.is_file()
+            jid = str(json.loads(ready_marker.read_text("utf-8"))["job_id"])
+
+            # Separate-process replay sees retained OS lock held while descendant runs!
+            short_cross, _ = ledger.run_command(
+                target_cmd, idempotency_key="cross-win-key", timeout=0.08
+            )
+            assert short_cross.status == "timed_out" and short_cross.ended_at is None
+            live_cross = ledger.get_job(jid)
+            assert live_cross is not None and live_cross.status == "running"
+
+            # Allow owner's retained Job to drain; separate-process replay now observes `failed`!
+            allow_drain_file.write_text("go", encoding="utf-8")
+            settled_cross, _ = ledger.run_command(
+                target_cmd, idempotency_key="cross-win-key", timeout=5.0
+            )
+            assert settled_cross.status == "failed" and settled_cross.ended_at is not None
+        finally:
+            done_file.write_text("stop", encoding="utf-8")
+            owner_proc.wait(timeout=5.0)
+        return
+
+    # On POSIX, verify `transfer_to_retained()` preserves cross-process lock visibility until
+    # `retained.release(remove_file=True)` runs!
+    lock_file = ledger._active_lock_path("job-transfer-check")
+    orig_lock = jm._ActiveJobLock.acquire("job-transfer-check", lock_file)
+    transferred = orig_lock.transfer_to_retained()
+    orig_lock.release(remove_file=False)
+    probe_code = (
+        f"import pathlib, sys; sys.path.insert(0, {src_dir!r}); "
+        "from agent_cli_core._job_models import _ActiveJobLock; "
+        f"p = pathlib.Path({str(lock_file)!r}); "
+        "print(_ActiveJobLock.probe_state('job-transfer-check', p))"
+    )
+    out = subprocess.check_output([sys.executable, "-c", probe_code], text=True).strip()
+    assert out == "held"
+    transferred.release(remove_file=True)
+    assert not lock_file.exists()

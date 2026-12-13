@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +27,9 @@ _ACTIVE_IN_PROCESS_LOCK = threading.Lock()
 _ACTIVE_IN_PROCESS_JOBS: set[str] = set()
 _RETAINED_WIN_JOBS_LOCK = threading.Lock()
 _RETAINED_WIN_JOBS: dict[str, _WindowsJobScope] = {}
+_RETAINED_WIN_META: dict[
+    str, tuple[_ActiveJobLock | None, Callable[[], None] | None]
+] = {}
 
 
 def _lock_fd_nonblocking(fd: int) -> None:
@@ -93,6 +96,13 @@ class _ActiveJobLock:
         with _ACTIVE_IN_PROCESS_LOCK:
             _ACTIVE_IN_PROCESS_JOBS.add(job_id)
         return cls(job_id, path, fd)
+
+    def transfer_to_retained(self) -> _ActiveJobLock:
+        fd = self._fd
+        self._fd = None
+        with _ACTIVE_IN_PROCESS_LOCK:
+            _ACTIVE_IN_PROCESS_JOBS.discard(self._job_id)
+        return _ActiveJobLock(self._job_id, self._path, fd)
 
     def release(self, *, remove_file: bool = False) -> None:
         fd = self._fd
@@ -309,14 +319,36 @@ class _WindowsJobScope:
         windll.kernel32.CloseHandle(h)
 
 
-def _retain_windows_job(job_id: str, win_job: _WindowsJobScope) -> None:
+def _retain_windows_job(
+    job_id: str,
+    win_job: _WindowsJobScope,
+    *,
+    retained_lock: _ActiveJobLock | None = None,
+    on_settled: Callable[[], None] | None = None,
+) -> None:
     if not win_job._handle:
+        if retained_lock is not None:
+            retained_lock.release(remove_file=True)
         return
     with _RETAINED_WIN_JOBS_LOCK:
         prev = _RETAINED_WIN_JOBS.get(job_id)
+        prev_meta = _RETAINED_WIN_META.pop(job_id, (None, None))
         if prev is not None and prev is not win_job:
             prev.close_if_empty()
+        if prev_meta[0] is not None and prev_meta[0] is not retained_lock:
+            prev_meta[0].release(remove_file=False)
         _RETAINED_WIN_JOBS[job_id] = win_job
+        _RETAINED_WIN_META[job_id] = (retained_lock, on_settled)
+    windll = getattr(ctypes, "windll", None)
+    if sys.platform == "win32" and isinstance(windll, ctypes.LibraryLoader):
+        def _bg_settle() -> None:
+            while True:
+                time.sleep(0.05)
+                state = _probe_retained_windows_job(job_id, retry_terminate=True)
+                if state is not True:
+                    return
+
+        threading.Thread(target=_bg_settle, daemon=True).start()
 
 
 def _probe_retained_windows_job(job_id: str, *, retry_terminate: bool = False) -> bool | None:
@@ -328,9 +360,20 @@ def _probe_retained_windows_job(job_id: str, *, retry_terminate: bool = False) -
         with contextlib.suppress(OSError, TimeoutError):
             win_job.terminate_and_close(timeout_seconds=0.05)
     if win_job._handle == 0 or win_job.close_if_empty():
+        popped_meta: tuple[_ActiveJobLock | None, Callable[[], None] | None] = (None, None)
+        popped = False
         with _RETAINED_WIN_JOBS_LOCK:
             if _RETAINED_WIN_JOBS.get(job_id) is win_job:
                 _RETAINED_WIN_JOBS.pop(job_id, None)
+                popped_meta = _RETAINED_WIN_META.pop(job_id, (None, None))
+                popped = True
+        if popped:
+            ret_lock, settled_cb = popped_meta
+            if settled_cb is not None:
+                with contextlib.suppress(Exception):
+                    settled_cb()
+            if ret_lock is not None:
+                ret_lock.release(remove_file=True)
         return False
     return True
 

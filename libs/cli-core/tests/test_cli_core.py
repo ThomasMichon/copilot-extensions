@@ -1287,6 +1287,11 @@ def test_active_job_lock_abandoned_owner_and_cleanup_exception_receipt(
     monkeypatch.undo()
     time.sleep(0.25)
     assert not never_started.exists()
+    recovered_gated, _ = ledger.run_command(
+        gated_cmd, idempotency_key="gated-pre-pid-key", timeout=3.0
+    )
+    assert recovered_gated.status == "failed" and recovered_gated.ended_at is not None
+    assert not never_started.exists()
 
     # 3c. Post-`_update_pid` failure (child already resumed with recorded `pid` in SQLite)
     #     when `_terminate_process_scope` raises keeps the outcome unsettled (`running`)

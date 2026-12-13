@@ -123,6 +123,20 @@ def await_existing_job_impl(
         if recovered is not None:
             current = recovered
             break
+        if sys.platform == "win32":
+            retained_same = _probe_retained_windows_job(
+                current.job_id, retry_terminate=True
+            )
+            if retained_same is True:
+                dead_owner_since = None
+                dead_owner_polls = 0
+                poll_sleep = min(0.20, poll_sleep * 1.6)
+                continue
+            if retained_same is False:
+                rec_after_win = ledger._recover_from_receipt(current)
+                if rec_after_win is not None:
+                    current = rec_after_win
+                    break
         lock_state = _ActiveJobLock.probe_state(current.job_id, lock_path)
         if lock_state == "held":
             dead_owner_since = None
@@ -139,7 +153,7 @@ def await_existing_job_impl(
             current = recovered_late
             break
         retained_win = (
-            _probe_retained_windows_job(current.job_id, retry_terminate=current.settling)
+            _probe_retained_windows_job(current.job_id, retry_terminate=True)
             if sys.platform == "win32"
             else None
         )

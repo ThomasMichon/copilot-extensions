@@ -234,7 +234,11 @@ def run_job_cli(
             try:
                 meta_obj = json.loads(args.meta)
             except ValueError as exc:
-                print(f"Invalid --meta JSON: {exc}", file=sys.stderr)
+                msg = f"Invalid --meta JSON: {exc}"
+                if args.json:
+                    print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False))
+                else:
+                    print(msg, file=sys.stderr)
                 return 2
             target_job = (args.job_id or os.environ.get(CE_JOB_ID, "")).strip()
             if not target_job:

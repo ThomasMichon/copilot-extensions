@@ -804,7 +804,20 @@ class JobLedger:
                     if sys.platform == "win32":
                         win_unsettled = win_job_assigned and not win_job.close_if_empty()
                         if win_unsettled:
-                            _retain_windows_job(job_id, win_job)
+                            ret_lock = active_lock.transfer_to_retained()
+
+                            def _settle_retained() -> None:
+                                ts_done = _utc_now_iso()
+                                self._write_outcome_receipt(job_id, "failed", rc, ts_done)
+                                with contextlib.suppress(Exception):
+                                    self._finalize_job_row(job_id, "failed", rc, ts_done)
+
+                            _retain_windows_job(
+                                job_id,
+                                win_job,
+                                retained_lock=ret_lock,
+                                on_settled=_settle_retained,
+                            )
                             retain_win_job = True
                         else:
                             win_job.close()
