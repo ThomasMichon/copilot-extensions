@@ -329,6 +329,7 @@ def test_bridge_round2_routing_fingerprint_streaming_recovery_and_catalog(
 
     # 7. Effective `--caller` is fingerprinted, and managed-bridge (`managed_session_id`)
     #    lost-response receipts recover via receiver-side deduplication:
+    monkeypatch.setattr(session_targeting_cli, "_cmd_send_inner", inspect_inner_send)
     monkeypatch.setattr(
         cli, "_caller_id_for", lambda a: getattr(a, "caller", None) or "caller-default"
     )
