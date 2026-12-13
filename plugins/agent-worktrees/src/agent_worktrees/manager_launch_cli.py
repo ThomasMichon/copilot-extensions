@@ -728,7 +728,11 @@ def _run_direct_launch_fallback(
 
 
 def _exec_worktree_manager(
-    mgr: str | tuple[str, ...] | list[str], project: str | None, *, subcommand: list[str] | None = None
+    mgr: str | tuple[str, ...] | list[str],
+    project: str | None,
+    *,
+    subcommand: list[str] | None = None,
+    force_tty: bool = False,
 ) -> int:
     """Hand an invocation off to the Worktree Manager (the seam).
 
@@ -788,6 +792,13 @@ def _exec_worktree_manager(
 
         selected, env = select_receiver(prefix, env, timeout=10 if subcommand else None)
         argv = [*selected, *argv[len(prefix):]]
+        if force_tty and not subcommand:
+            from . import cli_relearn
+
+            if cli_relearn.manager_supports_force_tty(
+                selected, fallback_prefix=prefix, environ=env
+            ):
+                argv.append("--force-tty")
         proc, job_handle = spawn_sync_in_kill_on_close_job(argv, env=env)
         try:
             try:
@@ -810,6 +821,11 @@ def _exec_worktree_manager(
                 except (ProcessLookupError, OSError):
                     pass
         sys.exit(rc)
+    if force_tty and not subcommand:
+        from . import cli_relearn
+
+        if cli_relearn.manager_supports_force_tty(prefix, environ=env):
+            argv.append("--force-tty")
     os.execvpe(argv[0], argv, env)
     return 1
 
@@ -920,10 +936,16 @@ def cmd_headless_bare() -> int:
     return rc
 
 
-def dispatch_bare_invocation(has_project: bool) -> int:
+def dispatch_bare_invocation(
+    has_project: bool,
+    *,
+    force_tty: bool = False,
+    guard_agent_session: bool = False,
+) -> int:
     """Handle the bare no-args front door."""
     # Local import: cmd_help_unrouted stays in front_door_cli (part A); this
     # module is part B. See this module's own docstring for the split.
+    from . import cli_relearn
     from . import front_door_cli as _fdc
 
     is_noninteractive = _core_helper("_is_noninteractive_invocation", _is_noninteractive_invocation)
@@ -944,12 +966,20 @@ def dispatch_bare_invocation(has_project: bool) -> int:
     if has_project:
         if is_headless():
             return headless_bare()
+    if guard_agent_session:
+        guarded = cli_relearn.guard_agent_interactive_launch(force_tty=force_tty)
+        if guarded is not None:
+            return guarded
     health = (
         manager_health(foreground=True)
         if manager_health is _worktree_manager_health else manager_health()
     )
     project = cfg.active_project() if has_project else None
     if health.command:
+        if force_tty and cli_relearn.accepts_kwarg(exec_worktree_manager, "force_tty"):
+            return cast(Callable[..., int], exec_worktree_manager)(
+                health.command, project, force_tty=True
+            )
         return exec_worktree_manager(health.command, project)
     if health.diagnostic:
         with output.stdout_to_stderr():

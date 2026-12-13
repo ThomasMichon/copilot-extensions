@@ -380,6 +380,8 @@ _PROJECT_IRRELEVANT_COMMANDS = frozenset(
         "identifiers",
         "forks",
         "picker",
+        "killswitch",
+        "killswitches",
         "--version",
         "-V",
         "--help",

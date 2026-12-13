@@ -617,6 +617,7 @@
         "plugins/agent-worktrees/tests",
         "plugins/agent-worktrees/tests/native",
         "worktree-manager/tests",
+        "libs/killswitch/src",
         "tools"
       ]
     },

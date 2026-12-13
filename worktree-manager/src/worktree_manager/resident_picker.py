@@ -112,11 +112,20 @@ def _run_decision(
 
 
 def main(args: list[str]) -> int:
+    from .killswitch_cli import (
+        agent_session_blocks_interactive_tui,
+        consume_force_tty,
+        refuse_agent_picker_launch,
+    )
+
+    cleaned_args, force_tty = consume_force_tty(args)
     try:
-        project, payload = consume(args)
+        project, payload = consume(cleaned_args)
     except (TypeError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
+    if agent_session_blocks_interactive_tui(force_tty=force_tty):
+        return refuse_agent_picker_launch(project)
 
     from .process_priority import raise_current_process_priority, restore_normal_process_priority
     raise_current_process_priority()
