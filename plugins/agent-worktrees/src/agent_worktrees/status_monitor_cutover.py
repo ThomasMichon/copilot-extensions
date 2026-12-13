@@ -32,6 +32,9 @@ from .status_monitor_health import env_timeout as _env_timeout
 _BIND = "127.0.0.1"
 _READ_TIMEOUT_S = 5.0
 _CUTOVER_LOCK_TIMEOUT_S = 300.0
+# Legacy action name retained as a string constant for control-client framing tests;
+# the resident handoff-prompt-receipt handler and backend are retired (#16238).
+RECEIPT_ACTION = "handoff-prompt-receipt"
 
 _DEFAULT_HEALTH_TIMEOUT_S = _env_timeout("AGENT_WORKTREES_STATUS_MONITOR_HEALTH_TIMEOUT", 60.0)
 _DEFAULT_DRAIN_TIMEOUT_S = _env_timeout("AGENT_WORKTREES_STATUS_MONITOR_DRAIN_TIMEOUT", 300.0)

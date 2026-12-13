@@ -62,7 +62,7 @@ def _matching(
 def prompt_receipt(
     project: str, worktree_id: str, locator: str, session_id: str | None = None,
     *, record: bool = False, legacy_path: Path | None = None,
-) -> dict:
+) -> dict[str, bool]:
     """Serialize replay detection and append with the trace owner's kernel lock.
 
     The trace, lock and cleanup lifecycle are unchanged. Reads return one bounded

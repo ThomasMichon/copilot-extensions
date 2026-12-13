@@ -153,13 +153,16 @@ def response(
     *, worktrees: HealthSurface,
     repositories: HealthSurface, allocations: HealthSurface,
     admission_closed: bool, published: bool, shutdown: bool,
+    receipts: HealthSurface | None = None,
     retirements: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     roster = worktrees.health()
+    receipt = receipts.health() if receipts is not None else None
     repository = repositories.health()
     allocation = allocations.health()
     roster["capabilities"] = [
         *roster["capabilities"],
+        *(receipt["capabilities"] if receipt is not None else ()),
         *repository["capabilities"], *allocation["capabilities"],
         CAPABILITY, GRACE_CAPABILITY,
     ]
@@ -168,7 +171,7 @@ def response(
     ready = roster["worktrees"]["status"] in {"ready", "unready"}
     environment = Path(sys.prefix).resolve()
     slot = environment.parent if environment.name == ".venv" else environment
-    return {
+    payload: dict[str, Any] = {
         "status": "draining" if admission_closed else ("ready" if ready else "unavailable"),
         "published": published, "pid": os.getpid(), **roster,
         "process_start_time": diagnostics.process_start_time(os.getpid()),
@@ -180,3 +183,6 @@ def response(
         "predecessorRetirement": retirements,
         "memory": process_memory(),
     }
+    if receipt is not None and "promptReceipt" in receipt:
+        payload["promptReceipt"] = receipt["promptReceipt"]
+    return payload

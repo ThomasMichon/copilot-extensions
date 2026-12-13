@@ -50,6 +50,7 @@ def test_retirement_settles_observations_after_workers_and_before_authority_rele
             close_admission=record("closed"), repositories_runtime=runtime,
             worktrees_runtime=runtime, close_request_surfaces=record("surfaces-closed"),
             control_server=SimpleNamespace(close=record("control-closed")),
+            receipts=SimpleNamespace(wait_idle=record("receipts-idle")),
             worktree_status_runtime=runtime, managed_mux_runtime=runtime,
             lock="unused.lock", original_error=original, finish_observation_custody=finish,
             retirement_guard=SimpleNamespace(release=record("guard-release")),

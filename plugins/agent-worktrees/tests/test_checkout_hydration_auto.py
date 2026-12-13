@@ -1294,6 +1294,7 @@ def test_monitor_exit_waits_for_a_running_dehydration_pass(
             close_admission=close_admission, repositories_runtime=runtime,
             worktrees_runtime=runtime, close_request_surfaces=lambda: None,
             control_server=SimpleNamespace(close=lambda: None),
+            receipts=SimpleNamespace(wait_idle=lambda: None),
             worktree_status_runtime=runtime, managed_mux_runtime=runtime,
             lock="unused.lock", original_error=original,
             retirement_guard=SimpleNamespace(release=record("guard-release")),

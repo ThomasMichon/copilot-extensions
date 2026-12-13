@@ -83,12 +83,17 @@ def drain_observations(
     return result
 
 
+class _IdleWaiter(Protocol):
+    def wait_idle(self) -> object: ...
+
+
 def retire_monitor(
     *, close_admission: Callable[[], object], repositories_runtime: RepositoryMapRuntime,
     worktrees_runtime: WorktreesRuntime, close_request_surfaces: Callable[[], object],
     control_server: ControlServer,
     worktree_status_runtime: WorktreeStatusRuntime, managed_mux_runtime: ManagedMuxRuntime,
     lock: Path, original_error: BaseException | None,
+    receipts: _IdleWaiter | None = None,
     allocation_linker: AllocationLinkRuntime | None = None,
     finish_observation_custody: Callable[[], object] | None = None,
     retirement_guard: _ReleaseGuard | None = None,
@@ -132,6 +137,8 @@ def retire_monitor(
     ))
     attempt(close_request_surfaces)
     attempt(control_server.close)
+    if receipts is not None:
+        attempt(receipts.wait_idle)
     attempt(resident_push.reset)
     attempt(worktrees_runtime.shutdown)
     if allocation_linker is not None:
