@@ -617,3 +617,32 @@ def test_marketplace_cells_enabled_never_disabled_outright_when_profile_is_none(
     monkeypatch.setattr(apr, "_load_installation_context", lambda: _Fake())
     assert apr.marketplace_cells_enabled(environment={}) is True
     assert calls and calls[0]["os_profile"] is None
+
+
+def test_select_complete_slot_skips_versions_iterdir_when_current_marker_valid(
+    monkeypatch, tmp_path
+):
+    """Valid ``current-version`` resolves without enumerating historical ``versions/*``."""
+    root = tmp_path / ".agent-worktrees"
+    versions = root / "versions"
+    active = versions / "1.42.5-dev1"
+    _write_slot(active)
+    _write_slot(versions / "1.40.0-dev1")
+    (root / "current-version").write_text("1.42.5-dev1\n", encoding="utf-8")
+
+    real_iterdir = Path.iterdir
+    iterdir_calls: list[Path] = []
+
+    def _spy_iterdir(self: Path):
+        if self == versions:
+            iterdir_calls.append(self)
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", _spy_iterdir)
+    assert apr._select_complete_slot(root) == active.resolve()
+    assert iterdir_calls == []
+
+    # Removing the active marker falls back to enumerating versions/.
+    (root / "current-version").unlink()
+    assert apr._select_complete_slot(root) == active.resolve()
+    assert len(iterdir_calls) == 1

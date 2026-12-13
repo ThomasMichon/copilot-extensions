@@ -471,7 +471,7 @@ def watch_title_cache(
     out_path: Path | None = None,
     runtime_home: Path | None = None,
     home_dir: Path | None = None,
-    interval_s: float = 5.0,
+    interval_s: float = 30.0,
     once: bool = False,
     max_iterations: int | None = None,
     stop_event: threading.Event | None = None,
@@ -489,6 +489,8 @@ def watch_title_cache(
     write_failed = False
     periodic_interval = max(0.05, float(interval_s))
     reconnect_backoff = min(periodic_interval, 1.0)
+    cache_default_home = runtime_home is None and snapshot_reader is None
+    cached_home: Path | None = None
     feed = _PersistentFeedClient(project, runtime_home=runtime_home)
 
     try:
@@ -496,7 +498,14 @@ def watch_title_cache(
             if stop_event is not None and stop_event.is_set():
                 break
             iterations += 1
-            snap = reader(project, runtime_home=runtime_home)
+            if cache_default_home:
+                if cached_home is None:
+                    cached_home = terminal_bridge._default_runtime_home()
+                effective_home = cached_home
+                feed._runtime_home = effective_home
+            else:
+                effective_home = runtime_home
+            snap = reader(project, runtime_home=effective_home)
             read_ok = bool(snap.get("ok"))
             write_failed = False
             if read_ok:
@@ -515,18 +524,21 @@ def watch_title_cache(
 
             if not read_ok:
                 feed.close()
+                cached_home = None
                 sleeper(reconnect_backoff, stop_event)
                 reconnect_backoff = min(300.0, reconnect_backoff * 2.0)
                 continue
 
             if feed._sock is None:
                 if not feed.connect(timeout_s=periodic_interval, stop_event=stop_event):
+                    cached_home = None
                     sleeper(reconnect_backoff, stop_event)
                     reconnect_backoff = min(300.0, reconnect_backoff * 2.0)
                     continue
 
             outcome = feed.wait_for_commit_or_interval(interval_s=periodic_interval, stop_event=stop_event)
             if outcome == "disconnected":
+                cached_home = None
                 sleeper(reconnect_backoff, stop_event)
                 reconnect_backoff = min(300.0, reconnect_backoff * 2.0)
             else:

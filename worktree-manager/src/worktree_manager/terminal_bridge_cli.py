@@ -83,7 +83,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_watch.add_argument("--project", required=True, help="Project name")
     p_watch.add_argument("--out", default=None, help="Destination title-cache JSON path")
-    p_watch.add_argument("--interval", type=float, default=5.0, help="Backstop refresh interval in seconds (default: 5.0)")
+    p_watch.add_argument("--interval", type=float, default=30.0, help="Backstop refresh interval in seconds (default: 30.0)")
     p_watch.add_argument("--once", action="store_true", help="Publish once and exit")
     p_watch.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 

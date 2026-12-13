@@ -1397,6 +1397,74 @@ def test_reconcile_apply_treats_unsupported_set_title_as_skipped_while_preservin
     assert "unsupported_ops" not in res_failed
 
 
+def test_read_warm_snapshot_and_watch_cache_reuse_default_runtime_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Default runtime-home lookup resolves once per snapshot and is reused across healthy feed ticks."""
+    from worktree_manager import terminal_bridge_cache
+
+    resolve_calls = 0
+    fake_home = tmp_path / "rt-home"
+    fake_home.mkdir()
+
+    def _fake_default_home() -> Path:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return fake_home
+
+    monkeypatch.setattr(terminal_bridge, "_default_runtime_home", _fake_default_home)
+    seen_homes: list[Path | None] = []
+
+    def _fake_resident_call(action: str, payload: dict[str, Any], *, runtime_home: Path | None = None, **kw: Any) -> dict[str, Any]:
+        seen_homes.append(runtime_home)
+        if action == "worktrees-read":
+            return {"ok": True, "worktrees": []}
+        return {"ok": True, "peers": [], "worktrees": []}
+
+    monkeypatch.setattr(terminal_bridge, "_resident_call", _fake_resident_call)
+    snap = terminal_bridge.read_warm_snapshot("demo-proj")
+    assert snap["ok"] is True
+    assert resolve_calls == 1
+    assert seen_homes == [fake_home, fake_home]
+
+    # Across healthy watch_title_cache iterations, default runtime_home resolves once; disconnect resets it.
+    resolve_calls = 0
+    outcomes = iter(["interval", "disconnected", "interval"])
+    connected_homes: list[Path | None] = []
+
+    class _FakeFeed:
+        def __init__(self, project: str, *, runtime_home: Path | None) -> None:
+            self._runtime_home = runtime_home
+            self._sock: object | None = None
+
+        def connect(self, *, timeout_s: float, stop_event: Any) -> bool:
+            connected_homes.append(self._runtime_home)
+            self._sock = object()
+            return True
+
+        def wait_for_commit_or_interval(self, *, interval_s: float, stop_event: Any) -> str:
+            out = next(outcomes, "interval")
+            if out == "disconnected":
+                self._sock = None
+            return out
+
+        def close(self) -> None:
+            self._sock = None
+
+    monkeypatch.setattr(terminal_bridge_cache, "_PersistentFeedClient", _FakeFeed)
+    res = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "titles.json",
+        interval_s=0.1,
+        max_iterations=4,
+        sleep_fn=lambda _s, _e: None,
+    )
+    assert res["ok"] is True
+    assert res["iterations"] == 4
+    assert resolve_calls == 2  # once initially, once after disconnected reset
+    assert connected_homes == [fake_home, fake_home]
+
+
 
 
 
