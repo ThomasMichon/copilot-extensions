@@ -1,5 +1,5 @@
 {
-  "comment": "Optimize Windows status-monitor NTFS DirEntry stat, single-syscall NtQuerySystemInformation process table, cached WinDLL handles, and single-read mux_link persistence",
+  "comment": "Optimize Windows status-monitor NTFS DirEntry stat, single-syscall NtQuerySystemInformation process table, and cached WinDLL handles",
   "changes": [
     {
       "plugin": "agent-worktrees",
