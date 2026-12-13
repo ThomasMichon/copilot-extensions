@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from agent_cli_core import CE_JOB_ID, JobLedger, default_jobs_db_path
 
 from agent_pull_requests import __main__ as cli
@@ -131,76 +132,82 @@ def test_list_jsonl_checks_status_and_drill1_join_pipeline(
         src_str = str(extra_src)
         if src_str not in sys.path:
             sys.path.insert(0, src_str)
-    from agent_worktrees import space_pipeline_cli, tracking
+    from agent_worktrees import space_pipeline_cli
 
     host_a = tmp_path / "host-alpha" / "worktrees"
     host_b = tmp_path / "host-beta" / "worktrees"
     host_a.mkdir(parents=True)
     host_b.mkdir(parents=True)
 
-    rec_a = tracking.WorktreeRecord(
-        worktree_id="active- gear-a1b2".replace(" ", ""),
-        branch="worktree/active-gear-a1b2",
-        worktree_path=str(tmp_path / "wt-a"),
-        repo="demo-repo",
-        machine="host-alpha",
-        platform="linux",
-        started_at="2026-12-13T10:00:00",
-        last_resumed_at="2026-12-13T10:00:00",
-        resume_count=0,
-        title=None,
-        status="active",
-        completed_at=None,
-        sessions=[
-            tracking.SessionEntry(
-                session_id="sess-live-101",
-                started_at="2026-12-13T10:00:00",
-                ended_at=None,
-            )
-        ],
-        prs=[
-            tracking.PRRecord(
-                number=101,
-                repo="owner/demo-repo",
-                branch="pr/feat-streaming-a1b2",
-                state="open",
-                provider="github",
-            )
-        ],
+    (host_a / "active-gear-a1b2.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "worktree_id": "active-gear-a1b2",
+                "branch": "worktree/active-gear-a1b2",
+                "worktree_path": str(tmp_path / "wt-a"),
+                "repo": "demo-repo",
+                "machine": "host-alpha",
+                "platform": "linux",
+                "started_at": "2026-12-13T10:00:00",
+                "last_resumed_at": "2026-12-13T10:00:00",
+                "resume_count": 0,
+                "status": "active",
+                "sessions": [
+                    {
+                        "session_id": "sess-live-101",
+                        "started_at": "2026-12-13T10:00:00",
+                        "ended_at": None,
+                    }
+                ],
+                "prs": [
+                    {
+                        "number": 101,
+                        "repo": "owner/demo-repo",
+                        "branch": "pr/feat-streaming-a1b2",
+                        "state": "open",
+                        "provider": "github",
+                    }
+                ],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
     )
-    tracking.save_record(rec_a, host_a / "active-gear-a1b2.yaml")
 
-    rec_b = tracking.WorktreeRecord(
-        worktree_id="dormant-bolt-c3d4",
-        branch="worktree/dormant-bolt-c3d4",
-        worktree_path=str(tmp_path / "wt-b"),
-        repo="demo-repo",
-        machine="host-beta",
-        platform="linux",
-        started_at="2026-12-13T09:00:00",
-        last_resumed_at="2026-12-13T09:00:00",
-        resume_count=0,
-        title=None,
-        status="active",
-        completed_at=None,
-        sessions=[
-            tracking.SessionEntry(
-                session_id="sess-ended-102",
-                started_at="2026-12-13T09:00:00",
-                ended_at="2026-12-13T09:30:00",
-            )
-        ],
-        prs=[
-            tracking.PRRecord(
-                number=102,
-                repo="owner/demo-repo",
-                branch="pr/dormant-c3d4",
-                state="open",
-                provider="github",
-            )
-        ],
+    (host_b / "dormant-bolt-c3d4.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "worktree_id": "dormant-bolt-c3d4",
+                "branch": "worktree/dormant-bolt-c3d4",
+                "worktree_path": str(tmp_path / "wt-b"),
+                "repo": "demo-repo",
+                "machine": "host-beta",
+                "platform": "linux",
+                "started_at": "2026-12-13T09:00:00",
+                "last_resumed_at": "2026-12-13T09:00:00",
+                "resume_count": 0,
+                "status": "active",
+                "sessions": [
+                    {
+                        "session_id": "sess-ended-102",
+                        "started_at": "2026-12-13T09:00:00",
+                        "ended_at": "2026-12-13T09:30:00",
+                    }
+                ],
+                "prs": [
+                    {
+                        "number": 102,
+                        "repo": "owner/demo-repo",
+                        "branch": "pr/dormant-c3d4",
+                        "state": "open",
+                        "provider": "github",
+                    }
+                ],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
     )
-    tracking.save_record(rec_b, host_b / "dormant-bolt-c3d4.yaml")
 
     join_rc = space_pipeline_cli.cmd_space_dispatch(
         [
