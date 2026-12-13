@@ -147,7 +147,7 @@ def open_tab_coordinated(
             if title_res.get("ok") is not True:
                 err = title_res.get("error")
                 if isinstance(err, Mapping) and err.get("code") == "unsupported-op":
-                    return {**result, "title_applied": False}
+                    return {**result, "title_applied": False, "unsupported_ops": ["set_title"]}
                 return {
                     **result,
                     "ok": False,

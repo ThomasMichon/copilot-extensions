@@ -977,6 +977,7 @@ def apply_tab_reconcile(
         )
         if res.get("ok") is True:
             applied.append({"action": item["reason"], "worktree_id": item["worktree_id"], "result": res})
+            unsupported_ops.update(op for op in (res.get("unsupported_ops") or ()) if isinstance(op, str) and op)
         else:
             err_rec: dict[str, Any] = {"action": item["reason"], "worktree_id": item["worktree_id"], "error": res.get("error")}
             if type(res.get("pane_id")) is int:

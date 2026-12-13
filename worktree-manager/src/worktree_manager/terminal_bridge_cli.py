@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import os
+import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -223,20 +224,35 @@ def _run_jump(
             "ok": False,
             "error": {"code": "unavailable", "message": f"no usable attach command for {worktree_id!r}"},
         }
-    opened = terminal_bridge.open_tab_idempotent(
-        project=project,
-        origin_env_id=str(entry.get("origin_env_id") or ""),
-        worktree_id=worktree_id,
-        argv=argv,
-        tab_title=str(entry.get("tab_title") or worktree_id),
-        terminal_caller=lambda payload: terminal_bridge.call_resident_terminal_control(
-            payload, timeout=max(timeout, 5.0),
-        ),
-        entry=entry,
-        duplicate_wt_ids=duplicate_wt_ids,
-        duplicate_tags_for_wt=duplicate_tags,
-        explicit_origin=origin_env_id is not None,
-    )
+    if list_unsupported:
+        # Open-only drivers replay launch-only acks for matching operation_keys without
+        # knowing whether a prior tab was closed; mint a fresh key per explicit jump.
+        jump_key = f"wt-jump:{secrets.token_hex(8)}"
+        opened = terminal_bridge.call_resident_terminal_control(
+            {
+                "op": "open",
+                "argv": list(argv),
+                "tab_title": str(entry.get("tab_title") or worktree_id),
+                "worktree_id": worktree_id,
+                "operation_key": jump_key,
+            },
+            timeout=max(timeout, 5.0),
+        )
+    else:
+        opened = terminal_bridge.open_tab_idempotent(
+            project=project,
+            origin_env_id=str(entry.get("origin_env_id") or ""),
+            worktree_id=worktree_id,
+            argv=argv,
+            tab_title=str(entry.get("tab_title") or worktree_id),
+            terminal_caller=lambda payload: terminal_bridge.call_resident_terminal_control(
+                payload, timeout=max(timeout, 5.0),
+            ),
+            entry=entry,
+            duplicate_wt_ids=duplicate_wt_ids,
+            duplicate_tags_for_wt=duplicate_tags,
+            explicit_origin=origin_env_id is not None,
+        )
     if opened.get("ok") is True:
         return {"ok": True, "action": "opened", "worktree_id": worktree_id, "result": opened}
     out_err: dict[str, Any] = {"ok": False, "action": "open-failed", "worktree_id": worktree_id, "error": opened.get("error")}
@@ -427,17 +443,12 @@ def main(argv: list[str]) -> int:
     else:
         panes = []
 
-    plan = terminal_bridge.plan_tab_reconcile(
-        snap.get("entries") or [],
-        panes,
-        include_remote=bool(args.include_remote),
-        startup_only=bool(args.startup),
-    )
-    if list_unsupported and not dry_run:
+    if list_unsupported:
+        empty_plan = terminal_bridge.TabReconcilePlan((), (), ())
         _emit(
             {
                 "ok": True,
-                "dry_run": False,
+                "dry_run": dry_run,
                 "skipped": True,
                 "list_supported": False,
                 "unsupported_ops": ["list"],
@@ -446,16 +457,19 @@ def main(argv: list[str]) -> int:
                     "active terminal driver does not support live pane listing; "
                     "skipping tab reconciliation to avoid opening duplicate tabs"
                 ),
-                "plan": plan.to_dict(),
+                "plan": empty_plan.to_dict(),
                 "applied": [],
                 "errors": [],
             },
             as_json=as_json,
         )
         return 0
+    plan = terminal_bridge.plan_tab_reconcile(
+        snap.get("entries") or [],
+        panes,
+        include_remote=bool(args.include_remote),
+        startup_only=bool(args.startup),
+    )
     outcome = terminal_bridge.apply_tab_reconcile(plan, project=args.project, dry_run=dry_run)
-    if list_unsupported:
-        outcome["list_supported"] = False
-        outcome["unsupported_ops"] = sorted(set(outcome.get("unsupported_ops") or ()) | {"list"})
     _emit(outcome, as_json=as_json)
     return 0 if outcome.get("ok") else 1
