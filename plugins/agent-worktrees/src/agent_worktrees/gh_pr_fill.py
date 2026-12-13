@@ -131,7 +131,7 @@ def resolve_gh_default_host(env: Mapping[str, str]) -> str:
     if explicit:
         return explicit
     hosts = configured_gh_hosts(env)
-    if hosts and "github.com" not in hosts:
+    if len(hosts) == 1:
         return hosts[0]
     return "github.com"
 

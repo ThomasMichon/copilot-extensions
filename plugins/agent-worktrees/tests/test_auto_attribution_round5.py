@@ -118,6 +118,16 @@ def test_source_config_isolation_reused_closed_branch_and_windows_appdata_hosts(
         )
         == "ghe.win.example.com"
     )
+    (win_gh / "hosts.yml").write_text(
+        "ghe1.win.example.com:\n    user: u1\nghe2.win.example.com:\n    user: u2\n",
+        encoding="utf-8",
+    )
+    assert (
+        gh_pr_fill.resolve_gh_default_host(
+            {"APPDATA": str(win_appdata), "HOME": str(tmp_path / "empty-home")}
+        )
+        == "github.com"
+    )
 
 
 def test_selectorless_pr_commands_and_unset_remote_head_default_branch(
