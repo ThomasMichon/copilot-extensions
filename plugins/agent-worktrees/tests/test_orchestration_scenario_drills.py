@@ -932,8 +932,10 @@ def test_drill_5_instant_guid_killswitch_revert_and_breakglass(
 
         monkeypatch.setattr(procs, "_terminate_windows", _fake_kill_win)
         monkeypatch.setattr(procs, "_terminate_posix", _fake_kill_posix)
+        from agent_worktrees.procs_sacred import is_sacred_process_name
+
         term_results = procs.terminate_processes_under(str(anchor_repo))
-        assert not procs._is_sacred_process_name(Path(sys.executable).name)
+        assert not is_sacred_process_name(Path(sys.executable).name)
         assert sacred_pids.isdisjoint(signaled_pids)
         assert signaled_pids == [9200]
         assert {r["pid"] for r in term_results if r.get("sacred_skipped")} == sacred_pids

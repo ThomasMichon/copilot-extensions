@@ -433,7 +433,6 @@ def test_foreign_create_pr_and_non_create_worktree_entrypoints_register_job_arti
         "    test_cfg, kind='system', name='probe', no_pair=True, build_launch_plan=False\n"
         ")\n"
         "wt_dict = created['worktree']\n"
-        "job_orchestration_cli.record_emergent_worktree(wt_dict)\n"
         "print(json.dumps({'wt_id': wt_dict['id']}))\n",
         encoding="utf-8",
     )
@@ -632,4 +631,73 @@ def test_concluded_sessions_asserted_head_stale_advisory_and_locked_finalize_gua
     assert batch_res["finalized"] == []
     assert batch_res["skipped_active"] == ["wt-cleaned"]
     assert tracking.load_record(y_cleaned).status == "active"
+
+    # 4. Missing tracking record in `finalize-batch` is reported in `refused` (not dropped):
+    missing_row = {
+        "worktree_id": "wt-vanished",
+        "project": "race-proj",
+        "tracking_dir": str(t_race),
+        "disposition": "finalize-clean",
+    }
+    assert (
+        space_pipeline_cli.cmd_space_dispatch(
+            ["finalize-batch", "--stdin", "--json"],
+            stdin=io.StringIO(json.dumps(missing_row) + "\n"),
+        )
+        == 0
+    )
+    missing_res = json.loads(capsys.readouterr().out)
+    assert missing_res["refused"] == [
+        {"worktree_id": "wt-vanished", "reason": "tracking record missing"}
+    ]
+
+    # 5. Inherited `GIT_DIR`/`GIT_WORK_TREE` pointing at a dirty repository do not pollute
+    #    `_probe_checkout_dirty` on a clean checkout:
+    dirty_caller = tmp_path / "dirty-caller"
+    dirty_caller.mkdir()
+    subprocess.run(
+        ["git", "init", "-b", "main", str(dirty_caller)], check=True, capture_output=True
+    )
+    (dirty_caller / "untracked.txt").write_text("dirty\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_DIR", str(dirty_caller / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(dirty_caller))
+    assert space_pipeline_cli._probe_checkout_dirty(str(wt_clean)) is False
+    monkeypatch.delenv("GIT_DIR")
+    monkeypatch.delenv("GIT_WORK_TREE")
+
+    # 6. Older `worktree_root` checkout still matches loaded config by `anchor`, preserving PR
+    #    policy; and `select_job_or_space` normalizes `spaces`/`jobs` via `apply_migration_map`
+    #    (falling through when `CLI_RELEARN_GUID` is tripped):
+    from agent_worktrees import cli_relearn, current_roster_entry
+
+    older_root_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine=cfg.detect_machine(),
+        platform=cfg.detect_platform(),
+        repo_name="race-proj",
+        repos={
+            "race-proj": cfg.RepoConfig(
+                anchor=str(anchor),
+                worktree_root=str(tmp_path / "newer-checkouts-root"),
+                remote="custom-upstream",
+                default_branch="develop",
+                pr=cfg.PRConfig(enabled=True, provider="github", repository="acme/preserved"),
+            )
+        },
+    )
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: older_root_cfg)
+    resolved_fcfg = space_pipeline_cli._resolve_finalize_config(
+        "race-proj", tracking.load_record(y_cleaned), t_race
+    )
+    assert resolved_fcfg.default_repo.remote == "custom-upstream"
+    assert resolved_fcfg.default_repo.default_branch == "develop"
+    assert resolved_fcfg.default_repo.pr.repository == "acme/preserved"
+
+    sel_fn = current_roster_entry.select_job_or_space(["spaces", "list", "--help"])
+    assert sel_fn is not None
+    assert "[CLI-UPDATED]" in capsys.readouterr().err
+    monkeypatch.setenv("CE_KILLSWITCH", cli_relearn.CLI_RELEARN_GUID)
+    assert current_roster_entry.select_job_or_space(["spaces", "list"]) is None
+    assert current_roster_entry.select_job_or_space(["jobs", "status"]) is None
+
 

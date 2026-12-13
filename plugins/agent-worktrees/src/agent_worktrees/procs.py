@@ -23,6 +23,11 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+from .procs_sacred import (
+    is_sacred_process_name as _is_sacred_process_name,
+    registered_sacred_daemon_pids as _registered_sacred_daemon_pids,
+)
+
 __all__ = [
     "checkout_retirement_blocker",
     "copilot_relaunch_path",
@@ -801,71 +806,10 @@ def checkout_retirement_blocker(root: str) -> str | None:
     return None
 
 
-_SACRED_PROCESS_STEMS = frozenset({"copilot", "session-host", "sshd"})
-_SACRED_DAEMON_SERVICES = frozenset({"agent-bridge-session-host"})
-
-
-def _is_sacred_process_name(raw_name: object) -> bool:
-    if not isinstance(raw_name, str) or not raw_name.strip():
-        return False
-    stem = Path(raw_name.strip()).name.lower().removesuffix(".exe")
-    return stem in _SACRED_PROCESS_STEMS
-
-
-def _registered_sacred_daemon_pids() -> set[int]:
-    """Return live PIDs registered as interpreter-backed sacred daemons (e.g. Session Host)."""
-    sacred: set[int] = set()
-    try:
-        from agent_procutil import _daemon_instance_store as store
-        from agent_procutil._daemon_instance_identity import identity_state
-        from agent_procutil.daemon_instances import REGISTRY_ENV, default_registry_root
-    except Exception:
-        return sacred
-    roots: list[Path] = []
-    env_root = os.environ.get(REGISTRY_ENV, "").strip()
-    if env_root:
-        roots.append(Path(env_root))
-    try:
-        roots.append(default_registry_root())
-    except Exception:
-        pass
-    seen_roots: set[str] = set()
-    for root in roots:
-        norm_r = _norm(str(root))
-        if norm_r in seen_roots or not root.is_dir():
-            continue
-        seen_roots.add(norm_r)
-        try:
-            entries = list(root.glob("*.instance"))
-        except OSError:
-            continue
-        for entry in entries:
-            try:
-                rec = store._read(entry)
-                if rec.get("service") not in _SACRED_DAEMON_SERVICES:
-                    continue
-                if rec.get("state") not in {"bound", "running"}:
-                    continue
-                pid = int(rec.get("pid") or 0)
-                birth = rec.get("birth") or ""
-                if pid > 0 and birth and identity_state(pid, birth) == "matching":
-                    sacred.add(pid)
-            except Exception:
-                continue
-    return sacred
-
-
 def terminate_processes_under(
     root: str, *, exclude_pids: set[int] | None = None,
 ) -> list[dict[str, Any]]:
-    """Terminate every non-sacred process whose cwd is at or under ``root``.
-
-    Returns the list of ``{"pid", "name", "killed": bool}`` that were targeted.
-    Sacred processes (``copilot``, ``session-host``, ``sshd``, and registered
-    interpreter-backed ``agent-bridge-session-host`` instances) are never signaled.
-    Only explicit process-owner teardown may use this API. Preservation-oriented
-    finalize and cleanup inspect holders and defer instead.
-    """
+    """Terminate every non-sacred process whose cwd is at or under ``root``."""
     targets = processes_with_cwd_under(root, exclude_pids=exclude_pids)
     if not targets:
         return []

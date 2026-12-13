@@ -66,7 +66,7 @@ def _run_current_feed(argv: tuple[str, ...]) -> int:
         invocation_cwd = None
     core = sys.modules.get("agent_worktrees.__main__")
     if core is not None:
-        setattr(core, "_INVOCATION_CWD", invocation_cwd)
+        vars(core)["_INVOCATION_CWD"] = invocation_cwd
     output.ensure_utf8_stdio()
     extract_project = cast(
         Callable[[list[str]], tuple[list[str], str | None]], context._extract_project_flag,
@@ -124,7 +124,7 @@ def _prepare_optional_project_context(
         invocation_cwd = None
     core = sys.modules.get("agent_worktrees.__main__")
     if core is not None:
-        setattr(core, "_INVOCATION_CWD", invocation_cwd)
+        vars(core)["_INVOCATION_CWD"] = invocation_cwd
     output.ensure_utf8_stdio()
 
     # Extract any leading `--project` / `-p` flag before the command token while
@@ -135,7 +135,7 @@ def _prepare_optional_project_context(
     peeled: list[str] = []
     while idx < len(raw):
         tok = raw[idx]
-        if tok in ("job", "jobs", "space", "spaces"):
+        if tok in ("job", "space"):
             peeled.extend(raw[idx:])
             break
         if explicit is None and tok in ("--project", "-p") and idx + 1 < len(raw):
@@ -180,8 +180,18 @@ def select_job_or_space(argv: list[str]) -> Callable[[], int] | None:
     if probe_idx >= len(argv):
         return None
     head = argv[probe_idx]
-    captured = tuple(argv)
-    if head in ("job", "jobs"):
+    if head not in ("job", "jobs", "space", "spaces"):
+        return None
+    normalized_tail = list(argv[probe_idx:])
+    if head in ("jobs", "spaces"):
+        from .cli_relearn import apply_migration_map
+
+        normalized_tail = apply_migration_map(normalized_tail)
+        head = normalized_tail[0] if normalized_tail else ""
+    if head not in ("job", "space"):
+        return None
+    captured = (*argv[:probe_idx], *normalized_tail)
+    if head == "job":
         def _run_job() -> int:
             from pathlib import Path
 
@@ -192,7 +202,7 @@ def select_job_or_space(argv: list[str]) -> Callable[[], int] | None:
             return cmd_job_dispatch(tuple(peeled[1:]), cwd=cwd_path)
 
         return _run_job
-    if head in ("space", "spaces"):
+    if head == "space":
         def _run_space() -> int:
             from pathlib import Path
 
