@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import auto_attribution as core
-from .gh_pr_fill import _git_stdout
+from .gh_pr_fill import _git_stdout, split_short_cluster
 from .providers.attribution_body import restore_or_preserve_description
 
 _PR_OR_ISSUE_URL_RE = re.compile(r"/(?:pull|pulls|issues)/([0-9]+)(?:[/?#]|$)")
@@ -25,12 +25,35 @@ _API_PULL_COMMENT_RE = re.compile(
     r"^/?repos/([^/]+/[^/]+)/pulls/(?:([0-9]+)/(?:comments(?:/[0-9]+/replies)?|reviews)|comments/[0-9]+)$"
 )
 _PLACEHOLDER_TOKEN_RE = re.compile(r"\{(?:owner|repo|branch)\}", re.IGNORECASE)
+_API_SHORT_VALUED = frozenset({"X", "H", "q", "t", "p", "f", "F"})
+_API_LONG_VALUED_FLAGS = frozenset(
+    {
+        "-X",
+        "--method",
+        "-H",
+        "--header",
+        "-q",
+        "--jq",
+        "-t",
+        "--template",
+        "--hostname",
+        "--input",
+        "-f",
+        "--raw-field",
+        "-F",
+        "--field",
+        "--cache",
+        "-p",
+        "--preview",
+    }
+)
 
 
 def _normalize_gh_api_tokens(gh_args: Sequence[str]) -> list[str]:
-    """Expand joined ``-XPATCH`` / ``--raw-field=k=v`` / ``-f=k=v`` / ``-fk=v`` tokens."""
+    """Expand joined ``-XPATCH`` / ``--raw-field=k=v`` / ``-ifbody=v`` / ``-f=k=v`` tokens."""
     norm: list[str] = []
     after_delim = False
+    expect_value = False
     long_valued = (
         "--raw-field=",
         "--field=",
@@ -40,9 +63,16 @@ def _normalize_gh_api_tokens(gh_args: Sequence[str]) -> list[str]:
         "--cache=",
         "--preview=",
     )
-    for tok in gh_args:
+    for idx, tok in enumerate(gh_args):
+        if idx == 0:
+            norm.append(tok)
+            continue
         if after_delim:
             norm.append(tok)
+            continue
+        if expect_value:
+            norm.append(tok)
+            expect_value = False
             continue
         if tok == "--":
             after_delim = True
@@ -51,16 +81,24 @@ def _normalize_gh_api_tokens(gh_args: Sequence[str]) -> list[str]:
         matched_long = next((pfx for pfx in long_valued if tok.startswith(pfx)), None)
         if matched_long is not None:
             norm.extend((matched_long[:-1], tok[len(matched_long) :]))
-        elif len(tok) > 2 and tok[:2] in {"-f", "-F"}:
-            rest = tok[3:] if tok[2] == "=" else tok[2:]
-            if "=" in rest:
-                norm.extend((tok[:2], rest))
-            else:
-                norm.append(tok)
-        elif len(tok) > 2 and tok[:2] in {"-X", "-H", "-q", "-t", "-p"}:
-            norm.extend((tok[:2], tok[2:].lstrip("=")))
-        else:
+            continue
+        if tok in _API_LONG_VALUED_FLAGS:
             norm.append(tok)
+            expect_value = True
+            continue
+        short = split_short_cluster(tok, _API_SHORT_VALUED)
+        if short is not None:
+            bools, v_short, inline_val = short
+            if bools:
+                norm.append(f"-{''.join(bools)}")
+            if v_short is not None:
+                norm.append(f"-{v_short}")
+                if inline_val is not None:
+                    norm.append(inline_val)
+                else:
+                    expect_value = True
+            continue
+        norm.append(tok)
     return norm
 
 
@@ -124,8 +162,7 @@ def prepare_gh_api_args(
     gh_executable: str,
     raw_gh_args: list[str],
     *,
-    default_slug: str = "",
-    default_host: str = "",
+    resolve_placeholder_slug: Callable[[str], str] | None = None,
     env: Mapping[str, str],
     cwd: Path | None,
     cleanup: list[Path],
@@ -139,7 +176,8 @@ def prepare_gh_api_args(
 ) -> list[str]:
     gh_args = _normalize_gh_api_tokens(raw_gh_args)
     method: str | None = None
-    hostname = env.get("GH_HOST", "").strip() or default_host
+    hostname = env.get("GH_HOST", "").strip()
+    saw_explicit_hostname = False
     has_write_payload = False
     endpoint_idx: int | None = None
     input_idx: int | None = None
@@ -188,10 +226,12 @@ def prepare_gh_api_args(
             continue
         if tok == "--hostname" and i + 1 < len(gh_args):
             hostname = gh_args[i + 1].strip()
+            saw_explicit_hostname = True
             i += 2
             continue
         if tok.startswith("--hostname="):
             hostname = tok.split("=", 1)[1].strip()
+            saw_explicit_hostname = True
             i += 1
             continue
         if tok == "--input" and i + 1 < len(gh_args):
@@ -256,8 +296,23 @@ def prepare_gh_api_args(
             if ep_path.startswith("/api/v3/"):
                 ep_path = ep_path[len("/api/v3") :]
             ep_before_q = ep_path
-    endpoint = _expand_gh_placeholders(
-        ep_before_q, default_slug, cwd=cwd, expand_colon_segments=True
+    eff_api_host = core._canonicalize_host(hostname or "github.com", provider_name="github")
+    needs_ph = (
+        _PLACEHOLDER_TOKEN_RE.search(ep_before_q) is not None
+        or "/:owner/" in f"/{ep_before_q.lstrip('/')}/"
+        or "/:repo/" in f"/{ep_before_q.lstrip('/')}/"
+    )
+    placeholder_slug = (
+        resolve_placeholder_slug(eff_api_host)
+        if (needs_ph and resolve_placeholder_slug is not None)
+        else ""
+    )
+    endpoint = (
+        _expand_gh_placeholders(
+            ep_before_q, placeholder_slug, cwd=cwd, expand_colon_segments=True
+        )
+        if needs_ph
+        else ep_before_q
     )
     if (
         _PLACEHOLDER_TOKEN_RE.search(endpoint) is not None
@@ -395,6 +450,8 @@ def prepare_gh_api_args(
     updated = list(gh_args)
     if not was_abs_url and endpoint != ep_before_q:
         updated[endpoint_idx] = f"{endpoint}{q_sep}{ep_query}" if q_sep else endpoint
+    if not was_abs_url and not saw_explicit_hostname:
+        updated = insert_options_before_delimiter(updated, ["--hostname", eff_api_host])
     if input_idx is not None and input_path is not None:
         raw_bytes = sys.stdin.buffer.read() if input_path == "-" else Path(input_path).read_bytes()
         try:

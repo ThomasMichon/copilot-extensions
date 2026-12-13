@@ -433,8 +433,7 @@ def _prepare_gh_api_args(
     gh_executable: str,
     raw_gh_args: list[str],
     *,
-    default_slug: str = "",
-    default_host: str = "",
+    resolve_placeholder_slug: Callable[[str], str] | None = None,
     env: Mapping[str, str],
     cwd: Path | None,
     cleanup: list[Path],
@@ -445,8 +444,7 @@ def _prepare_gh_api_args(
     return gh_api_attribution.prepare_gh_api_args(
         gh_executable,
         raw_gh_args,
-        default_slug=default_slug,
-        default_host=default_host,
+        resolve_placeholder_slug=resolve_placeholder_slug,
         env=env,
         cwd=cwd,
         cleanup=cleanup,
@@ -488,14 +486,16 @@ def prepare_gh_invocation(
 
     try:
         if sub_args[0] == "api":
-            api_default_slug, api_default_host = infer_slug_and_host(
-                target, global_prefix, env, _TOP_VALUED_FLAGS, cwd=eff_cwd
-            )
             prepared_api = _prepare_gh_api_args(
                 gh_executable,
                 sub_args,
-                default_slug=api_default_slug,
-                default_host=api_default_host,
+                resolve_placeholder_slug=lambda api_host: infer_slug_and_host(
+                    target,
+                    global_prefix,
+                    {**env, "GH_HOST": api_host},
+                    _TOP_VALUED_FLAGS,
+                    cwd=eff_cwd,
+                )[0],
                 env=env,
                 cwd=eff_cwd,
                 cleanup=cleanup,
@@ -541,12 +541,7 @@ def prepare_gh_invocation(
             and "://" not in (selector or "")
         )
         pinned_repo_opts = (
-            [
-                "--repo",
-                (f"{eff_dest_host}/{eff_slug}" if eff_dest_host != "github.com" else eff_slug),
-            ]
-            if needs_repo_pin
-            else []
+            ["--repo", f"{eff_dest_host}/{eff_slug}"] if needs_repo_pin else []
         )
         if body_spec is None:
             if group == "pr" and verb == "create" and fill_mode is not None:
@@ -588,7 +583,7 @@ def prepare_gh_invocation(
                 eff_slug,
                 group,
                 selector,
-                hostname=eff_host,
+                hostname=eff_dest_host,
                 env=env,
                 runner=run_fn,
             )

@@ -223,9 +223,9 @@ def test_repos_gh_stamps_pr_create_edit_issue_create_edit_and_comments_from_both
     remote_issue_body = "Initial issue without marker"
 
     def fake_runner(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        if cmd[1:3] == ["api", "repos/example/target-repo/pulls/16286"]:
+        if cmd[-1] == "repos/example/target-repo/pulls/16286":
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"body": remote_pr_body}), "")
-        if cmd[1:3] == ["api", "repos/example/target-repo/issues/42"]:
+        if cmd[-1] == "repos/example/target-repo/issues/42":
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"body": remote_issue_body}), "")
         raise AssertionError(f"Unexpected runner call: {cmd}")
 

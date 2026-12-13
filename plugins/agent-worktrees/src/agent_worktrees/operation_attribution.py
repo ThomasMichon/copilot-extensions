@@ -12,6 +12,65 @@ from pathlib import Path
 from . import auto_attribution as core
 from . import config as cfg
 from . import pr_config
+from collections.abc import Callable
+
+
+def prepare_native_metadata_current_and_fallback(
+    raw_current: str,
+    requested: str,
+    target_repo_slug: str,
+    pr_number: int,
+    *,
+    provider_name: str,
+    raw_host: str,
+    fallback_marker: str | None | Callable[[], str | None] = "",
+    config: cfg.Config | None = None,
+) -> tuple[str, str | None | Callable[[], str | None]]:
+    """Sanitize ``raw_current`` against destination/PR policy for native metadata updates."""
+    if not core.auto_attribution_enabled():
+        return raw_current, fallback_marker
+    host = core._canonicalize_host(raw_host, provider_name=provider_name)
+    active_cfg = config
+    if active_cfg is None:
+        try:
+            active_cfg = cfg.load_config()
+        except Exception:
+            active_cfg = None
+    source_rec, source_proj, _, _, matched_pr = core.resolve_source_and_agent_records(
+        target_repo_slug, pr_number=pr_number, target_host=host, config=active_cfg
+    )
+    _, req_has_source = core._inspect_source_comments(requested)
+    has_policy_binding = (
+        config is not None
+        or fallback_marker != ""
+        or matched_pr is not None
+        or core._project_for_slug(target_repo_slug, active_cfg, target_host=host) is not None
+        or provider_name.strip().casefold() == "github"
+        or req_has_source
+    )
+    if not has_policy_binding:
+        return raw_current, fallback_marker
+    sanitized = core.sanitize_unattributed_body(
+        raw_current,
+        target_repo_slug,
+        pr_number=pr_number,
+        target_host=host,
+        config=active_cfg,
+    )
+    eff_mode, frozen_explicit = core._resolve_target_policy(
+        target_repo_slug,
+        active_cfg,
+        matched_pr,
+        target_host=host,
+        source_rec=source_rec,
+    )
+    if eff_mode is False:
+        return sanitized, None
+    if frozen_explicit is None and source_rec is not None:
+        src_cfg = core._load_project_cfg(source_proj, active_cfg)
+        if src_cfg is not None and src_cfg.default_repo.pr.source_attribution is False:
+            return sanitized, None
+    return sanitized, fallback_marker
 
 
 def resolve_operation_endpoint_scope(
@@ -163,7 +222,7 @@ def stamp_body_for_operation(
     input_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
     cache_key = hashlib.sha256(
         (
-            f"{expected_scope}\0{target_repo_slug.casefold()}\0{pr_number}\0{kind}\0{operation_id}"
+            f"{expected_scope}\0{target_repo_slug.casefold()}\0{pr_number}\0{head_sha}\0{kind}\0{operation_id}"
         ).encode()
     ).hexdigest()
     durable = os.environ.get("COPILOT_EXTENSIONS_DURABLE_HOME", "").strip()

@@ -267,7 +267,11 @@ def _find_target_pr_and_owner(
         clean_head = head_branch.split(":", 1)[-1].strip()
         for rec in records:
             for pr in rec.prs:
-                if pr.branch == clean_head and _pr_matches_host(pr, target_host):
+                if (
+                    pr.branch == clean_head
+                    and (not pr.repo or pr.repo.strip().casefold() == norm_slug)
+                    and _pr_matches_host(pr, target_host)
+                ):
                     return rec, pr
             if rec.branch == clean_head:
                 return rec, None
@@ -365,6 +369,7 @@ def _publishable_record_codename(
     project: str | None,
     *,
     explicit_override: bool | None = None,
+    frozen_mode: object | None = None,
 ) -> str | None:
     proj_cfg = _load_project_cfg(project)
     if proj_cfg is None:
@@ -390,7 +395,10 @@ def _publishable_record_codename(
         if explicit_override is not None
         else bool(prcfg.source_attribution_configured)
     )
-    if record.codename_source == "custom" and prcfg.source_attribution != "codename":
+    eff_mode_for_custom = (
+        frozen_mode if explicit_override is not None else prcfg.source_attribution
+    )
+    if record.codename_source == "custom" and eff_mode_for_custom != "codename":
         return None
     if not attr.may_publish_codename(
         codename_source=record.codename_source,
@@ -523,7 +531,7 @@ def _resolve_frozen_ambient_agent_codename(
             )
             return resolved
     except Exception:
-        return _publishable_record_codename(agent_rec, agent_proj)
+        return None
 
 
 def resolve_publication_marker(
@@ -606,7 +614,10 @@ def resolve_publication_marker(
         )
 
     source_cname = _publishable_record_codename(
-        source_rec, source_proj, explicit_override=frozen_explicit
+        source_rec,
+        source_proj,
+        explicit_override=frozen_explicit,
+        frozen_mode=(effective_mode if frozen_explicit is not None else None),
     )
     if not source_cname:
         return ""
@@ -703,10 +714,11 @@ def _supplied_marker_allowed_for_destination(
     active_cfg: cfg.Config | None,
     matched_pr: tracking.PRRecord | None,
     source_rec: tracking.WorktreeRecord | None = None,
+    source_proj: str | None = None,
     visibility: str | None,
 ) -> tuple[bool, bool]:
     """Return ``(anonymous_opt_out, marker_permitted_as_is)``."""
-    effective_mode, _ = _resolve_target_policy(
+    effective_mode, frozen_explicit = _resolve_target_policy(
         target_repo_slug,
         active_cfg,
         matched_pr,
@@ -715,6 +727,10 @@ def _supplied_marker_allowed_for_destination(
     )
     if effective_mode is False:
         return True, False
+    if frozen_explicit is None and source_rec is not None:
+        src_cfg = _load_project_cfg(source_proj, active_cfg)
+        if src_cfg is not None and src_cfg.default_repo.pr.source_attribution is False:
+            return True, False
     fields = attr.parse_marker(marker) or {}
     if "worktree" in fields:
         return False, _target_allows_raw_internal(
@@ -763,7 +779,7 @@ def sanitize_unattributed_body(
             active_cfg = cfg.load_config()
         except Exception:
             active_cfg = None
-    source_rec, _, _, _, matched_pr = resolve_source_and_agent_records(
+    source_rec, source_proj, _, _, matched_pr = resolve_source_and_agent_records(
         target_repo_slug,
         pr_number=pr_number,
         head_branch=head_branch,
@@ -780,6 +796,7 @@ def sanitize_unattributed_body(
             active_cfg=active_cfg,
             matched_pr=matched_pr,
             source_rec=source_rec,
+            source_proj=source_proj,
             visibility=visibility,
         )
         if anon:
@@ -800,47 +817,19 @@ def prepare_native_metadata_current_and_fallback(
     fallback_marker: str | None | Callable[[], str | None] = "",
     config: cfg.Config | None = None,
 ) -> tuple[str, str | None | Callable[[], str | None]]:
-    """Sanitize ``raw_current`` against destination/PR policy for native metadata updates."""
-    if not auto_attribution_enabled():
-        return raw_current, fallback_marker
-    host = _canonicalize_host(raw_host, provider_name=provider_name)
-    active_cfg = config
-    if active_cfg is None:
-        try:
-            active_cfg = cfg.load_config()
-        except Exception:
-            active_cfg = None
-    source_rec, _, _, _, matched_pr = resolve_source_and_agent_records(
-        target_repo_slug, pr_number=pr_number, target_host=host, config=active_cfg
-    )
-    _, req_has_source = _inspect_source_comments(requested)
-    has_policy_binding = (
-        config is not None
-        or fallback_marker != ""
-        or matched_pr is not None
-        or _project_for_slug(target_repo_slug, active_cfg, target_host=host) is not None
-        or provider_name.strip().casefold() == "github"
-        or req_has_source
-    )
-    if not has_policy_binding:
-        return raw_current, fallback_marker
-    sanitized = sanitize_unattributed_body(
+    """Delegate native metadata sanitization to ``operation_attribution``."""
+    from . import operation_attribution
+
+    return operation_attribution.prepare_native_metadata_current_and_fallback(
         raw_current,
+        requested,
         target_repo_slug,
-        pr_number=pr_number,
-        target_host=host,
-        config=active_cfg,
+        pr_number,
+        provider_name=provider_name,
+        raw_host=raw_host,
+        fallback_marker=fallback_marker,
+        config=config,
     )
-    eff_mode, _ = _resolve_target_policy(
-        target_repo_slug,
-        active_cfg,
-        matched_pr,
-        target_host=host,
-        source_rec=source_rec,
-    )
-    if eff_mode is False:
-        return sanitized, None
-    return sanitized, fallback_marker
 
 
 def stamp_body(
@@ -865,7 +854,7 @@ def stamp_body(
             active_cfg = cfg.load_config()
         except Exception:
             active_cfg = None
-    source_rec, _, _, _, matched_pr = resolve_source_and_agent_records(
+    source_rec, source_proj, _, _, matched_pr = resolve_source_and_agent_records(
         target_repo_slug,
         pr_number=pr_number,
         head_branch=head_branch,
@@ -882,6 +871,7 @@ def stamp_body(
             active_cfg=active_cfg,
             matched_pr=matched_pr,
             source_rec=source_rec,
+            source_proj=source_proj,
             visibility=visibility,
         )
         if anon:

@@ -1033,10 +1033,188 @@ def test_round13_source_optout_short_eq_issue_pr_comment_upstream_and_placeholde
     )
     try:
         r_idx = up_edit.index("--repo")
-        assert up_edit[r_idx + 1] == "example/target-repo"
+        assert up_edit[r_idx + 1] == "github.com/example/target-repo"
         ue_txt = Path(up_edit[up_edit.index("--body-file") + 1]).read_text("utf-8")
         assert ue_txt == "Upstream edit"
     finally:
         for p in c_ue:
             p.unlink(missing_ok=True)
+
+
+def test_round14_supplied_optout_short_cluster_gh_host_filter_read_fastpath_and_head_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_worktrees import gh_pr_fill, operation_attribution
+
+    agent_dir, source_dir = _setup_agent_and_source_worktrees(tmp_path, monkeypatch)
+
+    # 1. Read-only `gh api user` never spawns `git config`!
+    orig_git_out = gh_pr_fill._git_stdout
+    monkeypatch.setattr(
+        gh_pr_fill,
+        "_git_stdout",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("git invoked on read-only api!")),
+    )
+    ro_args, ro_clean = auto_attribution.prepare_gh_invocation(
+        "gh", "example/target-repo", ["api", "user"], env={}, cwd=source_dir
+    )
+    assert ro_args == ["api", "user"] and ro_clean == []
+    monkeypatch.setattr(gh_pr_fill, "_git_stdout", orig_git_out)
+
+    # 2. `-ifbody=...` short option cluster is detected as a POST write and stamped/sanitized!
+    sc_args, c_sc = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        [
+            "api",
+            "repos/example/target-repo/issues",
+            "-ftitle=ShortCluster",
+            "-ifbody=Hello <!-- agent-worktrees:source worktree=raw-secret -->",
+        ],
+        env={},
+        cwd=source_dir,
+    )
+    try:
+        assert "-i" in sc_args and "--hostname" in sc_args
+        b_tok = next(t for t in sc_args if t.startswith("body=@"))
+        sc_txt = Path(b_tok.removeprefix("body=@")).read_text("utf-8")
+        assert "raw-secret" not in sc_txt and "codename=bright-sprocket-3c4d" in sc_txt
+    finally:
+        for p in c_sc:
+            p.unlink(missing_ok=True)
+
+    # 3. Supplied marker in `stamp_body` / `sanitize_unattributed_body` is stripped when the
+    #    source project sets `source_attribution: false` (even if destination enables it)!
+    orig_load_proj = cfg.load_project_config
+
+    def load_proj_source_false(name: str) -> cfg.Config:
+        loaded = orig_load_proj(name)
+        if name == "control-repo":
+            return cfg.Config(
+                srcroot=loaded.srcroot,
+                machine=loaded.machine,
+                platform=loaded.platform,
+                repo_name="control-repo",
+                repos={
+                    "control-repo": cfg.RepoConfig(
+                        anchor=loaded.default_repo.anchor,
+                        worktree_root=loaded.default_repo.worktree_root,
+                        pr=cfg.PRConfig(
+                            enabled=True,
+                            provider="github",
+                            repository="internal/control-repo",
+                            source_attribution=False,
+                            source_attribution_configured=True,
+                        ),
+                    )
+                },
+            )
+        return loaded
+
+    monkeypatch.setattr(cfg, "load_project_config", load_proj_source_false)
+    stamped_anon = auto_attribution.stamp_body(
+        "Comment\n\n<!-- agent-worktrees:source codename=steady-relay-1a2b -->\n",
+        "example/target-repo",
+        cwd=agent_dir,
+    )
+    assert stamped_anon == "Comment" and "agent-worktrees:source" not in stamped_anon
+    monkeypatch.setattr(cfg, "load_project_config", orig_load_proj)
+
+    # 4. `operation_attribution.stamp_body_for_operation` scopes cache entries by `head_sha`!
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DURABLE_HOME", str(tmp_path / "op-durable"))
+    priv_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="target-repo",
+        repos={
+            "target-repo": cfg.RepoConfig(
+                anchor="/a",
+                worktree_root=str(source_dir.parent),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="gitea",
+                    api_base="https://git.internal.invalid",
+                    repository="example/target-repo",
+                    source_attribution=True,
+                    source_attribution_configured=True,
+                ),
+            )
+        },
+    )
+    monkeypatch.setattr(
+        repos,
+        "read_registry",
+        lambda *a, **k: repos.ReposRegistry(
+            repos={
+                "target-repo": repos.RepoEntry(
+                    name="target-repo",
+                    remote="https://git.internal.invalid/example/target-repo.git",
+                    visibility="private",
+                )
+            }
+        ),
+    )
+    monkeypatch.chdir(source_dir)
+    s_sha1 = operation_attribution.stamp_body_for_operation(
+        "Body",
+        "example/target-repo",
+        kind="pr",
+        operation_id="op-head-1",
+        head_sha="1111111",
+        config=priv_cfg,
+    )
+    s_sha2 = operation_attribution.stamp_body_for_operation(
+        "Body",
+        "example/target-repo",
+        kind="pr",
+        operation_id="op-head-1",
+        head_sha="2222222",
+        config=priv_cfg,
+    )
+    assert "head=1111111" in s_sha1 and "head=2222222" in s_sha2
+
+    # 5. `GH_HOST` filters git remote candidates strictly to that host!
+    mixed_wt = tmp_path / "mixed-remotes"
+    mixed_wt.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(mixed_wt)], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(mixed_wt),
+            "remote",
+            "add",
+            "upstream",
+            "https://git.internal.invalid/internal/repo.git",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(mixed_wt),
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/target-repo.git",
+        ],
+        check=True,
+    )
+    assert gh_pr_fill.infer_slug_and_host(
+        "internal/repo",
+        [],
+        {"GH_HOST": "github.com"},
+        frozenset(),
+        cwd=mixed_wt,
+    ) == ("example/target-repo", "github.com")
+    assert gh_pr_fill.infer_slug_and_host(
+        "internal/repo",
+        [],
+        {"GH_HOST": "unmatched.example.invalid"},
+        frozenset(),
+        cwd=mixed_wt,
+    ) == ("", "unmatched.example.invalid")
+
 
