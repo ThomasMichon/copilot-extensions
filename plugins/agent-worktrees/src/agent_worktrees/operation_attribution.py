@@ -56,6 +56,47 @@ def preflight_strict_codename(
                 os.environ[identity_github.REQUIRE_ENCRYPTED_ENV] = prev
 
 
+def match_explicit_repo_pr(
+    rec: object,
+    target_slug: str,
+    *,
+    pr_number: int | None,
+    head_branch: str | None,
+    target_host: str,
+    include_branch_pr: bool,
+) -> object:
+    """Match a cross-project ``PRRecord`` on ``rec`` explicitly bound to ``target_slug``."""
+    from . import tracking
+
+    if not isinstance(rec, tracking.WorktreeRecord):
+        return None
+    norm_slug = target_slug.strip().casefold()
+    if pr_number is not None:
+        for pr in rec.prs:
+            if (
+                pr.number == pr_number
+                and pr.repo.strip().casefold() == norm_slug
+                and core._pr_matches_host(pr, target_host)
+            ):
+                return pr
+        return None
+    if include_branch_pr and head_branch:
+        clean_head = head_branch.split(":", 1)[-1].strip()
+        for pr in rec.prs:
+            if (
+                pr.branch == clean_head
+                and pr.repo.strip().casefold() == norm_slug
+                and core._pr_matches_host(pr, target_host)
+                and not (
+                    bool(pr.closed_at)
+                    or pr.provider_confirmed_terminal
+                    or str(pr.state or "").strip().lower() in {"closed", "merged"}
+                )
+            ):
+                return pr
+    return None
+
+
 def supplied_marker_allowed_for_destination(
     marker: str,
     target_repo_slug: str,

@@ -460,8 +460,22 @@ def resolve_source_and_agent_records(
             child = _find_unique_claimed_child(cwd_record, target_project, this_machine)
             if child is not None:
                 return child, target_project, cwd_record, cwd_project, None
+        cwd_matched = operation_attribution.match_explicit_repo_pr(
+            cwd_record,
+            target_repo_slug,
+            pr_number=pr_number,
+            head_branch=head_branch,
+            target_host=target_host,
+            include_branch_pr=include_branch_pr,
+        )
         owner_rec, owner_proj = _load_owner_record(cwd_record, cwd_project, this_machine)
-        return cwd_record, cwd_project, owner_rec, owner_proj, None
+        return (
+            cwd_record,
+            cwd_project,
+            owner_rec,
+            owner_proj,
+            cwd_matched if isinstance(cwd_matched, tracking.PRRecord) else None,
+        )
 
     return None, None, None, None, None
 
@@ -697,14 +711,14 @@ def resolve_publication_marker(
         target_host=target_host,
         active_cfg=active_cfg,
     ):
-        if source_rec is None:
+        if source_rec is None or (frozen_explicit is None and source_cfg is None):
             return ""
         sessions = source_rec.sessions or []
         live = [s for s in sessions if not s.ended_at]
         session_id = (live[-1] if live else sessions[-1]).session_id if sessions else ""
         agent_wt = ""
         if agent_rec is not None and agent_rec.worktree_id != source_rec.worktree_id:
-            agent_cfg = _load_project_cfg(agent_proj)
+            agent_cfg = _load_project_cfg(agent_proj, active_cfg)
             if agent_cfg is not None and agent_cfg.default_repo.pr.source_attribution in (
                 True,
                 "codename",

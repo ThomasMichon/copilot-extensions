@@ -55,6 +55,74 @@ def test_source_config_isolation_reused_closed_branch_and_windows_appdata_hosts(
     )
     assert "private-custom-alias" not in stamped_cross
 
+    # Raw-destination newly generated attribution must also fail closed when cross-project
+    # source config fails to load, unless an applicable frozen PR decision authorizes raw!
+    raw_dest_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="control-repo",
+        repos={
+            "control-repo": cfg.RepoConfig(
+                anchor=str(tmp_path / "control-anchor"),
+                worktree_root=str(agent_dir.parent),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="github",
+                    repository="internal/control-repo",
+                    source_attribution=True,
+                    source_attribution_configured=True,
+                ),
+            ),
+            "ext-target": cfg.RepoConfig(
+                anchor=str(tmp_path / "target-anchor"),
+                worktree_root=str(source_dir.parent),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="github",
+                    repository="example/target-repo",
+                    source_attribution=True,
+                    source_attribution_configured=True,
+                ),
+            ),
+        },
+    )
+    for y in tmp_path.rglob("bright-sprocket-3c4d.yaml"):
+        rec = tracking.load_record(y)
+        rec.prs = []
+        tracking.save_record(rec, y)
+    assert (
+        auto_attribution.resolve_publication_marker(
+            "example/target-repo",
+            visibility="internal",
+            cwd=source_dir,
+            config=raw_dest_cfg,
+        )
+        == ""
+    )
+    for y in tmp_path.rglob("bright-sprocket-3c4d.yaml"):
+        rec = tracking.load_record(y)
+        rec.prs = [
+            tracking.PRRecord(
+                number=77,
+                repo="example/target-repo",
+                branch="pr/frozen-raw",
+                state="open",
+                provider="github",
+                attribution_mode="true",
+                attribution_explicit=True,
+            )
+        ]
+        tracking.save_record(rec, y)
+    frozen_raw = auto_attribution.resolve_publication_marker(
+        "example/target-repo",
+        pr_number=77,
+        visibility="internal",
+        cwd=source_dir,
+        config=raw_dest_cfg,
+    )
+    assert "worktree=bright-sprocket-3c4d" in frozen_raw
+
     # 2. Creating a new PR from a reused branch whose only prior PR is `closed` must NOT
     #    inherit the closed PR's frozen attribution policy over `source_attribution: false`!
     for y in tmp_path.rglob("bright-sprocket-3c4d.yaml"):
