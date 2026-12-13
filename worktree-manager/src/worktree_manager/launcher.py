@@ -263,7 +263,7 @@ def open_venue(provider: str, venue: str, *, attempt_id: str | None = None) -> i
         return 1
     from . import relocated_launch, terminal_launch as _tl
 
-    script = relocated_launch._relocated_launch_script()
+    script = relocated_launch._core()._relocated_launch_script()
     if script is not None and (not _windows_host() or _tl.available()):
         rc = relocated_launch._run_relocated_venue_launch(
             provider, venue, binstub, script, attempt_id=attempt_id,

@@ -230,7 +230,7 @@ def dispatch_remote_launch(
     """Route a remote SSH plan through the native shell wrapper when available, else fallback."""
     from . import launch_observations, launcher, terminal_launch as _tl
 
-    script = _relocated_launch_script()
+    script = _core()._relocated_launch_script()
     is_win = _core()._is_windows()
     if script is not None and (not is_win or _tl.available()):
         if is_win:
@@ -289,9 +289,9 @@ def dispatch_venue_launch(
     binstub = shutil.which(provider) if provider and venue else None
     if not binstub:
         return launch_observations.launch(
-            attempt_id, lambda: launcher.open_venue(provider, venue, attempt_id=attempt_id),
+            attempt_id, lambda: launcher.open_venue(provider, venue),
         )
-    script = _relocated_launch_script()
+    script = _core()._relocated_launch_script()
     is_win = _core()._is_windows()
     if script is not None and is_win and _tl.available():
         prepared_rc = _run_relocated_venue_launch(
@@ -303,5 +303,5 @@ def dispatch_venue_launch(
             attempt_id, lambda: subprocess.run([binstub, "copilot", venue]).returncode,
         )
     return launch_observations.launch(
-        attempt_id, lambda: launcher.open_venue(provider, venue, attempt_id=attempt_id),
+        attempt_id, lambda: launcher.open_venue(provider, venue),
     )

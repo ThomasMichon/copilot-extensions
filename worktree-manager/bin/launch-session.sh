@@ -42,9 +42,8 @@ _aw_run_remote_with_lease() {
         [[ -n "$machine" ]]       && reg_args+=(--machine "$machine")
         [[ -n "$env_label" ]]     && reg_args+=(--env "$env_label")
         [[ -n "$tab_title" ]]     && reg_args+=(--tab-title "$tab_title")
-        if agent-worktrees "${reg_args[@]}" >/dev/null 2>&1; then
-            att_id="$candidate_id"
-        fi
+        att_id="$candidate_id"
+        agent-worktrees "${reg_args[@]}" >/dev/null 2>&1 || true
     fi
     _AW_ACTIVE_REMOTE_ATT_ID="$att_id"
     _aw_release_remote_lease() {

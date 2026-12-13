@@ -256,6 +256,7 @@ def test_remote_creation_yields_picker_before_foreground_ssh(monkeypatch: pytest
     monkeypatch.setattr(process_priority, "raise_current_process_priority", lambda: None)
     monkeypatch.setattr(process_priority, "restore_normal_process_priority", lambda: None)
     monkeypatch.setattr(terminal_launch, "validate", lambda: None)
+    monkeypatch.setattr(entrypoint, "_relocated_launch_script", lambda: None)
     monkeypatch.setattr(entrypoint, "_resolve_for", resolve)
     monkeypatch.setattr(launcher, "_windows_host", lambda: True)
     monkeypatch.setattr(subprocess, "run", execute)
@@ -307,9 +308,9 @@ def test_execute_success_path(owner_workspace: Path) -> None:
 # --- open_venue (picker-venue-pivots Phase 3) ------------------------------
 
 def test_open_venue_execs_the_provider_copilot_verb(monkeypatch: pytest.MonkeyPatch) -> None:
-    from worktree_manager import relocated_launch
+    from worktree_manager import __main__ as entrypoint
 
-    monkeypatch.setattr(relocated_launch, "_relocated_launch_script", lambda: None)
+    monkeypatch.setattr(entrypoint, "_relocated_launch_script", lambda: None)
     monkeypatch.setattr(shutil, "which", lambda name: f"/bin/{name}")
     calls: list[list[str]] = []
 

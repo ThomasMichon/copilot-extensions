@@ -53,9 +53,9 @@ function Invoke-RemoteAttachWithLease {
             if (-not [string]::IsNullOrWhiteSpace($Machine)) { $regArgs += @('--machine', $Machine) }
             if (-not [string]::IsNullOrWhiteSpace($EnvLabel)) { $regArgs += @('--env', $EnvLabel) }
             if (-not [string]::IsNullOrWhiteSpace($TabTitle)) { $regArgs += @('--tab-title', $TabTitle) }
+            $attId = $candidateId
             try {
                 & $awBin @regArgs *> $null
-                if ($LASTEXITCODE -eq 0) { $attId = $candidateId }
             } catch {}
         }
     }

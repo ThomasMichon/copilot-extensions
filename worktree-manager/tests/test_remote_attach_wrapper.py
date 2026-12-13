@@ -126,7 +126,7 @@ def test_dispatch_remote_launch_routes_new_and_base_plans_through_native_wrapper
         return 99
 
     monkeypatch.setattr(main_mod, "_is_windows", lambda: True)
-    monkeypatch.setattr(relocated_launch, "_relocated_launch_script", lambda: script_ps1)
+    monkeypatch.setattr(main_mod, "_relocated_launch_script", lambda: script_ps1)
     monkeypatch.setattr(terminal_launch, "available", lambda: True)
     monkeypatch.setattr(terminal_launch, "prepare", _record_prepare)
     monkeypatch.setattr(launcher, "launch", _record_fallback)
@@ -158,7 +158,7 @@ def test_dispatch_venue_launch_threads_attempt_id_without_premature_return_on_wi
 
     monkeypatch.setattr(shutil, "which", lambda name: f"C:/bin/{name}.cmd")
     monkeypatch.setattr(main_mod, "_is_windows", lambda: True)
-    monkeypatch.setattr(relocated_launch, "_relocated_launch_script", lambda: script_ps1)
+    monkeypatch.setattr(main_mod, "_relocated_launch_script", lambda: script_ps1)
     monkeypatch.setattr(terminal_launch, "available", lambda: True)
     monkeypatch.setattr(terminal_launch, "prepare", _record_prepare)
     monkeypatch.setattr(
