@@ -123,7 +123,8 @@ async def handle(owner: RepositoryGatewayOwner, request: LocalServiceRequest) ->
             }
         return response(200, {**binding, **declaration(), "identity": identity.document(), **extra})
     streaming = operation == "stream" and owner.store.repository_activity and not owner.store.repository_filtered
-    if (operation not in operations and not streaming) or request.method != "POST":
+    webhook_ping = operation == "webhook-ping" and route == "repositories"
+    if (operation not in operations and not streaming and not webhook_ping) or request.method != "POST":
         return response(405, {"error": "repository_operation_refused"})
     if len(request.body) > BODY_BYTES:
         return response(413, {"error": "repository_request_limit"})
@@ -145,6 +146,29 @@ async def handle(owner: RepositoryGatewayOwner, request: LocalServiceRequest) ->
         return response(400, {"error": "invalid_repository_request"})
     if len(owner._tasks) >= 8:
         return response(503, {"error": "repository_service_busy"})
+
+    if webhook_ping:
+        req_body = value["request"]
+        if req_body.keys() - {"event", "delivery_id"}:
+            return response(400, {"error": "invalid_repository_request"})
+        for field, limit in (("event", 64), ("delivery_id", 128)):
+            if field in req_body:
+                raw_field = req_body[field]
+                if (
+                    not isinstance(raw_field, str)
+                    or not 1 <= len(raw_field) <= limit
+                    or not raw_field.isprintable()
+                ):
+                    return response(400, {"error": "invalid_repository_request"})
+        wake_fn = getattr(owner, "on_wake", None)
+        if not callable(wake_fn):
+            return response(503, {"error": "webhook_ping_unavailable"})
+        try:
+            owner._check(request)
+            result = wake_fn(target)
+        except RequestDisconnected:
+            return response(503, {"error": "repository_request_unavailable", "outcome": "uncertain"})
+        return response(202, {**binding, "result": result})
 
     stream = None
     if streaming:

@@ -121,7 +121,7 @@ class LocalClient:
             value = json.loads(raw, object_pairs_hook=_unique, parse_constant=_invalid_constant)
             if not isinstance(value, dict):
                 raise LocalClientError("invalid local response")
-            if response.status != 200:
+            if response.status not in (200, 202):
                 raise LocalClientError(str(value.get("error", "local request unavailable")))
             if value.get("protocol") != self.protocol or value.get("namespace") != self.namespace:
                 raise LocalClientError("local namespace/contract differs")
@@ -146,6 +146,22 @@ class LocalClient:
         selected = self._http("GET", "capabilities")
         self._accept_selection(selected)
         return selected
+
+    def webhook_ping(
+        self, *, event: str | None = None, delivery_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Send an authenticated refresh ping for this target over the local Unix socket."""
+        self._select()
+        assert self.binding is not None
+        req: dict[str, Any] = {}
+        if event is not None:
+            req["event"] = event
+        if delivery_id is not None:
+            req["delivery_id"] = delivery_id
+        reply = self._http("POST", "webhook-ping", {**self.binding, "request": req})
+        if not isinstance(reply.get("result"), dict):
+            raise LocalClientError("invalid local webhook-ping response")
+        return dict(reply["result"])
 
     def _accept_selection(self, selected: dict[str, Any]) -> None:
         if selected.get("continuing") is not True or selected.get("storage") != self.storage or (
