@@ -10,6 +10,7 @@ from typing import Any
 from . import attention
 from .repository_author import next_action
 from .repository_contract import RepositoryIdentity
+from .repository_reviewer import _activity as _reviewer_activity
 from .repository_reviewer import projection
 from .repository_subscriptions import RESPONSE_BYTES, _integer
 
@@ -96,13 +97,27 @@ def _reviewers(
             facts.get("merged") is False and isinstance(author, str)
             and author.casefold() != reviewer.casefold()
         )
-        waiting = number in author_work or draft
+        changes_requested = (
+            facts.get("pr_state") == "open"
+            and facts.get("merged") is False
+            and facts.get("draft") is not True
+            and pull.get("activity") is not None
+            and pull.get("observed_at") is not None
+            and isinstance(author, str)
+            and author.casefold() != reviewer.casefold()
+            and _reviewer_activity(
+                facts, pull["activity"], reviewer, pull["observed_at"],
+            )[0].status == "changes-requested"
+        )
+        waiting = number in author_work or draft or changes_requested
         status = "unavailable" if number in unavailable else "waiting" if waiting else "none"
         pending.append(_row(pull, {
             "actor": reviewer, "actor_role": "reviewer", "status": status,
             "action": "unknown" if status == "unavailable" else "await_author" if status == "waiting" else "none",
             "reason": unavailable.get(number, "author-action-required" if number in author_work else (
-                "draft" if draft else "no-review-action"
+                "draft" if draft else (
+                    "changes-requested-on-head" if changes_requested else "no-review-action"
+                )
             )),
         }))
     return pending
