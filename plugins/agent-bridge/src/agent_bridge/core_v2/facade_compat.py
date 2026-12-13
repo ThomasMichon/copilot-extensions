@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import time
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from agent_bridge.transport import SpawnTarget
@@ -20,6 +21,26 @@ if TYPE_CHECKING:
     from .session_view import CoreV2SessionRecord
 
 log = logging.getLogger("agent-bridge.core-v2.compat")
+
+
+def resolve_keyed_create_id(
+    registry: Any, creation_key: str, create_payload: Mapping[str, Any],
+    serialized_target: Mapping[str, Any], candidate_id: str,
+) -> str:
+    """Resolve one create key, also accepting keys bound with the full target before
+    automatic plugin arguments were excluded from creation identity."""
+    from .operations import OperationConflictError
+    from .session_view import canonical_payload_hash
+
+    try:
+        resolved: str = registry.resolve_create_key(creation_key, canonical_payload_hash(create_payload), candidate_id)
+        return resolved
+    except (ValueError, OperationConflictError):
+        if serialized_target == create_payload["target"]:
+            raise
+        legacy = {**create_payload, "target": serialized_target}
+        resolved = registry.resolve_create_key(creation_key, canonical_payload_hash(legacy), candidate_id)
+        return resolved
 
 
 class _FacadeCompatMixin(_FacadeNativeCompatMixin):
@@ -770,7 +791,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         from agent_bridge.acquisition_contract import AcquisitionRefused
         from .operations import OperationConflictError
         from agent_bridge.spawn_target import creation_target_facts
-        from .session_view import canonical_payload_hash, resolve_keyed_create_id, serialize_spawn_target
+        from .session_view import canonical_payload_hash, serialize_spawn_target
 
         facade = cast("CoreV2SessionFacade", self)
         prompt_present = bool(creation_prompt and creation_prompt.strip())

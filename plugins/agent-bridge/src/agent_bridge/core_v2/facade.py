@@ -24,7 +24,7 @@ from agent_bridge.transport import SpawnTarget
 from .acp_driver import AcpDriverConfig
 from .actor import SessionActor, SessionSnapshot, SessionState
 from .engine import SessionEngine
-from .facade_compat import _FacadeCompatMixin
+from .facade_compat import _FacadeCompatMixin, resolve_keyed_create_id
 from .facade_ops import _FacadeOpsMixin
 from .facade_prompts import _FacadePromptsMixin, _TurnHandle
 from .session_view import (
@@ -33,7 +33,6 @@ from .session_view import (
     CoreV2SessionView,
     SessionRegistryStore,
     build_session_view,
-    resolve_keyed_create_id,
     serialize_spawn_target,
 )
 from .transport_builder import supports_core_v2_target

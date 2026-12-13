@@ -43,23 +43,6 @@ def canonical_payload_hash(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def resolve_keyed_create_id(
-    registry: Any, creation_key: str, create_payload: Mapping[str, Any],
-    serialized_target: Mapping[str, Any], candidate_id: str,
-) -> str:
-    """Resolve one create key, also accepting keys bound with the full target before
-    automatic plugin arguments were excluded from creation identity."""
-    try:
-        resolved: str = registry.resolve_create_key(creation_key, canonical_payload_hash(create_payload), candidate_id)
-        return resolved
-    except (ValueError, OperationConflictError):
-        if serialized_target == create_payload["target"]:
-            raise
-        legacy = {**create_payload, "target": serialized_target}
-        resolved = registry.resolve_create_key(creation_key, canonical_payload_hash(legacy), candidate_id)
-        return resolved
-
-
 def serialize_spawn_target(target: SpawnTarget) -> dict[str, Any]:
     """Serialize a ``SpawnTarget`` into JSON-safe durable metadata."""
     parsed = json.loads(target.to_json())

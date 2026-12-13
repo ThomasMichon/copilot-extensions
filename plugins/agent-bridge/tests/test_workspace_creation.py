@@ -92,8 +92,9 @@ def test_creation_identity_ignores_automatic_plugin_drift_but_not_caller_args() 
 
 def test_keyed_create_resolution_accepts_pre_normalization_binding(tmp_path: Path) -> None:
     from agent_bridge.core_v2.operations import OperationConflictError
+    from agent_bridge.core_v2.facade_compat import resolve_keyed_create_id
     from agent_bridge.core_v2.session_view import (
-        SessionRegistryStore, canonical_payload_hash, resolve_keyed_create_id, serialize_spawn_target,
+        SessionRegistryStore, canonical_payload_hash, serialize_spawn_target,
     )
     from agent_bridge.spawn_target import creation_target_facts
 
