@@ -178,6 +178,7 @@ def windows_process_table() -> dict[int, dict[str, Any]] | None:
     """
     global _WIN_NT_QUERY, _WIN_NT_STRUCTS, _WIN_NT_BUF_SIZE
     import ctypes
+    import ntpath
     from ctypes import wintypes
 
     try:
@@ -240,7 +241,7 @@ def windows_process_table() -> dict[int, dict[str, Any]] | None:
             ppid = int(entry.ppid or 0)
             if entry.image.buffer and entry.image.length:
                 raw = ctypes.string_at(entry.image.buffer, entry.image.length).decode("utf-16-le", errors="ignore")
-                name = os.path.basename(raw).lower()
+                name = ntpath.basename(raw).lower()
             else:
                 name = ""
             table[pid] = {
