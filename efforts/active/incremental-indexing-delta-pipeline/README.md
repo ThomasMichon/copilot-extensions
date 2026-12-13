@@ -386,8 +386,11 @@ separately budgeted reconciliation; this proposal authorizes no live operation.
   required CI; keep scale/native composition in existing bounded opt-in lanes.
   The [retained portfolio map](journal/2026/11.25%20delta-acceptance.md#retained-regression-portfolio)
   distinguishes source retention, required actor-free cases and native execution.
-- [ ] Require separate consumer evidence: shared-engine calls, exact vendored
-  provenance, stable retrieval results and measured stage counts on real deltas.
+- [x] Require separate consumer evidence: shared-engine calls, exact vendored
+  provenance, stable retrieval results and measured stage counts on real deltas
+  (verified on published `agent-index` `0.12.14-dev1` `5b33451b75dd` across
+  downstream scale/external-provider suites and live real-delta serving in
+  [2026-12-12 consumer real-delta evidence](journal/2026/12.12%20consumer-real-delta-serving.md)).
 - [x] Qualify [hosted query transport and mixed-version refusal](hosted-query-selectors.md#validation-plan)
   without silently dropping selectors or changing ordinary callers.
 - [x] Qualify the [standalone provider-source matrix](standalone-provider-sources.md#validation-matrix):
@@ -404,6 +407,14 @@ Implementation should use dependency-ordered, reviewable PRs, with explicit
 source-owner coordination rather than one large rewrite.
 
 ## Journal
+
+### 2026-12-12 - Downstream consumer real-delta serving evidence
+
+[Downstream consumer evidence](journal/2026/12.12%20consumer-real-delta-serving.md)
+records byte-for-byte vendored `0.12.14-dev1` (`5b33451b75dd`) provenance,
+shared-engine indexing and `SearchEngine.search_detailed()` retrieval,
+downstream scale/external-provider controls, and measured live real-delta stage
+counts, closing the final Validation Plan item. Three Phase 3 items remain open.
 
 ### 2026-12-12 - Correctness, freshness, and recovery reconciliation
 
