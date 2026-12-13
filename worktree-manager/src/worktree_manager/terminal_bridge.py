@@ -967,6 +967,7 @@ def apply_tab_reconcile(
     dup_tags = {k: set(v) for k, v in plan.duplicate_tags_for_wt}
     applied: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
+    unsupported_ops: set[str] = set()
     for item in (*plan.open_background_mux, *plan.open_parked_recovery):
         res = open_tab_idempotent(
             project=project or "default", origin_env_id=str(item.get("origin_env_id") or ""),
@@ -986,5 +987,12 @@ def apply_tab_reconcile(
         if res.get("ok") is True:
             applied.append({"action": "set_title", "pane_id": item["pane_id"], "title": item["title"]})
         else:
-            errors.append({"action": "set_title", "pane_id": item["pane_id"], "error": res.get("error")})
-    return {"ok": len(errors) == 0, "dry_run": False, "plan": plan.to_dict(), "applied": applied, "errors": errors}
+            err = res.get("error")
+            if isinstance(err, Mapping) and err.get("code") == "unsupported-op":
+                unsupported_ops.add("set_title")
+            else:
+                errors.append({"action": "set_title", "pane_id": item["pane_id"], "error": err})
+    outcome: dict[str, Any] = {"ok": len(errors) == 0, "dry_run": False, "plan": plan.to_dict(), "applied": applied, "errors": errors}
+    if unsupported_ops:
+        outcome["unsupported_ops"] = sorted(unsupported_ops)
+    return outcome

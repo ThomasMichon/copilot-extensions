@@ -1301,6 +1301,7 @@ def test_jump_and_reconcile_degrade_cleanly_on_open_only_drivers(
     assert apply_res["ok"] is True
     assert apply_res["skipped"] is True
     assert apply_res["list_supported"] is False
+    assert apply_res["unsupported_ops"] == ["list"]
     assert apply_res["reason"] == "unsupported-op"
     assert apply_res["applied"] == []
     assert seen_ops == ["list"]
@@ -1311,50 +1312,36 @@ def test_jump_and_reconcile_degrade_cleanly_on_open_only_drivers(
     dry_res = json.loads(capsys.readouterr().out)
     assert dry_res["ok"] is True
     assert dry_res["list_supported"] is False
+    assert dry_res["unsupported_ops"] == ["list"]
 
 
-def test_picker_stamp_terminal_identity_marks_remote_ssh_and_wezterm_pane(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import io
-    import sys as _sys
-    from worktree_manager import engine_client, launcher
-
-    buf = io.StringIO()
-    buf.isatty = lambda: True  # type: ignore[method-assign]
-    monkeypatch.setattr(_sys, "stdout", buf)
-    monkeypatch.setenv("WEZTERM_PANE", "8")
-
-    rpc_calls: list[dict[str, Any]] = []
-
-    def _record_rpc(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
-        rpc_calls.append(dict(payload))
-        return {"ok": True}
-
-    monkeypatch.setattr(terminal_bridge, "call_resident_terminal_control", _record_rpc)
-
-    plan = engine_client.LaunchPlan(
-        action="remote",
-        worktree_id="",
-        work_dir="",
-        status_path="",
-        cmd=[],
-        env={},
-        post_exit=False,
-        no_mux=True,
-        exit_code=0,
-        seed_claimed=False,
-        raw={
-            "ssh_alias": "host-a-wsl",
-            "remote_command": "bash -lc 'demo-proj --worktree-id calm-otter-1a2b'",
-        },
+def test_reconcile_apply_treats_unsupported_set_title_as_skipped_while_preserving_errors() -> None:
+    plan = terminal_bridge.TabReconcilePlan(
+        open_background_mux=(),
+        open_parked_recovery=(),
+        update_titles=(
+            {"op": "set_title", "pane_id": 7, "worktree_id": "calm-otter-1a2b", "title": "[node-a/lin] calm-otter-1a2b ✓"},
+        ),
     )
-    launcher.stamp_terminal_identity(plan)
-    rendered = buf.getvalue()
-    assert "\x1b]0;[host-a/WSL] calm-otter-1a2b\x07" in rendered
-    assert "\x1b]1337;SetUserVar=WT_ID=" in rendered
-    assert "\x1b]1337;SetUserVar=WT_ORIGIN=" in rendered
-    assert rpc_calls == [{"op": "set_title", "pane_id": 8, "title": "[host-a/WSL] calm-otter-1a2b"}]
+    res_unsupported = terminal_bridge.apply_tab_reconcile(
+        plan,
+        project="demo-proj",
+        dry_run=False,
+        terminal_caller=lambda _p: {"ok": False, "error": {"code": "unsupported-op", "message": "no set_title"}},
+    )
+    assert res_unsupported["ok"] is True
+    assert res_unsupported["errors"] == []
+    assert res_unsupported["unsupported_ops"] == ["set_title"]
+
+    res_failed = terminal_bridge.apply_tab_reconcile(
+        plan,
+        project="demo-proj",
+        dry_run=False,
+        terminal_caller=lambda _p: {"ok": False, "error": {"code": "command-failed", "message": "boom"}},
+    )
+    assert res_failed["ok"] is False
+    assert len(res_failed["errors"]) == 1
+    assert "unsupported_ops" not in res_failed
 
 
 

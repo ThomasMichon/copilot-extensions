@@ -440,6 +440,7 @@ def main(argv: list[str]) -> int:
                 "dry_run": False,
                 "skipped": True,
                 "list_supported": False,
+                "unsupported_ops": ["list"],
                 "reason": "unsupported-op",
                 "message": (
                     "active terminal driver does not support live pane listing; "
@@ -455,5 +456,6 @@ def main(argv: list[str]) -> int:
     outcome = terminal_bridge.apply_tab_reconcile(plan, project=args.project, dry_run=dry_run)
     if list_unsupported:
         outcome["list_supported"] = False
+        outcome["unsupported_ops"] = sorted(set(outcome.get("unsupported_ops") or ()) | {"list"})
     _emit(outcome, as_json=as_json)
     return 0 if outcome.get("ok") else 1
