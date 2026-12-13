@@ -53,19 +53,22 @@ A full repository census measured 71 components (1.27M non-test LOC), 459 guard/
 - [x] Flip `sessionStart` guidance back to `PATH`-first (retiring static per-plugin `session-command-catalog` files while keeping `.local/bin` forwarders and active slots for finite PIDs) and wire `MIGRATION_MAP` + `[CLI-RELEARN]` envelopes.
 
 ### Phase 3 — Open Effort & Issue Corpus Triage (Request 5)
-- [x] Batch-archive initial wave of 17 completed and retired-paradigm efforts (`#16277`), preserving `#7028`/`#7947`.
+- [x] Batch-archive initial wave of completed and retired-paradigm efforts (`#16277`: 17 efforts; `#16323`: 3 efforts), preserving `#7028`/`#7947`.
 
 ### Phase 4 — `libs/cli-core`, `wt job` & Component Convergence (Request 6)
-- [ ] Land `libs/cli-core` (`[DATA]`/`[PROC]`/`[TTY]` planes, `[READ]`/`[SAFE]`/`[MUTATE]`/`[DESTRUCTIVE]` tiers, `--dry-run`, `--stdin` NDJSON, `[TTY]` agent refusal) and `wt job` (`$CE_PARENT_CLAIM_REF` artifact capture).
-- [ ] Converge component CLIs and SQLite-WAL local IPC in GUID-gated waves (`agent-remote-driver` + `agent-worktrees` -> `agent-pull-requests` -> `agent-bridge` + `agent-chat` + `agent-dispatch` -> remaining plugins & managers), qualified against the 5 orchestration drills in [`scenarios.md`](scenarios.md).
+- [x] Land `libs/cli-core` (`#16296`: `[DATA]`/`[PROC]`/`[TTY]` planes, `[READ]`/`[SAFE]`/`[MUTATE]`/`[DESTRUCTIVE]` tiers, `--dry-run`, `--stdin` NDJSON, `[TTY]` agent refusal) and `wt job` (`#16328`: `$CE_JOB_ID` / `$CE_PARENT_CLAIM_REF` artifact capture + `space` NDJSON pipelines + 5 Scenario Drills; static `PATH`-first skill/agent sweep `#16307`).
+- [ ] Converge component CLIs and SQLite-WAL local IPC in GUID-gated waves (`agent-remote-driver` + `agent-worktrees` (`#16328`) -> `agent-pull-requests` (Wave 4C) -> `agent-bridge` + `agent-chat` + `agent-dispatch` -> remaining plugins & managers), qualified against the 5 orchestration drills in [`scenarios.md`](scenarios.md).
 
 ## Validation Plan
 
 - [x] `tools/check-skills.py`, `tools/check-plugin-rules.py`, `tools/check-effort-vision-structure.py`, `tools/check-docs-consistency.py`, and `tools/check-promotion-release-scope.py` pass with zero errors.
 - [x] `tools/run-tests efforts` passes cleanly after meta-skill updates.
-- [ ] Every subsequent runtime phase proves `<1s` GUID KillSwitch revert to prior behavior and passes the 5 scripted orchestration drills defined in [`scenarios.md`](scenarios.md) without stranding live sessions.
+- [ ] Every subsequent runtime phase proves `<1s` GUID KillSwitch revert to prior behavior and passes the 5 scripted orchestration drills defined in [`scenarios.md`](scenarios.md) without stranding live sessions (`#16296` + `#16328` promoted to `main` via `validate-and-promote.yml` run `49146143604`).
 
 ## Journal
+
+### 2026-12-13 — Waves 3C (`#16323`), 4A1 (`#16296`), 4B (`#16307`), & 4A2 (`#16328`) Merged & Promoted; Wave 4C (`agent-pull-requests`)
+- Merged [`#16307`](https://github.com/ThomasMichon/copilot-extensions/pull/16307) (`PATH`-first static placeholders across 829 references), [`#16323`](https://github.com/ThomasMichon/copilot-extensions/pull/16323) (3 completed efforts archived), [`#16296`](https://github.com/ThomasMichon/copilot-extensions/pull/16296) (`libs/cli-core`), and [`#16328`](https://github.com/ThomasMichon/copilot-extensions/pull/16328) (`agent-worktrees job` + `space` NDJSON pipelines + all 5 Scenario Drills, promoted to `main` in run `49146143604`). Converging `agent-pull-requests` (`8d4c62f9-1b73-4e85-9a24-7c0f5e3b6190`) onto `libs/cli-core` with `list`/`checks`/`status --format jsonl`, `--dry-run`, SQLite-WAL `--key` idempotency, outbound `@mention` sanitization, `MIGRATION_MAP` `[CLI-RELEARN]`, and `$CE_JOB_ID` emergent-PR capture.
 
 ### 2026-12-12 — Phase 2 (`#16266` + Wave 2B `PATH`-First & `MIGRATION_MAP`) & Wave 3A (`#16277`)
 - Merged [`#16266`](https://github.com/ThomasMichon/copilot-extensions/pull/16266) (`libs/killswitch` + GUID Picker guard) and [`#16277`](https://github.com/ThomasMichon/copilot-extensions/pull/16277) (archived 17 completed/superseded efforts); delivered GUID-gated `PATH`-first `sessionStart` guidance (`9c4e7a21-3f8b-4d19-a6e2-5b8d0f1e3c47`), `MIGRATION_MAP` real-time CLI forwarding + `[CLI-RELEARN]` envelopes (`7b3d91e4-6a12-4c88-9f05-2e4a8c1d7b63`), and `agent-worktrees` interactive TUI guard (`fd8e4b10-5c2a-4e91-8b3d-1a7c9e20f411`).
