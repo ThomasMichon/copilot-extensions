@@ -1710,6 +1710,30 @@ def test_remote_attach_wrappers_and_venue_transports_match_owner_parsers(
     assert parsed_cs_cop.command == "copilot"
     assert parsed_cs_cop.name == "my-cs-1"
     assert parsed_cs_cop.worktree_id == "calm-otter-1a2b"
+    assert parsed_cs_cop.stop is False and parsed_cs_cop.detach is False
+
+    # Parser-backed regression: both providers accept lifecycle flags and their unambiguous
+    # argparse abbreviations (`--stop`, `--sto`, `--detach`, `--det`), so interactive attach must reject them.
+    for flag, attr in (("--stop", "stop"), ("--sto", "stop"), ("--detach", "detach"), ("--det", "detach")):
+        assert getattr(cs_parser.parse_args(["copilot", "my-cs-1", flag]), attr) is True
+        assert terminal_bridge.build_direct_attach_argv(
+            project="demo-proj",
+            worktree_id="calm-otter-1a2b",
+            is_local=False,
+            env="venue",
+            mux_session="wt-calm-otter-1a2b",
+            mux_live=True,
+            transport_argv=["agent-codespaces", "copilot", "my-cs-1", flag],
+        ) == []
+        assert terminal_bridge.build_direct_attach_argv(
+            project="demo-proj",
+            worktree_id="calm-otter-1a2b",
+            is_local=False,
+            env="venue",
+            mux_session=None,
+            mux_live=False,
+            transport_argv=["agent-codespaces", "copilot", flag, "my-cs-1"],
+        ) == []
 
     # 3. agent-containers copilot owner parser (forwards --worktree-id).
     ctr_src = repo_root / "plugins" / "agent-containers" / "src" / "agent_containers" / "copilot_venue.py"
@@ -1742,6 +1766,28 @@ def test_remote_attach_wrappers_and_venue_transports_match_owner_parsers(
     assert parsed_ctr.command == "copilot"
     assert parsed_ctr.name == "ctr-1"
     assert parsed_ctr.worktree_id == "calm-otter-1a2b"
+    assert parsed_ctr.stop is False and parsed_ctr.detach is False
+
+    for flag, attr in (("--stop", "stop"), ("--sto", "stop"), ("--detach", "detach"), ("--det", "detach")):
+        assert getattr(ctr_parser.parse_args(["copilot", "ctr-1", flag]), attr) is True
+        assert terminal_bridge.build_direct_attach_argv(
+            project="demo-proj",
+            worktree_id="calm-otter-1a2b",
+            is_local=False,
+            env="venue",
+            mux_session="wt-calm-otter-1a2b",
+            mux_live=True,
+            transport_argv=["agent-containers", "copilot", "ctr-1", flag],
+        ) == []
+        assert terminal_bridge.build_direct_attach_argv(
+            project="demo-proj",
+            worktree_id="calm-otter-1a2b",
+            is_local=False,
+            env="venue",
+            mux_session=None,
+            mux_live=False,
+            transport_argv=["agent-containers", "copilot", flag, "ctr-1"],
+        ) == []
 
 
 def test_read_warm_snapshot_and_watch_cache_reuse_default_runtime_home(

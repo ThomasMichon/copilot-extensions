@@ -100,21 +100,24 @@ def _resolve_remote_transport_argv(
         # Interactive TTY venue launchers (`agent-codespaces copilot <name>` /
         # `agent-containers copilot <name>`) allocate a remote PTY and address
         # the exact worktree (and its canonical `wt-<id>` mux) via `--worktree-id`.
+        # Allowlist only `<exe> copilot <target>` plus optional `--worktree-id`
+        # so lifecycle/destructive flags (`--stop`, `--detach`, `--dry-run`, or
+        # argparse prefix abbreviations like `--st`/`--det`) can never slip through.
         if exe in {"agent-codespaces", "agent-containers"} and len(prefix) >= 3 and prefix[1] == "copilot":
+            target = prefix[2]
+            if target.startswith("-"):
+                return []
             canonical_mux = f"wt-{worktree_id.replace('.', '_')}"
             if mux_live and mux_session and mux_session != canonical_mux:
                 return []
-            explicit_wt: str | None = None
-            for idx, tok in enumerate(prefix[2:], start=2):
-                if tok == "--worktree-id":
-                    explicit_wt = prefix[idx + 1] if idx + 1 < len(prefix) else ""
-                    break
-                if tok.startswith("--worktree-id="):
-                    explicit_wt = tok.split("=", 1)[1]
-                    break
-            if explicit_wt is not None:
-                return prefix if explicit_wt == worktree_id else []
-            return [*prefix, "--worktree-id", worktree_id]
+            rest = prefix[3:]
+            if not rest:
+                return [*prefix, "--worktree-id", worktree_id]
+            if len(rest) == 2 and rest[0] == "--worktree-id" and rest[1] == worktree_id:
+                return prefix
+            if len(rest) == 1 and rest[0] == f"--worktree-id={worktree_id}":
+                return prefix
+            return []
         # Reject non-PTY or non-worktree-addressable transports rather than opening the wrong session.
         return []
     alias = (ssh_alias or "").strip()
