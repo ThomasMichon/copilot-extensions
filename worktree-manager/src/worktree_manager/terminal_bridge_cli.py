@@ -226,13 +226,19 @@ def _run_jump(
         }
     if list_unsupported:
         # Open-only drivers replay launch-only acks for matching operation_keys without
-        # knowing whether a prior tab was closed; mint a fresh key per explicit jump.
+        # knowing whether a prior tab was closed; mint a fresh key per explicit jump
+        # and use the stable creation title (omitting extra codenames before worktree_id).
         jump_key = f"wt-jump:{secrets.token_hex(8)}"
+        creation_title = terminal_bridge_cache._stable_creation_title(
+            str(entry.get("tab_title") or worktree_id),
+            worktree_id,
+            str(entry.get("origin_env_id") or ""),
+        )
         opened = terminal_bridge.call_resident_terminal_control(
             {
                 "op": "open",
                 "argv": list(argv),
-                "tab_title": str(entry.get("tab_title") or worktree_id),
+                "tab_title": creation_title,
                 "worktree_id": worktree_id,
                 "operation_key": jump_key,
             },

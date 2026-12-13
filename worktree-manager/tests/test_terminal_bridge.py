@@ -1260,7 +1260,7 @@ def test_jump_and_reconcile_degrade_cleanly_on_open_only_drivers(
         "mux_live": True,
         "recovery_candidate": False,
         "startup_policy": "manual",
-        "tab_title": "[node-a/win] calm-otter-1a2b ✓",
+        "tab_title": "[node-a/win] gizmo-dead calm-otter-1a2b ✓",
         "attach_argv": ["psmux", "attach-session", "-t", "wt-calm-otter-1a2b"],
         "parked_resume_argv": None,
     }
@@ -1279,6 +1279,7 @@ def test_jump_and_reconcile_degrade_cleanly_on_open_only_drivers(
         if op == "list":
             return {"ok": False, "error": {"code": "unsupported-op", "message": "wt is open-only"}}
         if op == "open":
+            assert payload.get("tab_title") == "[node-a/win] calm-otter-1a2b"
             key = str(payload.get("operation_key") or "")
             replayed = key in seen_open_keys
             seen_open_keys.append(key)
