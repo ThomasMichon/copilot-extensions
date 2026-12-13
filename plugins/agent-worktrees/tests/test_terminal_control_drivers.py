@@ -79,6 +79,13 @@ def test_windows_terminal_driver_escapes_semicolons_and_replays_keyed_opens(
     assert replayed_restart["ok"] is True and replayed_restart["replayed"] is True
     assert len(calls) == 1
 
+    # Unsupported workspace on new_window is refused before spawning.
+    ws_resp = rt.handle({
+        "contract_version": 1, "op": "open", "new_window": True, "workspace": "dev", "argv": ["pwsh.exe"],
+    })
+    assert ws_resp["ok"] is False and ws_resp["error"]["code"] == "unsupported-op"
+    assert len(calls) == 1
+
     # Unsupported ops fail cleanly with unsupported-op rather than crashing.
     for op_payload in (
         {"contract_version": 1, "op": "list"},
@@ -130,7 +137,7 @@ def test_tabby_driver_handles_cold_launch_existing_handoff_and_rejects_run_with_
     # 1. Cold GUI launch remains running (TimeoutExpired on short probe) and is NOT killed.
     r1 = rt.handle({"contract_version": 1, "op": "open", "argv": ["tmux", "attach-session", "-t", "wt-demo"]})
     assert r1["ok"] is True and r1["launched"] is True
-    assert spawned[0][0] == [str(tabby_bin), "run", "tmux", "attach-session", "-t", "wt-demo"]
+    assert spawned[0][0] == [str(tabby_bin), "run", "--", "tmux", "attach-session", "-t", "wt-demo"]
     assert spawned[0][1].killed is False
 
     # 2. Existing-instance forwarding exits 0 cleanly.
@@ -138,15 +145,16 @@ def test_tabby_driver_handles_cold_launch_existing_handoff_and_rejects_run_with_
     assert r2["ok"] is True and r2["launched"] is True
     assert spawned[1][0] == [str(tabby_bin), "open", str(tmp_path)]
 
-    # 3. Combined argv + cwd is refused BEFORE spawning because Tabby 'run' drops cwd on forward.
-    r_combo = rt.handle({
-        "contract_version": 1,
-        "op": "open",
-        "cwd": str(tmp_path),
-        "argv": ["echo", "hi"],
-    })
-    assert r_combo["ok"] is False
-    assert r_combo["error"]["code"] == "unsupported-op"
+    # 3. Combined argv + cwd, unsupported selectors, and Tabby-intercepted flags are refused BEFORE spawning.
+    for bad_req in (
+        {"contract_version": 1, "op": "open", "cwd": str(tmp_path), "argv": ["echo", "hi"]},
+        {"contract_version": 1, "op": "open", "new_window": True, "cwd": str(tmp_path)},
+        {"contract_version": 1, "op": "open", "window_id": 2, "cwd": str(tmp_path)},
+        {"contract_version": 1, "op": "open", "argv": ["python", "--version"]},
+    ):
+        r_bad = rt.handle(bad_req)
+        assert r_bad["ok"] is False
+        assert r_bad["error"]["code"] == "unsupported-op"
     assert len(spawned) == 2
 
     listed = rt.handle({"contract_version": 1, "op": "list"})
@@ -229,10 +237,21 @@ def test_konsole_driver_multi_window_atomic_incarnation_deadline_and_detached_la
         backend.set_tab_title(7, "renamed", expected_incarnation=snap_inc)
     assert exc_info.value.code == "unavailable"
 
-    # Cold Konsole launch uses detached spawner and does not kill persistent GUI process.
-    opened = rt.handle({"contract_version": 1, "op": "open", "cwd": str(tmp_path), "argv": ["bash"]})
+    # Cold Konsole launch uses detached spawner, rejects unsupported window_id/workspace,
+    # and replays launch-only acks without invoking backend.incarnation().
+    bad_win = rt.handle({"contract_version": 1, "op": "open", "window_id": 5, "argv": ["bash"]})
+    assert bad_win["ok"] is False and bad_win["error"]["code"] == "unsupported-op"
+    open_req = {
+        "contract_version": 1, "op": "open", "cwd": str(tmp_path),
+        "argv": ["bash"], "operation_key": "konsole-open-1",
+    }
+    opened = rt.handle(open_req)
     assert opened["ok"] is True and opened["launched"] is True
     assert spawned[0][1].killed is False
+    calls.clear()
+    replayed = rt.handle(open_req)
+    assert replayed["ok"] is True and replayed["replayed"] is True
+    assert calls == []
 
     # Single monotonic deadline caps multi-session listing and stops immediately on expiry.
     now = {"t": 100.0}

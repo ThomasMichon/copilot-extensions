@@ -315,6 +315,11 @@ class WindowsTerminalBackend:
                 "Windows Terminal executable (wt.exe) not found",
                 code="backend-unavailable",
             )
+        if workspace is not None:
+            raise TerminalControlError(
+                "Windows Terminal does not support workspace selection",
+                code="unsupported-op",
+            )
         target_win = "new" if new_window else (str(window_id) if window_id is not None else "0")
         cmd: list[str] = [binary, "-w", target_win, "new-tab"]
         if cwd:
@@ -426,6 +431,11 @@ class TabbyBackend:
         binary = self.executable_path()
         if not binary:
             raise TerminalControlError("Tabby executable not found", code="backend-unavailable")
+        if window_id is not None or new_window or workspace is not None:
+            raise TerminalControlError(
+                "Tabby CLI does not support window_id, new_window, or workspace selectors",
+                code="unsupported-op",
+            )
         if argv and cwd:
             # Tabby's 'run' CLI passes a null cwd when forwarding to an already-running instance.
             raise TerminalControlError(
@@ -434,7 +444,14 @@ class TabbyBackend:
                 code="unsupported-op",
             )
         if argv:
-            cmd = [binary, "run", *argv]
+            intercepted = {"--version", "--help", "--debug", "--hidden", "-d"}
+            bad_flag = next((item for item in argv if item in intercepted), None)
+            if bad_flag is not None:
+                raise TerminalControlError(
+                    f"Tabby CLI intercepts {bad_flag!r} as its own flag; cannot forward safely via 'tabby run'",
+                    code="unsupported-op",
+                )
+            cmd = [binary, "run", "--", *argv]
         else:
             cmd = [binary, "open", cwd or str(Path.home())]
         effective_timeout = self._timeout_s if timeout_s is None else max(0.1, float(timeout_s))
@@ -705,6 +722,11 @@ class KonsoleBackend:
         binary = self.executable_path()
         if not binary:
             raise TerminalControlError("Konsole executable not found", code="backend-unavailable")
+        if window_id is not None or workspace is not None:
+            raise TerminalControlError(
+                "Konsole open does not support window_id or workspace selectors",
+                code="unsupported-op",
+            )
         cmd: list[str] = [binary]
         if not new_window:
             cmd.append("--new-tab")
@@ -723,7 +745,7 @@ class KonsoleBackend:
         return {
             "pane_id": None,
             "tab_id": None,
-            "window_id": window_id,
+            "window_id": None,
             "title_applied": False,
             "launched": True,
         }

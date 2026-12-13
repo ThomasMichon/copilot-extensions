@@ -460,12 +460,13 @@ class TerminalControlRuntime:
                     ):
                         cached_res = existing_rec["result"]
                         stored_inc = existing_rec.get("incarnation")
-                        current_inc = backend.incarnation()
                         cached_pid = cached_res.get("pane_id")
-                        # Replay launch-only acks directly; retain live-pane + incarnation validation when pane_id is tracked.
+                        # Replay launch-only acks directly without contacting the terminal;
+                        # retain live-pane + incarnation validation whenever pane_id is tracked.
                         if cached_res.get("launched") is True and cached_pid is None and stored_inc is None:
                             stale = False
                         else:
+                            current_inc = backend.incarnation()
                             stale = (
                                 not isinstance(stored_inc, str) or not stored_inc
                                 or not isinstance(current_inc, str) or not current_inc
