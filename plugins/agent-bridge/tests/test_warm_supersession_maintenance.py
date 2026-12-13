@@ -121,7 +121,7 @@ async def test_warm_supersession_with_pinned_predecessor_unfences_cold_recovery_
 
 
 @pytest.mark.asyncio
-async def test_warm_supersession_without_birth_evidence_sets_cold_recovery_ready(
+async def test_warm_supersession_without_birth_evidence_respects_ownership(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -130,6 +130,7 @@ async def test_warm_supersession_without_birth_evidence_sets_cold_recovery_ready
     previous = replace(previous, process_start_time=None)
     app = _fake_app()
 
+    # Still active owner -> recover_owned_cold sets cold_recovery_ready = True.
     await _retire_previous_daemon(
         app,
         previous,
@@ -137,6 +138,29 @@ async def test_warm_supersession_without_birth_evidence_sets_cold_recovery_ready
         make_client=lambda _ep: cast(BridgeClient, _FakePredecessorClient()),
     )
     assert app.state.cold_recovery_ready is True
+
+    # If a newer daemon publishes during drain, the demoted successor must stay fenced.
+    demoted_app = _fake_app()
+
+    def publish_newer() -> None:
+        routing.publish_active(
+            tmp_path,
+            bind="127.0.0.1",
+            port=41003,
+            pid=303,
+            version="newer",
+            demote_existing=True,
+        )
+
+    await _retire_previous_daemon(
+        demoted_app,
+        previous,
+        successor,
+        make_client=lambda _ep: cast(
+            BridgeClient, _FakePredecessorClient(on_drain=publish_newer)
+        ),
+    )
+    assert demoted_app.state.cold_recovery_ready is False
 
 
 @pytest.mark.asyncio

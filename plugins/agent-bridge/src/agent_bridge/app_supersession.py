@@ -397,9 +397,10 @@ async def _retire_previous_daemon_control(
         )
     elif shutdown_failed:
         await release_drain("Failed to release predecessor drain after shutdown request failure")
-    elif previous_exit is None and not pending:
-        app.state.cold_recovery_ready = True
-    elif previous_exit is not None and await asyncio.to_thread(previous_exit.wait, 0):
+    elif (
+        (previous_exit is None and not pending)
+        or (previous_exit is not None and await asyncio.to_thread(previous_exit.wait, 0))
+    ):
         await recover_owned_cold(
             app, successor, initial_recovery_task=initial_recovery_task,
             predecessor_exited=True,
