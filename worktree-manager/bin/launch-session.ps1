@@ -24,6 +24,8 @@ $ErrorActionPreference = 'Stop'
 # Registers a live attachment lease in local status-monitor before running ssh,
 # and releases it unconditionally in finally so exit/detach leaves no ghost tab.
 # ---------------------------------------------------------------------------
+$script:RemoteAttachExitCode = 0
+
 function Invoke-RemoteAttachWithLease {
     param(
         [string]$WorktreeId = '',
@@ -62,7 +64,7 @@ function Invoke-RemoteAttachWithLease {
         $exe = $CommandArgv[0]
         $rest = if ($CommandArgv.Length -gt 1) { @($CommandArgv[1..($CommandArgv.Length - 1)]) } else { @() }
         & $exe @rest
-        $sshExit = $LASTEXITCODE
+        $sshExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
     } finally {
         if ($attId -and $awBin) {
             try {
@@ -70,7 +72,7 @@ function Invoke-RemoteAttachWithLease {
             } catch {}
         }
     }
-    return $sshExit
+    $script:RemoteAttachExitCode = $sshExit
 }
 
 if ($CopilotArgs.Length -ge 1 -and $CopilotArgs[0] -ceq '--remote-attach') {
@@ -98,8 +100,8 @@ if ($CopilotArgs.Length -ge 1 -and $CopilotArgs[0] -ceq '--remote-attach') {
         [Console]::Error.WriteLine('error: --remote-attach requires a command after --')
         exit 2
     }
-    $rc = Invoke-RemoteAttachWithLease -WorktreeId $raWt -OriginEnvId $raOrigin -Machine $raMachine -EnvLabel $raEnv -TabTitle $raTitle -CommandArgv $raCmd
-    exit $rc
+    Invoke-RemoteAttachWithLease -WorktreeId $raWt -OriginEnvId $raOrigin -Machine $raMachine -EnvLabel $raEnv -TabTitle $raTitle -CommandArgv $raCmd
+    exit $script:RemoteAttachExitCode
 }
 
 # ---------------------------------------------------------------------------

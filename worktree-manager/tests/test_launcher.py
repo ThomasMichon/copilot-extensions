@@ -307,6 +307,9 @@ def test_execute_success_path(owner_workspace: Path) -> None:
 # --- open_venue (picker-venue-pivots Phase 3) ------------------------------
 
 def test_open_venue_execs_the_provider_copilot_verb(monkeypatch: pytest.MonkeyPatch) -> None:
+    from worktree_manager import relocated_launch
+
+    monkeypatch.setattr(relocated_launch, "_relocated_launch_script", lambda: None)
     monkeypatch.setattr(shutil, "which", lambda name: f"/bin/{name}")
     calls: list[list[str]] = []
 

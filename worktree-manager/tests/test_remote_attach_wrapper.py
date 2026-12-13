@@ -12,40 +12,68 @@ from pathlib import Path
 import pytest
 from agent_procutil import no_window_kwargs
 
-from worktree_manager import engine_client, machine_roster, relocated_launch, remote_terminal_launch
+from machine_transport import MachineEntry, SSHEnvironment, normalize_machine_entries
+
+from worktree_manager import (
+    engine_client,
+    launch_observations,
+    machine_roster,
+    relocated_launch,
+    remote_terminal_launch,
+    terminal_bridge,
+)
 
 _BIN = Path(__file__).resolve().parents[1] / "bin"
 
 
-def test_remote_terminal_launch_plan_carries_structured_target_metadata(
+def test_remote_terminal_launch_plan_derives_origin_from_real_machine_entries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    entry = type(
-        "_Entry",
-        (),
-        {"machine": "host-a", "key": "host-a-wsl", "execution_platform": "wsl"},
-    )()
-    monkeypatch.setattr(machine_roster, "selected_entries", lambda _project: [entry])
-    monkeypatch.setattr(
-        remote_terminal_launch,
-        "resolve_machine_selection",
-        lambda _entries, *_a, **_kw: type("_Sel", (), {"entry": entry})(),
-    )
-    monkeypatch.setattr(
-        remote_terminal_launch,
-        "resolve_ssh_target",
-        lambda _entry: ("host-a-wsl", "bash"),
-    )
+    entries = normalize_machine_entries({
+        "host-a-wsl": MachineEntry(
+            key="host-a-wsl",
+            display_name="Host A WSL",
+            environment="WSL",
+            execution_platform="wsl",
+            physical_host="host-a",
+            ssh_environments=[SSHEnvironment(name="wsl", alias="host-a-wsl", shell="bash")],
+            ssh_ready=True,
+        ),
+        "node-b": MachineEntry(
+            key="node-b",
+            display_name="Node B",
+            environment="Linux",
+            ssh_environments=[SSHEnvironment(name="native", alias="node-b", shell="bash")],
+            ssh_ready=True,
+        ),
+    })
+    monkeypatch.setattr(machine_roster, "selected_entries", lambda _project: entries)
 
-    resumed = remote_terminal_launch.plan(
+    resumed_wsl = remote_terminal_launch.plan(
         "demo", "host-a", "wsl",
         worktree_id="tinkling-staple-3024", new=False, base=False,
         bare_resume=False, no_mux=False, seed=None,
     )
-    assert resumed["target_machine"] == "host-a"
-    assert resumed["target_env"] == "wsl"
-    assert resumed["origin_env_id"] == "host-a:wsl"
-    assert resumed["tab_title"] == "[host-a/WSL] tinkling-staple-3024"
+    assert resumed_wsl["target_machine"] == "host-a"
+    assert resumed_wsl["target_env"] == "wsl"
+    assert resumed_wsl["origin_env_id"] == "host-a:wsl"
+    assert resumed_wsl["tab_title"] == "[host-a/WSL] tinkling-staple-3024"
+
+    # Origin must match terminal_bridge.pane_matches_entry for the corresponding mirrored entry.
+    assert terminal_bridge.pane_matches_entry(
+        {"worktree_id": "tinkling-staple-3024", "origin_env_id": resumed_wsl["origin_env_id"]},
+        {"worktree_id": "tinkling-staple-3024", "origin_env_id": "host-a:wsl"},
+    )
+
+    legacy_linux = remote_terminal_launch.plan(
+        "demo", "node-b", None,
+        worktree_id="calm-otter-1a2b", new=False, base=False,
+        bare_resume=False, no_mux=False, seed=None,
+    )
+    assert legacy_linux["target_machine"] == "node-b"
+    assert legacy_linux["target_env"] == "linux"
+    assert legacy_linux["origin_env_id"] == "node-b:linux"
+    assert legacy_linux["tab_title"] == "[node-b/lin] calm-otter-1a2b"
 
     created = remote_terminal_launch.plan(
         "demo", "host-a", "wsl",
@@ -54,6 +82,96 @@ def test_remote_terminal_launch_plan_carries_structured_target_metadata(
     )
     assert created["origin_env_id"] == "host-a:wsl"
     assert created["tab_title"] == ""
+
+
+def test_dispatch_remote_launch_routes_new_and_base_plans_through_native_wrapper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import __main__ as main_mod
+    from worktree_manager import launcher, terminal_launch
+
+    new_plan = engine_client.LaunchPlan(
+        action="remote",
+        worktree_id=None,
+        work_dir="",
+        status_path="",
+        cmd=[],
+        env={},
+        post_exit=False,
+        no_mux=False,
+        exit_code=0,
+        seed_claimed=False,
+        raw={
+            "ssh_alias": "host-a-wsl",
+            "remote_command": "bash -lc 'demo --new'",
+            "target_machine": "host-a",
+            "target_env": "wsl",
+            "origin_env_id": "host-a:wsl",
+            "tab_title": "",
+        },
+    )
+    script_ps1 = tmp_path / "launch-session.ps1"
+    script_ps1.write_text("# stub\n", encoding="utf-8")
+    prepared: list[tuple[Path, list[str], str | None]] = []
+
+    def _record_prepare(script: Path, arguments: list[str], attempt_id: str | None) -> bool:
+        prepared.append((script, list(arguments), attempt_id))
+        return True
+
+    fallback_called: list[bool] = []
+
+    def _record_fallback(*_a: object, **_kw: object) -> int:
+        fallback_called.append(True)
+        return 99
+
+    monkeypatch.setattr(main_mod, "_is_windows", lambda: True)
+    monkeypatch.setattr(relocated_launch, "_relocated_launch_script", lambda: script_ps1)
+    monkeypatch.setattr(terminal_launch, "available", lambda: True)
+    monkeypatch.setattr(terminal_launch, "prepare", _record_prepare)
+    monkeypatch.setattr(launcher, "launch", _record_fallback)
+
+    rc = relocated_launch.dispatch_remote_launch(new_plan, attempt_id="att-new", want_mux=True)
+    assert rc == 0
+    assert fallback_called == []
+    assert len(prepared) == 1
+    assert prepared[0][2] == "att-new"
+    assert "--worktree-id" not in prepared[0][1]
+    assert prepared[0][1][0] == "--remote-attach"
+
+
+def test_dispatch_venue_launch_threads_attempt_id_without_premature_return_on_windows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import __main__ as main_mod
+    from worktree_manager import terminal_launch
+
+    script_ps1 = tmp_path / "launch-session.ps1"
+    script_ps1.write_text("# stub\n", encoding="utf-8")
+    prepared: list[tuple[Path, list[str], str | None]] = []
+    observed: list[tuple[str | None, str]] = []
+
+    def _record_prepare(script: Path, arguments: list[str], attempt_id: str | None) -> bool:
+        prepared.append((script, list(arguments), attempt_id))
+        return True
+
+    monkeypatch.setattr(shutil, "which", lambda name: f"C:/bin/{name}.cmd")
+    monkeypatch.setattr(main_mod, "_is_windows", lambda: True)
+    monkeypatch.setattr(relocated_launch, "_relocated_launch_script", lambda: script_ps1)
+    monkeypatch.setattr(terminal_launch, "available", lambda: True)
+    monkeypatch.setattr(terminal_launch, "prepare", _record_prepare)
+    monkeypatch.setattr(
+        launch_observations,
+        "observe",
+        lambda attempt_id, phase, **_kw: observed.append((attempt_id, phase)),
+    )
+
+    rc = relocated_launch.dispatch_venue_launch("agent-codespaces", "my-cs-1", attempt_id="att-venue")
+    assert rc == 0
+    assert len(prepared) == 1
+    assert prepared[0][2] == "att-venue"
+    assert ("att-venue", "launcher-returned") not in observed
 
 
 def test_relocated_remote_launch_hands_off_to_shell_without_holding_python_open(
@@ -159,7 +277,7 @@ def test_native_remote_attach_wrapper_registers_runs_and_releases_preserving_exi
             "--tab-title", "[host-a/WSL] tinkling-staple-3024",
             "--",
             sys.executable, "-c",
-            f"import json,pathlib; pathlib.Path({str(log_file)!r}).open('a',encoding='utf-8').write(json.dumps(['ssh-ran'])+'\\n'); raise SystemExit(7)",
+            f"import json,pathlib; print('line-one'); print('line-two'); pathlib.Path({str(log_file)!r}).open('a',encoding='utf-8').write(json.dumps(['ssh-ran'])+'\\n'); raise SystemExit(7)",
         ]
     else:
         bash = shutil.which("bash")
@@ -183,7 +301,7 @@ def test_native_remote_attach_wrapper_registers_runs_and_releases_preserving_exi
             "--tab-title", "[host-a/WSL] tinkling-staple-3024",
             "--",
             sys.executable, "-c",
-            f"import json,pathlib; pathlib.Path({str(log_file)!r}).open('a',encoding='utf-8').write(json.dumps(['ssh-ran'])+'\\n'); raise SystemExit(7)",
+            f"import json,pathlib; print('line-one'); print('line-two'); pathlib.Path({str(log_file)!r}).open('a',encoding='utf-8').write(json.dumps(['ssh-ran'])+'\\n'); raise SystemExit(7)",
         ]
 
     env = dict(os.environ)
@@ -193,6 +311,7 @@ def test_native_remote_attach_wrapper_registers_runs_and_releases_preserving_exi
         **no_window_kwargs(),
     )
     assert proc.returncode == 7, proc.stdout + proc.stderr
+    assert proc.stdout.splitlines() == ["line-one", "line-two"], proc.stdout + proc.stderr
     events = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(events) == 3, events
     assert "attach-register" in events[0]

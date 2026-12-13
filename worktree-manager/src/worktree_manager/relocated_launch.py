@@ -170,13 +170,14 @@ def _run_relocated_remote_launch(
     script: Path | str,
     *,
     attempt_id: str | None = None,
-) -> int:
+) -> int | None:
     """Delegate a remote SSH launch to the native ``launch-session.{ps1,sh}`` wrapper.
 
     Python exits before ``ssh`` starts (via ``CE_TERMINAL_LAUNCH`` on Windows or
     ``os.execvp`` on POSIX), keeping ``worktree-manager`` out of the long-lived
     SSH process tree while the native shell wrapper registers and releases the
-    terminal attachment lease.
+    terminal attachment lease. Returns ``None`` on Windows if ``prepare`` declines
+    the offer so the caller can fall back cleanly.
     """
     from . import launcher
 
@@ -215,18 +216,7 @@ def _run_relocated_remote_launch(
     if is_windows:
         from .terminal_launch import prepare
 
-        if prepare(Path(script), args, attempt_id):
-            return 0
-        argv = ["pwsh.exe", "-NoProfile", "-NoLogo", "-File", str(script), *args]
-        proc = subprocess.Popen(argv)
-        try:
-            return proc.wait()
-        except KeyboardInterrupt:
-            try:
-                return proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                return 130
+        return 0 if prepare(Path(script), args, attempt_id) else None
     os.execvp("bash", ["bash", str(script), *args])
     return 1  # unreachable -- os.execvp replaces the process
 
@@ -242,12 +232,15 @@ def dispatch_remote_launch(
 
     script = _relocated_launch_script()
     is_win = _core()._is_windows()
-    if script is not None and str(getattr(plan, "worktree_id", None) or "").strip() and (not is_win or _tl.available()):
-        if is_win and _tl.available():
-            return _run_relocated_remote_launch(plan, script, attempt_id=attempt_id)
-        return launch_observations.launch(
-            attempt_id, lambda: _run_relocated_remote_launch(plan, script, attempt_id=attempt_id),
-        )
+    if script is not None and (not is_win or _tl.available()):
+        if is_win:
+            prepared_rc = _run_relocated_remote_launch(plan, script, attempt_id=attempt_id)
+            if prepared_rc is not None:
+                return prepared_rc
+        else:
+            return launch_observations.launch(
+                attempt_id, lambda: _run_relocated_remote_launch(plan, script, attempt_id=attempt_id) or 0,
+            )
     return launch_observations.launch(attempt_id, lambda: launcher.launch(plan, want_mux=want_mux))
 
 
@@ -256,7 +249,9 @@ def _run_relocated_venue_launch(
     venue: str,
     binstub: str,
     script: Path | str,
-) -> int:
+    *,
+    attempt_id: str | None = None,
+) -> int | None:
     """Route an ``agent-containers`` / ``agent-codespaces`` CLI session through the native shell wrapper."""
     target_argv = [binstub, "copilot", venue]
     origin_env_id = f"{provider.lower()}:{venue.lower()}"
@@ -275,17 +270,38 @@ def _run_relocated_venue_launch(
     if is_windows:
         from .terminal_launch import prepare
 
-        if prepare(Path(script), args, None):
-            return 0
-        argv = ["pwsh.exe", "-NoProfile", "-NoLogo", "-File", str(script), *args]
-        proc = subprocess.Popen(argv)
-        try:
-            return proc.wait()
-        except KeyboardInterrupt:
-            try:
-                return proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                return 130
+        return 0 if prepare(Path(script), args, attempt_id) else None
     os.execvp("bash", ["bash", str(script), *args])
     return 1  # unreachable -- os.execvp replaces the process
+
+
+def dispatch_venue_launch(
+    provider: str,
+    venue: str,
+    *,
+    attempt_id: str | None,
+) -> int:
+    """Dispatch a Picker ``open-venue`` decision without premature ``launcher-returned`` on Windows handoff."""
+    import shutil
+
+    from . import launch_observations, launcher, terminal_launch as _tl
+
+    binstub = shutil.which(provider) if provider and venue else None
+    if not binstub:
+        return launch_observations.launch(
+            attempt_id, lambda: launcher.open_venue(provider, venue, attempt_id=attempt_id),
+        )
+    script = _relocated_launch_script()
+    is_win = _core()._is_windows()
+    if script is not None and is_win and _tl.available():
+        prepared_rc = _run_relocated_venue_launch(
+            provider, venue, binstub, script, attempt_id=attempt_id,
+        )
+        if prepared_rc is not None:
+            return prepared_rc
+        return launch_observations.launch(
+            attempt_id, lambda: subprocess.run([binstub, "copilot", venue]).returncode,
+        )
+    return launch_observations.launch(
+        attempt_id, lambda: launcher.open_venue(provider, venue, attempt_id=attempt_id),
+    )

@@ -1179,11 +1179,16 @@ def _run_production_picker(
             cmd_update_request(["--project", project])
             continue
         if action == "open-venue":
-            from . import launch_observations, launcher
+            from . import launch_observations, relocated_launch
             attempt_id = decision.get("attempt_id")
-            return launch_observations.run_attempt(attempt_id, lambda: launch_observations.launch(
-                attempt_id, lambda: launcher.open_venue(decision.get("provider", ""), decision.get("venue", "")),
-            ))
+            return launch_observations.run_attempt(
+                attempt_id,
+                lambda: relocated_launch.dispatch_venue_launch(
+                    decision.get("provider", ""),
+                    decision.get("venue", ""),
+                    attempt_id=attempt_id,
+                ),
+            )
         print(f"error: Picker returned an unsupported decision: {action!r}")
         return 1
 
