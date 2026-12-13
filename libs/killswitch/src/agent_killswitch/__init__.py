@@ -176,13 +176,17 @@ def _split_flow_items(inner: str) -> list[str]:
             depth += 1
             buf.append(ch)
         elif ch in {"}", "]"}:
-            depth = max(0, depth - 1)
+            depth -= 1
+            if depth < 0:
+                raise ValueError("unbalanced closing bracket in YAML flow collection")
             buf.append(ch)
         elif ch == "," and depth == 0:
             items.append("".join(buf))
             buf = []
         else:
             buf.append(ch)
+    if quote is not None or depth != 0:
+        raise ValueError("unterminated quote or nested YAML flow collection")
     if buf:
         items.append("".join(buf))
     return items
@@ -211,18 +215,22 @@ def _parse_yaml_value(raw_val: str) -> object:
 
 def _parse_inline_flow(raw_val: str) -> object | None:
     val = raw_val.strip()
-    if val.startswith("{") and val.endswith("}"):
+    if val.startswith("{"):
+        if not val.endswith("}"):
+            raise ValueError(f"unterminated YAML flow mapping: {val}")
         inner = val[1:-1].strip()
         out: dict[str, object] = {}
         if not inner:
             return out
         for pair in _split_flow_items(inner):
             if ":" not in pair:
-                continue
+                raise ValueError(f"invalid YAML flow mapping entry: {pair}")
             ik, iv = pair.split(":", 1)
             out[ik.strip().strip("\"'")] = _parse_yaml_value(iv)
         return out
-    if val.startswith("[") and val.endswith("]"):
+    if val.startswith("["):
+        if not val.endswith("]"):
+            raise ValueError(f"unterminated YAML flow sequence: {val}")
         inner = val[1:-1].strip()
         if not inner:
             return []
@@ -242,10 +250,17 @@ def _parse_minimal_yaml(text: str) -> dict[str, object]:
             continue
         indent = len(line) - len(line.lstrip(" "))
         stripped = line.strip()
-        while len(stack) > 1 and stack[-1][0] >= indent:
-            stack.pop()
+        is_seq_item = stripped.startswith("- ") or stripped == "-"
+        if is_seq_item:
+            while len(stack) > 1 and (
+                stack[-1][0] > indent or (stack[-1][0] == indent and stack[-1][2] is None)
+            ):
+                stack.pop()
+        else:
+            while len(stack) > 1 and stack[-1][0] >= indent:
+                stack.pop()
         _, container, parent_ref = stack[-1]
-        if stripped.startswith("- ") or stripped == "-":
+        if is_seq_item:
             item_raw = stripped[2:].strip() if stripped.startswith("- ") else ""
             if isinstance(container, dict):
                 if container or parent_ref is None:

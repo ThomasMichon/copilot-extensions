@@ -335,3 +335,31 @@ def test_round2_yaml_contract_guid_meta_error_guards_cache_lock_and_legacy_prece
     assert ks.tripped("updates.auto", environ=env) is False
     eff = ks.status(environ=env)["effective_subsystems"]
     assert isinstance(eff, dict) and "updates.auto" not in eff
+
+    # 7: Indentless block sequence (`tripped_guids:\n- <guid>`), unterminated flow rejection,
+    # and human `status` error reporting on corrupt table (never claiming "All KillSwitches normal").
+    yaml_file.write_text(
+        f"version: 1\ntripped_guids:\n- {guid_active}\nsubsystems:\n  hooks.pre_tool: true\n",
+        encoding="utf-8",
+    )
+    assert ks.tripped(guid_active, environ=env) is True
+    assert ks.tripped("hooks.pre_tool", environ=env) is False
+
+    yaml_file.write_text(
+        f"version: 1\ntripped_guids:\n  {guid_inactive_flow}: {{tripped: false\n",
+        encoding="utf-8",
+    )
+    assert ks.tripped(guid_inactive_flow, environ=env) is False
+    assert ks.read_table(yaml_file, environ=env).error is not None
+
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DURABLE_HOME", str(tmp_path))
+    monkeypatch.delenv("CE_KILLSWITCH_TABLE_FILE", raising=False)
+    from io import StringIO
+    from contextlib import redirect_stdout
+
+    buf = StringIO()
+    with redirect_stdout(buf):
+        rc_err = wm_main.main(["killswitch", "status"])
+    assert rc_err == 2
+    assert "All KillSwitches normal" not in buf.getvalue()
+    assert "table ERROR:" in buf.getvalue()

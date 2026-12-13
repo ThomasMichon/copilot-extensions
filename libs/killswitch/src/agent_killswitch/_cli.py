@@ -143,10 +143,24 @@ def _print_human_status(info: Mapping[str, Any]) -> None:
     guids: Mapping[str, Any] = info.get("tripped_guids", {})
     env_ks: Sequence[str] = info.get("env_killswitches", [])
     bg = bool(info.get("breakglass"))
-    if not subs and not eff_subs and not legacy_sw and not guids and not env_ks and not bg:
+    err = str(info.get("error", "") or "")
+    if (
+        not err
+        and not subs
+        and not eff_subs
+        and not legacy_sw
+        and not guids
+        and not env_ks
+        and not bg
+    ):
         print(f"All KillSwitches normal (none tripped). Table: {info['path']}")
         return
     print(f"KillSwitch state ({info['path']}):")
+    if err:
+        print(
+            f"  table ERROR: {err} "
+            "(lookups fail open; fix the file or run 'worktree-manager killswitch reset --all')"
+        )
     if bg:
         print(
             "  CE_BREAKGLASS: ACTIVE "
