@@ -398,6 +398,14 @@
       "level": "strict"
     },
     {
+      "name": "lib-cli-core",
+      "include": [
+        "libs/cli-core"
+      ],
+      "exclude": [],
+      "level": "strict"
+    },
+    {
       "name": "lib-worktree-identity",
       "include": [
         "libs/worktree-identity/src"
