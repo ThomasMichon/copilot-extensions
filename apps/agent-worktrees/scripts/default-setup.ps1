@@ -264,12 +264,31 @@ if ($EnvScript) {
     if (Test-Path -LiteralPath $EnvScript) {
         Write-Host "  Env:      $EnvScript" -ForegroundColor DarkGray
         $captured = & cmd.exe /c "call `"$EnvScript`" >nul 2>&1 && set" 2>$null
+        # A parent that upper-cased the block (e.g. Python's os.environ) makes
+        # `set` echo SYSTEMROOT; restore the standard spelling. Win32 keeps an
+        # existing name's casing on update, so a re-cased name is removed first.
+        $canonical = @{}
+        foreach ($known in 'SystemRoot', 'SystemDrive', 'ComSpec', 'Path', 'windir', 'ProgramFiles',
+            'ProgramFiles(x86)', 'ProgramW6432', 'ProgramData', 'CommonProgramFiles',
+            'CommonProgramFiles(x86)', 'CommonProgramW6432', 'DriverData', 'PSModulePath') {
+            $canonical[$known] = $known
+        }
+        $existingKeys = @{}
+        foreach ($key in [Environment]::GetEnvironmentVariables('Process').Keys) { $existingKeys[$key] = $key }
         foreach ($line in $captured) {
             $eq = $line.IndexOf('=')
             if ($eq -gt 0) {
                 $name = $line.Substring(0, $eq)
                 $value = $line.Substring($eq + 1)
+                if ($name -ceq $name.ToUpperInvariant() -and $canonical.ContainsKey($name)) {
+                    $name = $canonical[$name]
+                }
+                $existingKey = $existingKeys[$name]
+                if ($existingKey -and $existingKey -cne $name) {
+                    [Environment]::SetEnvironmentVariable($existingKey, $null, 'Process')
+                }
                 [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+                $existingKeys[$name] = $name
             }
         }
     } else {

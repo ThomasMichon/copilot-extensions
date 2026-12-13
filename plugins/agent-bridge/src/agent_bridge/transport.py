@@ -22,6 +22,7 @@ import time
 from typing import Any
 
 from agent_procutil import no_window_flags
+from agent_remote_driver.windows_env import windows_spawn_env
 from ssh_manager import SSHProfileSource, get_default_manager
 
 from .connect import ConnectError, ConnectStage, ConnectTracker
@@ -660,7 +661,7 @@ async def spawn_local(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=work_dir or None,
-        env=env,
+        env=windows_spawn_env(env),
         creationflags=_creation_flags(),
         start_new_session=(sys.platform != "win32"),
         limit=_ACP_STDIO_LIMIT_BYTES,
@@ -1251,7 +1252,7 @@ async def spawn_raw(
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=env,
+        env=windows_spawn_env(env),
         creationflags=_creation_flags(),
         start_new_session=(sys.platform != "win32"),
         limit=_ACP_STDIO_LIMIT_BYTES,
