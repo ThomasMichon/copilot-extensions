@@ -272,7 +272,11 @@ def _author_tasks(
         try:
             if grant is None:
                 create_fields = (
-                    {**fields, "track_candidate_digest": True}
+                    {
+                        **fields,
+                        "track_candidate_digest": True,
+                        "candidate_observation_key": str(update_steer["idempotency_key"]).strip(),
+                    }
                     if update_steer is not None
                     else fields
                 )

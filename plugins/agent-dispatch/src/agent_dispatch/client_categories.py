@@ -134,7 +134,11 @@ class CategoryClientMixin:
         else:
             self.require_standing_charters()
         # Omitted/work requests retain the old wire shape for older peers.
-        track_digest = bool(kwargs.get("track_candidate_digest", False))
+        track_digest = bool(kwargs.pop("track_candidate_digest", False))
+        if track_digest:
+            kwargs["track_candidate_digest"] = True
+        else:
+            kwargs.pop("candidate_observation_key", None)
         try:
             return cast(
                 Json, self._unwrap(self._http.post("/tasks", json={"title": title, **kwargs}))
@@ -143,7 +147,10 @@ class CategoryClientMixin:
             if (
                 track_digest
                 and exc.status_code == 422
-                and "track_candidate_digest" in str(exc.detail)
+                and (
+                    "track_candidate_digest" in str(exc.detail)
+                    or "candidate_observation_key" in str(exc.detail)
+                )
             ):
                 raise DispatchUpgradeRequired(
                     "coordinator lacks emitter update-steering candidate tracking"

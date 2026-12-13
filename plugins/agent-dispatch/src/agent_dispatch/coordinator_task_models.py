@@ -89,6 +89,7 @@ class CreateBody(BaseModel):
     claim_as: str | None = None
     standing_parent_id: str | None = None
     track_candidate_digest: bool = False
+    candidate_observation_key: str | None = None
 
 
 class ProducerScopeHandoffBody(BaseModel):

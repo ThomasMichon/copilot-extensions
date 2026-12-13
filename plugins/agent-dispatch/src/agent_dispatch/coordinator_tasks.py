@@ -271,12 +271,18 @@ def register_task_routes(
             emission_trace.record("dispatch.create_result", body.origin_ref, row=data, task_id=task["id"], outcome=outcome.disposition)
         if outcome.event_type is not None:
             _emit(outcome.event_type, task)
-        extra: dict[str, Any] = {"create_disposition": outcome.disposition}
-        if body.track_candidate_digest:
-            digest, unavailable = resolve_task_candidate_digest(queue, outcome.task)
-            extra["candidate_digest"] = digest
-            if unavailable:
-                extra["candidate_digest_unavailable"] = True
+        if not body.track_candidate_digest:
+            task.pop("candidate_digest", None)
+            return task
+        digest, unavailable = resolve_task_candidate_digest(queue, outcome.task)
+        extra: dict[str, Any] = {
+            "create_disposition": outcome.disposition,
+            "candidate_digest": digest,
+        }
+        if unavailable:
+            extra["candidate_digest_unavailable"] = True
+        if outcome.observation_already_recorded:
+            extra["observation_already_recorded"] = True
         return {**task, **extra}
 
     @app.get("/tasks")

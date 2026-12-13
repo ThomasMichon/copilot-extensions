@@ -336,6 +336,7 @@ class QueueStorageMixin(StorageOwner):
         standing_parent_id: str | None = None,
         claim_as: str | None = None,
         track_candidate_digest: bool = False,
+        candidate_observation_key: str | None = None,
         now: float | None = None,
         _with_outcome: bool = False,
     ) -> Task | CreationOutcome:
@@ -507,17 +508,15 @@ class QueueStorageMixin(StorageOwner):
         ts = self._now(now)
         task_id = self._new_task_id()
         initial_digest = (
-            logical_candidate_digest(
-                payload_inline=payload_inline, payload_ref=payload_ref, prompt=prompt,
-            )
-            if track_candidate_digest
-            else None
+            logical_candidate_digest(payload_inline=payload_inline, payload_ref=payload_ref, prompt=prompt)
+            if track_candidate_digest else None
         )
         spill_content = (
             payload_inline if self._payload_needs_spill(payload_ref, payload_inline) else None
         )
         accepted: Task | None = None
         request_already_recorded = False
+        observation_recorded = False
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -937,6 +936,15 @@ class QueueStorageMixin(StorageOwner):
                             ts,
                         ),
                     )
+                if track_candidate_digest and candidate_observation_key and accepted is not None:
+                    from .queue_emitter_steer import record_candidate_observation
+                    observation_recorded = record_candidate_observation(
+                        conn, accepted, observation_key=candidate_observation_key,
+                        candidate_digest=initial_digest, repo=canonical_repo, source=source,
+                        origin_ref=origin_ref, dedup_key=dedup_key, prompt=prompt,
+                        payload_inline=payload_inline, payload_ref=payload_ref, ts=ts,
+                        is_fresh_create=(accepted.id == task_id),
+                    )
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
@@ -947,6 +955,7 @@ class QueueStorageMixin(StorageOwner):
                 task=accepted,
                 disposition=("replayed" if request_already_recorded else "deduplicated"),
                 event_type=None,
+                observation_already_recorded=observation_recorded,
             )
             return outcome if _with_outcome else accepted
         if spill_content is not None:

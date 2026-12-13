@@ -571,12 +571,18 @@ def build_coordinator_mcp(
                 result = asdict(outcome.task)
                 if outcome.event_type is not None:
                     _emit(outcome.event_type, result)
-                extra: dict[str, Any] = {"create_disposition": outcome.disposition}
-                if track_digest:
-                    digest, unavailable = resolve_task_candidate_digest(queue, outcome.task)
-                    extra["candidate_digest"] = digest
-                    if unavailable:
-                        extra["candidate_digest_unavailable"] = True
+                if not track_digest:
+                    result.pop("candidate_digest", None)
+                    return result
+                digest, unavailable = resolve_task_candidate_digest(queue, outcome.task)
+                extra: dict[str, Any] = {
+                    "create_disposition": outcome.disposition,
+                    "candidate_digest": digest,
+                }
+                if unavailable:
+                    extra["candidate_digest_unavailable"] = True
+                if outcome.observation_already_recorded:
+                    extra["observation_already_recorded"] = True
                 return {**result, **extra}
 
             def emitter_steer(

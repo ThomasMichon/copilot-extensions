@@ -68,9 +68,7 @@ def matches_emitter_scope(matched: Mapping[str, Any], fields: Mapping[str, Any])
         return False
     raw_repo = fields.get("repo")
     expected_repo = canonicalize_remote(raw_repo) if isinstance(raw_repo, str) else raw_repo
-    matched_repo = matched.get("repo")
-    actual_repo = canonicalize_remote(matched_repo) if isinstance(matched_repo, str) else matched_repo
-    return bool(actual_repo == expected_repo)
+    return bool(matched.get("repo") == expected_repo)
 
 
 def maybe_apply_update_steer(
@@ -98,6 +96,8 @@ def maybe_apply_update_steer(
             "coordinator did not return create_disposition on task create response; "
             "refusing emitter update_steer against an unsupported coordinator"
         )
+    if matched.get("observation_already_recorded"):
+        return matched
     if not _is_assigned_steerable(matched):
         return matched
     if matched.get("awaiting_steer") or matched.get("hold_reason") is not None:

@@ -498,6 +498,7 @@ class CreationOutcome:
     task: Task
     disposition: str
     event_type: str | None
+    observation_already_recorded: bool = False
 
 
 @dataclass(frozen=True)

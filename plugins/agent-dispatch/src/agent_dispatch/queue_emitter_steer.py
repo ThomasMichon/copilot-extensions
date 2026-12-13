@@ -40,7 +40,7 @@ def resolve_task_candidate_digest(queue: TaskQueue, task: Task) -> tuple[str | N
     """Return ``(digest, unavailable)`` for an opted-in task without raising on missing legacy blobs."""
     if task.candidate_digest:
         return task.candidate_digest, False
-    if is_blob_ref(task.payload_ref):
+    if task.payload_inline is None and is_blob_ref(task.payload_ref):
         try:
             content = queue.read_payload(task)
         except (OSError, KeyError, ValueError, TaskError):
@@ -57,6 +57,136 @@ def resolve_task_candidate_digest(queue: TaskQueue, task: Task) -> tuple[str | N
         ),
         False,
     )
+
+
+def record_candidate_observation(
+    conn: sqlite3.Connection,
+    task: Task,
+    *,
+    observation_key: str | None,
+    candidate_digest: str | None,
+    repo: str,
+    source: str | None,
+    origin_ref: str | None,
+    dedup_key: str | None,
+    prompt: str,
+    payload_inline: str | None,
+    payload_ref: str | None,
+    ts: float,
+    is_fresh_create: bool,
+) -> bool:
+    """Record a receipt-only observation key for fresh creates and unchanged dedup hits.
+
+    Returns ``True`` when the key was already recorded (so a delayed retry cannot
+    re-apply a stale candidate after a newer update) or was just recorded as unchanged.
+    """
+    key = observation_key.strip() if isinstance(observation_key, str) else ""
+    if not key or not candidate_digest:
+        return False
+    existing = conn.execute(
+        "SELECT 1 FROM task_steer WHERE task_id = ? AND idempotency_key = ? LIMIT 1",
+        (task.id, key),
+    ).fetchone()
+    if existing is not None:
+        return True
+    if not is_fresh_create:
+        if (
+            task.repo != repo
+            or task.source != source
+            or task.origin_ref != origin_ref
+            or task.dedup_key != dedup_key
+        ):
+            return False
+        same_digest = task.candidate_digest == candidate_digest
+        same_ref = bool(
+            payload_inline is None
+            and isinstance(payload_ref, str)
+            and payload_ref
+            and task.payload_inline is None
+            and task.payload_ref == payload_ref
+            and (task.prompt or "") == (prompt or "")
+        )
+        if not (same_digest or same_ref):
+            return False
+    acceptance: dict[str, Any] = {
+        "request_id": key,
+        "task_id": task.id,
+        "accepted_at": ts,
+        "status": task.status,
+        "wake_status": "already_applied",
+        "wake_operation_id": None,
+        "candidate_digest": candidate_digest,
+        "receipt_only": True,
+    }
+    conn.execute(
+        "INSERT INTO task_steer"
+        " (task_id, ts, fields, sender, taken, taken_at, idempotency_key, request_fingerprint, acceptance)"
+        " VALUES (?, ?, '{}', ?, 1, ?, ?, ?, ?)",
+        (
+            task.id,
+            ts,
+            f"emitter:{origin_ref}" if origin_ref else None,
+            ts,
+            key,
+            f"observation:{candidate_digest}",
+            json.dumps(acceptance, separators=(",", ":")),
+        ),
+    )
+    return True
+
+
+def _apply_candidate_task_update(
+    conn: sqlite3.Connection,
+    task: Task,
+    *,
+    v2_managed: bool,
+    normalized_prompt: str,
+    payload_inline: str | None,
+    payload_ref: str | None,
+    digest: str,
+    ts: float,
+) -> None:
+    """Update task payload/digest while preserving a pending Core V2 launch prompt."""
+    cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)")}
+    has_recovery_prompt = "recovery_prompt" in cols
+    preserve_creation_prompt = False
+    if v2_managed and "pending_dedup_key" in cols and "pending_launch_attempted" in cols:
+        att_row = conn.execute(
+            "SELECT 1 FROM task_attachments WHERE task_id = ? AND detached_at IS NULL LIMIT 1",
+            (task.id,),
+        ).fetchone()
+        if att_row is None:
+            v2_row = conn.execute(
+                "SELECT pending_dedup_key, pending_launch_attempted FROM tasks WHERE id = ?",
+                (task.id,),
+            ).fetchone()
+            if (
+                v2_row is not None
+                and v2_row["pending_dedup_key"] is not None
+                and (
+                    task.status in (Status.CLAIMED, Status.STARTED)
+                    or int(v2_row["pending_launch_attempted"] or 0) != 0
+                )
+            ):
+                preserve_creation_prompt = True
+    if preserve_creation_prompt and has_recovery_prompt:
+        conn.execute(
+            "UPDATE tasks SET recovery_prompt = ?, payload_inline = ?, payload_ref = ?,"
+            " candidate_digest = ?, updated_at = ? WHERE id = ?",
+            (normalized_prompt, payload_inline, payload_ref, digest, ts, task.id),
+        )
+    elif has_recovery_prompt:
+        conn.execute(
+            "UPDATE tasks SET prompt = ?, recovery_prompt = NULL, payload_inline = ?,"
+            " payload_ref = ?, candidate_digest = ?, updated_at = ? WHERE id = ?",
+            (normalized_prompt, payload_inline, payload_ref, digest, ts, task.id),
+        )
+    else:
+        conn.execute(
+            "UPDATE tasks SET prompt = ?, payload_inline = ?, payload_ref = ?,"
+            " candidate_digest = ?, updated_at = ? WHERE id = ?",
+            (normalized_prompt, payload_inline, payload_ref, digest, ts, task.id),
+        )
 
 
 def submit_emitter_steer(
@@ -133,7 +263,6 @@ def submit_emitter_steer(
     payload_json = json.dumps(fields, separators=(",", ":"))
     wake_enqueued = False
     notify_owned_transition = False
-    spill_content: str | None = None
     with queue._connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         duplicate = conn.execute(
@@ -240,6 +369,7 @@ def submit_emitter_steer(
                 "wake_status": "already_applied",
                 "wake_operation_id": None,
                 "candidate_digest": digest,
+                "receipt_only": True,
             }
             conn.execute(
                 "UPDATE task_steer SET acceptance = ? WHERE id = ?",
@@ -257,19 +387,27 @@ def submit_emitter_steer(
             " VALUES (?, ?, ?, ?, ?, ?)",
             (task_id, ts, payload_json, sender, key, fingerprint),
         )
-        effective_wake_message = wake_message
+        effective_wake_message = wake_message or ""
+        if "agent-dispatch payload" not in effective_wake_message and "re-read the task" not in effective_wake_message.lower():
+            effective_wake_message = (
+                f"{effective_wake_message}\n"
+                "Re-read the updated task prompt and payload via "
+                "`agent-dispatch show` / `agent-dispatch payload` before continuing."
+            ).strip()
         if payload_ref is not None and payload_ref != task.payload_ref:
-            base_msg = effective_wake_message or ""
-            if payload_ref not in base_msg:
+            if payload_ref not in effective_wake_message:
                 effective_wake_message = (
-                    f"{base_msg}\nUpdated payload_ref: {payload_ref}".strip()
+                    f"{effective_wake_message}\nUpdated payload_ref: {payload_ref}".strip()
                 )
-        if queue._payload_needs_spill(payload_ref, payload_inline):
-            spill_content = payload_inline
-        conn.execute(
-            "UPDATE tasks SET prompt = ?, payload_inline = ?, payload_ref = ?,"
-            " candidate_digest = ?, updated_at = ? WHERE id = ?",
-            (normalized_prompt, payload_inline, payload_ref, digest, ts, task_id),
+        _apply_candidate_task_update(
+            conn,
+            task,
+            v2_managed=v2_managed,
+            normalized_prompt=normalized_prompt,
+            payload_inline=payload_inline,
+            payload_ref=payload_ref,
+            digest=digest,
+            ts=ts,
         )
         resumed = task.status == Status.SUSPENDED
         pool_recovery = resumed and recovery_assignment(conn, task_id) is not None
@@ -397,9 +535,10 @@ def submit_emitter_steer(
             ),
         )
         conn.execute("COMMIT")
-    if spill_content is not None:
+    if queue._payload_needs_spill(payload_ref, payload_inline):
+        assert payload_inline is not None
         try:
-            queue._spill_committed_payload(task_id, spill_content)
+            queue._spill_committed_payload(task_id, payload_inline)
         except (OSError, sqlite3.Error) as exc:
             log.warning(
                 "payload spill compaction failed for updated task %s: %s",

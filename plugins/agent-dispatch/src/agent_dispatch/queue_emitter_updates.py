@@ -85,7 +85,10 @@ def update_queued(queue: TaskQueue, basis: QueuedObservation, payload: str) -> b
         if basis.last_event != _cursor(conn, task.id):
             raise TaskError("queued emitter observation changed; reconcile the original request")
         ts = queue._now(None)
-        conn.execute("UPDATE tasks SET payload_inline=?,updated_at=? WHERE id=?", (payload, ts, task.id))
+        conn.execute(
+            "UPDATE tasks SET payload_inline=?, candidate_digest=NULL, updated_at=? WHERE id=?",
+            (payload, ts, task.id),
+        )
         digest = hashlib.sha256(payload.encode()).hexdigest()
         queue._audit(conn, task.id, ts=ts, from_status=task.status, to_status=task.status,
                      note=f"emitter observation updated: sha256:{digest}")

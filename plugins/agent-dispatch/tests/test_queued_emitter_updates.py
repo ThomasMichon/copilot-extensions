@@ -179,13 +179,20 @@ def test_emitter_update_steer_wakes_suspended_core_v2_task_idempotently(
                 if proposed
                 else queue.create_outcome(title, **fields)
             )
-            extra: dict[str, Any] = {"create_disposition": outcome.disposition}
-            if track_digest:
-                digest, unavailable = resolve_task_candidate_digest(queue, outcome.task)
-                extra["candidate_digest"] = digest
-                if unavailable:
-                    extra["candidate_digest_unavailable"] = True
-            return {**dataclasses.asdict(outcome.task), **extra}
+            result = dataclasses.asdict(outcome.task)
+            if not track_digest:
+                result.pop("candidate_digest", None)
+                return result
+            digest, unavailable = resolve_task_candidate_digest(queue, outcome.task)
+            extra: dict[str, Any] = {
+                "create_disposition": outcome.disposition,
+                "candidate_digest": digest,
+            }
+            if unavailable:
+                extra["candidate_digest_unavailable"] = True
+            if outcome.observation_already_recorded:
+                extra["observation_already_recorded"] = True
+            return {**result, **extra}
 
         def emitter_steer(
             self,
@@ -541,8 +548,8 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
     app = create_app(queue)
     rest = TestClient(app)
 
-    # 1. Ordinary create via REST does NOT hash payload (candidate_digest=None);
-    # opted-in create (track_candidate_digest=True) returns create_disposition and candidate_digest.
+    # 1. Ordinary create via REST does NOT hash payload and omits tracking-only keys;
+    # explicit track_candidate_digest=False is also omitted from the wire for older coordinators!
     r_plain = rest.post(
         "/tasks",
         json={
@@ -552,7 +559,23 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
         },
     )
     assert r_plain.status_code == 200
-    assert r_plain.json()["candidate_digest"] is None
+    assert "candidate_digest" not in r_plain.json()
+    assert "create_disposition" not in r_plain.json()
+
+    wire_bodies: list[dict[str, Any]] = []
+
+    def _capture_wire(req: httpx.Request) -> httpx.Response:
+        wire_bodies.append(json.loads(req.content))
+        return httpx.Response(200, json={"id": "t-plain", "status": "queued"})
+
+    wire_client = DispatchClient("http://testserver")
+    wire_client._http = httpx.Client(
+        transport=httpx.MockTransport(_capture_wire),
+        base_url="http://testserver",
+    )
+    wire_client.create("Plain false", repo="forge.example/org/app", track_candidate_digest=False)
+    assert "track_candidate_digest" not in wire_bodies[-1]
+    assert "candidate_observation_key" not in wire_bodies[-1]
 
     r_create = rest.post(
         "/tasks",
@@ -602,13 +625,20 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
         def create(self, title: str, **fields: Any) -> dict[str, Any]:
             track_digest = bool(fields.get("track_candidate_digest", False))
             outcome = queue.create_outcome(title, **fields)
-            extra: dict[str, Any] = {"create_disposition": outcome.disposition}
-            if track_digest:
-                digest, unavailable = resolve_task_candidate_digest(queue, outcome.task)
-                extra["candidate_digest"] = digest
-                if unavailable:
-                    extra["candidate_digest_unavailable"] = True
-            return {**dataclasses.asdict(outcome.task), **extra}
+            result = dataclasses.asdict(outcome.task)
+            if not track_digest:
+                result.pop("candidate_digest", None)
+                return result
+            digest, unavailable = resolve_task_candidate_digest(queue, outcome.task)
+            extra: dict[str, Any] = {
+                "create_disposition": outcome.disposition,
+                "candidate_digest": digest,
+            }
+            if unavailable:
+                extra["candidate_digest_unavailable"] = True
+            if outcome.observation_already_recorded:
+                extra["observation_already_recorded"] = True
+            return {**result, **extra}
 
         def emitter_steer(
             self,
@@ -718,8 +748,8 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
     assert len(queue.steer_log(tid)) == 1
 
     # 3b. CAS checks + no-op acceptance key durability across reverts:
-    # A concurrent A->B update with a second key records a taken no-op acceptance (no event).
-    # After a later B->A revert, retrying that second A->B key replays the no-op and NEVER reapplies B!
+    # A concurrent A->B update with a second key records a receipt-only no-op acceptance
+    # (excluded from steer_log recovery!), and retrying it after a later B->A revert never reapplies B!
     concurrent_req = {
         "fields": {"kind": "pr-review-candidate", "head_sha": "2222"},
         "sender": "emitter:review-source",
@@ -733,10 +763,12 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
         "expected_dedup_key": "review-dispatch:org/app:9",
         "payload_inline": payload_r2,
     }
+    steers_before_noop = len(queue.steer_log(tid))
     r_already = rest.post(f"/tasks/{tid}/steer/emitter", json=concurrent_req)
     assert r_already.status_code == 200
     assert r_already.json()["steer_wake_status"] == "already_applied"
     assert r_already.json()["steer_receipt"] is not None
+    assert len(queue.steer_log(tid)) == steers_before_noop  # receipt-only row excluded from steer_log!
 
     # Revert B -> A cleanly.
     r_revert = rest.post(
@@ -763,6 +795,85 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
     assert r_delayed_retry.status_code == 200
     assert queue.get(tid).candidate_digest == digest_r1  # type: ignore[union-attr]
     assert json.loads(queue.read_payload(tid) or "{}")["head_sha"] == "1111"
+
+    # Unchanged observation key recorded on create/dedup cannot revert a newer side-loaded update!
+    row_r1_obs = json.dumps(
+        [
+            {
+                "title": "Review org/app#9",
+                "repo": "forge.example/org/app",
+                "dedup_key": "review-dispatch:org/app:9",
+                "payload_inline": payload_r1,
+                "update_steer": {
+                    "fields": {"kind": "pr-review-candidate", "head_sha": "1111"},
+                    "idempotency_key": "pr-review-candidate:r1-observed",
+                    "wake": True,
+                },
+            }
+        ]
+    )
+    emitter._author_tasks(_HostedAdapter(), spec, row_r1_obs)  # unchanged -> records observation key
+    row_r2_side = json.dumps(
+        [
+            {
+                "title": "Review org/app#9",
+                "repo": "forge.example/org/app",
+                "dedup_key": "review-dispatch:org/app:9",
+                "payload_inline": payload_r2,
+                "update_steer": {
+                    "fields": {"kind": "pr-review-candidate", "head_sha": "2222"},
+                    "idempotency_key": "pr-review-candidate:r2-sideload",
+                    "wake": True,
+                },
+            }
+        ]
+    )
+    emitter._author_tasks(_HostedAdapter(), spec, row_r2_side)  # advances task to r2
+    assert queue.get(tid).candidate_digest == digest_r2  # type: ignore[union-attr]
+    emitter._author_tasks(_HostedAdapter(), spec, row_r1_obs)  # delayed retry of r1-observed MUST NOT revert!
+    assert queue.get(tid).candidate_digest == digest_r2  # type: ignore[union-attr]
+    # Revert back to r1 for downstream assertions.
+    r_revert2 = rest.post(
+        f"/tasks/{tid}/steer/emitter",
+        json={
+            "fields": {"kind": "pr-review-candidate", "head_sha": "1111"},
+            "sender": "emitter:review-source",
+            "wake": True,
+            "message": "restore r1",
+            "idempotency_key": "pr-review-candidate:r1-restore2",
+            "expected_candidate_digest": digest_r2,
+            "expected_repo": "forge.example/org/app",
+            "expected_source": "recipe",
+            "expected_origin_ref": "review-source",
+            "expected_dedup_key": "review-dispatch:org/app:9",
+            "payload_inline": payload_r1,
+        },
+    )
+    assert r_revert2.status_code == 200
+
+    # matches_emitter_scope does not double-canonicalize a repo ending in .git.
+    from agent_dispatch.producers.emitter_updates import matches_emitter_scope
+    assert matches_emitter_scope(
+        {"repo": "forge.example/org/app.git", "source": "recipe", "origin_ref": "s", "dedup_key": "k"},
+        {"repo": "https://forge.example/org/app.git.git", "source": "recipe", "origin_ref": "s", "dedup_key": "k"},
+    )
+
+    # update_queued invalidates candidate_digest when payload changes before assignment.
+    pre_t = queue.create(
+        "Queued tracked",
+        repo="forge.example/org/app",
+        dedup_key="queued-inv:1",
+        source="recipe",
+        origin_ref="review-source",
+        payload_inline="A",
+        track_candidate_digest=True,
+    )
+    assert isinstance(pre_t, Task) and pre_t.candidate_digest is not None
+    obs = observe_queued(
+        queue, pre_t.id, repo="forge.example/org/app", key="queued-inv:1", source="recipe", origin="review-source"
+    )
+    assert update_queued(queue, obs, "B")
+    assert queue.get(pre_t.id).candidate_digest is None  # type: ignore[union-attr]
 
     # Stale expected_candidate_digest rejects with 409!
     r_stale = rest.post(
