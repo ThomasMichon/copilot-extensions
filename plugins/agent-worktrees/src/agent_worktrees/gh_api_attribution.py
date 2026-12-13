@@ -8,8 +8,10 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import auto_attribution as core
+from .gh_pr_fill import _git_stdout
 from .providers.attribution_body import restore_or_preserve_description
 
 _PR_OR_ISSUE_URL_RE = re.compile(r"/(?:pull|pulls|issues)/([0-9]+)(?:[/?#]|$)")
@@ -22,10 +24,11 @@ _API_ISSUE_COMMENT_RE = re.compile(
 _API_PULL_COMMENT_RE = re.compile(
     r"^/?repos/([^/]+/[^/]+)/pulls/(?:([0-9]+)/(?:comments(?:/[0-9]+/replies)?|reviews)|comments/[0-9]+)$"
 )
+_PLACEHOLDER_TOKEN_RE = re.compile(r"\{(?:owner|repo|branch)\}", re.IGNORECASE)
 
 
 def _normalize_gh_api_tokens(gh_args: Sequence[str]) -> list[str]:
-    """Expand joined ``-XPATCH`` / ``--raw-field=k=v`` / ``--field=k=v`` / ``-fk=v`` tokens."""
+    """Expand joined ``-XPATCH`` / ``--raw-field=k=v`` / ``-f=k=v`` / ``-fk=v`` tokens."""
     norm: list[str] = []
     after_delim = False
     long_valued = (
@@ -48,13 +51,38 @@ def _normalize_gh_api_tokens(gh_args: Sequence[str]) -> list[str]:
         matched_long = next((pfx for pfx in long_valued if tok.startswith(pfx)), None)
         if matched_long is not None:
             norm.extend((matched_long[:-1], tok[len(matched_long) :]))
-        elif len(tok) > 2 and tok[:2] in {"-f", "-F"} and "=" in tok[2:]:
-            norm.extend((tok[:2], tok[2:]))
+        elif len(tok) > 2 and tok[:2] in {"-f", "-F"}:
+            rest = tok[3:] if tok[2] == "=" else tok[2:]
+            if "=" in rest:
+                norm.extend((tok[:2], rest))
+            else:
+                norm.append(tok)
         elif len(tok) > 2 and tok[:2] in {"-X", "-H", "-q", "-t", "-p"}:
             norm.extend((tok[:2], tok[2:].lstrip("=")))
         else:
             norm.append(tok)
     return norm
+
+
+def _expand_gh_placeholders(
+    text: str, slug: str, *, cwd: Path | None = None, expand_colon_segments: bool = False
+) -> str:
+    owner, sep, repo = slug.partition("/")
+    out = text
+    if sep and owner and repo:
+        out = re.sub(r"\{owner\}", lambda _m: owner, out, flags=re.IGNORECASE)
+        out = re.sub(r"\{repo\}", lambda _m: repo, out, flags=re.IGNORECASE)
+        if expand_colon_segments:
+            segs = [
+                owner if s == ":owner" else (repo if s == ":repo" else s)
+                for s in out.split("/")
+            ]
+            out = "/".join(segs)
+    if re.search(r"\{branch\}", out, flags=re.IGNORECASE) and cwd is not None and cwd.is_dir():
+        br = (_git_stdout(cwd, "symbolic-ref", "--quiet", "--short", "HEAD") or "").strip()
+        if br:
+            out = re.sub(r"\{branch\}", lambda _m: br, out, flags=re.IGNORECASE)
+    return out
 
 
 def _resolve_comment_parent_number(
@@ -96,6 +124,8 @@ def prepare_gh_api_args(
     gh_executable: str,
     raw_gh_args: list[str],
     *,
+    default_slug: str = "",
+    default_host: str = "",
     env: Mapping[str, str],
     cwd: Path | None,
     cleanup: list[Path],
@@ -109,15 +139,15 @@ def prepare_gh_api_args(
 ) -> list[str]:
     gh_args = _normalize_gh_api_tokens(raw_gh_args)
     method: str | None = None
-    hostname = env.get("GH_HOST", "").strip()
+    hostname = env.get("GH_HOST", "").strip() or default_host
     has_write_payload = False
     endpoint_idx: int | None = None
     input_idx: int | None = None
     input_path: str | None = None
     body_field_idx: int | None = None
     body_spec: tuple[str, str] | None = None
-    review_comment_fields: list[tuple[int, str, tuple[str, str]]] = []
-    saw_unsupported_comments_field = False
+    body_is_typed_literal = False
+    saw_field_review_comments = False
     head_field_val: str | None = None
 
     valued = {
@@ -181,25 +211,19 @@ def prepare_gh_api_args(
             spec = gh_args[i + 1]
             field_key, sep, raw_v = spec.partition("=")
             if sep and field_key == "body":
+                body_is_typed_literal = False
                 if tok in {"-F", "--field"} and raw_v.startswith("@"):
                     body_spec = ("file", raw_v[1:])
                 elif tok in {"-F", "--field"} and raw_v == "null":
                     body_spec = ("literal", "")
                 else:
                     body_spec = ("literal", raw_v)
+                    body_is_typed_literal = tok in {"-F", "--field"}
                 body_field_idx = i
-            elif sep and re.fullmatch(
-                r"comments(?:\[[0-9]*\])+(?:\[body\]|\.body)", field_key
+            elif sep and (
+                field_key == "comments" or field_key.startswith(("comments[", "comments."))
             ):
-                if tok in {"-F", "--field"} and raw_v.startswith("@"):
-                    c_spec: tuple[str, str] = ("file", raw_v[1:])
-                elif tok in {"-F", "--field"} and raw_v == "null":
-                    c_spec = ("literal", "")
-                else:
-                    c_spec = ("literal", raw_v)
-                review_comment_fields.append((i, field_key, c_spec))
-            elif sep and field_key.startswith("comments") and "body" in field_key.casefold():
-                saw_unsupported_comments_field = True
+                saw_field_review_comments = True
             elif spec.startswith("head="):
                 raw_h = spec.split("=", 1)[1]
                 if not (tok in {"-F", "--field"} and raw_h.startswith("@")):
@@ -219,7 +243,31 @@ def prepare_gh_api_args(
     if eff_method not in {"POST", "PATCH"}:
         return gh_args
 
-    endpoint = gh_args[endpoint_idx].split("?", 1)[0]
+    raw_ep_tok = gh_args[endpoint_idx]
+    ep_before_q, q_sep, ep_query = raw_ep_tok.partition("?")
+    was_abs_url = ep_before_q.startswith(("http://", "https://"))
+    if was_abs_url:
+        parsed_ep = urlsplit(ep_before_q)
+        if parsed_ep.hostname:
+            hostname = core._canonicalize_host(
+                f"{parsed_ep.scheme}://{parsed_ep.netloc}", provider_name="github"
+            )
+            ep_path = parsed_ep.path
+            if ep_path.startswith("/api/v3/"):
+                ep_path = ep_path[len("/api/v3") :]
+            ep_before_q = ep_path
+    endpoint = _expand_gh_placeholders(
+        ep_before_q, default_slug, cwd=cwd, expand_colon_segments=True
+    )
+    if (
+        _PLACEHOLDER_TOKEN_RE.search(endpoint) is not None
+        or "/:owner/" in f"/{endpoint.lstrip('/')}/"
+        or "/:repo/" in f"/{endpoint.lstrip('/')}/"
+    ):
+        if endpoint.lstrip("/").startswith("repos/"):
+            raise ValueError(
+                "Unresolved repository placeholder in gh api endpoint; pass -R owner/repo"
+            )
     slug = ""
     pr_num: int | None = None
     is_description_rewrite = False
@@ -277,6 +325,12 @@ def prepare_gh_api_args(
             comment_parent_unresolved = not resolved_ok
     else:
         return gh_args
+
+    if is_pull_review_create and saw_field_review_comments:
+        raise ValueError(
+            "Field-encoded review comments (-f/-F comments[...]) can reorder bodies; "
+            "pass inline review comments via --input JSON"
+        )
 
     def _transform_body(raw_body: str, *, head_hint: str | None = None) -> str:
         eff_api_host = core._canonicalize_host(hostname or "github.com", provider_name="github")
@@ -339,6 +393,8 @@ def prepare_gh_api_args(
         )
 
     updated = list(gh_args)
+    if not was_abs_url and endpoint != ep_before_q:
+        updated[endpoint_idx] = f"{endpoint}{q_sep}{ep_query}" if q_sep else endpoint
     if input_idx is not None and input_path is not None:
         raw_bytes = sys.stdin.buffer.read() if input_path == "-" else Path(input_path).read_bytes()
         try:
@@ -399,39 +455,14 @@ def prepare_gh_api_args(
             return updated
         return raw_gh_args
 
-    if is_pull_review_create and saw_unsupported_comments_field:
-        raise ValueError(
-            "Unsupported inline review comment field syntax; pass inline review comments "
-            "via --input JSON or comments[][body]=..."
-        )
-
-    field_mutated = False
-    if is_pull_review_create and review_comment_fields:
-        eff_api_host = core._canonicalize_host(hostname or "github.com", provider_name="github")
-        for c_idx, c_key, c_spec in review_comment_fields:
-            c_val = read_body_spec(c_spec)
-            if c_val.strip():
-                new_c = core.stamp_body(
-                    c_val,
-                    slug,
-                    pr_number=pr_num,
-                    target_host=eff_api_host,
-                    cwd=cwd,
-                )
-                c_temp = write_temp_body(new_c, cleanup)
-                updated[c_idx] = "-F"
-                updated[c_idx + 1] = f"{c_key}=@{c_temp}"
-                field_mutated = True
-
     if body_field_idx is not None and body_spec is not None:
         body_val = read_body_spec(body_spec)
+        if body_is_typed_literal:
+            body_val = _expand_gh_placeholders(body_val, slug, cwd=cwd)
         new_body = _transform_body(body_val, head_hint=head_field_val)
         temp = write_temp_body(new_body, cleanup)
         updated[body_field_idx] = "-F"
         updated[body_field_idx + 1] = f"body=@{temp}"
-        return updated
-
-    if field_mutated:
         return updated
 
     if is_item_create:

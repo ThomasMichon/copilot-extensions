@@ -433,6 +433,8 @@ def _prepare_gh_api_args(
     gh_executable: str,
     raw_gh_args: list[str],
     *,
+    default_slug: str = "",
+    default_host: str = "",
     env: Mapping[str, str],
     cwd: Path | None,
     cleanup: list[Path],
@@ -443,6 +445,8 @@ def _prepare_gh_api_args(
     return gh_api_attribution.prepare_gh_api_args(
         gh_executable,
         raw_gh_args,
+        default_slug=default_slug,
+        default_host=default_host,
         env=env,
         cwd=cwd,
         cleanup=cleanup,
@@ -484,8 +488,18 @@ def prepare_gh_invocation(
 
     try:
         if sub_args[0] == "api":
+            api_default_slug, api_default_host = infer_slug_and_host(
+                target, global_prefix, env, _TOP_VALUED_FLAGS, cwd=eff_cwd
+            )
             prepared_api = _prepare_gh_api_args(
-                gh_executable, sub_args, env=env, cwd=eff_cwd, cleanup=cleanup, runner=run_fn
+                gh_executable,
+                sub_args,
+                default_slug=api_default_slug,
+                default_host=api_default_host,
+                env=env,
+                cwd=eff_cwd,
+                cleanup=cleanup,
+                runner=run_fn,
             )
             return [*global_prefix, *prepared_api], cleanup
 
@@ -521,6 +535,19 @@ def prepare_gh_invocation(
         eff_dest_host = core._canonicalize_host(eff_host or "github.com", provider_name="github")
 
         has_title = bool(seen_opts & {"-t", "--title"})
+        needs_repo_pin = (
+            not (seen_opts & {"-R", "--repo"})
+            and not env.get("GH_REPO", "").strip()
+            and "://" not in (selector or "")
+        )
+        pinned_repo_opts = (
+            [
+                "--repo",
+                (f"{eff_dest_host}/{eff_slug}" if eff_dest_host != "github.com" else eff_slug),
+            ]
+            if needs_repo_pin
+            else []
+        )
         if body_spec is None:
             if group == "pr" and verb == "create" and fill_mode is not None:
                 marker = core.resolve_publication_marker(
@@ -542,7 +569,9 @@ def prepare_gh_invocation(
                     adjusted = adjust_fill_flags(
                         stripped_tail, _CLI_VALUED_FLAGS, has_title=has_title
                     )
-                    tail = _insert_options_before_delimiter(adjusted, ["--body-file", str(temp)])
+                    tail = _insert_options_before_delimiter(
+                        adjusted, [*pinned_repo_opts, "--body-file", str(temp)]
+                    )
                     return [*global_prefix, group, verb, *tail], cleanup
             return args, []
 
@@ -601,7 +630,11 @@ def prepare_gh_invocation(
         else:
             if verb == "review" and not body_text.strip():
                 return args, []
-            pr_num = sel_num if group == "pr" else None
+            pr_num = (
+                sel_num
+                if (group == "pr" or (group == "issue" and verb == "comment"))
+                else None
+            )
             eff_head = head_branch
             if group == "pr" and verb in {"comment", "review"} and pr_num is None:
                 if selector and "://" not in selector:
@@ -669,7 +702,9 @@ def prepare_gh_invocation(
             stripped_tail = adjust_fill_flags(
                 stripped_tail, _CLI_VALUED_FLAGS, has_title=has_title
             )
-        tail = _insert_options_before_delimiter(stripped_tail, ["--body-file", str(temp)])
+        tail = _insert_options_before_delimiter(
+            stripped_tail, [*pinned_repo_opts, "--body-file", str(temp)]
+        )
         return [*global_prefix, group, verb, *tail], cleanup
     except Exception:
         for p in cleanup:

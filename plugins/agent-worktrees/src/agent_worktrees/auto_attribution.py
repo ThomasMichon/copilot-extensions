@@ -571,6 +571,14 @@ def resolve_publication_marker(
     if source_rec is None:
         return ""
 
+    source_cfg = _load_project_cfg(source_proj, active_cfg)
+    if (
+        frozen_explicit is None
+        and source_cfg is not None
+        and source_cfg.default_repo.pr.source_attribution is False
+    ):
+        return ""
+
     if _target_allows_raw_internal(
         target_repo_slug,
         effective_mode,
@@ -655,7 +663,7 @@ def resolve_fallback_marker(
             active_cfg = cfg.load_config()
         except Exception:
             active_cfg = None
-    source_rec, _, _, _, matched_pr = resolve_source_and_agent_records(
+    source_rec, source_proj, _, _, matched_pr = resolve_source_and_agent_records(
         target_repo_slug,
         pr_number=pr_number,
         head_branch=head_branch,
@@ -663,7 +671,7 @@ def resolve_fallback_marker(
         cwd=cwd,
         config=active_cfg,
     )
-    effective_mode, _ = _resolve_target_policy(
+    effective_mode, frozen_explicit = _resolve_target_policy(
         target_repo_slug,
         active_cfg,
         matched_pr,
@@ -672,6 +680,10 @@ def resolve_fallback_marker(
     )
     if effective_mode is False:
         return None
+    if frozen_explicit is None and source_rec is not None:
+        src_cfg = _load_project_cfg(source_proj, active_cfg)
+        if src_cfg is not None and src_cfg.default_repo.pr.source_attribution is False:
+            return None
     return resolve_publication_marker(
         target_repo_slug,
         pr_number=pr_number,

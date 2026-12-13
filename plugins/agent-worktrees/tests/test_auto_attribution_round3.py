@@ -732,30 +732,21 @@ def test_round12_nondefault_ports_field_reviews_last_repo_override_and_native_re
             }
         ),
     )
-    fld_rev, c_frev = auto_attribution.prepare_gh_invocation(
-        "gh",
-        "example/target-repo",
-        [
-            "api",
-            "repos/example/target-repo/pulls/55/reviews",
-            "-f",
-            "event=COMMENT",
-            "-f",
-            "comments[][body]=Inline note <!-- agent-worktrees:source worktree=raw-leak -->",
-        ],
-        env={},
-        cwd=source_dir,
-    )
-    try:
-        f_idx = fld_rev.index("-F")
-        spec_val = fld_rev[f_idx + 1]
-        assert spec_val.startswith("comments[][body]=@")
-        f_txt = Path(spec_val.split("=@", 1)[1]).read_text("utf-8")
-        assert "raw-leak" not in f_txt
-        assert "codename=bright-sprocket-3c4d" in f_txt
-    finally:
-        for p in c_frev:
-            p.unlink(missing_ok=True)
+    with pytest.raises(ValueError, match="--input JSON"):
+        auto_attribution.prepare_gh_invocation(
+            "gh",
+            "example/target-repo",
+            [
+                "api",
+                "repos/example/target-repo/pulls/55/reviews",
+                "-f",
+                "event=COMMENT",
+                "-f",
+                "comments[][body]=Inline note <!-- agent-worktrees:source worktree=raw-leak -->",
+            ],
+            env={},
+            cwd=source_dir,
+        )
 
     multi_repo, c_mr = auto_attribution.prepare_gh_invocation(
         "gh",
@@ -830,4 +821,222 @@ def test_round12_nondefault_ports_field_reviews_last_repo_override_and_native_re
     assert meta_res["ok"] is True
     assert gh_pr_state["body"] == "Rewritten"
     assert "agent-worktrees:source" not in str(gh_pr_state["body"])
+
+
+def test_round13_source_optout_short_eq_issue_pr_comment_upstream_and_placeholders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent_dir, source_dir = _setup_agent_and_source_worktrees(tmp_path, monkeypatch)
+
+    # 1. Cross-project raw write honors source project's `source_attribution: false` opt-out!
+    monkeypatch.setattr(
+        repos,
+        "read_registry",
+        lambda *a, **k: repos.ReposRegistry(
+            repos={
+                "priv-dest": repos.RepoEntry(
+                    name="priv-dest",
+                    remote="https://git.internal.invalid/internal/dest-repo.git",
+                    visibility="private",
+                ),
+                "target-repo": repos.RepoEntry(
+                    name="target-repo",
+                    remote="https://github.com/example/target-repo.git",
+                    visibility="public",
+                ),
+            }
+        ),
+    )
+    orig_load_proj = cfg.load_project_config
+
+    def load_proj_source_anon(name: str) -> cfg.Config:
+        loaded = orig_load_proj(name)
+        if name == "control-repo":
+            return cfg.Config(
+                srcroot=loaded.srcroot,
+                machine=loaded.machine,
+                platform=loaded.platform,
+                repo_name="control-repo",
+                repos={
+                    "control-repo": cfg.RepoConfig(
+                        anchor=loaded.default_repo.anchor,
+                        worktree_root=loaded.default_repo.worktree_root,
+                        pr=cfg.PRConfig(
+                            enabled=True,
+                            provider="gitea",
+                            api_base="https://git.internal.invalid",
+                            repository="internal/control-repo",
+                            source_attribution=False,
+                            source_attribution_configured=True,
+                        ),
+                    )
+                },
+            )
+        return loaded
+
+    monkeypatch.setattr(cfg, "load_project_config", load_proj_source_anon)
+    dest_true_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="control-repo",
+        repos={
+            "priv-dest": cfg.RepoConfig(
+                anchor="/a",
+                worktree_root="/w",
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="gitea",
+                    api_base="https://git.internal.invalid",
+                    repository="internal/dest-repo",
+                    source_attribution=True,
+                    source_attribution_configured=True,
+                ),
+            )
+        },
+    )
+    assert (
+        auto_attribution.resolve_publication_marker(
+            "internal/dest-repo",
+            target_host="git.internal.invalid",
+            cwd=agent_dir,
+            config=dest_true_cfg,
+        )
+        == ""
+    )
+    monkeypatch.setattr(cfg, "load_project_config", orig_load_proj)
+
+    # 2. `gh issue comment <PR#>` preserves `sel_num` so a tracked PR with frozen
+    #    `attribution_mode='false'` omits attribution!
+    src_yaml = tmp_path / "tracking" / "target-repo" / "bright-sprocket-3c4d.yaml"
+    rec = tracking.load_record(src_yaml)
+    rec.prs.append(
+        tracking.PRRecord(
+            number=777,
+            state="open",
+            branch="pr/anon-777",
+            url="https://github.com/example/target-repo/pull/777",
+            provider="github",
+            repo="example/target-repo",
+            attribution_mode="false",
+            attribution_explicit=True,
+        )
+    )
+    tracking.save_record(rec, src_yaml)
+
+    ic_args, c_ic = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        ["issue", "comment", "777", "--body", "Top-level PR comment"],
+        env={},
+        cwd=source_dir,
+    )
+    try:
+        ic_txt = Path(ic_args[ic_args.index("--body-file") + 1]).read_text("utf-8")
+        assert ic_txt == "Top-level PR comment"
+        assert "agent-worktrees:source" not in ic_txt
+        assert "--repo" in ic_args
+    finally:
+        for p in c_ic:
+            p.unlink(missing_ok=True)
+
+    # 3. `-F=body=...` with `{owner}/{repo}` placeholder, `repos/{owner}/{repo}/issues`
+    #    endpoint placeholder, and absolute `https://api.github.com/repos/...` URLs all work!
+    ph_args, c_ph = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        [
+            "-R",
+            "example/target-repo",
+            "api",
+            "repos/{owner}/{repo}/issues",
+            "-f=title=Bug",
+            "-F=body=Follow-up for {owner}/{repo}",
+        ],
+        env={},
+        cwd=source_dir,
+    )
+    try:
+        assert "repos/example/target-repo/issues" in ph_args
+        ph_spec = ph_args[ph_args.index("-F") + 1]
+        ph_txt = Path(ph_spec.removeprefix("body=@")).read_text("utf-8")
+        assert "Follow-up for example/target-repo" in ph_txt
+        assert "{owner}" not in ph_txt
+        assert "codename=bright-sprocket-3c4d" in ph_txt
+    finally:
+        for p in c_ph:
+            p.unlink(missing_ok=True)
+
+    abs_args, c_abs = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        [
+            "api",
+            "-X",
+            "PATCH",
+            "https://api.github.com/repos/example/target-repo/pulls/777",
+            "-f=body=Rewritten via absolute URL <!-- agent-worktrees:source worktree=leak -->",
+        ],
+        env={},
+        cwd=source_dir,
+        runner=lambda cmd, **_k: subprocess.CompletedProcess(
+            cmd, 0, json.dumps({"number": 777, "body": "Anon body"}), ""
+        ),
+    )
+    try:
+        abs_spec = abs_args[abs_args.index("-F") + 1]
+        abs_txt = Path(abs_spec.removeprefix("body=@")).read_text("utf-8")
+        assert abs_txt == "Rewritten via absolute URL"
+        assert "agent-worktrees:source" not in abs_txt
+    finally:
+        for p in c_abs:
+            p.unlink(missing_ok=True)
+
+    # 4. Multi-remote fork checkout (`origin` + `upstream`) without `--repo` resolves `upstream`
+    #    and pins `--repo` on the forwarded `gh` command!
+    fork_wt = tmp_path / "fork-checkout"
+    fork_wt.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(fork_wt)], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(fork_wt),
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/forker/target-repo.git",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(fork_wt),
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/example/target-repo.git",
+        ],
+        check=True,
+    )
+    up_edit, c_ue = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "forker/target-repo",
+        ["pr", "edit", "777", "--body", "Upstream edit"],
+        env={},
+        cwd=fork_wt,
+        runner=lambda cmd, **_k: subprocess.CompletedProcess(
+            cmd, 0, json.dumps({"number": 777, "body": "Anon"}), ""
+        ),
+    )
+    try:
+        r_idx = up_edit.index("--repo")
+        assert up_edit[r_idx + 1] == "example/target-repo"
+        ue_txt = Path(up_edit[up_edit.index("--body-file") + 1]).read_text("utf-8")
+        assert ue_txt == "Upstream edit"
+    finally:
+        for p in c_ue:
+            p.unlink(missing_ok=True)
 

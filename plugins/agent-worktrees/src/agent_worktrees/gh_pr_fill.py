@@ -86,6 +86,61 @@ def split_global_gh_prefix(
     return prefix, []
 
 
+def _infer_git_default_repo(cwd: Path, default_host: str) -> tuple[str, str, bool] | None:
+    """Resolve ``gh``'s effective repository from ``cwd`` git remotes.
+
+    Returns ``(slug, host, needs_explicit_pin)`` matching ``gh``'s resolution order:
+    ``remote.<name>.gh-resolved`` first, then ``upstream``, ``github``, ``origin``,
+    then any other configured remote.
+    """
+    raw_cfg = _git_stdout(cwd, "config", "--get-regexp", r"^remote\..*\.(url|gh-resolved)$")
+    if not raw_cfg:
+        return None
+    urls: dict[str, str] = {}
+    resolved_marks: dict[str, str] = {}
+    for line in raw_cfg.splitlines():
+        key, _, val = line.partition(" ")
+        val = val.strip()
+        if not key.startswith("remote.") or not val:
+            continue
+        rem_and_prop = key[len("remote.") :]
+        if rem_and_prop.endswith(".url"):
+            urls[rem_and_prop[: -len(".url")]] = val
+        elif rem_and_prop.endswith(".gh-resolved"):
+            resolved_marks[rem_and_prop[: -len(".gh-resolved")]] = val
+
+    ordered_names: list[str] = []
+    for preferred in ("upstream", "github", "origin"):
+        if preferred in urls:
+            ordered_names.append(preferred)
+    for other in urls:
+        if other not in ordered_names:
+            ordered_names.append(other)
+
+    for name in ordered_names:
+        mark = resolved_marks.get(name, "")
+        if not mark:
+            continue
+        r_url = urls.get(name, "")
+        r_host = core._canonicalize_host(r_url) or default_host
+        if mark == "base":
+            c_slug = core._remote_slug(r_url)
+            if c_slug and _SLUG_RE.fullmatch(c_slug):
+                return c_slug, r_host, (name != "origin" or len(urls) > 1)
+        else:
+            parsed_mark = parse_repo_spec_and_host(mark, r_host)
+            if parsed_mark is not None:
+                return parsed_mark[0], parsed_mark[1], True
+
+    for name in ordered_names:
+        r_url = urls[name]
+        c_slug = core._remote_slug(r_url)
+        c_host = core._canonicalize_host(r_url) or default_host
+        if c_slug and _SLUG_RE.fullmatch(c_slug):
+            return c_slug, c_host, (name != "origin" or len(urls) > 1)
+    return None
+
+
 def infer_slug_and_host(
     target: str,
     tokens: Sequence[str],
@@ -148,12 +203,9 @@ def infer_slug_and_host(
         parsed_env = parse_repo_spec_and_host(gh_repo, default_host)
         return parsed_env if parsed_env is not None else ("", default_host)
     if cwd is not None and cwd.is_dir():
-        origin_url = (_git_stdout(cwd, "config", "--get", "remote.origin.url") or "").strip()
-        if origin_url:
-            c_slug = core._remote_slug(origin_url)
-            c_host = core._canonicalize_host(origin_url) or default_host
-            if c_slug and _SLUG_RE.fullmatch(c_slug):
-                return c_slug, c_host
+        git_resolved = _infer_git_default_repo(cwd, default_host)
+        if git_resolved is not None:
+            return git_resolved[0], git_resolved[1]
     if _SLUG_RE.fullmatch(target.strip()):
         return target.strip(), default_host
     try:
