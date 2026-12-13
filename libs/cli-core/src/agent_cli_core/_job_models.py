@@ -197,6 +197,7 @@ class _WindowsJobScope:
 
     def __init__(self, handle: int = 0) -> None:
         self._handle: int = handle
+        self._lock = threading.RLock()
 
     @classmethod
     def open(cls) -> _WindowsJobScope:
@@ -225,98 +226,112 @@ class _WindowsJobScope:
     def assign(self, proc: subprocess.Popen[bytes]) -> None:
         if sys.platform != "win32":
             return
-        windll = getattr(ctypes, "windll", None)
-        proc_h = int(getattr(proc, "_handle", 0) or 0)
-        if not self._handle or not proc_h or windll is None:
-            raise OSError("Missing Windows Job or process handle for child assignment")
-        ok = bool(
-            windll.kernel32.AssignProcessToJobObject(
-                ctypes.c_void_p(self._handle), ctypes.c_void_p(proc_h)
+        with self._lock:
+            windll = getattr(ctypes, "windll", None)
+            proc_h = int(getattr(proc, "_handle", 0) or 0)
+            if not self._handle or not proc_h or windll is None:
+                raise OSError("Missing Windows Job or process handle for child assignment")
+            ok = bool(
+                windll.kernel32.AssignProcessToJobObject(
+                    ctypes.c_void_p(self._handle), ctypes.c_void_p(proc_h)
+                )
             )
-        )
-        if not ok:
-            raise OSError("AssignProcessToJobObject failed; refusing to resume uncontained child")
+            if not ok:
+                raise OSError(
+                    "AssignProcessToJobObject failed; refusing to resume uncontained child"
+                )
 
     def resume(self, proc: subprocess.Popen[bytes]) -> None:
         if sys.platform != "win32":
             return
-        windll = getattr(ctypes, "windll", None)
-        proc_h = int(getattr(proc, "_handle", 0) or 0)
-        if not proc_h or windll is None:
-            raise OSError("Missing Windows process handle for child resume")
-        ntstatus = int(windll.ntdll.NtResumeProcess(ctypes.c_void_p(proc_h)))
-        if ntstatus != 0:
-            raise OSError(f"NtResumeProcess failed (ntstatus=0x{ntstatus & 0xFFFFFFFF:08x})")
+        with self._lock:
+            windll = getattr(ctypes, "windll", None)
+            proc_h = int(getattr(proc, "_handle", 0) or 0)
+            if not proc_h or windll is None:
+                raise OSError("Missing Windows process handle for child resume")
+            ntstatus = int(windll.ntdll.NtResumeProcess(ctypes.c_void_p(proc_h)))
+            if ntstatus != 0:
+                raise OSError(f"NtResumeProcess failed (ntstatus=0x{ntstatus & 0xFFFFFFFF:08x})")
 
     def terminate_and_close(self, timeout_seconds: float = 5.0) -> None:
-        windll = getattr(ctypes, "windll", None)
-        if not self._handle or sys.platform != "win32" or windll is None:
-            return
-        k32 = windll.kernel32
-        h = ctypes.c_void_p(self._handle)
-        if not k32.TerminateJobObject(h, 1):
-            raise OSError("TerminateJobObject failed while settling Windows Job scope")
-        deadline = time.monotonic() + max(0.05, timeout_seconds)
-        while True:
+        with self._lock:
+            windll = getattr(ctypes, "windll", None)
+            if not self._handle or sys.platform != "win32" or windll is None:
+                return
+            k32 = windll.kernel32
+            h = ctypes.c_void_p(self._handle)
+            if not k32.TerminateJobObject(h, 1):
+                raise OSError("TerminateJobObject failed while settling Windows Job scope")
+            deadline = time.monotonic() + max(0.05, timeout_seconds)
+            while True:
+                accounting = _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
+                returned = ctypes.c_uint32()
+                if not k32.QueryInformationJobObject(
+                    h,
+                    _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                    ctypes.byref(accounting),
+                    ctypes.sizeof(accounting),
+                    ctypes.byref(returned),
+                ):
+                    raise OSError(
+                        "QueryInformationJobObject failed while settling Windows Job scope"
+                    )
+                if int(returned.value) != ctypes.sizeof(accounting):
+                    raise OSError(
+                        "QueryInformationJobObject returned an unexpected accounting size"
+                    )
+                if int(accounting.ActiveProcesses) == 0:
+                    if not k32.CloseHandle(h):
+                        raise OSError(
+                            "CloseHandle failed after confirming empty Windows Job scope"
+                        )
+                    self._handle = 0
+                    return
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("Windows Job still has active processes after termination")
+                time.sleep(min(0.02, rem))
+
+    def active_processes(self) -> int | None:
+        with self._lock:
+            if not self._handle or sys.platform != "win32":
+                return 0
+            windll = getattr(ctypes, "windll", None)
+            if windll is None:
+                return None
             accounting = _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
             returned = ctypes.c_uint32()
-            if not k32.QueryInformationJobObject(
-                h,
+            ok = windll.kernel32.QueryInformationJobObject(
+                ctypes.c_void_p(self._handle),
                 _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
                 ctypes.byref(accounting),
                 ctypes.sizeof(accounting),
                 ctypes.byref(returned),
-            ):
-                raise OSError("QueryInformationJobObject failed while settling Windows Job scope")
-            if int(returned.value) != ctypes.sizeof(accounting):
-                raise OSError("QueryInformationJobObject returned an unexpected accounting size")
-            if int(accounting.ActiveProcesses) == 0:
-                if not k32.CloseHandle(h):
-                    raise OSError("CloseHandle failed after confirming empty Windows Job scope")
-                self._handle = 0
-                return
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                raise TimeoutError("Windows Job still has active processes after termination")
-            time.sleep(min(0.02, rem))
-
-    def active_processes(self) -> int | None:
-        if not self._handle or sys.platform != "win32":
-            return 0
-        windll = getattr(ctypes, "windll", None)
-        if windll is None:
-            return None
-        accounting = _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
-        returned = ctypes.c_uint32()
-        ok = windll.kernel32.QueryInformationJobObject(
-            ctypes.c_void_p(self._handle),
-            _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
-            ctypes.byref(accounting),
-            ctypes.sizeof(accounting),
-            ctypes.byref(returned),
-        )
-        if not ok or int(returned.value) != ctypes.sizeof(accounting):
-            return None
-        return int(accounting.ActiveProcesses)
+            )
+            if not ok or int(returned.value) != ctypes.sizeof(accounting):
+                return None
+            return int(accounting.ActiveProcesses)
 
     def close_if_empty(self) -> bool:
-        if not self._handle or sys.platform != "win32":
+        with self._lock:
+            if not self._handle or sys.platform != "win32":
+                return True
+            windll = getattr(ctypes, "windll", None)
+            if self.active_processes() != 0 or windll is None:
+                return False
+            if not windll.kernel32.CloseHandle(ctypes.c_void_p(self._handle)):
+                return False
+            self._handle = 0
             return True
-        windll = getattr(ctypes, "windll", None)
-        if self.active_processes() != 0 or windll is None:
-            return False
-        if not windll.kernel32.CloseHandle(ctypes.c_void_p(self._handle)):
-            return False
-        self._handle = 0
-        return True
 
     def close(self) -> None:
-        windll = getattr(ctypes, "windll", None)
-        if not self._handle or sys.platform != "win32" or windll is None:
-            return
-        h = ctypes.c_void_p(self._handle)
-        self._handle = 0
-        windll.kernel32.CloseHandle(h)
+        with self._lock:
+            windll = getattr(ctypes, "windll", None)
+            if not self._handle or sys.platform != "win32" or windll is None:
+                return
+            h = ctypes.c_void_p(self._handle)
+            self._handle = 0
+            windll.kernel32.CloseHandle(h)
 
 
 def _retain_windows_job(
@@ -330,15 +345,18 @@ def _retain_windows_job(
         if retained_lock is not None:
             retained_lock.release(remove_file=True)
         return
+    prev: _WindowsJobScope | None = None
+    prev_lock: _ActiveJobLock | None = None
     with _RETAINED_WIN_JOBS_LOCK:
         prev = _RETAINED_WIN_JOBS.get(job_id)
         prev_meta = _RETAINED_WIN_META.pop(job_id, (None, None))
-        if prev is not None and prev is not win_job:
-            prev.close_if_empty()
-        if prev_meta[0] is not None and prev_meta[0] is not retained_lock:
-            prev_meta[0].release(remove_file=False)
+        prev_lock = prev_meta[0]
         _RETAINED_WIN_JOBS[job_id] = win_job
         _RETAINED_WIN_META[job_id] = (retained_lock, on_settled)
+    if prev is not None and prev is not win_job:
+        prev.close_if_empty()
+    if prev_lock is not None and prev_lock is not retained_lock:
+        prev_lock.release(remove_file=False)
     windll = getattr(ctypes, "windll", None)
     if sys.platform == "win32" and isinstance(windll, ctypes.LibraryLoader):
         def _bg_settle() -> None:
@@ -356,26 +374,27 @@ def _probe_retained_windows_job(job_id: str, *, retry_terminate: bool = False) -
         win_job = _RETAINED_WIN_JOBS.get(job_id)
     if win_job is None:
         return None
-    if retry_terminate:
-        with contextlib.suppress(OSError, TimeoutError):
-            win_job.terminate_and_close(timeout_seconds=0.05)
-    if win_job._handle == 0 or win_job.close_if_empty():
-        popped_meta: tuple[_ActiveJobLock | None, Callable[[], None] | None] = (None, None)
-        popped = False
-        with _RETAINED_WIN_JOBS_LOCK:
-            if _RETAINED_WIN_JOBS.get(job_id) is win_job:
-                _RETAINED_WIN_JOBS.pop(job_id, None)
-                popped_meta = _RETAINED_WIN_META.pop(job_id, (None, None))
-                popped = True
-        if popped:
-            ret_lock, settled_cb = popped_meta
-            if settled_cb is not None:
-                with contextlib.suppress(Exception):
-                    settled_cb()
-            if ret_lock is not None:
-                ret_lock.release(remove_file=True)
-        return False
-    return True
+    with win_job._lock:
+        if retry_terminate and win_job._handle:
+            with contextlib.suppress(OSError, TimeoutError):
+                win_job.terminate_and_close(timeout_seconds=0.05)
+        if win_job._handle == 0 or win_job.close_if_empty():
+            popped_meta: tuple[_ActiveJobLock | None, Callable[[], None] | None] = (None, None)
+            popped = False
+            with _RETAINED_WIN_JOBS_LOCK:
+                if _RETAINED_WIN_JOBS.get(job_id) is win_job:
+                    _RETAINED_WIN_JOBS.pop(job_id, None)
+                    popped_meta = _RETAINED_WIN_META.pop(job_id, (None, None))
+                    popped = True
+            if popped:
+                ret_lock, settled_cb = popped_meta
+                if settled_cb is not None:
+                    with contextlib.suppress(Exception):
+                        settled_cb()
+                if ret_lock is not None:
+                    ret_lock.release(remove_file=True)
+            return False
+        return True
 
 
 def _ensure_private_dir(path: Path, *, created_only: bool = False) -> None:

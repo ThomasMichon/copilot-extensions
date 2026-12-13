@@ -540,3 +540,62 @@ def test_windows_separate_process_replay_waits_for_retained_job_settlement(
     assert out == "held"
     transferred.release(remove_file=True)
     assert not lock_file.exists()
+
+
+def test_overlapping_retained_windows_job_probes_serialize_and_close_handle_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    close_calls: list[int] = []
+    terminate_calls: list[int] = []
+    settled_calls: list[int] = []
+    barrier = threading.Barrier(6)
+
+    class _SlowCloseK32:
+        @staticmethod
+        def TerminateJobObject(h: object, _c: int) -> int:
+            terminate_calls.append(int(getattr(h, "value", 0) or 0))
+            time.sleep(0.03)
+            return 1
+
+        @staticmethod
+        def QueryInformationJobObject(
+            _h: object, _k: int, ptr: object, size: int, ret_ptr: object
+        ) -> int:
+            time.sleep(0.02)
+            obj_attr = "_obj"
+            getattr(ptr, obj_attr).ActiveProcesses = 0
+            getattr(ret_ptr, obj_attr).value = size
+            return 1
+
+        @staticmethod
+        def CloseHandle(h: object) -> int:
+            close_calls.append(int(getattr(h, "value", 0) or 0))
+            return 1
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=_SlowCloseK32()), raising=False)
+
+    scope = jm._WindowsJobScope(7777)
+    jm._retain_windows_job(
+        "job-overlap-1",
+        scope,
+        on_settled=lambda: settled_calls.append(1),
+    )
+
+    def worker(_i: int) -> bool | None:
+        barrier.wait(timeout=3.0)
+        return jm._probe_retained_windows_job("job-overlap-1", retry_terminate=True)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        outcomes = list(pool.map(worker, range(6)))
+
+    # Handle 7777 was terminated and closed AT MOST ONCE across 6 racing threads!
+    assert close_calls == [7777]
+    assert terminate_calls == [7777]
+    assert settled_calls == [1]
+    assert False in outcomes
+    assert all(res in (False, None) for res in outcomes)
+    assert "job-overlap-1" not in jm._RETAINED_WIN_JOBS
