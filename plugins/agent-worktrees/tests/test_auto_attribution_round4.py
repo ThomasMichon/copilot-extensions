@@ -18,7 +18,7 @@ from agent_worktrees import (
     tracking,
 )
 from agent_worktrees import config as cfg
-from agent_worktrees.providers import gitea_feedback, github_feedback
+from agent_worktrees.providers import gitea_feedback, github_feedback, github_observation
 from agent_worktrees.providers.attribution_body import published_marker
 from test_auto_attribution import _setup_agent_and_source_worktrees
 
@@ -280,7 +280,7 @@ def test_operation_retries_preserve_ledger_bound_payload_across_upgrade_and_kill
 
     monkeypatch.setattr(providers, "account_token_for_slug", lambda *a, **k: "ghtok")
     monkeypatch.setattr(
-        github_feedback.github_observation,
+        github_observation,
         "observe_branch",
         lambda *_a, **_k: {"head_sha": head_sha},
     )
@@ -430,7 +430,7 @@ def test_operation_retries_preserve_ledger_bound_payload_across_upgrade_and_kill
         method: str, url: str, _tok: str, *, payload: dict[str, object] | None = None
     ) -> tuple[int, str]:
         if method == "GET" and url.endswith("/user"):
-            return 200, json.dumps({"login": "cjohnson"})
+            return 200, json.dumps({"login": "dev-user"})
         if method == "GET" and url.endswith("/repos/example/target-repo/pulls/9"):
             return 200, json.dumps(
                 {
@@ -448,7 +448,7 @@ def test_operation_retries_preserve_ledger_bound_payload_across_upgrade_and_kill
                 {
                     "id": 701,
                     "html_url": "https://git.internal.invalid/r/701",
-                    "user": {"login": "cjohnson"},
+                    "user": {"login": "dev-user"},
                     "commit_id": head_sha,
                     "state": "COMMENT",
                     "submitted_at": "2026-12-13T00:00:00Z",
@@ -461,7 +461,7 @@ def test_operation_retries_preserve_ledger_bound_payload_across_upgrade_and_kill
                 {
                     "id": 701,
                     "html_url": "https://git.internal.invalid/r/701",
-                    "user": {"login": "cjohnson"},
+                    "user": {"login": "dev-user"},
                     "commit_id": head_sha,
                     "state": "COMMENT",
                     "body": gt_reviews[701],
