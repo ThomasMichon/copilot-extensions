@@ -146,6 +146,48 @@ def _parse_entry_meta(raw: object) -> dict[str, str] | None:
     return None
 
 
+def _strip_yaml_comment(raw_line: str) -> str:
+    quote: str | None = None
+    for idx, ch in enumerate(raw_line):
+        if quote is not None:
+            if ch == quote:
+                quote = None
+        elif ch in {'"', "'"}:
+            quote = ch
+        elif ch == "#" and (idx == 0 or raw_line[idx - 1].isspace()):
+            return raw_line[:idx].rstrip()
+    return raw_line.rstrip()
+
+
+def _split_flow_items(inner: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    quote: str | None = None
+    for ch in inner:
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in {'"', "'"}:
+            quote = ch
+            buf.append(ch)
+        elif ch in {"{", "["}:
+            depth += 1
+            buf.append(ch)
+        elif ch in {"}", "]"}:
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            items.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        items.append("".join(buf))
+    return items
+
+
 def _parse_yaml_scalar(raw_val: str) -> object:
     val = raw_val.strip()
     if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
@@ -162,6 +204,11 @@ def _parse_yaml_scalar(raw_val: str) -> object:
     return val
 
 
+def _parse_yaml_value(raw_val: str) -> object:
+    flow = _parse_inline_flow(raw_val)
+    return flow if flow is not None else _parse_yaml_scalar(raw_val)
+
+
 def _parse_inline_flow(raw_val: str) -> object | None:
     val = raw_val.strip()
     if val.startswith("{") and val.endswith("}"):
@@ -169,74 +216,59 @@ def _parse_inline_flow(raw_val: str) -> object | None:
         out: dict[str, object] = {}
         if not inner:
             return out
-        for pair in inner.split(","):
+        for pair in _split_flow_items(inner):
             if ":" not in pair:
                 continue
             ik, iv = pair.split(":", 1)
-            out[ik.strip().strip("\"'")] = _parse_yaml_scalar(iv)
+            out[ik.strip().strip("\"'")] = _parse_yaml_value(iv)
         return out
     if val.startswith("[") and val.endswith("]"):
         inner = val[1:-1].strip()
         if not inner:
             return []
-        return [_parse_yaml_scalar(item) for item in inner.split(",") if item.strip()]
+        return [_parse_yaml_value(item) for item in _split_flow_items(inner) if item.strip()]
     return None
 
 
 def _parse_minimal_yaml(text: str) -> dict[str, object]:
-    """Dependency-free parser for simple `killswitches.yaml` files when PyYAML is absent."""
-    result: dict[str, object] = {}
-    section: str | None = None
-    sub_prefix: str | None = None
+    """Dependency-free indentation-stack YAML subset parser when PyYAML is absent."""
+    root: dict[str, object] = {}
+    stack: list[
+        tuple[int, dict[str, object] | list[object], tuple[dict[str, object], str] | None]
+    ] = [(-1, root, None)]
     for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].rstrip()
+        line = _strip_yaml_comment(raw_line)
         if not line.strip():
             continue
         indent = len(line) - len(line.lstrip(" "))
         stripped = line.strip()
-        if indent == 0 and ":" in stripped:
-            key, val = [p.strip() for p in stripped.split(":", 1)]
-            sub_prefix = None
-            if not val:
-                section = key
-                result.setdefault(key, [] if key == "tripped_guids" else {})
-            else:
-                section = None
-                flow = _parse_inline_flow(val)
-                result[key] = flow if flow is not None else _parse_yaml_scalar(val)
-        elif section == "tripped_guids":
-            if stripped.startswith("- "):
-                item = _parse_yaml_scalar(stripped[2:])
-                lst = result.setdefault("tripped_guids", [])
-                if isinstance(lst, list):
-                    lst.append(item)
-            elif ":" in stripped:
-                gk, gv = [p.strip() for p in stripped.split(":", 1)]
-                current_guids = result.get("tripped_guids")
-                if not isinstance(current_guids, dict):
-                    current_guids = {}
-                    result["tripped_guids"] = current_guids
-                current_guids[gk.strip("\"'")] = _parse_yaml_scalar(gv) if gv else True
-        elif section == "subsystems" and ":" in stripped:
-            k, v = [p.strip() for p in stripped.split(":", 1)]
-            clean_k = k.strip("\"'")
-            subs = result.setdefault("subsystems", {})
-            if not isinstance(subs, dict):
-                continue
-            if not v:
-                sub_prefix = clean_k
-            elif indent >= 4 and sub_prefix and clean_k in _ENTRY_META_FIELDS:
-                existing = subs.get(sub_prefix)
-                meta_dict = dict(existing) if isinstance(existing, dict) else {}
-                meta_dict[clean_k] = _parse_yaml_scalar(v)
-                subs[sub_prefix] = meta_dict
-            else:
-                full_key = f"{sub_prefix}.{clean_k}" if indent >= 4 and sub_prefix else clean_k
-                if indent <= 2:
-                    sub_prefix = None
-                flow = _parse_inline_flow(v)
-                subs[full_key] = flow if flow is not None else _parse_yaml_scalar(v)
-    return result
+        while len(stack) > 1 and stack[-1][0] >= indent:
+            stack.pop()
+        _, container, parent_ref = stack[-1]
+        if stripped.startswith("- ") or stripped == "-":
+            item_raw = stripped[2:].strip() if stripped.startswith("- ") else ""
+            if isinstance(container, dict):
+                if container or parent_ref is None:
+                    raise ValueError("unexpected YAML sequence item inside non-empty mapping")
+                p_dict, p_key = parent_ref
+                seq: list[object] = []
+                p_dict[p_key] = seq
+                stack[-1] = (stack[-1][0], seq, parent_ref)
+                container = seq
+            container.append(_parse_yaml_value(item_raw) if item_raw else None)
+            continue
+        if ":" not in stripped or not isinstance(container, dict):
+            raise ValueError(f"unsupported YAML line: {stripped}")
+        raw_k, raw_v = stripped.split(":", 1)
+        clean_k = raw_k.strip().strip("\"'")
+        val_str = raw_v.strip()
+        if not val_str:
+            child: dict[str, object] = {}
+            container[clean_k] = child
+            stack.append((indent, child, (container, clean_k)))
+        else:
+            container[clean_k] = _parse_yaml_value(val_str)
+    return root
 
 
 def _decode_table_text(text: str) -> object:
@@ -254,6 +286,21 @@ def _decode_table_text(text: str) -> object:
         return _parse_minimal_yaml(text)
     except Exception as exc:
         raise ValueError(f"invalid YAML: {exc}") from exc
+
+
+def _flatten_subsystem_entries(
+    mapping: Mapping[object, object], prefix: str = ""
+) -> list[tuple[str, object]]:
+    flattened: list[tuple[str, object]] = []
+    for raw_k, raw_v in mapping.items():
+        if not isinstance(raw_k, str) or not raw_k.strip():
+            continue
+        full_k = f"{prefix}.{raw_k.strip()}" if prefix else raw_k.strip()
+        if isinstance(raw_v, dict) and raw_v and not (set(raw_v.keys()) & _ENTRY_META_FIELDS):
+            flattened.extend(_flatten_subsystem_entries(raw_v, full_k))
+        else:
+            flattened.append((full_k, raw_v))
+    return flattened
 
 
 def _parse_raw_table(data: object) -> KillswitchSnapshot:
@@ -290,19 +337,19 @@ def _parse_raw_table(data: object) -> KillswitchSnapshot:
             if isinstance(item, str) and KEY_RE.match(item.strip()):
                 subsystems[item.strip().lower()] = {}
     elif isinstance(raw_subs, dict):
-        for k, v in raw_subs.items():
-            if not isinstance(k, str) or not KEY_RE.match(k.strip()):
+        for k, v in _flatten_subsystem_entries(raw_subs):
+            if not KEY_RE.match(k):
                 continue
             # For subsystems, bare boolean `false` / `"off"` means disabled (tripped),
             # while `{"tripped": true}` also means tripped.
             if v is False:
-                subsystems[k.strip().lower()] = {}
+                subsystems[k.lower()] = {}
             elif v is True:
                 continue
             else:
                 meta = _parse_entry_meta(v)
                 if meta is not None:
-                    subsystems[k.strip().lower()] = meta
+                    subsystems[k.lower()] = meta
     elif raw_subs is not None:
         raise ValueError("subsystems must be an object or array")
 
@@ -343,15 +390,17 @@ def read_table(
         snap = _parse_raw_table(parsed)
     except (OSError, UnicodeError, ValueError) as exc:
         err = str(exc)
+        err_snap = KillswitchSnapshot({}, {}, error=err)
         warn_key = (key, st.st_mtime_ns)
         with _CACHE_LOCK:
+            _CACHE[key] = (st.st_mtime_ns, st.st_size, err_snap)
             if warn_key not in _WARNED_BAD_FILES:
                 _WARNED_BAD_FILES.add(warn_key)
                 print(
                     f"[killswitch] ignoring invalid state at {resolved}: {err}",
                     file=sys.stderr,
                 )
-        return KillswitchSnapshot({}, {}, error=err)
+        return err_snap
 
     with _CACHE_LOCK:
         _CACHE[key] = (st.st_mtime_ns, st.st_size, snap)
@@ -374,9 +423,8 @@ def _matches_subsystem_hierarchy(
 
 def _legacy_search_dirs(table_file: Path) -> tuple[Path, ...]:
     base = table_file.parent
-    if base.name == "killSwitches":
-        return (base, base.parent)
-    return (base, base / "killSwitches")
+    durable_root = base.parent if base.name == "killSwitches" else base
+    return (durable_root / "killSwitches", durable_root)
 
 
 def _active_legacy_switches(table_file: Path) -> list[dict[str, object]]:
@@ -389,25 +437,26 @@ def _active_legacy_switches(table_file: Path) -> list[dict[str, object]]:
                 if not candidate.is_file():
                     continue
                 raw = candidate.read_bytes()
-                if len(raw) > 16 * 1024:
-                    continue
-                obj = json.loads(raw.decode("utf-8-sig"))
-                if isinstance(obj, dict) and obj.get("active") is True:
-                    reason = obj.get("reason", "")
-                    found.append(
-                        {
-                            "file": str(candidate),
-                            "subsystems": list(affected),
-                            "reason": reason if isinstance(reason, str) else "",
-                            "reset_hint": (
-                                f'Set "active": false in or remove {candidate} '
-                                "('killswitch reset' only edits the main table)"
-                            ),
-                        }
-                    )
-                    break
+                if len(raw) <= 16 * 1024:
+                    obj = json.loads(raw.decode("utf-8-sig"))
+                    if isinstance(obj, dict) and obj.get("active") is True:
+                        reason = obj.get("reason", "")
+                        found.append(
+                            {
+                                "file": str(candidate),
+                                "subsystems": list(affected),
+                                "reason": reason if isinstance(reason, str) else "",
+                                "reset_hint": (
+                                    f'Set "active": false in or remove {candidate} '
+                                    "('killswitch reset' only edits the main table)"
+                                ),
+                            }
+                        )
+                # Primary file under killSwitches/ is authoritative whenever it exists,
+                # even when inactive (`"active": false`), so do not fall through to root.
+                break
             except (OSError, UnicodeError, ValueError):
-                continue
+                break
     return found
 
 
@@ -448,14 +497,23 @@ def tripped(
     return False
 
 
+def _shared_lock_file(path: Path) -> Path:
+    if path.name == "killswitch-table.json" and path.parent.name == "killSwitches":
+        return path.parent.parent / "killswitches.yaml.lock"
+    if path.name == "killswitches.yaml":
+        return path.parent / "killswitches.yaml.lock"
+    return path.with_name(path.name + ".lock")
+
+
 @contextmanager
 def _table_lock(path: Path, *, timeout: float = 5.0) -> Iterator[None]:
     deadline = time.monotonic() + timeout
     if not _MUTATION_THREAD_LOCK.acquire(timeout=timeout):
         raise TimeoutError("killswitch table lock unavailable")
     try:
+        lock_file = _shared_lock_file(path)
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
         path.parent.mkdir(parents=True, exist_ok=True)
-        lock_file = path.with_name(path.name + ".lock")
         if path.is_symlink() or lock_file.is_symlink():
             raise OSError("killswitch table or lock file must not be a symlink")
         with lock_file.open("a+b") as stream:
@@ -538,7 +596,7 @@ def trip(
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
     norm = normalize_key(key)
-    resolved = table_path(environ=environ) if path is None else path
+    initial = table_path(environ=environ) if path is None else path
     actor = set_by or f"{getpass.getuser()}@{socket.gethostname()}"
     now_iso = datetime.now(timezone.utc).isoformat()
     meta: dict[str, str] = {"set_by": actor, "set_at": now_iso}
@@ -553,12 +611,21 @@ def trip(
             "action": "trip",
             "key": norm,
             "kind": kind,
-            "path": str(resolved),
+            "path": str(initial),
             "entry": meta,
         }
 
-    with _table_lock(resolved):
+    with _table_lock(initial):
+        resolved = table_path(environ=environ) if path is None else initial
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        if resolved.is_symlink():
+            raise OSError("killswitch table must not be a symlink")
         current = read_table(resolved, environ=environ)
+        if current.error is not None:
+            raise ValueError(
+                f"refusing to overwrite unreadable or unsupported killswitch table at {resolved}: "
+                f"{current.error} (use 'reset --all' to replace it)"
+            )
         guids = dict(current.tripped_guids)
         subs = dict(current.subsystems)
         if kind == "guid":
@@ -591,7 +658,7 @@ def reset(
     if not clear_all and key is None:
         raise ValueError("specify a key to reset or pass --all")
     norm = normalize_key(key) if key is not None else None
-    resolved = table_path(environ=environ) if path is None else path
+    initial = table_path(environ=environ) if path is None else path
 
     if dry_run:
         return {
@@ -599,11 +666,15 @@ def reset(
             "dry_run": True,
             "action": "reset",
             "target": "all" if clear_all else norm,
-            "path": str(resolved),
+            "path": str(initial),
         }
 
     removed = False
-    with _table_lock(resolved):
+    with _table_lock(initial):
+        resolved = table_path(environ=environ) if path is None else initial
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        if resolved.is_symlink():
+            raise OSError("killswitch table must not be a symlink")
         had_fallback = any(fb.exists() for fb in _fallback_json_candidates(resolved))
         if clear_all:
             removed = resolved.exists() or had_fallback
@@ -611,6 +682,11 @@ def reset(
         else:
             assert norm is not None
             current = read_table(resolved, environ=environ)
+            if current.error is not None:
+                raise ValueError(
+                    f"refusing keyed reset on unreadable or unsupported killswitch table at "
+                    f"{resolved}: {current.error} (use 'reset --all' to clear it)"
+                )
             guids = dict(current.tripped_guids)
             subs = dict(current.subsystems)
             if norm in guids:

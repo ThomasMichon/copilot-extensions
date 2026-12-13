@@ -260,3 +260,78 @@ def test_force_tty_escape_hatch_works_for_project_and_bare_picker(
     assert front_door_launches == []
     assert wm_main.main(["--force-tty"]) == 0
     assert front_door_launches == [True]
+
+
+def test_round2_yaml_contract_guid_meta_error_guards_cache_lock_and_legacy_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import agent_killswitch as ks
+
+    # 1 & 2: Block-YAML contract + per-GUID flow/block `tripped: false` without PyYAML.
+    monkeypatch.setitem(sys.modules, "yaml", None)
+    guid_active = "11111111-2222-4333-8444-555555555555"
+    guid_inactive_block = "22222222-3333-4444-8555-666666666666"
+    guid_inactive_flow = killswitch_cli.AGENT_TTY_GUARD_GUID
+    yaml_file = tmp_path / "killswitches.yaml"
+    yaml_file.write_text(
+        "contract:\n"
+        "  id: copilot-extensions.killswitch-table\n"
+        "  version: 1\n"
+        "subsystems:\n"
+        "  dispatch:\n"
+        "    roles: false\n"
+        "tripped_guids:\n"
+        f"  {guid_active}:\n"
+        "    tripped: true\n"
+        "    reason: 'incident #42'\n"
+        f"  {guid_inactive_block}:\n"
+        "    tripped: false\n"
+        f"  {guid_inactive_flow}: {{tripped: false}}\n",
+        encoding="utf-8",
+    )
+    env = {"COPILOT_EXTENSIONS_DURABLE_HOME": str(tmp_path)}
+    assert ks.tripped("dispatch.roles.reviewer", environ=env) is True
+    assert ks.tripped(guid_active, environ=env) is True
+    assert ks.tripped(guid_inactive_block, environ=env) is False
+    assert ks.tripped(guid_inactive_flow, environ=env) is False
+
+    # 3: Shared lock path between killswitches.yaml and killSwitches/killswitch-table.json.
+    fb = tmp_path / "killSwitches" / "killswitch-table.json"
+    assert ks._shared_lock_file(yaml_file) == ks._shared_lock_file(fb)
+
+    # 4 & 5: Corrupt table caches error snapshot without re-reading, refuses trip() & keyed reset(),
+    # and recovers cleanly only on explicit `reset --all`.
+    yaml_file.write_text("{corrupt-json", encoding="utf-8")
+    from typing import Any
+
+    open_calls = 0
+    orig_open = Path.open
+
+    def counting_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        nonlocal open_calls
+        if self == yaml_file:
+            open_calls += 1
+        return orig_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counting_open)
+    assert ks.tripped(guid_active, environ=env) is False
+    assert ks.tripped(guid_active, environ=env) is False
+    assert open_calls == 1
+
+    with pytest.raises(ValueError, match="refusing to overwrite"):
+        ks.trip("hooks.pre_tool", environ=env)
+    with pytest.raises(ValueError, match="refusing keyed reset"):
+        ks.reset("hooks.pre_tool", environ=env)
+    ks.reset(clear_all=True, environ=env)
+    assert not yaml_file.exists()
+
+    # 6: Primary `killSwitches/bootstrap-killswitch.json` (`active: false`) overrides root fallback (`active: true`).
+    primary_boot = tmp_path / "killSwitches" / "bootstrap-killswitch.json"
+    primary_boot.parent.mkdir(parents=True, exist_ok=True)
+    primary_boot.write_text(json.dumps({"active": False}), encoding="utf-8")
+    root_boot = tmp_path / "bootstrap-killswitch.json"
+    root_boot.write_text(json.dumps({"active": True}), encoding="utf-8")
+    assert ks.tripped("updates.auto", environ=env) is False
+    eff = ks.status(environ=env)["effective_subsystems"]
+    assert isinstance(eff, dict) and "updates.auto" not in eff

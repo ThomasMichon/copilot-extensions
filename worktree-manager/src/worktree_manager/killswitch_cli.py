@@ -45,7 +45,7 @@ def refuse_agent_picker_launch(project: str) -> int:
     print(
         f"[worktree-manager] Refusing interactive Picker for '{project}' inside an "
         "active Copilot agent session (COPILOT_AGENT_SESSION_ID is set).\n"
-        f"  Use non-interactive CLI subcommands instead (e.g. 'worktree-manager worktrees {project} --json' "
+        f"  Use non-interactive CLI subcommands instead (e.g. 'worktree-manager worktrees {project}' "
         f"or '{project} list --json'), or pass --force-tty if an interactive TUI was explicitly requested.",
         file=sys.stderr,
     )
