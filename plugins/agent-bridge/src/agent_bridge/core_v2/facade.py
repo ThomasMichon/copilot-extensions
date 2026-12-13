@@ -931,6 +931,7 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
         *,
         force: bool = False,
         dedup_key: str | None = None,
+        extra_busy_check: Callable[[], bool] | None = None,
     ) -> Any:
         record = self._resolve_v2_record(session_id)
         if record is None:
@@ -942,6 +943,9 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
             async with self._turn_lock_for(sid):
                 self._reconcile_pending_receipt_turns(sid)
                 fresh = self._require_record(sid)
+                if extra_busy_check is not None and extra_busy_check():
+                    from agent_bridge.session_manager import SessionBusyError
+                    raise SessionBusyError(sid, [])
                 actor = await self._ensure_actor_for_record(fresh)
                 if actor.driver is None and (
                     fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
@@ -974,6 +978,8 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
                         or bool(self._registry.list_pending_receipt_turns(sid))
                         or bool(self._active_background_tasks(actor))
                         or sid in self._adopted_hosts
+                        # The caller's own eligibility, re-checked after every await above.
+                        or (extra_busy_check is not None and extra_busy_check())
                     ),
                 )
                 return self._retire_ended_session(sid, snap)

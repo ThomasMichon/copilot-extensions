@@ -283,52 +283,56 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         if ttl <= 0.0 or facade._closed or facade._is_draining():
             return reaped
         eff_now = time.time() if now is None else float(now)
-        for rec in facade._registry.list_all():
-            sid = rec.session_id
-            sub_state = facade._peek_subscriber_state(sid)
-            eff_updated_at = max(rec.updated_at, sub_state.last_activity_at if sub_state else 0.0)
-            if (
+
+        def _can_reap_v2(sid: str, *, zero_turn: bool, rec: Any = None) -> bool:
+            """Whether ``sid`` is still an idle, unwatched local session past the TTL."""
+            rec = rec if rec is not None else facade._registry.get(sid)
+            if rec is None or facade._closed or facade._is_draining():
+                return False
+            sub = facade._peek_subscriber_state(sid)
+            updated = max(rec.updated_at, sub.last_activity_at if sub else 0.0)
+            actor = facade._engine.get_actor(sid)
+            return not (
                 rec.state is not SessionState.IDLE
                 or not rec.venue_id.startswith("local")
-                or rec.turn_count <= 0
-                or not rec.acp_session_id
-                or eff_now - eff_updated_at < ttl
-                or (sub_state is not None and sub_state.subscriber_count > 0)
-            ):
-                continue
-            if (
-                facade._has_active_turn_task(sid)
+                or (rec.turn_count <= 0 or not rec.acp_session_id) != zero_turn
+                or eff_now - updated < ttl
+                or (sub is not None and sub.subscriber_count > 0)
+                or facade._has_active_turn_task(sid)
                 or facade._registry.count_pending_prompts(sid) > 0
                 or facade._oldest_legacy_managed_created_at(sid) is not None
                 or facade._registry.peek_next_admitted_turn(sid) is not None
                 or bool(facade._registry.list_pending_receipt_turns(sid))
                 or sid in facade._adopted_hosts
-            ):
+                or (actor is not None and bool(facade._active_background_tasks(actor)))
+            )
+
+        for rec in facade._registry.list_all():
+            sid = rec.session_id
+            zero_turn = rec.turn_count <= 0 or not rec.acp_session_id
+            if not _can_reap_v2(sid, zero_turn=zero_turn, rec=rec):
                 continue
-            actor = facade._engine.get_actor(sid)
-            if actor is not None and facade._active_background_tasks(actor):
+            if zero_turn:
+                # Nothing a fresh child could load_session: end the orphan rather
+                # than strand an unresumable stopped row. A held turn lock is
+                # skipped; end_session_if_idle re-checks eligibility after each await.
+                if facade._turn_lock_for(sid).locked():
+                    continue
+                try:
+                    await facade.end_session_if_idle(
+                        sid,
+                        extra_busy_check=lambda _sid=sid: not _can_reap_v2(_sid, zero_turn=True),
+                    )
+                except (SessionBusyError, ValueError):
+                    continue
+                except Exception:
+                    log.warning("Idle end of 0-turn v2 session %s failed", sid, exc_info=True)
+                    continue
+                reaped += 1
                 continue
             try:
                 async with facade._turn_lock_for(sid):
-                    fresh = facade._registry.get(sid)
-                    cur_sub = facade._peek_subscriber_state(sid)
-                    cur_updated = (
-                        max(fresh.updated_at, cur_sub.last_activity_at if cur_sub else 0.0)
-                        if fresh is not None
-                        else 0.0
-                    )
-                    if (
-                        fresh is None
-                        or fresh.state is not SessionState.IDLE
-                        or eff_now - cur_updated < ttl
-                        or (cur_sub is not None and cur_sub.subscriber_count > 0)
-                        or facade._has_active_turn_task(sid)
-                        or facade._registry.count_pending_prompts(sid) > 0
-                        or facade._oldest_legacy_managed_created_at(sid) is not None
-                        or facade._registry.peek_next_admitted_turn(sid) is not None
-                        or bool(facade._registry.list_pending_receipt_turns(sid))
-                        or sid in facade._adopted_hosts
-                    ):
+                    if not _can_reap_v2(sid, zero_turn=False):
                         continue
                     await facade.stop_session(sid, reap_host=True, _automatic_reap=True)
             except SessionBusyError:

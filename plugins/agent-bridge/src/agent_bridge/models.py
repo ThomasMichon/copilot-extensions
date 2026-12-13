@@ -877,7 +877,11 @@ class ServiceConfig(ExecutionSpaceConfigFields):
         "stays alive so a reattach resumes it. The STOPPED session remains "
         "resumable from disk + worktree (fresh child + load_session replay), so "
         "freeing the idle child loses nothing; it only reclaims memory much "
-        "sooner than the daemon-side idle_reap_ttl_seconds backstop. 0 disables "
+        "sooner than the daemon-side idle_reap_ttl_seconds backstop. This applies "
+        "to a Session Host on the legacy lifetime policy; a local Host on the "
+        "``acp`` policy never self-reaps -- the bridge owns its lifetime (a stop "
+        "with reap_host, and the idle_reap_ttl_seconds backstop for a dormant "
+        "STOPPED session). 0 disables "
         "the unexpected-grace timer (the graceful fast path still acts).",
     )
     session_host_active_reap_seconds: int = Field(

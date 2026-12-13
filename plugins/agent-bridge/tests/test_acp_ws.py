@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -24,6 +25,7 @@ from agent_bridge.agent_registry import AgentResolver
 from agent_bridge.app import create_app
 from agent_bridge.events import EventLog
 from agent_bridge.models import ServiceConfig, SessionStatus
+from agent_bridge.routes.acp_ws import _daemon_stopping
 from agent_bridge.session_manager import Session, SessionManager
 from agent_bridge.transport import SpawnTarget
 
@@ -86,6 +88,28 @@ class TestStatusUi:
 
 
 class TestAcpWebSocket:
+    @pytest.mark.parametrize(("state", "draining", "expected"), [
+        ({}, False, False),
+        ({"shutting_down": True}, False, True),
+        ({"uvicorn_server": SimpleNamespace(should_exit=True)}, False, True),
+        ({}, True, True),
+    ])
+    def test_daemon_stopping(self, state, draining, expected):
+        app = SimpleNamespace(state=SimpleNamespace(**state))
+        assert _daemon_stopping(app, SimpleNamespace(is_draining=draining)) is expected
+
+    def test_close_during_daemon_stop_preserves_hosts(self, app, monkeypatch):
+        cleanup = AsyncMock()
+        monkeypatch.setattr(BridgeAgent, "cleanup", cleanup)
+        with TestClient(app) as c:
+            app.state.resolver = None
+            with c.websocket_connect(
+                "/acp/test-agent",
+                subprotocols=["acp.v1", "bearer.test-token"],
+            ):
+                app.state.shutting_down = True
+        cleanup.assert_awaited_once_with(preserve_hosts=True)
+
     def test_agent_target_closes_retry_later_while_initializing(self, app):
         with TestClient(app) as c:
             app.state.ready = False

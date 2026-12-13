@@ -64,6 +64,7 @@ CALL_SITES: dict[tuple[str, str, str, str], tuple[str, int]] = {
     ("session_lifecycle", "end_session_if_idle", "end_session", "session_id"): (SAME, 1),
     ("session_monitoring", "reconcile_wedged_running", "interrupt_turn", "sid"): (EXTERNAL, 1),
     ("session_monitoring", "reconcile_wedged_running", "resync_session", "sid"): (EXTERNAL, 1),
+    ("session_monitoring", "sweep_idle_sessions", "end_session_if_idle", "sid"): (EXTERNAL, 1),
     ("session_monitoring", "sweep_idle_sessions", "stop_session", "sid"): (EXTERNAL, 1),
     ("session_parity", "recreate_container_for_parity", "end_session", "old_session_id"): (
         OTHER, 1,

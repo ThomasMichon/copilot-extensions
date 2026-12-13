@@ -670,9 +670,31 @@ class BridgeAgent(Agent):
                 # Task done but no turn_complete -- something went wrong
                 return "end_turn"
 
-    async def cleanup(self) -> None:
-        """Stop all owned sessions on disconnect.
+    def _should_reap_host_on_cleanup(self, session_id: str, session: Any) -> bool:
+        """Whether a cleanup stop should also free the session's local Session Host.
 
+        Nothing reattaches a disconnected caller's stopped session, so a local
+        Host left behind would hold its process tree forever; the session stays
+        resumable from its persisted conversation. A remote Host keeps the plain
+        stop, and so does a protected 0-turn session that resumes by reattaching.
+        """
+        if getattr(session, "turn_count", 0) <= 0:
+            is_protected = getattr(self._sm, "_is_protected_zero_turn", None)
+            if callable(is_protected) and is_protected(session) is True:
+                return False
+        venue_id = getattr(session, "venue_id", None)
+        if isinstance(venue_id, str):
+            return venue_id.startswith("local")
+        host_index = getattr(self._sm, "_host_index", None)
+        rec = host_index.get(session_id) if host_index is not None else None
+        return rec is not None and getattr(rec, "boundary", "local") == "local"
+
+    async def cleanup(self, *, preserve_hosts: bool = False) -> None:
+        """Stop all owned sessions on disconnect, reaping their local Session Hosts.
+
+        A daemon stop or drain (``preserve_hosts`` or a draining manager) instead
+        detaches like the shutdown path: Hosts and turns survive for the
+        successor frontend to reattach.
         A session still hosting active background sub-agents is deliberately
         left running (SessionBusyError): the owning caller disconnecting must
         not kill a PR daemon or another agent session that work is waiting on.
@@ -680,13 +702,23 @@ class BridgeAgent(Agent):
         """
         from .session_manager import SessionBusyError
 
+        preserve = preserve_hosts or bool(getattr(self._sm, "is_draining", False))
+        cancel_turn = bool(getattr(self._sm, "cancel_turns_on_redeploy", False))
         for sid in list(self._owned_sessions):
             session = self._sm.get_session(sid)
             if session and session.status in (
                 SessionStatus.RUNNING, SessionStatus.IDLE, SessionStatus.STARTING,
             ):
                 try:
-                    await self._sm.stop_session(sid)
+                    if preserve:
+                        await self._sm.stop_session(
+                            sid, cancel_turn=cancel_turn, allow_background_recovery=True,
+                            reap_host=False,
+                        )
+                    else:
+                        await self._sm.stop_session(
+                            sid, reap_host=self._should_reap_host_on_cleanup(sid, session),
+                        )
                     log.info("Stopped owned session %s on cleanup", sid)
                 except SessionBusyError:
                     log.info(
