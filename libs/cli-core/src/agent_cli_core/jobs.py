@@ -249,6 +249,7 @@ class JobRecord:
     started_at: str
     ended_at: str | None
     idempotency_key: str | None = None
+    owner_pid: int | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -301,6 +302,7 @@ class JobLedger:
                     cwd TEXT NOT NULL,
                     parent_claim_ref TEXT NOT NULL,
                     idempotency_key TEXT,
+                    owner_pid INTEGER,
                     status TEXT NOT NULL,
                     pid INTEGER,
                     returncode INTEGER,
@@ -314,6 +316,8 @@ class JobLedger:
             cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
             if "idempotency_key" not in cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN idempotency_key TEXT")
+            if "owner_pid" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN owner_pid INTEGER")
             conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency_key "
                 "ON jobs(idempotency_key) WHERE idempotency_key IS NOT NULL"
@@ -449,17 +453,29 @@ class JobLedger:
                 if "idempotency_key" in row.keys() and row["idempotency_key"] is not None
                 else None
             ),
+            owner_pid=(
+                int(row["owner_pid"])
+                if "owner_pid" in row.keys() and row["owner_pid"] is not None
+                else None
+            ),
         )
 
     def _update_pid(self, job_id: str, pid: int) -> None:
         with self._connect() as conn:
             conn.execute("UPDATE jobs SET pid = ? WHERE job_id = ?", (pid, job_id))
 
+    def _finalize_job_row(self, job_id: str, status: str, rc: int | None) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET status = ?, returncode = ?, ended_at = ? WHERE job_id = ?",
+                (status, rc, _utc_now_iso(), job_id),
+            )
+
     def _await_existing_job(
         self, existing_job: JobRecord, *, timeout: float | None
     ) -> tuple[JobRecord, list[JobArtifact]]:
         deadline = (time.monotonic() + timeout) if timeout is not None else None
-        spin_without_pid = 0
+        dead_owner_polls = 0
         current = existing_job
         while current.status == "running" and current.ended_at is None:
             if deadline is not None and time.monotonic() >= deadline:
@@ -471,11 +487,23 @@ class JobLedger:
             current = refreshed
             if current.status != "running" or current.ended_at is not None:
                 break
-            if current.pid is None:
-                spin_without_pid += 1
-                if spin_without_pid > 100:
-                    break
-            elif not _pid_is_alive(current.pid):
+            owner_alive = (
+                _pid_is_alive(current.owner_pid)
+                if current.owner_pid is not None
+                else False
+            )
+            child_alive = current.pid is not None and _pid_is_alive(current.pid)
+            if owner_alive or child_alive:
+                dead_owner_polls = 0
+                continue
+            dead_owner_polls += 1
+            if dead_owner_polls >= 6:
+                with self._connect() as conn:
+                    conn.execute(
+                        "UPDATE jobs SET status = 'failed', ended_at = ? "
+                        "WHERE job_id = ? AND status = 'running'",
+                        (_utc_now_iso(), current.job_id),
+                    )
                 after = self.get_job(current.job_id)
                 if after is not None:
                     current = after
@@ -516,8 +544,9 @@ class JobLedger:
                 """
                 INSERT OR IGNORE INTO jobs (
                     job_id, name, command_json, cwd, parent_claim_ref, idempotency_key,
-                    status, pid, returncode, stdout_path, stderr_path, started_at, ended_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, NULL)
+                    owner_pid, status, pid, returncode, stdout_path, stderr_path,
+                    started_at, ended_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, NULL)
                 """,
                 (
                     job_id,
@@ -526,6 +555,7 @@ class JobLedger:
                     work_dir,
                     eff_parent_ref,
                     clean_key,
+                    os.getpid(),
                     str(stdout_file),
                     str(stderr_file),
                     started,
@@ -614,12 +644,7 @@ class JobLedger:
         finally:
             win_job.close()
 
-        ended = _utc_now_iso()
-        with self._connect() as conn:
-            conn.execute(
-                "UPDATE jobs SET status = ?, returncode = ?, ended_at = ? WHERE job_id = ?",
-                (status, rc, ended, job_id),
-            )
+        self._finalize_job_row(job_id, status, rc)
         final_job = self.get_job(job_id)
         assert final_job is not None
         return final_job, self.list_artifacts(job_id=job_id)

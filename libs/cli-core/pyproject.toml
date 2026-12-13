@@ -19,7 +19,7 @@ dependencies = []
 where = ["src"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "setuptools>=83.0.0", "wheel>=0.43"]
 
 [tool.ruff]
 target-version = "py310"

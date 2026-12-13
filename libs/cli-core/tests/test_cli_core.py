@@ -318,6 +318,8 @@ def test_wheel_payload_passes_promotion_artifact_bundle_validation(tmp_path: Pat
             "build",
             "--wheel",
             "--no-build-isolation",
+            "--python",
+            sys.executable,
             "--out-dir",
             str(wheel_dir),
             str(lib_root),
@@ -359,7 +361,7 @@ def test_wheel_payload_passes_promotion_artifact_bundle_validation(tmp_path: Pat
 
 
 def test_idempotency_key_replay_concurrency_and_conflict(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
@@ -418,6 +420,63 @@ def test_idempotency_key_replay_concurrency_and_conflict(
             [sys.executable, "-c", "print('different')"],
             idempotency_key="deploy-step-1",
         )
+
+    # 4. Concurrent replay arriving AFTER child exit but BEFORE terminal row commit waits
+    #    for terminal publication (never returning transient 'running'), and abandoned owners
+    #    with dead owner_pid + child_pid settle as 'failed'!
+    import threading
+    import time
+
+    orig_finalize = ledger._finalize_job_row
+    child_exited_evt = threading.Event()
+
+    def slow_finalize(job_id: str, status: str, rc: int | None) -> None:
+        child_exited_evt.set()
+        time.sleep(0.18)
+        orig_finalize(job_id, status, rc)
+
+    monkeypatch.setattr(ledger, "_finalize_job_row", slow_finalize)
+    fast_ok = [sys.executable, "-c", "pass"]
+    follower_res: list[int] = []
+
+    def run_follower() -> None:
+        child_exited_evt.wait(timeout=3.0)
+        rc_cli = run_job_cli(
+            ["run", "--idempotency-key", "finalization-race", "--json", "--", *fast_ok],
+            db_path=db,
+        )
+        follower_res.append(rc_cli)
+
+    t = threading.Thread(target=run_follower)
+    t.start()
+    leader_rec, _ = ledger.run_command(fast_ok, idempotency_key="finalization-race")
+    t.join(timeout=5.0)
+    monkeypatch.setattr(ledger, "_finalize_job_row", orig_finalize)
+    capsys.readouterr()
+    assert leader_rec.status == "succeeded"
+    assert follower_res == [0]
+
+    # Abandoned owner row (dead owner_pid & dead pid) settles to 'failed' instead of hanging.
+    with ledger._connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO jobs (
+                job_id, name, command_json, cwd, parent_claim_ref, idempotency_key,
+                owner_pid, status, pid, returncode, stdout_path, stderr_path,
+                started_at, ended_at
+            ) VALUES (
+                ?, 'dead', ?, ?, '', 'abandoned-key', -99, 'running', -99, NULL,
+                '', '', '2026-01-01T00:00:00Z', NULL
+            )
+            """,
+            (
+                "job-abandoned-1",
+                json.dumps(fast_ok),
+                str(Path.cwd().resolve()),
+            ),
+        )
+    abandoned_rec, _ = ledger.run_command(fast_ok, idempotency_key="abandoned-key")
+    assert abandoned_rec.status == "failed"
 
 
 def test_windows_suspended_job_assignment_failure_prevents_execution(
