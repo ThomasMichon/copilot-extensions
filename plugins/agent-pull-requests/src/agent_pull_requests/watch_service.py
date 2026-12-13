@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
+import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -79,16 +80,24 @@ class WatchService:
         operation_seconds: int = 60, filter_definitions: Definitions | None = None,
         filter_sponsors: Iterable[Document] = (),
         native_read_concurrency: int | None = None,
+        min_wake_interval: float = 5.0,
     ) -> None:
         if not callable(authority) or not callable(checkpoint):
             raise ValueError("current service authority is required")
         self.store = store
         self.interval = positive_seconds(interval)
+        self._min_wake_interval = positive_seconds(min_wake_interval)
         self._authority, self._checkpoint = authority, checkpoint
         self._lease = SingleInstance(store.root, service="agent-pull-requests-watch")
         self._pid = os.getpid()
         self._stopping = threading.Event()
         self._stop = asyncio.Event()
+        self._wake = asyncio.Event()
+        self._wake_lock = threading.Lock()
+        self._wake_pending = False
+        self._webhook_pings_accepted = 0
+        self._webhook_pings_coalesced = 0
+        self._last_webhook_ping_at: int | None = None
         self._closing = asyncio.Lock()
         self._started = False
         self._closed = False
@@ -115,6 +124,7 @@ class WatchService:
             attention=attention,
             reports=reports,
             local=local, repositories=self.observer.repositories,
+            on_wake=self.notify_refresh,
         )
         if store.repository_filtered:
             cast("FilteredProjection", self.observer.repositories).sponsored_requests = frozenset(
@@ -151,9 +161,42 @@ class WatchService:
             # Loss is not evidence that an already-started durable write failed.
             raise RequestDisconnected() from None
 
+    def notify_refresh(self, target: str | None = None) -> Document:
+        """Schedule an early observation cycle from a verified webhook ping, coalescing bursts."""
+        if self._stopping.is_set() or self._closed or not self._started:
+            raise RequestDisconnected()
+        with self._wake_lock:
+            if self._wake_pending:
+                self._webhook_pings_coalesced += 1
+                return {"accepted": True, "coalesced": True, "target": target}
+            self._wake_pending = True
+            self._webhook_pings_accepted += 1
+            self._last_webhook_ping_at = int(self.store.clock())
+            loop = self._loop
+        if loop is not None:
+            try:
+                loop.call_soon_threadsafe(self._wake.set)
+            except RuntimeError:
+                raise RequestDisconnected() from None
+        return {"accepted": True, "coalesced": False, "target": target}
+
+    def webhook_status(self) -> Document:
+        """Report bounded, non-secret webhook-ping wake counters."""
+        with self._wake_lock:
+            return {
+                "accepted": self._webhook_pings_accepted,
+                "coalesced": self._webhook_pings_coalesced,
+                "last_ping_at": self._last_webhook_ping_at,
+                "wake_pending": self._wake_pending,
+            }
+
     async def _observe(self) -> None:
         while not self._stop.is_set():
             self._check()
+            cycle_started = time.monotonic()
+            with self._wake_lock:
+                self._wake_pending = False
+                self._wake.clear()
             self._disk = asyncio.create_task(
                 asyncio.to_thread(self._observe_cycle) if self.store.repository_filtered
                 else asyncio.to_thread(
@@ -177,10 +220,35 @@ class WatchService:
                 raise
             if self._last_cycle is not None and self._last_cycle["status"] != "observed":
                 raise RuntimeError("watch observation outcome uncertain")
+            poll_deadline = time.monotonic() + self.interval
+            stop_task = asyncio.create_task(self._stop.wait())
+            wake_task = asyncio.create_task(self._wake.wait())
             try:
-                await asyncio.wait_for(self._stop.wait(), self.interval)
-            except asyncio.TimeoutError:
-                pass
+                done, pending = await asyncio.wait(
+                    {stop_task, wake_task},
+                    timeout=self.interval,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+            finally:
+                if not stop_task.done():
+                    stop_task.cancel()
+                if not wake_task.done():
+                    wake_task.cancel()
+            if not self._stop.is_set() and wake_task in done:
+                now_mono = time.monotonic()
+                cooldown = min(
+                    self._min_wake_interval - (now_mono - cycle_started),
+                    poll_deadline - now_mono,
+                )
+                if cooldown > 0:
+                    try:
+                        await asyncio.wait_for(self._stop.wait(), cooldown)
+                    except asyncio.TimeoutError:
+                        pass
 
     def _observe_cycle(self) -> Document:
         authority: Authority = {"expires_at": self._authority(), "checkpoint": self._check}

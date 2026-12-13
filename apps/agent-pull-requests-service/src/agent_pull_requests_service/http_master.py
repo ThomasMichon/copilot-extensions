@@ -30,7 +30,14 @@ from urllib.parse import urlsplit
 from agent_procutil.daemon_instances import daemon_entrypoint
 
 from .local_client import PROTOCOL as REPOSITORY_PROTOCOL
-from .local_client import LocalClient
+from .local_client import LocalClient, LocalWebhookUnsupported
+from .webhook_verify import (
+    MAX_WEBHOOK_BYTES,
+    WEBHOOK_PROTOCOL,
+    classify_webhook_event,
+    extract_webhook_event,
+    verify_webhook_signature,
+)
 
 MAX_REQUEST_BYTES = 16_384
 MAX_RESPONSE_BYTES = 1_048_576
@@ -65,6 +72,12 @@ class LocalSocketReader:
     def capabilities(self) -> dict[str, Any]:
         self.client.deadline = self.deadline
         return self.client.capabilities()
+
+    def webhook_ping(
+        self, *, event: str | None = None, delivery_id: str | None = None,
+    ) -> dict[str, Any]:
+        self.client.deadline = self.deadline
+        return self.client.webhook_ping(event=event, delivery_id=delivery_id)
 
 
 def _validate_capability(value: object) -> str:
@@ -125,6 +138,7 @@ class HttpMasterConfig:
     auth_header: str = DEFAULT_AUTH_HEADER
     max_concurrency: int = 4
     read_deadline_seconds: float = DEFAULT_READ_DEADLINE_SECONDS
+    webhook_secret: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.namespace, str) or not 1 <= len(self.namespace) <= 128:
@@ -147,6 +161,8 @@ class HttpMasterConfig:
             )
         if self.capability is not None:
             _validate_capability(self.capability)
+        if self.webhook_secret is not None:
+            _validate_capability(self.webhook_secret)
         if not isinstance(self.auth_header, str) or not re.fullmatch(
             r"[A-Za-z0-9-]+", self.auth_header
         ):
@@ -454,12 +470,98 @@ class HttpMasterServer:
                     return
                 self._send_json(404, {"error": "not_found"})
 
+            def _handle_webhook(self, target: str) -> None:
+                if self.headers.get("Origin") is not None:
+                    self._send_json(403, {"error": "pr_master_not_authorized"})
+                    return
+                secret = owner.config.webhook_secret
+                if secret is None:
+                    self._send_json(404, {"error": "webhook_not_configured"})
+                    return
+                if target not in owner.config.targets:
+                    self._send_json(403, {"error": "repository_scope_refused"})
+                    return
+                try:
+                    raw_len = int(self.headers.get("Content-Length", "-1"))
+                except ValueError:
+                    self._send_json(400, {"error": "invalid_webhook_request"})
+                    return
+                if raw_len < 0:
+                    self._send_json(400, {"error": "invalid_webhook_request"})
+                    return
+                if raw_len > MAX_WEBHOOK_BYTES:
+                    self._send_json(413, {"error": "webhook_payload_too_large"})
+                    return
+                deadline = time.monotonic() + owner.config.read_deadline_seconds
+                body_deadline = min(deadline, time.monotonic() + 5.0)
+                if isinstance(self.rfile, _DeadlineReader):
+                    self.rfile.deadline = body_deadline
+                else:
+                    self.connection.settimeout(min(5.0, owner.config.read_deadline_seconds))
+                try:
+                    raw_body = self.rfile.read(raw_len)
+                except TimeoutError:
+                    self._send_json(408, {"error": "request_timeout"})
+                    return
+                if len(raw_body) != raw_len:
+                    self._send_json(400, {"error": "invalid_webhook_request"})
+                    return
+                hdr_map = {k: v for k, v in self.headers.items()}
+                if not verify_webhook_signature(raw_body, hdr_map, secret):
+                    self._send_json(401, {"error": "invalid_webhook_signature"})
+                    return
+                event_name, delivery_id = extract_webhook_event(hdr_map)
+                kind = classify_webhook_event(event_name)
+                if kind == "ping":
+                    self._send_json(
+                        200,
+                        {"protocol": WEBHOOK_PROTOCOL, "target": target, "pong": True},
+                    )
+                    return
+                if kind == "ignore":
+                    self._send_json(
+                        202,
+                        {
+                            "protocol": WEBHOOK_PROTOCOL,
+                            "target": target,
+                            "accepted": False,
+                            "ignored": True,
+                            "event": event_name,
+                        },
+                    )
+                    return
+                try:
+                    reader = owner._reader_factory(target)
+                    reader.deadline = deadline
+                    ping_fn = getattr(reader, "webhook_ping", None)
+                    if not callable(ping_fn):
+                        self._send_json(503, {"error": "webhook_ping_unavailable"})
+                        return
+                    result = ping_fn(event=event_name, delivery_id=delivery_id)
+                    self._send_json(
+                        202,
+                        {
+                            "protocol": WEBHOOK_PROTOCOL,
+                            "target": target,
+                            "accepted": True,
+                            "event": event_name,
+                            "result": result,
+                        },
+                    )
+                except LocalWebhookUnsupported:
+                    self._send_json(501, {"error": "webhook_ping_unsupported"})
+                except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                    self._send_json(503, {"error": "pr_master_read_unavailable"})
+
             def do_POST(self) -> None:
+                path = urlsplit(self.path).path
+                parts = [p for p in path.split("/") if p]
+                if len(parts) == 3 and parts[:2] == ["v1", "webhooks"]:
+                    self._handle_webhook(parts[2])
+                    return
                 if not owner._authorized(self.headers):
                     self._send_json(403, {"error": "pr_master_not_authorized"})
                     return
-                path = urlsplit(self.path).path
-                parts = [p for p in path.split("/") if p]
                 if len(parts) != 4 or parts[:2] != ["v1", "repositories"]:
                     self._send_json(404, {"error": "not_found"})
                     return
@@ -467,7 +569,7 @@ class HttpMasterServer:
                 if target not in owner.config.targets:
                     self._send_json(403, {"error": "repository_scope_refused"})
                     return
-                if operation not in FEDERATED_READS:
+                if operation not in FEDERATED_READS and operation != "webhook-ping":
                     self._send_json(405, {"error": "repository_operation_refused"})
                     return
                 try:
@@ -529,6 +631,43 @@ class HttpMasterServer:
                     ):
                         self._send_json(409, {"error": "repository_binding_mismatch"})
                         return
+                    if operation == "webhook-ping":
+                        ping_fn = getattr(reader, "webhook_ping", None)
+                        if not callable(ping_fn):
+                            self._send_json(501, {"error": "webhook_ping_unsupported"})
+                            return
+                        req_doc = body["request"]
+                        if req_doc.keys() - {"event", "delivery_id"}:
+                            self._send_json(400, {"error": "invalid_repository_request"})
+                            return
+                        for field, limit in (("event", 64), ("delivery_id", 128)):
+                            if field in req_doc:
+                                raw_field = req_doc[field]
+                                if (
+                                    not isinstance(raw_field, str)
+                                    or not 1 <= len(raw_field) <= limit
+                                    or not raw_field.isprintable()
+                                ):
+                                    self._send_json(400, {"error": "invalid_repository_request"})
+                                    return
+                        event_arg = req_doc.get("event")
+                        delivery_arg = req_doc.get("delivery_id")
+                        try:
+                            result = ping_fn(event=event_arg, delivery_id=delivery_arg)
+                        except LocalWebhookUnsupported:
+                            self._send_json(501, {"error": "webhook_ping_unsupported"})
+                            return
+                        self._send_json(
+                            202,
+                            {
+                                "protocol": cap_protocol,
+                                "namespace": cap_namespace,
+                                "repository_key": cap_repo_key,
+                                "target": target,
+                                "result": result,
+                            },
+                        )
+                        return
                     result = reader.request(operation, body["request"])
                     self._send_json(
                         200,
@@ -572,6 +711,9 @@ def add_command(commands: Any) -> None:
     auth.add_argument("--capability-file", type=Path)
     auth.add_argument("--capability-command-arg", action="append", default=[])
     auth.add_argument("--allow-loopback-unauthenticated", action="store_true")
+    wh = parser.add_mutually_exclusive_group()
+    wh.add_argument("--webhook-secret-file", type=Path)
+    wh.add_argument("--webhook-secret-command-arg", action="append", default=[])
 
 
 @daemon_entrypoint(
@@ -584,6 +726,11 @@ def run_command(args: argparse.Namespace) -> int:
         capability = read_capability_file(args.capability_file)
     elif args.capability_command_arg:
         capability = read_capability_command(args.capability_command_arg)
+    webhook_secret: str | None = None
+    if args.webhook_secret_file is not None:
+        webhook_secret = read_capability_file(args.webhook_secret_file)
+    elif args.webhook_secret_command_arg:
+        webhook_secret = read_capability_command(args.webhook_secret_command_arg)
     config = HttpMasterConfig(
         namespace=args.namespace,
         targets=tuple(args.target),
@@ -592,6 +739,7 @@ def run_command(args: argparse.Namespace) -> int:
         capability=capability,
         require_capability=require_capability,
         auth_header=args.auth_header,
+        webhook_secret=webhook_secret,
     )
     server = HttpMasterServer(
         config,
