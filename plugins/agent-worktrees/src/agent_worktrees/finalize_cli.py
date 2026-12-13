@@ -739,6 +739,10 @@ def cmd_create_pr(args: argparse.Namespace) -> int:
                 else:
                     output.err(result["error"])
                 return 2
+            if result.get("pr_opened") and (result.get("url") or result.get("number")):
+                from . import job_orchestration_cli
+                fb = str(result.get("repo") or target_repo_arg or "")
+                job_orchestration_cli.record_emergent_pr(result, fallback_repo=fb)
             if use_json:
                 output._json_output(result)
             else:

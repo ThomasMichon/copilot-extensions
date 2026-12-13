@@ -415,6 +415,39 @@ def _dispatch_apply_assignment_env(
     return _core_helper("_apply_assignment_env", _apply_assignment_env)(env, selection)
 
 
+def prepare_base_admitted_launch(
+    work_dir: str,
+    args: argparse.Namespace,
+    config: cfg.Config,
+    *,
+    checked_profile: object = None,
+) -> str | None:
+    """Run ``prepare_admitted_launch`` for base/anchor mode, honoring break-glass/recovery."""
+    try:
+        local_cache_refresh.prepare_admitted_launch(
+            work_dir,
+            dry_run=getattr(args, "dry_run", False),
+            defer_projections=getattr(args, "defer_projections", False),
+            config=config,
+            **({"checked_profile": checked_profile} if checked_profile is not None else {}),
+        )
+        return None
+    except local_cache_refresh.ToolRosterAdmissionError as exc:
+        from agent_killswitch import breakglass_active
+
+        if not (getattr(args, "recovery", False) or breakglass_active()):
+            return str(exc)
+        output.warn(f"Break-glass/recovery anchor launch proceeding despite failure: {exc}")
+        return None
+    except Exception as exc:
+        from agent_killswitch import breakglass_active
+
+        if not (getattr(args, "recovery", False) or breakglass_active()):
+            raise
+        output.warn(f"Break-glass/recovery anchor launch proceeding despite failure: {exc}")
+        return None
+
+
 def _resolve_base_repo(
     config: cfg.Config,
     args: argparse.Namespace,
@@ -469,14 +502,11 @@ def _resolve_base_repo(
         return 0
 
     checked_profile = getattr(launch_preflight, "checked_profile", None)
-    try:
-        local_cache_refresh.prepare_admitted_launch(
-            repo.anchor, defer_projections=getattr(args, "defer_projections", False), config=config,
-            **({"checked_profile": checked_profile} if checked_profile is not None else {}),
-        )
-    except local_cache_refresh.ToolRosterAdmissionError as exc:
-        output.err(str(exc))
-        _emit_plan({"action": "error", "error": str(exc), "exit_code": 3})
+    if prep_err := prepare_base_admitted_launch(
+        repo.anchor, args, config, checked_profile=checked_profile
+    ):
+        output.err(prep_err)
+        _emit_plan({"action": "error", "error": prep_err, "exit_code": 3})
         return 3
     _emit_plan(
         {

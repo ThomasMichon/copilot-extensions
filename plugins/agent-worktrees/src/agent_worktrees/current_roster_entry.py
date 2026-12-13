@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TypedDict, cast
 
-from .list_arguments import ARGUMENTS
 from .configuration_entry import select_configuration_read
 from .identity_read_entry import select_identity_read
+from .list_arguments import ARGUMENTS
 
 
 def select_read(argv: list[str]) -> Callable[[], int] | None:
@@ -54,7 +54,10 @@ def _run_current_feed(argv: tuple[str, ...]) -> int:
     import os
     import sys
     from pathlib import Path
-    from . import config as cfg, invocation_project as context, output
+
+    from . import config as cfg
+    from . import invocation_project as context
+    from . import output
     from .list_arguments import add_parsers
 
     try:
@@ -63,7 +66,7 @@ def _run_current_feed(argv: tuple[str, ...]) -> int:
         invocation_cwd = None
     core = sys.modules.get("agent_worktrees.__main__")
     if core is not None:
-        setattr(core, "_INVOCATION_CWD", invocation_cwd)
+        core._INVOCATION_CWD = invocation_cwd
     output.ensure_utf8_stdio()
     extract_project = cast(
         Callable[[list[str]], tuple[list[str], str | None]], context._extract_project_flag,
@@ -105,23 +108,99 @@ def _run_current_feed(argv: tuple[str, ...]) -> int:
         return 130
 
 
+def _prepare_optional_project_context(
+    argv: tuple[str, ...],
+) -> tuple[list[str], object]:
+    import os
+    import sys
+    from pathlib import Path
+
+    from . import invocation_project as context
+    from . import output, project_routing
+
+    try:
+        invocation_cwd = Path.cwd()
+    except OSError:
+        invocation_cwd = None
+    core = sys.modules.get("agent_worktrees.__main__")
+    if core is not None:
+        core._INVOCATION_CWD = invocation_cwd
+    output.ensure_utf8_stdio()
+
+    # Extract any leading `--project` / `-p` flag before the command token while
+    # keeping subcommand-level `--project <name>` flags intact for subparsers.
+    raw = list(argv)
+    explicit: str | None = None
+    idx = 0
+    peeled: list[str] = []
+    while idx < len(raw):
+        tok = raw[idx]
+        if tok in ("job", "jobs", "space", "spaces"):
+            peeled.extend(raw[idx:])
+            break
+        if explicit is None and tok in ("--project", "-p") and idx + 1 < len(raw):
+            explicit = raw[idx + 1].strip() or None
+            idx += 2
+            continue
+        if explicit is None and tok.startswith("--project="):
+            explicit = tok.split("=", 1)[1].strip() or None
+            idx += 1
+            continue
+        return raw, invocation_cwd
+    if not peeled:
+        return raw, invocation_cwd
+
+    os.environ.pop("AGENT_WORKTREES_PROJECT_ROUTED", None)
+    try:
+        context.resolve_invocation_project(
+            peeled,
+            explicit,
+            context._resolve_active_project,
+            context._cwd_is_inside_project,
+            project_routing._is_no_project_invocation,
+        )
+    except Exception:
+        pass
+    return peeled, invocation_cwd
+
+
 def select_job_or_space(argv: list[str]) -> Callable[[], int] | None:
     if not argv:
         return None
-    head = argv[0]
-    tail = tuple(argv[1:])
-    if head == "job":
+    probe_idx = 0
+    while probe_idx < len(argv):
+        tok = argv[probe_idx]
+        if tok in ("--project", "-p") and probe_idx + 1 < len(argv):
+            probe_idx += 2
+            continue
+        if tok.startswith("--project="):
+            probe_idx += 1
+            continue
+        break
+    if probe_idx >= len(argv):
+        return None
+    head = argv[probe_idx]
+    captured = tuple(argv)
+    if head in ("job", "jobs"):
         def _run_job() -> int:
+            from pathlib import Path
+
             from .job_orchestration_cli import cmd_job_dispatch
 
-            return cmd_job_dispatch(tail)
+            peeled, inv_cwd = _prepare_optional_project_context(captured)
+            cwd_path = inv_cwd if isinstance(inv_cwd, Path) else None
+            return cmd_job_dispatch(tuple(peeled[1:]), cwd=cwd_path)
 
         return _run_job
-    if head == "space":
+    if head in ("space", "spaces"):
         def _run_space() -> int:
+            from pathlib import Path
+
             from .space_pipeline_cli import cmd_space_dispatch
 
-            return cmd_space_dispatch(tail)
+            peeled, inv_cwd = _prepare_optional_project_context(captured)
+            cwd_path = inv_cwd if isinstance(inv_cwd, Path) else None
+            return cmd_space_dispatch(tuple(peeled[1:]), cwd=cwd_path)
 
         return _run_space
     return None
@@ -150,8 +229,9 @@ def run_legacy_console(main: Callable[[], int]) -> None:
     entry's fallback on the same interrupt, atexit and stream-flush policy.
     The exact private Source setup operation retains that same shutdown owner.
     """
-    from ._shutdown_exit import run_and_exit
     import sys
+
+    from ._shutdown_exit import run_and_exit
 
     if sys.argv[1:] == ["__source-setup"]:
         from .application_setup import setup_application

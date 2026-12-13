@@ -797,12 +797,23 @@ def checkout_retirement_blocker(root: str) -> str | None:
     return None
 
 
+_SACRED_PROCESS_STEMS = frozenset({"copilot", "session-host", "sshd"})
+
+
+def _is_sacred_process_name(raw_name: object) -> bool:
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return False
+    stem = Path(raw_name.strip()).name.lower().removesuffix(".exe")
+    return stem in _SACRED_PROCESS_STEMS
+
+
 def terminate_processes_under(
     root: str, *, exclude_pids: set[int] | None = None,
 ) -> list[dict]:
-    """Terminate every process whose cwd is at or under ``root``.
+    """Terminate every non-sacred process whose cwd is at or under ``root``.
 
     Returns the list of ``{"pid", "name", "killed": bool}`` that were targeted.
+    Sacred processes (``copilot``, ``session-host``, ``sshd``) are never signaled.
     Only explicit process-owner teardown may use this API. Preservation-oriented
     finalize and cleanup inspect holders and defer instead.
     """
@@ -821,6 +832,9 @@ def terminate_processes_under(
 
     results: list[dict] = []
     for t in targets:
+        if _is_sacred_process_name(t.get("name")):
+            results.append({**t, "killed": False, "sacred_skipped": True})
+            continue
         ok = False
         try:
             ok = killer(t["pid"])

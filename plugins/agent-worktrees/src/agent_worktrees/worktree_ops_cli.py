@@ -512,10 +512,6 @@ def cmd_create(args: argparse.Namespace) -> int:
             output.err(str(e))
             return 1
 
-    if isinstance(result.get("worktree"), dict):
-        from . import job_orchestration_cli
-
-        job_orchestration_cli.record_emergent_worktree(result["worktree"])
     if args.json:
         output._json_output(result)
         return 0

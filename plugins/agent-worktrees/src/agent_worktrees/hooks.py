@@ -316,6 +316,13 @@ def _anchor_guard_off() -> bool:
     for var in ("ANCHOR_WRITE_GUARD", "CROSS_REPO_GUARD"):
         if os.environ.get(var, "").strip().lower() in {"off", "0", "false", "no"}:
             return True
+    try:
+        from agent_killswitch import tripped
+
+        if tripped("hooks.anchor_guard"):
+            return True
+    except Exception:
+        pass
     return False
 
 

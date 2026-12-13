@@ -7,8 +7,16 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
-from agent_cli_core import CE_JOB_ID, CE_PARENT_CLAIM_REF, record_emergent_artifact, run_job_cli
+from agent_cli_core import (
+    CE_JOB_ID,
+    CE_PARENT_CLAIM_REF,
+    JobLedger,
+    default_jobs_db_path,
+    record_emergent_artifact,
+    run_job_cli,
+)
 from agent_killswitch import tripped
 
 from . import config as cfg
@@ -73,6 +81,26 @@ def cmd_job_dispatch(argv: Sequence[str], *, cwd: Path | None = None) -> int:
     return run_job_cli(argv, prog="agent-worktrees job", default_claim_ref=default_ref)
 
 
+def _record_emergent_idempotent(
+    kind: str,
+    ref: str,
+    *,
+    metadata: Mapping[str, object],
+    environ: Mapping[str, str],
+) -> bool:
+    job_id = env_job_id = environ.get(CE_JOB_ID, "").strip()
+    try:
+        if env_job_id:
+            existing = JobLedger(default_jobs_db_path(environ=environ)).list_artifacts(
+                job_id=job_id
+            )
+            if any(a.kind == kind and a.ref == ref for a in existing):
+                return True
+        return record_emergent_artifact(kind, ref, metadata=metadata, environ=environ)
+    except Exception:
+        return False
+
+
 def record_emergent_worktree(
     wt_payload: Mapping[str, object],
     *,
@@ -95,7 +123,33 @@ def record_emergent_worktree(
         "path": str(wt_payload.get("path") or ""),
         "branch": str(wt_payload.get("branch") or ""),
     }
-    return record_emergent_artifact("worktree", ref, metadata=meta, environ=env)
+    return _record_emergent_idempotent("worktree", ref, metadata=meta, environ=env)
+
+
+def with_emergent_worktree(wt_payload: dict[str, Any]) -> dict[str, Any]:
+    """Record ``wt_payload`` into ``$CE_JOB_ID`` when active and return it unchanged."""
+    record_emergent_worktree(wt_payload)
+    return wt_payload
+
+
+def record_emergent_worktree_ref(
+    ref: str,
+    *,
+    worktree_id: str = "",
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Record a qualified worktree ``ref`` (such as a paired ``-k`` carve) into ``$CE_JOB_ID``."""
+    env = os.environ if environ is None else environ
+    if not job_orchestration_enabled(environ=env):
+        return False
+    if not (env.get(CE_JOB_ID, "").strip() or env.get(CE_PARENT_CLAIM_REF, "").strip()):
+        return False
+    clean_ref = ref.strip()
+    if not clean_ref:
+        return False
+    return _record_emergent_idempotent(
+        "worktree", clean_ref, metadata={"worktree_id": worktree_id}, environ=env
+    )
 
 
 def record_emergent_pr(
@@ -125,4 +179,4 @@ def record_emergent_pr(
         "url": url,
         "branch": str(pr_payload.get("branch") or pr_payload.get("head") or ""),
     }
-    return record_emergent_artifact("pr", ref, metadata=meta, environ=env)
+    return _record_emergent_idempotent("pr", ref, metadata=meta, environ=env)
