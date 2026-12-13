@@ -317,6 +317,16 @@ def _guid_is_tripped(
         return _stdlib_table_guid_tripped(guid, environ)
 
 
+def _stream_is_tty(stream: object) -> bool:
+    isatty_fn = getattr(stream, "isatty", None)
+    if not callable(isatty_fn):
+        return False
+    try:
+        return bool(isatty_fn())
+    except Exception:
+        return False
+
+
 def check_tty_plane(
     prog: str,
     *,
@@ -325,26 +335,45 @@ def check_tty_plane(
     killswitch_guid: str | None = None,
     tripped_fn: Callable[[str], bool] | None = None,
     alternatives: Sequence[str] = (),
+    stdin: object | None = None,
+    stdout: object | None = None,
 ) -> dict[str, object] | None:
-    """Return a refusal envelope if a ``TTY`` command is invoked inside an agent session."""
+    """Return a refusal envelope if a ``TTY`` command lacks an interactive non-agent TTY."""
+    import sys
+
     env = os.environ if environ is None else environ
-    if force_tty or _guid_is_tripped(killswitch_guid, env, tripped_fn=tripped_fn):
+    breakglass = env.get("CE_BREAKGLASS", "").strip().lower() in {"1", "true", "yes", "on"}
+    if force_tty or breakglass or _guid_is_tripped(killswitch_guid, env, tripped_fn=tripped_fn):
         return None
     session_id = env.get("COPILOT_AGENT_SESSION_ID", "").strip()
-    if not session_id:
-        return None
-    return {
-        "ok": False,
-        "plane": Plane.TTY.value,
-        "error": "tty-plane-refused-in-agent-session",
-        "prog": prog,
-        "alternatives": list(alternatives),
-        "hint": (
-            f"'{prog}' opens an interactive [TTY] UI and cannot run unattended inside "
-            "an active Copilot agent session; use [DATA]/[PROC] subcommands or pass "
-            "--force-tty only when a human explicitly requested a TUI."
-        ),
-    }
+    if session_id:
+        return {
+            "ok": False,
+            "plane": Plane.TTY.value,
+            "error": "tty-plane-refused-in-agent-session",
+            "prog": prog,
+            "alternatives": list(alternatives),
+            "hint": (
+                f"'{prog}' opens an interactive [TTY] UI and cannot run unattended inside "
+                "an active Copilot agent session; use [DATA]/[PROC] subcommands or pass "
+                "--force-tty only when a human explicitly requested a TUI."
+            ),
+        }
+    eff_in = sys.stdin if stdin is None else stdin
+    eff_out = sys.stdout if stdout is None else stdout
+    if not (_stream_is_tty(eff_in) and _stream_is_tty(eff_out)):
+        return {
+            "ok": False,
+            "plane": Plane.TTY.value,
+            "error": "tty-plane-requires-interactive-terminal",
+            "prog": prog,
+            "alternatives": list(alternatives),
+            "hint": (
+                f"'{prog}' opens an interactive [TTY] UI and requires an interactive "
+                "terminal on stdin/stdout; use [DATA]/[PROC] subcommands or pass --force-tty."
+            ),
+        }
+    return None
 
 
 def check_destructive_tier(

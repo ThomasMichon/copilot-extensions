@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import json
 import os
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +25,42 @@ _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _ACTIVE_IN_PROCESS_LOCK = threading.Lock()
 _ACTIVE_IN_PROCESS_JOBS: set[str] = set()
+
+
+def _lock_fd_nonblocking(fd: int) -> None:
+    os.lseek(fd, 0, os.SEEK_SET)
+    if sys.platform == "win32":
+        import msvcrt
+
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        return
+    try:
+        import fcntl
+    except ModuleNotFoundError:
+        msvcrt_mod = __import__("msvcrt")
+        msvcrt_mod.locking(fd, msvcrt_mod.LK_NBLCK, 1)
+        return
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_fd(fd: int) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        with contextlib.suppress(OSError):
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        return
+    try:
+        import fcntl
+    except ModuleNotFoundError:
+        msvcrt_mod = __import__("msvcrt")
+        with contextlib.suppress(OSError):
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt_mod.locking(fd, msvcrt_mod.LK_UNLCK, 1)
+        return
+    with contextlib.suppress(OSError):
+        fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 class _ActiveJobLock:
@@ -46,15 +83,7 @@ class _ActiveJobLock:
         try:
             os.lseek(fd, 0, os.SEEK_SET)
             os.write(fd, b"1")
-            os.lseek(fd, 0, os.SEEK_SET)
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _lock_fd_nonblocking(fd)
         except BaseException:
             with contextlib.suppress(OSError):
                 os.close(fd)
@@ -70,17 +99,7 @@ class _ActiveJobLock:
             _ACTIVE_IN_PROCESS_JOBS.discard(self._job_id)
         if fd is not None:
             try:
-                if os.name == "nt":
-                    import msvcrt
-
-                    with contextlib.suppress(OSError):
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-
-                    with contextlib.suppress(OSError):
-                        fcntl.flock(fd, fcntl.LOCK_UN)
+                _unlock_fd(fd)
             finally:
                 with contextlib.suppress(OSError):
                     os.close(fd)
@@ -101,26 +120,11 @@ class _ActiveJobLock:
         except OSError:
             return "held"
         try:
-            if os.name == "nt":
-                import msvcrt
-
-                try:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                except OSError:
-                    return "held"
-                with contextlib.suppress(OSError):
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                return "abandoned"
-            import fcntl
-
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _lock_fd_nonblocking(fd)
             except OSError:
                 return "held"
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
+            _unlock_fd(fd)
             return "abandoned"
         finally:
             with contextlib.suppress(OSError):
@@ -466,3 +470,98 @@ class JobRecord:
             "started_at": self.started_at,
             "ended_at": self.ended_at,
         }
+
+
+@contextlib.contextmanager
+def _connect_job_db(db_path: Path) -> Iterator[sqlite3.Connection]:
+    _ensure_private_dir(db_path.parent, created_only=True)
+    if sys.platform != "win32" and os.name != "nt" and not db_path.is_dir():
+        fd = os.open(db_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        if sys.platform != "win32" and os.name != "nt":
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(f"{db_path}{suffix}")
+                if sidecar.is_file():
+                    with contextlib.suppress(OSError):
+                        os.chmod(sidecar, 0o600)
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
+def _row_to_artifact(row: sqlite3.Row) -> JobArtifact:
+    try:
+        parsed_meta = json.loads(str(row["metadata_json"]))
+    except ValueError:
+        parsed_meta = {}
+    return JobArtifact(
+        artifact_id=int(row["artifact_id"]),
+        job_id=str(row["job_id"]),
+        parent_claim_ref=str(row["parent_claim_ref"]),
+        kind=str(row["kind"]),
+        ref=str(row["ref"]),
+        metadata=parsed_meta if isinstance(parsed_meta, dict) else {},
+        created_at=str(row["created_at"]),
+    )
+
+
+def _row_to_job(row: sqlite3.Row) -> JobRecord:
+    try:
+        raw_cmd = json.loads(str(row["command_json"]))
+        cmd = tuple(str(x) for x in raw_cmd) if isinstance(raw_cmd, list) else ()
+    except ValueError:
+        cmd = ()
+    return JobRecord(
+        job_id=str(row["job_id"]),
+        name=str(row["name"]),
+        command=cmd,
+        cwd=str(row["cwd"]),
+        parent_claim_ref=str(row["parent_claim_ref"]),
+        status=str(row["status"]),
+        pid=(int(row["pid"]) if row["pid"] is not None else None),
+        returncode=(int(row["returncode"]) if row["returncode"] is not None else None),
+        stdout_path=str(row["stdout_path"]),
+        stderr_path=str(row["stderr_path"]),
+        started_at=str(row["started_at"]),
+        ended_at=(str(row["ended_at"]) if row["ended_at"] is not None else None),
+        idempotency_key=(
+            str(row["idempotency_key"])
+            if "idempotency_key" in row.keys() and row["idempotency_key"] is not None
+            else None
+        ),
+        owner_pid=(
+            int(row["owner_pid"])
+            if "owner_pid" in row.keys() and row["owner_pid"] is not None
+            else None
+        ),
+        settling=bool(
+            int(row["settling"])
+            if "settling" in row.keys() and row["settling"] is not None
+            else 0
+        ),
+    )
+
+
+def _tail_log_text(path_str: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    p = Path(path_str)
+    if not p.is_file():
+        return ""
+    with open(p, "rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        size = fh.tell()
+        fh.seek(max(0, size - max_bytes), os.SEEK_SET)
+        raw = fh.read(max_bytes)
+    return raw.decode("utf-8", errors="replace")

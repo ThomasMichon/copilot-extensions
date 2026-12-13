@@ -818,7 +818,7 @@ def test_sqlite_init_failure_reaped_pgid_guard_and_private_permissions(
     bg_pid_file = tmp_path / "early-exit-bg.pid"
     late_write_file = tmp_path / "post-return-effect.txt"
     bg_code = (
-        "import time, pathlib; time.sleep(0.25); "
+        "import time, pathlib; time.sleep(1.0); "
         f"pathlib.Path({str(late_write_file)!r}).write_text('escaped'); "
         "print('late-log')"
     )
@@ -831,12 +831,12 @@ def test_sqlite_init_failure_reaped_pgid_guard_and_private_permissions(
     settled_job, _ = priv_ledger.run_command([sys.executable, "-c", early_root_code])
     assert settled_job.status == "succeeded" and settled_job.returncode == 0
     stdout_snapshot = Path(settled_job.stdout_path).read_bytes()
-    time.sleep(0.35)
-    assert not late_write_file.exists(), "Background descendant wrote after run_command returned!"
-    assert Path(settled_job.stdout_path).read_bytes() == stdout_snapshot
     if bg_pid_file.is_file():
         bg_pid = int(bg_pid_file.read_text(encoding="utf-8").strip())
         assert jobs_mod.pid_is_alive(bg_pid) is False
+    time.sleep(1.15)
+    assert not late_write_file.exists(), "Background descendant wrote after run_command returned!"
+    assert Path(settled_job.stdout_path).read_bytes() == stdout_snapshot
 
 
 def test_posix_ownership_loss_cached_owner_probe_and_long_settling_replay(
@@ -1066,35 +1066,114 @@ def test_posix_ownership_loss_cached_owner_probe_and_long_settling_replay(
 
 
 def test_active_job_lock_abandoned_owner_and_cleanup_exception_receipt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     import time
 
     from agent_cli_core import jobs as jobs_mod
 
+    # 1a. Non-TTY streams without COPILOT_AGENT_SESSION_ID refuse [TTY] unless --force-tty / TTY.
+    non_tty = io.StringIO("")
+    tty_refused = check_tty_plane(
+        "agent-worktrees", environ={}, stdin=non_tty, stdout=non_tty
+    )
+    assert (
+        tty_refused is not None
+        and tty_refused["error"] == "tty-plane-requires-interactive-terminal"
+    )
+    assert (
+        check_tty_plane(
+            "agent-worktrees", force_tty=True, environ={}, stdin=non_tty, stdout=non_tty
+        )
+        is None
+    )
+
+    class _FakeTTY:
+        @staticmethod
+        def isatty() -> bool:
+            return True
+
+    assert (
+        check_tty_plane(
+            "agent-worktrees", environ={}, stdin=_FakeTTY(), stdout=_FakeTTY()
+        )
+        is None
+    )
+
     db = tmp_path / "state" / "jobs.sqlite3"
     ledger = JobLedger(db_path=db)
 
-    # 1. Cross-process owner killed mid-run releases `<job_id>.active.lock` at the OS level,
-    #    and a follower replay deterministically settles the abandoned row as `failed`!
-    ready_file = tmp_path / "owner-ready.txt"
+    # 1b. Repeated identical artifact registration succeeds idempotently (`ok: true`, exit 0).
+    art_job, _ = ledger.run_command([sys.executable, "-c", "pass"])
+    for _ in range(2):
+        assert (
+            run_job_cli(
+                [
+                    "record-artifact",
+                    "--job-id",
+                    art_job.job_id,
+                    "--kind",
+                    "pr",
+                    "--ref",
+                    "acme/repo#77",
+                    "--json",
+                ],
+                db_path=db,
+            )
+            == 0
+        )
+        assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert len(ledger.list_artifacts(job_id=art_job.job_id)) == 1
+
+    # 1c. Nested `run_command` inside active `CE_JOB_ID` fails fast before spawning a session,
+    #     and outer job timeout still terminates the outer job cleanly!
+    with pytest.raises(ValueError, match="Nested job run"):
+        ledger.run_command(
+            [sys.executable, "-c", "pass"],
+            environ={"CE_JOB_ID": "job-outer-1"},
+        )
+    nested_effect = tmp_path / "nested-escaped.txt"
     lib_src = str(Path(__file__).resolve().parents[1] / "src")
+    outer_nested_code = "\n".join(
+        (
+            "import pathlib, sys, time",
+            f"sys.path.insert(0, {lib_src!r})",
+            "from agent_cli_core import JobLedger",
+            f"led = JobLedger(db_path=pathlib.Path({str(db)!r}))",
+            f"inner = \"import pathlib, time; time.sleep(0.5); pathlib.Path({str(nested_effect)!r}).write_text('x')\"",
+            "try:",
+            "    led.run_command([sys.executable, '-c', inner])",
+            "except ValueError:",
+            "    time.sleep(10)",
+        )
+    )
+    outer_timed, _ = ledger.run_command(
+        [sys.executable, "-c", outer_nested_code], timeout=0.35
+    )
+    assert outer_timed.status == "timed_out" and outer_timed.returncode == 124
+    time.sleep(0.6)
+    assert not nested_effect.exists()
+
+    # 2. Cross-process owner killed mid-run while a real child is still running keeps replay
+    #    waiting (`timed_out` on short timeout) until the child exits, then settles `failed`!
+    ready_file = tmp_path / "owner-ready.txt"
     cmd_target = [sys.executable, "-c", "pass"]
     owner_code = (
-        f"import json, os, pathlib, sys, time; sys.path.insert(0, {lib_src!r}); "
+        f"import json, os, pathlib, subprocess, sys, time; sys.path.insert(0, {lib_src!r}); "
         "from agent_cli_core.jobs import JobLedger; "
         "from agent_cli_core._job_models import _ActiveJobLock; "
         f"led = JobLedger(db_path=pathlib.Path({str(db)!r})); "
         "jid = 'job-crashed-owner-1'; "
         "lk = _ActiveJobLock.acquire(jid, led._active_lock_path(jid)); "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.40)']); "
         "ctx = led._connect(); conn = ctx.__enter__(); "
         "conn.execute(\"INSERT INTO jobs (job_id, name, command_json, cwd, parent_claim_ref, "
         "idempotency_key, owner_pid, status, pid, returncode, stdout_path, stderr_path, "
         "started_at, ended_at) VALUES (?, 'crashed', ?, ?, '', 'crash-key', ?, 'running', "
-        "NULL, NULL, '', '', '2026-01-01T00:00:00Z', NULL)\", "
-        f"(jid, {json.dumps(cmd_target)!r}, {str(Path.cwd().resolve())!r}, os.getpid())); "
+        "?, NULL, '', '', '2026-01-01T00:00:00Z', NULL)\", "
+        f"(jid, {json.dumps(cmd_target)!r}, {str(Path.cwd().resolve())!r}, os.getpid(), child.pid)); "
         "ctx.__exit__(None, None, None); "
-        f"pathlib.Path({str(ready_file)!r}).write_text('ready'); "
+        f"pathlib.Path({str(ready_file)!r}).write_text(str(child.pid)); "
         "time.sleep(30)"
     )
     crashed_owner = subprocess.Popen([sys.executable, "-c", owner_code])
@@ -1114,27 +1193,71 @@ def test_active_job_lock_abandoned_owner_and_cleanup_exception_receipt(
         crashed_owner.kill()
         crashed_owner.wait(timeout=5.0)
 
+    short_replay, _ = ledger.run_command(cmd_target, idempotency_key="crash-key", timeout=0.05)
+    assert short_replay.status == "timed_out" and short_replay.returncode == 124
+    still_running = ledger.get_job("job-crashed-owner-1")
+    assert still_running is not None and still_running.status == "running"
+
     crashed_rec, _ = ledger.run_command(cmd_target, idempotency_key="crash-key", timeout=3.0)
     assert crashed_rec.status == "failed" and crashed_rec.ended_at is not None
 
-    # 2. Even if `_terminate_process_scope` raises inside `except BaseException:`, the job
-    #    row AND `.outcome.json` receipt are still finalized as `failed`!
+    # 3a. When `_terminate_process_scope` raises AFTER the child is dead, `.outcome.json` and
+    #     SQLite `status='failed'` are persisted immediately!
     def boom_update(_jid: str, _pid: int) -> None:
         raise RuntimeError("trigger except BaseException")
 
-    def boom_terminate(*_a: object, **_kw: object) -> None:
+    def boom_terminate_after_kill(
+        proc: subprocess.Popen[bytes] | None, *_a: object, **_kw: object
+    ) -> None:
+        if proc is not None:
+            proc.kill()
+            proc.wait(timeout=3.0)
         raise TimeoutError("simulated Windows Job close timeout")
 
     monkeypatch.setattr(ledger, "_update_pid", boom_update)
-    monkeypatch.setattr(jobs_mod, "_terminate_process_scope", boom_terminate)
+    monkeypatch.setattr(jobs_mod, "_terminate_process_scope", boom_terminate_after_kill)
     with pytest.raises(TimeoutError, match="simulated Windows Job close"):
         ledger.run_command(
-            [sys.executable, "-c", "import time; time.sleep(0.2)"],
-            idempotency_key="cleanup-boom-key",
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            idempotency_key="cleanup-dead-child-key",
         )
     monkeypatch.undo()
 
-    persisted = ledger.list_jobs()[0]
-    assert persisted.status == "failed" and persisted.ended_at is not None
-    receipt = json.loads(ledger._outcome_receipt_path(persisted.job_id).read_text("utf-8"))
+    dead_row = next(j for j in ledger.list_jobs() if j.idempotency_key == "cleanup-dead-child-key")
+    assert dead_row.status == "failed" and dead_row.ended_at is not None
+    receipt = json.loads(ledger._outcome_receipt_path(dead_row.job_id).read_text("utf-8"))
     assert receipt["status"] == "failed"
+
+    # 3b. When `_terminate_process_scope` raises while a child is STILL running, the outcome
+    #     stays unsettled (`running`) until the child actually exits!
+    def boom_terminate_leave_alive(*_a: object, **_kw: object) -> None:
+        raise TimeoutError("simulated cleanup failure leaving child alive")
+
+    def resume_then_boom(_jid: str, _pid: int) -> None:
+        raise RuntimeError("trigger except with live child")
+
+    orig_assign = jobs_mod._WindowsJobScope.assign
+
+    def assign_and_resume(
+        self: jobs_mod._WindowsJobScope, proc: subprocess.Popen[bytes]
+    ) -> None:
+        orig_assign(self, proc)
+        self.resume(proc)
+
+    surviving_cmd = [sys.executable, "-c", "import time; time.sleep(0.35)"]
+    monkeypatch.setattr(jobs_mod._WindowsJobScope, "assign", assign_and_resume)
+    monkeypatch.setattr(jobs_mod._WindowsJobScope, "close", lambda _self: None)
+    monkeypatch.setattr(ledger, "_update_pid", resume_then_boom)
+    monkeypatch.setattr(jobs_mod, "_terminate_process_scope", boom_terminate_leave_alive)
+    with pytest.raises(TimeoutError, match="leaving child alive"):
+        ledger.run_command(surviving_cmd, idempotency_key="cleanup-live-child-key")
+    monkeypatch.undo()
+
+    live_row = next(j for j in ledger.list_jobs() if j.idempotency_key == "cleanup-live-child-key")
+    if live_row.pid is not None and jobs_mod.pid_is_alive(live_row.pid):
+        assert live_row.status == "running" and live_row.ended_at is None
+        assert not ledger._outcome_receipt_path(live_row.job_id).exists()
+    settled_live, _ = ledger.run_command(
+        surviving_cmd, idempotency_key="cleanup-live-child-key", timeout=3.0
+    )
+    assert settled_live.status == "failed" and settled_live.ended_at is not None

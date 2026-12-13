@@ -13,7 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -30,10 +30,16 @@ from ._job_models import (
     JobRecord as JobRecord,
 )
 from ._job_models import (
-    _ActiveJobLock,
+    _ActiveJobLock as _ActiveJobLock,
+)
+from ._job_models import (
+    _connect_job_db,
     _ensure_private_dir,
     _init_schema_db,
     _open_private_wb,
+    _row_to_artifact,
+    _row_to_job,
+    _tail_log_text,
     _utc_now_iso,
 )
 from ._job_models import (
@@ -379,32 +385,8 @@ class JobLedger:
         self.logs_dir = self.db_path.parent / "job-logs"
         self._init_schema()
 
-    @contextlib.contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        _ensure_private_dir(self.db_path.parent, created_only=True)
-        if sys.platform != "win32" and os.name != "nt" and not self.db_path.is_dir():
-            fd = os.open(self.db_path, os.O_RDWR | os.O_CREAT, 0o600)
-            try:
-                with contextlib.suppress(OSError):
-                    os.fchmod(fd, 0o600)
-            finally:
-                os.close(fd)
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
-        try:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA busy_timeout=5000")
-            if sys.platform != "win32" and os.name != "nt":
-                for suffix in ("-wal", "-shm"):
-                    sidecar = Path(f"{self.db_path}{suffix}")
-                    if sidecar.is_file():
-                        with contextlib.suppress(OSError):
-                            os.chmod(sidecar, 0o600)
-            with conn:
-                yield conn
-        finally:
-            conn.close()
+    def _connect(self) -> contextlib.AbstractContextManager[sqlite3.Connection]:
+        return _connect_job_db(self.db_path)
 
     def _init_schema(self) -> None:
         _init_schema_db(self.db_path)
@@ -440,7 +422,13 @@ class JobLedger:
                     _utc_now_iso(),
                 ),
             )
-            return cur.rowcount > 0
+            if cur.rowcount > 0:
+                return True
+            existing = conn.execute(
+                "SELECT 1 FROM job_artifacts WHERE job_id = ? AND kind = ? AND ref = ?",
+                (clean_job, clean_kind, clean_ref),
+            ).fetchone()
+            return existing is not None
 
     def list_artifacts(
         self,
@@ -466,73 +454,21 @@ class JobLedger:
                 f"SELECT * FROM job_artifacts {where} ORDER BY artifact_id ASC",
                 params,
             ).fetchall()
-        out: list[JobArtifact] = []
-        for row in rows:
-            try:
-                parsed_meta = json.loads(str(row["metadata_json"]))
-            except ValueError:
-                parsed_meta = {}
-            out.append(
-                JobArtifact(
-                    artifact_id=int(row["artifact_id"]),
-                    job_id=str(row["job_id"]),
-                    parent_claim_ref=str(row["parent_claim_ref"]),
-                    kind=str(row["kind"]),
-                    ref=str(row["ref"]),
-                    metadata=parsed_meta if isinstance(parsed_meta, dict) else {},
-                    created_at=str(row["created_at"]),
-                )
-            )
-        return out
+        return [_row_to_artifact(r) for r in rows]
 
     def get_job(self, job_id: str) -> JobRecord | None:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
-        return self._row_to_job(row) if row is not None else None
+        return _row_to_job(row) if row is not None else None
 
     def list_jobs(self, *, limit: int = 50) -> list[JobRecord]:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM jobs ORDER BY started_at DESC LIMIT ?", (max(1, limit),)
             ).fetchall()
-        return [self._row_to_job(r) for r in rows]
+        return [_row_to_job(r) for r in rows]
 
-    @staticmethod
-    def _row_to_job(row: sqlite3.Row) -> JobRecord:
-        try:
-            raw_cmd = json.loads(str(row["command_json"]))
-            cmd = tuple(str(x) for x in raw_cmd) if isinstance(raw_cmd, list) else ()
-        except ValueError:
-            cmd = ()
-        return JobRecord(
-            job_id=str(row["job_id"]),
-            name=str(row["name"]),
-            command=cmd,
-            cwd=str(row["cwd"]),
-            parent_claim_ref=str(row["parent_claim_ref"]),
-            status=str(row["status"]),
-            pid=(int(row["pid"]) if row["pid"] is not None else None),
-            returncode=(int(row["returncode"]) if row["returncode"] is not None else None),
-            stdout_path=str(row["stdout_path"]),
-            stderr_path=str(row["stderr_path"]),
-            started_at=str(row["started_at"]),
-            ended_at=(str(row["ended_at"]) if row["ended_at"] is not None else None),
-            idempotency_key=(
-                str(row["idempotency_key"])
-                if "idempotency_key" in row.keys() and row["idempotency_key"] is not None
-                else None
-            ),
-            owner_pid=(
-                int(row["owner_pid"])
-                if "owner_pid" in row.keys() and row["owner_pid"] is not None
-                else None
-            ),
-            settling=bool(
-                int(row["settling"])
-                if "settling" in row.keys() and row["settling"] is not None
-                else 0
-            ),
-        )
+    _row_to_job = staticmethod(_row_to_job)
 
     def _update_pid(self, job_id: str, pid: int) -> None:
         with self._connect() as conn:
@@ -632,6 +568,23 @@ class JobLedger:
                 break
             now = time.monotonic()
             if deadline is not None and now >= deadline:
+                current = JobRecord(
+                    job_id=current.job_id,
+                    name=current.name,
+                    command=current.command,
+                    cwd=current.cwd,
+                    parent_claim_ref=current.parent_claim_ref,
+                    status="timed_out",
+                    pid=current.pid,
+                    returncode=124,
+                    stdout_path=current.stdout_path,
+                    stderr_path=current.stderr_path,
+                    started_at=current.started_at,
+                    ended_at=None,
+                    idempotency_key=current.idempotency_key,
+                    owner_pid=current.owner_pid,
+                    settling=current.settling,
+                )
                 break
             sleep_for = (
                 min(poll_sleep, max(0.0, deadline - now))
@@ -664,16 +617,21 @@ class JobLedger:
             if recovered_late is not None:
                 current = recovered_late
                 break
+            child_alive = current.pid is not None and _probe_wait_pid(
+                current.pid, ps_alive_until
+            )
+            if child_alive:
+                dead_owner_since = None
+                dead_owner_polls = 0
+                poll_sleep = min(0.20, poll_sleep * 1.6)
+                continue
             if lock_state == "missing":
                 owner_alive = (
                     _probe_wait_pid(current.owner_pid, ps_alive_until)
                     if current.owner_pid is not None
                     else False
                 )
-                child_alive = current.pid is not None and _probe_wait_pid(
-                    current.pid, ps_alive_until
-                )
-                if owner_alive or child_alive:
+                if owner_alive:
                     dead_owner_since = None
                     dead_owner_polls = 0
                     poll_sleep = min(0.20, poll_sleep * 1.6)
@@ -731,6 +689,12 @@ class JobLedger:
         if not command:
             raise ValueError("job run requires a non-empty command")
         base_env = os.environ if environ is None else environ
+        active_outer_job = base_env.get(CE_JOB_ID, "").strip()
+        if active_outer_job:
+            raise ValueError(
+                f"Nested job run inside active CE_JOB_ID={active_outer_job!r} is unsupported; "
+                "use record-artifact from child commands instead"
+            )
         eff_parent_ref = (parent_claim_ref or base_env.get(CE_PARENT_CLAIM_REF, "")).strip()
         clean_key = (
             idempotency_key.strip() if idempotency_key and idempotency_key.strip() else None
@@ -879,17 +843,29 @@ class JobLedger:
                             rc = 124
                             status = "timed_out"
             except BaseException:
+                cleanup_failed = False
                 try:
                     _terminate_process_scope(
                         proc, win_job, sentinel_r=sentinel_r, ownership_lost=ownership_lost[0]
                     )
+                except BaseException:
+                    cleanup_failed = True
+                    raise
                 finally:
-                    err_ended = _utc_now_iso()
-                    self._write_outcome_receipt(job_id, "failed", rc, err_ended)
-                    terminal_persisted = self._outcome_receipt_path(job_id).is_file()
-                    with contextlib.suppress(Exception):
-                        self._finalize_job_row(job_id, "failed", rc, err_ended)
-                        terminal_persisted = True
+                    win_job.close()
+                    child_still_running = (
+                        cleanup_failed
+                        and proc is not None
+                        and proc.poll() is None
+                        and (ownership_lost[0] or pid_is_alive(proc.pid))
+                    )
+                    if not child_still_running:
+                        err_ended = _utc_now_iso()
+                        self._write_outcome_receipt(job_id, "failed", rc, err_ended)
+                        terminal_persisted = self._outcome_receipt_path(job_id).is_file()
+                        with contextlib.suppress(Exception):
+                            self._finalize_job_row(job_id, "failed", rc, err_ended)
+                            terminal_persisted = True
                 raise
             finally:
                 if sentinel_w is not None:
@@ -915,25 +891,11 @@ class JobLedger:
         job = self.get_job(job_id)
         if job is None:
             raise KeyError(f"Unknown job_id: {job_id}")
-
-        def _tail_text(path_str: str) -> str:
-            if max_bytes <= 0:
-                return ""
-            p = Path(path_str)
-            if not p.is_file():
-                return ""
-            with open(p, "rb") as fh:
-                fh.seek(0, os.SEEK_END)
-                size = fh.tell()
-                fh.seek(max(0, size - max_bytes), os.SEEK_SET)
-                raw = fh.read(max_bytes)
-            return raw.decode("utf-8", errors="replace")
-
         return {
             "ok": job.status == "succeeded",
             "job": job.to_dict(),
-            "stdout": _tail_text(job.stdout_path),
-            "stderr": _tail_text(job.stderr_path),
+            "stdout": _tail_log_text(job.stdout_path, max_bytes),
+            "stderr": _tail_log_text(job.stderr_path, max_bytes),
             "artifacts": [a.to_dict() for a in self.list_artifacts(job_id=job_id)],
         }
 
