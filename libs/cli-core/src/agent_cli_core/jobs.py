@@ -12,6 +12,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -24,8 +25,10 @@ CE_PARENT_CLAIM_REF = "CE_PARENT_CLAIM_REF"
 CE_JOB_ID = "CE_JOB_ID"
 
 _CREATE_NO_WINDOW = 0x08000000
+_CREATE_SUSPENDED = 0x00000004
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_STILL_ACTIVE = 259
 
 
 class _IO_COUNTERS(ctypes.Structure):
@@ -67,16 +70,21 @@ class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
 class _WindowsJobScope:
     """Contain a spawned Windows process and its descendants in a kill-on-close Job."""
 
-    def __init__(self) -> None:
-        self._handle: int = 0
+    def __init__(self, handle: int = 0) -> None:
+        self._handle: int = handle
+
+    @classmethod
+    def open(cls) -> _WindowsJobScope:
+        if sys.platform != "win32":
+            return cls(0)
         windll = getattr(ctypes, "windll", None)
-        if sys.platform != "win32" or windll is None:
-            return
+        if windll is None:
+            raise OSError("ctypes.windll is unavailable on Windows")
         k32 = windll.kernel32
         k32.CreateJobObjectW.restype = ctypes.c_void_p
         raw_h = k32.CreateJobObjectW(None, None)
         if not raw_h:
-            return
+            raise OSError("CreateJobObjectW failed while initializing job containment")
         info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
         info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         if not k32.SetInformationJobObject(
@@ -86,18 +94,34 @@ class _WindowsJobScope:
             ctypes.sizeof(info),
         ):
             k32.CloseHandle(ctypes.c_void_p(raw_h))
-            return
-        self._handle = int(raw_h)
+            raise OSError("SetInformationJobObject failed while configuring kill-on-close Job")
+        return cls(int(raw_h))
 
     def assign(self, proc: subprocess.Popen[bytes]) -> None:
-        windll = getattr(ctypes, "windll", None)
-        if not self._handle or sys.platform != "win32" or windll is None:
+        if sys.platform != "win32":
             return
+        windll = getattr(ctypes, "windll", None)
         proc_h = int(getattr(proc, "_handle", 0) or 0)
-        if proc_h:
+        if not self._handle or not proc_h or windll is None:
+            raise OSError("Missing Windows Job or process handle for child assignment")
+        ok = bool(
             windll.kernel32.AssignProcessToJobObject(
                 ctypes.c_void_p(self._handle), ctypes.c_void_p(proc_h)
             )
+        )
+        if not ok:
+            raise OSError("AssignProcessToJobObject failed; refusing to resume uncontained child")
+
+    def resume(self, proc: subprocess.Popen[bytes]) -> None:
+        if sys.platform != "win32":
+            return
+        windll = getattr(ctypes, "windll", None)
+        proc_h = int(getattr(proc, "_handle", 0) or 0)
+        if not proc_h or windll is None:
+            raise OSError("Missing Windows process handle for child resume")
+        ntstatus = int(windll.ntdll.NtResumeProcess(ctypes.c_void_p(proc_h)))
+        if ntstatus != 0:
+            raise OSError(f"NtResumeProcess failed (ntstatus=0x{ntstatus & 0xFFFFFFFF:08x})")
 
     def terminate_and_close(self) -> None:
         windll = getattr(ctypes, "windll", None)
@@ -115,6 +139,32 @@ class _WindowsJobScope:
         h = ctypes.c_void_p(self._handle)
         self._handle = 0
         windll.kernel32.CloseHandle(h)
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return False
+        h = windll.kernel32.OpenProcess(0x1000, False, pid)
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not windll.kernel32.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code)):
+                return False
+            return int(code.value) == _STILL_ACTIVE
+        finally:
+            windll.kernel32.CloseHandle(ctypes.c_void_p(h))
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def _terminate_process_scope(
@@ -198,6 +248,7 @@ class JobRecord:
     stderr_path: str
     started_at: str
     ended_at: str | None
+    idempotency_key: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -206,6 +257,7 @@ class JobRecord:
             "command": list(self.command),
             "cwd": self.cwd,
             "parent_claim_ref": self.parent_claim_ref,
+            "idempotency_key": self.idempotency_key,
             "status": self.status,
             "pid": self.pid,
             "returncode": self.returncode,
@@ -248,6 +300,7 @@ class JobLedger:
                     command_json TEXT NOT NULL,
                     cwd TEXT NOT NULL,
                     parent_claim_ref TEXT NOT NULL,
+                    idempotency_key TEXT,
                     status TEXT NOT NULL,
                     pid INTEGER,
                     returncode INTEGER,
@@ -257,6 +310,13 @@ class JobLedger:
                     ended_at TEXT
                 )
                 """
+            )
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+            if "idempotency_key" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN idempotency_key TEXT")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency_key "
+                "ON jobs(idempotency_key) WHERE idempotency_key IS NOT NULL"
             )
             conn.execute(
                 """
@@ -384,11 +444,43 @@ class JobLedger:
             stderr_path=str(row["stderr_path"]),
             started_at=str(row["started_at"]),
             ended_at=(str(row["ended_at"]) if row["ended_at"] is not None else None),
+            idempotency_key=(
+                str(row["idempotency_key"])
+                if "idempotency_key" in row.keys() and row["idempotency_key"] is not None
+                else None
+            ),
         )
 
     def _update_pid(self, job_id: str, pid: int) -> None:
         with self._connect() as conn:
             conn.execute("UPDATE jobs SET pid = ? WHERE job_id = ?", (pid, job_id))
+
+    def _await_existing_job(
+        self, existing_job: JobRecord, *, timeout: float | None
+    ) -> tuple[JobRecord, list[JobArtifact]]:
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
+        spin_without_pid = 0
+        current = existing_job
+        while current.status == "running" and current.ended_at is None:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+            refreshed = self.get_job(current.job_id)
+            if refreshed is None:
+                break
+            current = refreshed
+            if current.status != "running" or current.ended_at is not None:
+                break
+            if current.pid is None:
+                spin_without_pid += 1
+                if spin_without_pid > 100:
+                    break
+            elif not _pid_is_alive(current.pid):
+                after = self.get_job(current.job_id)
+                if after is not None:
+                    current = after
+                break
+        return current, self.list_artifacts(job_id=current.job_id)
 
     def run_command(
         self,
@@ -396,6 +488,7 @@ class JobLedger:
         *,
         name: str | None = None,
         parent_claim_ref: str = "",
+        idempotency_key: str | None = None,
         cwd: Path | None = None,
         timeout: float | None = None,
         environ: Mapping[str, str] | None = None,
@@ -404,6 +497,9 @@ class JobLedger:
             raise ValueError("job run requires a non-empty command")
         base_env = os.environ if environ is None else environ
         eff_parent_ref = (parent_claim_ref or base_env.get(CE_PARENT_CLAIM_REF, "")).strip()
+        clean_key = (
+            idempotency_key.strip() if idempotency_key and idempotency_key.strip() else None
+        )
         ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         job_id = f"job-{ts}-{secrets.token_hex(4)}"
         job_name = (name or Path(command[0]).stem or "job").strip()
@@ -413,13 +509,15 @@ class JobLedger:
         stderr_file = self.logs_dir / f"{job_id}.stderr.log"
         started = _utc_now_iso()
 
+        claimed_new = False
+        existing_job: JobRecord | None = None
         with self._connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
-                INSERT INTO jobs (
-                    job_id, name, command_json, cwd, parent_claim_ref, status,
-                    pid, returncode, stdout_path, stderr_path, started_at, ended_at
-                ) VALUES (?, ?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, NULL)
+                INSERT OR IGNORE INTO jobs (
+                    job_id, name, command_json, cwd, parent_claim_ref, idempotency_key,
+                    status, pid, returncode, stdout_path, stderr_path, started_at, ended_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, NULL)
                 """,
                 (
                     job_id,
@@ -427,11 +525,32 @@ class JobLedger:
                     json.dumps(list(command), ensure_ascii=False),
                     work_dir,
                     eff_parent_ref,
+                    clean_key,
                     str(stdout_file),
                     str(stderr_file),
                     started,
                 ),
             )
+            if cur.rowcount == 1:
+                claimed_new = True
+            elif clean_key is not None:
+                row = conn.execute(
+                    "SELECT * FROM jobs WHERE idempotency_key = ?", (clean_key,)
+                ).fetchone()
+                if row is not None:
+                    existing_job = self._row_to_job(row)
+
+        if not claimed_new:
+            assert existing_job is not None
+            if (
+                existing_job.command != tuple(command)
+                or existing_job.cwd != work_dir
+                or existing_job.parent_claim_ref != eff_parent_ref
+            ):
+                raise ValueError(
+                    f"idempotency_key {clean_key!r} is already bound to a different job invocation"
+                )
+            return self._await_existing_job(existing_job, timeout=timeout)
 
         child_env = dict(base_env)
         child_env[CE_JOB_ID] = job_id
@@ -444,8 +563,9 @@ class JobLedger:
         status = "failed"
         rc: int | None = None
         proc: subprocess.Popen[bytes] | None = None
-        win_job = _WindowsJobScope()
+        win_job = _WindowsJobScope(0)
         try:
+            win_job = _WindowsJobScope.open()
             with (
                 open(stdout_file, "wb") as out_fh,
                 open(stderr_file, "wb") as err_fh,
@@ -458,9 +578,11 @@ class JobLedger:
                         stdin=subprocess.DEVNULL,
                         stdout=out_fh,
                         stderr=err_fh,
-                        creationflags=_CREATE_NO_WINDOW,
+                        creationflags=_CREATE_NO_WINDOW | _CREATE_SUSPENDED,
                     )
                     win_job.assign(proc)
+                    self._update_pid(job_id, proc.pid)
+                    win_job.resume(proc)
                 else:
                     proc = subprocess.Popen(
                         list(command),
@@ -471,7 +593,7 @@ class JobLedger:
                         stderr=err_fh,
                         start_new_session=True,
                     )
-                self._update_pid(job_id, proc.pid)
+                    self._update_pid(job_id, proc.pid)
                 try:
                     rc = proc.wait(timeout=timeout)
                     status = "succeeded" if rc == 0 else "failed"
@@ -585,6 +707,11 @@ def run_job_cli(
     )
     p_run.add_argument("--name", help="Logical job name")
     p_run.add_argument("--claim-ref", default="", help="Override CE_PARENT_CLAIM_REF")
+    p_run.add_argument(
+        "--idempotency-key",
+        default="",
+        help="Caller-supplied key to deduplicate retries without re-running effects",
+    )
     p_run.add_argument("--timeout", type=float, help="Wall-clock timeout in seconds")
     p_run.add_argument("--dry-run", action="store_true", help="Preview job execution plan")
     p_run.add_argument("--json", action="store_true")
@@ -642,13 +769,18 @@ def run_job_cli(
         claim_ref = (
             args.claim_ref or os.environ.get(CE_PARENT_CLAIM_REF, "") or default_claim_ref
         ).strip()
+        idem_key = args.idempotency_key.strip() or None
         if args.dry_run:
             plan = DryRunPlan(
                 action=f"{prog} run",
                 tier=Tier.SAFE,
                 target=" ".join(cmd),
                 steps=(
-                    {"step": "insert-job-row", "db": str(preview_db)},
+                    {
+                        "step": "insert-job-row",
+                        "db": str(preview_db),
+                        "idempotency_key": idem_key,
+                    },
                     {
                         "step": "spawn-command",
                         "command": cmd,
@@ -661,7 +793,11 @@ def run_job_cli(
         ledger = JobLedger(db_path=db_path)
         try:
             job_rec, artifacts = ledger.run_command(
-                cmd, name=args.name, parent_claim_ref=claim_ref, timeout=args.timeout
+                cmd,
+                name=args.name,
+                parent_claim_ref=claim_ref,
+                idempotency_key=idem_key,
+                timeout=args.timeout,
             )
         except (OSError, ValueError) as exc:
             if args.json:

@@ -50,9 +50,168 @@ class DryRunPlan:
         }
 
 
+_GUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
+def _strip_yaml_comment(raw_line: str) -> str:
+    quote: str | None = None
+    for idx, ch in enumerate(raw_line):
+        if quote is not None:
+            if ch == quote:
+                quote = None
+        elif ch in {'"', "'"}:
+            quote = ch
+        elif ch == "#" and (idx == 0 or raw_line[idx - 1].isspace()):
+            return raw_line[:idx].rstrip()
+    return raw_line.rstrip()
+
+
+def _split_flow_items(inner: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    quote: str | None = None
+    for ch in inner:
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in {'"', "'"}:
+            quote = ch
+            buf.append(ch)
+        elif ch in {"{", "["}:
+            depth += 1
+            buf.append(ch)
+        elif ch in {"}", "]"}:
+            depth -= 1
+            if depth < 0:
+                raise ValueError("unbalanced closing bracket in YAML flow collection")
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            items.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if quote is not None or depth != 0:
+        raise ValueError("unterminated quote or nested YAML flow collection")
+    if buf:
+        items.append("".join(buf))
+    return items
+
+
+def _parse_yaml_scalar(raw_val: str) -> object:
+    val = raw_val.strip()
+    if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
+        return val[1:-1]
+    lowered = val.lower()
+    if lowered in {"true", "yes", "on"}:
+        return True
+    if lowered in {"false", "no", "off"}:
+        return False
+    if lowered in {"null", "~"}:
+        return None
+    if val.isdigit():
+        return int(val)
+    return val
+
+
+def _parse_yaml_value(raw_val: str) -> object:
+    val = raw_val.strip()
+    if val.startswith("{"):
+        if not val.endswith("}"):
+            raise ValueError(f"unterminated YAML flow mapping: {val}")
+        inner = val[1:-1].strip()
+        out: dict[str, object] = {}
+        if not inner:
+            return out
+        for pair in _split_flow_items(inner):
+            if ":" not in pair:
+                raise ValueError(f"invalid YAML flow mapping entry: {pair}")
+            ik, iv = pair.split(":", 1)
+            out[ik.strip().strip("\"'")] = _parse_yaml_value(iv)
+        return out
+    if val.startswith("["):
+        if not val.endswith("]"):
+            raise ValueError(f"unterminated YAML flow sequence: {val}")
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_yaml_value(item) for item in _split_flow_items(inner) if item.strip()]
+    return _parse_yaml_scalar(raw_val)
+
+
+def _parse_minimal_yaml(text: str) -> dict[str, object]:
+    root: dict[str, object] = {}
+    stack: list[
+        tuple[int, dict[str, object] | list[object], tuple[dict[str, object], str] | None]
+    ] = [(-1, root, None)]
+    for raw_line in text.splitlines():
+        line = _strip_yaml_comment(raw_line)
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        is_seq_item = stripped.startswith("- ") or stripped == "-"
+        if is_seq_item:
+            while len(stack) > 1 and (
+                stack[-1][0] > indent or (stack[-1][0] == indent and stack[-1][2] is None)
+            ):
+                stack.pop()
+        else:
+            while len(stack) > 1 and stack[-1][0] >= indent:
+                stack.pop()
+        _, container, parent_ref = stack[-1]
+        if is_seq_item:
+            item_raw = stripped[2:].strip() if stripped.startswith("- ") else ""
+            if isinstance(container, dict):
+                if container or parent_ref is None:
+                    raise ValueError("unexpected YAML sequence item inside non-empty mapping")
+                p_dict, p_key = parent_ref
+                seq: list[object] = []
+                p_dict[p_key] = seq
+                stack[-1] = (stack[-1][0], seq, parent_ref)
+                container = seq
+            container.append(_parse_yaml_value(item_raw) if item_raw else None)
+            continue
+        if ":" not in stripped or not isinstance(container, dict):
+            raise ValueError(f"unsupported YAML line: {stripped}")
+        raw_k, raw_v = stripped.split(":", 1)
+        clean_k = raw_k.strip().strip("\"'")
+        val_str = raw_v.strip()
+        if not val_str:
+            child: dict[str, object] = {}
+            container[clean_k] = child
+            stack.append((indent, child, (container, clean_k)))
+        else:
+            container[clean_k] = _parse_yaml_value(val_str)
+    return root
+
+
+def _entry_is_tripped(raw: object) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        lowered = raw.strip().lower()
+        if lowered in {"on", "enabled", "active", "normal"}:
+            return False
+        return True
+    if isinstance(raw, dict):
+        if "tripped" in raw and raw["tripped"] is False:
+            return False
+        if "enabled" in raw and raw["enabled"] is True:
+            return False
+        return True
+    return False
+
+
 def _stdlib_table_guid_tripped(guid: str, environ: Mapping[str, str]) -> bool:
-    raw_env = environ.get("CE_KILLSWITCH", "").strip().lower()
     target = guid.strip().lower()
+    if not _GUID_RE.match(target):
+        return False
+    raw_env = environ.get("CE_KILLSWITCH", "").strip().lower()
     if raw_env:
         tokens = {tok.strip() for tok in re.split(r"[,;\s]+", raw_env) if tok.strip()}
         if tokens & {"*", "all", target}:
@@ -60,93 +219,81 @@ def _stdlib_table_guid_tripped(guid: str, environ: Mapping[str, str]) -> bool:
 
     override = environ.get("CE_KILLSWITCH_TABLE_FILE", "").strip()
     if override:
-        candidates = [Path(override).expanduser()]
+        resolved = Path(override).expanduser()
+        if not resolved.is_absolute():
+            return False
+        candidates = [resolved]
     else:
         durable = environ.get("COPILOT_EXTENSIONS_DURABLE_HOME", "").strip()
         if durable:
             base = Path(durable).expanduser()
+            if not base.is_absolute():
+                return False
         else:
-            agent_home = environ.get("AGENT_HOME", "").strip()
-            home = Path(agent_home).expanduser() if agent_home else Path.home()
+            home_env = (
+                environ.get("HOME", "").strip()
+                or environ.get("USERPROFILE", "").strip()
+                or environ.get("AGENT_HOME", "").strip()
+            )
+            home = Path(home_env).expanduser() if home_env else Path.home()
             base = home / ".copilot-extensions"
         yaml_p = base / "killswitches.yaml"
         json_p = base / "killSwitches" / "killswitch-table.json"
-        candidates = [json_p] if (json_p.is_file() and not yaml_p.is_file()) else [yaml_p]
+        candidates = [json_p] if (json_p.exists() and not yaml_p.exists()) else [yaml_p]
 
     for path in candidates:
         try:
             if not path.is_file():
                 continue
-            raw = path.read_bytes()
+            with path.open("rb") as stream:
+                raw = stream.read(64 * 1024 + 1)
             if len(raw) > 64 * 1024:
                 continue
             text = raw.decode("utf-8-sig")
             stripped = text.lstrip()
             if stripped.startswith(("{", "[")):
-                doc = json.loads(text)
-                if not isinstance(doc, dict):
-                    continue
-                guids = doc.get("tripped_guids", {})
-                if isinstance(guids, list):
-                    if any(isinstance(g, str) and g.strip().lower() == target for g in guids):
-                        return True
-                elif isinstance(guids, dict):
-                    for k, v in guids.items():
-                        if isinstance(k, str) and k.strip().lower() == target:
-                            if v is True or (
-                                isinstance(v, dict)
-                                and v.get("tripped") is not False
-                                and v.get("enabled") is not True
-                            ):
-                                return True
+                data: object = json.loads(text)
             else:
-                in_guids = False
-                guids_indent = -1
-                active_match = False
-                match_indent = -1
-                active_tripped = True
-                for raw_line in text.splitlines():
-                    line = raw_line.split("#", 1)[0].rstrip()
-                    if not line.strip():
+                try:
+                    import importlib
+
+                    yaml_mod = importlib.import_module("yaml")
+                    loaded: object = yaml_mod.safe_load(text)
+                    data = {} if loaded is None else loaded
+                except ModuleNotFoundError:
+                    if ":" not in text and text.strip():
                         continue
-                    indent = len(line) - len(line.lstrip(" "))
-                    s = line.strip()
-                    if active_match and indent <= match_indent:
-                        if active_tripped:
-                            return True
-                        active_match = False
-                    if in_guids and indent <= guids_indent:
-                        in_guids = False
-                    if not in_guids and s.startswith("tripped_guids:"):
-                        in_guids = True
-                        guids_indent = indent
-                        continue
-                    if not in_guids:
-                        continue
-                    if s.startswith("- "):
-                        item = s[2:].strip().strip("\"'").lower()
-                        if item == target:
-                            return True
-                    elif ":" in s:
-                        k, v = s.split(":", 1)
-                        key = k.strip().strip("\"'").lower()
-                        val = v.strip().strip("\"'").lower()
-                        if active_match and key in {"tripped", "enabled"}:
-                            if (key == "tripped" and val in {"false", "no", "off"}) or (
-                                key == "enabled" and val in {"true", "yes", "on"}
-                            ):
-                                active_tripped = False
-                        elif key == target:
-                            if val in {"false", "no", "off", "enabled", "on", "active"}:
-                                continue
-                            if not val:
-                                active_match = True
-                                match_indent = indent
-                                active_tripped = True
-                            else:
-                                return True
-                if active_match and active_tripped:
+                    data = _parse_minimal_yaml(text)
+                except Exception:
+                    continue
+            if not isinstance(data, dict):
+                continue
+            if "contract" in data:
+                contract = data["contract"]
+                if (
+                    not isinstance(contract, dict)
+                    or contract.get("id") != "copilot-extensions.killswitch-table"
+                    or contract.get("version") != 1
+                ):
+                    continue
+            raw_guids = data.get("tripped_guids", {})
+            if isinstance(raw_guids, list):
+                if any(
+                    isinstance(g, str)
+                    and _GUID_RE.match(g.strip()) is not None
+                    and g.strip().lower() == target
+                    for g in raw_guids
+                ):
                     return True
+            elif isinstance(raw_guids, dict):
+                for k, v in raw_guids.items():
+                    if (
+                        isinstance(k, str)
+                        and _GUID_RE.match(k.strip()) is not None
+                        and k.strip().lower() == target
+                        and _entry_is_tripped(v)
+                    ):
+                        return True
         except (OSError, UnicodeError, ValueError):
             continue
     return False

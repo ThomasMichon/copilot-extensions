@@ -356,3 +356,143 @@ def test_wheel_payload_passes_promotion_artifact_bundle_validation(tmp_path: Pat
             metadata=meta_msg,
             candidate_root=repo_root,
         )
+
+
+def test_idempotency_key_replay_concurrency_and_conflict(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    db = tmp_path / "state" / "jobs.sqlite3"
+    counter_file = tmp_path / "effect-count.txt"
+    mutating_code = (
+        "import pathlib, time; "
+        f"p = pathlib.Path({str(counter_file)!r}); "
+        "cur = int(p.read_text()) if p.exists() else 0; "
+        "p.write_text(str(cur + 1)); "
+        "time.sleep(0.15); "
+        "print('effect-done')"
+    )
+    ledger = JobLedger(db_path=db)
+
+    # 1. Concurrent submissions with the same idempotency_key execute effects ONCE!
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        outcomes = list(
+            pool.map(
+                lambda _: ledger.run_command(
+                    [sys.executable, "-c", mutating_code],
+                    idempotency_key="deploy-step-1",
+                ),
+                range(5),
+            )
+        )
+    job_ids = {rec.job_id for rec, _ in outcomes}
+    assert len(job_ids) == 1
+    assert all(rec.status == "succeeded" for rec, _ in outcomes)
+    assert int(counter_file.read_text(encoding="utf-8")) == 1
+
+    # 2. Sequential CLI replay returns the existing job without re-running effects!
+    assert (
+        run_job_cli(
+            [
+                "run",
+                "--idempotency-key",
+                "deploy-step-1",
+                "--json",
+                "--",
+                sys.executable,
+                "-c",
+                mutating_code,
+            ],
+            db_path=db,
+        )
+        == 0
+    )
+    replay_payload = json.loads(capsys.readouterr().out)
+    assert replay_payload["job"]["job_id"] == next(iter(job_ids))
+    assert int(counter_file.read_text(encoding="utf-8")) == 1
+
+    # 3. Conflicting command under an existing idempotency_key fails closed!
+    with pytest.raises(ValueError, match="already bound"):
+        ledger.run_command(
+            [sys.executable, "-c", "print('different')"],
+            idempotency_key="deploy-step-1",
+        )
+
+
+def test_windows_suspended_job_assignment_failure_prevents_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_cli_core import jobs as jobs_mod
+
+    db = tmp_path / "state" / "jobs.sqlite3"
+    ledger = JobLedger(db_path=db)
+    never_created = tmp_path / "must-not-run.txt"
+    fast_child = f"import pathlib; pathlib.Path({str(never_created)!r}).write_text('ran')"
+
+    if sys.platform == "win32":
+        def fail_assign(
+            self: jobs_mod._WindowsJobScope, proc: subprocess.Popen[bytes]
+        ) -> None:
+            raise OSError("simulated AssignProcessToJobObject failure")
+
+        monkeypatch.setattr(jobs_mod._WindowsJobScope, "assign", fail_assign)
+        with pytest.raises(OSError, match="simulated AssignProcessToJobObject"):
+            ledger.run_command([sys.executable, "-c", fast_child])
+        assert not never_created.exists()
+        assert ledger.list_jobs()[0].status == "failed"
+    else:
+        # On POSIX, verify immediate first-statement descendant creation is contained in PGID.
+        gc_file = tmp_path / "fast-gc.pid"
+        fast_spawn = (
+            "import subprocess, sys, pathlib, time; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+            f"pathlib.Path({str(gc_file)!r}).write_text(str(p.pid)); "
+            "time.sleep(60)"
+        )
+        timed, _ = ledger.run_command([sys.executable, "-c", fast_spawn], timeout=0.4)
+        assert timed.status == "timed_out"
+
+
+def test_standalone_killswitch_reader_parity_with_agent_killswitch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_cli_core.planes import _stdlib_table_guid_tripped
+
+    ks_src = Path(__file__).resolve().parents[2] / "killswitch" / "src"
+    if ks_src.is_dir() and str(ks_src) not in sys.path:
+        sys.path.insert(0, str(ks_src))
+    import agent_killswitch
+
+    guid = "fd8e4b10-5c2a-4e91-8b3d-1a7c9e20f411"
+    other = "11111111-2222-3333-4444-555555555555"
+    cases = [
+        f"tripped_guids: [{guid}]\n",
+        f"tripped_guids: [{other}]\n",
+        f"tripped_guids:\n  - {guid}\n",
+        f"tripped_guids:\n  {guid}: {{tripped: false}}\n",
+        f"tripped_guids:\n  {guid}:\n    tripped: false\n",
+        f"tripped_guids:\n  {guid}: {{enabled: true}}\n",
+        f"tripped_guids:\n  {guid}: {{tripped: true, reason: rollback}}\n",
+        f"tripped_guids:\n  {guid}: false\n",
+        f"tripped_guids:\n  {guid}: true\n",
+        f"tripped_guids:\n  {guid}: on\n",
+        f"tripped_guids:\n  {guid}: off\n",
+        f"tripped_guids:\n  {guid}: emergency revert\n",
+        json.dumps({"tripped_guids": {guid: {"tripped": False}}}),
+        json.dumps({"tripped_guids": [guid]}),
+        "contract:\n  id: copilot-extensions.killswitch-table\n  version: 99\n"
+        f"tripped_guids: [{guid}]\n",
+    ]
+    for idx, content in enumerate(cases):
+        d_home = tmp_path / f"case-{idx}"
+        d_home.mkdir()
+        tbl = d_home / "killswitches.yaml"
+        tbl.write_text(content, encoding="utf-8")
+        env = {"COPILOT_EXTENSIONS_DURABLE_HOME": str(d_home)}
+        expected = agent_killswitch.tripped(guid, environ=env)
+        assert _stdlib_table_guid_tripped(guid, env) is expected, f"case {idx}: {content!r}"
+        monkeypatch.setitem(sys.modules, "yaml", None)
+        assert _stdlib_table_guid_tripped(guid, env) is expected, f"no-yaml {idx}: {content!r}"
+        monkeypatch.undo()
+
