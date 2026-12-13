@@ -5,9 +5,9 @@
 - **Branch(es):** TBD (one per phase)
 - **Created:** 2026-10-02
 - **Status:** Done; pending archive (Phase 1 and Phase 2 both complete -- CI-lane decided, networking-scope closed, admission-lease closed; no remaining Plan/Validation Plan items)
-- **Vision:** [`test-portfolio`](../../../visions/test-portfolio/README.md)'s
+- **Vision:** [`test-portfolio`](../../../../visions/test-portfolio/README.md)'s
   containment boundary and host-safe-default behaviors; relates to, without
-  changing, [`agent-containers`](../../../visions/plugins/agent-containers/README.md)'s
+  changing, [`agent-containers`](../../../../visions/plugins/agent-containers/README.md)'s
   trusted-vs-restricted venue posture.
 - **Umbrella issue:** [#5040](https://github.com/ThomasMichon/copilot-extensions/issues/5040)
 

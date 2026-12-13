@@ -9,7 +9,7 @@
 - **Branch(es):** Independent proposal and implementation PRs against `dev`
 - **Created:** 2026-11-28
 - **Status:** Done; source/release and isolated Windows qualification complete
-- **Vision:** [Vault](../../../visions/vault/README.md), especially
+- **Vision:** [Vault](../../../../visions/vault/README.md), especially
   discovery without ceremonies, honest readiness and secret-free presentation
 - **Umbrella issue:** [#14983](https://github.com/ThomasMichon/copilot-extensions/issues/14983)
 
@@ -53,9 +53,9 @@ can clear retained authentication state even without a credential read.
 The existing health-only ping supplies a narrower discovery seam; the new
 operation must also avoid ordinary dispatch's lifetime and provider processing.
 
-The [service-contract evolution pattern](../../../docs/patterns/service-contract-evolution.md)
+The [service-contract evolution pattern](../../../../docs/patterns/service-contract-evolution.md)
 requires support discovery from the actual running peer, not package-version
-equality. The [architecture principles](../../../docs/patterns/README.md)
+equality. The [architecture principles](../../../../docs/patterns/README.md)
 favor one existing owner, a proportionate boundary and portable behavior.
 This closes existing Vault vision intent; no vision amendment is proposed.
 

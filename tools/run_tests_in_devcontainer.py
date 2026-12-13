@@ -2,7 +2,7 @@
 """Run a plugin's pytest suite inside the test-isolation devcontainer.
 
 Phase 1 of the ``devcontainer-test-isolation`` effort
-(``efforts/active/devcontainer-test-isolation/README.md``): invokes the
+(``efforts/2026/12/13 devcontainer-test-isolation/README.md``): invokes the
 ``.devcontainer/test-isolation/devcontainer.json`` spec and runs
 ``tools/run-plugin-tests.py`` *inside* it, a real OS-level filesystem/
 privilege boundary atop that runner's process-level containment. Phase 2

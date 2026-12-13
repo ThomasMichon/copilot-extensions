@@ -4,11 +4,11 @@
 - **Repo:** copilot-extensions
 - **Branch(es):** independent per-slice worktrees
 - **Created:** 2026-09-14
-- **Status:** done-with-this-slice
+- **Status:** Done
 - **Vision:** agent-fabric `unattended-tiered-self-convergence`
 - **Umbrella issue:** [#2620](https://github.com/ThomasMichon/copilot-extensions/issues/2620)
-- **Related efforts:** [`agent-machines-declarative-control-plane`](../agent-machines-declarative-control-plane/README.md)
-  (the resource/reconcile engine this calls into), [`2026/09/03 unreachable-machine-maintenance`](../../2026/09/03%20unreachable-machine-maintenance/README.md)
+- **Related efforts:** [`agent-machines-declarative-control-plane`](../../../active/agent-machines-declarative-control-plane/README.md)
+  (the resource/reconcile engine this calls into), [`2026/09/03 unreachable-machine-maintenance`](../../../2026/09/03%20unreachable-machine-maintenance/README.md)
   (the fallback for machines that cannot be reached at all — this effort is
   the default posture for machines that *can* be reached but have nothing
   driving them forward between sessions)
