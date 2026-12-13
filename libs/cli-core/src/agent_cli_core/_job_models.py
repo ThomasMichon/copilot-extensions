@@ -8,6 +8,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -21,6 +22,109 @@ CE_JOB_ID = "CE_JOB_ID"
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_ACTIVE_IN_PROCESS_LOCK = threading.Lock()
+_ACTIVE_IN_PROCESS_JOBS: set[str] = set()
+
+
+class _ActiveJobLock:
+    """OS-backed exclusive file lock held across an active ``run_command`` attempt."""
+
+    def __init__(self, job_id: str, path: Path, fd: int | None) -> None:
+        self._job_id = job_id
+        self._path = path
+        self._fd = fd
+
+    @classmethod
+    def acquire(cls, job_id: str, path: Path) -> _ActiveJobLock:
+        _ensure_private_dir(path.parent, created_only=False)
+        if sys.platform != "win32" and os.name != "nt":
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+        else:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT)
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, b"1")
+            os.lseek(fd, 0, os.SEEK_SET)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        with _ACTIVE_IN_PROCESS_LOCK:
+            _ACTIVE_IN_PROCESS_JOBS.add(job_id)
+        return cls(job_id, path, fd)
+
+    def release(self, *, remove_file: bool = False) -> None:
+        fd = self._fd
+        self._fd = None
+        with _ACTIVE_IN_PROCESS_LOCK:
+            _ACTIVE_IN_PROCESS_JOBS.discard(self._job_id)
+        if fd is not None:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    with contextlib.suppress(OSError):
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        if remove_file:
+            with contextlib.suppress(OSError):
+                self._path.unlink(missing_ok=True)
+
+    @staticmethod
+    def probe_state(job_id: str, path: Path) -> str:
+        """Return ``'held'``, ``'abandoned'``, or ``'missing'`` without stealing active locks."""
+        with _ACTIVE_IN_PROCESS_LOCK:
+            if job_id in _ACTIVE_IN_PROCESS_JOBS:
+                return "held"
+        try:
+            fd = os.open(path, os.O_RDWR)
+        except FileNotFoundError:
+            return "missing"
+        except OSError:
+            return "held"
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    return "held"
+                with contextlib.suppress(OSError):
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                return "abandoned"
+            import fcntl
+
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return "held"
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            return "abandoned"
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 class _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):

@@ -757,6 +757,23 @@ def test_sqlite_init_failure_reaped_pgid_guard_and_private_permissions(
     class _LiveProc(_ReapedProc):
         returncode = None
 
+    def raise_unowned(*_a: object) -> object:
+        raise ChildProcessError()
+
+    monkeypatch.setattr(os, "P_PID", 1, raising=False)
+    monkeypatch.setattr(os, "WEXITED", 4, raising=False)
+    monkeypatch.setattr(os, "WNOWAIT", 0x01000000, raising=False)
+    monkeypatch.setattr(os, "waitid", raise_unowned, raising=False)
+    unowned_live = _LiveProc()
+    jobs_mod._terminate_process_scope(
+        unowned_live,  # type: ignore[arg-type]
+        jobs_mod._WindowsJobScope(0),
+    )
+    assert killpg_targets == [] and unowned_live.killed is False
+
+    monkeypatch.setattr(os, "waitid", lambda *_a: None, raising=False)
+    monkeypatch.setattr(os, "waitpid", lambda pid, _opts: (pid, 0), raising=False)
+    monkeypatch.setattr(os, "waitstatus_to_exitcode", lambda st: st, raising=False)
     live = _LiveProc()
     jobs_mod._terminate_process_scope(
         live,  # type: ignore[arg-type]
@@ -1048,7 +1065,76 @@ def test_posix_ownership_loss_cached_owner_probe_and_long_settling_replay(
     assert bad_scope._handle == 888
 
 
+def test_active_job_lock_abandoned_owner_and_cleanup_exception_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
 
+    from agent_cli_core import jobs as jobs_mod
 
+    db = tmp_path / "state" / "jobs.sqlite3"
+    ledger = JobLedger(db_path=db)
 
+    # 1. Cross-process owner killed mid-run releases `<job_id>.active.lock` at the OS level,
+    #    and a follower replay deterministically settles the abandoned row as `failed`!
+    ready_file = tmp_path / "owner-ready.txt"
+    lib_src = str(Path(__file__).resolve().parents[1] / "src")
+    cmd_target = [sys.executable, "-c", "pass"]
+    owner_code = (
+        f"import json, os, pathlib, sys, time; sys.path.insert(0, {lib_src!r}); "
+        "from agent_cli_core.jobs import JobLedger; "
+        "from agent_cli_core._job_models import _ActiveJobLock; "
+        f"led = JobLedger(db_path=pathlib.Path({str(db)!r})); "
+        "jid = 'job-crashed-owner-1'; "
+        "lk = _ActiveJobLock.acquire(jid, led._active_lock_path(jid)); "
+        "ctx = led._connect(); conn = ctx.__enter__(); "
+        "conn.execute(\"INSERT INTO jobs (job_id, name, command_json, cwd, parent_claim_ref, "
+        "idempotency_key, owner_pid, status, pid, returncode, stdout_path, stderr_path, "
+        "started_at, ended_at) VALUES (?, 'crashed', ?, ?, '', 'crash-key', ?, 'running', "
+        "NULL, NULL, '', '', '2026-01-01T00:00:00Z', NULL)\", "
+        f"(jid, {json.dumps(cmd_target)!r}, {str(Path.cwd().resolve())!r}, os.getpid())); "
+        "ctx.__exit__(None, None, None); "
+        f"pathlib.Path({str(ready_file)!r}).write_text('ready'); "
+        "time.sleep(30)"
+    )
+    crashed_owner = subprocess.Popen([sys.executable, "-c", owner_code])
+    try:
+        for _ in range(60):
+            if ready_file.is_file():
+                break
+            time.sleep(0.05)
+        assert ready_file.is_file()
+        assert (
+            jobs_mod._ActiveJobLock.probe_state(
+                "job-crashed-owner-1", ledger._active_lock_path("job-crashed-owner-1")
+            )
+            == "held"
+        )
+    finally:
+        crashed_owner.kill()
+        crashed_owner.wait(timeout=5.0)
 
+    crashed_rec, _ = ledger.run_command(cmd_target, idempotency_key="crash-key", timeout=3.0)
+    assert crashed_rec.status == "failed" and crashed_rec.ended_at is not None
+
+    # 2. Even if `_terminate_process_scope` raises inside `except BaseException:`, the job
+    #    row AND `.outcome.json` receipt are still finalized as `failed`!
+    def boom_update(_jid: str, _pid: int) -> None:
+        raise RuntimeError("trigger except BaseException")
+
+    def boom_terminate(*_a: object, **_kw: object) -> None:
+        raise TimeoutError("simulated Windows Job close timeout")
+
+    monkeypatch.setattr(ledger, "_update_pid", boom_update)
+    monkeypatch.setattr(jobs_mod, "_terminate_process_scope", boom_terminate)
+    with pytest.raises(TimeoutError, match="simulated Windows Job close"):
+        ledger.run_command(
+            [sys.executable, "-c", "import time; time.sleep(0.2)"],
+            idempotency_key="cleanup-boom-key",
+        )
+    monkeypatch.undo()
+
+    persisted = ledger.list_jobs()[0]
+    assert persisted.status == "failed" and persisted.ended_at is not None
+    receipt = json.loads(ledger._outcome_receipt_path(persisted.job_id).read_text("utf-8"))
+    assert receipt["status"] == "failed"

@@ -30,6 +30,7 @@ from ._job_models import (
     JobRecord as JobRecord,
 )
 from ._job_models import (
+    _ActiveJobLock,
     _ensure_private_dir,
     _init_schema_db,
     _open_private_wb,
@@ -282,6 +283,60 @@ def _wait_and_settle_posix_scope(
     return _reap_owned_posix_child(proc, ownership_lost)
 
 
+def _posix_child_still_owned(pid: int) -> bool:
+    """Confirm ``pid`` is still an unwaited child of this process before ``os.killpg``."""
+    if sys.platform == "win32" or pid <= 0:
+        return False
+    waitid_fn = getattr(os, "waitid", None)
+    p_pid = getattr(os, "P_PID", None)
+    wexited = getattr(os, "WEXITED", None)
+    wnowait = getattr(os, "WNOWAIT", None)
+    wnohang = int(getattr(os, "WNOHANG", 1))
+    if (
+        callable(waitid_fn)
+        and p_pid is not None
+        and wexited is not None
+        and wnowait is not None
+    ):
+        try:
+            waitid_fn(p_pid, pid, int(wexited) | int(wnowait) | wnohang)
+            return True
+        except ChildProcessError:
+            return False
+        except OSError:
+            pass
+    my_pid = os.getpid()
+    if _HAS_PROCFS:
+        try:
+            stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        rpar = stat_txt.rfind(")")
+        if rpar == -1:
+            return False
+        fields = stat_txt[rpar + 1 :].strip().split()
+        try:
+            return len(fields) >= 2 and int(fields[1]) == my_pid
+        except ValueError:
+            return False
+    try:
+        ps_proc = subprocess.run(
+            ["ps", "-o", "ppid=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if ps_proc.returncode != 0:
+        return False
+    try:
+        return int((ps_proc.stdout or "").strip()) == my_pid
+    except ValueError:
+        return False
+
+
 def _terminate_process_scope(
     proc: subprocess.Popen[bytes] | None,
     win_job: _WindowsJobScope,
@@ -297,18 +352,23 @@ def _terminate_process_scope(
                     proc.kill()
                 proc.wait(timeout=5)
         return
-    if ownership_lost or proc is None or proc.returncode is not None:
+    if (
+        ownership_lost
+        or proc is None
+        or proc.returncode is not None
+        or not _posix_child_still_owned(proc.pid)
+    ):
         _drain_sentinel_pipe(sentinel_r, max_wait=2.0)
         return
     kill_sig = int(getattr(signal, "SIGKILL", signal.SIGTERM))
     try:
         os.killpg(proc.pid, kill_sig)
     except (ProcessLookupError, PermissionError, OSError):
-        with contextlib.suppress(OSError):
-            proc.kill()
+        if _posix_child_still_owned(proc.pid):
+            with contextlib.suppress(OSError):
+                proc.kill()
     _drain_sentinel_pipe(sentinel_r, max_wait=2.0)
-    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-        proc.wait(timeout=5)
+    _reap_owned_posix_child(proc, [False])
 
 
 class JobLedger:
@@ -485,6 +545,9 @@ class JobLedger:
                 (job_id,),
             )
 
+    def _active_lock_path(self, job_id: str) -> Path:
+        return self.logs_dir / f"{job_id}.active.lock"
+
     def _outcome_receipt_path(self, job_id: str) -> Path:
         return self.logs_dir / f"{job_id}.outcome.json"
 
@@ -560,9 +623,8 @@ class JobLedger:
         poll_sleep = 0.02
         dead_owner_since: float | None = None
         dead_owner_polls = 0
-        child_exited_since: float | None = None
-        child_exited_polls = 0
         current = existing_job
+        lock_path = self._active_lock_path(current.job_id)
         while current.status == "running" and current.ended_at is None:
             recovered = self._recover_from_receipt(current)
             if recovered is not None:
@@ -587,45 +649,42 @@ class JobLedger:
             if recovered is not None:
                 current = recovered
                 break
-            owner_alive = (
-                _probe_wait_pid(current.owner_pid, ps_alive_until)
-                if current.owner_pid is not None
-                else False
-            )
-            child_alive = (
-                current.pid is not None
-                and _probe_wait_pid(current.pid, ps_alive_until)
-            )
-            now = time.monotonic()
-            if child_alive or (owner_alive and current.pid is None):
+            lock_state = _ActiveJobLock.probe_state(current.job_id, lock_path)
+            if lock_state == "held":
                 dead_owner_since = None
                 dead_owner_polls = 0
-                child_exited_since = None
-                child_exited_polls = 0
                 poll_sleep = min(0.20, poll_sleep * 1.6)
                 continue
-            poll_sleep = 0.05
-            if owner_alive:
-                dead_owner_since = None
-                dead_owner_polls = 0
-                if child_exited_since is None:
-                    child_exited_since = now
-                child_exited_polls += 1
-                grace_s = 5.0 if current.settling else 0.45
-                if child_exited_polls < 2 or (now - child_exited_since) < grace_s:
+            refreshed_after = self.get_job(current.job_id)
+            if refreshed_after is not None:
+                current = refreshed_after
+            if current.status != "running" or current.ended_at is not None:
+                break
+            recovered_late = self._recover_from_receipt(current)
+            if recovered_late is not None:
+                current = recovered_late
+                break
+            if lock_state == "missing":
+                owner_alive = (
+                    _probe_wait_pid(current.owner_pid, ps_alive_until)
+                    if current.owner_pid is not None
+                    else False
+                )
+                child_alive = current.pid is not None and _probe_wait_pid(
+                    current.pid, ps_alive_until
+                )
+                if owner_alive or child_alive:
+                    dead_owner_since = None
+                    dead_owner_polls = 0
+                    poll_sleep = min(0.20, poll_sleep * 1.6)
                     continue
-            else:
-                child_exited_since = None
-                child_exited_polls = 0
+                poll_sleep = 0.05
+                now = time.monotonic()
                 if dead_owner_since is None:
                     dead_owner_since = now
                 dead_owner_polls += 1
                 if dead_owner_polls < 2 or (now - dead_owner_since) < 0.12:
                     continue
-            recovered_late = self._recover_from_receipt(current)
-            if recovered_late is not None:
-                current = recovered_late
-                break
             with contextlib.suppress(OSError, sqlite3.Error):
                 with self._connect() as conn:
                     conn.execute(
@@ -633,6 +692,8 @@ class JobLedger:
                         "WHERE job_id = ? AND status = 'running'",
                         (_utc_now_iso(), current.job_id),
                     )
+            with contextlib.suppress(OSError):
+                lock_path.unlink(missing_ok=True)
             after = self.get_job(current.job_id)
             if after is not None and after.status != "running":
                 current = after
@@ -683,99 +744,78 @@ class JobLedger:
         stderr_file = self.logs_dir / f"{job_id}.stderr.log"
         started = _utc_now_iso()
 
+        active_lock = _ActiveJobLock.acquire(job_id, self._active_lock_path(job_id))
         claimed_new = False
+        terminal_persisted = False
         existing_job: JobRecord | None = None
-        with self._connect() as conn:
-            cur = conn.execute(
-                """
-                INSERT OR IGNORE INTO jobs (
-                    job_id, name, command_json, cwd, parent_claim_ref, idempotency_key,
-                    owner_pid, status, pid, returncode, stdout_path, stderr_path,
-                    started_at, ended_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, NULL)
-                """,
-                (
-                    job_id,
-                    job_name,
-                    json.dumps(list(command), ensure_ascii=False),
-                    work_dir,
-                    eff_parent_ref,
-                    clean_key,
-                    os.getpid(),
-                    str(stdout_file),
-                    str(stderr_file),
-                    started,
-                ),
-            )
-            if cur.rowcount == 1:
-                claimed_new = True
-            elif clean_key is not None:
-                row = conn.execute(
-                    "SELECT * FROM jobs WHERE idempotency_key = ?", (clean_key,)
-                ).fetchone()
-                if row is not None:
-                    existing_job = self._row_to_job(row)
-
-        if not claimed_new:
-            assert existing_job is not None
-            if (
-                existing_job.command != tuple(command)
-                or existing_job.cwd != work_dir
-                or existing_job.parent_claim_ref != eff_parent_ref
-            ):
-                raise ValueError(
-                    f"idempotency_key {clean_key!r} is already bound to a different job invocation"
-                )
-            return self._await_existing_job(existing_job, timeout=timeout)
-
-        child_env = dict(base_env)
-        child_env[CE_JOB_ID] = job_id
-        child_env["CE_JOBS_DB_FILE"] = str(self.db_path)
-        if eff_parent_ref:
-            child_env[CE_PARENT_CLAIM_REF] = eff_parent_ref
-        else:
-            child_env.pop(CE_PARENT_CLAIM_REF, None)
-
-        status = "failed"
-        rc: int | None = None
-        proc: subprocess.Popen[bytes] | None = None
-        sentinel_r: int | None = None
-        sentinel_w: int | None = None
-        ownership_lost: list[bool] = [False]
-        win_job = _WindowsJobScope(0)
         try:
-            _require_posix_sigchld_default()
-            win_job = _WindowsJobScope.open()
-            with (
-                _open_private_wb(stdout_file) as out_fh,
-                _open_private_wb(stderr_file) as err_fh,
-            ):
-                if sys.platform == "win32":
-                    proc = subprocess.Popen(
-                        list(command),
-                        cwd=work_dir,
-                        env=child_env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=out_fh,
-                        stderr=err_fh,
-                        creationflags=_CREATE_NO_WINDOW | _CREATE_SUSPENDED,
+            with self._connect() as conn:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO jobs (
+                        job_id, name, command_json, cwd, parent_claim_ref, idempotency_key,
+                        owner_pid, status, pid, returncode, stdout_path, stderr_path,
+                        started_at, ended_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, NULL)
+                    """,
+                    (
+                        job_id,
+                        job_name,
+                        json.dumps(list(command), ensure_ascii=False),
+                        work_dir,
+                        eff_parent_ref,
+                        clean_key,
+                        os.getpid(),
+                        str(stdout_file),
+                        str(stderr_file),
+                        started,
+                    ),
+                )
+                if cur.rowcount == 1:
+                    claimed_new = True
+                elif clean_key is not None:
+                    row = conn.execute(
+                        "SELECT * FROM jobs WHERE idempotency_key = ?", (clean_key,)
+                    ).fetchone()
+                    if row is not None:
+                        existing_job = self._row_to_job(row)
+
+            if not claimed_new:
+                active_lock.release(remove_file=True)
+                assert existing_job is not None
+                if (
+                    existing_job.command != tuple(command)
+                    or existing_job.cwd != work_dir
+                    or existing_job.parent_claim_ref != eff_parent_ref
+                ):
+                    raise ValueError(
+                        f"idempotency_key {clean_key!r} is already bound to a different job invocation"
                     )
-                    win_job.assign(proc)
-                    self._update_pid(job_id, proc.pid)
-                    win_job.resume(proc)
-                    try:
-                        rc = proc.wait(timeout=timeout)
-                        self._mark_settling(job_id)
-                        win_job.terminate_and_close()
-                        status = "succeeded" if rc == 0 else "failed"
-                    except subprocess.TimeoutExpired:
-                        _terminate_process_scope(proc, win_job)
-                        rc = 124
-                        status = "timed_out"
-                else:
-                    sentinel_r, sentinel_w = os.pipe()
-                    os.set_inheritable(sentinel_w, True)
-                    try:
+                return self._await_existing_job(existing_job, timeout=timeout)
+
+            child_env = dict(base_env)
+            child_env[CE_JOB_ID] = job_id
+            child_env["CE_JOBS_DB_FILE"] = str(self.db_path)
+            if eff_parent_ref:
+                child_env[CE_PARENT_CLAIM_REF] = eff_parent_ref
+            else:
+                child_env.pop(CE_PARENT_CLAIM_REF, None)
+
+            status = "failed"
+            rc: int | None = None
+            proc: subprocess.Popen[bytes] | None = None
+            sentinel_r: int | None = None
+            sentinel_w: int | None = None
+            ownership_lost: list[bool] = [False]
+            win_job = _WindowsJobScope(0)
+            try:
+                _require_posix_sigchld_default()
+                win_job = _WindowsJobScope.open()
+                with (
+                    _open_private_wb(stdout_file) as out_fh,
+                    _open_private_wb(stderr_file) as err_fh,
+                ):
+                    if sys.platform == "win32":
                         proc = subprocess.Popen(
                             list(command),
                             cwd=work_dir,
@@ -783,63 +823,93 @@ class JobLedger:
                             stdin=subprocess.DEVNULL,
                             stdout=out_fh,
                             stderr=err_fh,
-                            start_new_session=True,
-                            pass_fds=(sentinel_w,),
+                            creationflags=_CREATE_NO_WINDOW | _CREATE_SUSPENDED,
                         )
-                    finally:
-                        os.close(sentinel_w)
-                        sentinel_w = None
-                    self._update_pid(job_id, proc.pid)
-                    try:
-                        rc = _wait_and_settle_posix_scope(
-                            proc,
-                            sentinel_r,
-                            timeout=timeout,
-                            command=command,
-                            ownership_lost=ownership_lost,
-                            on_settling=lambda: self._mark_settling(job_id),
-                        )
-                        status = (
-                            "succeeded"
-                            if (not ownership_lost[0] and rc == 0)
-                            else "failed"
-                        )
-                    except subprocess.TimeoutExpired:
-                        _terminate_process_scope(
-                            proc,
-                            win_job,
-                            sentinel_r=sentinel_r,
-                            ownership_lost=ownership_lost[0],
-                        )
-                        rc = 124
-                        status = "timed_out"
-        except BaseException:
-            _terminate_process_scope(
-                proc, win_job, sentinel_r=sentinel_r, ownership_lost=ownership_lost[0]
-            )
-            with contextlib.suppress(Exception):
-                with self._connect() as conn:
-                    conn.execute(
-                        "UPDATE jobs SET status = 'failed', returncode = ?, ended_at = ? "
-                        "WHERE job_id = ?",
-                        (rc, _utc_now_iso(), job_id),
+                        win_job.assign(proc)
+                        self._update_pid(job_id, proc.pid)
+                        win_job.resume(proc)
+                        try:
+                            rc = proc.wait(timeout=timeout)
+                            self._mark_settling(job_id)
+                            win_job.terminate_and_close()
+                            status = "succeeded" if rc == 0 else "failed"
+                        except subprocess.TimeoutExpired:
+                            _terminate_process_scope(proc, win_job)
+                            rc = 124
+                            status = "timed_out"
+                    else:
+                        sentinel_r, sentinel_w = os.pipe()
+                        os.set_inheritable(sentinel_w, True)
+                        try:
+                            proc = subprocess.Popen(
+                                list(command),
+                                cwd=work_dir,
+                                env=child_env,
+                                stdin=subprocess.DEVNULL,
+                                stdout=out_fh,
+                                stderr=err_fh,
+                                start_new_session=True,
+                                pass_fds=(sentinel_w,),
+                            )
+                        finally:
+                            os.close(sentinel_w)
+                            sentinel_w = None
+                        self._update_pid(job_id, proc.pid)
+                        try:
+                            rc = _wait_and_settle_posix_scope(
+                                proc,
+                                sentinel_r,
+                                timeout=timeout,
+                                command=command,
+                                ownership_lost=ownership_lost,
+                                on_settling=lambda: self._mark_settling(job_id),
+                            )
+                            status = (
+                                "succeeded"
+                                if (not ownership_lost[0] and rc == 0)
+                                else "failed"
+                            )
+                        except subprocess.TimeoutExpired:
+                            _terminate_process_scope(
+                                proc,
+                                win_job,
+                                sentinel_r=sentinel_r,
+                                ownership_lost=ownership_lost[0],
+                            )
+                            rc = 124
+                            status = "timed_out"
+            except BaseException:
+                try:
+                    _terminate_process_scope(
+                        proc, win_job, sentinel_r=sentinel_r, ownership_lost=ownership_lost[0]
                     )
-            raise
-        finally:
-            if sentinel_w is not None:
-                with contextlib.suppress(OSError):
-                    os.close(sentinel_w)
-            if sentinel_r is not None:
-                with contextlib.suppress(OSError):
-                    os.close(sentinel_r)
-            win_job.close()
+                finally:
+                    err_ended = _utc_now_iso()
+                    self._write_outcome_receipt(job_id, "failed", rc, err_ended)
+                    terminal_persisted = self._outcome_receipt_path(job_id).is_file()
+                    with contextlib.suppress(Exception):
+                        self._finalize_job_row(job_id, "failed", rc, err_ended)
+                        terminal_persisted = True
+                raise
+            finally:
+                if sentinel_w is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(sentinel_w)
+                if sentinel_r is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(sentinel_r)
+                win_job.close()
 
-        ended_ts = _utc_now_iso()
-        self._write_outcome_receipt(job_id, status, rc, ended_ts)
-        self._finalize_job_row(job_id, status, rc, ended_ts)
-        final_job = self.get_job(job_id)
-        assert final_job is not None
-        return final_job, self.list_artifacts(job_id=job_id)
+            ended_ts = _utc_now_iso()
+            self._write_outcome_receipt(job_id, status, rc, ended_ts)
+            terminal_persisted = self._outcome_receipt_path(job_id).is_file()
+            self._finalize_job_row(job_id, status, rc, ended_ts)
+            terminal_persisted = True
+            final_job = self.get_job(job_id)
+            assert final_job is not None
+            return final_job, self.list_artifacts(job_id=job_id)
+        finally:
+            active_lock.release(remove_file=(not claimed_new or terminal_persisted))
 
     def collect(self, job_id: str, *, max_bytes: int = 32768) -> dict[str, object]:
         job = self.get_job(job_id)
