@@ -1465,6 +1465,42 @@ def test_read_warm_snapshot_and_watch_cache_reuse_default_runtime_home(
     assert connected_homes == [fake_home, fake_home]
 
 
+def test_select_complete_slot_skips_versions_iterdir_when_current_marker_valid(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Valid ``current-version`` resolves without enumerating historical ``versions/*``."""
+    from collections.abc import Iterator
+    import os as _os
+    from worktree_manager import agent_plugin_runtime as apr
+
+    root = tmp_path / ".agent-worktrees"
+    versions = root / "versions"
+    active = versions / "1.42.5-dev1"
+    for slot in (active, versions / "1.40.0-dev1"):
+        py = slot / ("Scripts/python.exe" if _os.name == "nt" else "bin/python")
+        py.parent.mkdir(parents=True, exist_ok=True)
+        py.write_text("", encoding="utf-8")
+        (slot / ".install-complete.json").write_text("{}", encoding="utf-8")
+    (root / "current-version").write_text("1.42.5-dev1\n", encoding="utf-8")
+
+    real_iterdir = Path.iterdir
+    iterdir_calls: list[Path] = []
+
+    def _spy_iterdir(self: Path) -> Iterator[Path]:
+        if self == versions:
+            iterdir_calls.append(self)
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", _spy_iterdir)
+    assert apr._select_complete_slot(root) == active.resolve()
+    assert iterdir_calls == []
+
+    # Removing the active marker falls back to enumerating versions/.
+    (root / "current-version").unlink()
+    assert apr._select_complete_slot(root) == active.resolve()
+    assert len(iterdir_calls) == 1
+
+
 
 
 
