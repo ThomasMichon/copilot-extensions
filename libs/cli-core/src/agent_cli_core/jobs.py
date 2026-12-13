@@ -464,11 +464,72 @@ class JobLedger:
         with self._connect() as conn:
             conn.execute("UPDATE jobs SET pid = ? WHERE job_id = ?", (pid, job_id))
 
-    def _finalize_job_row(self, job_id: str, status: str, rc: int | None) -> None:
+    def _outcome_receipt_path(self, job_id: str) -> Path:
+        return self.logs_dir / f"{job_id}.outcome.json"
+
+    def _write_outcome_receipt(
+        self, job_id: str, status: str, rc: int | None, ended_at: str
+    ) -> None:
+        path = self._outcome_receipt_path(job_id)
+        tmp = path.with_suffix(".json.tmp")
+        with contextlib.suppress(OSError):
+            self.logs_dir.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(
+                json.dumps(
+                    {"status": status, "returncode": rc, "ended_at": ended_at},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(tmp, path)
+
+    def _recover_from_receipt(self, current: JobRecord) -> JobRecord | None:
+        receipt_path = self._outcome_receipt_path(current.job_id)
+        try:
+            raw = json.loads(receipt_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict) or not isinstance(raw.get("status"), str):
+            return None
+        rec_status = str(raw["status"])
+        raw_rc = raw.get("returncode")
+        rec_rc = int(raw_rc) if isinstance(raw_rc, int) else None
+        rec_ended = str(raw.get("ended_at") or _utc_now_iso())
+        with contextlib.suppress(OSError, sqlite3.Error):
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE jobs SET status = ?, returncode = ?, ended_at = ? "
+                    "WHERE job_id = ? AND status = 'running'",
+                    (rec_status, rec_rc, rec_ended, current.job_id),
+                )
+        reloaded = self.get_job(current.job_id)
+        if reloaded is not None and reloaded.status != "running":
+            return reloaded
+        return JobRecord(
+            job_id=current.job_id,
+            name=current.name,
+            command=current.command,
+            cwd=current.cwd,
+            parent_claim_ref=current.parent_claim_ref,
+            status=rec_status,
+            pid=current.pid,
+            returncode=rec_rc,
+            stdout_path=current.stdout_path,
+            stderr_path=current.stderr_path,
+            started_at=current.started_at,
+            ended_at=rec_ended,
+            idempotency_key=current.idempotency_key,
+            owner_pid=current.owner_pid,
+        )
+
+    def _finalize_job_row(
+        self, job_id: str, status: str, rc: int | None, ended_at: str | None = None
+    ) -> None:
+        eff_ended = ended_at or _utc_now_iso()
         with self._connect() as conn:
             conn.execute(
                 "UPDATE jobs SET status = ?, returncode = ?, ended_at = ? WHERE job_id = ?",
-                (status, rc, _utc_now_iso(), job_id),
+                (status, rc, eff_ended, job_id),
             )
 
     def _await_existing_job(
@@ -476,8 +537,13 @@ class JobLedger:
     ) -> tuple[JobRecord, list[JobArtifact]]:
         deadline = (time.monotonic() + timeout) if timeout is not None else None
         dead_owner_polls = 0
+        child_exited_polls = 0
         current = existing_job
         while current.status == "running" and current.ended_at is None:
+            recovered = self._recover_from_receipt(current)
+            if recovered is not None:
+                current = recovered
+                break
             if deadline is not None and time.monotonic() >= deadline:
                 break
             time.sleep(0.02)
@@ -487,27 +553,60 @@ class JobLedger:
             current = refreshed
             if current.status != "running" or current.ended_at is not None:
                 break
+            recovered = self._recover_from_receipt(current)
+            if recovered is not None:
+                current = recovered
+                break
             owner_alive = (
                 _pid_is_alive(current.owner_pid)
                 if current.owner_pid is not None
                 else False
             )
             child_alive = current.pid is not None and _pid_is_alive(current.pid)
-            if owner_alive or child_alive:
+            if child_alive:
                 dead_owner_polls = 0
+                child_exited_polls = 0
                 continue
-            dead_owner_polls += 1
-            if dead_owner_polls >= 6:
+            if owner_alive:
+                child_exited_polls += 1
+                if child_exited_polls < 25:
+                    continue
+            else:
+                dead_owner_polls += 1
+                if dead_owner_polls < 6:
+                    continue
+            recovered_late = self._recover_from_receipt(current)
+            if recovered_late is not None:
+                current = recovered_late
+                break
+            with contextlib.suppress(OSError, sqlite3.Error):
                 with self._connect() as conn:
                     conn.execute(
                         "UPDATE jobs SET status = 'failed', ended_at = ? "
                         "WHERE job_id = ? AND status = 'running'",
                         (_utc_now_iso(), current.job_id),
                     )
-                after = self.get_job(current.job_id)
-                if after is not None:
-                    current = after
-                break
+            after = self.get_job(current.job_id)
+            if after is not None and after.status != "running":
+                current = after
+            else:
+                current = JobRecord(
+                    job_id=current.job_id,
+                    name=current.name,
+                    command=current.command,
+                    cwd=current.cwd,
+                    parent_claim_ref=current.parent_claim_ref,
+                    status="failed",
+                    pid=current.pid,
+                    returncode=current.returncode,
+                    stdout_path=current.stdout_path,
+                    stderr_path=current.stderr_path,
+                    started_at=current.started_at,
+                    ended_at=_utc_now_iso(),
+                    idempotency_key=current.idempotency_key,
+                    owner_pid=current.owner_pid,
+                )
+            break
         return current, self.list_artifacts(job_id=current.job_id)
 
     def run_command(
@@ -644,7 +743,9 @@ class JobLedger:
         finally:
             win_job.close()
 
-        self._finalize_job_row(job_id, status, rc)
+        ended_ts = _utc_now_iso()
+        self._write_outcome_receipt(job_id, status, rc, ended_ts)
+        self._finalize_job_row(job_id, status, rc, ended_ts)
         final_job = self.get_job(job_id)
         assert final_job is not None
         return final_job, self.list_artifacts(job_id=job_id)

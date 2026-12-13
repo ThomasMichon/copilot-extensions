@@ -430,10 +430,12 @@ def test_idempotency_key_replay_concurrency_and_conflict(
     orig_finalize = ledger._finalize_job_row
     child_exited_evt = threading.Event()
 
-    def slow_finalize(job_id: str, status: str, rc: int | None) -> None:
+    def slow_finalize(
+        job_id: str, status: str, rc: int | None, ended_at: str | None = None
+    ) -> None:
         child_exited_evt.set()
         time.sleep(0.18)
-        orig_finalize(job_id, status, rc)
+        orig_finalize(job_id, status, rc, ended_at)
 
     monkeypatch.setattr(ledger, "_finalize_job_row", slow_finalize)
     fast_ok = [sys.executable, "-c", "pass"]
@@ -477,6 +479,34 @@ def test_idempotency_key_replay_concurrency_and_conflict(
         )
     abandoned_rec, _ = ledger.run_command(fast_ok, idempotency_key="abandoned-key")
     assert abandoned_rec.status == "failed"
+
+    # 5. Failed final DB write after child exit recovers known outcome from sidecar receipt
+    #    on same-key replay in a long-lived caller (alive owner_pid, no timeout) without
+    #    hanging or re-running effects!
+    once_counter = tmp_path / "failed-final-write-count.txt"
+    once_cmd = [
+        sys.executable,
+        "-c",
+        (
+            f"import pathlib; p = pathlib.Path({str(once_counter)!r}); "
+            "p.write_text(str((int(p.read_text()) if p.exists() else 0) + 1))"
+        ),
+    ]
+
+    def raising_finalize(
+        job_id: str, status: str, rc: int | None, ended_at: str | None = None
+    ) -> None:
+        raise RuntimeError("simulated final SQLite write failure")
+
+    monkeypatch.setattr(ledger, "_finalize_job_row", raising_finalize)
+    with pytest.raises(RuntimeError, match="simulated final SQLite write"):
+        ledger.run_command(once_cmd, idempotency_key="failed-final-write")
+    monkeypatch.setattr(ledger, "_finalize_job_row", orig_finalize)
+    assert int(once_counter.read_text(encoding="utf-8")) == 1
+
+    recovered_rec, _ = ledger.run_command(once_cmd, idempotency_key="failed-final-write")
+    assert recovered_rec.status == "succeeded" and recovered_rec.returncode == 0
+    assert int(once_counter.read_text(encoding="utf-8")) == 1
 
 
 def test_windows_suspended_job_assignment_failure_prevents_execution(
