@@ -37,12 +37,19 @@ async def _hold_launch_posture(
     index = manager._host_index
     if index is None:
         return
+    from .hosted_transport_launch import is_hosted_transport
+
     current = index.get(session.session_id)
     if launch_identity(current) != launch_identity(rec):
         current = rec  # no longer indexed: the fence below refuses it
     extra = dict(getattr(current, "extra", {}) or {})
-    posture = {"unreapable": True, **({"manual_permissions": True} if manual else {})}
-    if all(extra.get(key) is True for key in posture):
+    # A hosted command transport runs no local agent with hidden sub-agents: its
+    # settled turn is enough to free it, so only a local agent launch is marked.
+    posture = {
+        **({} if is_hosted_transport(current) else {"unreapable": True}),
+        **({"manual_permissions": True} if manual else {}),
+    }
+    if not posture or all(extra.get(key) is True for key in posture):
         return
     await manager._fence_launch_off_loop(
         session.session_id, current, replacement=dataclasses.replace(

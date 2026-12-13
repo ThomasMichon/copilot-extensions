@@ -1218,3 +1218,75 @@ async def test_reaping_stop_keeps_host_with_work_found_while_settling(
     client.session_host_client.detach.assert_awaited_once_with(False)
     assert s.client is None and s.status == SessionStatus.STOPPED
     await _assert_successor_keeps_marked_launch(mgr, tmp_path, monkeypatch)
+
+
+# -- the unreapable posture and forced stops ---------------------------------
+
+
+@pytest.mark.asyncio
+async def test_marked_launch_is_never_reported_reapable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A marked launch reads as not reapable everywhere: in the STATUS beat, on the
+    # stop's DETACH (a legacy-policy Host would otherwise self-reap) and in sweeps.
+    mgr = _mgr(tmp_path)
+    s, client, reap = _busy_ready_session(mgr, monkeypatch)
+    index = mgr._host_index
+    assert index is not None
+    index.remove("s1")
+    _host(mgr, extra={"unreapable": True})
+    host = client.session_host_client
+
+    assert mgr._host_reapable(s) is False
+    await mgr._notify_host_reapable(s)
+    host.send_status.assert_awaited_once_with(False)
+
+    await mgr.stop_session("s1", reap_host=False)
+
+    host.detach.assert_awaited_once_with(False)
+    reap.assert_not_awaited()
+    assert s.status == SessionStatus.STOPPED and is_unreapable(index.get("s1"))
+
+
+@pytest.mark.asyncio
+async def test_plain_stop_keeps_host_with_work_found_while_settling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Not only a reaping stop: a plain stop that finds work while its turn settles
+    # also marks the launch first and detaches it as not reapable.
+    mgr = _mgr(tmp_path)
+    s, client, reap = _busy_ready_session(mgr, monkeypatch)
+
+    async def settle(_session: Session) -> None:
+        _start_background_task(client)
+
+    monkeypatch.setattr(mgr, "_settle_stopped_turn", settle)
+    monkeypatch.setattr(mgr, "_rec_host_alive", lambda _rec: True)
+
+    await mgr.stop_session("s1", reap_host=False)
+
+    client.session_host_client.detach.assert_awaited_once_with(False)
+    index = mgr._host_index
+    assert index is not None and is_unreapable(index.get("s1"))
+    assert s.client is None and s.status == SessionStatus.STOPPED
+    s.updated_at = time.time() - 120  # past the TTL
+    assert await mgr.sweep_idle_sessions() == 0
+    reap.assert_not_awaited()
+    await _assert_successor_keeps_marked_launch(mgr, tmp_path, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_forced_reaping_stop_frees_an_unsettled_adopted_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # ``force`` overrides the protection: an adopted turn that cannot confirm it
+    # settled is still reaped when the caller forces the reap.
+    mgr = _mgr(tmp_path)
+    s, client, reap = _busy_ready_session(mgr, monkeypatch)
+    client.adopted_hosted_turn = True
+    client.session_host_client = None  # the Host cannot confirm the turn settled
+
+    await mgr.stop_session("s1", force=True, reap_host=True)
+
+    reap.assert_awaited_once()
+    assert s.status == SessionStatus.STOPPED

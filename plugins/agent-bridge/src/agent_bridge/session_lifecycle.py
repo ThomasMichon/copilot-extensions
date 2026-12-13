@@ -66,9 +66,10 @@ class _SessionLifecycleMixin:
         (dotfiles#1661): only the local prompt task + ACP client are torn down
         and the host + child + turn survive for reattach.
 
-        ``preserve_if_busy``: background work found once the turn is settled and its
-        task cancelled, or an unsettled adopted turn on any stop, marks ``launch_rec``
-        unreapable before the detach (raising, client and Host kept, if unflushable).
+        ``preserve_if_busy`` (a non-forced stop): background work or an unsettled
+        adopted turn found once the turn is settled and its task cancelled marks
+        ``launch_rec`` unreapable before the detach (raising, client and Host kept, if
+        unflushable).
         """
         self = cast("SessionManager", self)
 
@@ -119,8 +120,8 @@ class _SessionLifecycleMixin:
                     with contextlib.suppress(BaseException):
                         await task
         require_exact_client()
-        busy = is_adopted(session.client) or (
-            preserve_if_busy and session.has_active_background_tasks)
+        busy = preserve_if_busy and (
+            is_adopted(session.client) or session.has_active_background_tasks)
         if busy:  # mark the launch before the detach; unmarkable, this raises first
             await self._persist_unreapable(session.session_id, launch_rec)
         if not detached_early:
@@ -543,7 +544,7 @@ class _SessionLifecycleMixin:
                     busy = await self._quiesce_session(
                         session, cancel_turn=cancel_turn,
                         preserve_host=allow_background_recovery and not reap_host,
-                        preserve_if_busy=reap_host and not force, launch_rec=rec,
+                        preserve_if_busy=not force, launch_rec=rec,
                     )
             except Exception as exc:
                 if exact:
@@ -560,7 +561,7 @@ class _SessionLifecycleMixin:
                 except ValueError as exc:
                     raise RuntimeError("native_stop_unconfirmed") from exc
             # Work that survived the stop keeps its Host: its launch is marked (durably).
-            preserve_work = busy or (not force and rec is not None and is_unreapable(rec))
+            preserve_work = not force and (busy or (rec is not None and is_unreapable(rec)))
             relays: list[Any] = []
 
             def commit_stopped() -> None:
