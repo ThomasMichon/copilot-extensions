@@ -9,8 +9,7 @@ description: >-
 
 # Controlling Copilot updates
 
-Use the exact Agent Machines executable from this session's command catalog,
-written below as `<agent-machines catalog argv[0]>`. These operations change
+Invoke `agent-machines` directly on `PATH` (`~/.local/bin`, with `.local/bin/agent-machines` in the session folder available as a fallback when `PATH` was not inherited). These operations change
 live user settings, not repository policy. The complete contract and limitations
 are in `../../docs/copilot-cli.md`.
 
@@ -22,8 +21,8 @@ guest environment that is not declared. On each target, use its own actual
 Agent Machines invocation:
 
 ```text
-<agent-machines catalog argv[0]> copilot-cli status --json
-<agent-machines catalog argv[0]> copilot-cli versions --json
+agent-machines copilot-cli status --json
+agent-machines copilot-cli versions --json
 ```
 
 Record the live preference, channel, native version answer, inherited/user
@@ -41,9 +40,9 @@ then replay another form on a parser-looking error.
 Preview before application:
 
 ```text
-<agent-machines catalog argv[0]> copilot-cli auto-update on --json
-<agent-machines catalog argv[0]> copilot-cli auto-update on --apply --clear-overrides --json
-<agent-machines catalog argv[0]> copilot-cli auto-update off --apply --json
+agent-machines copilot-cli auto-update on --json
+agent-machines copilot-cli auto-update on --apply --clear-overrides --json
+agent-machines copilot-cli auto-update off --apply --json
 ```
 
 Use `--clear-overrides` only when removing the named stale update/package
@@ -62,10 +61,10 @@ unfinished coverage, not a successful fleet-wide change.
 ## 3. Update or deliberately choose a version
 
 ```text
-<agent-machines catalog argv[0]> copilot-cli update --json
-<agent-machines catalog argv[0]> copilot-cli update --apply --json
-<agent-machines catalog argv[0]> copilot-cli launch 1.0.100-1 --json
-<agent-machines catalog argv[0]> copilot-cli launch 1.0.100-1 --apply
+agent-machines copilot-cli update --json
+agent-machines copilot-cli update --apply --json
+agent-machines copilot-cli launch 1.0.100-1 --json
+agent-machines copilot-cli launch 1.0.100-1 --apply
 ```
 
 Omit `--channel` to retain the native effective current channel. Select

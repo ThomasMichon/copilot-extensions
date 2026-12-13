@@ -648,6 +648,36 @@ This collapses the manual `git worktree add -> edit -> squash -> rebase ->
 push -> remove` ritual into the same lifecycle commands, driven from your
 existing (e.g. `my-control-harness`) session.
 
+## Scripted orchestration (`job` and `space` NDJSON pipelines)
+
+`agent-worktrees job` wraps outer orchestration scripts around the shared
+SQLite-WAL `JobLedger` (`libs/cli-core`), propagating `CE_JOB_ID` and
+`CE_PARENT_CLAIM_REF` so emergent child worktrees, pull requests, and tasks are
+automatically recorded:
+
+```bash
+agent-worktrees job run --name sweep --idempotency-key daily-1 -- python sweep.py
+agent-worktrees job status [JOB_ID] --format jsonl
+agent-worktrees job artifacts [JOB_ID] --kind worktree --format jsonl
+agent-worktrees job collect <JOB_ID> --json
+```
+
+`agent-worktrees space` provides composable `[DATA]` and `[PROC]` NDJSON
+pipelines for fleet/worktree sweeps without per-item subprocess loops or
+interactive TUI launches:
+
+```bash
+agent-worktrees space list --format jsonl \
+  | agent-worktrees space at-rest --stdin --format jsonl \
+  | agent-worktrees space finalize-batch --stdin --dry-run
+agent-worktrees space join-prs --stdin --format jsonl < open_prs.jsonl
+```
+
+Both `job` and `space` are gated by KillSwitch GUID
+`c3a9f418-7d2e-4b65-8e13-6a9c0f5b2d81` (`killswitches.yaml` / `CE_KILLSWITCH`)
+for instant `<1s` runtime revert.
+
+
 > **Choosing between headless, reference-only, or agent-exposed registration:**
 > see [Cross-Repo Setup](cross-repo-project-setup.md) for a decision table
 > keyed on what you're actually trying to do with the adopted repo (inspect
@@ -1295,7 +1325,7 @@ Repos without `pr.roles` and non-GitHub providers keep their prior behavior.
 
 | Subcommand | Description |
 |------------|-------------|
-| `create-pr` (alias `pr-create`) | Squash the worktree's commits, publish the PR head branch, and open the PR. Flags: `--title`, `--body`/`--body-file`, `--draft` (open not-ready-for-review), `--new` (force a fresh head branch for a parallel PR), `--no-open` (push only; with no PR recorded yet, the result's `pr_open_skipped` and a `no PR opened` reminder say none exists; a re-run against an already-recorded PR still reports that PR), `--hold` (deprecated alias for `--draft`) |
+| `create-pr` (alias `pr-create`) | Squash the worktree's commits, publish the PR head branch, and open the PR. When an open PR already exists and `--no-open` is not set, explicit `--title` or `--body`/`--body-file` updates the existing PR's metadata (`metadata_update`) while preserving or restoring valid source attribution. Flags: `--title`, `--body`/`--body-file`, `--draft` (open not-ready-for-review), `--new` (force a fresh head branch for a parallel PR), `--no-open` (push only; never opens or edits remote PR metadata; with no PR recorded yet, the result's `pr_open_skipped` and a `no PR opened` reminder say none exists; a re-run against an already-recorded PR still reports that PR), `--hold` (deprecated alias for `--draft`) |
 | `pr-ready` | Move a draft PR **out of draft** — request review |
 | `pr-abandon` | Explicitly abandon a genuinely superseded numbered PR after confirmation, or cancel one qualified unpublished local attempt with `--creation <pr-id> --expected-revision <revision> --reason <reason> --confirm`. Local cancellation is not provider closure or merge; see [eligibility and runtime contract](pr-creation-cancellation.md). |
 | `set-pr` | Record PR metadata (`--url`, `--number`) when the PR was opened out of band by a provider sub-agent |
@@ -2324,7 +2354,13 @@ to the effort after release.
 
 `repos gh <repo> -- <gh arguments...>` runs GitHub CLI with the repository's
 resolved account. Keep using this scoped entry rather than switching to an
-ambient `gh` account when a shell argument fails.
+ambient `gh` account when a shell argument fails. For PR/issue creation,
+description edits (`pr edit`, `issue edit`, and `api` `PATCH`), and PR/issue
+comments/reviews, `repos gh` automatically stamps source-worktree and
+controlling agent-worktree attribution (`<!-- agent-worktrees:source ... -->`)
+per the target repository's policy and restores valid attribution on description
+rewrites; pass `--no-attribution` before or within `<gh arguments...>` to opt
+out explicitly.
 
 **Windows PowerShell with a `.ps1` entry:** quote comma-joined values such as
 `--json 'number,title'` and `--label 'bug,triaged'`. PowerShell evaluates an

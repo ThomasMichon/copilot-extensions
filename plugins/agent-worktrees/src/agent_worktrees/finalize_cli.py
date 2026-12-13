@@ -702,64 +702,19 @@ def cmd_create_pr(args: argparse.Namespace) -> int:
 
         if is_foreign_from_branch:
             assert target_repo_arg and from_branch
-            if getattr(args, "dry_run", False) or getattr(args, "no_open", False):
-                msg = (
-                    "create-pr: --from-branch opens a real PR immediately "
-                    "(there is no local squash/push step to preview or "
-                    "skip) -- --dry-run and --no-open are not meaningful "
-                    "with it."
-                )
-                return output._json_error(msg) if use_json else _refuse(msg, 2)
-            title = (args.title or "").strip()
-            if not title:
-                msg = (
-                    "create-pr: --from-branch has no local commit history "
-                    "to derive a title from (unlike the local path) -- "
-                    "pass a non-blank --title explicitly."
-                )
-                return output._json_error(msg) if use_json else _refuse(msg, 2)
+            from . import pr_author_cli
 
-            from . import pr_foreign_create
-
-            result = pr_foreign_create.create_foreign_pr_from_branch(
-                worktree_id, config,
-                target_repo=target_repo_arg, from_branch=from_branch,
-                title=title, body=body or "",
-                draft=getattr(args, "draft", False) or getattr(args, "hold", False),
-                attribution=(False if getattr(args, "no_attribution", False) else None),
-                new=getattr(args, "new", False),
-                publication_origin=getattr(args, "publication_origin", None),
-                publication_labels=tuple(getattr(args, "publication_label", ())),
-                source_workspace=getattr(args, "source_workspace", None),
-                expected_head=getattr(args, "expected_head", None),
+            return pr_author_cli.run_foreign_branch_create_pr(
+                args,
+                worktree_id=worktree_id,
+                config=config,
+                target_repo_arg=target_repo_arg,
+                from_branch=from_branch,
+                body=body,
+                use_json=use_json,
+                refuse=_refuse,
+                warn_publication_labels=_warn_publication_labels,
             )
-            if result.get("error"):
-                if use_json:
-                    output._json_output(result)
-                else:
-                    output.err(result["error"])
-                return 2
-            if use_json:
-                output._json_output(result)
-            else:
-                verb = "Reused existing" if result.get("reused") else "Opened"
-                _warn_publication_labels(result)
-                output.ok(
-                    f"{verb} PR #{result.get('number')} via foreign-repo "
-                    f"create: {result.get('url', '')}"
-                )
-                print(
-                    f"  head/base: {result.get('head')} -> {result.get('base')}"
-                )
-                if result.get("pr_label_error"):
-                    output.warn(
-                        f"PR opened, but a label did not apply: "
-                        f"{result['pr_label_error']}. Re-apply the label(s) "
-                        f"via the provider."
-                    )
-                if not result.get("claimed"):
-                    output.warn(result.get("claim_warning", "PR not claimed."))
-            return 0
 
         if resolution is not None and resolution.resolved and not resolution.same_as_active:
             msg = (
@@ -803,6 +758,12 @@ def cmd_create_pr(args: argparse.Namespace) -> int:
             msg = str(e)
             return output._json_error(msg) if use_json else _refuse(msg, 1)
 
+        if result.get("success") and result.get("pr_existing"):
+            from . import auto_attribution as _aa
+            _aa.sync_reused_pr_metadata(
+                config, result, args=args, title=getattr(args, "title", None), body=body, warn=output.warn
+            )
+
         reminder_flow = None
         if result.get("viewer_permission"):
             from . import pr_config
@@ -831,6 +792,11 @@ def cmd_create_pr(args: argparse.Namespace) -> int:
         if reminder is not None:
             result["reminder"] = reminder.as_dict()
         if result.get("pr_opened") and result.get("url"):
+            from . import job_orchestration_cli
+
+            job_orchestration_cli.record_emergent_pr(
+                result, fallback_repo=config.default_repo.pr.repository or ""
+            )
             result["pr"] = {
                 "ref": result.get("url"),
                 "url": result.get("url"),

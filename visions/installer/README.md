@@ -55,7 +55,10 @@ caller exit never kills a newly started daemon.
 
 Updated services adopt or reconstruct durable state (`start-fresh-then-recover`
 from Git, Copilot session state, and SQLite-WAL stores) and pass readiness checks
-before retiring the predecessor generation.
+before retiring the predecessor generation—falling back to bounded, identity-scoped
+cold replacement when warm handoff is unavailable, incompatible, unsettled, or
+blocked by an exclusive lock (`docs/install-contract.md`), while never disturbing
+session hosts or connectivity.
 
 ### uv-managed Python
 
@@ -84,8 +87,9 @@ authoritative configuration.
 ## Non-Goals / Boundaries
 
 - **Never block headless agents on interactive TUIs:** Bare Picker launches belong
-  to `[TTY]` human terminals and refuse to block when `COPILOT_AGENT_SESSION_ID`
-  is set unless `--force-tty` is passed.
+  strictly to `[TTY]` human terminals and refuse to block whenever
+  `COPILOT_AGENT_SESSION_ID` is set or no real interactive TTY is attached
+  (`docs/INVARIANTS.md` § 9).
 - **Never sever Sacred Connectivity:** Installer/update flows never terminate
   live `copilot`, `session-host`, or `sshd` processes, and never overwrite static
   `~/.ssh/config` or Git Credential Manager fallbacks (`docs/INVARIANTS.md`).

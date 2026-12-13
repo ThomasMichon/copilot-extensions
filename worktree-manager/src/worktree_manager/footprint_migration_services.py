@@ -25,7 +25,7 @@ from typing import Any
 
 from .footprint_migration_copy import write_json_private, write_private
 from .footprint_migration_lifecycle import configuration_prefix
-from .footprint_migration_processes import ProcessInfo, _Launch, _launch, _stem
+from .footprint_migration_processes import ProcessInfo, _Launch, _launch, _stem, _unwrap_uv_run
 from .footprint_migration_state import APPLICATIONS, SSH_CARRIERS, suite_root
 
 SNAPSHOT_SCHEMA = "copilot-extensions.footprint-migration-launchers"
@@ -164,24 +164,45 @@ def _shell_script(launch: _Launch) -> str | None:
     return None
 
 
+_HOSTED_MODULES = frozenset({"agent_worktrees.normalized_backend"})
+
+
 def _hosted_program(path: str) -> bool:
     text = path.replace("\\", "/")
     name = text.rsplit("/", 1)[-1]
     return _HOSTED_PROGRAM.fullmatch(name) is not None or "/@github/copilot/" in text.casefold()
 
 
+def _hosted_module(launch: _Launch) -> bool:
+    """Whether ``launch`` directly executes a stateless hosted-session wrapper module."""
+    if launch.module is not None:
+        return launch.module in _HOSTED_MODULES
+    if launch.script is not None:
+        normalized = launch.script.replace("\\", "/").casefold()
+        return normalized.endswith("/agent_worktrees/normalized_backend.py")
+    return False
+
+
 def hosted_session(process: ProcessInfo) -> bool:
     """Whether ``process`` belongs to a hosted Copilot session's launch chain.
 
     The multiplexer server, the pane and launch-command shells, the session-host
-    archive and the Copilot CLI end only with the session. Only the program the
-    process runs counts (its image, invoked path or script; the Copilot CLI by the
+    archive, the ``agent_worktrees.normalized_backend`` session wrapper and the
+    Copilot CLI end only with the session. Only the program the process runs
+    counts (its image, invoked path, script or module; the Copilot CLI by the
     name its command line invokes, since a self-updated CLI runs from a renamed
-    image), never its arguments: ``agent-worktrees run -- psmux ...`` is a state
-    writer. The session's hooks and commands resolve the selected footprint per
-    call, so the migration follows them rather than waiting for them.
+    image), never its arguments: ``agent-worktrees run -- psmux ...`` or
+    ``agent-worktrees run -- ... normalized_backend`` is a state writer. The
+    session's hooks and commands resolve the selected footprint per call, so
+    the migration follows them rather than waiting for them.
     """
     launch = _launch(process)
+    if launch is not None and not launch.inline:
+        unwrapped = _unwrap_uv_run(launch)
+        if unwrapped is not None:
+            launch = unwrapped
+        if not launch.inline and _hosted_module(launch):
+            return True
     programs = [process.exe]
     if launch is not None and not launch.inline:
         if launch.script is not None and launch.module is None:
@@ -420,6 +441,18 @@ def side_launcher(home: Path, app: str, side: str) -> tuple[Path | None, bool]:
     generic ``~/.local/bin`` front door, which may point at the opposite footprint).
     """
     root = install_root(home, app, side)
+    gate = "runtime-gate.ps1" if os.name == "nt" else "runtime-gate.sh"
+    payload = resolve_payload_root(home, app, side)
+    if app == "agent-index" and side == "legacy":
+        # Legacy agent-index venvs on POSIX expose versions/<ver>/bin/agent-index,
+        # which bypasses runtime-gate's maintenance admission and stop normalization.
+        if payload is not None:
+            payload_gate = payload / "scripts" / gate
+            if payload_gate.is_file():
+                return payload_gate, True
+        candidate = root / "bin" / gate
+        if candidate.is_file():
+            return candidate, True
     names = _door_names(app)
     current = root / "current-version"
     if current.is_file():
@@ -437,10 +470,8 @@ def side_launcher(home: Path, app: str, side: str) -> tuple[Path | None, bool]:
         candidate = root / "bin" / name
         if candidate.is_file():
             return candidate, True
-    gate = "runtime-gate.ps1" if os.name == "nt" else "runtime-gate.sh"
     # Prefer the resolved active payload's scripts/runtime-gate.* over root/bin/runtime-gate.*
     # so a stale root/payload-dir snapshot never overrides the migration-selected payload.
-    payload = resolve_payload_root(home, app, side)
     if payload is not None:
         payload_gate = payload / "scripts" / gate
         if payload_gate.is_file():

@@ -1,0 +1,9 @@
+{
+  "comment": "docs(agent-vault): update cache-observation effort archive link",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "dev"
+    }
+  ]
+}

@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, TypeAlias, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from acp import RequestError
@@ -32,9 +33,13 @@ from agent_bridge.acp_agent import (
     _normalize_stop_reason,
     _singleton_slot_locks,
 )
+from agent_bridge.core_v2.actor_types import SessionState
+from agent_bridge.core_v2.facade import CoreV2SessionFacade
+from agent_bridge.core_v2.session_view import CoreV2SessionView
 from agent_bridge.db import Database
 from agent_bridge.events import EventLog, SseEvent
 from agent_bridge.agent_registry import AgentResolver
+from agent_bridge.session_host.host_index import HostRecord
 from agent_bridge.session_manager import Session, SessionManager
 from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
@@ -811,6 +816,170 @@ class TestBridgeAgentCleanup:
         assert session.status == SessionStatus.IDLE
         assert session.client is not None
         client.shutdown.assert_not_awaited()
+
+    @staticmethod
+    def _owned(sm: Any, agent: BridgeAgent, boundary: str | None = None) -> Session:
+        session = Session("s1", "test", SpawnTarget(type="local", cwd="/tmp"))
+        session.status = SessionStatus.IDLE
+        session.event_log = EventLog()
+        client = AsyncMock()
+        client.is_running = True
+        client.has_active_background_tasks = False
+        client.active_background_tasks = []
+        session.client = client
+        sm._sessions["s1"] = session
+        sm._db.create_session("s1", "test", None, "/tmp", "local", "idle", time.time())
+        if boundary is not None:
+            sm._host_index.register(HostRecord(
+                session_id="s1", port=1, host_pid=1, child_pid=1, boundary=boundary,
+            ))
+        agent._owned_sessions.add("s1")
+        return session
+
+    @staticmethod
+    def _host_manager(tmp_path: Path) -> SessionManager:
+        return SessionManager(
+            Database(tmp_path / "hosts.db"), session_host_state_dir=str(tmp_path / "hosts"),
+        )
+
+    @pytest.mark.asyncio
+    async def test_cleanup_reaps_local_session_host(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A disconnected caller's local Host is freed, not leaked; the session
+        stays resumable."""
+        mgr = self._host_manager(tmp_path)
+        agent = BridgeAgent(mgr, default_agent="test-agent")
+        session = self._owned(mgr, agent, boundary="local")
+        reasons: list[str] = []
+        monkeypatch.setattr(mgr, "_reap_host_record", lambda _rec, reason: reasons.append(reason))
+
+        await agent.cleanup()
+
+        assert reasons
+        assert session.status == SessionStatus.STOPPED
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("boundary", ["ssh", None])
+    async def test_cleanup_keeps_plain_stop_without_local_host(
+        self, tmp_path: Path, boundary: str | None,
+    ) -> None:
+        mgr = self._host_manager(tmp_path)
+        agent = BridgeAgent(mgr, default_agent="test-agent")
+        self._owned(mgr, agent, boundary=boundary)
+        stop = AsyncMock()
+        with patch.object(mgr, "stop_session", stop):
+            await agent.cleanup()
+        stop.assert_awaited_once_with("s1", reap_host=False)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("case", "reap"), [
+        ("legacy", True), ("attached", True), ("remote", False), ("unattached", False),
+        ("adopted-turn", False), ("adopted-host", False), ("reattached", False),
+    ])
+    async def test_cleanup_reap_decision_through_core_v2_facade(
+        self, tmp_path: Path, case: str, reap: bool,
+    ) -> None:
+        """Legacy sessions reach the Host index through the facade; a v2 view frees
+        its Host only when local and attached in this generation (no adopted or
+        reattached Host whose earlier background work is unknown)."""
+        mgr = self._host_manager(tmp_path)
+        engine = MagicMock()
+        engine.get_actor.return_value = SimpleNamespace(reattached_host=case == "reattached")
+        facade = CoreV2SessionFacade(
+            legacy_manager=mgr, engine=engine, registry=MagicMock(),
+            transport_factory=MagicMock(),
+        )
+        agent = BridgeAgent(cast(Any, facade), default_agent="test-agent")
+        session: Any = self._owned(mgr, agent, boundary="local" if case == "legacy" else None)
+        if case != "legacy":
+            client = (
+                None if case == "unattached"
+                else SimpleNamespace(adopted_hosted_turn=case == "adopted-turn")
+            )
+            session = CoreV2SessionView(
+                session_id="s1", name="test", target=session.target,
+                status=SessionStatus.IDLE, state=SessionState.IDLE,
+                venue_id="ssh:box" if case == "remote" else "local",
+                launch_id=None, acp_session_id=None, cwd="/tmp", last_acked=0,
+                queued_prompts=0, last_error=None, created_at=0.0, updated_at=0.0,
+                client=client,
+            )
+        if case == "adopted-host":
+            facade._adopted_hosts.add("s1")
+        stop = AsyncMock()
+        with (
+            patch.object(facade, "get_session", MagicMock(return_value=session)),
+            patch.object(facade, "stop_session", stop),
+        ):
+            await agent.cleanup()
+        stop.assert_awaited_once_with("s1", reap_host=reap)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("preserve_hosts", "draining", "cancel"), [
+        (True, False, False), (False, True, True),
+    ])
+    async def test_cleanup_detaches_local_host_when_daemon_stops(
+        self, tmp_path: Path, preserve_hosts: bool, draining: bool, cancel: bool,
+    ) -> None:
+        """A daemon stop or drain detaches like shutdown so the successor reattaches."""
+        mgr = self._host_manager(tmp_path)
+        agent = BridgeAgent(mgr, default_agent="test-agent")
+        self._owned(mgr, agent, boundary="local")
+        stop = AsyncMock()
+        with (
+            patch.object(mgr, "stop_session", stop),
+            patch.object(
+                SessionManager, "is_draining", new_callable=PropertyMock, return_value=draining,
+            ),
+            patch.object(
+                SessionManager, "cancel_turns_on_redeploy", new_callable=PropertyMock,
+                return_value=cancel,
+            ),
+        ):
+            await agent.cleanup(preserve_hosts=preserve_hosts)
+        stop.assert_awaited_once_with(
+            "s1", cancel_turn=cancel, allow_background_recovery=True, reap_host=False,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("turns", "embodied", "reap"), [
+        (0, True, False), (0, False, True), (1, True, True),
+    ])
+    async def test_cleanup_keeps_host_of_loaded_protected_zero_turn_session(
+        self, tmp_path: Path, mock_conn: AsyncMock, monkeypatch: pytest.MonkeyPatch,
+        turns: int, embodied: bool, reap: bool,
+    ) -> None:
+        """A loaded 0-turn provider embodiment resumes by reattaching its Host, so
+        disconnect keeps it; any other local session frees its Host."""
+        mgr = self._host_manager(tmp_path)
+        agent = BridgeAgent(mgr, default_agent="test-agent")
+        agent.on_connect(mock_conn)
+        session = Session("s1", "test", SpawnTarget(type="local", cwd="/tmp"))
+        session.status = SessionStatus.STOPPED
+        session.event_log = EventLog()
+        session.turn_count = turns
+        mgr._sessions["s1"] = session
+        mgr._db.create_session("s1", "test", None, "/tmp", "local", "stopped", time.time())
+        mgr._host_index.register(HostRecord(session_id="s1", port=1, host_pid=1, child_pid=1))
+        if embodied:
+            mgr._db.execute_write(
+                "INSERT INTO provider_embodiments (key_digest, facts_digest, state, session_id) "
+                "VALUES (?, ?, ?, ?)", ("key-s1", "facts", "bound", "s1"),
+            )
+
+        async def resume(*_args: Any, **_kwargs: Any) -> Session:
+            session.status = SessionStatus.IDLE
+            return session
+
+        stop = AsyncMock()
+        monkeypatch.setattr(mgr, "resume_session", AsyncMock(side_effect=resume))
+        monkeypatch.setattr(mgr, "stop_session", stop)
+
+        await agent.load_session(cwd="/tmp", session_id="s1")
+        await agent.cleanup()
+
+        stop.assert_awaited_once_with("s1", reap_host=reap)
 
 
 # ---------------------------------------------------------------------------

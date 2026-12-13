@@ -97,7 +97,7 @@ For a genuine code defect:
 |------|------|
 | Installed plugin payloads | `~/.copilot/installed-plugins/copilot-extensions/<plugin>/` |
 | Runtime roots | `~/.agent-*` (for example `~/.agent-worktrees/`, `~/.agent-bridge/`, `~/.agent-codespaces/`, `~/.agent-containers/`, `~/.agent-mcp/`, `~/.agent-logger/`, `~/.agent-dispatch/`, `~/.agent-index/`, `~/.agent-vault/`) <!-- marketplace-isolation: allow deployed-runtime-diagnostics --> |
-| **Source checkout** | For authorized source research or an explicit contribution, resolve it with `<agent-worktrees catalog argv[0]> related resolve copilot-extensions` (the exact session-catalog command). Resolution is not edit authority and is not required merely to offer a failure report. <!-- marketplace-isolation: allow deployed-runtime-diagnostics --> |
+| **Source checkout** | For authorized source research or an explicit contribution, resolve it with `agent-worktrees related resolve copilot-extensions` (the exact session-catalog command). Resolution is not edit authority and is not required merely to offer a failure report. <!-- marketplace-isolation: allow deployed-runtime-diagnostics --> |
 | Versioned slots | Resolved legacy roots or explicitly activated core installation cells; historical flat environments and modern nested `.venv` applications coexist. See the footprint reference for owners, selectors and preserved state. |
 | Binstubs | `~/.local/bin/agent-*` (`.ps1` primary + `.cmd` fallback on Windows) <!-- marketplace-isolation: allow deployed-runtime-diagnostics --> |
 | Enablement | Effective user/repo Copilot settings (`enabledPlugins` / `extraKnownMarketplaces`); ordinary payload loading and user-level session-extension activation have distinct gates in `docs/installation.md` |

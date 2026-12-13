@@ -53,6 +53,12 @@ At most one head session actively drives a worktree at a time. Succession
 (`bind-session` or `handoff`) transfers custody explicitly while preserving
 unsettled outbound claims (`$CE_PARENT_CLAIM_REF`).
 
+### Planned maintenance windows
+
+Disruptive multiplexer replacements or host restarts announce advance notice via
+`~/.copilot-extensions/maintenance.json`, allow cooperative checkpointing, and
+recover from durable session/worktree state afterward.
+
 ### Externally observable
 
 Every layer exposes fast `[DATA]` JSON/NDJSON inspection (`list`, `status`,

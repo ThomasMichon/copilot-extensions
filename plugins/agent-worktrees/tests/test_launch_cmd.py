@@ -3201,3 +3201,24 @@ def test_launch_resolution_timeout_is_generous_but_bounded() -> None:
     normal cold git/config resolution, short enough that a genuine hang is
     still caught in a human-relevant timeframe."""
     assert 10.0 <= m._LAUNCH_RESOLUTION_TIMEOUT_SECS <= 300.0
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows env_script import")
+def test_env_script_import_restores_standard_windows_name_casing(tmp_path: Path) -> None:
+    script = (Path(__file__).resolve().parents[1] / "scripts" / "default-setup.ps1").read_text(encoding="utf-8")
+    start = script.index("if ($EnvScript) {")
+    block = script[start:script.index("$project = $null", start)]
+    env_script = tmp_path / "prime.cmd"
+    env_script.write_text('@set "FixtureMixedCase=1"\r\n', encoding="utf-8")
+    probe = tmp_path / "probe.ps1"
+    probe.write_text(f"param([string]$EnvScript)\n{block}\n& cmd.exe /d /c set\n", encoding="utf-8-sig")
+    # Python upper-cases Windows names, which is how SYSTEMROOT reaches the script.
+    environment = {key.upper(): value for key, value in os.environ.items()}
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-File", str(probe), "-EnvScript", str(env_script)],
+        env=environment, capture_output=True, text=True, timeout=60, check=True,
+    )
+    names = {line.partition("=")[0] for line in result.stdout.splitlines() if "=" in line}
+    assert "SystemRoot" in names and "SYSTEMROOT" not in names
+    assert "FixtureMixedCase" in names

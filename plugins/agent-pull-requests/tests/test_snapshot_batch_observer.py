@@ -493,7 +493,7 @@ def test_unrepresentable_pr_does_not_poison_valid_siblings_or_reserve_unknown_wo
     assert BatchAdmission(store).allowed(scope(identity), query=True, expires_at=expires)
 
 
-@pytest.mark.parametrize("seconds", [1, 4, snapshot_batch_native.MINIMUM_QUERY_SECONDS + 2])
+@pytest.mark.parametrize("seconds", [1, 4, 20, snapshot_batch_native.MINIMUM_QUERY_SECONDS + 2])
 def test_expired_local_budget_never_leaves_a_pending_query(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any, seconds: int,
 ) -> None:
@@ -1052,3 +1052,76 @@ def test_interrupted_resumed_retry_cycle_preserves_first_unfinished_member(
     assert owner.cycle(expires_at=expires)["observed"] == 32
     assert seen[0] == tuple(range(21, 31))
     assert seen[1] == tuple(range(31, 41))
+
+
+def test_transient_value_error_recovers_after_opt_in_cooldown_and_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    payload, contract = native
+    clock = [1000.]
+    selected = binding(tmp_path)
+    store = ReplayStore(
+        tmp_path, "test", clock=lambda: clock[0], repository_cache=True,
+        repository_continuing=True, repository_activity=True,
+        github_snapshot_batches=True, stale_pending_cooldown_seconds=300,
+    )
+    store.provision()
+    owner = ReplayObserver(store, bindings=(selected,), native_read_concurrency=1)
+    fail_once = [True]
+    batch_calls: list[tuple[int, ...]] = []
+
+    def invoke(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--contract" in argv:
+            value: Document = {
+                "protocol": "agent-worktrees.pr-inventory/v1", "providers": ["github", "gitea"],
+                "credential": "observe/per-request", "effects": "none",
+                "snapshot_request_budget": 64, "snapshot_capture_bytes": 1_048_584,
+                "snapshot_batch": contract,
+            }
+        elif argv[1:3] == ["pr-watch", "inventory"]:
+            value = {
+                "schema": "agent-worktrees.pr-inventory", "version": 1, "provider": "github",
+                "api_base": "https://github.com", "repo": "owner/repository",
+                "outcome": "complete", "numbers": [1], "pages": 1,
+                "error": "", "max_pages": 4, "max_pulls": 200,
+            }
+        else:
+            assert argv[1:3] == ["pr-watch", "snapshot-batch"]
+            numbers = tuple(int(n) for n in argv[4:argv.index("--config")])
+            batch_calls.append(numbers)
+            if fail_once[0]:
+                fail_once[0] = False
+                return subprocess.CompletedProcess(argv, 0, "truncated-not-json", "")
+            value = envelope(payload, numbers)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(value), "")
+
+    monkeypatch.setattr(repository_native, "run_command", invoke)
+
+    # Cycle 1 at t=1000: transient ValueError leaves pending fence in place.
+    assert owner.cycle(expires_at=5000)["observed"] == 0
+    assert batch_calls == [(1,)]
+    doc = json.loads(store.path.read_bytes())
+    assert doc["github_snapshot_batches_version"] == 1
+    assert doc["github_snapshot_batches"]["scopes"][0]["pending"] is not None
+
+    # Cycle 2 at t=1299 (before cooldown): still fenced, no re-probe.
+    clock[0] = 1299.
+    assert owner.cycle(expires_at=5000)["observed"] == 0
+    assert batch_calls == [(1,)]
+
+    # Cycle 3 at t=1300 (cooldown reached): recovers fence to v2 with outcome-unknown
+    # and enforces 60s secondary_until backoff, so cycle 3 itself still withholds probing.
+    clock[0] = 1300.
+    assert owner.cycle(expires_at=5000)["observed"] == 0
+    assert batch_calls == [(1,)]
+    doc = json.loads(store.path.read_bytes())
+    assert doc["github_snapshot_batches_version"] == 2
+    assert len(doc["github_snapshot_batches"]["recoveries"]) == 1
+    assert doc["github_snapshot_batches"]["recoveries"][0]["disposition"] == "outcome-unknown"
+    assert doc["github_snapshot_batches"]["scopes"][0]["pending"] is None
+    assert doc["github_snapshot_batches"]["scopes"][0]["secondary_until"] == 1360.
+
+    # Cycle 4 at t=1360 (after backoff): re-probes and observes PR #1 cleanly.
+    clock[0] = 1360.
+    assert owner.cycle(expires_at=5000)["observed"] == 1
+    assert batch_calls == [(1,), (1,)]

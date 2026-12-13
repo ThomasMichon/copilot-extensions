@@ -538,3 +538,148 @@ def test_query_page_cursor_and_actual_scope_are_not_persistent_effects(tmp_path:
         request(selected, after=1)
     with pytest.raises(ValueError):
         selected[-1].execute("foreign", "consumer", "next-actions", {"reviewer": "reviewer"}, expires_at=10000)
+
+
+def test_verified_commit_ancestry_resolves_sub_poll_review_and_revise_loop(tmp_path: Path) -> None:
+    """First-ever poll seeing commit B after review on A resolves while keeping v1 storage intact."""
+    selected = setup(tmp_path)
+    observe(
+        selected,
+        reviews=[verdict(state="REQUEST_CHANGES", commit_id=OLD)],
+        commit_shas=[OLD, HEAD],
+    )
+    reviewer_result = request(selected)
+    assert not reviewer_result["unavailable"]
+    [action] = reviewer_result["next_actions"]
+    assert action["action"] == "new_verdict"
+    assert action["reasons"] == ["follow-up"]
+    assert action["review_basis"] == "observed-before-candidate"
+    assert action["review"]["commit_id"] == OLD
+
+    audit_result = request(selected, "audit", number=7, reviewer="reviewer")
+    author_view = audit_result["pull"]["perspectives"]["author"]
+    assert author_view["action"] == "re_request_review"
+    assert author_view["reason"] == "changes-requested-on-earlier-head"
+
+    # Rollback contract: persisted replay store stays exact repository_activity_version:1
+    # with zero commit_shas written to facts or events, readable after restart.
+    persisted = json.loads(selected[1].path.read_bytes())
+    assert persisted["repository_activity_version"] == 1
+    assert "commit_shas" not in json.dumps(persisted)
+    restarted = ReplayStore(
+        selected[1].root, "test", clock=selected[1].clock, repository_cache=True,
+        repository_continuing=True, repository_activity=True,
+    )
+    restarted_proj = RepositoryProjection(restarted, (selected[2],))
+    restarted_sel: Selection = (
+        selected[0], restarted, selected[2], restarted_proj, RepositorySubscriptions(restarted_proj),
+    )
+    assert request(restarted_sel)["next_actions"][0]["action"] == "new_verdict"
+
+
+def test_unproven_or_mismatched_commit_shas_remain_fail_closed(tmp_path: Path) -> None:
+    """Commits not strictly preceding head_sha in commit_shas stay review-order-unavailable."""
+    from agent_pull_requests.repository_activity import validate_commit_shas
+
+    other = "d" * 40
+    # Review on a commit not in commit_shas[:-1] (e.g. ahead of head or orphaned by rebase).
+    selected = setup(tmp_path / "orphan")
+    observe(
+        selected,
+        reviews=[verdict(commit_id=OLD), verdict(id=10, commit_id=other)],
+        commit_shas=[OLD, HEAD],
+    )
+    assert request(selected)["unavailable"] == [{"pr": 7, "reason": "review-order-unavailable"}]
+    assert request(selected, "audit", number=7)["pull"]["perspectives"]["author"]["reason"] == (
+        "review-order-unknown"
+    )
+
+    # commit_shas that does not end at head_sha cannot prove ordering.
+    stale = setup(tmp_path / "stale")
+    observe(stale, reviews=[verdict(commit_id=OLD)], commit_shas=[OLD, other])
+    assert request(stale)["unavailable"] == [{"pr": 7, "reason": "review-order-unavailable"}]
+
+    # Malformed, unhashable, or duplicate commit_shas raise ValueError (never TypeError).
+    bad_histories: tuple[Any, ...] = (
+        [], ["not-a-sha"], [{}], [[]], [123], [OLD, OLD], [f"{i:040x}" for i in range(251)],
+    )
+    for bad in bad_histories:
+        with pytest.raises(ValueError, match="commit history"):
+            validate_commit_shas(bad)
+        with pytest.raises(ValueError, match="commit history"):
+            decode_snapshot({
+                "schema": "agent-worktrees.pr-snapshot", "version": 1,
+                "provider": "gitea", "api_base": "https://forge.example", "repo": "owner/repo",
+                "pr": 7, "pr_state": "open", "merged": False,
+                "head_sha": HEAD, "base_sha": BASE, "base_ref": "main",
+                "mergeable": True, "checks_state": "", "title": "Synthetic", "draft": False,
+                "author": "author", "reviews": [], "reviews_complete": True,
+                "updated_at": "1970-01-01T00:01:00Z", "commit_shas": bad,
+            }, "owner/repo", 7)
+
+
+@pytest.mark.parametrize("submitted_at", [
+    "1970-01-01T00:18:20Z",  # t=1100, submitted after head B was cached at t=1000
+    "1970-01-01T00:01:00Z",  # older reported timestamp arriving on unchanged-head refresh
+])
+def test_unchanged_head_late_draft_review_against_ancestor_stays_unavailable(
+    tmp_path: Path, submitted_at: str,
+) -> None:
+    """An unchanged-head refresh never promotes a newly appearing ancestor review across polls or restart."""
+    selected = setup(tmp_path)
+    observe(selected, reviews=[], commit_shas=[OLD, HEAD])
+    assert request(selected)["next_actions"][0]["action"] == "initial_verdict"
+
+    late = verdict(state="REQUEST_CHANGES", commit_id=OLD, submitted_at=submitted_at)
+    # Poll 2 at t=1100: late draft review appears -> stays unavailable.
+    selected[0][0] = 1100.0
+    observe(selected, reviews=[late], commit_shas=[OLD, HEAD])
+    assert request(selected)["unavailable"] == [{"pr": 7, "reason": "review-order-unavailable"}]
+    assert request(selected, "audit", number=7)["pull"]["perspectives"]["author"]["reason"] == (
+        "review-order-unknown"
+    )
+
+    # Poll 3 at t=1200: identical unchanged-head refresh MUST NOT promote it either.
+    selected[0][0] = 1200.0
+    observe(selected, reviews=[late], commit_shas=[OLD, HEAD])
+    assert request(selected)["unavailable"] == [{"pr": 7, "reason": "review-order-unavailable"}]
+    assert request(selected, "audit", number=7)["pull"]["perspectives"]["author"]["reason"] == (
+        "review-order-unknown"
+    )
+
+    # Poll 4 at t=1300 after ReplayStore restart: still stays unavailable.
+    restarted = ReplayStore(
+        selected[1].root, "test", clock=selected[1].clock, repository_cache=True,
+        repository_continuing=True, repository_activity=True,
+    )
+    restarted_proj = RepositoryProjection(restarted, (selected[2],))
+    restarted_sel: Selection = (
+        selected[0], restarted, selected[2], restarted_proj, RepositorySubscriptions(restarted_proj),
+    )
+    selected[0][0] = 1300.0
+    observe(restarted_sel, reviews=[late], commit_shas=[OLD, HEAD])
+    assert request(restarted_sel)["unavailable"] == [{"pr": 7, "reason": "review-order-unavailable"}]
+    assert request(restarted_sel, "audit", number=7)["pull"]["perspectives"]["author"]["reason"] == (
+        "review-order-unknown"
+    )
+
+
+def test_failed_ancestry_recovers_on_unchanged_head_refresh(tmp_path: Path) -> None:
+    """An already-observed pre-candidate review resolves once delayed commit_shas arrives."""
+    selected = setup(tmp_path)
+    review = verdict(state="REQUEST_CHANGES", commit_id=OLD, submitted_at="1970-01-01T00:01:00Z")
+    # Poll 1 at t=1000: /commits failed so commit_shas is absent; PR is stranded unavailable.
+    observe(selected, reviews=[review])
+    assert request(selected)["unavailable"] == [{"pr": 7, "reason": "review-order-unavailable"}]
+    assert request(selected, "audit", number=7)["pull"]["perspectives"]["author"]["reason"] == (
+        "review-order-unknown"
+    )
+
+    # Poll 2 at t=1100: unchanged head B, /commits succeeds -> recovers cleanly.
+    selected[0][0] = 1100.0
+    observe(selected, reviews=[review], commit_shas=[OLD, HEAD])
+    [action] = request(selected)["next_actions"]
+    assert action["action"] == "new_verdict" and action["reasons"] == ["follow-up"]
+    author_view = request(selected, "audit", number=7)["pull"]["perspectives"]["author"]
+    assert author_view["action"] == "re_request_review"
+    assert author_view["reason"] == "changes-requested-on-earlier-head"

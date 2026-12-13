@@ -18,7 +18,7 @@ force-release a claim.
 - **A borrowed CodeSpace/container** -- merge or move its work off-box, then
   disconnect (the disconnect hook stamps it `at-rest` **and mirrors that onto the
   shared lease**, so the settle is visible cross-machine), or run
-  `<agent-codespaces catalog argv[0]> finalize <name>`.
+  `agent-codespaces finalize <name>`.
 - **A bridge session** -- drive its worktree to final.
 - **A tracked pull request** -- ordinary PR reconciliation releases its claim
   after the configured provider confirms it merged or closed, including a
@@ -29,7 +29,7 @@ force-release a claim.
   A provider-confirmed reopen restores its active PR claim; source-head
   containment alone does not settle an open provider resource.
 - **A crashed/gone holder that never settled** --
-  `<agent-worktrees catalog argv[0]> claims sweep`
+  `agent-worktrees claims sweep`
   (dry-run) then `--apply` explicitly reclaims provably-gone-and-safe
   obligations. Finalize never auto-reclaims creator ownership. A stale *codespace*
   obligation -- including one owned on a different machine -- is reclaimed by
@@ -38,17 +38,17 @@ force-release a claim.
 - **Genuinely cannot close the children yourself** -- ownership still stays with
   the creating agent. Do **not** choose a handoff unilaterally: ask the operator.
   Only after the operator explicitly names another recipient/flow may you run
-  `<agent-worktrees catalog argv[0]> finalize --abandon --handoff-to <recipient-or-flow>`.
+  `agent-worktrees finalize --abandon --handoff-to <recipient-or-flow>`.
   `--abandon` without `--handoff-to` is refused. The command re-homes the
   obligations to a durable orphanage with that recipient recorded; it never
   drops them. **Creating-agent cleanup is the default; affirmative handoff is the
   only exception.** The creating agent remains responsible until the named flow
   accepts the transfer. Immediately:
   1. save the finalizing worktree id printed in the orphan entries;
-  2. run `<agent-worktrees catalog argv[0]> claims cleanup --worktree-id <source-worktree-id>` as a dry-run;
+  2. run `agent-worktrees claims cleanup --worktree-id <source-worktree-id>` as a dry-run;
   3. investigate each selected resource (child git/PR state, CodeSpace work,
      active sessions), then finalize/settle it through its owning lifecycle;
-  4. use `<agent-worktrees catalog argv[0]> claims cleanup --worktree-id <source-worktree-id> --apply` only for
+  4. use `agent-worktrees claims cleanup --worktree-id <source-worktree-id> --apply` only for
      the selected resources you intend to reclaim, and rerun the selective
      dry-run until it reports no matches.
 
@@ -59,11 +59,11 @@ force-release a claim.
   the operator rather than inventing a different flow.
 
 Inspect the ledger any time with
-`<agent-worktrees catalog argv[0]> claims show`, or move named obligations to a
+`agent-worktrees claims show`, or move named obligations to a
 consumer worktree with
-`<agent-worktrees catalog argv[0]> claims handoff offer ...` followed by the
+`agent-worktrees claims handoff offer ...` followed by the
 consumer's affirmative
-`<agent-worktrees catalog argv[0]> claims handoff accept <bundle-id>`. For a
+`agent-worktrees claims handoff accept <bundle-id>`. For a
 consumer on another machine, `accept` does **not** invent a new bridge RPC: it
 holds the shared claim-handoff lease as a fence, SSHes to the **source
 machine's own project binstub** for the source-side settle, then commits the
@@ -93,8 +93,8 @@ defines that deprecated upgrade/rollback window; neither form grants cleanup.
 ## Resources you create out-of-band aren't auto-journaled -- claim them by hand
 
 Auto-journaling only covers resources created through the blessed paths: a
-worktree via `<agent-worktrees catalog argv[0]> create`/bridge dispatch, and a
-CodeSpace via `<agent-codespaces catalog argv[0]> ssh`. Anything you bring into being **another way** is invisible
+worktree via `agent-worktrees create`/bridge dispatch, and a
+CodeSpace via `agent-codespaces ssh`. Anything you bring into being **another way** is invisible
 to the finalize gate unless you journal it yourself — so `finalize` would let this
 worktree vanish while that work is still open. Journal it as a claim on **this**
 worktree, and settle it when it's done:
@@ -102,7 +102,7 @@ worktree, and settle it when it's done:
 ```
 # You opened a cross-repo / ADO PR out-of-band (e.g. an example-web PR created with
 # the AZ CLI / ADO REST / gh, NOT the payload-local create-pr operation):
-aw='<agent-worktrees catalog argv[0]>'
+aw='agent-worktrees'
 "$aw" claims add pr <pr-url-or-id> --owner-ref "$("$aw" get owner-ref)"
 # ...later, when that PR merges or closes:
 "$aw" claims settle <pr-url-or-id>     # or: claims release <pr-url-or-id> --remove
@@ -136,7 +136,7 @@ finalize never removes it and `claims sweep` always skips the kind. The owner
 settles each path explicitly, one at a time:
 
 ```
-aw='<agent-worktrees catalog argv[0]>'
+aw='agent-worktrees'
 "$aw" claims add derived <path> --creator <tool>   # creates <path> + marker, opens the claim
 "$aw" claims settle <path> --reclaim --dry-run     # report the checks, change nothing
 "$aw" claims settle <path> --reclaim               # delete exactly <path>, then settle the claim

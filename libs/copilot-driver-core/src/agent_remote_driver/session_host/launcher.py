@@ -45,7 +45,7 @@ from agent_procutil import (
     windowless_daemon_kwargs,
 )
 
-from .. import winjob
+from .. import windows_env, winjob
 from ..session_preferences import execution_receipt
 from . import protocol as proto
 from .child_io import capture_stderr, finish_stderr_capture, stderr_mode, take_child_options
@@ -413,7 +413,7 @@ def _launch_in(
         if acquisition_launch is not None:
             acquisition_launch.begin_host()
         proc, startup_output = spawn_host(
-            host_argv, cwd=cwd, environment=child_env, state_dir=sd, phase=phase,
+            host_argv, cwd=cwd, environment=windows_env.windows_spawn_env(child_env), state_dir=sd, phase=phase,
         )
         crash_tail = _CrashTailCapture(startup_output)
         if acquisition_launch is not None:
@@ -572,9 +572,10 @@ async def _spawn_child(
         child_env.update(env)
     # Host-only payload and attach context must be re-established by the
     # Copilot child's own plugin hooks, never inherited from this launcher.
-    child_env.pop(_NONCE_ENV, None)
-    child_env.pop(_STARTUP_ENV, None)
-    child_env.pop("COPILOT_PLUGIN_ROOT", None)
+    for key in (_NONCE_ENV, _STARTUP_ENV, "COPILOT_PLUGIN_ROOT",
+                "AGENT_BRIDGE_REMOTE_DRIVER_ROOT", "COPILOT_DRIVER_HEADED_CLIENT"):
+        child_env.pop(key, None)
+    child_env["AGENT_BRIDGE_ACP_SESSION"] = "1"
     stderr_log = take_child_options(child_env)
     if not pass_fds:
         from ..preference_attestation import DIGEST_ENV, FD_ENV, MODE_ENV, NONCE_ENV, TARGET_ENV
@@ -600,7 +601,7 @@ async def _spawn_child(
         stdout=asyncio.subprocess.PIPE,
         stderr=stderr_mode(stderr_log),
         cwd=cwd or None,
-        env=child_env,
+        env=windows_env.windows_spawn_env(child_env),
         limit=_ACP_STDIO_LIMIT_BYTES,
         preexec_fn=preexec,
         creationflags=no_window_flags(),

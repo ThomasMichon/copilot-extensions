@@ -25,8 +25,8 @@ bash "$COPILOT_PLUGIN_ROOT/scripts/install.sh" install
 
 Create machine-local inert JSON at `~/.budget-guidance/config.json`, following
 `docs/configuration.md`. Do not commit personal allowance or consumption data.
-Verify with the exact `budget-guidance` argv from the session command catalog:
+Verify with `budget-guidance` on `PATH`:
 
 ```text
-<budget-guidance catalog argv[0]> status --json
+budget-guidance status --json
 ```

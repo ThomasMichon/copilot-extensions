@@ -132,16 +132,24 @@ if [ "${EFFECTIVE_FIELDS[0]:-0}" != 1 ]; then
             '{"detail":"No effective .agent-index/config.yaml or repo-local agent-index overlay opts this repository in; session startup remains non-mutating.","module":"agent-index/runtime","schema":"copilot-extensions.module-readiness","state":"configuration-empty","version":1}'
         exit 0
     fi
-    _emit_inactive
-    case "$COMMAND" in status|__session-stamp) exit 0 ;; esac
-    exit 2
+    if { [ "$COMMAND" = stop ] || [ "$COMMAND" = restart ]; } &&
+       [ -n "${COPILOT_EXTENSIONS_MAINTENANCE_TOKEN:-}" ]; then
+        # Defer the inactive refusal until installation-context verifies active maintenance admission.
+        unset AGENT_INDEX_REPO
+    else
+        _emit_inactive
+        case "$COMMAND" in status|__session-stamp) exit 0 ;; esac
+        exit 2
+    fi
 fi
 # A reported base path is provenance, not an explicit merged-config override.
-[ -n "${EFFECTIVE_FIELDS[2]:-}" ] &&
-    export AGENT_INDEX_REPO="${EFFECTIVE_FIELDS[2]}"
-if [ "${EFFECTIVE_FIELDS[3]:-}" = forwarded ]; then
-    export AGENT_INDEX_FORWARDED=1
-    unset AGENT_INDEX_REPO
+if [ "${EFFECTIVE_FIELDS[0]:-0}" = 1 ]; then
+    [ -n "${EFFECTIVE_FIELDS[2]:-}" ] &&
+        export AGENT_INDEX_REPO="${EFFECTIVE_FIELDS[2]}"
+    if [ "${EFFECTIVE_FIELDS[3]:-}" = forwarded ]; then
+        export AGENT_INDEX_FORWARDED=1
+        unset AGENT_INDEX_REPO
+    fi
 fi
 SEP=$'\034'
 
@@ -363,6 +371,19 @@ else
     printf '[agent-index] installation context blocks invocation: status=%s reason=%s.\n' \
         "${RESOLUTION_STATUS:-invalid}" "${RESOLUTION_REASON:-invalid}" >&2
     exit 126
+fi
+
+# maintenance lifecycle admission: index-v1
+MAINTENANCE_STATE="$(_json_get "$RESOLUTION" "$(_json_path maintenance state)" 2>/dev/null || true)"
+MAINTENANCE_LIFECYCLE_ADMITTED=0
+if { [ "$COMMAND" = stop ] || [ "$COMMAND" = restart ]; } &&
+   [ -n "${COPILOT_EXTENSIONS_MAINTENANCE_TOKEN:-}" ] &&
+   [ "$MAINTENANCE_STATE" = active ]; then
+    MAINTENANCE_LIFECYCLE_ADMITTED=1
+fi
+if [ "${EFFECTIVE_FIELDS[0]:-0}" != 1 ] && [ "$MAINTENANCE_LIFECYCLE_ADMITTED" != 1 ]; then
+    _emit_inactive
+    exit 2
 fi
 
 if [ "$COMMAND" = __session-stamp ]; then
@@ -821,12 +842,26 @@ case "$COMMAND" in
         fi
         ;;
     *)
-        if [ -z "$ROLE" ]; then
+        if [ -z "$ROLE" ] && [ "$MAINTENANCE_LIFECYCLE_ADMITTED" != 1 ]; then
             _emit_setup_required "$RUNTIME_STATE"
             exit 2
         fi
         ;;
 esac
+
+if [ "$MAINTENANCE_LIFECYCLE_ADMITTED" = 1 ]; then
+    if [ "$COMMAND" = stop ]; then
+        # Normalize every maintenance-admitted stop to local host routing and
+        # the installation directory so both current and older runtimes drain
+        # only this installation's local daemon (never a remote client endpoint,
+        # and unaffected by an unrelated git repository in cwd).
+        unset AGENT_INDEX_REPO AGENT_INDEX_CONFIG_DATA_B64 AGENT_INDEX_EFFECTIVE_CONFIG AGENT_INDEX_ENDPOINT
+        export AGENT_INDEX_ROLE=host
+        [ -d "$ROOT" ] && cd "$ROOT"
+    elif [ "$COMMAND" = restart ] && [ "$ACTUAL_MODE" != namespaced ]; then
+        unset COPILOT_EXTENSIONS_MAINTENANCE_TOKEN
+    fi
+fi
 
 if [ -z "${AGENT_RT_PY:-}" ]; then
     if [ -n "${AGENT_INDEX_FORWARDED:-}" ]; then

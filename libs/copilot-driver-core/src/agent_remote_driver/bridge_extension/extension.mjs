@@ -43,6 +43,15 @@ import { DeliveryAttention, publishDeliveryAttention } from "./delivery-state.mj
 export async function activateBridgeExtension({
   joinSession, pluginRoot, nativeConnector, createDeliverySession = (native) => native,
 }) {
+  // Bridge-owned headless ACP children are tracked natively by Session Host
+  // and must not self-register into live_sessions when the CLI loads extensions.
+  if (
+    /^(1|true|yes|on)$/i.test(process.env.AGENT_BRIDGE_ACP_SESSION || "")
+    && process.env.COPILOT_DRIVER_HEADED_CLIENT === undefined
+    && !process.env.AGENT_BRIDGE_REMOTE_DRIVER_ROOT
+  ) {
+    return;
+  }
   // --- Constants ---
   const HEARTBEAT_MS = 30_000; // refresh liveness (updated_at) every 30s
   const HTTP_TIMEOUT_MS = 4_000; // bridge is local; keep it snappy

@@ -1378,6 +1378,266 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
         assert auth_lock.stat().st_size >= 1
 
 
+def test_e28_agent_index_quiesce_switch_rollback_resume_and_preflight_gate(
+    home: Path,
+) -> None:
+    """E28: running repo-opted-in agent-index stops/restarts cleanly across apply, rollback and resume."""
+    import json
+
+    from worktree_manager import footprint_migration_lifecycle as lifecycle
+
+    dispatch_profile(home)
+    write(home / ".agent-index" / "current-version", "0.12.16-dev1\n")
+    install_launcher(home, "agent-index", "legacy agent-index\n")
+    apps_plan = {
+        **DISPATCH,
+        "agent-index": ("0.12.17-dev1", ("agent-index",)),
+    }
+
+    # 1. Preflight flags an outdated legacy agent-index runtime-gate ONLY when agent-index is active,
+    #    even when the legacy venv exposes versions/<current>/bin/agent-index (POSIX console script).
+    gate_name = "runtime-gate.ps1" if os.name == "nt" else "runtime-gate.sh"
+    console_script = write(
+        home / ".agent-index" / "versions" / "0.12.16-dev1" / "bin" / _door_name("agent-index"),
+        "#!/bin/sh\n# legacy venv console script\n",
+    )
+    # Without a runtime-gate at all, an ungated side-local console script is flagged when active.
+    assert lifecycle.installed_gaps(home, ("agent-index",), active_apps=("agent-index",)) == {
+        "agent-index": [str(console_script)],
+    }
+    payload = home / ".copilot" / "installed-plugins" / "copilot-extensions" / "agent-index"
+    write(payload / "plugin.json", '{"name":"agent-index"}\n')
+    write(
+        payload / "scripts" / "installation-context" / "_installation_context_maintenance.py",
+        lifecycle.ADMISSION_MARKER.decode("utf-8") + "\n",
+    )
+    unmarked_gate = write(payload / "scripts" / gate_name, "# legacy gate without index lifecycle admission\n")
+    # Legacy side_launcher must prefer payload runtime-gate over versions/<current>/bin/agent-index.
+    assert services.side_launcher(home, "agent-index", "legacy") == (unmarked_gate, True)
+    assert lifecycle.installed_gaps(home, ("agent-index",)) == {}
+    assert lifecycle.installed_gaps(home, ("agent-index",), active_apps=("agent-index",)) == {
+        "agent-index": [str(unmarked_gate)],
+    }
+
+    # Once updated with the lifecycle admission marker, installed_gaps passes even when active.
+    write(
+        unmarked_gate,
+        lifecycle.INDEX_LIFECYCLE_MARKER.decode("utf-8") + "\n",
+    )
+    assert services.side_launcher(home, "agent-index", "legacy") == (unmarked_gate, True)
+    assert lifecycle.installed_gaps(home, ("agent-index",), active_apps=("agent-index",)) == {}
+
+    # 2. Full legacy->new apply, new->legacy rollback, and failed-switch resume with a running
+    #    passive agent-index daemon attributed via active.json.
+    class IndexWorld(World):
+        def start(self, app: str, side: str) -> None:
+            if app != "agent-index":
+                super().start(app, side)
+                return
+            self._next += 1
+            pid = self._next
+            root = self.root(app, side)
+            write(root / "active.json", json.dumps({"active": {"pid": pid, "port": 41234}}) + "\n")
+            cmdline = (
+                f'"{self.python}" -I -B -X utf8 -m agent_index start '
+                "--host 127.0.0.1 --port 41234 --passive"
+            )
+            self.running[app] = ProcessInfo(pid, None, self.python, cmdline)
+
+        def runner(
+            self, argv: Any, env: Any, timeout: float, log: Path,
+        ) -> int:
+            # Side-local runtime-gate invocation on legacy, or global launcher on new.
+            if any(Path(str(arg)).name == gate_name for arg in argv):
+                gate_idx = next(i for i, arg in enumerate(argv) if Path(str(arg)).name == gate_name)
+                verb = tuple(argv[gate_idx + 1:])
+                app = "agent-index"
+                side = "legacy"
+                self.verbs.append((app, verb, side))
+                self.environments.append(dict(env))
+                key = (app, " ".join(verb))
+                if key in self.failures:
+                    return self.failures[key]
+                if verb == services.service(app).stop:
+                    self.running.pop(app, None)
+                elif verb == services.service(app).start:
+                    self.start(app, side)
+                return self.codes.get(key, 0)
+            return super().runner(argv, env, timeout, log)
+
+    world = IndexWorld(home)
+    world.start("agent-index", "legacy")
+    footprints = FakeFootprints(home, apps_plan)
+
+    applied = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+    assert applied["outcome"] == "applied", applied
+    assert world.verbs == [
+        ("agent-index", ("stop",), "legacy"),
+        ("agent-index", ("restart",), "new"),
+    ]
+    assert all(lifecycle.admission_env() in env for env in world.environments)
+    assert "agent-index" in world.running
+
+    # Rollback (new -> legacy) stops new and restarts legacy with maintenance token.
+    world.verbs.clear()
+    world.environments.clear()
+    rolled = run(migration.rollback, home, world.steps(footprints), enumerator=world.enumerate)
+    assert rolled["outcome"] == "rolled-back", rolled
+    assert world.verbs == [
+        ("agent-index", ("stop",), "new"),
+        ("agent-index", ("restart",), "legacy"),
+    ]
+    assert all(lifecycle.admission_env() in env for env in world.environments)
+
+    # Failed switch triggers resume, restarting legacy agent-index with maintenance admission.
+    world.verbs.clear()
+    world.environments.clear()
+
+    def fail_only_new(argv: Any, env: Any, timeout: float, log: Path) -> int:
+        if not any(Path(str(arg)).name == gate_name for arg in argv) and argv[-1] == "restart":
+            world.verbs.append(("agent-index", ("restart",), "new"))
+            world.environments.append(dict(env))
+            return 1
+        return world.runner(argv, env, timeout, log)
+
+    steps_fail = world.steps(footprints)
+    steps_fail.runner = fail_only_new
+    failed = run(migration.apply, home, steps_fail, enumerator=world.enumerate)
+    assert failed["outcome"] == "failed", failed
+    assert ("agent-index", ("stop",), "legacy") in world.verbs
+    assert ("agent-index", ("restart",), "new") in world.verbs
+    assert ("agent-index", ("restart",), "legacy") in world.verbs
+    assert all(lifecycle.admission_env() in env for env in world.environments)
+
+    # 3. Negative case: when agent-index is NOT running, migrate never stops or starts it.
+    world_idle = IndexWorld(home)
+    applied_idle = run(migration.apply, home, world_idle.steps(footprints), enumerator=world_idle.enumerate)
+    assert applied_idle["outcome"] == "applied", applied_idle
+    assert not any(app == "agent-index" for app, _verb, _side in world_idle.verbs)
+    assert "agent-index" not in world_idle.running
+
+    # 4. Both platform gates carry the lifecycle admission marker.
+    repo_root = Path(__file__).resolve().parents[2]
+    for name in ("runtime-gate.ps1", "runtime-gate.sh"):
+        gate_file = repo_root / "plugins" / "agent-index" / "scripts" / name
+        assert lifecycle.INDEX_LIFECYCLE_MARKER in gate_file.read_bytes()
 
 
+def test_e31_normalized_backend_classifies_as_hosted_session_and_does_not_block_drain(
+    home: Path,
+) -> None:
+    """E31: agent_worktrees.normalized_backend follows the move as a hosted session."""
+    from worktree_manager import footprint_migration_processes as processes
 
+    aw_root = home / ".agent-worktrees"
+    win_py = str(aw_root / "versions" / "1.38.4-dev1" / "Scripts" / "python.exe")
+    posix_py = str(aw_root / "versions" / "1.38.4-dev1" / "bin" / "python")
+    bootstrap = aw_root / "versions" / "1.38.4-dev1" / ".runtime-bootstrap" / "runtime_launcher.py"
+    direct_script = (
+        aw_root / "versions" / "1.38.4-dev1" / "Lib" / "site-packages"
+        / "agent_worktrees" / "normalized_backend.py"
+    )
+    uv_exe = str(home / ".local" / "bin" / "uv.exe")
+    slot = home / ".copilot-extensions" / "apps" / "agent-worktrees" / "versions" / "1.38.4-dev1"
+
+    hosted_cases = [
+        ProcessInfo(
+            pid=21688, parent=1, exe=win_py,
+            cmdline=(
+                f'"{win_py}" -I -m agent_worktrees.normalized_backend -- '
+                r'C:\Users\example\bin\copilot.exe -C C:\worktree '
+                "--allow-all --resume=00000000-0000-0000-0000-000000000001"
+            ),
+        ),
+        ProcessInfo(
+            pid=21689, parent=1, exe=posix_py,
+            cmdline=(
+                f"{posix_py} -I -m agent_worktrees.normalized_backend -- "
+                "/usr/local/bin/copilot -C /worktree --resume=00000000-0000-0000-0000-000000000002"
+            ),
+            argv=(
+                posix_py, "-I", "-m", "agent_worktrees.normalized_backend", "--",
+                "/usr/local/bin/copilot", "-C", "/worktree",
+            ),
+        ),
+        ProcessInfo(
+            pid=21690, parent=1, exe=win_py,
+            cmdline=(
+                f'"{win_py}" -I -S -B "{bootstrap}" -m agent_worktrees.normalized_backend '
+                "-- copilot.exe"
+            ),
+        ),
+        ProcessInfo(
+            pid=21691, parent=1, exe=win_py,
+            cmdline=f'"{win_py}" -I "{direct_script}" -- copilot.exe',
+        ),
+        ProcessInfo(
+            pid=21692, parent=1, exe=uv_exe,
+            cmdline=(
+                f'"{uv_exe}" run --no-sync --project "{slot}" python -I '
+                "-m agent_worktrees.normalized_backend -- copilot.exe"
+            ),
+        ),
+    ]
+    for proc in hosted_cases:
+        assert services.hosted_session(proc) is True, proc.cmdline
+        record = services.classify(proc)
+        assert record["class"] == "hosted-session", record
+        assert record["advice"] == services.HOSTED_ADVICE
+
+    # Negative cases: state-writing agent_worktrees commands or wrappers naming normalized_backend
+    # only as an argument, inline -c code, unrelated scripts, or syncing uv run must NOT be hosted.
+    non_hosted_cases = [
+        ProcessInfo(
+            pid=22001, parent=1, exe=win_py,
+            cmdline=f'"{win_py}" -I -m agent_worktrees worktree-status-bundle --json',
+        ),
+        ProcessInfo(
+            pid=22002, parent=1, exe=win_py,
+            cmdline=(
+                f'"{win_py}" -I -m agent_worktrees run -- '
+                "python -m agent_worktrees.normalized_backend -- copilot.exe"
+            ),
+        ),
+        ProcessInfo(
+            pid=22003, parent=1, exe=win_py,
+            cmdline=f'"{win_py}" -c "import agent_worktrees.normalized_backend"',
+        ),
+        ProcessInfo(
+            pid=22004, parent=1, exe=win_py,
+            cmdline=f'"{win_py}" "{aw_root / "other" / "normalized_backend.py"}" -- copilot.exe',
+        ),
+        ProcessInfo(
+            pid=22005, parent=1, exe=uv_exe,
+            cmdline=(
+                f'"{uv_exe}" run --project "{slot}" python -I '
+                "-m agent_worktrees.normalized_backend -- copilot.exe"
+            ),
+        ),
+    ]
+    for proc in non_hosted_cases:
+        assert services.hosted_session(proc) is False, proc.cmdline
+        assert services.classify(proc)["class"] != "hosted-session", proc.cmdline
+
+    # Census & drain exclude all hosted_cases and hold all non_hosted_cases.
+    found = processes.census(
+        [aw_root, slot.parent.parent],
+        enumerator=lambda: [*hosted_cases, *non_hosted_cases],
+        self_pid=99999,
+        hosted=services.hosted_session,
+    )
+    excluded_reasons = {proc.pid: reason for reason, proc in found.excluded}
+    holder_pids = {proc.pid for proc in found.holders}
+    for proc in hosted_cases:
+        assert excluded_reasons[proc.pid] == "hosted-session"
+        assert proc.pid not in holder_pids
+    assert holder_pids == {proc.pid for proc in non_hosted_cases}
+
+    # End-to-end apply succeeds with a live normalized_backend session running (no drain block).
+    dispatch_profile(home)
+    world = World(home)
+    world.running["live-copilot-wrapper"] = hosted_cases[0]
+    footprints = FakeFootprints(home, DISPATCH)
+    applied = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+    assert applied["outcome"] == "applied", applied
+    assert "live-copilot-wrapper" in world.running

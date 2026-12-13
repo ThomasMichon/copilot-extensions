@@ -13,15 +13,7 @@ description: >
 
 # Process Backlog (local, no service)
 
-> **Before you start — payload-local readiness.**
-> Use command id `agent-logger` from the agent-logger session command catalog
-> for organization and chronicle actions. The writer sub-agent uses the
-> `collate-session` and `read-session-digest` entries from that same catalog.
-> Invoke each exact `argv`; never search `PATH` or substitute a same-named
-> command from another payload. The first call provisions the shared runtime.
-> If either catalog entry is absent or unavailable, fail closed and ask the
-> operator to select this payload explicitly through the host's plugin
-> management surface.
+> **Readiness (`PATH`-first).** Invoke `agent-logger`, `prepare-session-log`, `collate-session`, `read-session-digest`, `ramp-up-session`, and `session-sync` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder retained as a compatibility forwarder when `PATH` was not inherited). First use may self-provision the shared runtime (~30-120s; watch for `::agent-provisioning::`); let it finish and surface any exact failure rather than improvising a toolchain install.
 
 Turn a backlog of unlogged Copilot sessions into Markdown logs on this
 machine -- the no-service alternative to a chronicle runner. Logs are
@@ -34,14 +26,14 @@ plain unless repository organization config supplies optional voice seams.
 
 For a single current session, prefer the `log-session` skill. For automated,
 scheduled fleet processing, use a host-owned chronicle runner around
-`<agent-logger catalog "agent-logger" argv[0]> chronicle tick`.
+`agent-logger chronicle tick`.
 
 ## Procedure
 
 ### 1. Load repository organization
 
 From the target repository/worktree root, run
-`<agent-logger catalog "agent-logger" argv[0]> organization`.
+`agent-logger organization`.
 Use the returned `manifest` object for output location, naming/template, note
 marker, and optional voice seams. Invalid config is an explicit error.
 
@@ -98,7 +90,7 @@ Full example: [`references/manifest.json`](references/manifest.json). Shape:
 ```
 
 Copy those fields exactly from
-`<agent-logger catalog "agent-logger" argv[0]> organization`.
+`agent-logger organization`.
 
 Cap the batch to a sensible size (e.g. 1-2 substantial sessions or one compact
 day) so both the agent's context and the returned full-content bundle remain
@@ -113,8 +105,8 @@ catalog and include the same keys required by the writer:
 
 ```text
 Manifest: <manifest-path>
-collate_argv0: <agent-logger catalog "collate-session" argv[0]>
-digest_argv0: <agent-logger catalog "read-session-digest" argv[0]>
+collate_argv0: collate-session
+digest_argv0: read-session-digest
 ```
 
 Require the writer to forward `digest_argv0` into every explore sub-agent

@@ -398,6 +398,14 @@
       "level": "strict"
     },
     {
+      "name": "lib-cli-core",
+      "include": [
+        "libs/cli-core"
+      ],
+      "exclude": [],
+      "level": "strict"
+    },
+    {
       "name": "lib-worktree-identity",
       "include": [
         "libs/worktree-identity/src"
@@ -443,7 +451,8 @@
       "import_roots": [
         "tools",
         "plugins/agent-remote-driver/tests/native",
-        "plugins/agent-remote-driver/tests"
+        "plugins/agent-remote-driver/tests",
+        "libs/killswitch/src"
       ]
     },
     {
@@ -524,7 +533,8 @@
       "name": "agent-pull-requests",
       "import_roots": [
         "plugins/ai-attribution/scripts",
-        "fleet-manager/tests"
+        "fleet-manager/tests",
+        "tools"
       ],
       "include": [
         "plugins/agent-pull-requests"
@@ -616,6 +626,8 @@
         "plugins/agent-worktrees/tests",
         "plugins/agent-worktrees/tests/native",
         "worktree-manager/tests",
+        "libs/killswitch/src",
+        "libs/cli-core/src",
         "tools"
       ]
     },

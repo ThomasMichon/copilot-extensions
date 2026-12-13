@@ -247,7 +247,7 @@ def launch(
     return execute(compose_launch(plan, capability, want_mux=want_mux))
 
 
-def open_venue(provider: str, venue: str) -> int:
+def open_venue(provider: str, venue: str, *, attempt_id: str | None = None) -> int:
     """Exec a remote venue's own ``copilot`` verb with a real TTY (picker-
     venue-pivots Phase 3): the Codespaces/Containers pivots' "Open" action,
     dispatched here after the Picker has already exited (the venue command
@@ -261,4 +261,13 @@ def open_venue(provider: str, venue: str) -> int:
         print(f"error: '{provider}' is not on PATH." if provider
               else "error: missing provider/venue for open-venue.")
         return 1
+    from . import relocated_launch, terminal_launch as _tl
+
+    script = relocated_launch._core()._relocated_launch_script()
+    if script is not None and (not _windows_host() or _tl.available()):
+        rc = relocated_launch._run_relocated_venue_launch(
+            provider, venue, binstub, script, attempt_id=attempt_id,
+        )
+        if rc is not None:
+            return rc
     return subprocess.run([binstub, "copilot", venue]).returncode

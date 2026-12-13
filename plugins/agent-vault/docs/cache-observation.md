@@ -69,4 +69,4 @@ Those integration/native effects are not added to required unit-only CI.
 ## See also
 
 - [Vault README](../README.md)
-- [Cache observation effort](../../../efforts/active/vault-cache-observation/README.md)
+- [Cache observation effort](../../../efforts/2026/12/13%20vault-cache-observation/README.md)

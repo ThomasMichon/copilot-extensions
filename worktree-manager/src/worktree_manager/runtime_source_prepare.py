@@ -1,7 +1,7 @@
 """Prepare and verify source payloads with the running Manager's trusted tools."""
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 import importlib.util
 import json
@@ -132,10 +132,33 @@ def preparer() -> Path:
     raise ValueError("Manager source preparation assets are unavailable; repair the Manager payload")
 
 
+def _validate_application_extras(
+    names: tuple[str, ...], extras: Mapping[str, tuple[str, ...]] | None,
+) -> dict[str, tuple[str, ...]]:
+    if extras is None:
+        return {}
+    if (
+        not isinstance(extras, Mapping) or set(extras) - set(names)
+        or any(
+            not isinstance(values, tuple) or len(values) > 64
+            or any(
+                not isinstance(value, str)
+                or re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", value) is None
+                for value in values
+            )
+            or len(set(values)) != len(values)
+            for values in extras.values()
+        )
+    ):
+        raise ValueError("Application extras require bounded unique names for selected components")
+    return {name: values for name, values in extras.items() if values}
+
+
 def prepare_footprint(
     tool: Path, resolved: ResolvedSource, output: Path, *,
     deadline: float, environment: dict[str, str] | None = None,
     applications: tuple[str, ...] = (),
+    extras: Mapping[str, tuple[str, ...]] | None = None,
 ) -> Path:
     """Export a complete footprint with the running payload's producer.
 
@@ -147,6 +170,9 @@ def prepare_footprint(
     remaining = deadline - time.monotonic()
     if not math.isfinite(remaining) or not 0 < remaining <= 7200:
         raise ValueError("Application footprint preparation requires a live finite deadline")
+    validated_extras = _validate_application_extras(
+        applications or ("worktree-manager",), extras,
+    )
     provider = tool.parent / "application_footprint.py"
     if not provider.is_file() or resolved.main_head is None or not output.is_absolute():
         raise ValueError("Manager application footprint preparation assets or Main seed are unavailable")
@@ -160,6 +186,11 @@ def prepare_footprint(
     ]
     for name in applications:
         command.extend(["--application", name])
+    if validated_extras:
+        command.extend([
+            "--application-extras",
+            json.dumps({name: list(values) for name, values in validated_extras.items()}, sort_keys=True),
+        ])
     if Path(resolved.selection.repo).is_absolute():
         command.extend(["--source-descriptor", json.dumps({
             "source": "directory", "path": resolved.selection.repo,
@@ -214,6 +245,7 @@ def prepare_local_footprint(
     tool: Path, local_folder: Path, output: Path, *,
     commit: str, deadline: float, environment: dict[str, str] | None = None,
     applications: tuple[str, ...] = (),
+    extras: Mapping[str, tuple[str, ...]] | None = None,
 ) -> Path:
     """Export a complete footprint from a validated local-promotion folder without GitHub calls."""
     from .application_footprints import install_footprint
@@ -222,6 +254,9 @@ def prepare_local_footprint(
     remaining = deadline - time.monotonic()
     if not math.isfinite(remaining) or not 0 < remaining <= 7200:
         raise ValueError("Local application footprint preparation requires a live finite deadline")
+    validated_extras = _validate_application_extras(
+        applications or ("worktree-manager",), extras,
+    )
     provider = tool.parent / "bootstrap_manager_release.py"
     if not provider.is_file() or not output.is_absolute():
         raise ValueError("Manager local footprint preparation assets are unavailable")
@@ -236,6 +271,13 @@ def prepare_local_footprint(
     ]
     for name in applications:
         command.extend(["--component", name])
+    for name, values in sorted(validated_extras.items()):
+        if name == "agent-index" and set(values) == {"server", "store"}:
+            command.append("--index-host")
+        elif name == "chat-service" and set(values) == {"service"}:
+            command.append("--chat-host")
+        else:
+            raise ValueError(f"Local footprint preparation does not support extras for {name}: {values}")
     if applications and install_footprint() == "new":
         command.append("--published-applications")
     _ensure_private_parent(output.parent, native=native)
@@ -328,17 +370,9 @@ def prepare_applications(
         or resolved.main_head is None
     ):
         raise ValueError("Application preparation requires a bounded portfolio, absolute output and Main seed")
-    if extras is not None and (
-        not isinstance(extras, dict) or set(extras) - set(names)
-        or any(
-            not isinstance(values, tuple) or len(values) > 64
-            or any(not isinstance(value, str) or re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", value) is None
-                   for value in values)
-            or len(set(values)) != len(values)
-            for values in extras.values()
-        )
-    ):
+    if extras is not None and not isinstance(extras, dict):
         raise ValueError("Application extras require bounded unique names for selected components")
+    _validate_application_extras(names, extras)
     provider = tool.parent / "local_install_source.py"
     if not provider.is_file():
         raise ValueError("Manager complete-application preparation assets are unavailable; update Manager")

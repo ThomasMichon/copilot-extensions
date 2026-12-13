@@ -1990,13 +1990,13 @@ _install_slot_build() {
             --reinstall-package agent-configuration-layers --refresh-package agent-configuration-layers \
             --reinstall-package agent-repository-policy --refresh-package agent-repository-policy \
             --reinstall-package agent-venue-copilot --refresh-package agent-venue-copilot \
+            --reinstall-package agent-killswitch --refresh-package agent-killswitch \
             --reinstall-package agent-plugin-resolve --refresh-package agent-plugin-resolve \
             --reinstall-package agent-dropin-registry --refresh-package agent-dropin-registry \
             --reinstall-package agent-plugin-activation --refresh-package agent-plugin-activation \
             --reinstall-package agent-remote-login-shell --refresh-package agent-remote-login-shell \
             --reinstall-package agent-machine-transport --refresh-package agent-machine-transport \
             --reinstall-package agent-worktree-identity --refresh-package agent-worktree-identity \
-            --reinstall-package agent-killswitch --refresh-package agent-killswitch \
             --reinstall-package agent-process-telemetry --refresh-package agent-process-telemetry \
             --reinstall-package agent-update-driver --refresh-package agent-update-driver \
             "$PLUGIN_DIR" --quiet; then
@@ -2699,13 +2699,13 @@ _update_core() {
             --reinstall-package agent-configuration-layers --refresh-package agent-configuration-layers \
             --reinstall-package agent-repository-policy --refresh-package agent-repository-policy \
             --reinstall-package agent-venue-copilot --refresh-package agent-venue-copilot \
+            --reinstall-package agent-killswitch --refresh-package agent-killswitch \
             --reinstall-package agent-plugin-resolve --refresh-package agent-plugin-resolve \
             --reinstall-package agent-dropin-registry --refresh-package agent-dropin-registry \
             --reinstall-package agent-plugin-activation --refresh-package agent-plugin-activation \
             --reinstall-package agent-remote-login-shell --refresh-package agent-remote-login-shell \
             --reinstall-package agent-machine-transport --refresh-package agent-machine-transport \
             --reinstall-package agent-worktree-identity --refresh-package agent-worktree-identity \
-            --reinstall-package agent-killswitch --refresh-package agent-killswitch \
             --reinstall-package agent-process-telemetry --refresh-package agent-process-telemetry \
             --reinstall-package agent-update-driver --refresh-package agent-update-driver \
             "$PLUGIN_DIR" --quiet; then

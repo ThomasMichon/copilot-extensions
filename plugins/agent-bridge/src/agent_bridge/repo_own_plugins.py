@@ -415,14 +415,13 @@ def related_plugin_dir_args(
     one broken plugin must never discard an already-resolved stack.
     """
     try:
-        from .related_plugins import control_plane_anchors, related_plugins_for_repo
+        from .related_plugins import related_planning_roots, related_plugins_for_repo
 
-        roots = (
-            list(repo_roots) if repo_roots is not None else control_plane_anchors()
-        )
-        refs = related_plugins_for_repo(repo, anchors=roots)
+        anchors = list(repo_roots) if repo_roots is not None else None
+        refs = related_plugins_for_repo(repo, anchors=anchors)
         if not refs:
             return []
+        roots = related_planning_roots(anchors)
         batch_promoted = (
             _promoted_override()
             if any(split_source(ref.source)[1] == PROMOTED_MARKETPLACE_NAME for ref in refs)

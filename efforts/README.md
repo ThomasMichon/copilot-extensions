@@ -38,9 +38,7 @@ new behavior, nor permission to resume held implementation or deployment.
 | Effort | Status | Coordination |
 |--------|--------|--------------|
 | [Architecture, Vision, and CLI-Surface Simplification](active/architecture-and-cli-simplification/README.md) | Active; Phase 1A invariants, transitional compatibility, meta-skills, and retired-vision supersessions in review | #16260; coordinates with #7028 (`source-managed-runtime-installs`) and #7947 (`reconstructible-runtime-state`) |
-| [Conflict-Free Submissions](active/conflict-free-submissions/README.md) | Done; derived unit packet, retired same-PR hash pins, contribution rule and weekly conflict-hotspot report merged; pending archive | #15653; Phase 6 measurement in #15725 |
 | [Historical Receiving-Proof Reconciliation](active/historical-receiving-proof/README.md) | Active; reviewed receiving and coordinator ownership accepted, historical proof remains open | #15448 from #7556; exact 36 leads and wider closure/procedure proof; source/copy/resource holds retained, no implementation or rollout |
-| [Vault Cache Observation](active/vault-cache-observation/README.md) | Done; implementation released and isolated Windows observation packet qualified; pending archive | #14983; preserves #12900 maintenance and existing protection/lifecycle owners; no production rollout or consumer acceptance |
 | [Discoverable Command Errors](active/discoverable-command-errors/README.md) | Active; shared error/trace owners and initial launch/setup scopes merged; complete command-family and launch/resume tracing, release and installed discovery remain open | #14336 under #8377; preserves #8370 installer and #8375 launch-attempt owners |
 | [Origin-Scoped Telemetry Routing](active/origin-scoped-telemetry-routing/README.md) | Active; planning accepted and P1 policy composition implemented in source, origin admission and producer convergence next | #14021/#14277; preserves #13545 predecessor and #7935/#5900/#10873, update and configuration owners; no installed activation or rollout |
 | [Unified Bridge Inventory and Lifecycle](active/unified-bridge-inventory-and-lifecycle/README.md) | Active; inventory and common selectors released, remaining lifecycle and real consumer qualification open | #13811; source delivery and authorized owner-coordinated Bridge rollout; existing workspace, Driver, installer and venue owners retain custody |
@@ -149,7 +147,6 @@ new behavior, nor permission to resume held implementation or deployment.
 | [Compatibility-Root Decoupling](active/compatibility-root-decoupling/README.md) | Active; completed helper slices landed, remaining migration/census and full acceptance open | #5293 |
 | [Retire Dead-Letter Status](active/retire-dead-letter-status/README.md) | Draft | #4744 |
 | [ai-attribution Audience-Based Disclosure Policy](active/ai-attribution-audience-policy/README.md) | Active (Phase 1 done) | #2965 |
-| [Devcontainer Test Isolation](active/devcontainer-test-isolation/README.md) | Done; pending archive | #5040 |
 | [agent-dispatch Recipe Composability](active/agent-dispatch-recipe-composability/README.md) | Active | #4959 |
 | [Configurable token-command sourcing](active/token-command-sourcing/README.md) | Draft | _pending_ |
 | [CI Identifier Leak Guard](active/ci-identifier-leak-guard/README.md) | Active | #3923 |
@@ -159,15 +156,11 @@ new behavior, nor permission to resume held implementation or deployment.
 | [Picker Creature Comforts](active/picker-creature-comforts/README.md) | Draft | #3586 |
 | [Dev/Main Release Pipeline](active/dev-branch-release-pipeline/README.md) | Active (Phases 7 and 9); first contributor-regression cohort released: 322 units, natural 12m12s cycle | #3336 |
 | [Promotion-Failure Reactive Fix Agent](active/promotion-failure-reactive-fix-agent/README.md) | Active | _TBD_ |
-| [Agent-Process Self-Report Registry](active/agent-process-self-report-registry/README.md) | Draft | #5559 |
 | [Full-Harness Startup Reliability](active/full-harness-startup-reliability/README.md) | Active | #3303 |
 | [Unified Skill Review](active/unified-skill-review/README.md) | Draft | #2847 |
 | [Handoff Cutover Lifecycle Journal](active/handoff-cutover-lifecycle-journal/README.md) | Blocked; parked by maintainer direction, source slices credited and complete acceptance retained | Explicit resumption required; existing Plan/Validation, issue owners and claims unchanged; #2457 remains source provenance |
-| [Handoff Live Cutover](active/handoff-live-cutover/README.md) | Active | #2249† |
-| [Handoff Cutover Reload Robustness](active/handoff-cutover-reload-robustness/README.md) | Active | #5250† |
 | [Context-Handoff Overhaul](active/context-handoff-overhaul/README.md) | Active; complete retained acceptance, implementation/native gates open | Plan/Validation/Journal and open bounded-source issues; #2594 is source provenance after reviewed complete intake |
 | [Custom Context Aggregator Retirement](active/custom-context-aggregator-retirement/README.md) | Draft | #2173 |
-| [SessionStart Static/Dynamic Content Conformance](active/sessionstart-static-dynamic-conformance/README.md) | Active | #2256 |
 | [agent-logger Aggregate Configuration](active/agent-logger-aggregate-configuration/README.md) | Active; complete aggregate authorization and adoption acceptance retained | Plan/Validation/Journal plus open bounded source issues; #1817 is historical after complete reviewed intake |
 | [Balanced Profile Assignment](active/balanced-profile-assignment/README.md) | Active; implementation merged, deployment acceptance unverified; default-off semantics retained | #1564; usage/deprecation decision remains #4871 |
 | [Budget-Aware Model Routing](active/budget-aware-model-routing/README.md) | Active; posture, session delivery, routing, and personal provider reports implemented; entitlement/account proof and adoption open | Plan/Validation/Journal plus open bounded source issues; historical #2137 after reviewed intake |
@@ -185,7 +178,6 @@ new behavior, nor permission to resume held implementation or deployment.
 | [Review Automation Reliability](active/review-automation-reliability/README.md) | Blocked; parked by maintainer direction, delivered slices retained | Explicit resumption required; #2423 and existing phase/ground/native owners retain complete acceptance |
 | [Marketplace-Scoped Installations](active/marketplace-scoped-installations/README.md) | Blocked; parked by maintainer direction, source slices credited and complete acceptance retained | #1096 stays open; explicit resumption required, existing owners/claims and clean-room-only activation boundary unchanged |
 | [Native-Construct Convergence](active/native-construct-convergence/README.md) | Active | #985 |
-| [Tiered Payload Provisioning](active/tiered-payload-provisioning/README.md) | Draft | See effort |
 | [Governed Python Artifact Promotion](active/governed-python-artifact-promotion/README.md) | Active | #4876 |
 | [Progressive Context Disclosure](active/progressive-context-disclosure/README.md) | Active | #1612 original; reviewed Plan/Validation/Journal, unchanged lanes and open bounded-source claims |
 | [Restricted Venue Targets](active/restricted-venue-targets/README.md) | Draft | #1188 |
@@ -199,11 +191,8 @@ new behavior, nor permission to resume held implementation or deployment.
 | [Module Componentization Discipline](active/module-componentization-discipline/README.md) | Active | #2805 |
 | [Componentization Campaign Auto-Worker](active/componentization-campaign-auto-worker/README.md) | Draft | #3372 |
 | [Authoritative Write-Through Daemon](active/agent-worktrees-authoritative-daemon/README.md) | Active | #3761 |
-| [agent-dispatch Worker Operating Procedures](active/agent-dispatch-worker-operating-procedures/README.md) | Done; pending archive | #3897 |
 | [Mux Companion Manual Cutover Diagnostics](active/mux-companion-manual-cutover-diagnostics/README.md) | Active; live Sidecar plan #9960 merged, tested timeline/owner-observation foundation awaiting source review; attached feeds and original manual/head/Relay gates remain open | #8811 Sidecar continuation; #4369 historical source |
 | [Coverage-Guided CI Test Selection](active/coverage-guided-ci/README.md) | Draft; proposed Windows PR waves, complete native qualification remains open | #4453 |
-| [Launch-Time Model/Effort/Context Preference Flags](active/launch-time-model-preference-flags/README.md) | Done; pending archive | #4776 |
-| [Picker New-Session Prompt + Registered-Pivot Composer](active/picker-new-session-prompt-and-composer/README.md) | Done; pending archive | See effort |
 | [Per-Worktree Activity State](active/per-worktree-activity-state/README.md) | Active | #5664 |
 | [Persistent Installer Diagnostics](active/persistent-installer-diagnostics/README.md) | Active; reviewed contract merged, native logging implementation admitted | #8370; independent diagnostics delivery, separately qualified #6859 continuation |
 | [Update Flow Observability](active/update-flow-observability/README.md) | Active; reviewed audit, accurate outcomes and machine-result framing next | #6812; #6826, #6827; existing installer repair owners retained |
@@ -214,6 +203,17 @@ new behavior, nor permission to resume held implementation or deployment.
 
 | Effort | Outcome | Coordination |
 |--------|---------|--------------|
+| [Conflict-Free Submissions](2026/12/13%20conflict-free-submissions/README.md) | Done; derived unit packet, retired same-PR hash pins, contribution rule and weekly conflict-hotspot report merged | #15653; Phase 6 measurement in #15725 |
+| [Vault Cache Observation](2026/12/13%20vault-cache-observation/README.md) | Done; implementation released and isolated Windows observation packet qualified | #14983; preserves #12900 maintenance and existing protection/lifecycle owners; no production rollout or consumer acceptance |
+| [Devcontainer Test Isolation](2026/12/13%20devcontainer-test-isolation/README.md) | Done | #5040 |
+| [Agent-Process Self-Report Registry](2026/12/12%20agent-process-self-report-registry/README.md) | Draft | #5559 |
+| [Handoff Live Cutover](2026/12/12%20handoff-live-cutover/README.md) | Active | #2249† |
+| [Handoff Cutover Reload Robustness](2026/12/12%20handoff-cutover-reload-robustness/README.md) | Active | #5250† |
+| [SessionStart Static/Dynamic Content Conformance](2026/12/12%20sessionstart-static-dynamic-conformance/README.md) | Active | #2256 |
+| [Tiered Payload Provisioning](2026/12/12%20tiered-payload-provisioning/README.md) | Draft | See effort |
+| [agent-dispatch Worker Operating Procedures](2026/12/12%20agent-dispatch-worker-operating-procedures/README.md) | Done | #3897 |
+| [Launch-Time Model/Effort/Context Preference Flags](2026/12/12%20launch-time-model-preference-flags/README.md) | Done | #4776 |
+| [Picker New-Session Prompt + Registered-Pivot Composer](2026/12/12%20picker-new-session-prompt-and-composer/README.md) | Done | See effort |
 | [Backlog Reconciliation](2026/12/04%20backlog-reconciliation/README.md) | Done for current cleanup; final complete 639 OPEN, 90 below fixed 729, three new verified source completions | #7556; accepted owned historical continuation #15448 retains 36 leads and wider proof obligations; no historical fulfillment, source/copy/resource release or rollout |
 | [Discoverable PR Ownership](2026/12/03%20discoverable-pr-ownership/README.md) | Done for bounded discovery scope; reviewed implementation released as Worktrees 1.30.74-dev1, three native Windows packaged cases passed | #12957 retains backfill, repair, settlement, routing and broader qualification; existing owners preserved; no production rollout or live-agent proof |
 | [Host-Protected Execution Admission](<2026/11/24 host-protected-execution-admission/README.md>) | Done for finite proposal scope; concrete contract #14442 merged after exact-head approval and required CI | #14006 remains open for separately assigned implementation and qualification; preserves #9709/#13204 owners; no implemented support or rollout |

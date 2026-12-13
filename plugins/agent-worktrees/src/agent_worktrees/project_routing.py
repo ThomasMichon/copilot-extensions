@@ -72,6 +72,12 @@ _NO_PROJECT_COMMANDS = {
     "reconcile-binstubs",
     "register-project-entry",
     "activity-prune-worker",
+    "killswitch",
+    "killswitches",
+    "job",
+    "jobs",
+    "space",
+    "spaces",
 }
 
 

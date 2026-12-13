@@ -1262,19 +1262,30 @@ Known gaps _(agent-recommended)_:
   primary Windows host, plus live `worktree-manager update --detach --json`
   exit `0` on `selector=new` (`7205323422b0`), with active Copilot session
   and SSH service preserved throughout.
-- [ ] Fleet migration _(in progress; primary Windows host migrated and soaking;
-  remaining hosts audited and blocked only on operator-side prerequisites)_:
-  - **One running Windows host (zero-elevation candidate):** all three
-    scheduled tasks are user-owned (`UserFA=True`), already upgraded to
-    `0.12.4-dev1` / `1.38.2-dev1`, ready to upgrade to `0.12.5-dev1`+ and
-    migrate once its dropped gateway SSH relay tunnel is restored.
-  - **Two Windows hosts with admin-owned scheduled tasks:** `quiesce` refused
-    safely on `O:BA` / `Highest`-privilege scheduled tasks (Bridge on one host,
-    Dispatch on another); unblock requires an operator-elevated disable of
-    those tasks before re-running `--plan` and `--apply --detach`.
+- [ ] Fleet migration _(in progress; three zero-elevation Windows hosts
+  migrated to `selector=new` and soaking; five fleet-migration fixes landed
+  and promoted to `main` `863ca6ad93a0`: #16312 maintenance-admitted
+  `agent-index` stop/restart from `$HOME`, #16316 O(1) exclusion of disposable
+  `manager-source/` and `runtime-sources/` caches, #16324 exclusion of
+  transient project `telemetry/{spool,runtime,hook-runs}` subtrees and
+  `.mux-link-cache-*` temp files, #16326 classifying
+  `agent_worktrees.normalized_backend` as a hosted session, and #16331
+  preserving `agent-index` `["server", "store"]` host extras during
+  migration)_:
+  - **Three Windows hosts (migrated, `selector=new`):** primary dogfood host
+    (60+ hours soaking), second Windows host (all 13 non-SSH apps active,
+    33 live Copilot sessions and SSH preserved), and third Windows host
+    (`outcome: "applied"`, 1-second drain, 1m 43s copy, all 13 non-SSH apps
+    at `629c6e7f5d21`, 25 live Copilot sessions and SSH preserved).
+  - **Three Windows hosts with admin-owned scheduled tasks:** `quiesce` /
+    `--plan` refused safely on `O:BA` / `Highest`-privilege scheduled tasks
+    (Bridge and Dispatch tasks across the three hosts); unblock requires an
+    operator-elevated disable of those tasks before re-running `--plan` and
+    `--apply --detach`.
   - **One WSL guest:** `footprint migrate` refused on an unregistered guest
     identity; unblock requires registering the guest identity before migrating.
-  - **One Linux container host:** blocked on zero free disk space in the home
-    volume; unblock requires freeing disk space before staging.
-  - **Remaining hosts:** offline/unreachable over SSH or without
-    `worktree-manager` installed.
+  - **One Linux container host:** disk space is now free, but `update` requires
+    operator GitHub authentication for the adopted harness anchor plus `uv`
+    and `copilot` CLI on non-interactive `PATH`.
+  - **Remaining hosts:** one test host held by the operator; remaining hosts
+    have no `worktree-manager` installed or are unreachable over SSH.

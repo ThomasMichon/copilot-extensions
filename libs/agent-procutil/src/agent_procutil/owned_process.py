@@ -591,6 +591,7 @@ def _communicate_windows_bounded(
 
 def _run_owned(
     argv: list[str], *, timeout: float | None, input_text: str | bytes | None = None,
+    stdin_stream: Any = None, stdout_stream: Any = None,
     capture: bool = True, inherit_process_group: bool = False,
     capture_limits: tuple[int, int] | None = None, pass_fds: tuple[int, ...] = (),
     confirm_posix_group: bool = False,
@@ -606,9 +607,14 @@ def _run_owned(
     errors: str = "strict",
     output_fds: Mapping[str, int] | None = None,
     completion_supervisor: bool = False,
+    stdout_fd: int | None = None,
 ) -> subprocess.CompletedProcess[Any]:
     windows = os.name == "nt"
     codecs.lookup_error(errors)
+    if stdout_fd is not None and (
+        type(stdout_fd) is not int or stdout_fd <= 2 or output_fds is not None
+    ):
+        raise ValueError("stdout_fd requires an open descriptor > 2 and no output_fds")
     streaming = (
         inactivity_timeout is not None or output_fds is not None
         or soft_timeout is not None and not windows
@@ -642,6 +648,10 @@ def _run_owned(
         raise ValueError("binary capture requires explicit stream limits")
     if isinstance(input_text, bytes) and not binary:
         raise ValueError("byte stdin requires binary capture")
+    if stdin_stream is not None and input_text is not None:
+        raise ValueError("inherited stdin cannot be combined with supplied input")
+    if stdout_stream is not None and (capture or streaming or stdout_fd is not None):
+        raise ValueError("inherited stdout requires uncaptured execution without stdout_fd")
     if type(allow_daemon_breakaway) is not bool:
         raise ValueError("allow_daemon_breakaway must be a boolean")
     if inherit_process_group:
@@ -685,8 +695,14 @@ def _run_owned(
     try:
         process, job = spawn(
             argv, require_job=True, allow_breakaway=allow_daemon_breakaway,
-            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE if capture or streaming else subprocess.DEVNULL,
+            stdin=stdin_stream if stdin_stream is not None else (
+                subprocess.PIPE if input_text is not None else subprocess.DEVNULL
+            ),
+            stdout=stdout_stream if stdout_stream is not None else (
+                stdout_fd if stdout_fd is not None else (
+                    subprocess.PIPE if capture or streaming else subprocess.DEVNULL
+                )
+            ),
             stderr=subprocess.PIPE if capture or streaming else subprocess.DEVNULL,
             **cast(dict[str, Any], {"text": False, "bufsize": 0} if bounded_windows or streaming or soft_timeout is not None else {
                 "text": True, "encoding": "utf-8", "errors": errors,
@@ -938,12 +954,14 @@ def run_caller_owned(
     argv: list[str], *, timeout: float | None, max_stdout_bytes: int, max_stderr_bytes: int,
     input_text: str | None = None, capture: bool = True,
     input_bytes: bytes | None = None,
+    stdin_stream: Any = None, stdout_stream: Any = None,
     on_settled: Callable[[], None] | None = None,
     cwd: str | os.PathLike[str] | None = None,
     env: dict[str, str] | None = None,
     binary: bool = False,
     budget: OwnedExecutionBudget | None = None,
     borrow_parent_scope: bool = False,
+    stdout_fd: int | None = None,
 ) -> subprocess.CompletedProcess[Any]:
     """Execute with caller lifetime/stream bounds and an optional execution deadline."""
     from agent_procutil._caller_owned import run
@@ -953,6 +971,8 @@ def run_caller_owned(
         max_stderr_bytes=max_stderr_bytes, input_text=input_text, capture=capture,
         on_settled=on_settled, input_bytes=input_bytes, cwd=cwd, env=env,
         binary=binary, budget=budget, borrow_parent_scope=borrow_parent_scope,
+        stdin_stream=stdin_stream, stdout_stream=stdout_stream,
+        stdout_fd=stdout_fd,
     )
 
 

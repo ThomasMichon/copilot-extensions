@@ -1,8 +1,6 @@
 # Agent messages — recognizing and answering peer traffic
 
-Use the exact `argv[0]` from the agent-bridge session command catalog for the
-interactive `send` operations below. Replace
-`<agent-bridge catalog argv[0]>` with that path and never search `PATH`.
+Invoke `agent-bridge` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 The fabric can deliver a message **into a live interactive session** (yours, or a
 peer's) via agent-bridge. When that happens, the message arrives as a normal user
@@ -53,8 +51,8 @@ the recipient has answered. Read the peer's busy state, pending messages, and
 recent output separately:
 
 ```bash
-<agent-bridge catalog argv[0]> send <worktree-handle> "what's the status of the rebase?" --json
-<agent-bridge catalog argv[0]> read <worktree-handle> --message-id 12 --max-items 5 --max-text-chars 2000 --json
+agent-bridge send <worktree-handle> "what's the status of the rebase?" --json
+agent-bridge read <worktree-handle> --message-id 12 --max-items 5 --max-text-chars 2000 --json
 ```
 
 - `receipt.stage` distinguishes `admitted` (stored in the bridge inbox),
@@ -152,7 +150,7 @@ Send back to the `reply-to` address with the **same verb
 you use for any agent** — no special tool:
 
 ```bash
-<agent-bridge catalog argv[0]> send <reply-to> "your reply text"
+agent-bridge send <reply-to> "your reply text"
 ```
 
 The payload-local `send` operation recognizes the qualified peer address

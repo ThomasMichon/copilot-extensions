@@ -797,7 +797,7 @@ Compose the appropriate shape and pass it to `save_handoff_prompt` as
   scoping an item out as "not this handoff's," verify with the tool, not
   memory (exact `argv[0]` per the `agent-worktrees:tracing-claimant-graphs`
   skill's convention):
-  1. `<agent-worktrees catalog argv[0]> claims show --json` lists this
+  1. `agent-worktrees claims show --json` lists this
      worktree's own outbound claims (child worktrees, sessions, PRs).
   2. **Recurse explicitly**: for every outbound `worktree` claim, run
      `claims show --json` again from *that* child project/worktree, repeating

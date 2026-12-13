@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import math
 import os
@@ -14,7 +15,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Callable, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, Callable, Protocol, TypedDict, cast
 
 from agent_procutil import SyncProcessLaunchError
 from agent_procutil.owned_process import (
@@ -29,6 +30,9 @@ from agent_procutil.owned_process import (
 from agent_procutil._linux_pidfd import open_pidfd
 from agent_procutil.owned_budget import OwnedExecutionBudget
 from agent_procutil._spawn_signals import defer_termination
+
+if TYPE_CHECKING:
+    from agent_procutil._native_types import DescriptorStream, FcntlAPI
 
 _MAX_REQUEST = 16 * 1024 * 1024
 _lifetime_lock = threading.Lock()
@@ -58,6 +62,9 @@ class _Request(_RequiredRequest, total=False):
     binary: bool
     input_bytes: str
     budget: _BudgetFrame
+    stdin_fd: int
+    stdout_stream_fd: int
+    stdout_fd: int
 
 
 class _NestedBudget(Protocol):
@@ -314,7 +321,9 @@ def _finish_posix_process(
 
 
 def _validate(request: object) -> _Request:
-    if not isinstance(request, dict) or set(request) - {"binary", "budget", "input_bytes"} != {
+    if not isinstance(request, dict) or set(request) - {
+        "binary", "budget", "input_bytes", "stdin_fd", "stdout_stream_fd", "stdout_fd",
+    } != {
         "argv", "timeout", "input_text", "capture", "limits",
     }:
         raise ValueError("invalid caller-owned request")
@@ -342,11 +351,25 @@ def _validate(request: object) -> _Request:
         if not isinstance(request["input_bytes"], str):
             raise ValueError("invalid native byte stdin")
         base64.b64decode(request["input_bytes"], validate=True)
+    if "stdin_fd" in request and (
+        type(request["stdin_fd"]) is not int or request["stdin_fd"] < 0
+        or request["input_text"] is not None or "input_bytes" in request
+    ):
+        raise ValueError("inherited stdin requires one descriptor and no supplied input")
+    if "stdout_stream_fd" in request and (
+        type(request["stdout_stream_fd"]) is not int or request["stdout_stream_fd"] < 0
+        or request["capture"] is not False or "stdout_fd" in request
+    ):
+        raise ValueError("inherited stdout requires one descriptor and uncaptured execution")
     if "budget" in request:
         value = request["budget"]
         if not isinstance(value, dict) or set(value) != {"deadline", "cleanup_reserve"}:
             raise ValueError("invalid owned aggregate budget")
         OwnedExecutionBudget(**value)
+    if "stdout_fd" in request:
+        fd = request["stdout_fd"]
+        if type(fd) is not int or fd <= 2:
+            raise ValueError("native child stdout_fd must be an open descriptor > 2")
     limits = request["limits"]
     if not isinstance(limits, list) or len(limits) != 2 or any(
         type(limit) is not int or limit <= 0 for limit in limits
@@ -379,15 +402,18 @@ def _decode(
     if kind == "completed":
         code = reply.get("returncode")
         stdout, stderr = reply.get("stdout"), reply.get("stderr")
-        expected = str if request["capture"] else type(None)
-        if type(code) is not int or not isinstance(stdout, expected) or not isinstance(stderr, expected):
+        has_stdout_fd = "stdout_fd" in request
+        expected_stdout = type(None) if (not request["capture"] or has_stdout_fd) else str
+        expected_stderr = str if request["capture"] else type(None)
+        if type(code) is not int or not isinstance(stdout, expected_stdout) or not isinstance(stderr, expected_stderr):
             raise RuntimeError("caller-owned result is invalid")
         if request.get("binary", False) and request["capture"]:
-            if not isinstance(stdout, str) or not isinstance(stderr, str):
+            if not isinstance(stderr, str) or (not has_stdout_fd and not isinstance(stdout, str)):
                 raise RuntimeError("caller-owned binary result is invalid")
             try:
-                raw_stdout, raw_stderr = (base64.b64decode(stream, validate=True) for stream in (stdout, stderr))
-                if any(len(stream) > limit for stream, limit in zip((raw_stdout, raw_stderr), request["limits"])):
+                raw_stdout = None if has_stdout_fd else base64.b64decode(cast(str, stdout), validate=True)
+                raw_stderr = base64.b64decode(stderr, validate=True)
+                if (raw_stdout is not None and len(raw_stdout) > request["limits"][0]) or len(raw_stderr) > request["limits"][1]:
                     raise ValueError("binary completion exceeds capture limits")
             except ValueError:
                 raise RuntimeError("caller-owned binary result is invalid") from None
@@ -425,6 +451,8 @@ def run(
     argv: list[str], *, timeout: float | None, max_stdout_bytes: int, max_stderr_bytes: int,
     input_text: str | None, capture: bool,
     input_bytes: bytes | None = None,
+    stdin_stream: DescriptorStream | None = None,
+    stdout_stream: DescriptorStream | None = None,
     on_settled: Callable[[], None] | None = None,
     cwd: str | os.PathLike[str] | None = None,
     env: dict[str, str] | None = None,
@@ -432,13 +460,42 @@ def run(
     binary: bool = False,
     budget: OwnedExecutionBudget | None = None,
     borrow_parent_scope: bool = False,
+    stdout_fd: int | None = None,
 ) -> subprocess.CompletedProcess[_Captured]:
     if on_settled is not None and not callable(on_settled):
         raise TypeError("settlement notification must be callable")
     execution_budget = budget
+    stdio_descriptors: set[int] = set()
     try:
         if input_bytes is not None and not isinstance(input_bytes, bytes):
             raise TypeError("native byte stdin must be bytes")
+        if any(isinstance(stream, (io.BufferedIOBase, io.TextIOBase)) for stream in (
+            stdin_stream, stdout_stream,
+        )):
+            raise ValueError("inherited stdio requires unbuffered binary streams")
+        if stdout_stream is not None and stdout_fd is not None:
+            raise ValueError("inherited stdout cannot be combined with stdout_fd")
+        stdin_fd = None if stdin_stream is None else stdin_stream.fileno()
+        stdout_stream_fd = None if stdout_stream is None else stdout_stream.fileno()
+        for descriptor in (stdin_fd, stdout_stream_fd):
+            if descriptor is not None:
+                if type(descriptor) is not int or descriptor < 0:
+                    raise ValueError("inherited stdio requires a native descriptor")
+                os.fstat(descriptor)
+        if os.name != "nt" and not borrow_parent_scope and (
+            stdin_fd is not None or stdout_stream_fd is not None
+        ):
+            import fcntl
+            native_fcntl = cast("FcntlAPI", fcntl)
+            # The guardian reserves descriptors 0/1 for its own framing.
+            if stdin_fd is not None:
+                stdin_fd = native_fcntl.fcntl(stdin_fd, native_fcntl.F_DUPFD_CLOEXEC, 3)
+                stdio_descriptors.add(stdin_fd)
+            if stdout_stream_fd is not None:
+                stdout_stream_fd = native_fcntl.fcntl(
+                    stdout_stream_fd, native_fcntl.F_DUPFD_CLOEXEC, 3,
+                )
+                stdio_descriptors.add(stdout_stream_fd)
         if input_bytes is not None and 4 * ((len(input_bytes) + 2) // 3) > _MAX_REQUEST:
             raise ValueError("caller-owned request exceeds its frame limit")
         if type(borrow_parent_scope) is not bool:
@@ -454,11 +511,14 @@ def run(
         request = _validate({
             "argv": argv, "timeout": timeout, "input_text": input_text, "capture": capture,
             "limits": [max_stdout_bytes, max_stderr_bytes],
+            **({"stdin_fd": stdin_fd} if stdin_fd is not None else {}),
+            **({"stdout_stream_fd": stdout_stream_fd} if stdout_stream_fd is not None else {}),
             **({"input_bytes": base64.b64encode(input_bytes).decode("ascii")}
                if input_bytes is not None else {}),
             **({"binary": binary} if binary is not False else {}),
             **({"budget": {"deadline": budget.deadline, "cleanup_reserve": budget.cleanup_reserve}}
                if budget is not None else {}),
+            **({"stdout_fd": stdout_fd} if stdout_fd is not None else {}),
         })
         if budget is not None and os.name != "nt" and not borrow_parent_scope:
             target_deadline = budget.execution_deadline
@@ -474,6 +534,18 @@ def run(
         if os.name != "nt":
             _require_posix_support()
     except BaseException:
+        failed_stdio: list[tuple[str, object]] = []
+        cause = None
+        for descriptor in tuple(stdio_descriptors):
+            try:
+                os.close(descriptor)
+            except BaseException as error:
+                failed_stdio.append(("descriptor", descriptor))
+                cause = error
+        if failed_stdio:
+            raise OwnedCleanupError(
+                None, cleanup_resources=failed_stdio, on_settled=on_settled,
+            ) from cause
         # No native launch has been attempted at this preparation boundary.
         if on_settled is not None:
             on_settled()
@@ -486,7 +558,9 @@ def run(
                 on_settled=on_settled,
                 allow_daemon_breakaway=allow_daemon_breakaway,
                 binary=binary,
+                stdin_stream=stdin_stream, stdout_stream=stdout_stream,
                 budget=execution_budget, cwd=cwd, env=env,
+                stdout_fd=stdout_fd,
             )
         except _PreparationTimeout as error:
             if on_settled is not None:
@@ -498,6 +572,8 @@ def run(
             capture_limits=(max_stdout_bytes, max_stderr_bytes),
             inherit_process_group=True, borrow_parent_scope=True, budget=budget,
             binary=binary, cwd=cwd, env=env,
+            stdin_stream=stdin_stream, stdout_stream=stdout_stream,
+            stdout_fd=stdout_fd,
         )
     reader = writer = None
     launch_attempted = False
@@ -510,6 +586,10 @@ def run(
             _lifetime_writers.add(writer)
         os.set_inheritable(writer, False)
         launch_attempted = True
+        forwarded = tuple(dict.fromkeys(
+            fd for fd in (reader, stdin_fd, stdout_stream_fd, stdout_fd) if fd is not None
+        ))
+        frame_limit = 6 * (max_stderr_bytes if stdout_fd is not None else max_stdout_bytes + max_stderr_bytes) + 4096
         try:
             result = _run_owned(
                 [
@@ -519,8 +599,8 @@ def run(
                 ],
                 timeout=(timeout + (budget.cleanup_reserve / 2 if budget else 0)
                          if timeout is not None else None),
-                input_text=frame, capture=True, pass_fds=(reader,),
-                capture_limits=(6 * (max_stdout_bytes + max_stderr_bytes) + 4096, 65536),
+                input_text=frame, capture=True, pass_fds=forwarded,
+                capture_limits=(frame_limit, 65536),
                 confirm_posix_group=True,
                 on_settled=lambda: native_settled.append(True),
                 budget=execution_budget, cwd=cwd, env=env,
@@ -542,7 +622,10 @@ def run(
         pending = sys.exc_info()[1]
         failed = []
         cause = None
-        for descriptor, owned in ((reader, _lifetime_readers), (writer, _lifetime_writers)):
+        for descriptor, owned in (
+            (reader, _lifetime_readers), (writer, _lifetime_writers),
+            *((fd, stdio_descriptors) for fd in tuple(stdio_descriptors)),
+        ):
             if descriptor is None:
                 continue
             try:
@@ -622,6 +705,14 @@ def _main() -> None:
             raise ValueError("caller-owned request frame is invalid")
         request = _validate(json.loads(frame))
         budget = OwnedExecutionBudget(**request["budget"]) if "budget" in request else None
+        stdin_stream = (
+            os.fdopen(os.dup(request["stdin_fd"]), "rb", buffering=0)
+            if "stdin_fd" in request else None
+        )
+        stdout_stream = (
+            os.fdopen(os.dup(request["stdout_stream_fd"]), "wb", buffering=0)
+            if "stdout_stream_fd" in request else None
+        )
         try:
             result = _run_owned(
                 request["argv"], timeout=request["timeout"],
@@ -630,11 +721,18 @@ def _main() -> None:
                 inherit_process_group=True, completion_supervisor=True,
                 capture_limits=(request["limits"][0], request["limits"][1]),
                 binary=request.get("binary", False),
+                stdin_stream=stdin_stream, stdout_stream=stdout_stream,
                 budget=budget,
+                stdout_fd=request.get("stdout_fd"),
             )
             if request.get("binary", False) and request["capture"]:
-                result.stdout, result.stderr = (
-                    base64.b64encode(stream).decode("ascii") for stream in (result.stdout, result.stderr)
+                result.stdout = (
+                    base64.b64encode(result.stdout).decode("ascii")
+                    if result.stdout is not None else None
+                )
+                result.stderr = (
+                    base64.b64encode(result.stderr).decode("ascii")
+                    if result.stderr is not None else None
                 )
             response.update(
                 kind="completed", returncode=result.returncode,
@@ -658,6 +756,11 @@ def _main() -> None:
                 response["kind"] = "execution"
         except Exception:
             response["kind"] = "execution"
+        finally:
+            if stdin_stream is not None:
+                stdin_stream.close()
+            if stdout_stream is not None:
+                stdout_stream.close()
         sys.stdout.write(json.dumps(response, ensure_ascii=True, allow_nan=False) + "\n")
         sys.stdout.flush()
     finally:

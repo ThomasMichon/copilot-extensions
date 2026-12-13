@@ -163,7 +163,7 @@ For **every** worktree `cleanup` reports as `dirty`, go in individually:
    rename-only change as `0 insertions/deletions`, indistinguishable at a
    glance from real content.
 2. **Commit and deliver useful work through the repo's contribution flow — branch on
-   `pr-profile`.** Check `<agent-worktrees catalog argv[0]> get pr-profile`
+   `pr-profile`.** Check `agent-worktrees get pr-profile`
    first: a `pr-*` profile means commit, open its PR, get it
    reviewed/merged (see § PR Workflow in SKILL.md); a **`direct`** profile has no
    PR flow at all — commit and let `finalize` land the work directly (see

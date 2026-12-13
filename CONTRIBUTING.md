@@ -733,7 +733,7 @@ existing ones that work this way.
   pins), digests of CI outputs (artifacts, packets) and Git's own object IDs.
 
 Existing systems that still need same-PR pins are tracked as exceptions in
-`efforts/active/conflict-free-submissions/README.md` and are being retired.
+`efforts/2026/12/13 conflict-free-submissions/README.md` and are being retired.
 Do not add to them beyond what an existing exception already requires.
 
 ### Shared files that make PRs conflict

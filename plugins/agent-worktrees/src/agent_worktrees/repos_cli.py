@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
-import subprocess
+import shutil  # noqa: F401 -- compatibility re-export for repos_gh_cli callers/tests
+import subprocess  # noqa: F401 -- compatibility re-export for repos_gh_cli callers/tests
 import sys
 from datetime import datetime
 from types import ModuleType
@@ -180,7 +180,7 @@ def _clarify_registration_account(
 
 def cmd_repos_dispatch(argv: list[str]) -> int:
     """Route repos subcommands."""
-    from . import git_ops, repos
+    from . import repos
     entry: repos.RepoEntry | None
 
     if not argv or argv[0] in ("--help", "-h"):
@@ -678,63 +678,9 @@ def cmd_repos_dispatch(argv: list[str]) -> int:
         return 1 if had_error else 0
 
     if sub == "gh":
-        args = list(rest)
-        require_account = bool(args and args[0] == "--require-account")
-        if require_account:
-            args = args[1:]
-        target = None
-        if args and args[0] == "--":
-            gh_args = args[1:]
-        elif args and not args[0].startswith("-"):
-            target = args[0]
-            gh_args = args[1:]
-            if gh_args and gh_args[0] == "--":
-                gh_args = gh_args[1:]
-        else:
-            gh_args = args
-        if target is None:
-            target = _core()._infer_active_github_slug(cfg.load_config())
-        if not target or not gh_args:
-            output.err(
-                "Usage: repos gh [owner|owner/name|registered-repo-name] "
-                "[--] <gh args...>  "
-                "(repo inferred from the active project when omitted)"
-            )
-            return 1
-        executable = shutil.which("gh")
-        if executable is None:
-            output.err("gh CLI not found on PATH")
-            return 1
-        if repos.is_unresolved_registered_target(target):
-            output.err(
-                f"'{target}' is a registered repo whose remote has no derivable "
-                "GitHub owner -- refusing to run gh under ambient auth for a "
-                "known-but-unresolvable identity. Pass an explicit owner/name, "
-                "or set an account: override for this repo."
-            )
-            return 1
-        try:
-            if require_account:
-                from agent_procutil import no_window_kwargs
-                from .github_credentials import CredentialObservationError
-                from .repos_gh_credentials import environment
+        from .repos_gh_cli import run_repos_gh
 
-                try:
-                    env = environment(target)
-                except (ValueError, CredentialObservationError) as exc:
-                    output.err(str(exc))
-                    return 1
-                return subprocess.run(
-                    [executable, *gh_args], env=env,
-                    stdout=sys.stdout.buffer, stderr=sys.stderr.buffer, **no_window_kwargs(),
-                ).returncode
-            env, login, injected = _core()._gh_env_for_repo(target)
-        except (git_ops.AccountCredentialError, RepositoryResolutionError) as exc:
-            output.err(str(exc))
-            return 1
-        if login and not injected:
-            output.warn(f"could not mint a gh token for '{login}'; using ambient auth")
-        return subprocess.run([executable, *gh_args], env=env).returncode
+        return run_repos_gh(rest, host_mod=sys.modules[__name__])
 
     if sub == "account":
         from .repo_accounts import command_account
