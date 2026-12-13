@@ -64,7 +64,7 @@ from .harness_state import (
     user_enabled_plugins,
 )
 from .model import Model, build_model, coverage, effective_prereqs
-from .relocated_launch import _relocated_launch_script, _run_relocated_mux_launch
+from .relocated_launch import _relocated_launch_script, _run_relocated_mux_launch, dispatch_remote_launch
 from .self_install import self_install
 from .self_install import status as self_status
 from .self_install_runtime import local_bin_hint
@@ -1179,11 +1179,16 @@ def _run_production_picker(
             cmd_update_request(["--project", project])
             continue
         if action == "open-venue":
-            from . import launch_observations, launcher
+            from . import launch_observations, relocated_launch
             attempt_id = decision.get("attempt_id")
-            return launch_observations.run_attempt(attempt_id, lambda: launch_observations.launch(
-                attempt_id, lambda: launcher.open_venue(decision.get("provider", ""), decision.get("venue", "")),
-            ))
+            return launch_observations.run_attempt(
+                attempt_id,
+                lambda: relocated_launch.dispatch_venue_launch(
+                    decision.get("provider", ""),
+                    decision.get("venue", ""),
+                    attempt_id=attempt_id,
+                ),
+            )
         print(f"error: Picker returned an unsupported decision: {action!r}")
         return 1
 
@@ -1340,10 +1345,7 @@ def _execute_launch(req: LaunchRequest) -> int:
         if use_ahp:
             print("error: AHP is supported only for same-machine launches")
             return launch_observations.refuse(attempt_id)
-        remote_plan = plan
-        return launch_observations.launch(
-            attempt_id, lambda: launcher.launch(remote_plan, want_mux=not getattr(req, "no_mux", False)),
-        )
+        return dispatch_remote_launch(plan, attempt_id=attempt_id, want_mux=not getattr(req, "no_mux", False))
     if not backend_checked:
         try:
             use_ahp = launcher.uses_ahp(req, str(getattr(plan, "worktree_id", None) or ""))
