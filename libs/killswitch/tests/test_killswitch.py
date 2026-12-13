@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+
 import pytest
 
 import agent_killswitch as ks
@@ -56,14 +57,16 @@ def test_trip_and_reset_guid_and_hierarchical_subsystem(tmp_path: Path) -> None:
 def test_hand_edited_emergency_json_arrays_and_off_strings(tmp_path: Path) -> None:
     table = tmp_path / "killswitch-table.json"
     table.write_text(
-        json.dumps({
-            "subsystems": {
-                "hooks.pre_tool": "off",
-                "updates.auto": False,
-                "hooks.session_start": "on",
-            },
-            "tripped_guids": [SAMPLE_GUID],
-        }),
+        json.dumps(
+            {
+                "subsystems": {
+                    "hooks.pre_tool": "off",
+                    "updates.auto": False,
+                    "hooks.session_start": "on",
+                },
+                "tripped_guids": [SAMPLE_GUID],
+            }
+        ),
         encoding="utf-8",
     )
     env = {"CE_KILLSWITCH_TABLE_FILE": str(table)}
@@ -93,7 +96,7 @@ def test_default_killswitches_yaml_block_syntax_without_pyyaml(
         "  hooks.pre_tool: off\n"
         "  hooks.session_start: on\n"
         "tripped_guids:\n"
-        f"  - \"{SAMPLE_GUID}\"\n",
+        f'  - "{SAMPLE_GUID}"\n',
         encoding="utf-8",
     )
     env = {"COPILOT_EXTENSIONS_DURABLE_HOME": str(tmp_path)}
@@ -138,7 +141,9 @@ def test_corrupt_json_fails_open_and_deduplicates_warning(
     env = {"CE_KILLSWITCH_TABLE_FILE": str(table)}
     assert ks.tripped(SAMPLE_GUID, environ=env) is False
     assert ks.tripped(SAMPLE_GUID, environ=env) is False
-    err_lines = [ln for ln in capsys.readouterr().err.splitlines() if "ignoring invalid state" in ln]
+    err_lines = [
+        ln for ln in capsys.readouterr().err.splitlines() if "ignoring invalid state" in ln
+    ]
     assert len(err_lines) == 1
 
 
@@ -148,19 +153,21 @@ def test_cli_round_trip_and_registry_guids(
     table = tmp_path / "table.json"
     registry = tmp_path / "registry.json"
     registry.write_text(
-        json.dumps({
-            "schema": "copilot-extensions.killswitch-registry",
-            "version": 1,
-            "guids": [
-                {
-                    "guid": SAMPLE_GUID,
-                    "component": "worktree-manager",
-                    "introduced_on": "2026-01-01",
-                    "bake_days": 14,
-                    "summary": "Agent TTY guard",
-                }
-            ],
-        }),
+        json.dumps(
+            {
+                "schema": "copilot-extensions.killswitch-registry",
+                "version": 1,
+                "guids": [
+                    {
+                        "guid": SAMPLE_GUID,
+                        "component": "worktree-manager",
+                        "introduced_on": "2026-01-01",
+                        "bake_days": 14,
+                        "summary": "Agent TTY guard",
+                    }
+                ],
+            }
+        ),
         encoding="utf-8",
     )
     monkeypatch.setenv("CE_KILLSWITCH_TABLE_FILE", str(table))

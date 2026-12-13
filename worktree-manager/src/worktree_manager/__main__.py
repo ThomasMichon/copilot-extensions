@@ -1594,23 +1594,25 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] == "killswitch":
         from .killswitch_cli import cmd_killswitch
         return cmd_killswitch(args[1:])
+    from .killswitch_cli import (
+        agent_session_blocks_interactive_tui,
+        consume_force_tty,
+        refuse_agent_picker_launch,
+    )
+
+    args, force_tty = consume_force_tty(args)
     if args and args[0] == "--project":
         if len(args) != 2 or not args[1]:
             print("error: --project needs exactly one project name")
             return 2
-        from .killswitch_cli import (
-            agent_session_blocks_interactive_tui,
-            refuse_agent_picker_launch,
-        )
-        if agent_session_blocks_interactive_tui(args):
+        if agent_session_blocks_interactive_tui(force_tty=force_tty):
             return refuse_agent_picker_launch(args[1])
         return _cmd_picker([args[1]])
     if not args:
-        from .killswitch_cli import agent_session_blocks_interactive_tui
         from .production_picker.picker_tui import _interactive_stdin
 
         if (
-            not agent_session_blocks_interactive_tui(args)
+            not agent_session_blocks_interactive_tui(force_tty=force_tty)
             and _interactive_stdin(sys.stdin)
             and (_interactive_stdin(sys.stdout) or _interactive_stdin(sys.stderr))
         ):

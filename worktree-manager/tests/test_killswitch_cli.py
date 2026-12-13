@@ -23,7 +23,19 @@ def test_manager_killswitch_cli_trip_status_guids_reset(
         for item in guids_payload["guids"]
     )
 
-    assert wm_main.main(["killswitch", "trip", killswitch_cli.AGENT_TTY_GUARD_GUID, "--reason", "test revert", "--json"]) == 0
+    assert (
+        wm_main.main(
+            [
+                "killswitch",
+                "trip",
+                killswitch_cli.AGENT_TTY_GUARD_GUID,
+                "--reason",
+                "test revert",
+                "--json",
+            ]
+        )
+        == 0
+    )
     capsys.readouterr()
 
     assert wm_main.main(["killswitch", "status", "--json"]) == 0
@@ -57,7 +69,9 @@ def test_agent_session_guard_refuses_blocking_picker_and_reverts_when_guid_tripp
     assert "Refusing interactive Picker" in capsys.readouterr().err
 
     # Tripping AGENT_TTY_GUARD_GUID reverts immediately to legacy behavior without rollback!
-    wm_main.main(["killswitch", "trip", killswitch_cli.AGENT_TTY_GUARD_GUID, "--reason", "emergency revert"])
+    wm_main.main(
+        ["killswitch", "trip", killswitch_cli.AGENT_TTY_GUARD_GUID, "--reason", "emergency revert"]
+    )
     capsys.readouterr()
     rc_reverted = wm_main.main(["--project", "example-repo"])
     assert rc_reverted == 0
@@ -78,7 +92,7 @@ def test_killswitch_yaml_and_env_overrides_and_materializer(
         "  hooks.pre_tool: off\n"
         "  hooks.session_start: on\n"
         "tripped_guids:\n"
-        f"  - \"{killswitch_cli.AGENT_TTY_GUARD_GUID}\"\n",
+        f'  - "{killswitch_cli.AGENT_TTY_GUARD_GUID}"\n',
         encoding="utf-8",
     )
     env = {"COPILOT_EXTENSIONS_DURABLE_HOME": str(tmp_path)}
@@ -95,4 +109,151 @@ def test_killswitch_yaml_and_env_overrides_and_materializer(
     shutil.copy2(payload_dir / "pyproject.toml", slot / "pyproject.toml")
     _materialize_payload_pointers(payload_dir, slot)
     assert (slot / "libs" / "killswitch" / "src" / "agent_killswitch" / "__init__.py").is_file()
+    assert (slot / "libs" / "killswitch" / "src" / "agent_killswitch" / "_cli.py").is_file()
 
+
+def test_reset_yaml_retires_or_masks_fallback_json_without_resurrection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agent_killswitch as ks
+
+    env = {"COPILOT_EXTENSIONS_DURABLE_HOME": str(tmp_path)}
+    fallback = tmp_path / "killSwitches" / "killswitch-table.json"
+    fallback.parent.mkdir(parents=True)
+    fallback.write_text(
+        json.dumps({"subsystems": {"hooks.pre_tool": {"tripped": True}}}),
+        encoding="utf-8",
+    )
+    yaml_file = tmp_path / "killswitches.yaml"
+    yaml_file.write_text(
+        "version: 1\nsubsystems:\n  dispatch.roles: false\n",
+        encoding="utf-8",
+    )
+    assert ks.tripped("dispatch.roles", environ=env) is True
+
+    # Resetting the last YAML entry retires the superseded fallback JSON so stale switches cannot resurrect.
+    ks.reset("dispatch.roles", environ=env)
+    assert not fallback.exists()
+    assert ks.tripped("dispatch.roles", environ=env) is False
+    assert ks.tripped("hooks.pre_tool", environ=env) is False
+
+    # Even if unlinking the fallback fails (e.g. read-only directory), an empty authoritative file masks it.
+    fallback.parent.mkdir(parents=True, exist_ok=True)
+    fallback.write_text(
+        json.dumps({"subsystems": {"hooks.pre_tool": {"tripped": True}}}),
+        encoding="utf-8",
+    )
+    yaml_file.write_text("version: 1\nsubsystems:\n  dispatch.roles: false\n", encoding="utf-8")
+    orig_unlink = Path.unlink
+
+    def block_fallback_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == fallback:
+            raise PermissionError("simulated read-only fallback")
+        orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", block_fallback_unlink)
+    ks.reset(clear_all=True, environ=env)
+    assert yaml_file.is_file()
+    assert ks.table_path(environ=env) == yaml_file
+    assert ks.tripped("hooks.pre_tool", environ=env) is False
+
+
+def test_stdlib_yaml_preserves_unquoted_booleans_and_env_prefix_hierarchy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import agent_killswitch as ks
+
+    monkeypatch.setitem(sys.modules, "yaml", None)
+    yaml_file = tmp_path / "killswitches.yaml"
+    yaml_file.write_text(
+        "version: 1\n"
+        "subsystems:\n"
+        "  hooks.session_start: true\n"
+        "  hooks.pre_tool: false\n"
+        "tripped_guids:\n"
+        f"  {killswitch_cli.AGENT_TTY_GUARD_GUID}: false\n",
+        encoding="utf-8",
+    )
+    env = {"COPILOT_EXTENSIONS_DURABLE_HOME": str(tmp_path)}
+    assert ks.tripped("hooks.session_start", environ=env) is False
+    assert ks.tripped("hooks.pre_tool", environ=env) is True
+    assert ks.tripped(killswitch_cli.AGENT_TTY_GUARD_GUID, environ=env) is False
+
+    # Inline flow syntax without PyYAML also preserves unquoted booleans.
+    yaml_file.write_text(
+        "version: 1\nsubsystems: {hooks.session_start: true, hooks.pre_tool: false}\n",
+        encoding="utf-8",
+    )
+    assert ks.tripped("hooks.session_start", environ=env) is False
+    assert ks.tripped("hooks.pre_tool", environ=env) is True
+
+    # CE_KILLSWITCH honors parent subsystem prefix matching without disk I/O.
+    env_override = {
+        "COPILOT_EXTENSIONS_DURABLE_HOME": str(tmp_path / "nonexistent"),
+        "CE_KILLSWITCH": "dispatch.roles",
+    }
+    assert ks.tripped("dispatch.roles.reviewer", environ=env_override) is True
+    assert ks.tripped("dispatch.other", environ=env_override) is False
+
+
+def test_status_reports_legacy_switches_in_json_and_human_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DURABLE_HOME", str(tmp_path))
+    monkeypatch.delenv("CE_KILLSWITCH_TABLE_FILE", raising=False)
+
+    legacy_dir = tmp_path / "killSwitches"
+    legacy_dir.mkdir(parents=True)
+    legacy_pretool = legacy_dir / "pretool-killswitch.json"
+    legacy_pretool.write_text(
+        json.dumps({"active": True, "reason": "paused pretool"}),
+        encoding="utf-8",
+    )
+
+    assert wm_main.main(["killswitch", "check", "hooks.pre_tool"]) == 0
+    assert wm_main.main(["killswitch", "status", "--json"]) == 0
+    st_json = json.loads(capsys.readouterr().out)
+    assert "hooks.pre_tool" in st_json["subsystems"]
+    assert st_json["effective_subsystems"]["hooks.pre_tool"]["source"] == "legacy_file"
+    assert str(legacy_pretool) in st_json["effective_subsystems"]["hooks.pre_tool"]["reset_hint"]
+    assert len(st_json["legacy_switches"]) == 1
+
+    assert wm_main.main(["killswitch", "status"]) == 0
+    human_out = capsys.readouterr().out
+    assert "All KillSwitches normal" not in human_out
+    assert "hooks.pre_tool" in human_out
+    assert str(legacy_pretool) in human_out
+    assert "reset:" in human_out
+
+
+def test_force_tty_escape_hatch_works_for_project_and_bare_picker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import worktree_manager.production_picker.picker_tui as picker_tui
+
+    monkeypatch.setenv("CE_KILLSWITCH_TABLE_FILE", str(tmp_path / "ks.json"))
+    monkeypatch.setenv("COPILOT_AGENT_SESSION_ID", "session-force-tty")
+
+    project_launches: list[str] = []
+    front_door_launches: list[bool] = []
+    monkeypatch.setattr(
+        wm_main, "_cmd_picker", lambda rest: (project_launches.append(rest[0]), 0)[1]
+    )
+    monkeypatch.setattr(
+        wm_main,
+        "_run_production_picker",
+        lambda proj, front_door=False: (front_door_launches.append(front_door), 0)[1],
+    )
+    monkeypatch.setattr(picker_tui, "_interactive_stdin", lambda _stream: True)
+
+    # `--project NAME --force-tty` and `--force-tty --project NAME` both bypass the guard cleanly.
+    assert wm_main.main(["--project", "example-repo", "--force-tty"]) == 0
+    assert wm_main.main(["--force-tty", "--project", "example-repo-2"]) == 0
+    assert project_launches == ["example-repo", "example-repo-2"]
+
+    # Bare invocation inside an agent session skips front-door Picker unless `--force-tty` is passed.
+    assert wm_main.main([]) == 0
+    assert front_door_launches == []
+    assert wm_main.main(["--force-tty"]) == 0
+    assert front_door_launches == [True]

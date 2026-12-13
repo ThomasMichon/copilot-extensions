@@ -2,22 +2,21 @@
 
 from __future__ import annotations
 
-import argparse
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass
-from datetime import date, datetime, timezone
 import errno
 import getpass
 import json
 import os
-from pathlib import Path
 import re
 import socket
 import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from pathlib import Path
 from typing import Any, BinaryIO
 
 MAX_TABLE_BYTES = 64 * 1024
@@ -33,9 +32,14 @@ KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _ALL_TOKENS = frozenset({"*", "all"})
 _BREAKGLASS_SUBSYSTEMS = frozenset({"hooks.pre_tool", "hooks.anchor_guard"})
+_ENTRY_META_FIELDS = frozenset({"tripped", "enabled", "reason", "set_by", "set_at"})
+_LEGACY_SWITCH_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("pretool-killswitch.json", ("hooks.anchor_guard", "hooks.pre_tool")),
+    ("bootstrap-killswitch.json", ("updates.auto", "updates.bootstrap")),
+)
 
 _CACHE_LOCK = threading.Lock()
-_CACHE: dict[str, tuple[int, int, "KillswitchSnapshot"]] = {}
+_CACHE: dict[str, tuple[int, int, KillswitchSnapshot]] = {}
 _WARNED_BAD_FILES: set[tuple[str, int]] = set()
 _MUTATION_THREAD_LOCK = threading.Lock()
 
@@ -114,11 +118,7 @@ def env_tripped_keys(*, environ: Mapping[str, str] | None = None) -> frozenset[s
     raw = env.get("CE_KILLSWITCH", "").strip()
     if not raw:
         return frozenset()
-    tokens = {
-        part.strip().lower()
-        for part in re.split(r"[,;\s]+", raw)
-        if part.strip()
-    }
+    tokens = {part.strip().lower() for part in re.split(r"[,;\s]+", raw) if part.strip()}
     return frozenset(tokens)
 
 
@@ -146,6 +146,43 @@ def _parse_entry_meta(raw: object) -> dict[str, str] | None:
     return None
 
 
+def _parse_yaml_scalar(raw_val: str) -> object:
+    val = raw_val.strip()
+    if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
+        return val[1:-1]
+    lowered = val.lower()
+    if lowered in {"true", "yes", "on"}:
+        return True
+    if lowered in {"false", "no", "off"}:
+        return False
+    if lowered in {"null", "~"}:
+        return None
+    if val.isdigit():
+        return int(val)
+    return val
+
+
+def _parse_inline_flow(raw_val: str) -> object | None:
+    val = raw_val.strip()
+    if val.startswith("{") and val.endswith("}"):
+        inner = val[1:-1].strip()
+        out: dict[str, object] = {}
+        if not inner:
+            return out
+        for pair in inner.split(","):
+            if ":" not in pair:
+                continue
+            ik, iv = pair.split(":", 1)
+            out[ik.strip().strip("\"'")] = _parse_yaml_scalar(iv)
+        return out
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_yaml_scalar(item) for item in inner.split(",") if item.strip()]
+    return None
+
+
 def _parse_minimal_yaml(text: str) -> dict[str, object]:
     """Dependency-free parser for simple `killswitches.yaml` files when PyYAML is absent."""
     result: dict[str, object] = {}
@@ -165,24 +202,40 @@ def _parse_minimal_yaml(text: str) -> dict[str, object]:
                 result.setdefault(key, [] if key == "tripped_guids" else {})
             else:
                 section = None
-                result[key] = int(val) if val.isdigit() else val.strip("\"'")
-        elif section == "tripped_guids" and stripped.startswith("- "):
-            item = stripped[2:].strip().strip("\"'")
-            lst = result.setdefault("tripped_guids", [])
-            if isinstance(lst, list):
-                lst.append(item)
+                flow = _parse_inline_flow(val)
+                result[key] = flow if flow is not None else _parse_yaml_scalar(val)
+        elif section == "tripped_guids":
+            if stripped.startswith("- "):
+                item = _parse_yaml_scalar(stripped[2:])
+                lst = result.setdefault("tripped_guids", [])
+                if isinstance(lst, list):
+                    lst.append(item)
+            elif ":" in stripped:
+                gk, gv = [p.strip() for p in stripped.split(":", 1)]
+                current_guids = result.get("tripped_guids")
+                if not isinstance(current_guids, dict):
+                    current_guids = {}
+                    result["tripped_guids"] = current_guids
+                current_guids[gk.strip("\"'")] = _parse_yaml_scalar(gv) if gv else True
         elif section == "subsystems" and ":" in stripped:
             k, v = [p.strip() for p in stripped.split(":", 1)]
+            clean_k = k.strip("\"'")
             subs = result.setdefault("subsystems", {})
             if not isinstance(subs, dict):
                 continue
             if not v:
-                sub_prefix = k
+                sub_prefix = clean_k
+            elif indent >= 4 and sub_prefix and clean_k in _ENTRY_META_FIELDS:
+                existing = subs.get(sub_prefix)
+                meta_dict = dict(existing) if isinstance(existing, dict) else {}
+                meta_dict[clean_k] = _parse_yaml_scalar(v)
+                subs[sub_prefix] = meta_dict
             else:
-                full_key = f"{sub_prefix}.{k}" if indent >= 4 and sub_prefix else k
+                full_key = f"{sub_prefix}.{clean_k}" if indent >= 4 and sub_prefix else clean_k
                 if indent <= 2:
                     sub_prefix = None
-                subs[full_key] = v.strip("\"'")
+                flow = _parse_inline_flow(v)
+                subs[full_key] = flow if flow is not None else _parse_yaml_scalar(v)
     return result
 
 
@@ -197,7 +250,7 @@ def _decode_table_text(text: str) -> object:
         return {} if loaded is None else loaded
     except ImportError:
         if ":" not in text and text.strip():
-            raise ValueError("invalid killswitch configuration syntax")
+            raise ValueError("invalid killswitch configuration syntax") from None
         return _parse_minimal_yaml(text)
     except Exception as exc:
         raise ValueError(f"invalid YAML: {exc}") from exc
@@ -305,21 +358,57 @@ def read_table(
     return snap
 
 
-def _legacy_sibling_active(base_dir: Path, filename: str) -> bool:
-    for folder in (base_dir, base_dir / "killSwitches"):
-        candidate = folder / filename
-        try:
-            if not candidate.is_file():
-                continue
-            raw = candidate.read_bytes()
-            if len(raw) > 16 * 1024:
-                continue
-            obj = json.loads(raw.decode("utf-8-sig"))
-            if isinstance(obj, dict) and obj.get("active") is True:
-                return True
-        except (OSError, UnicodeError, ValueError):
-            continue
+def _matches_subsystem_hierarchy(
+    norm: str, active_keys: Mapping[str, Any] | frozenset[str]
+) -> bool:
+    if norm in active_keys:
+        return True
+    if is_guid(norm):
+        return False
+    parts = norm.split(".")
+    for idx in range(1, len(parts)):
+        if ".".join(parts[:idx]) in active_keys:
+            return True
     return False
+
+
+def _legacy_search_dirs(table_file: Path) -> tuple[Path, ...]:
+    base = table_file.parent
+    if base.name == "killSwitches":
+        return (base, base.parent)
+    return (base, base / "killSwitches")
+
+
+def _active_legacy_switches(table_file: Path) -> list[dict[str, object]]:
+    found: list[dict[str, object]] = []
+    dirs = _legacy_search_dirs(table_file)
+    for filename, affected in _LEGACY_SWITCH_SPECS:
+        for folder in dirs:
+            candidate = folder / filename
+            try:
+                if not candidate.is_file():
+                    continue
+                raw = candidate.read_bytes()
+                if len(raw) > 16 * 1024:
+                    continue
+                obj = json.loads(raw.decode("utf-8-sig"))
+                if isinstance(obj, dict) and obj.get("active") is True:
+                    reason = obj.get("reason", "")
+                    found.append(
+                        {
+                            "file": str(candidate),
+                            "subsystems": list(affected),
+                            "reason": reason if isinstance(reason, str) else "",
+                            "reset_hint": (
+                                f'Set "active": false in or remove {candidate} '
+                                "('killswitch reset' only edits the main table)"
+                            ),
+                        }
+                    )
+                    break
+            except (OSError, UnicodeError, ValueError):
+                continue
+    return found
 
 
 def tripped(
@@ -331,7 +420,7 @@ def tripped(
     """Return True if ``key`` (a behavior GUID or subsystem name) is tripped."""
     norm = normalize_key(key)
     env_keys = env_tripped_keys(environ=environ)
-    if env_keys & _ALL_TOKENS or norm in env_keys:
+    if (env_keys & _ALL_TOKENS) or _matches_subsystem_hierarchy(norm, env_keys):
         return True
     if norm in _BREAKGLASS_SUBSYSTEMS and breakglass_active(environ=environ):
         return True
@@ -346,24 +435,16 @@ def tripped(
     snap = read_table(resolved_path, environ=environ)
     if is_guid(norm):
         return norm in snap.tripped_guids
-    if norm in snap.subsystems:
+    if _matches_subsystem_hierarchy(norm, snap.subsystems):
         return True
-    # Parent-prefix match for hierarchical subsystems (e.g. tripping `dispatch.roles`
-    # also trips `dispatch.roles.reviewer`).
-    parts = norm.split(".")
-    for idx in range(1, len(parts)):
-        if ".".join(parts[:idx]) in snap.subsystems:
-            return True
 
-    # Bridge pre-existing companion switch files in the same killSwitches/ folder.
-    if norm in _BREAKGLASS_SUBSYSTEMS and _legacy_sibling_active(
-        resolved_path.parent, "pretool-killswitch.json"
-    ):
-        return True
-    if norm in {"updates.bootstrap", "updates.auto"} and _legacy_sibling_active(
-        resolved_path.parent, "bootstrap-killswitch.json"
-    ):
-        return True
+    # Bridge pre-existing companion switch files in the same durable home / killSwitches/ folder.
+    for leg in _active_legacy_switches(resolved_path):
+        leg_subs = leg.get("subsystems", [])
+        if isinstance(leg_subs, list) and _matches_subsystem_hierarchy(
+            norm, frozenset(str(s) for s in leg_subs)
+        ):
+            return True
     return False
 
 
@@ -397,17 +478,37 @@ def _table_lock(path: Path, *, timeout: float = 5.0) -> Iterator[None]:
         _MUTATION_THREAD_LOCK.release()
 
 
+def _fallback_json_candidates(path: Path) -> list[Path]:
+    if path.name == "killswitches.yaml":
+        return [path.parent / "killSwitches" / "killswitch-table.json"]
+    return []
+
+
+def _retire_superseded_fallbacks(path: Path) -> bool:
+    any_removed = False
+    for fb in _fallback_json_candidates(path):
+        try:
+            if fb.exists():
+                fb.unlink(missing_ok=True)
+                any_removed = True
+        except OSError:
+            pass
+        with _CACHE_LOCK:
+            _CACHE.pop(str(fb), None)
+    return any_removed
+
+
 def _write_snapshot_unlocked(path: Path, snap: KillswitchSnapshot) -> None:
-    if not snap.tripped_guids and not snap.subsystems:
+    _retire_superseded_fallbacks(path)
+    fallback_still_present = any(fb.exists() for fb in _fallback_json_candidates(path))
+    if not snap.tripped_guids and not snap.subsystems and not fallback_still_present:
         path.unlink(missing_ok=True)
         with _CACHE_LOCK:
             _CACHE.pop(str(path), None)
         return
     payload: dict[str, object] = {
         "contract": CONTRACT,
-        "subsystems": {
-            k: {"tripped": True, **v} for k, v in sorted(snap.subsystems.items())
-        },
+        "subsystems": {k: {"tripped": True, **v} for k, v in sorted(snap.subsystems.items())},
         "tripped_guids": dict(sorted(snap.tripped_guids.items())),
     }
     encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
@@ -503,8 +604,9 @@ def reset(
 
     removed = False
     with _table_lock(resolved):
+        had_fallback = any(fb.exists() for fb in _fallback_json_candidates(resolved))
         if clear_all:
-            removed = resolved.exists()
+            removed = resolved.exists() or had_fallback
             _write_snapshot_unlocked(resolved, KillswitchSnapshot({}, {}))
         else:
             assert norm is not None
@@ -562,6 +664,63 @@ def status(
 ) -> dict[str, object]:
     resolved = table_path(environ=environ) if path is None else path
     snap = read_table(resolved, environ=environ)
+    env_keys = env_tripped_keys(environ=environ)
+    bg = breakglass_active(environ=environ)
+    legacy_switches = _active_legacy_switches(resolved)
+
+    merged_subs: dict[str, dict[str, str]] = {k: dict(v) for k, v in snap.subsystems.items()}
+    effective_subs: dict[str, dict[str, object]] = {
+        k: {
+            "tripped": True,
+            "source": "table",
+            "path": str(resolved),
+            "reset_hint": f"worktree-manager killswitch reset {k}",
+            **v,
+        }
+        for k, v in snap.subsystems.items()
+    }
+    if bg:
+        for bkey in sorted(_BREAKGLASS_SUBSYSTEMS):
+            effective_subs.setdefault(
+                bkey,
+                {
+                    "tripped": True,
+                    "source": "env:CE_BREAKGLASS",
+                    "reset_hint": "Unset CE_BREAKGLASS",
+                },
+            )
+    for ekey in sorted(env_keys):
+        if not is_guid(ekey):
+            effective_subs.setdefault(
+                ekey,
+                {
+                    "tripped": True,
+                    "source": "env:CE_KILLSWITCH",
+                    "reset_hint": "Unset or edit CE_KILLSWITCH",
+                },
+            )
+    for leg in legacy_switches:
+        leg_file = str(leg.get("file", ""))
+        leg_hint = str(leg.get("reset_hint", ""))
+        leg_reason = str(leg.get("reason", ""))
+        leg_subs = leg.get("subsystems", [])
+        if not isinstance(leg_subs, list):
+            continue
+        for skey in leg_subs:
+            sname = str(skey)
+            meta_entry: dict[str, str] = {
+                "source": "legacy_file",
+                "path": leg_file,
+                "reset_hint": leg_hint,
+            }
+            if leg_reason:
+                meta_entry["reason"] = leg_reason
+            merged_subs.setdefault(sname, meta_entry)
+            effective_subs.setdefault(
+                sname,
+                {"tripped": True, **meta_entry},
+            )
+
     reg = load_registry(registry_path)
     for entry in reg:
         guid = str(entry.get("guid", "")).lower()
@@ -570,133 +729,34 @@ def status(
         "contract": CONTRACT,
         "ok": snap.error is None,
         "path": str(resolved),
-        "breakglass": breakglass_active(environ=environ),
-        "env_killswitches": sorted(env_tripped_keys(environ=environ)),
-        "subsystems": snap.subsystems,
+        "breakglass": bg,
+        "env_killswitches": sorted(env_keys),
+        "subsystems": merged_subs,
+        "effective_subsystems": effective_subs,
+        "legacy_switches": legacy_switches,
         "tripped_guids": snap.tripped_guids,
         "registered_guids": reg,
         **({"error": snap.error} if snap.error else {}),
     }
 
 
-def build_parser(prog: str = "worktree-manager killswitch") -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog=prog,
-        description="Inspect, trip, or reset subsystem and incremental-behavior GUID KillSwitches.",
-    )
-    sub = parser.add_subparsers(dest="killswitch_verb", required=True)
+from ._cli import build_parser, run_cli  # noqa: E402
 
-    p_status = sub.add_parser("status", help="[READ] Show active subsystem and GUID KillSwitches")
-    p_status.add_argument("--json", action="store_true")
-
-    p_check = sub.add_parser("check", help="[READ] Exit 0 if key/GUID is tripped, 1 if normal")
-    p_check.add_argument("key", help="Subsystem name (e.g. hooks.pre_tool) or UUID4 behavior GUID")
-    p_check.add_argument("--json", action="store_true")
-
-    p_guids = sub.add_parser("guids", help="[READ] List registered behavior GUIDs and bake status")
-    p_guids.add_argument("--registry", type=Path, default=None)
-    p_guids.add_argument("--json", action="store_true")
-
-    p_trip = sub.add_parser("trip", help="[MUTATE] Trip a subsystem or behavior GUID immediately")
-    p_trip.add_argument("key", help="Subsystem name or UUID4 behavior GUID")
-    p_trip.add_argument("--reason", default="", help="Diagnostic or incident reason")
-    p_trip.add_argument("-n", "--dry-run", action="store_true", help="Preview mutation without writing")
-    p_trip.add_argument("--json", action="store_true")
-
-    p_reset = sub.add_parser("reset", help="[MUTATE] Reset one KillSwitch key or --all")
-    p_reset.add_argument("key", nargs="?", default=None, help="Subsystem name or UUID4 behavior GUID")
-    p_reset.add_argument("--all", dest="clear_all", action="store_true", help="Clear all on-disk KillSwitches")
-    p_reset.add_argument("-n", "--dry-run", action="store_true", help="Preview reset without writing")
-    p_reset.add_argument("--json", action="store_true")
-
-    return parser
-
-
-def run_cli(
-    argv: Sequence[str] | None = None,
-    *,
-    prog: str = "worktree-manager killswitch",
-    registry_path: Path | None = None,
-) -> int:
-    raw_args = list(sys.argv[1:] if argv is None else argv)
-    if not raw_args or raw_args[0] in {"/?", "help"}:
-        build_parser(prog=prog).print_help()
-        return 0
-    parser = build_parser(prog=prog)
-    try:
-        args = parser.parse_args(raw_args)
-    except SystemExit as exc:
-        return int(exc.code) if isinstance(exc.code, int) else 2
-
-    verb: str = args.killswitch_verb
-    try:
-        if verb == "status":
-            info = status(registry_path=registry_path)
-            if args.json:
-                print(json.dumps(info, indent=2))
-            else:
-                _print_human_status(info)
-            return 0 if info["ok"] else 2
-        if verb == "check":
-            active = tripped(args.key)
-            if args.json:
-                print(json.dumps({"key": normalize_key(args.key), "tripped": active}))
-            return 0 if active else 1
-        if verb == "guids":
-            reg_file = args.registry or registry_path
-            entries = load_registry(reg_file)
-            for item in entries:
-                guid = str(item.get("guid", ""))
-                item["tripped"] = tripped(guid) if guid else False
-            if args.json:
-                print(json.dumps({"guids": entries}, indent=2))
-            elif not entries:
-                print("(no registered behavior GUIDs found)")
-            else:
-                for item in entries:
-                    state_lbl = "TRIPPED" if item.get("tripped") else "normal"
-                    bake_lbl = "baked" if item.get("baked") else f"{item.get('bake_days', '?')}d-bake"
-                    print(f"  {item['guid']}  [{state_lbl}] ({item.get('component', '?')}, {bake_lbl}) — {item.get('summary', '')}")
-            return 0
-        if verb == "trip":
-            res = trip(args.key, reason=args.reason, dry_run=bool(args.dry_run))
-            if args.json or args.dry_run:
-                print(json.dumps(res, indent=2))
-            else:
-                print(f"[TRIPPED] {res['key']} ({res['kind']}) -> {res['path']}")
-            return 0
-        if verb == "reset":
-            res = reset(args.key, clear_all=bool(args.clear_all), dry_run=bool(args.dry_run))
-            if args.json or args.dry_run:
-                print(json.dumps(res, indent=2))
-            else:
-                print(f"[RESET] {res['target']} (removed={res['removed']}) -> {res['path']}")
-            return 0
-    except (OSError, ValueError, TimeoutError) as exc:
-        if getattr(args, "json", False):
-            print(json.dumps({"ok": False, "error": str(exc)}))
-        else:
-            print(f"[killswitch] error: {exc}", file=sys.stderr)
-        return 2
-    return 2
-
-
-def _print_human_status(info: Mapping[str, Any]) -> None:
-    subs: Mapping[str, Any] = info.get("subsystems", {})
-    guids: Mapping[str, Any] = info.get("tripped_guids", {})
-    env_ks: Sequence[str] = info.get("env_killswitches", [])
-    bg = bool(info.get("breakglass"))
-    if not subs and not guids and not env_ks and not bg:
-        print(f"All KillSwitches normal (none tripped). Table: {info['path']}")
-        return
-    print(f"KillSwitch state ({info['path']}):")
-    if bg:
-        print("  CE_BREAKGLASS: ACTIVE (hooks.pre_tool & hooks.anchor_guard paused)")
-    if env_ks:
-        print(f"  CE_KILLSWITCH env: {', '.join(env_ks)}")
-    for k, meta in subs.items():
-        reason = meta.get("reason", "") if isinstance(meta, dict) else ""
-        print(f"  subsystem TRIPPED: {k}" + (f" — {reason}" if reason else ""))
-    for g, meta in guids.items():
-        reason = meta.get("reason", "") if isinstance(meta, dict) else ""
-        print(f"  guid TRIPPED:      {g}" + (f" — {reason}" if reason else ""))
+__all__ = [
+    "CONTRACT",
+    "MAX_TABLE_BYTES",
+    "KillswitchSnapshot",
+    "breakglass_active",
+    "build_parser",
+    "env_tripped_keys",
+    "is_guid",
+    "load_registry",
+    "normalize_key",
+    "read_table",
+    "reset",
+    "run_cli",
+    "status",
+    "table_path",
+    "trip",
+    "tripped",
+]
