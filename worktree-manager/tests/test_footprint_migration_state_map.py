@@ -832,3 +832,91 @@ def test_e29_manager_disposable_source_caches_excluded_both_ways(
         "project-1-soak\n"
     )
 
+
+def test_e30_transient_project_telemetry_subtrees_and_mux_link_cache_temp_files_excluded(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E30: project telemetry/{spool,runtime,hook-runs} and .mux-link-cache-* never plan or copy."""
+    legacy_profile(home)
+    demo_legacy = home / ".demo"
+    # Transient telemetry directories actively written/drained by live sessions and uploaders.
+    write(demo_legacy / "telemetry" / "spool" / "2026-12-13" / "32188.jsonl", '{"ev":1}\n')
+    write(demo_legacy / "telemetry" / "runtime" / "0.1.0" / "upload.mjs", "// generated\n")
+    write(demo_legacy / "telemetry" / "hook-runs" / "running" / "run-1.json", '{"v":1}\n')
+    # Durable telemetry state and unrelated project spool files must still migrate.
+    database(demo_legacy / "telemetry" / "state.db", "uploaded")
+    write(demo_legacy / "telemetry" / "config.yaml", "enabled: true\n")
+    write(demo_legacy / "spool" / "keep.txt", "ordinary-project-spool\n")
+    # Ephemeral atomic temp file created concurrently by agent-worktrees' mux link cache.
+    write(home / ".agent-worktrees" / ".mux-link-cache-7rsormi8", "[]")
+    write(home / ".agent-worktrees" / "notes.txt", "durable-app-note\n")
+
+    # Verify walk() prunes telemetry/{spool,runtime,hook-runs} before entering them.
+    real_scandir = os.scandir
+    scanned: list[str] = []
+
+    def tracking_scandir(path: Any = ".") -> Any:
+        scanned.append(os.path.normcase(os.fspath(path)))
+        return real_scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", tracking_scandir)
+        plan = migration.plan(home, FakeSteps(home), enumerator=nothing_running)
+
+    assert plan["ready"] is True, plan
+    for leaf in ("spool", "runtime", "hook-runs"):
+        tail = os.path.normcase(os.path.join("telemetry", leaf))
+        assert not any(entry.endswith(tail) for entry in scanned), (leaf, scanned)
+
+    applied = run(migration.apply, home, FakeSteps(home))
+    assert applied["outcome"] == "applied", applied
+
+    demo_new = home / ".copilot-extensions" / "repos" / "demo"
+    assert not (demo_new / "telemetry" / "spool").exists()
+    assert not (demo_new / "telemetry" / "runtime").exists()
+    assert not (demo_new / "telemetry" / "hook-runs").exists()
+    assert rows(demo_new / "telemetry" / "state.db") == ["uploaded"]
+    assert (demo_new / "telemetry" / "config.yaml").read_text(encoding="utf-8") == "enabled: true\n"
+    assert (demo_new / "spool" / "keep.txt").read_text(encoding="utf-8") == (
+        "ordinary-project-spool\n"
+    )
+    aw_new = _apps(home) / "agent-worktrees"
+    assert not (aw_new / ".mux-link-cache-7rsormi8").exists()
+    assert not (home / ".copilot-extensions" / "registry" / ".mux-link-cache-7rsormi8").exists()
+    assert (aw_new / "notes.txt").read_text(encoding="utf-8") == "durable-app-note\n"
+
+    # Transient files written during the soak are neither foreign state nor rolled back.
+    write(demo_new / "telemetry" / "spool" / "2026-12-13" / "99999.jsonl", '{"ev":2}\n')
+    write(demo_new / "telemetry" / "runtime" / "0.2.0" / "upload.mjs", "// soak\n")
+    write(demo_new / "telemetry" / "hook-runs" / "done" / "run-2.json", '{"v":1}\n')
+    write(aw_new / ".mux-link-cache-soak1234", "[]")
+    database(demo_new / "telemetry" / "state.db", "soak-row")
+    write(demo_new / "telemetry" / "config.yaml", "enabled: false\n")
+    assert states.foreign_state(home, states.build_map(home)) == []
+
+    # Pre-fix journal entries for transient telemetry spool files are skipped on rollback.
+    applied_journal_path = states.migration_dir(home, applied["migrationId"]) / "journal.json"
+    record = json.loads(applied_journal_path.read_text(encoding="utf-8"))
+    legacy_old = write(demo_legacy / "telemetry" / "spool" / "2026-12-12" / "1.jsonl", "old\n")
+    new_old = write(demo_new / "telemetry" / "spool" / "2026-12-12" / "1.jsonl", "changed\n")
+    record["entries"].append({
+        "source": str(legacy_old), "target": str(new_old),
+        "sourceRoot": str(demo_legacy), "targetRoot": str(demo_new),
+        "kind": "file", "sha256Before": copying.sha256(legacy_old),
+        "sha256After": copying.sha256(legacy_old),
+    })
+    applied_journal_path.write_text(json.dumps(record), encoding="utf-8")
+
+    rolled = run(migration.rollback, home, FakeSteps(home))
+    assert rolled["outcome"] == "rolled-back", rolled
+    assert not (demo_legacy / "telemetry" / "spool" / "2026-12-13" / "99999.jsonl").exists()
+    assert not (demo_legacy / "telemetry" / "runtime" / "0.2.0").exists()
+    assert not (demo_legacy / "telemetry" / "hook-runs" / "done").exists()
+    assert not (home / ".agent-worktrees" / ".mux-link-cache-soak1234").exists()
+    assert legacy_old.read_text(encoding="utf-8") == "old\n"
+    assert rows(demo_legacy / "telemetry" / "state.db") == ["uploaded", "soak-row"]
+    assert (demo_legacy / "telemetry" / "config.yaml").read_text(encoding="utf-8") == (
+        "enabled: false\n"
+    )
+
+
