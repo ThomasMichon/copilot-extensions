@@ -25,6 +25,8 @@ _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _ACTIVE_IN_PROCESS_LOCK = threading.Lock()
 _ACTIVE_IN_PROCESS_JOBS: set[str] = set()
+_RETAINED_WIN_JOBS_LOCK = threading.Lock()
+_RETAINED_WIN_JOBS: dict[str, _WindowsJobScope] = {}
 
 
 def _lock_fd_nonblocking(fd: int) -> None:
@@ -268,6 +270,36 @@ class _WindowsJobScope:
                 raise TimeoutError("Windows Job still has active processes after termination")
             time.sleep(min(0.02, rem))
 
+    def active_processes(self) -> int | None:
+        if not self._handle or sys.platform != "win32":
+            return 0
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return None
+        accounting = _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
+        returned = ctypes.c_uint32()
+        ok = windll.kernel32.QueryInformationJobObject(
+            ctypes.c_void_p(self._handle),
+            _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+            ctypes.byref(accounting),
+            ctypes.sizeof(accounting),
+            ctypes.byref(returned),
+        )
+        if not ok or int(returned.value) != ctypes.sizeof(accounting):
+            return None
+        return int(accounting.ActiveProcesses)
+
+    def close_if_empty(self) -> bool:
+        if not self._handle or sys.platform != "win32":
+            return True
+        windll = getattr(ctypes, "windll", None)
+        if self.active_processes() != 0 or windll is None:
+            return False
+        if not windll.kernel32.CloseHandle(ctypes.c_void_p(self._handle)):
+            return False
+        self._handle = 0
+        return True
+
     def close(self) -> None:
         windll = getattr(ctypes, "windll", None)
         if not self._handle or sys.platform != "win32" or windll is None:
@@ -275,6 +307,32 @@ class _WindowsJobScope:
         h = ctypes.c_void_p(self._handle)
         self._handle = 0
         windll.kernel32.CloseHandle(h)
+
+
+def _retain_windows_job(job_id: str, win_job: _WindowsJobScope) -> None:
+    if not win_job._handle:
+        return
+    with _RETAINED_WIN_JOBS_LOCK:
+        prev = _RETAINED_WIN_JOBS.get(job_id)
+        if prev is not None and prev is not win_job:
+            prev.close_if_empty()
+        _RETAINED_WIN_JOBS[job_id] = win_job
+
+
+def _probe_retained_windows_job(job_id: str, *, retry_terminate: bool = False) -> bool | None:
+    with _RETAINED_WIN_JOBS_LOCK:
+        win_job = _RETAINED_WIN_JOBS.get(job_id)
+    if win_job is None:
+        return None
+    if retry_terminate:
+        with contextlib.suppress(OSError, TimeoutError):
+            win_job.terminate_and_close(timeout_seconds=0.05)
+    if win_job._handle == 0 or win_job.close_if_empty():
+        with _RETAINED_WIN_JOBS_LOCK:
+            if _RETAINED_WIN_JOBS.get(job_id) is win_job:
+                _RETAINED_WIN_JOBS.pop(job_id, None)
+        return False
+    return True
 
 
 def _ensure_private_dir(path: Path, *, created_only: bool = False) -> None:
@@ -650,7 +708,9 @@ _POSIX_GATE_TRAMPOLINE = (
 )
 
 
-def _write_receipt_atomic(logs_dir: Path, path: Path, status: str, rc: int | None, ended_at: str) -> None:
+def _write_receipt_atomic(
+    logs_dir: Path, path: Path, status: str, rc: int | None, ended_at: str
+) -> None:
     tmp = path.with_suffix(".json.tmp")
     with contextlib.suppress(OSError):
         _ensure_private_dir(logs_dir, created_only=False)

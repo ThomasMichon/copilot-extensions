@@ -1177,7 +1177,10 @@ def test_active_job_lock_abandoned_owner_and_cleanup_exception_receipt(
             f"sys.path.insert(0, {lib_src!r})",
             "from agent_cli_core import JobLedger",
             f"led = JobLedger(db_path=pathlib.Path({str(db)!r}))",
-            f"inner = \"import pathlib, time; time.sleep(0.5); pathlib.Path({str(nested_effect)!r}).write_text('x')\"",
+            "inner = (",
+            "    'import pathlib, time; time.sleep(0.5); '",
+            f"    \"pathlib.Path({str(nested_effect)!r}).write_text('x')\"",
+            ")",
             "try:",
             "    led.run_command([sys.executable, '-c', inner])",
             "except ValueError:",
@@ -1208,7 +1211,8 @@ def test_active_job_lock_abandoned_owner_and_cleanup_exception_receipt(
         "idempotency_key, owner_pid, status, pid, returncode, stdout_path, stderr_path, "
         "started_at, ended_at) VALUES (?, 'crashed', ?, ?, '', 'crash-key', ?, 'running', "
         "?, NULL, '', '', '2026-01-01T00:00:00Z', NULL)\", "
-        f"(jid, {json.dumps(cmd_target)!r}, {str(Path.cwd().resolve())!r}, os.getpid(), child.pid)); "
+        f"(jid, {json.dumps(cmd_target)!r}, {str(Path.cwd().resolve())!r}, "
+        "os.getpid(), child.pid)); "
         "ctx.__exit__(None, None, None); "
         f"pathlib.Path({str(ready_file)!r}).write_text(str(child.pid)); "
         "time.sleep(30)"
@@ -1404,7 +1408,8 @@ def test_active_job_lock_abandoned_owner_and_cleanup_exception_receipt(
             "lk = _ActiveJobLock.acquire(jid, led._active_lock_path(jid)); "
             "root_p = subprocess.Popen(["
             "sys.executable, '-c', "
-            "\"import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.50)']) \""
+            "\"import subprocess, sys; subprocess.Popen([sys.executable, '-c', "
+            "'import time; time.sleep(0.50)']) \""
             "], start_new_session=True); "
             "root_p.wait(timeout=3.0); "
             "ctx = led._connect(); conn = ctx.__enter__(); "
@@ -1412,7 +1417,8 @@ def test_active_job_lock_abandoned_owner_and_cleanup_exception_receipt(
             "idempotency_key, owner_pid, status, pid, returncode, stdout_path, stderr_path, "
             "started_at, ended_at) VALUES (?, 'desc', ?, ?, '', 'posix-desc-key', ?, 'running', "
             "?, NULL, '', '', '2026-01-01T00:00:00Z', NULL)\", "
-            f"(jid, {json.dumps(cmd_target)!r}, {str(Path.cwd().resolve())!r}, os.getpid(), root_p.pid)); "
+            f"(jid, {json.dumps(cmd_target)!r}, {str(Path.cwd().resolve())!r}, "
+            "os.getpid(), root_p.pid)); "
             "ctx.__exit__(None, None, None); "
             f"pathlib.Path({str(desc_ready)!r}).write_text(str(root_p.pid)); "
             "time.sleep(30)"
