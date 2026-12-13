@@ -8,13 +8,15 @@ import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
 
 from agent_index.chunking.base import Chunk
+from agent_index.engine.client import EngineClient
 from agent_index.index_config import IndexConfig, ModelProfile
 from agent_index.indexing import engine
 from agent_index.indexing.embedding_runtime import EmbeddingRuntime
@@ -61,14 +63,14 @@ class NativeWork:
 class FixtureClient:
     offset: int = 0
 
-    def embed_texts(self, texts: list[str]) -> np.ndarray:
+    def embed_texts(self, texts: list[str]) -> np.ndarray[Any, Any]:
         return np.array([[len(text) + self.offset, 1] for text in texts], dtype=np.float32)
 
     def close(self) -> None:
         pass
 
 
-def no_lifecycle(*_args: object) -> None:
+def no_lifecycle(*_args: object) -> Any:
     raise AssertionError("an injected runtime attempted engine lifecycle")
 
 
@@ -90,7 +92,9 @@ class RoundFixture:
             source=SOURCE, config=self.config,
             source_specs=[engine.SourceSpec(SOURCE, type="sample")],
             embedding_runtime=EmbeddingRuntime(
-                lambda profile: FixtureClient(100 if profile.revision == "next" else 0),
+                lambda profile: cast(
+                    EngineClient, FixtureClient(100 if profile.revision == "next" else 0),
+                ),
                 no_lifecycle, no_lifecycle,
                 manage_engines=False,
             ),
@@ -149,11 +153,11 @@ class RoundFixture:
             ), 1)
             for chunk in chunks
         ])
-        from lancedb.index import BTree
+        btree = import_module("lancedb.index").BTree
 
         from agent_index.store.scalar_index import prepare_index
 
-        owners = [store.content_store, *(
+        owners: list[Any] = [store.content_store, *(
             store.get_vector_table(model) for model in self.config.model_profiles
         )]
         for owner in owners:
@@ -163,7 +167,7 @@ class RoundFixture:
                     prepare_index(owner, column=column, max_rows=size + 1)
                 else:
                     owner._get_or_create_table().create_index(
-                        column, config=BTree(), name=f"{column}_idx",
+                        column, config=btree(), name=f"{column}_idx",
                     )
         if self.selected:
             store.ensure_fts_index()
@@ -197,11 +201,11 @@ def assert_reference(
 def measure_round(
     run: Callable[[], dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
 ) -> dict[str, Any]:
-    from lancedb.query import LanceEmptyQueryBuilder
+    query_builder = import_module("lancedb.query").LanceEmptyQueryBuilder
 
     work = NativeWork()
-    batches = LanceEmptyQueryBuilder.to_batches
-    arrow = LanceEmptyQueryBuilder.to_arrow
+    batches = query_builder.to_batches
+    arrow = query_builder.to_arrow
     active = threading.local()
     lock = threading.Lock()
 
@@ -227,8 +231,8 @@ def measure_round(
 
     before_io = io_counts()
     with monkeypatch.context() as patch:
-        patch.setattr(LanceEmptyQueryBuilder, "to_batches", measured_batches)
-        patch.setattr(LanceEmptyQueryBuilder, "to_arrow", measured_arrow)
+        patch.setattr(query_builder, "to_batches", measured_batches)
+        patch.setattr(query_builder, "to_arrow", measured_arrow)
         result = run()
     after_io = io_counts()
     counts = result["work_counts"]
@@ -243,7 +247,7 @@ def test_measure_round_counts_to_arrow_and_to_batches_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Count LanceDB >=0.42 direct to_arrow() without double-counting legacy delegation."""
-    from lancedb.query import LanceEmptyQueryBuilder
+    query_builder = import_module("lancedb.query").LanceEmptyQueryBuilder
 
     class FakeQuery:
         def __init__(self, plan: str) -> None:
@@ -254,21 +258,21 @@ def test_measure_round_counts_to_arrow_and_to_batches_once(
 
     monkeypatch.setattr(sys.modules[__name__], "io_counts", lambda: {"rchar": 0})
     monkeypatch.setattr(
-        LanceEmptyQueryBuilder,
+        query_builder,
         "to_batches",
         lambda self: ["batch"],
     )
     monkeypatch.setattr(
-        LanceEmptyQueryBuilder,
+        query_builder,
         "to_arrow",
         lambda self, *, delegate=False: (
-            LanceEmptyQueryBuilder.to_batches(self) if delegate else ["arrow"]
+            query_builder.to_batches(self) if delegate else ["arrow"]
         ),
     )
 
     def run() -> dict[str, Any]:
-        to_batches: Any = LanceEmptyQueryBuilder.to_batches
-        to_arrow: Any = LanceEmptyQueryBuilder.to_arrow
+        to_batches: Any = query_builder.to_batches
+        to_arrow: Any = query_builder.to_arrow
         to_batches(FakeQuery("rows_scanned=2, iops=3"))
         to_arrow(FakeQuery("rows_scanned=4, iops=5"))
         to_arrow(FakeQuery("rows_scanned=6, iops=7"), delegate=True)
