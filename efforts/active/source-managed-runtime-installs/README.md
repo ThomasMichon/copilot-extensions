@@ -1309,6 +1309,21 @@ onto one branch.
 
 ## Journal
 
+- 2026-12-13: Phase 3 fleet migration advanced to **three Windows hosts live
+  on `selector=new`** with active Copilot sessions and SSH preserved across
+  every migration, plus five real-host migration defects fixed, merged, and
+  promoted to `main` (`863ca6ad93a0`): #16312 (maintenance-admitted
+  `agent-index` stop/restart from `$HOME`), #16316 (O(1) exclusion of
+  disposable `manager-source/` and `runtime-sources/` caches, dropping copy
+  times from hours to under 2 minutes), #16324 (excluding transient project
+  `telemetry/{spool,runtime,hook-runs}` subtrees and `.mux-link-cache-*` temp
+  files), #16326 (classifying `agent_worktrees.normalized_backend` as a
+  follow-the-move hosted session), and #16331 (preserving `agent-index`
+  `["server", "store"]` host extras during migration). Remaining fleet hosts
+  await operator-only actions (elevated disable of admin-owned scheduled tasks
+  on three Windows hosts, WSL guest registration, and GitHub auth plus `uv` /
+  `copilot` on `PATH` in one Linux container).
+
 - 2026-12-11: Phase 3 T4 local dogfood complete and soaking on the primary
   Windows host, with the repeatable migration runbook committed in #16170
   (`docs/footprint-migration.md`). All real-machine migration fixes merged and
