@@ -7,13 +7,9 @@ and guarantees that rewriting PR or issue descriptions always puts valid attribu
 
 from __future__ import annotations
 
-import hashlib
-import json
 import os
 import re
 import subprocess
-import tempfile
-import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -83,16 +79,49 @@ def _safe_published_marker(body: str | None) -> str | None:
         return None
 
 
-def _project_for_slug(slug: str, active_cfg: cfg.Config | None) -> str | None:
+def _prcfg_host(prcfg: cfg.PRConfig) -> str:
+    api_base = (prcfg.api_base or "").strip()
+    if api_base:
+        return str(repos.derive_https_host(api_base) or api_base).strip().casefold()
+    if (prcfg.provider or "").strip().casefold() == "github":
+        return "github.com"
+    return ""
+
+
+def _pr_matches_host(pr: tracking.PRRecord, target_host: str) -> bool:
+    want = target_host.strip().casefold()
+    if not want:
+        return True
+    if pr.url:
+        u_host = str(repos.derive_https_host(pr.url) or "").strip().casefold()
+        if u_host:
+            return u_host == want
+    prov = (pr.provider or "").strip().casefold()
+    if want == "github.com":
+        return prov in {"", "github"}
+    if prov == "github":
+        return False
+    return True
+
+
+def _project_for_slug(
+    slug: str, active_cfg: cfg.Config | None, *, target_host: str = ""
+) -> str | None:
     norm = slug.strip().casefold()
+    want_host = target_host.strip().casefold()
     if active_cfg is not None:
         active_slug = (active_cfg.default_repo.pr.repository or "").strip().casefold()
         if active_slug == norm and active_cfg.repo_name:
-            return active_cfg.repo_name
+            cfg_host = _prcfg_host(active_cfg.default_repo.pr)
+            if not want_host or (cfg_host and cfg_host == want_host):
+                return active_cfg.repo_name
     try:
         reg = repos.read_registry()
         for name, entry in reg.repos.items():
             derived = _remote_slug(entry.remote or "")
+            entry_host = str(repos.derive_https_host(entry.remote or "") or "").strip().casefold()
+            if want_host and entry_host != want_host:
+                continue
             if derived.casefold() == norm or name.casefold() == norm.split("/")[-1]:
                 if derived and derived.casefold() != norm:
                     continue
@@ -119,25 +148,33 @@ def _load_project_cfg(
 
 
 def _find_cwd_worktree(
-    cwd: Path, active_cfg: cfg.Config | None
+    cwd: Path,
+    active_cfg: cfg.Config | None,
+    *,
+    fallback_project: str | None = None,
 ) -> tuple[tracking.WorktreeRecord | None, str | None]:
     if active_cfg is not None:
         proj = active_cfg.repo_name or None
-        if not proj:
-            return None, None
     else:
         try:
             proj = cfg.load_config().repo_name or None
         except Exception:
             proj = None
-    try:
-        wt_id = tracking.find_worktree_id_by_cwd(str(cwd), project=proj)
-        if wt_id:
-            rec = tracking.load_record_by_id(wt_id, tracking_path=cfg.tracking_dir(proj))
-            if rec is not None:
-                return rec, (rec.repo or proj)
-    except Exception:
-        pass
+    seen: list[str] = []
+    for cand in (proj, fallback_project):
+        if cand and cand not in seen:
+            seen.append(cand)
+    for cand_proj in seen:
+        try:
+            wt_id = tracking.find_worktree_id_by_cwd(str(cwd), project=cand_proj)
+            if wt_id:
+                rec = tracking.load_record_by_id(
+                    wt_id, tracking_path=cfg.tracking_dir(cand_proj)
+                )
+                if rec is not None:
+                    return rec, (rec.repo or cand_proj)
+        except Exception:
+            continue
     return None, None
 
 
@@ -169,6 +206,7 @@ def _find_target_pr_and_owner(
     *,
     pr_number: int | None = None,
     head_branch: str | None = None,
+    target_host: str = "",
 ) -> tuple[tracking.WorktreeRecord | None, tracking.PRRecord | None]:
     if not target_project:
         return None, None
@@ -182,15 +220,17 @@ def _find_target_pr_and_owner(
     if pr_number is not None:
         for rec in records:
             for pr in rec.prs:
-                if pr.number == pr_number and (
-                    not pr.repo or pr.repo.strip().casefold() == norm_slug
+                if (
+                    pr.number == pr_number
+                    and (not pr.repo or pr.repo.strip().casefold() == norm_slug)
+                    and _pr_matches_host(pr, target_host)
                 ):
                     return rec, pr
     if head_branch:
         clean_head = head_branch.split(":", 1)[-1].strip()
         for rec in records:
             for pr in rec.prs:
-                if pr.branch == clean_head:
+                if pr.branch == clean_head and _pr_matches_host(pr, target_host):
                     return rec, pr
             if rec.branch == clean_head:
                 return rec, None
@@ -233,6 +273,7 @@ def resolve_source_and_agent_records(
     *,
     pr_number: int | None = None,
     head_branch: str | None = None,
+    target_host: str = "",
     cwd: Path | None = None,
     config: cfg.Config | None = None,
 ) -> tuple[
@@ -245,11 +286,17 @@ def resolve_source_and_agent_records(
     """Resolve ``(source_record, source_project, agent_record, agent_project, matched_pr)``."""
     resolved_cwd = (cwd or Path.cwd()).resolve()
     this_machine = _resolve_local_machine(config)
-    target_project = _project_for_slug(target_repo_slug, config)
-    cwd_record, cwd_project = _find_cwd_worktree(resolved_cwd, config)
+    target_project = _project_for_slug(target_repo_slug, config, target_host=target_host)
+    cwd_record, cwd_project = _find_cwd_worktree(
+        resolved_cwd, config, fallback_project=target_project
+    )
 
     pr_owner, matched_pr = _find_target_pr_and_owner(
-        target_project, target_repo_slug, pr_number=pr_number, head_branch=head_branch
+        target_project,
+        target_repo_slug,
+        pr_number=pr_number,
+        head_branch=head_branch,
+        target_host=target_host,
     )
     if pr_owner is not None:
         owner_rec, owner_proj = _load_owner_record(pr_owner, target_project, this_machine)
@@ -360,33 +407,86 @@ def _resolve_target_policy(
     target_repo_slug: str,
     active_cfg: cfg.Config | None,
     matched_pr: tracking.PRRecord | None,
+    *,
+    target_host: str = "",
+    source_rec: tracking.WorktreeRecord | None = None,
 ) -> tuple[object, bool | None]:
     """Return ``(effective_source_attribution_mode, frozen_explicit_override)``."""
     if matched_pr is not None and matched_pr.attribution_mode:
         frozen_mode = tracking.attribution_from_frozen_mode(matched_pr)
         return frozen_mode, bool(matched_pr.attribution_explicit)
+    want_host = target_host.strip().casefold()
+    norm_slug = target_repo_slug.strip().casefold()
+    if source_rec is not None:
+        for prior_pr in source_rec.prs:
+            if not prior_pr.attribution_mode:
+                continue
+            if prior_pr.repo and prior_pr.repo.strip().casefold() != norm_slug:
+                continue
+            if not _pr_matches_host(prior_pr, want_host):
+                continue
+            if prior_pr.attribution_mode == "false":
+                return False, bool(prior_pr.attribution_explicit)
+            if prior_pr.attribution_mode == "codename" and not prior_pr.attribution_explicit:
+                return "codename", False
     target_prcfg: cfg.PRConfig | None = None
     if active_cfg is not None:
         try:
             res = pr_config.resolve_repo_config_for_slug(active_cfg, target_repo_slug)
             if res.resolved and res.repo_config is not None:
-                target_prcfg = res.repo_config.pr
+                cand_prcfg = res.repo_config.pr
+                cand_host = _prcfg_host(cand_prcfg)
+                if not want_host or (cand_host and cand_host == want_host):
+                    target_prcfg = cand_prcfg
         except Exception:
             target_prcfg = None
         if (
             target_prcfg is None
-            and (active_cfg.default_repo.pr.repository or "").strip().casefold()
-            == target_repo_slug.strip().casefold()
+            and (active_cfg.default_repo.pr.repository or "").strip().casefold() == norm_slug
         ):
-            target_prcfg = active_cfg.default_repo.pr
+            def_host = _prcfg_host(active_cfg.default_repo.pr)
+            if not want_host or (def_host and def_host == want_host):
+                target_prcfg = active_cfg.default_repo.pr
     if target_prcfg is None:
-        target_proj = _project_for_slug(target_repo_slug, active_cfg)
+        target_proj = _project_for_slug(target_repo_slug, active_cfg, target_host=want_host)
         target_cfg = _load_project_cfg(target_proj)
         if target_cfg is not None:
-            target_prcfg = target_cfg.default_repo.pr
+            cand_def = target_cfg.default_repo.pr
+            cand_def_host = _prcfg_host(cand_def)
+            if not want_host or (cand_def_host and cand_def_host == want_host):
+                target_prcfg = cand_def
     if target_prcfg is None:
         return "codename", None
     return target_prcfg.source_attribution, None
+
+
+def _resolve_frozen_ambient_agent_codename(
+    source_rec: tracking.WorktreeRecord,
+    source_proj: str | None,
+    agent_rec: tracking.WorktreeRecord,
+    agent_proj: str | None,
+) -> str | None:
+    """Resolve and freeze an ambient ``agent_rec`` root codename so withholding sticks."""
+    if agent_rec.owner_ref:
+        try:
+            return root_chain.resolve_root_codename(
+                agent_rec, project=agent_proj, include_short_id=True
+            )
+        except Exception:
+            return None
+    src_hop = root_chain._hop_identity(source_proj, source_rec)
+    agt_hop = root_chain._hop_identity(agent_proj, agent_rec)
+    chain_key = root_chain._chain_identity_key((src_hop, agt_hop))
+    if chain_key is not None:
+        frozen, frozen_cname = root_chain._load_frozen_root(
+            source_proj, source_rec.worktree_id, chain_key
+        )
+        if frozen:
+            return frozen_cname
+    resolved = _publishable_record_codename(agent_rec, agent_proj)
+    if chain_key is not None:
+        root_chain._freeze_root(source_proj, source_rec.worktree_id, chain_key, resolved)
+    return resolved
 
 
 def resolve_publication_marker(
@@ -418,11 +518,16 @@ def resolve_publication_marker(
         target_repo_slug,
         pr_number=pr_number,
         head_branch=head_branch,
+        target_host=target_host,
         cwd=cwd,
         config=active_cfg,
     )
     effective_mode, frozen_explicit = _resolve_target_policy(
-        target_repo_slug, active_cfg, matched_pr
+        target_repo_slug,
+        active_cfg,
+        matched_pr,
+        target_host=target_host,
+        source_rec=source_rec,
     )
     if effective_mode is False:
         return ""
@@ -460,19 +565,18 @@ def resolve_publication_marker(
 
     source_cfg = _load_project_cfg(source_proj, active_cfg)
     root_cname: str | None = None
-    if source_cfg is not None:
-        try:
-            root_cname = root_chain.resolve_root_codename(
-                source_rec, project=source_proj, include_short_id=True
-            )
-        except Exception:
-            root_cname = None
-    if (
-        not root_cname
-        and agent_rec is not None
-        and agent_rec.worktree_id != source_rec.worktree_id
-    ):
-        root_cname = _publishable_record_codename(agent_rec, agent_proj)
+    if source_rec.owner_ref:
+        if source_cfg is not None:
+            try:
+                root_cname = root_chain.resolve_root_codename(
+                    source_rec, project=source_proj, include_short_id=True
+                )
+            except Exception:
+                root_cname = None
+    elif agent_rec is not None and agent_rec.worktree_id != source_rec.worktree_id:
+        root_cname = _resolve_frozen_ambient_agent_codename(
+            source_rec, source_proj, agent_rec, agent_proj
+        )
 
     enc_token: str | None = None
     if source_cfg is not None:
@@ -511,14 +615,21 @@ def resolve_fallback_marker(
             active_cfg = cfg.load_config()
         except Exception:
             active_cfg = None
-    _, _, _, _, matched_pr = resolve_source_and_agent_records(
+    source_rec, _, _, _, matched_pr = resolve_source_and_agent_records(
         target_repo_slug,
         pr_number=pr_number,
         head_branch=head_branch,
+        target_host=target_host,
         cwd=cwd,
         config=active_cfg,
     )
-    effective_mode, _ = _resolve_target_policy(target_repo_slug, active_cfg, matched_pr)
+    effective_mode, _ = _resolve_target_policy(
+        target_repo_slug,
+        active_cfg,
+        matched_pr,
+        target_host=target_host,
+        source_rec=source_rec,
+    )
     if effective_mode is False:
         return None
     return resolve_publication_marker(
@@ -539,10 +650,17 @@ def _supplied_marker_allowed_for_destination(
     target_host: str = "",
     active_cfg: cfg.Config | None,
     matched_pr: tracking.PRRecord | None,
+    source_rec: tracking.WorktreeRecord | None = None,
     visibility: str | None,
 ) -> tuple[bool, bool]:
     """Return ``(anonymous_opt_out, marker_permitted_as_is)``."""
-    effective_mode, _ = _resolve_target_policy(target_repo_slug, active_cfg, matched_pr)
+    effective_mode, _ = _resolve_target_policy(
+        target_repo_slug,
+        active_cfg,
+        matched_pr,
+        target_host=target_host,
+        source_rec=source_rec,
+    )
     if effective_mode is False:
         return True, False
     fields = attr.parse_marker(marker) or {}
@@ -593,10 +711,11 @@ def sanitize_unattributed_body(
             active_cfg = cfg.load_config()
         except Exception:
             active_cfg = None
-    _, _, _, _, matched_pr = resolve_source_and_agent_records(
+    source_rec, _, _, _, matched_pr = resolve_source_and_agent_records(
         target_repo_slug,
         pr_number=pr_number,
         head_branch=head_branch,
+        target_host=target_host,
         cwd=cwd,
         config=active_cfg,
     )
@@ -608,6 +727,7 @@ def sanitize_unattributed_body(
             target_host=target_host,
             active_cfg=active_cfg,
             matched_pr=matched_pr,
+            source_rec=source_rec,
             visibility=visibility,
         )
         if anon:
@@ -639,10 +759,11 @@ def stamp_body(
             active_cfg = cfg.load_config()
         except Exception:
             active_cfg = None
-    _, _, _, _, matched_pr = resolve_source_and_agent_records(
+    source_rec, _, _, _, matched_pr = resolve_source_and_agent_records(
         target_repo_slug,
         pr_number=pr_number,
         head_branch=head_branch,
+        target_host=target_host,
         cwd=cwd,
         config=active_cfg,
     )
@@ -654,13 +775,20 @@ def stamp_body(
             target_host=target_host,
             active_cfg=active_cfg,
             matched_pr=matched_pr,
+            source_rec=source_rec,
             visibility=visibility,
         )
         if anon:
             return strip_unquoted_source_comments(body).rstrip(" \t\r\n")
         if permitted:
             return body
-    effective_mode, _ = _resolve_target_policy(target_repo_slug, active_cfg, matched_pr)
+    effective_mode, _ = _resolve_target_policy(
+        target_repo_slug,
+        active_cfg,
+        matched_pr,
+        target_host=target_host,
+        source_rec=source_rec,
+    )
     if effective_mode is False:
         return strip_unquoted_source_comments(body).rstrip(" \t\r\n") if has_nonliteral else body
     marker = resolve_publication_marker(
@@ -679,113 +807,6 @@ def stamp_body(
     return restore_or_preserve_description("", body, fallback_marker=marker)
 
 
-def _resolve_operation_endpoint_scope(
-    target_repo_slug: str, active_cfg: cfg.Config | None
-) -> tuple[str, str]:
-    """Return ``(provider_name, endpoint_host)`` for scoping operation attribution cache."""
-    target_prcfg: cfg.PRConfig | None = None
-    if active_cfg is not None:
-        try:
-            res = pr_config.resolve_repo_config_for_slug(active_cfg, target_repo_slug)
-            if res.resolved and res.repo_config is not None:
-                target_prcfg = res.repo_config.pr
-        except Exception:
-            target_prcfg = None
-        if target_prcfg is None:
-            target_prcfg = active_cfg.default_repo.pr
-    if target_prcfg is None:
-        target_proj = _project_for_slug(target_repo_slug, active_cfg)
-        target_cfg = _load_project_cfg(target_proj)
-        if target_cfg is not None:
-            target_prcfg = target_cfg.default_repo.pr
-    raw_prov = (target_prcfg.provider if target_prcfg else "") or "github"
-    provider_name = raw_prov.strip().casefold()
-    api_base = ((target_prcfg.api_base if target_prcfg else "") or "").strip()
-    if api_base:
-        host = str(repos.derive_https_host(api_base) or api_base).strip().casefold()
-    elif provider_name == "github":
-        host = (os.environ.get("GH_HOST", "").strip() or "github.com").casefold()
-    else:
-        host = ""
-    return provider_name, host
-
-
-def _read_operation_cache(
-    cache_file: Path, input_hash: str, expected_scope: str
-) -> tuple[bool, str | None]:
-    try:
-        raw = cache_file.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return False, None
-    except OSError:
-        return True, None
-    try:
-        cached = json.loads(raw)
-    except ValueError:
-        return True, None
-    if isinstance(cached, dict):
-        if cached.get("scope") != expected_scope:
-            return False, None
-        if cached.get("input_sha256") == input_hash and isinstance(
-            cached.get("stamped_body"), str
-        ):
-            return True, str(cached["stamped_body"])
-        return True, None
-    return True, None
-
-
-def _atomic_retain_operation_cache(
-    cache_dir: Path,
-    cache_file: Path,
-    payload_bytes: bytes,
-    input_hash: str,
-    expected_scope: str,
-    candidate: str,
-) -> str:
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    fd, tmp_raw = tempfile.mkstemp(dir=cache_dir, prefix=f".{cache_file.stem}.", suffix=".tmp")
-    tmp_path = Path(tmp_raw)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload_bytes)
-            handle.flush()
-        try:
-            os.link(tmp_path, cache_file)
-            return candidate
-        except FileExistsError:
-            exists, winner = _read_operation_cache(cache_file, input_hash, expected_scope)
-            if winner is not None:
-                return winner
-            if exists:
-                return candidate
-        except OSError:
-            pass
-        lock_path = cache_dir / f"{cache_file.stem}.lock"
-        deadline = time.monotonic() + 2.0
-        lock_fd: int | None = None
-        while time.monotonic() < deadline:
-            try:
-                lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                break
-            except FileExistsError:
-                time.sleep(0.01)
-        if lock_fd is None:
-            _, winner = _read_operation_cache(cache_file, input_hash, expected_scope)
-            return winner if winner is not None else candidate
-        try:
-            os.close(lock_fd)
-            exists, winner = _read_operation_cache(cache_file, input_hash, expected_scope)
-            if winner is not None:
-                return winner
-            if not exists:
-                os.replace(tmp_path, cache_file)
-            return candidate
-        finally:
-            lock_path.unlink(missing_ok=True)
-    finally:
-        tmp_path.unlink(missing_ok=True)
-
-
 def stamp_body_for_operation(
     body: str,
     target_repo_slug: str,
@@ -797,69 +818,17 @@ def stamp_body_for_operation(
     config: cfg.Config | None = None,
 ) -> str:
     """Stamp ``body`` idempotently per ``operation_id`` scoped to provider and endpoint."""
-    if not auto_attribution_enabled():
-        return body
-    active_cfg = config
-    if active_cfg is None:
-        try:
-            active_cfg = cfg.load_config()
-        except Exception:
-            active_cfg = None
-    provider_name, endpoint_host = _resolve_operation_endpoint_scope(
-        target_repo_slug, active_cfg
-    )
-    _, _, _, _, matched_pr = resolve_source_and_agent_records(
-        target_repo_slug, pr_number=pr_number, config=active_cfg
-    )
-    effective_mode, _ = _resolve_target_policy(target_repo_slug, active_cfg, matched_pr)
-    allows_raw = _target_allows_raw_internal(
-        target_repo_slug, effective_mode, None, target_host=endpoint_host, active_cfg=active_cfg
-    )
-    expected_scope = f"{provider_name}:{endpoint_host}:{effective_mode!r}:{allows_raw}"
-    input_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
-    cache_key = hashlib.sha256(
-        (
-            f"{expected_scope}\0{target_repo_slug.casefold()}\0{pr_number}\0{kind}\0{operation_id}"
-        ).encode()
-    ).hexdigest()
-    durable = os.environ.get("COPILOT_EXTENSIONS_DURABLE_HOME", "").strip()
-    if durable:
-        cache_dir = Path(durable).expanduser() / "state" / "operation-attribution"
-    else:
-        agent_home = os.environ.get("AGENT_HOME", "").strip()
-        base = Path(agent_home).expanduser() if agent_home else Path.home()
-        cache_dir = base / ".copilot-extensions" / "state" / "operation-attribution"
-    cache_file = cache_dir / f"{cache_key}.json"
-    exists, hit = _read_operation_cache(cache_file, input_hash, expected_scope)
-    if hit is not None:
-        return sanitize_unattributed_body(
-            hit,
-            target_repo_slug,
-            pr_number=pr_number,
-            target_host=endpoint_host,
-            config=active_cfg,
-        )
+    from . import operation_attribution
 
-    stamped = stamp_body(
+    return operation_attribution.stamp_body_for_operation(
         body,
         target_repo_slug,
+        kind=kind,
+        operation_id=operation_id,
         pr_number=pr_number,
         head_sha=head_sha,
-        target_host=endpoint_host,
-        config=active_cfg,
+        config=config,
     )
-    if exists:
-        return stamped
-    payload_bytes = json.dumps(
-        {"scope": expected_scope, "input_sha256": input_hash, "stamped_body": stamped},
-        ensure_ascii=False,
-    ).encode("utf-8")
-    try:
-        return _atomic_retain_operation_cache(
-            cache_dir, cache_file, payload_bytes, input_hash, expected_scope, stamped
-        )
-    except OSError:
-        return stamped
 
 
 def prepare_gh_invocation(

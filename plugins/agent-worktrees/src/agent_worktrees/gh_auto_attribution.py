@@ -15,7 +15,12 @@ from agent_procutil import no_window_kwargs
 
 from . import auto_attribution as core
 from . import repos
-from .gh_pr_fill import adjust_fill_flags, compose_pr_fill_body
+from .gh_pr_fill import (
+    CLI_SHORT_VALUED,
+    adjust_fill_flags,
+    compose_pr_fill_body,
+    split_short_cluster,
+)
 from .providers.attribution_body import restore_or_preserve_description
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -129,6 +134,26 @@ def _scan_gh_options(args: Sequence[str]) -> tuple[list[str], bool, set[str]]:
                 i += 2
             else:
                 i += 1
+            continue
+        if subcmd in {"pr", "issue"} and tok.startswith("-") and not tok.startswith("--"):
+            short = split_short_cluster(tok, CLI_SHORT_VALUED)
+            if short is not None:
+                bools, v_short, inline_val = short
+                for ch in bools:
+                    seen_opts.add(f"-{ch}")
+                if v_short is not None:
+                    seen_opts.add(f"-{v_short}")
+                    cleaned.append(tok)
+                    if inline_val is None and i + 1 < len(args):
+                        cleaned.append(args[i + 1])
+                        i += 2
+                    else:
+                        i += 1
+                    continue
+        elif subcmd is None and len(tok) > 2 and tok.startswith("-R"):
+            seen_opts.add("-R")
+            cleaned.append(tok)
+            i += 1
             continue
         if tok.startswith("-"):
             seen_opts.add(tok.split("=", 1)[0])
@@ -354,6 +379,38 @@ def _extract_cli_body_arg(
             out.extend((tok, tokens[i + 1]))
             i += 2
             continue
+        short = split_short_cluster(tok, CLI_SHORT_VALUED)
+        if short is not None:
+            bools, v_short, inline_val = short
+            if allow_fill and "f" in bools:
+                fill_mode = "fill"
+            if v_short in {"b", "F"}:
+                if bools:
+                    out.append(f"-{''.join(bools)}")
+                mode = "literal" if v_short == "b" else "file"
+                if inline_val is not None:
+                    body_spec = (mode, inline_val)
+                    i += 1
+                    continue
+                if i + 1 < len(tokens):
+                    body_spec = (mode, tokens[i + 1])
+                    i += 2
+                    continue
+            elif v_short is not None:
+                val = inline_val if inline_val is not None else (
+                    tokens[i + 1] if i + 1 < len(tokens) else None
+                )
+                if v_short == "H" and val is not None:
+                    head_branch = val
+                elif v_short == "B" and val is not None:
+                    base_branch = val
+                out.append(tok)
+                if inline_val is None and i + 1 < len(tokens):
+                    out.append(tokens[i + 1])
+                    i += 2
+                else:
+                    i += 1
+                continue
         if not tok.startswith("-"):
             selectors.append(tok)
         out.append(tok)
@@ -475,6 +532,15 @@ def _normalize_gh_api_tokens(gh_args: Sequence[str]) -> list[str]:
     """Expand joined ``-XPATCH`` / ``--raw-field=k=v`` / ``--field=k=v`` / ``-fk=v`` tokens."""
     norm: list[str] = []
     after_delim = False
+    long_valued = (
+        "--raw-field=",
+        "--field=",
+        "--header=",
+        "--jq=",
+        "--template=",
+        "--cache=",
+        "--preview=",
+    )
     for tok in gh_args:
         if after_delim:
             norm.append(tok)
@@ -483,13 +549,12 @@ def _normalize_gh_api_tokens(gh_args: Sequence[str]) -> list[str]:
             after_delim = True
             norm.append(tok)
             continue
-        if tok.startswith("--raw-field="):
-            norm.extend(("--raw-field", tok.split("=", 1)[1]))
-        elif tok.startswith("--field="):
-            norm.extend(("--field", tok.split("=", 1)[1]))
+        matched_long = next((pfx for pfx in long_valued if tok.startswith(pfx)), None)
+        if matched_long is not None:
+            norm.extend((matched_long[:-1], tok[len(matched_long) :]))
         elif len(tok) > 2 and tok[:2] in {"-f", "-F"} and "=" in tok[2:]:
             norm.extend((tok[:2], tok[2:]))
-        elif len(tok) > 2 and tok[:2] in {"-X", "-H", "-q", "-t"}:
+        elif len(tok) > 2 and tok[:2] in {"-X", "-H", "-q", "-t", "-p"}:
             norm.extend((tok[:2], tok[2:].lstrip("=")))
         else:
             norm.append(tok)
@@ -516,7 +581,20 @@ def _prepare_gh_api_args(
     body_spec: tuple[str, str] | None = None
     head_field_val: str | None = None
 
-    valued = {"-X", "--method", "-H", "--header", "-q", "--jq", "-t", "--template", "--hostname"}
+    valued = {
+        "-X",
+        "--method",
+        "-H",
+        "--header",
+        "-q",
+        "--jq",
+        "-t",
+        "--template",
+        "--hostname",
+        "--cache",
+        "-p",
+        "--preview",
+    }
     field_flags = {"-f", "--raw-field", "-F", "--field"}
     after_delim = False
     i = 1
@@ -806,6 +884,7 @@ def prepare_gh_invocation(
                         cwd=eff_cwd,
                         base_branch=base_branch,
                         head_branch=head_branch,
+                        target_host=eff_dest_host,
                     )
                     final_fill = restore_or_preserve_description(
                         "", generated, fallback_marker=marker

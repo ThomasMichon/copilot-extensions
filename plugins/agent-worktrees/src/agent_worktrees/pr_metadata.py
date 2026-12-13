@@ -1,4 +1,5 @@
 """Metadata-only author operations on an explicitly resolved existing PR."""
+
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -7,7 +8,7 @@ from typing import Any
 
 from .config import Config
 from .pr_publication_labels import PublicationOrigin
-from .providers.base import PullResult, ProviderError
+from .providers.base import ProviderError, PullResult
 
 
 @dataclass
@@ -22,7 +23,10 @@ def draft_confirmation(observed: object) -> dict[str, Any] | None:
         return None
     return {
         "status": "failed" if observed is False else "unknown",
-        "error": "PR did not confirm the requested native draft state; reconcile this PR before readiness.",
+        "error": (
+            "PR did not confirm the requested native draft state; "
+            "reconcile this PR before readiness."
+        ),
     }
 
 
@@ -59,33 +63,44 @@ def update_metadata(config: Config, repo: str, number: int, *, title: str | None
     publication-label operation. Work items accept ``project/id`` strings or
     positive organization-wide integer IDs; reviewers are identity GUIDs.
     """
-    from . import auto_attribution, pr_publication_labels as labels
+    from . import auto_attribution
+    from . import pr_publication_labels as labels
 
     config = labels.activate(config, publication_origin, publication_labels)
-    fallback_marker: str | None | Callable[[], str | None] = (
-        (lambda: auto_attribution.resolve_fallback_marker(repo, pr_number=number, config=config))
-        if body is not None and auto_attribution.auto_attribution_enabled()
-        else ""
+    return update(
+        config,
+        repo,
+        number,
+        title=title,
+        description=body,
+        reviewers=reviewers,
+        work_items=work_items,
+        origin=labels.selected_for_config(config),
+        auto_fallback=(body is not None and auto_attribution.auto_attribution_enabled()),
     )
-    return update(config, repo, number, title=title, description=body,
-                  reviewers=reviewers, work_items=work_items,
-                  origin=labels.selected_for_config(config),
-                  fallback_marker=fallback_marker)
 
 
-def update(config: Config, repo: str, number: int, *, title: str | None = None,
-           description: str | None = None, reviewers: tuple[str, ...] = (),
-           work_items: tuple[str | int, ...] = (),
-           origin: PublicationOrigin | None = None,
-           fallback_marker: str | None | Callable[[], str | None] = "") -> dict[str, Any]:
+def update(
+    config: Config,
+    repo: str,
+    number: int,
+    *,
+    title: str | None = None,
+    description: str | None = None,
+    reviewers: tuple[str, ...] = (),
+    work_items: tuple[str | int, ...] = (),
+    origin: PublicationOrigin | None = None,
+    fallback_marker: str | None | Callable[[], str | None] = "",
+    auto_fallback: bool = False,
+) -> dict[str, Any]:
     """Resolve target policy/auth and update metadata without pushing or creating.
 
     Reviewers are explicit ADO identity GUIDs; work items are organization-wide
-    positive integer IDs or ``project/id`` strings. ``None`` leaves text unchanged; an empty description
-    deliberately clears it. Publication origin is an explicitly selected
-    ``PublicationOrigin``, not implicit merge consent.
+    positive integer IDs or ``project/id`` strings. ``None`` leaves text unchanged;
+    an empty description deliberately clears it. Publication origin is an explicitly
+    selected ``PublicationOrigin``, not implicit merge consent.
     """
-    from . import pr_config, pr_publication_labels, providers
+    from . import auto_attribution, pr_config, pr_publication_labels, providers, repos
 
     if not repo or type(number) is not int or number < 1:
         raise ValueError("Metadata update requires --repo and a positive --number")
@@ -98,6 +113,20 @@ def update(config: Config, repo: str, number: int, *, title: str | None = None,
     if origin is not None:
         pr_publication_labels.validate_policy(prcfg, origin)
     provider = providers.get_provider(prcfg.provider)
+    if auto_fallback and fallback_marker == "":
+        auth_fn = getattr(provider, "authority_endpoint", None)
+        resolved_host = (
+            str(auth_fn(prcfg.api_base) or "").strip()
+            if callable(auth_fn)
+            else str(repos.derive_https_host(prcfg.api_base or "") or "").strip()
+        )
+
+        def _lazy_fallback() -> str | None:
+            return auto_attribution.resolve_fallback_marker(
+                repo, pr_number=number, target_host=resolved_host, config=config
+            )
+
+        fallback_marker = _lazy_fallback
     operation = getattr(provider, "update_pull_metadata", None)
     if prcfg.provider == "gitea" and operation is None:
         from .providers import gitea_metadata

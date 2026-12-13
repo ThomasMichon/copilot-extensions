@@ -27,6 +27,34 @@ def _git_stdout(git_dir: Path, *git_args: str) -> str | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
+CLI_SHORT_VALUED = frozenset({"b", "F", "t", "B", "H", "R", "l", "a", "r", "m", "p", "T"})
+
+
+def split_short_cluster(
+    tok: str, short_valued: frozenset[str] = CLI_SHORT_VALUED
+) -> tuple[tuple[str, ...], str | None, str | None] | None:
+    """Parse a single-dash ``pflag`` short-option cluster.
+
+    Returns ``(bool_flags, valued_short_or_none, inline_value_or_none)`` or ``None`` if
+    ``tok`` is not a short-option token.
+    """
+    if len(tok) < 2 or not tok.startswith("-") or tok.startswith("--"):
+        return None
+    bools: list[str] = []
+    for idx in range(1, len(tok)):
+        ch = tok[idx]
+        if ch in short_valued:
+            rest = tok[idx + 1 :]
+            if not rest:
+                return tuple(bools), ch, None
+            inline = rest[1:] if rest.startswith("=") else rest
+            return tuple(bools), ch, inline
+        if ch == "=":
+            break
+        bools.append(ch)
+    return tuple(bools), None, None
+
+
 def compose_pr_fill_body(
     fill_mode: str,
     target_slug: str,
@@ -34,11 +62,12 @@ def compose_pr_fill_body(
     cwd: Path | None,
     base_branch: str | None,
     head_branch: str | None,
+    target_host: str = "",
 ) -> str:
     """Compose the commit-derived description matching ``gh pr create --fill*``."""
     resolved_cwd = (cwd or Path.cwd()).resolve()
     source_rec, _, _, _, _ = core.resolve_source_and_agent_records(
-        target_slug, head_branch=head_branch, cwd=resolved_cwd
+        target_slug, head_branch=head_branch, target_host=target_host, cwd=resolved_cwd
     )
     candidates: list[Path] = []
     if source_rec is not None and source_rec.worktree_path:
@@ -54,10 +83,14 @@ def compose_pr_fill_body(
         None,
     )
     if git_dir is None:
+        if head_branch and head_branch.split(":", 1)[-1].strip():
+            raise ValueError(
+                "Cannot autofill PR description: explicit --head branch cannot be resolved locally"
+            )
         return ""
 
     clean_head = head_branch.split(":", 1)[-1].strip() if head_branch else ""
-    head_cands = [clean_head, f"origin/{clean_head}", "HEAD"] if clean_head else ["HEAD"]
+    head_cands = [clean_head, f"origin/{clean_head}"] if clean_head else ["HEAD"]
     head_ref: str | None = None
     head_sha: str | None = None
     for cand in head_cands:
@@ -66,6 +99,11 @@ def compose_pr_fill_body(
             head_ref, head_sha = cand, sha.strip()
             break
     if head_ref is None:
+        if clean_head:
+            raise ValueError(
+                f"Cannot autofill PR description: explicit --head {clean_head!r} "
+                "is unavailable locally"
+            )
         return ""
 
     base_ref: str | None = None
@@ -78,18 +116,36 @@ def compose_pr_fill_body(
                 base_ref = cand
                 break
     else:
+        eff_branch = (
+            clean_head
+            or (_git_stdout(git_dir, "symbolic-ref", "--quiet", "--short", "HEAD") or "").strip()
+        )
+        if eff_branch:
+            gh_mb = (
+                _git_stdout(git_dir, "config", "--get", f"branch.{eff_branch}.gh-merge-base")
+                or ""
+            ).strip()
+            if gh_mb:
+                for mb_cand in (f"origin/{gh_mb}", gh_mb):
+                    mb_sha = _git_stdout(
+                        git_dir, "rev-parse", "--verify", "--quiet", f"{mb_cand}^{{commit}}"
+                    )
+                    if mb_sha is not None and mb_sha.strip() != head_sha:
+                        base_ref = mb_cand
+                        break
         remote_cands: list[str] = []
-        sym = _git_stdout(git_dir, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
-        if sym and sym.strip().startswith("refs/remotes/"):
-            remote_cands.append(sym.strip().removeprefix("refs/remotes/"))
-        remote_cands.extend(("origin/main", "origin/master", "origin/dev"))
-        for cand in remote_cands:
-            if (
-                _git_stdout(git_dir, "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}")
-                is not None
-            ):
-                base_ref = cand
-                break
+        if base_ref is None:
+            sym = _git_stdout(git_dir, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+            if sym and sym.strip().startswith("refs/remotes/"):
+                remote_cands.append(sym.strip().removeprefix("refs/remotes/"))
+            remote_cands.extend(("origin/main", "origin/master", "origin/dev"))
+            for cand in remote_cands:
+                if (
+                    _git_stdout(git_dir, "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}")
+                    is not None
+                ):
+                    base_ref = cand
+                    break
         if base_ref is None:
             for cand in ("main", "master", "dev"):
                 sha = _git_stdout(
@@ -157,6 +213,27 @@ def adjust_fill_flags(
                 out.append("--fill" if tok == "--fill-verbose" else tok)
             i += 1
             continue
+        short = split_short_cluster(tok)
+        if short is not None:
+            bools, v_short, inline_val = short
+            if v_short is not None and inline_val is None:
+                kept_b = "".join(c for c in bools if not (has_title and c == "f"))
+                out.append(f"-{kept_b}{v_short}")
+                if i + 1 < len(tokens):
+                    out.append(tokens[i + 1])
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if "f" in bools and has_title:
+                kept_b = "".join(c for c in bools if c != "f")
+                if v_short is not None:
+                    raw_tail = tok[tok.index(v_short, 1) :]
+                    out.append(f"-{kept_b}{raw_tail}")
+                elif kept_b:
+                    out.append(f"-{kept_b}")
+                i += 1
+                continue
         out.append(tok)
         i += 1
     return out

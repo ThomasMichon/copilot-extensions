@@ -697,4 +697,272 @@ def test_round3_joined_fields_null_patch_multi_issue_backticks_and_registry(
             p.unlink(missing_ok=True)
 
 
+def test_round8_backtick_blocks_host_authority_short_opts_merge_base_and_withholding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_worktrees import pr_metadata, providers, root_chain, tracking
+
+    agent_dir, source_dir = _setup_agent_and_source_worktrees(tmp_path, monkeypatch)
+    untracked_dir = tmp_path / "untracked-r8"
+    untracked_dir.mkdir()
+
+    # 1. Unmatched backticks in separate paragraphs never protect a standalone raw marker!
+    for sep in ("\n\n", "\n"):
+        unmatched_paras = (
+            f"Paragraph one with unmatched `backtick.{sep}"
+            f"<!-- agent-worktrees:source worktree=secret-wt machine=secret-host -->{sep}"
+            "Paragraph two with another `backtick.\n"
+        )
+        stamped_pub = auto_attribution.stamp_body(
+            unmatched_paras, "other/public-repo", cwd=untracked_dir
+        )
+        assert "secret-wt" not in stamped_pub and "secret-host" not in stamped_pub
+        assert "Paragraph one with unmatched `backtick." in stamped_pub
+        assert "Paragraph two with another `backtick." in stamped_pub
+
+    # 2. Internal/public slug+PR# collision via `pr_metadata.update_metadata` honors target host!
+    src_yaml = tmp_path / "tracking" / "target-repo" / "bright-sprocket-3c4d.yaml"
+    rec = tracking.load_record(src_yaml)
+    rec.prs.append(
+        tracking.PRRecord(
+            number=42,
+            state="open",
+            branch="pr/internal-42",
+            url="https://git.internal.invalid/shared/repo/pulls/42",
+            provider="gitea",
+            repo="shared/repo",
+            attribution_mode="true",
+            attribution_explicit=True,
+        )
+    )
+    tracking.save_record(rec, src_yaml)
+    pub_pr_state: dict[str, object] = {
+        "number": 42,
+        "base": {"repo": {"full_name": "shared/repo"}},
+        "state": "open",
+        "merged": False,
+        "draft": False,
+        "title": "Public PR",
+        "body": "Unattributed public body",
+        "head": {"sha": "b" * 40},
+    }
+    monkeypatch.setattr(providers, "account_token_for_slug", lambda *a, **k: "tok")
+
+    def capture_gh_meta(args: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        if "PATCH" in args:
+            pub_pr_state.update(json.loads(str(kw["input_text"])))
+        return subprocess.CompletedProcess(
+            args, 0, "HTTP/2 200\r\n\r\n" + json.dumps(pub_pr_state), ""
+        )
+
+    monkeypatch.setattr(providers, "run_cli", capture_gh_meta)
+    pub_only_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="target-repo",
+        repos={
+            "target-repo": cfg.RepoConfig(
+                anchor=str(tmp_path / "control-anchor"),
+                worktree_root=str(source_dir.parent),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="gitea",
+                    api_base="https://git.internal.invalid",
+                    repository="internal/control-repo",
+                    source_attribution=True,
+                    source_attribution_configured=True,
+                ),
+            ),
+            "public-github": cfg.RepoConfig(
+                anchor=str(tmp_path / "pub-anchor"),
+                worktree_root=str(source_dir.parent),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="github",
+                    repository="shared/repo",
+                    source_attribution="codename",
+                    source_attribution_configured=True,
+                ),
+            ),
+        },
+    )
+    monkeypatch.chdir(source_dir)
+    upd_res = pr_metadata.update_metadata(
+        pub_only_cfg, "shared/repo", 42, body="Rewritten public description"
+    )
+    assert upd_res["ok"] is True
+    rewritten_pub = str(pub_pr_state["body"])
+    assert "worktree=" not in rewritten_pub and "machine=" not in rewritten_pub
+    assert "codename=bright-sprocket-3c4d" in rewritten_pub
+
+    # 3. Joined short options (`-bUpdated`, `-Fbody.md`, `-b<raw>` comment) + API `--cache`/`-p`!
+    expected_m = (
+        "<!-- agent-worktrees:source codename=bright-sprocket-3c4d root=steady-relay-1a2b -->"
+    )
+
+    def edit_runner(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd, 0, json.dumps({"body": f"Initial\n\n{expected_m}\n"}), ""
+        )
+
+    jb_args, c_jb = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        ["pr", "edit", "-bUpdated inline", "--", "16286"],
+        env={},
+        cwd=agent_dir,
+        runner=edit_runner,
+    )
+    try:
+        assert "-bUpdated inline" not in jb_args
+        assert jb_args.index("--body-file") < jb_args.index("--")
+        jb_txt = Path(jb_args[jb_args.index("--body-file") + 1]).read_text("utf-8")
+        assert jb_txt.startswith("Updated inline\n\n") and published_marker(jb_txt) == expected_m
+    finally:
+        for p in c_jb:
+            p.unlink(missing_ok=True)
+
+    f_body = tmp_path / "joined-file.md"
+    f_body.write_text("From joined -F file", encoding="utf-8")
+    jf_args, c_jf = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        ["pr", "edit", "16286", f"-F{f_body}"],
+        env={},
+        cwd=agent_dir,
+        runner=edit_runner,
+    )
+    try:
+        assert f"-F{f_body}" not in jf_args
+        jf_txt = Path(jf_args[jf_args.index("--body-file") + 1]).read_text("utf-8")
+        assert jf_txt.startswith("From joined -F file\n\n")
+        assert published_marker(jf_txt) == expected_m
+    finally:
+        for p in c_jf:
+            p.unlink(missing_ok=True)
+
+    jc_args, c_jc = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "other/public-repo",
+        ["pr", "comment", "9", "-bHi\n\n<!-- agent-worktrees:source worktree=leak -->"],
+        env={},
+        cwd=untracked_dir,
+    )
+    try:
+        jc_txt = Path(jc_args[jc_args.index("--body-file") + 1]).read_text("utf-8")
+        assert "worktree=leak" not in jc_txt
+    finally:
+        for p in c_jc:
+            p.unlink(missing_ok=True)
+
+    api_flag_args, c_af = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        [
+            "api",
+            "--cache",
+            "1h",
+            "-pmercy",
+            "repos/example/target-repo/issues/16286/comments",
+            "-f",
+            "body=API comment",
+        ],
+        env={},
+        cwd=agent_dir,
+    )
+    try:
+        af_txt = Path(
+            api_flag_args[api_flag_args.index("-F") + 1].removeprefix("body=@")
+        ).read_text("utf-8")
+        assert published_marker(af_txt) == expected_m
+    finally:
+        for p in c_af:
+            p.unlink(missing_ok=True)
+
+    # 4. Explicit `--head` unavailable locally refuses autofill; `branch.<cur>.gh-merge-base`
+    #    is honored over `origin/HEAD`!
+    fill_repo = source_dir
+    subprocess.run(["git", "init", "-b", "main", str(fill_repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(fill_repo), "config", "user.email", "d@e.com"], check=True)
+    subprocess.run(["git", "-C", str(fill_repo), "config", "user.name", "D"], check=True)
+    (fill_repo / "a.txt").write_text("main\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(fill_repo), "add", "a.txt"], check=True)
+    subprocess.run(["git", "-C", str(fill_repo), "commit", "-m", "Main base"], check=True)
+    subprocess.run(
+        ["git", "-C", str(fill_repo), "update-ref", "refs/remotes/origin/main", "HEAD"], check=True
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(fill_repo),
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(fill_repo), "checkout", "-b", "dev"], check=True, capture_output=True
+    )
+    (fill_repo / "a.txt").write_text("dev\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(fill_repo), "commit", "-am", "Unrelated dev commit"], check=True
+    )
+    subprocess.run(
+        ["git", "-C", str(fill_repo), "update-ref", "refs/remotes/origin/dev", "HEAD"], check=True
+    )
+    subprocess.run(
+        ["git", "-C", str(fill_repo), "checkout", "-b", "feat-mb"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(fill_repo), "config", "branch.feat-mb.gh-merge-base", "dev"], check=True
+    )
+    (fill_repo / "a.txt").write_text("feat1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(fill_repo), "commit", "-am", "Feature one"], check=True)
+    (fill_repo / "a.txt").write_text("feat2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(fill_repo), "commit", "-am", "Feature two"], check=True)
+
+    rec = tracking.load_record(src_yaml)
+    rec.worktree_path = str(fill_repo)
+    tracking.save_record(rec, src_yaml)
+
+    mb_args, c_mb = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        ["pr", "create", "--fill", "--title", "MB Title"],
+        env={},
+        cwd=fill_repo,
+    )
+    try:
+        mb_body = Path(mb_args[mb_args.index("--body-file") + 1]).read_text("utf-8")
+        assert "Unrelated dev commit" not in mb_body
+        assert "- Feature one\n- Feature two" in mb_body
+    finally:
+        for p in c_mb:
+            p.unlink(missing_ok=True)
+
+    with pytest.raises(ValueError, match="unavailable locally"):
+        auto_attribution.prepare_gh_invocation(
+            "gh",
+            "example/target-repo",
+            ["pr", "create", "--fill", "--title", "Bad Head", "--head", "missing-remote-branch"],
+            env={},
+            cwd=fill_repo,
+        )
+
+    # 5. Frozen root withholding (`root_codename: null`) is never overridden by `agent_rec`
+    #    fallback after a policy change!
+    monkeypatch.setattr(root_chain, "resolve_root_codename", lambda *a, **k: None)
+    withheld_root_marker = auto_attribution.resolve_publication_marker(
+        "example/target-repo", cwd=fill_repo
+    )
+    assert "codename=bright-sprocket-3c4d" in withheld_root_marker
+    assert "root=" not in withheld_root_marker
+
+
+
 

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable, Iterator
 import re
+from collections.abc import Callable, Iterator
 
 from ..codename import is_valid_handle
 
@@ -61,8 +61,7 @@ def published_marker(body: str) -> str | None:
             if (
                 set(fields) - {"codename", "root", "enc"}
                 or not is_valid_handle(fields["codename"])
-                or "root" in fields
-                and not is_valid_handle(fields["root"])
+                or ("root" in fields and not is_valid_handle(fields["root"]))
             ):
                 raise ValueError("Source attribution has unsupported public fields")
             if "enc" in fields:
@@ -90,6 +89,11 @@ def published_marker(body: str) -> str | None:
 
 _SOURCE_COMMENT_HEAD_RE = re.compile(r"^<!--\s*agent-worktrees:source\b")
 _LIST_PREFIX_RE = re.compile(r"^[ \t]*(?:(?:[-+*]|[0-9]+[.)])[ \t]+)+")
+_ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t\r\n]|$)")
+_THEMATIC_BREAK_RE = re.compile(
+    r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})[ \t\r\n]*$"
+)
+_HTML_COMMENT_BLOCK_START_RE = re.compile(r"^ {0,3}<!--")
 
 
 def marker_snapshot(body: str) -> tuple[str, str]:
@@ -192,6 +196,8 @@ def strip_unquoted_source_comments(body: str) -> str:
     for line in lines:
         if not in_fence and _has_unclosed_html_comment(prose_buf):
             prose_buf.append(line)
+            if not _has_unclosed_html_comment(prose_buf):
+                flush_prose()
             continue
         after_list = _LIST_PREFIX_RE.sub("", line)
         stripped_leading = after_list.lstrip(" ")
@@ -213,12 +219,25 @@ def strip_unquoted_source_comments(body: str) -> str:
             out.append(line)
             continue
         if (
-            line.startswith(("\t", "    "))
+            not line.strip()
+            or line.startswith(("\t", "    "))
             or line.lstrip(" \t").startswith(">")
             or stripped_leading.startswith(">")
+            or _THEMATIC_BREAK_RE.match(line) is not None
+            or _ATX_HEADING_RE.match(after_list) is not None
         ):
             flush_prose()
             out.append(line)
+            continue
+        if _LIST_PREFIX_RE.match(line) is not None:
+            flush_prose()
+            prose_buf.append(line)
+            continue
+        if _HTML_COMMENT_BLOCK_START_RE.match(line) is not None:
+            flush_prose()
+            prose_buf.append(line)
+            if not _has_unclosed_html_comment(prose_buf):
+                flush_prose()
             continue
         prose_buf.append(line)
 
