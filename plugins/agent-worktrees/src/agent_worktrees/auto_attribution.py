@@ -7,25 +7,31 @@ and guarantees that rewriting PR or issue descriptions always puts valid attribu
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import subprocess
-import sys
-import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from . import codename as codename_mod
-from . import codename_tracking, pr_config, repos, root_chain, tracking
+from . import codename_tracking, pr_config, repos, root_chain, tracking, tracking_claims
 from . import config as cfg
 from .codename_attribution import public_codename
 from .providers import attribution as attr
-from .providers.attribution_body import published_marker, restore_or_preserve_description
+from .providers.attribution_body import (
+    published_marker,
+    restore_or_preserve_description,
+    strip_unquoted_source_comments,
+)
 
 AUTO_ATTRIBUTION_GUID = "4e9a2c71-8b35-4d60-a1f4-9c2d7e5b8012"
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_FULL_ITEM_URL_RE = re.compile(
+    r"^https?://([^/\s?#]+)/([^/\s?#]+/[^/\s?#]+)/(?:pull|pulls|issues)/([0-9]+)(?:[/?#]|$)"
+)
 _PR_OR_ISSUE_URL_RE = re.compile(r"/(?:pull|pulls|issues)/([0-9]+)(?:[/?#]|$)")
 _API_PULL_ITEM_RE = re.compile(r"^/?repos/([^/]+/[^/]+)/pulls/([0-9]+)$")
 _API_ISSUE_ITEM_RE = re.compile(r"^/?repos/([^/]+/[^/]+)/issues/([0-9]+)$")
@@ -36,6 +42,7 @@ _API_ISSUE_COMMENT_RE = re.compile(
 _API_PULL_COMMENT_RE = re.compile(
     r"^/?repos/([^/]+/[^/]+)/pulls/(?:([0-9]+)/(?:comments(?:/[0-9]+/replies)?|reviews)|comments/[0-9]+)$"
 )
+_GH_READ_TIMEOUT_S = 15.0
 
 
 def auto_attribution_enabled(*, environ: Mapping[str, str] | None = None) -> bool:
@@ -51,6 +58,21 @@ def auto_attribution_enabled(*, environ: Mapping[str, str] | None = None) -> boo
             return True
         tokens = {tok.strip() for tok in re.split(r"[,;\s]+", raw) if tok.strip()}
         return not (tokens & {"*", "all", AUTO_ATTRIBUTION_GUID})
+
+
+def _is_safe_segment(val: str | None) -> bool:
+    return bool(
+        val and "\x00" not in val and "/" not in val and "\\" not in val and val not in {".", ".."}
+    )
+
+
+def _resolve_local_machine(active_cfg: cfg.Config | None) -> str:
+    if active_cfg is not None and active_cfg.machine:
+        return active_cfg.machine
+    try:
+        return cfg.load_config().machine or ""
+    except Exception:
+        return ""
 
 
 def _safe_published_marker(body: str | None) -> str | None:
@@ -121,76 +143,86 @@ def _find_cwd_worktree(
 
 
 def _load_owner_record(
-    record: tracking.WorktreeRecord, current_project: str | None
+    record: tracking.WorktreeRecord, current_project: str | None, this_machine: str
 ) -> tuple[tracking.WorktreeRecord | None, str | None]:
     parsed = record.owner_claim_ref
-    if parsed is None or not parsed.worktree_id:
+    if parsed is None or not _is_safe_segment(parsed.worktree_id):
+        return None, None
+    if parsed.machine and (not this_machine or parsed.machine != this_machine):
         return None, None
     parent_proj = parsed.project or current_project
+    if parent_proj is not None and not _is_safe_segment(parent_proj):
+        return None, None
     try:
         parent = tracking.load_record_by_id(
             parsed.worktree_id, tracking_path=cfg.tracking_dir(parent_proj)
         )
-        if parent is not None:
+        if parent is not None and parent.worktree_id == parsed.worktree_id:
             return parent, (parent.repo or parent_proj)
     except Exception:
         pass
     return None, None
 
 
-def _find_target_pr_owner(
+def _find_target_pr_and_owner(
     target_project: str | None,
     target_slug: str,
     *,
     pr_number: int | None = None,
     head_branch: str | None = None,
-) -> tracking.WorktreeRecord | None:
+) -> tuple[tracking.WorktreeRecord | None, tracking.PRRecord | None]:
     if not target_project:
-        return None
+        return None, None
     norm_slug = target_slug.strip().casefold()
     try:
         records = tracking.list_records(
             cfg.tracking_dir(target_project), repo_filter=target_project, copy_records=False
         )
     except Exception:
-        return None
+        return None, None
     if pr_number is not None:
         for rec in records:
             for pr in rec.prs:
                 if pr.number == pr_number and (
                     not pr.repo or pr.repo.strip().casefold() == norm_slug
                 ):
-                    return rec
+                    return rec, pr
     if head_branch:
         clean_head = head_branch.split(":", 1)[-1].strip()
         for rec in records:
-            if rec.branch == clean_head or any(p.branch == clean_head for p in rec.prs):
-                return rec
-    return None
+            for pr in rec.prs:
+                if pr.branch == clean_head:
+                    return rec, pr
+            if rec.branch == clean_head:
+                return rec, None
+    return None, None
 
 
 def _find_unique_claimed_child(
-    agent_record: tracking.WorktreeRecord, target_project: str | None
+    agent_record: tracking.WorktreeRecord, target_project: str | None, this_machine: str
 ) -> tracking.WorktreeRecord | None:
-    if not target_project:
+    if not target_project or not _is_safe_segment(target_project):
         return None
     candidates: list[tracking.WorktreeRecord] = []
     for claim in agent_record.resources:
         if claim.kind != "worktree" or not claim.is_live:
             continue
-        ref = str(getattr(claim, "ref", "") or "")
-        parts = ref.split("#", 1)[0].split("/")
-        if len(parts) >= 3 and parts[-2] == target_project:
-            child_id = parts[-1]
-        elif len(parts) == 2 and parts[0] == target_project:
-            child_id = parts[1]
-        else:
+        parsed = tracking_claims.parse_claim_ref(str(claim.ref or ""))
+        if parsed is None or parsed.project != target_project:
+            continue
+        if parsed.machine and (not this_machine or parsed.machine != this_machine):
+            continue
+        if not _is_safe_segment(parsed.worktree_id):
             continue
         try:
             child = tracking.load_record_by_id(
-                child_id, tracking_path=cfg.tracking_dir(target_project)
+                parsed.worktree_id, tracking_path=cfg.tracking_dir(target_project)
             )
-            if child is not None and child.status == "active":
+            if (
+                child is not None
+                and child.worktree_id == parsed.worktree_id
+                and child.status == "active"
+            ):
                 candidates.append(child)
         except Exception:
             continue
@@ -209,45 +241,47 @@ def resolve_source_and_agent_records(
     str | None,
     tracking.WorktreeRecord | None,
     str | None,
+    tracking.PRRecord | None,
 ]:
-    """Resolve ``(source_record, source_project, agent_record, agent_project)``."""
+    """Resolve ``(source_record, source_project, agent_record, agent_project, matched_pr)``."""
     resolved_cwd = (cwd or Path.cwd()).resolve()
+    this_machine = _resolve_local_machine(config)
     target_project = _project_for_slug(target_repo_slug, config)
     cwd_record, cwd_project = _find_cwd_worktree(resolved_cwd, config)
 
-    # 1. Explicit PR/branch owner in the target project always wins as source_record.
-    pr_owner = _find_target_pr_owner(
+    pr_owner, matched_pr = _find_target_pr_and_owner(
         target_project, target_repo_slug, pr_number=pr_number, head_branch=head_branch
     )
     if pr_owner is not None:
-        owner_rec, owner_proj = _load_owner_record(pr_owner, target_project)
+        owner_rec, owner_proj = _load_owner_record(pr_owner, target_project, this_machine)
         if (
             owner_rec is None
             and cwd_record is not None
             and cwd_record.worktree_id != pr_owner.worktree_id
         ):
             owner_rec, owner_proj = cwd_record, cwd_project
-        return pr_owner, target_project, owner_rec, owner_proj
+        return pr_owner, target_project, owner_rec, owner_proj, matched_pr
 
-    # 2. CWD is inside a source worktree of the target project itself.
     if cwd_record is not None and target_project and cwd_project == target_project:
-        owner_rec, owner_proj = _load_owner_record(cwd_record, cwd_project)
-        return cwd_record, cwd_project, owner_rec, owner_proj
+        owner_rec, owner_proj = _load_owner_record(cwd_record, cwd_project, this_machine)
+        return cwd_record, cwd_project, owner_rec, owner_proj, None
 
-    # 3. CWD is inside a controlling agent worktree (e.g. a control-plane worktree).
     if cwd_record is not None:
         if pr_number is None and head_branch:
-            child = _find_unique_claimed_child(cwd_record, target_project)
+            child = _find_unique_claimed_child(cwd_record, target_project, this_machine)
             if child is not None:
-                return child, target_project, cwd_record, cwd_project
-        owner_rec, owner_proj = _load_owner_record(cwd_record, cwd_project)
-        return cwd_record, cwd_project, owner_rec, owner_proj
+                return child, target_project, cwd_record, cwd_project, None
+        owner_rec, owner_proj = _load_owner_record(cwd_record, cwd_project, this_machine)
+        return cwd_record, cwd_project, owner_rec, owner_proj, None
 
-    return None, None, None, None
+    return None, None, None, None, None
 
 
 def _publishable_record_codename(
-    record: tracking.WorktreeRecord, project: str | None
+    record: tracking.WorktreeRecord,
+    project: str | None,
+    *,
+    explicit_override: bool | None = None,
 ) -> str | None:
     proj_cfg = _load_project_cfg(project)
     if proj_cfg is None:
@@ -266,9 +300,13 @@ def _publishable_record_codename(
     if not isinstance(cname, str) or not codename_mod.is_valid_handle(cname):
         return None
     prcfg = proj_cfg.default_repo.pr
-    if prcfg.source_attribution is False:
+    if explicit_override is None and prcfg.source_attribution is False:
         return None
-    explicit = bool(prcfg.source_attribution_configured)
+    explicit = (
+        explicit_override
+        if explicit_override is not None
+        else bool(prcfg.source_attribution_configured)
+    )
     if record.codename_source == "custom" and prcfg.source_attribution != "codename":
         return None
     if not attr.may_publish_codename(
@@ -280,11 +318,12 @@ def _publishable_record_codename(
 
 
 def _target_allows_raw_internal(
-    target_slug: str, target_prcfg: cfg.PRConfig | None, explicit_visibility: str | None
+    target_slug: str,
+    effective_mode: object,
+    explicit_visibility: str | None,
 ) -> bool:
-    if explicit_visibility == "public":
-        return False
-    if target_prcfg is None or target_prcfg.source_attribution is not True:
+    """Require affirmative private/internal visibility before emitting raw fields."""
+    if explicit_visibility == "public" or effective_mode is not True:
         return False
     if explicit_visibility == "internal":
         return True
@@ -293,13 +332,38 @@ def _target_allows_raw_internal(
         norm = target_slug.strip().casefold()
         for entry in reg.repos.values():
             derived = str(repos.github_slug(entry.remote or "") or "").casefold()
-            if derived == norm and entry.visibility in ("private", "internal"):
-                return True
+            if derived == norm:
+                return entry.visibility in ("private", "internal")
     except Exception:
         pass
-    # Non-github.com custom api_base with explicit source_attribution: True is internal.
-    api_base = (target_prcfg.api_base or "").strip().lower()
-    return bool(api_base and "github.com" not in api_base)
+    return False
+
+
+def _resolve_target_policy(
+    target_repo_slug: str,
+    active_cfg: cfg.Config | None,
+    matched_pr: tracking.PRRecord | None,
+) -> tuple[object, bool | None]:
+    """Return ``(effective_source_attribution_mode, frozen_explicit_override)``."""
+    if matched_pr is not None and matched_pr.attribution_mode:
+        frozen_mode = tracking.attribution_from_frozen_mode(matched_pr)
+        return frozen_mode, bool(matched_pr.attribution_explicit)
+    target_prcfg: cfg.PRConfig | None = None
+    if active_cfg is not None:
+        try:
+            res = pr_config.resolve_repo_config_for_slug(active_cfg, target_repo_slug)
+            if res.resolved and res.repo_config is not None:
+                target_prcfg = res.repo_config.pr
+        except Exception:
+            target_prcfg = None
+    if target_prcfg is None:
+        target_proj = _project_for_slug(target_repo_slug, active_cfg)
+        target_cfg = _load_project_cfg(target_proj)
+        if target_cfg is not None:
+            target_prcfg = target_cfg.default_repo.pr
+    if target_prcfg is None:
+        return "codename", None
+    return target_prcfg.source_attribution, None
 
 
 def resolve_publication_marker(
@@ -326,34 +390,22 @@ def resolve_publication_marker(
         except Exception:
             active_cfg = None
 
-    target_prcfg: cfg.PRConfig | None = None
-    if active_cfg is not None:
-        try:
-            res = pr_config.resolve_repo_config_for_slug(active_cfg, target_repo_slug)
-            if res.resolved and res.repo_config is not None:
-                target_prcfg = res.repo_config.pr
-        except Exception:
-            target_prcfg = None
-    if target_prcfg is None:
-        target_proj = _project_for_slug(target_repo_slug, active_cfg)
-        target_cfg = _load_project_cfg(target_proj)
-        if target_cfg is not None:
-            target_prcfg = target_cfg.default_repo.pr
-
-    if target_prcfg is not None and target_prcfg.source_attribution is False:
-        return ""
-
-    source_rec, source_proj, agent_rec, agent_proj = resolve_source_and_agent_records(
+    source_rec, source_proj, agent_rec, agent_proj, matched_pr = resolve_source_and_agent_records(
         target_repo_slug,
         pr_number=pr_number,
         head_branch=head_branch,
         cwd=cwd,
         config=active_cfg,
     )
+    effective_mode, frozen_explicit = _resolve_target_policy(
+        target_repo_slug, active_cfg, matched_pr
+    )
+    if effective_mode is False:
+        return ""
     if source_rec is None:
         return ""
 
-    if _target_allows_raw_internal(target_repo_slug, target_prcfg, visibility):
+    if _target_allows_raw_internal(target_repo_slug, effective_mode, visibility):
         sessions = source_rec.sessions or []
         live = [s for s in sessions if not s.ended_at]
         session_id = (live[-1] if live else sessions[-1]).session_id if sessions else ""
@@ -370,7 +422,9 @@ def resolve_publication_marker(
             head=head_sha,
         )
 
-    source_cname = _publishable_record_codename(source_rec, source_proj)
+    source_cname = _publishable_record_codename(
+        source_rec, source_proj, explicit_override=frozen_explicit
+    )
     if not source_cname:
         return ""
 
@@ -392,14 +446,36 @@ def resolve_publication_marker(
 
     enc_token: str | None = None
     if source_cfg is not None:
+        from . import identity_marker
+
         try:
             enc_token = root_chain._identity_field_for_marker(
                 source_rec, source_cfg, head=head_sha
             )
+        except identity_marker.IdentityMarkerError as exc:
+            raise ValueError(str(exc)) from exc
         except Exception:
             enc_token = None
 
     return attr.build_codename_marker(source_cname, root=root_cname, identity=enc_token)
+
+
+def _supplied_marker_allowed_for_destination(
+    marker: str,
+    target_repo_slug: str,
+    *,
+    active_cfg: cfg.Config | None,
+    matched_pr: tracking.PRRecord | None,
+    visibility: str | None,
+) -> tuple[bool, bool]:
+    """Return ``(anonymous_opt_out, marker_permitted_as_is)``."""
+    effective_mode, _ = _resolve_target_policy(target_repo_slug, active_cfg, matched_pr)
+    if effective_mode is False:
+        return True, False
+    fields = attr.parse_marker(marker) or {}
+    if "worktree" in fields:
+        return False, _target_allows_raw_internal(target_repo_slug, effective_mode, visibility)
+    return False, ("codename" in fields)
 
 
 def stamp_body(
@@ -414,352 +490,106 @@ def stamp_body(
     visibility: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> str:
-    """Ensure ``body`` carries one valid source-attribution marker when enabled."""
-    if _safe_published_marker(body) is not None:
+    """Ensure ``body`` carries a destination-compliant source-attribution marker."""
+    if not auto_attribution_enabled(environ=environ):
         return body
+    active_cfg = config
+    if active_cfg is None:
+        try:
+            active_cfg = cfg.load_config()
+        except Exception:
+            active_cfg = None
+    _, _, _, _, matched_pr = resolve_source_and_agent_records(
+        target_repo_slug,
+        pr_number=pr_number,
+        head_branch=head_branch,
+        cwd=cwd,
+        config=active_cfg,
+    )
+    existing = _safe_published_marker(body)
+    if existing is not None:
+        anon, permitted = _supplied_marker_allowed_for_destination(
+            existing,
+            target_repo_slug,
+            active_cfg=active_cfg,
+            matched_pr=matched_pr,
+            visibility=visibility,
+        )
+        if anon:
+            return strip_unquoted_source_comments(body).rstrip(" \t\r\n")
+        if permitted:
+            return body
+    effective_mode, _ = _resolve_target_policy(target_repo_slug, active_cfg, matched_pr)
+    if effective_mode is False:
+        return strip_unquoted_source_comments(body).rstrip(" \t\r\n")
     marker = resolve_publication_marker(
         target_repo_slug,
         pr_number=pr_number,
         head_branch=head_branch,
         head_sha=head_sha,
         cwd=cwd,
-        config=config,
+        config=active_cfg,
         visibility=visibility,
         environ=environ,
     )
     if not marker:
-        return body
+        return strip_unquoted_source_comments(body).rstrip(" \t\r\n") if existing else body
     return restore_or_preserve_description("", body, fallback_marker=marker)
 
 
-def _write_temp_body(content: str, cleanup: list[Path]) -> Path:
-    fd, raw_path = tempfile.mkstemp(prefix="aw-attr-", suffix=".md")
-    path = Path(raw_path)
-    cleanup.append(path)
-    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(content)
-    return path
-
-
-def _parse_selector_number(token: str | None) -> int | None:
-    if not token:
-        return None
-    stripped = token.strip().lstrip("#")
-    if stripped.isdigit():
-        val = int(stripped)
-        return val if val > 0 else None
-    m = _PR_OR_ISSUE_URL_RE.search(token)
-    return int(m.group(1)) if m else None
-
-
-def _fetch_gh_item_body(
-    gh_executable: str,
-    slug: str,
+def stamp_body_for_operation(
+    body: str,
+    target_repo_slug: str,
+    *,
     kind: str,
-    selector: str | None,
-    *,
-    env: Mapping[str, str],
-    runner: Callable[..., subprocess.CompletedProcess[str]],
-) -> tuple[int | None, str]:
-    num = _parse_selector_number(selector)
-    if num is not None:
-        endpoint = f"repos/{slug}/{'pulls' if kind == 'pr' else 'issues'}/{num}"
-        proc = runner(
-            [gh_executable, "api", endpoint],
-            env=dict(env),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
-        )
-        if proc.returncode == 0 and proc.stdout:
-            try:
-                data = json.loads(proc.stdout)
-                if isinstance(data, dict):
-                    raw_body = data.get("body")
-                    return num, (raw_body if isinstance(raw_body, str) else "")
-            except ValueError:
-                pass
-        return num, ""
-    if kind == "pr":
-        cmd = [gh_executable, "pr", "view"]
-        if selector:
-            cmd.append(selector)
-        cmd.extend(["--repo", slug, "--json", "number,body"])
-        proc = runner(
-            cmd,
-            env=dict(env),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
-        )
-        if proc.returncode == 0 and proc.stdout:
-            try:
-                data = json.loads(proc.stdout)
-                if isinstance(data, dict):
-                    n = data.get("number")
-                    b = data.get("body")
-                    return (
-                        (n if isinstance(n, int) else None),
-                        (b if isinstance(b, str) else ""),
-                    )
-            except ValueError:
-                pass
-    return None, ""
-
-
-def _extract_cli_body_arg(
-    tokens: list[str],
-) -> tuple[list[str], str | None, str | None, str | None]:
-    """Parse ``gh <pr|issue> <verb>`` args into ``(rest, body, selector, head)``."""
-    out: list[str] = []
-    body_text: str | None = None
-    selector: str | None = None
-    head_branch: str | None = None
-    # Flags on gh pr/issue create/edit/comment/review that consume a following value.
-    valued_flags = {
-        "-R",
-        "--repo",
-        "-t",
-        "--title",
-        "-B",
-        "--base",
-        "-H",
-        "--head",
-        "-l",
-        "--label",
-        "--add-label",
-        "--remove-label",
-        "-a",
-        "--assignee",
-        "--add-assignee",
-        "--remove-assignee",
-        "-r",
-        "--reviewer",
-        "--add-reviewer",
-        "--remove-reviewer",
-        "-m",
-        "--milestone",
-        "-p",
-        "--project",
-        "--add-project",
-        "--remove-project",
-        "-T",
-        "--template",
-        "--recover",
-    }
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok in {"-b", "--body"} and i + 1 < len(tokens):
-            body_text = tokens[i + 1]
-            i += 2
-            continue
-        if tok.startswith("--body="):
-            body_text = tok.split("=", 1)[1]
-            i += 1
-            continue
-        if tok in {"-F", "--body-file"} and i + 1 < len(tokens):
-            fpath = tokens[i + 1]
-            body_text = (
-                sys.stdin.read() if fpath == "-" else Path(fpath).read_bytes().decode("utf-8")
-            )
-            i += 2
-            continue
-        if tok.startswith("--body-file="):
-            fpath = tok.split("=", 1)[1]
-            body_text = (
-                sys.stdin.read() if fpath == "-" else Path(fpath).read_bytes().decode("utf-8")
-            )
-            i += 1
-            continue
-        if tok in {"-H", "--head"} and i + 1 < len(tokens):
-            head_branch = tokens[i + 1]
-            out.extend((tok, tokens[i + 1]))
-            i += 2
-            continue
-        if tok.startswith("--head="):
-            head_branch = tok.split("=", 1)[1]
-            out.append(tok)
-            i += 1
-            continue
-        if tok in valued_flags and i + 1 < len(tokens):
-            out.extend((tok, tokens[i + 1]))
-            i += 2
-            continue
-        if not tok.startswith("-") and selector is None:
-            selector = tok
-        out.append(tok)
-        i += 1
-    return out, body_text, selector, head_branch
-
-
-def _infer_slug(target: str, tokens: Sequence[str]) -> str:
-    for idx, tok in enumerate(tokens):
-        if tok in {"-R", "--repo"} and idx + 1 < len(tokens):
-            cand = tokens[idx + 1].strip()
-            if _SLUG_RE.fullmatch(cand):
-                return cand
-        if tok.startswith("--repo="):
-            cand = tok.split("=", 1)[1].strip()
-            if _SLUG_RE.fullmatch(cand):
-                return cand
-    if _SLUG_RE.fullmatch(target.strip()):
-        return target.strip()
-    try:
-        reg = repos.read_registry()
-        entry = reg.repos.get(target.strip())
-        if entry is not None:
-            derived = str(repos.github_slug(entry.remote or "") or "")
-            if derived and _SLUG_RE.fullmatch(derived):
-                return derived
-    except Exception:
-        pass
-    return ""
-
-
-def _prepare_gh_api_args(
-    gh_executable: str,
-    gh_args: list[str],
-    *,
-    env: Mapping[str, str],
-    cwd: Path | None,
-    cleanup: list[Path],
-    runner: Callable[..., subprocess.CompletedProcess[str]],
-) -> list[str]:
-    method: str | None = None
-    has_write_payload = False
-    endpoint_idx: int | None = None
-    input_idx: int | None = None
-    input_path: str | None = None
-    body_field_idx: int | None = None
-    body_val: str | None = None
-
-    valued = {"-X", "--method", "-H", "--header", "-q", "--jq", "-t", "--template", "--hostname"}
-    field_flags = {"-f", "--raw-field", "-F", "--field"}
-    i = 1
-    while i < len(gh_args):
-        tok = gh_args[i]
-        if tok in {"-X", "--method"} and i + 1 < len(gh_args):
-            method = gh_args[i + 1].upper()
-            i += 2
-            continue
-        if tok.startswith("--method="):
-            method = tok.split("=", 1)[1].upper()
-            i += 1
-            continue
-        if tok == "--input" and i + 1 < len(gh_args):
-            has_write_payload = True
-            input_idx = i + 1
-            input_path = gh_args[i + 1]
-            i += 2
-            continue
-        if tok.startswith("--input="):
-            has_write_payload = True
-            input_idx = i
-            input_path = tok.split("=", 1)[1]
-            i += 1
-            continue
-        if tok in field_flags and i + 1 < len(gh_args):
-            has_write_payload = True
-            spec = gh_args[i + 1]
-            if spec.startswith("body="):
-                raw_v = spec.split("=", 1)[1]
-                if tok in {"-F", "--field"} and raw_v.startswith("@"):
-                    p = raw_v[1:]
-                    body_val = (
-                        sys.stdin.read() if p == "-" else Path(p).read_bytes().decode("utf-8")
-                    )
-                else:
-                    body_val = raw_v
-                body_field_idx = i
-            i += 2
-            continue
-        if tok in valued and i + 1 < len(gh_args):
-            i += 2
-            continue
-        if not tok.startswith("-") and endpoint_idx is None:
-            endpoint_idx = i
-        i += 1
-
-    if endpoint_idx is None:
-        return gh_args
-    eff_method = method or ("POST" if has_write_payload else "GET")
-    if eff_method not in {"POST", "PATCH"}:
-        return gh_args
-
-    endpoint = gh_args[endpoint_idx].split("?", 1)[0]
-    slug = ""
-    pr_num: int | None = None
-    is_description_rewrite = False
-    fetch_kind = "pr"
-
-    if m := _API_PULL_ITEM_RE.match(endpoint):
-        if eff_method != "PATCH":
-            return gh_args
-        slug, pr_num, is_description_rewrite, fetch_kind = m.group(1), int(m.group(2)), True, "pr"
-    elif m := _API_ISSUE_ITEM_RE.match(endpoint):
-        if eff_method != "PATCH":
-            return gh_args
-        slug, pr_num, is_description_rewrite, fetch_kind = (
-            m.group(1),
-            int(m.group(2)),
-            True,
-            "issue",
-        )
-    elif m := _API_CREATE_RE.match(endpoint):
-        if eff_method != "POST":
-            return gh_args
-        slug = m.group(1)
-    elif m := _API_PULL_COMMENT_RE.match(endpoint):
-        slug = m.group(1)
-        pr_num = int(m.group(2)) if m.group(2) else None
-    elif m := _API_ISSUE_COMMENT_RE.match(endpoint):
-        slug = m.group(1)
-        pr_num = int(m.group(2)) if m.group(2) else None
+    operation_id: str,
+    pr_number: int | None = None,
+    head_sha: str = "",
+    config: cfg.Config | None = None,
+) -> str:
+    """Stamp ``body`` idempotently per ``operation_id`` even when ``enc=`` is randomized."""
+    if not auto_attribution_enabled():
+        return body
+    input_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    cache_key = hashlib.sha256(
+        f"{target_repo_slug.casefold()}\0{pr_number}\0{kind}\0{operation_id}".encode()
+    ).hexdigest()
+    durable = os.environ.get("COPILOT_EXTENSIONS_DURABLE_HOME", "").strip()
+    if durable:
+        cache_dir = Path(durable).expanduser() / "state" / "operation-attribution"
     else:
-        return gh_args
+        agent_home = os.environ.get("AGENT_HOME", "").strip()
+        base = Path(agent_home).expanduser() if agent_home else Path.home()
+        cache_dir = base / ".copilot-extensions" / "state" / "operation-attribution"
+    cache_file = cache_dir / f"{cache_key}.json"
+    try:
+        if cache_file.is_file():
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            if (
+                isinstance(cached, dict)
+                and cached.get("input_sha256") == input_hash
+                and isinstance(cached.get("stamped_body"), str)
+            ):
+                return str(cached["stamped_body"])
+    except (OSError, UnicodeError, ValueError):
+        pass
 
-    def _transform_body(raw_body: str) -> str:
-        if is_description_rewrite and pr_num is not None:
-            _, current_body = _fetch_gh_item_body(
-                gh_executable, slug, fetch_kind, str(pr_num), env=env, runner=runner
-            )
-            fallback = resolve_publication_marker(
-                slug, pr_number=(pr_num if fetch_kind == "pr" else None), cwd=cwd
-            )
-            if _safe_published_marker(current_body) is None and not fallback:
-                return raw_body
-            return restore_or_preserve_description(
-                current_body, raw_body, fallback_marker=fallback
-            )
-        if not raw_body.strip() and endpoint.endswith("/reviews"):
-            return raw_body
-        return stamp_body(raw_body, slug, pr_number=pr_num, cwd=cwd)
-
-    updated = list(gh_args)
-    if body_field_idx is not None and body_val is not None:
-        new_body = _transform_body(body_val)
-        temp = _write_temp_body(new_body, cleanup)
-        updated[body_field_idx] = "-F"
-        updated[body_field_idx + 1] = f"body=@{temp}"
-        return updated
-
-    if input_idx is not None and input_path is not None and input_path != "-":
-        try:
-            payload = json.loads(Path(input_path).read_bytes().decode("utf-8"))
-        except (OSError, UnicodeError, ValueError):
-            return gh_args
-        if isinstance(payload, dict) and isinstance(payload.get("body"), str):
-            payload["body"] = _transform_body(payload["body"])
-            temp_json = _write_temp_body(json.dumps(payload, ensure_ascii=False), cleanup)
-            if updated[input_idx].startswith("--input="):
-                updated[input_idx] = f"--input={temp_json}"
-            else:
-                updated[input_idx] = str(temp_json)
-            return updated
-    return gh_args
+    stamped = stamp_body(
+        body,
+        target_repo_slug,
+        pr_number=pr_number,
+        head_sha=head_sha,
+        config=config,
+    )
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(
+            json.dumps({"input_sha256": input_hash, "stamped_body": stamped}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    return stamped
 
 
 def prepare_gh_invocation(
@@ -772,93 +602,30 @@ def prepare_gh_invocation(
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> tuple[list[str], list[Path]]:
     """Transparently stamp/restore source+agent-worktree attribution on ``repos gh`` writes."""
-    args = list(gh_args)
-    if "--no-attribution" in args:
-        return [tok for tok in args if tok != "--no-attribution"], []
-    if not auto_attribution_enabled() or len(args) < 2:
-        return args, []
-    if any(tok in {"-h", "--help"} for tok in args):
-        return args, []
+    from . import gh_auto_attribution
 
-    run_fn = subprocess.run if runner is None else runner
-    cleanup: list[Path] = []
-
-    try:
-        if args[0] == "api":
-            return (
-                _prepare_gh_api_args(
-                    gh_executable, args, env=env, cwd=cwd, cleanup=cleanup, runner=run_fn
-                ),
-                cleanup,
-            )
-
-        group, verb = args[0], args[1]
-        if group not in {"pr", "issue"} or verb not in {"create", "edit", "comment", "review"}:
-            return args, []
-        if any(tok in {"-w", "--web", "-e", "--editor"} for tok in args[2:]):
-            return args, []
-
-        slug = _infer_slug(target, args[2:])
-        if not slug:
-            return args, []
-
-        stripped_tail, body_text, selector, head_branch = _extract_cli_body_arg(args[2:])
-        if body_text is None:
-            if (
-                group == "issue"
-                and verb == "create"
-                and any(t in {"-t", "--title"} or t.startswith("--title=") for t in stripped_tail)
-            ):
-                marker = resolve_publication_marker(slug, cwd=cwd)
-                if marker:
-                    temp = _write_temp_body(f"{marker}\n", cleanup)
-                    return [group, verb, *stripped_tail, "--body-file", str(temp)], cleanup
-            return args, []
-
-        if verb == "edit":
-            item_num, current_body = _fetch_gh_item_body(
-                gh_executable, slug, group, selector, env=env, runner=run_fn
-            )
-            fallback = resolve_publication_marker(
-                slug,
-                pr_number=(item_num if group == "pr" else None),
-                head_branch=head_branch,
-                cwd=cwd,
-            )
-            if _safe_published_marker(current_body) is not None or fallback:
-                final_body = restore_or_preserve_description(
-                    current_body, body_text, fallback_marker=fallback
-                )
-            else:
-                final_body = body_text
-        else:
-            if verb == "review" and not body_text.strip():
-                return args, []
-            pr_num = _parse_selector_number(selector) if group == "pr" else None
-            final_body = stamp_body(
-                body_text, slug, pr_number=pr_num, head_branch=head_branch, cwd=cwd
-            )
-
-        temp = _write_temp_body(final_body, cleanup)
-        return [group, verb, *stripped_tail, "--body-file", str(temp)], cleanup
-    except Exception:
-        # Never block non-PR/emergency gh reads on unexpected wrapper errors, EXCEPT
-        # explicit attribution conflicts raised by restore_or_preserve_description.
-        for p in cleanup:
-            p.unlink(missing_ok=True)
-        raise
+    return gh_auto_attribution.prepare_gh_invocation(
+        gh_executable, target, gh_args, env=env, cwd=cwd, runner=runner
+    )
 
 
 def sync_reused_pr_metadata(
     config: cfg.Config,
     result: dict[str, object],
     *,
+    args: object = None,
     repo: str | None = None,
     title: str | None = None,
     body: str | None = None,
     warn: Callable[[str], None] | None = None,
 ) -> None:
     """Update title/description (and restore attribution) when ``create-pr`` reuses an open PR."""
+    if not auto_attribution_enabled():
+        return
+    if args is not None and (getattr(args, "dry_run", False) or getattr(args, "no_open", False)):
+        return
+    if result.get("pr_open_skipped"):
+        return
     num = result.get("number")
     clean_title = title.strip() if title and title.strip() else None
     if not isinstance(num, int) or (body is None and clean_title is None):

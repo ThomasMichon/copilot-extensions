@@ -495,3 +495,217 @@ def test_internal_raw_mode_and_reused_open_pr_metadata_sync(
     )
     assert synced == [("example/target-repo", 16286, "Updated title", "Updated description")]
     assert res_dict["metadata_update"] == {"ok": True}
+
+    # Tripping AUTO_ATTRIBUTION_GUID disables sync_reused_pr_metadata immediately.
+    monkeypatch.setenv("CE_KILLSWITCH", auto_attribution.AUTO_ATTRIBUTION_GUID)
+    res_disabled: dict[str, object] = {"number": 16286, "repo": "example/target-repo"}
+    auto_attribution.sync_reused_pr_metadata(
+        cfg.load_config(), res_disabled, title="Ignored", body="Ignored"
+    )
+    assert "metadata_update" not in res_disabled
+
+
+def test_security_and_fail_closed_invariants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import sys
+
+    from agent_worktrees import identity_marker, providers, root_chain
+    from agent_worktrees.providers import github_metadata
+
+    agent_dir, _ = _setup_agent_and_source_worktrees(tmp_path, monkeypatch)
+
+    # 1. Custom non-github.com api_base on a public repo NEVER emits raw identifiers.
+    pub_custom_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="target-repo",
+        repos={
+            "target-repo": cfg.RepoConfig(
+                anchor=str(tmp_path / "target-anchor"),
+                worktree_root=str(tmp_path / "worktrees" / "target-repo"),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="gitea",
+                    api_base="https://gitea.public-example.invalid",
+                    repository="example/target-repo",
+                    source_attribution=True,
+                    source_attribution_configured=True,
+                ),
+            )
+        },
+    )
+    safe_marker = auto_attribution.resolve_publication_marker(
+        "example/target-repo", pr_number=16286, cwd=agent_dir, config=pub_custom_cfg
+    )
+    assert "codename=bright-sprocket-3c4d" in safe_marker
+    assert "worktree=" not in safe_marker and "machine=" not in safe_marker
+
+    # 2. Foreign-machine owner_ref / child claim is never resolved from local records.
+    src_yaml = tmp_path / "tracking" / "target-repo" / "bright-sprocket-3c4d.yaml"
+    rec = tracking.load_record(src_yaml)
+    rec.owner_ref = "other-host/control-repo/steady-relay-1a2b"
+    tracking.save_record(rec, src_yaml)
+    foreign_marker = auto_attribution.resolve_publication_marker(
+        "example/target-repo", pr_number=16286, cwd=tmp_path / "outside"
+    )
+    assert foreign_marker == "<!-- agent-worktrees:source codename=bright-sprocket-3c4d -->"
+
+    # 3. Raw marker copied into a comment targeting a public repo is sanitized to codename!
+    leaked_comment = (
+        "Copied note\n\n"
+        "<!-- agent-worktrees:source worktree=secret-wt machine=secret-host session=s1 -->\n"
+    )
+    sanitized = auto_attribution.stamp_body(
+        leaked_comment, "example/target-repo", pr_number=16286, cwd=agent_dir
+    )
+    assert "secret-wt" not in sanitized and "secret-host" not in sanitized
+    assert "codename=bright-sprocket-3c4d" in sanitized
+
+    # 4. Frozen `--no-attribution` (`attribution_mode='false'`) is honored on updates!
+    rec = tracking.load_record(src_yaml)
+    tracking.stamp_frozen_attribution(rec.prs[0], attribution=False, explicit=True)
+    tracking.save_record(rec, src_yaml)
+    assert (
+        auto_attribution.resolve_publication_marker(
+            "example/target-repo", pr_number=16286, cwd=agent_dir
+        )
+        == ""
+    )
+    rec = tracking.load_record(src_yaml)
+    tracking.stamp_frozen_attribution(rec.prs[0], attribution="codename", explicit=True)
+    tracking.save_record(rec, src_yaml)
+
+    # 5. Required encryption failure refuses new markers while preserving valid remote markers.
+    monkeypatch.setattr(identity_marker, "is_encrypted_identity_required", lambda: True)
+    monkeypatch.setattr(identity_marker, "identity_marker_field_for_record", lambda *a, **k: None)
+    with pytest.raises(ValueError, match="Encrypted PR attribution is required"):
+        auto_attribution.resolve_publication_marker(
+            "example/target-repo", pr_number=16286, cwd=agent_dir
+        )
+    # Existing valid remote marker is preserved WITHOUT calling fallback generator!
+    existing_valid = "<!-- agent-worktrees:source codename=bright-sprocket-3c4d -->"
+    assert (
+        restore_or_preserve_description(
+            f"Before\n\n{existing_valid}\n",
+            "After",
+            fallback_marker=lambda: (_ for _ in ()).throw(AssertionError("must not regenerate")),
+        )
+        == f"After\n\n{existing_valid}\n"
+    )
+    monkeypatch.setattr(identity_marker, "is_encrypted_identity_required", lambda: False)
+
+    # 6. Failed pre-read on `gh pr edit` refuses write instead of overwriting provenance!
+    def failing_runner(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 1, "", "HTTP 502")
+
+    with pytest.raises(ValueError, match="refusing write"):
+        auto_attribution.prepare_gh_invocation(
+            "gh",
+            "example/target-repo",
+            ["pr", "edit", "16286", "--body", "New text"],
+            env={},
+            cwd=agent_dir,
+            runner=failing_runner,
+        )
+
+    # 7. Unsupported `gh api` endpoint does NOT consume `stdin` (`body=@-`), while `--input -` on
+    #    supported `POST repos/.../pulls` extracts `head` and transforms `body`!
+    fake_stdin = io.TextIOWrapper(
+        io.BytesIO(b'{"title":"T","head":"pr/fix-wheel-2e77","body":"Hello"}'),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "stdin", fake_stdin)
+    passthru, c_empty = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        ["api", "repos/example/target-repo/commits/abc/comments", "-F", "body=@-"],
+        env={},
+        cwd=agent_dir,
+    )
+    assert passthru[-1] == "body=@-" and c_empty == []
+    # stdin is still unread and intact for the supported `--input -` call below!
+    api_in, cleanups = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        ["api", "repos/example/target-repo/pulls", "--input", "-"],
+        env={},
+        cwd=agent_dir,
+    )
+    try:
+        transformed = json.loads(
+            Path(api_in[api_in.index("--input") + 1]).read_text(encoding="utf-8")
+        )
+        assert "codename=bright-sprocket-3c4d" in transformed["body"]
+    finally:
+        for p in cleanups:
+            p.unlink(missing_ok=True)
+
+    # 8. Nested list/tab/fence/quote literal examples stay intact, and malformed remote PR marker
+    #    is repaired cleanly through `github_metadata.update`!
+    for ex in (
+        "\t<!-- agent-worktrees:source codename=tab-code -->\n",
+        "- ```\n  <!-- agent-worktrees:source codename=list-fence -->\n  ```\n",
+        "1. > <!-- agent-worktrees:source codename=list-quote -->\n",
+        "> - <!-- agent-worktrees:source codename=quote-list -->\n",
+    ):
+        kept = restore_or_preserve_description(f"Old\n\n{existing_valid}\n", ex)
+        assert ex in kept and published_marker(kept) == existing_valid
+
+    pr_state: dict[str, object] = {
+        "number": 7,
+        "base": {"repo": {"full_name": "example/target-repo"}},
+        "state": "open",
+        "merged": False,
+        "draft": False,
+        "title": "T",
+        "body": "Broken\n\n<!-- agent-worktrees:source codename=bad enc=not base64 -->",
+        "head": {"sha": "a" * 40},
+    }
+
+    def gh_meta_cli(args: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        if "PATCH" in args:
+            pr_state.update(json.loads(str(kw["input_text"])))
+        return subprocess.CompletedProcess(
+            args, 0, "HTTP/2 200\r\n\r\n" + json.dumps(pr_state), ""
+        )
+
+    upd = github_metadata.update(
+        providers.get_provider("github"),
+        "example/target-repo",
+        7,
+        token="tok",
+        description="Repaired body",
+        fallback_marker=existing_valid,
+        run=gh_meta_cli,
+    )
+    assert upd["ok"] is True
+    assert published_marker(str(pr_state["body"])) == existing_valid
+
+    # 9. `stamp_body_for_operation` reuses ciphertext across retries of same operation_id!
+    counter = {"n": 0}
+
+    def fake_enc(*a: object, **k: object) -> str:
+        counter["n"] += 1
+        import base64
+
+        return base64.b64encode(b"AWI1" + f"{counter['n']:028d}".encode("ascii")).decode("ascii")
+
+    monkeypatch.setattr(root_chain, "_identity_field_for_marker", fake_enc)
+    s1 = auto_attribution.stamp_body_for_operation(
+        "Comment text",
+        "example/target-repo",
+        kind="comment",
+        operation_id="op-retry",
+        pr_number=16286,
+    )
+    s2 = auto_attribution.stamp_body_for_operation(
+        "Comment text",
+        "example/target-repo",
+        kind="comment",
+        operation_id="op-retry",
+        pr_number=16286,
+    )
+    assert s1 == s2 and counter["n"] == 1

@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from collections.abc import Callable
 from typing import Any
 
 from ..pr_contract import _BUILTIN_WIP_PREFIXES, _SERVER_NATIVE_WIP_PREFIXES, title_is_wip
-from .attribution_body import published_marker, restore_or_preserve_description
+from .attribution_body import marker_snapshot, restore_or_preserve_description
 from .base import ProviderError, reject_copilot_mention
 
 _FAILURES = (ValueError, OSError, ProviderError, subprocess.SubprocessError)
@@ -42,7 +43,7 @@ def update(provider: Any, repo: str, number: int, *,
            title: str | None = None, description: str | None = None,
            reviewers: tuple[str, ...] = (), work_items: tuple[str | int, ...] = (),
            origin: Any = None, wip_title_prefixes: tuple[str, ...] = (),
-           fallback_marker: str = "") -> dict[str, Any]:
+           fallback_marker: str | Callable[[], str] = "") -> dict[str, Any]:
     """Preserve source and draft state, confirming each selected action separately."""
     actions: dict[str, dict[str, Any]] = {
         key: {"status": "not_attempted"}
@@ -128,7 +129,7 @@ def update(provider: Any, repo: str, number: int, *,
                 if type(before.get("draft")) is not bool or before["draft"] != initial["draft"]:
                     raise ProviderError("Native draft state changed; reconcile before updating title")
                 _title_safe(before["title"], value, before["draft"], wip_title_prefixes)
-            elif published_marker(before.get("body") or "") != published_marker(initial.get("body") or ""):
+            elif marker_snapshot(before.get("body") or "") != marker_snapshot(initial.get("body") or ""):
                 raise ProviderError("Original source attribution changed; reconcile before updating")
             if before.get(field) == value:
                 actions[key] = {"status": "confirmed", "changed": False}

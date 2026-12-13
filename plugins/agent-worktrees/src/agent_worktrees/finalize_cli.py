@@ -745,7 +745,9 @@ def cmd_create_pr(args: argparse.Namespace) -> int:
                 job_orchestration_cli.record_emergent_pr(result, fallback_repo=fb)
             if result.get("reused"):
                 from . import auto_attribution as _aa
-                _aa.sync_reused_pr_metadata(config, result, repo=target_repo_arg, title=title, body=body)
+                _aa.sync_reused_pr_metadata(
+                    config, result, args=args, repo=target_repo_arg, title=title, body=body
+                )
             if use_json:
                 output._json_output(result)
             else:
@@ -810,12 +812,9 @@ def cmd_create_pr(args: argparse.Namespace) -> int:
             msg = str(e)
             return output._json_error(msg) if use_json else _refuse(msg, 1)
 
-        if not args.dry_run and result.get("success") and result.get("pr_existing"):
+        if result.get("success") and result.get("pr_existing"):
             from . import auto_attribution as _aa
-
-            _aa.sync_reused_pr_metadata(
-                config, result, title=getattr(args, "title", None), body=body, warn=output.warn
-            )
+            _aa.sync_reused_pr_metadata(config, result, args=args, title=getattr(args, "title", None), body=body, warn=output.warn)
 
         reminder_flow = None
         if result.get("viewer_permission"):

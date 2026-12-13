@@ -7,7 +7,7 @@ import re
 import subprocess
 from typing import Any, Callable
 
-from .attribution_body import published_marker, restore_or_preserve_description
+from .attribution_body import marker_snapshot, restore_or_preserve_description
 from .base import ProviderError, reject_copilot_mention
 
 SCHEMA = "agent-worktrees.pr-metadata"
@@ -39,7 +39,7 @@ def update(
     reviewers: tuple[str, ...] = (),
     work_items: tuple[str | int, ...] = (),
     origin: Any = None,
-    fallback_marker: str = "",
+    fallback_marker: str | Callable[[], str] = "",
     run: Callable[..., subprocess.CompletedProcess[str]],
 ) -> dict[str, Any]:
     """Update selected existing fields, never replaying an uncertain dispatch."""
@@ -141,9 +141,9 @@ def update(
         attempted, rejected = False, False
         try:
             before = pull()
-            if key == "description" and published_marker(
+            if key == "description" and marker_snapshot(
                 before.get("body") or ""
-            ) != published_marker(initial.get("body") or ""):
+            ) != marker_snapshot(initial.get("body") or ""):
                 raise ProviderError(
                     "Original source attribution changed; reconcile before updating"
                 )

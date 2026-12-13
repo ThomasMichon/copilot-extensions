@@ -271,8 +271,14 @@ def cmd_comment(args: argparse.Namespace) -> int:
         config = load_author_config(args.config, args.repo, claimant=True)
         body = _read_feedback_body(args)
         if body.strip():
-            body = auto_attribution.stamp_body(
-                body, args.repo, pr_number=args.number, head_sha=args.expected_head, config=config
+            body = auto_attribution.stamp_body_for_operation(
+                body,
+                args.repo,
+                kind="comment",
+                operation_id=args.operation_id,
+                pr_number=args.number,
+                head_sha=args.expected_head,
+                config=config,
             )
         result = pr_author_feedback.post_comment(
             config, args.repo, args.number,
@@ -298,8 +304,14 @@ def cmd_review(args: argparse.Namespace) -> int:
         config = load_author_config(args.config, args.repo, claimant=True)
         body = _read_feedback_body(args)
         if body.strip():
-            body = auto_attribution.stamp_body(
-                body, args.repo, pr_number=args.number, head_sha=args.expected_head, config=config
+            body = auto_attribution.stamp_body_for_operation(
+                body,
+                args.repo,
+                kind="review",
+                operation_id=args.operation_id,
+                pr_number=args.number,
+                head_sha=args.expected_head,
+                config=config,
             )
         result = pr_author_feedback.submit_review(
             config, args.repo, args.number,
@@ -337,8 +349,14 @@ def cmd_close(args: argparse.Namespace) -> int:
         config = load_author_config(args.config, args.repo, claimant=True)
         comment = _read_close_comment(args)
         if comment is not None and comment.strip():
-            comment = auto_attribution.stamp_body(
-                comment, args.repo, pr_number=args.number, head_sha=args.expected_head, config=config
+            comment = auto_attribution.stamp_body_for_operation(
+                comment,
+                args.repo,
+                kind="close",
+                operation_id=args.operation_id,
+                pr_number=args.number,
+                head_sha=args.expected_head,
+                config=config,
             )
         result = pr_author_close.close_pull_request(
             config, args.repo, args.number,

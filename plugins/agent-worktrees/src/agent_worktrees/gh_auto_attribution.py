@@ -1,0 +1,585 @@
+"""``repos gh`` CLI and REST API body preparation for automatic source attribution."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+
+from agent_procutil import no_window_kwargs
+
+from . import auto_attribution as core
+from . import repos
+from .providers.attribution_body import restore_or_preserve_description
+
+_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_FULL_ITEM_URL_RE = re.compile(
+    r"^https?://([^/\s?#]+)/([^/\s?#]+/[^/\s?#]+)/(?:pull|pulls|issues)/([0-9]+)(?:[/?#]|$)"
+)
+_PR_OR_ISSUE_URL_RE = re.compile(r"/(?:pull|pulls|issues)/([0-9]+)(?:[/?#]|$)")
+_API_PULL_ITEM_RE = re.compile(r"^/?repos/([^/]+/[^/]+)/pulls/([0-9]+)$")
+_API_ISSUE_ITEM_RE = re.compile(r"^/?repos/([^/]+/[^/]+)/issues/([0-9]+)$")
+_API_CREATE_RE = re.compile(r"^/?repos/([^/]+/[^/]+)/(pulls|issues)$")
+_API_ISSUE_COMMENT_RE = re.compile(
+    r"^/?repos/([^/]+/[^/]+)/issues/(?:([0-9]+)/comments|comments/[0-9]+)$"
+)
+_API_PULL_COMMENT_RE = re.compile(
+    r"^/?repos/([^/]+/[^/]+)/pulls/(?:([0-9]+)/(?:comments(?:/[0-9]+/replies)?|reviews)|comments/[0-9]+)$"
+)
+_GH_READ_TIMEOUT_S = 15.0
+
+
+def _write_temp_body(content: str, cleanup: list[Path]) -> Path:
+    fd, raw_path = tempfile.mkstemp(prefix="aw-attr-", suffix=".md")
+    path = Path(raw_path)
+    cleanup.append(path)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(content)
+    return path
+
+
+def _write_temp_bytes(raw: bytes, cleanup: list[Path], *, suffix: str = ".json") -> Path:
+    fd, raw_path = tempfile.mkstemp(prefix="aw-attr-", suffix=suffix)
+    path = Path(raw_path)
+    cleanup.append(path)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(raw)
+    return path
+
+
+def _resolve_selector_target(
+    default_slug: str, default_host: str, selector: str | None
+) -> tuple[str, str, int | None]:
+    """Resolve ``(effective_slug, effective_host, number)`` from ``selector`` (including URLs)."""
+    if not selector:
+        return default_slug, default_host, None
+    stripped = selector.strip()
+    m_full = _FULL_ITEM_URL_RE.match(stripped)
+    if m_full is not None:
+        host, url_slug, num_str = m_full.group(1), m_full.group(2), m_full.group(3)
+        return url_slug, host, int(num_str)
+    clean_num = stripped.lstrip("#")
+    if clean_num.isdigit():
+        val = int(clean_num)
+        return default_slug, default_host, (val if val > 0 else None)
+    m_rel = _PR_OR_ISSUE_URL_RE.search(stripped)
+    if m_rel is not None:
+        return default_slug, default_host, int(m_rel.group(1))
+    return default_slug, default_host, None
+
+
+def _run_bounded_gh_read(
+    cmd: list[str],
+    *,
+    env: Mapping[str, str],
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> subprocess.CompletedProcess[str]:
+    kwargs: dict[str, object] = {
+        "env": dict(env),
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "check": False,
+        "timeout": _GH_READ_TIMEOUT_S,
+        **no_window_kwargs(),
+    }
+    try:
+        return runner(cmd, **kwargs)
+    except TypeError:
+        return runner(
+            cmd,
+            env=dict(env),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("Timed out reading current description before rewrite") from exc
+
+
+def _fetch_gh_item_body(
+    gh_executable: str,
+    slug: str,
+    kind: str,
+    selector: str | None,
+    *,
+    hostname: str = "",
+    env: Mapping[str, str],
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> tuple[str, int | None, str]:
+    eff_slug, eff_host, num = _resolve_selector_target(slug, hostname, selector)
+    if num is not None:
+        endpoint = f"repos/{eff_slug}/{'pulls' if kind == 'pr' else 'issues'}/{num}"
+        cmd = [gh_executable, "api"]
+        if eff_host and eff_host.casefold() != "github.com":
+            cmd.extend(["--hostname", eff_host])
+        cmd.append(endpoint)
+        proc = _run_bounded_gh_read(cmd, env=env, runner=runner)
+        if proc.returncode != 0:
+            raise ValueError(
+                f"Could not read current {kind} #{num} description before rewrite; refusing write"
+            )
+        try:
+            data = json.loads(proc.stdout or "")
+        except ValueError as exc:
+            raise ValueError(
+                f"Malformed {kind} #{num} metadata response before rewrite; refusing write"
+            ) from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"Unexpected {kind} #{num} metadata shape before rewrite")
+        raw_body = data.get("body")
+        if raw_body is not None and not isinstance(raw_body, str):
+            raise ValueError(f"Unsupported {kind} #{num} body representation before rewrite")
+        return eff_slug, num, (raw_body or "")
+
+    if kind == "pr":
+        repo_spec = (
+            f"{eff_host}/{eff_slug}"
+            if (eff_host and eff_host.casefold() != "github.com")
+            else eff_slug
+        )
+        cmd = [gh_executable, "pr", "view"]
+        if selector:
+            cmd.append(selector)
+        cmd.extend(["--repo", repo_spec, "--json", "number,body"])
+        proc = _run_bounded_gh_read(cmd, env=env, runner=runner)
+        if proc.returncode != 0:
+            raise ValueError(
+                "Could not read current PR description before rewrite; refusing write"
+            )
+        try:
+            data = json.loads(proc.stdout or "")
+        except ValueError as exc:
+            raise ValueError("Malformed PR view response before rewrite; refusing write") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("number"), int):
+            raise ValueError("Unavailable PR identity before description rewrite; refusing write")
+        raw_body = data.get("body")
+        if raw_body is not None and not isinstance(raw_body, str):
+            raise ValueError("Unsupported PR body representation before rewrite")
+        return eff_slug, int(data["number"]), (raw_body or "")
+
+    raise ValueError("Issue edit requires an explicit issue number or URL")
+
+
+def _extract_cli_body_arg(
+    tokens: list[str],
+) -> tuple[list[str], tuple[str, str] | None, str | None, str | None]:
+    """Parse ``gh <pr|issue> <verb>`` args into ``(rest, body_spec, selector, head)``."""
+    out: list[str] = []
+    body_spec: tuple[str, str] | None = None
+    selector: str | None = None
+    head_branch: str | None = None
+    after_delim = False
+    valued_flags = {
+        "-R",
+        "--repo",
+        "-t",
+        "--title",
+        "-B",
+        "--base",
+        "-H",
+        "--head",
+        "-l",
+        "--label",
+        "--add-label",
+        "--remove-label",
+        "-a",
+        "--assignee",
+        "--add-assignee",
+        "--remove-assignee",
+        "-r",
+        "--reviewer",
+        "--add-reviewer",
+        "--remove-reviewer",
+        "-m",
+        "--milestone",
+        "-p",
+        "--project",
+        "--add-project",
+        "--remove-project",
+        "-T",
+        "--template",
+        "--recover",
+    }
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if after_delim:
+            if selector is None:
+                selector = tok
+            out.append(tok)
+            i += 1
+            continue
+        if tok == "--":
+            after_delim = True
+            out.append(tok)
+            i += 1
+            continue
+        if tok in {"-b", "--body"} and i + 1 < len(tokens):
+            body_spec = ("literal", tokens[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--body="):
+            body_spec = ("literal", tok.split("=", 1)[1])
+            i += 1
+            continue
+        if tok in {"-F", "--body-file"} and i + 1 < len(tokens):
+            body_spec = ("file", tokens[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--body-file="):
+            body_spec = ("file", tok.split("=", 1)[1])
+            i += 1
+            continue
+        if tok in {"-H", "--head"} and i + 1 < len(tokens):
+            head_branch = tokens[i + 1]
+            out.extend((tok, tokens[i + 1]))
+            i += 2
+            continue
+        if tok.startswith("--head="):
+            head_branch = tok.split("=", 1)[1]
+            out.append(tok)
+            i += 1
+            continue
+        if tok in valued_flags and i + 1 < len(tokens):
+            out.extend((tok, tokens[i + 1]))
+            i += 2
+            continue
+        if not tok.startswith("-") and selector is None:
+            selector = tok
+        out.append(tok)
+        i += 1
+    return out, body_spec, selector, head_branch
+
+
+def _read_body_spec(body_spec: tuple[str, str]) -> str:
+    mode, value = body_spec
+    if mode == "literal":
+        return value
+    return sys.stdin.read() if value == "-" else Path(value).read_bytes().decode("utf-8")
+
+
+def _infer_slug_and_host(
+    target: str, tokens: Sequence[str], env: Mapping[str, str]
+) -> tuple[str, str]:
+    default_host = env.get("GH_HOST", "").strip()
+    for idx, tok in enumerate(tokens):
+        cand_raw: str | None = None
+        if tok in {"-R", "--repo"} and idx + 1 < len(tokens):
+            cand_raw = tokens[idx + 1].strip()
+        elif tok.startswith("--repo="):
+            cand_raw = tok.split("=", 1)[1].strip()
+        if cand_raw:
+            parts = [p for p in cand_raw.split("/") if p]
+            if len(parts) == 3 and "." in parts[0]:
+                slug_cand = f"{parts[1]}/{parts[2]}"
+                if _SLUG_RE.fullmatch(slug_cand):
+                    return slug_cand, parts[0]
+            if _SLUG_RE.fullmatch(cand_raw):
+                return cand_raw, default_host
+    if _SLUG_RE.fullmatch(target.strip()):
+        return target.strip(), default_host
+    try:
+        reg = repos.read_registry()
+        entry = reg.repos.get(target.strip())
+        if entry is not None:
+            derived = str(repos.github_slug(entry.remote or "") or "")
+            host = str(repos.derive_https_host(entry.remote or "") or default_host)
+            if derived and _SLUG_RE.fullmatch(derived):
+                return derived, host
+    except Exception:
+        pass
+    return "", default_host
+
+
+def _prepare_gh_api_args(
+    gh_executable: str,
+    gh_args: list[str],
+    *,
+    env: Mapping[str, str],
+    cwd: Path | None,
+    cleanup: list[Path],
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> list[str]:
+    method: str | None = None
+    hostname = env.get("GH_HOST", "").strip()
+    has_write_payload = False
+    endpoint_idx: int | None = None
+    input_idx: int | None = None
+    input_path: str | None = None
+    body_field_idx: int | None = None
+    body_spec: tuple[str, str] | None = None
+    head_field_val: str | None = None
+
+    valued = {"-X", "--method", "-H", "--header", "-q", "--jq", "-t", "--template", "--hostname"}
+    field_flags = {"-f", "--raw-field", "-F", "--field"}
+    i = 1
+    while i < len(gh_args):
+        tok = gh_args[i]
+        if tok in {"-X", "--method"} and i + 1 < len(gh_args):
+            method = gh_args[i + 1].upper()
+            i += 2
+            continue
+        if tok.startswith("--method="):
+            method = tok.split("=", 1)[1].upper()
+            i += 1
+            continue
+        if tok == "--hostname" and i + 1 < len(gh_args):
+            hostname = gh_args[i + 1].strip()
+            i += 2
+            continue
+        if tok.startswith("--hostname="):
+            hostname = tok.split("=", 1)[1].strip()
+            i += 1
+            continue
+        if tok == "--input" and i + 1 < len(gh_args):
+            has_write_payload = True
+            input_idx = i + 1
+            input_path = gh_args[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--input="):
+            has_write_payload = True
+            input_idx = i
+            input_path = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok in field_flags and i + 1 < len(gh_args):
+            has_write_payload = True
+            spec = gh_args[i + 1]
+            if spec.startswith("body="):
+                raw_v = spec.split("=", 1)[1]
+                if tok in {"-F", "--field"} and raw_v.startswith("@"):
+                    body_spec = ("file", raw_v[1:])
+                else:
+                    body_spec = ("literal", raw_v)
+                body_field_idx = i
+            elif spec.startswith("head="):
+                raw_h = spec.split("=", 1)[1]
+                if not (tok in {"-F", "--field"} and raw_h.startswith("@")):
+                    head_field_val = raw_h
+            i += 2
+            continue
+        if tok in valued and i + 1 < len(gh_args):
+            i += 2
+            continue
+        if not tok.startswith("-") and endpoint_idx is None:
+            endpoint_idx = i
+        i += 1
+
+    if endpoint_idx is None:
+        return gh_args
+    eff_method = method or ("POST" if has_write_payload else "GET")
+    if eff_method not in {"POST", "PATCH"}:
+        return gh_args
+
+    endpoint = gh_args[endpoint_idx].split("?", 1)[0]
+    slug = ""
+    pr_num: int | None = None
+    is_description_rewrite = False
+    is_pr_create = False
+    fetch_kind = "pr"
+
+    if m := _API_PULL_ITEM_RE.match(endpoint):
+        if eff_method != "PATCH":
+            return gh_args
+        slug, pr_num, is_description_rewrite, fetch_kind = m.group(1), int(m.group(2)), True, "pr"
+    elif m := _API_ISSUE_ITEM_RE.match(endpoint):
+        if eff_method != "PATCH":
+            return gh_args
+        slug, pr_num, is_description_rewrite, fetch_kind = (
+            m.group(1),
+            int(m.group(2)),
+            True,
+            "issue",
+        )
+    elif m := _API_CREATE_RE.match(endpoint):
+        if eff_method != "POST":
+            return gh_args
+        slug = m.group(1)
+        is_pr_create = m.group(2) == "pulls"
+    elif m := _API_PULL_COMMENT_RE.match(endpoint):
+        slug = m.group(1)
+        pr_num = int(m.group(2)) if m.group(2) else None
+    elif m := _API_ISSUE_COMMENT_RE.match(endpoint):
+        slug = m.group(1)
+        pr_num = int(m.group(2)) if m.group(2) else None
+    else:
+        return gh_args
+
+    def _transform_body(raw_body: str, *, head_hint: str | None = None) -> str:
+        if is_description_rewrite and pr_num is not None:
+            _, _, current_body = _fetch_gh_item_body(
+                gh_executable,
+                slug,
+                fetch_kind,
+                str(pr_num),
+                hostname=hostname,
+                env=env,
+                runner=runner,
+            )
+            if core._safe_published_marker(current_body) is not None:
+                return restore_or_preserve_description(current_body, raw_body)
+            fallback = core.resolve_publication_marker(
+                slug, pr_number=(pr_num if fetch_kind == "pr" else None), cwd=cwd
+            )
+            if not fallback:
+                return raw_body
+            return restore_or_preserve_description(
+                current_body, raw_body, fallback_marker=fallback
+            )
+        if not raw_body.strip() and endpoint.endswith("/reviews"):
+            return raw_body
+        return core.stamp_body(
+            raw_body,
+            slug,
+            pr_number=pr_num,
+            head_branch=(head_hint if is_pr_create else None),
+            cwd=cwd,
+        )
+
+    updated = list(gh_args)
+    if body_field_idx is not None and body_spec is not None:
+        body_val = _read_body_spec(body_spec)
+        new_body = _transform_body(body_val, head_hint=head_field_val)
+        temp = _write_temp_body(new_body, cleanup)
+        updated[body_field_idx] = "-F"
+        updated[body_field_idx + 1] = f"body=@{temp}"
+        return updated
+
+    if input_idx is not None and input_path is not None:
+        raw_bytes = sys.stdin.buffer.read() if input_path == "-" else Path(input_path).read_bytes()
+        try:
+            payload = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeError, ValueError):
+            if input_path == "-":
+                replay = _write_temp_bytes(raw_bytes, cleanup)
+                if updated[input_idx].startswith("--input="):
+                    updated[input_idx] = f"--input={replay}"
+                else:
+                    updated[input_idx] = str(replay)
+                return updated
+            return gh_args
+        if isinstance(payload, dict) and isinstance(payload.get("body"), str):
+            json_head = payload.get("head")
+            eff_head = json_head if isinstance(json_head, str) else head_field_val
+            payload["body"] = _transform_body(payload["body"], head_hint=eff_head)
+            temp_json = _write_temp_body(json.dumps(payload, ensure_ascii=False), cleanup)
+            if updated[input_idx].startswith("--input="):
+                updated[input_idx] = f"--input={temp_json}"
+            else:
+                updated[input_idx] = str(temp_json)
+            return updated
+        if input_path == "-":
+            replay = _write_temp_bytes(raw_bytes, cleanup)
+            if updated[input_idx].startswith("--input="):
+                updated[input_idx] = f"--input={replay}"
+            else:
+                updated[input_idx] = str(replay)
+            return updated
+    return gh_args
+
+
+def prepare_gh_invocation(
+    gh_executable: str,
+    target: str,
+    gh_args: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    cwd: Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> tuple[list[str], list[Path]]:
+    """Transparently stamp/restore source+agent-worktree attribution on ``repos gh`` writes."""
+    args = list(gh_args)
+    if "--no-attribution" in args:
+        return [tok for tok in args if tok != "--no-attribution"], []
+    if not core.auto_attribution_enabled() or len(args) < 2:
+        return args, []
+    if any(tok in {"-h", "--help"} for tok in args):
+        return args, []
+
+    run_fn = subprocess.run if runner is None else runner
+    cleanup: list[Path] = []
+
+    try:
+        if args[0] == "api":
+            return (
+                _prepare_gh_api_args(
+                    gh_executable, args, env=env, cwd=cwd, cleanup=cleanup, runner=run_fn
+                ),
+                cleanup,
+            )
+
+        group, verb = args[0], args[1]
+        if group not in {"pr", "issue"} or verb not in {"create", "edit", "comment", "review"}:
+            return args, []
+        if any(tok in {"-w", "--web", "-e", "--editor"} for tok in args[2:]):
+            return args, []
+
+        default_slug, default_host = _infer_slug_and_host(target, args[2:], env)
+        stripped_tail, body_spec, selector, head_branch = _extract_cli_body_arg(args[2:])
+        eff_slug, eff_host, sel_num = _resolve_selector_target(
+            default_slug, default_host, selector
+        )
+        if not eff_slug:
+            return args, []
+
+        if body_spec is None:
+            if (
+                group == "issue"
+                and verb == "create"
+                and any(t in {"-t", "--title"} or t.startswith("--title=") for t in stripped_tail)
+            ):
+                marker = core.resolve_publication_marker(eff_slug, cwd=cwd)
+                if marker:
+                    temp = _write_temp_body(f"{marker}\n", cleanup)
+                    return [group, verb, *stripped_tail, "--body-file", str(temp)], cleanup
+            return args, []
+
+        body_text = _read_body_spec(body_spec)
+        if verb == "edit":
+            eff_slug, item_num, current_body = _fetch_gh_item_body(
+                gh_executable,
+                eff_slug,
+                group,
+                selector,
+                hostname=eff_host,
+                env=env,
+                runner=run_fn,
+            )
+            if core._safe_published_marker(current_body) is not None:
+                final_body = restore_or_preserve_description(current_body, body_text)
+            else:
+                fallback = core.resolve_publication_marker(
+                    eff_slug,
+                    pr_number=(item_num if group == "pr" else None),
+                    head_branch=head_branch,
+                    cwd=cwd,
+                )
+                final_body = (
+                    restore_or_preserve_description(
+                        current_body, body_text, fallback_marker=fallback
+                    )
+                    if fallback
+                    else body_text
+                )
+        else:
+            if verb == "review" and not body_text.strip():
+                return args, []
+            pr_num = sel_num if group == "pr" else None
+            final_body = core.stamp_body(
+                body_text, eff_slug, pr_number=pr_num, head_branch=head_branch, cwd=cwd
+            )
+
+        temp = _write_temp_body(final_body, cleanup)
+        return [group, verb, *stripped_tail, "--body-file", str(temp)], cleanup
+    except Exception:
+        for p in cleanup:
+            p.unlink(missing_ok=True)
+        raise

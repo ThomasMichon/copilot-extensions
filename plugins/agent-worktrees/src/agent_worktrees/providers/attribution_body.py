@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 import re
 
 from ..codename import is_valid_handle
@@ -95,6 +95,15 @@ _STANDALONE_LINE_COMMENT_RE = re.compile(
     r"^[ \t]*<!--\s*agent-worktrees:source\b[\s\S]*?-->[ \t]*(?:\r?\n|$)",
     re.MULTILINE,
 )
+_LIST_PREFIX_RE = re.compile(r"^[ \t]*(?:(?:[-+*]|[0-9]+[.)])[ \t]+)+")
+
+
+def marker_snapshot(body: str) -> tuple[str, str]:
+    """Return a comparable provenance snapshot without raising on malformed markers."""
+    try:
+        return ("valid", published_marker(body) or "")
+    except ValueError:
+        return ("malformed", body)
 
 
 def _strip_comments_outside_inline_code(chunk: str) -> str:
@@ -127,10 +136,17 @@ def _strip_comments_outside_inline_code(chunk: str) -> str:
     return "".join(parts)
 
 
-def _strip_unquoted_source_comments(body: str) -> str:
-    """Remove top-level source markers while keeping code and quote examples."""
-    if "agent-worktrees:source" not in body:
+def strip_unquoted_source_comments(body: str) -> str:
+    """Remove non-literal source HTML comments using ``marko``'s literal boundary rules."""
+    if _SOURCE not in body:
         return body
+    try:
+        has_real_html_source = any(_SOURCE in lit for lit, _ in _html_literals(body))
+    except ValueError:
+        has_real_html_source = True
+    if not has_real_html_source:
+        return body
+
     lines = body.splitlines(keepends=True)
     out: list[str] = []
     prose_buf: list[str] = []
@@ -144,9 +160,9 @@ def _strip_unquoted_source_comments(body: str) -> str:
             prose_buf.clear()
 
     for line in lines:
-        stripped_leading = line.lstrip(" ")
-        leading_spaces = len(line) - len(stripped_leading)
-        if not in_fence and leading_spaces <= 3 and stripped_leading.startswith(("```", "~~~")):
+        after_list = _LIST_PREFIX_RE.sub("", line)
+        stripped_leading = after_list.lstrip(" ")
+        if not in_fence and stripped_leading.startswith(("```", "~~~")):
             flush_prose()
             ch = stripped_leading[0]
             run = len(stripped_leading) - len(stripped_leading.lstrip(ch))
@@ -156,15 +172,18 @@ def _strip_unquoted_source_comments(body: str) -> str:
             out.append(line)
             continue
         if in_fence:
-            if (
-                leading_spaces <= 3
-                and stripped_leading.startswith(fence_char * fence_len)
-                and not stripped_leading.lstrip(fence_char).strip()
-            ):
+            close_cand = line.lstrip(" \t")
+            if close_cand.startswith(fence_char * fence_len) and not close_cand.lstrip(
+                fence_char
+            ).strip():
                 in_fence = False
             out.append(line)
             continue
-        if stripped_leading.startswith(">") or leading_spaces >= 4:
+        if (
+            line.startswith(("\t", "    "))
+            or line.lstrip(" \t").startswith(">")
+            or stripped_leading.startswith(">")
+        ):
             flush_prose()
             out.append(line)
             continue
@@ -178,14 +197,22 @@ def restore_or_preserve_description(
     current: str,
     requested: str,
     *,
-    fallback_marker: str = "",
+    fallback_marker: str | Callable[[], str] = "",
 ) -> str:
     """Ensure rewritten descriptions retain or restore valid source attribution."""
+    from .. import auto_attribution
+
+    if not auto_attribution.auto_attribution_enabled():
+        return preserve_description(current, requested)
     try:
         original = published_marker(current)
     except ValueError:
         original = None
-    effective = original or fallback_marker.strip()
+    if original is not None:
+        effective = original
+    else:
+        resolved_fb = fallback_marker() if callable(fallback_marker) else fallback_marker
+        effective = resolved_fb.strip()
     if not effective:
         return preserve_description(current, requested)
     if published_marker(effective) != effective:
@@ -198,7 +225,7 @@ def restore_or_preserve_description(
         return requested
     if supplied is not None and original is not None and supplied != original:
         raise ValueError("Requested description conflicts with the original source attribution")
-    cleaned = _strip_unquoted_source_comments(requested).rstrip(" \t\r\n")
+    cleaned = strip_unquoted_source_comments(requested).rstrip(" \t\r\n")
     newline = "\r\n" if requested.endswith("\r\n") else "\n"
     composed = (cleaned + newline * 2 + effective + newline) if cleaned else (effective + newline)
     if published_marker(composed) != effective:
