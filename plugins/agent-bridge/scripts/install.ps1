@@ -2729,6 +2729,7 @@ function Materialize-SnapshotVendoredLibs {
         'copilot-driver-core'  = (Resolve-VendoredLib -LibName 'copilot-driver-core')
         'configuration-layers' = (Resolve-VendoredLib -LibName 'configuration-layers')
         'venue-copilot'        = (Resolve-VendoredLib -LibName 'venue-copilot')
+        'killswitch'           = (Resolve-VendoredLib -LibName 'killswitch')
         'ssh-manager'          = (Resolve-SshManager)
         'credential-relay'     = (Resolve-CredentialRelay)
         'zdd'                  = (Resolve-Zdd)
@@ -2765,6 +2766,7 @@ function Materialize-SnapshotVendoredLibs {
             'agent-copilot-driver-core'  = 'copilot-driver-core'
             'agent-configuration-layers' = 'configuration-layers'
             'agent-venue-copilot'        = 'venue-copilot'
+            'agent-killswitch'           = 'killswitch'
             'agent-ssh-manager'          = 'ssh-manager'
             'agent-credential-relay'     = 'credential-relay'
             'agent-zdd'                  = 'zdd'
@@ -3066,6 +3068,7 @@ function Invoke-InstallSlotBuild {
         '--reinstall-package', 'agent-configuration-layers', '--refresh-package', 'agent-configuration-layers',
         '--reinstall-package', 'agent-repository-policy', '--refresh-package', 'agent-repository-policy',
         '--reinstall-package', 'agent-venue-copilot', '--refresh-package', 'agent-venue-copilot',
+        '--reinstall-package', 'agent-killswitch', '--refresh-package', 'agent-killswitch',
         '--reinstall-package', 'agent-plugin-resolve', '--refresh-package', 'agent-plugin-resolve', '--reinstall-package', 'agent-dropin-registry', '--refresh-package', 'agent-dropin-registry', '--reinstall-package', 'agent-plugin-activation', '--refresh-package', 'agent-plugin-activation', '--reinstall-package', 'agent-remote-login-shell', '--refresh-package', 'agent-remote-login-shell', '--reinstall-package', 'agent-machine-transport', '--refresh-package', 'agent-machine-transport', '--reinstall-package', 'agent-worktree-identity', '--refresh-package', 'agent-worktree-identity', '--reinstall-package', 'agent-process-telemetry', '--refresh-package', 'agent-process-telemetry', '--reinstall-package', 'agent-update-driver', '--refresh-package', 'agent-update-driver', '--quiet')
     $bridgeOut = $bridgeResult.Output
     $installResult = $bridgeResult.ExitCode
@@ -4003,6 +4006,7 @@ function Invoke-UpdateSlotBuild {
         '--reinstall-package', 'agent-configuration-layers', '--refresh-package', 'agent-configuration-layers',
         '--reinstall-package', 'agent-repository-policy', '--refresh-package', 'agent-repository-policy',
         '--reinstall-package', 'agent-venue-copilot', '--refresh-package', 'agent-venue-copilot',
+        '--reinstall-package', 'agent-killswitch', '--refresh-package', 'agent-killswitch',
         '--reinstall-package', 'agent-plugin-resolve', '--refresh-package', 'agent-plugin-resolve', '--reinstall-package', 'agent-dropin-registry', '--refresh-package', 'agent-dropin-registry', '--reinstall-package', 'agent-plugin-activation', '--refresh-package', 'agent-plugin-activation', '--reinstall-package', 'agent-remote-login-shell', '--refresh-package', 'agent-remote-login-shell', '--reinstall-package', 'agent-machine-transport', '--refresh-package', 'agent-machine-transport', '--reinstall-package', 'agent-worktree-identity', '--refresh-package', 'agent-worktree-identity', '--reinstall-package', 'agent-process-telemetry', '--refresh-package', 'agent-process-telemetry', '--reinstall-package', 'agent-update-driver', '--refresh-package', 'agent-update-driver', "$PluginDir", '--quiet')
     $bridgeOut = $bridgeResult.Output
     $updateResult = $bridgeResult.ExitCode

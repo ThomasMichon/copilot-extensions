@@ -66,6 +66,7 @@ from .agent_registry import AgentResolver
 from .events import SseEvent
 from .session_status import SessionStatus
 from .session_manager import Session, SessionManager
+from .session_monitoring import session_host_reaping_tripped
 from .transport import SpawnTarget
 from .privileged_plugins import PrivilegedContext
 
@@ -724,20 +725,24 @@ class BridgeAgent(Agent):
         Host left behind would hold its process tree forever; the session stays
         resumable from its persisted conversation. A remote Host keeps the plain
         stop, and so does a protected 0-turn session that resumes by reattaching,
+        a session whose Host was adopted with a turn this bridge did not start,
         and a ``core_v2`` session that is unattached or reattached after a restart
-        (its background sub-agents from before the restart are unknown).
+        (its background sub-agents from before the restart are unknown). The
+        Session Host reaping KillSwitch restores the plain stop for every session.
         """
+        if session_host_reaping_tripped():
+            return False
         if getattr(session, "turn_count", 0) <= 0:
             is_protected = getattr(self._sm, "_is_protected_zero_turn", None)
             if callable(is_protected) and is_protected(session) is True:
                 return False
+        client = getattr(session, "client", None)
+        if getattr(client, "adopted_hosted_turn", False) is True:
+            return False
         canonical_id = _canonical_session_id(session_id, session)
         venue_id = getattr(session, "venue_id", None)
         if isinstance(venue_id, str):
-            if not venue_id.startswith("local"):
-                return False
-            client = getattr(session, "client", None)
-            if client is None or getattr(client, "adopted_hosted_turn", False) is True:
+            if not venue_id.startswith("local") or client is None:
                 return False
             adopted = getattr(self._sm, "_adopted_hosts", None)
             if isinstance(adopted, set) and canonical_id in adopted:

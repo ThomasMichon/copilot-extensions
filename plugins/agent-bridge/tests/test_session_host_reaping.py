@@ -8,19 +8,23 @@ The bridge frees a local Session Host when nothing can use it any more:
 * the idle reaper ends orphaned 0-turn sessions (legacy and ``core_v2``) and
   reaps a dormant STOPPED session's leftover local Host;
 * a connected ACP client counts as a live subscriber, so neither reaper frees a
-  session it still observes.
+  session it still observes;
+* tripping the Session Host reaping KillSwitch restores the prior behavior live.
 """
 
 from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
+import agent_killswitch as ks
 import pytest
 from fastapi.testclient import TestClient
 
@@ -34,9 +38,22 @@ from agent_bridge.models import ServiceConfig
 from agent_bridge.routes.acp_ws import _daemon_stopping
 from agent_bridge.session_host.host_index import HostRecord
 from agent_bridge.session_manager import Session, SessionBusyError, SessionManager
+from agent_bridge.session_monitoring import SESSION_HOST_REAPING_KILLSWITCH_GUID
 from agent_bridge.session_resume import _NATIVE_OWNER_CALLER_PREFIX
 from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
+
+
+@pytest.fixture(autouse=True)
+def _isolated_killswitch_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[None]:
+    """Every test reads its own empty KillSwitch table, never the user's."""
+    monkeypatch.setenv("CE_KILLSWITCH_TABLE_FILE", str(tmp_path / "killswitches.yaml"))
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    monkeypatch.delenv("CE_BREAKGLASS", raising=False)
+    yield
+
 
 # -- legacy helpers ----------------------------------------------------------
 
@@ -716,3 +733,126 @@ async def test_reaper_rechecks_zero_turn_orphan_after_lifecycle_lock_handoff(
     reap.assert_not_called()
     index = mgr._host_index
     assert index is not None and index.get("s1") is not None
+
+
+# -- Session Host reaping KillSwitch -----------------------------------------
+
+
+def test_reaping_killswitch_guid_is_registered() -> None:
+    registry = Path(__file__).resolve().parents[3] / "schemas" / "killswitch-registry.json"
+    data: dict[str, Any] = json.loads(registry.read_text(encoding="utf-8"))
+    entries = [e for e in data["guids"] if e["guid"] == SESSION_HOST_REAPING_KILLSWITCH_GUID]
+    assert len(entries) == 1 and entries[0]["component"] == "agent-bridge"
+
+
+@pytest.mark.asyncio
+async def test_killswitch_reverts_disconnect_reap_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr = _mgr(tmp_path)
+    _session(mgr, turns=1)
+    _host(mgr)
+    agent = BridgeAgent(mgr, default_agent="test-agent")
+    stop = AsyncMock()
+    monkeypatch.setattr(mgr, "stop_session", stop)
+
+    ks.trip(SESSION_HOST_REAPING_KILLSWITCH_GUID, reason="test")
+    agent._owned_sessions.add("s1")
+    await agent.cleanup()
+    ks.reset(SESSION_HOST_REAPING_KILLSWITCH_GUID)
+    agent._owned_sessions.add("s1")
+    await agent.cleanup()
+
+    assert [c.kwargs for c in stop.await_args_list] == [
+        {"reap_host": False}, {"reap_host": True},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("killed", [False, True])
+async def test_killswitch_reverts_legacy_idle_reaper_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, killed: bool,
+) -> None:
+    # Tripped: no dormant Host reap and no 0-turn orphan end, while the prior
+    # idle reap of a session with turns keeps running.
+    mgr = _mgr(tmp_path)
+    dormant, reap, stop = _dormant(mgr, monkeypatch)
+    _session(mgr, "orphan")
+    _session(mgr, "used", turns=1)
+    end = AsyncMock()
+    monkeypatch.setattr(mgr, "end_session_if_idle", end)
+    if killed:
+        ks.trip(SESSION_HOST_REAPING_KILLSWITCH_GUID, reason="test")
+
+    reaped = await mgr.sweep_idle_sessions()
+
+    assert [c.args for c in stop.await_args_list] == [("used",)]
+    if killed:
+        assert reaped == 1
+        reap.assert_not_called()
+        end.assert_not_awaited()
+    else:
+        assert reaped == 3
+        reap.assert_called_once()
+        assert end.await_args is not None and end.await_args.args == ("orphan",)
+    assert dormant.status == SessionStatus.STOPPED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("killed", "turns", "ended", "stopped"), [
+    (False, 0, True, False), (True, 0, False, False), (True, 1, False, True),
+])
+async def test_killswitch_reverts_v2_zero_turn_end_live(
+    monkeypatch: pytest.MonkeyPatch, killed: bool, turns: int, ended: bool, stopped: bool,
+) -> None:
+    facade, _registry, end, stop = _v2_facade(monkeypatch, turns=turns)
+    if killed:
+        ks.trip(SESSION_HOST_REAPING_KILLSWITCH_GUID, reason="test")
+
+    assert await facade.sweep_idle_sessions() == int(ended or stopped)
+    assert end.await_count == int(ended)
+    assert stop.await_count == int(stopped)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_keeps_legacy_host_running_an_adopted_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A reattached legacy Host may still run a turn this bridge did not start.
+    mgr = _mgr(tmp_path)
+    s = _session(mgr, turns=1)
+    _host(mgr)
+    client = SimpleNamespace(adopted_hosted_turn=True)
+    s.client = cast(Any, client)
+    agent = BridgeAgent(mgr, default_agent="test-agent")
+    stop = AsyncMock()
+    monkeypatch.setattr(mgr, "stop_session", stop)
+
+    agent._owned_sessions.add("s1")
+    await agent.cleanup()
+    client.adopted_hosted_turn = False
+    agent._owned_sessions.add("s1")
+    await agent.cleanup()
+
+    assert [c.kwargs for c in stop.await_args_list] == [
+        {"reap_host": False}, {"reap_host": True},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_v2_facade_forwards_extra_busy_check_to_legacy_end(tmp_path: Path) -> None:
+    mgr = _mgr(tmp_path)
+    s = _session(mgr)
+    registry = MagicMock()
+    registry.get.return_value = None
+    registry.get_by_acp_session_id.return_value = None
+    facade = CoreV2SessionFacade(
+        legacy_manager=mgr, engine=MagicMock(), registry=registry, transport_factory=MagicMock(),
+    )
+
+    with pytest.raises(SessionBusyError):
+        await facade.end_session_if_idle("s1", extra_busy_check=lambda: True)
+    assert mgr.get_session("s1") is s  # the refused end left the session intact
+
+    await facade.end_session_if_idle("s1", extra_busy_check=lambda: False)
+    assert mgr.get_session("s1") is None

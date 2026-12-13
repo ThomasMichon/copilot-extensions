@@ -935,7 +935,9 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
     ) -> Any:
         record = self._resolve_v2_record(session_id)
         if record is None:
-            return await self._legacy.end_session_if_idle(session_id, force=force)
+            return await self._legacy.end_session_if_idle(
+                session_id, force=force, extra_busy_check=extra_busy_check,
+            )
         sid = record.session_id
         if force:
             return await self.end_session(sid, force=True, dedup_key=dedup_key)

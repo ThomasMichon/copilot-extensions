@@ -5,6 +5,8 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING, Any, cast
 
+from agent_killswitch import tripped
+
 from .pending_stop import is_pending, retry_pending_stops
 from .session_host.host_index import is_retiring, launch_identity
 from .session_host_launch_fence import LaunchFencePendingError
@@ -13,6 +15,15 @@ from .session_status import SessionStatus
 
 if TYPE_CHECKING:
     from .session_manager import Session, SessionManager
+
+# Trips the Session Host reaping added for leaked Hosts (ACP disconnect reap,
+# dormant STOPPED Host reap, 0-turn orphan end); read live on every decision.
+SESSION_HOST_REAPING_KILLSWITCH_GUID = "61e30431-d330-42a0-8daa-5d3b6833718e"
+
+
+def session_host_reaping_tripped() -> bool:
+    """Whether the Session Host reaping KillSwitch restores the prior behavior."""
+    return tripped(SESSION_HOST_REAPING_KILLSWITCH_GUID)
 
 
 class _SessionMonitoringMixin:
@@ -389,7 +400,8 @@ class _SessionMonitoringMixin:
             # Nothing can drive, watch or reattach this session; resume starts a
             # fresh child with load_session, or none is owed (unprotected 0-turn).
             return (
-                self._sessions.get(s.session_id) is s
+                not session_host_reaping_tripped()
+                and self._sessions.get(s.session_id) is s
                 and s.status == SessionStatus.STOPPED
                 and not s.background_recovery_enabled
                 and s.client is None
@@ -407,6 +419,8 @@ class _SessionMonitoringMixin:
         def zero_turn_orphan(s: Session) -> bool:
             # An idle, unwatched, unprotected local 0-turn session: nothing a fresh
             # child could load_session, so it is ended rather than stopped.
+            if session_host_reaping_tripped():
+                return False
             sid = s.session_id
             rec = cast(Any, self._host_index).get(sid) if self._host_index is not None else None
             local = (

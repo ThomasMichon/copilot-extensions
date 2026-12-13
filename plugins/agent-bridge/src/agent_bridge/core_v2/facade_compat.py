@@ -275,6 +275,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
     async def sweep_idle_sessions(self, now: float | None = None) -> int:
         """Idle-reap unwatched, resumable local ``core_v2`` sessions alongside legacy sessions."""
         from agent_bridge.session_manager import SessionBusyError
+        from agent_bridge.session_monitoring import session_host_reaping_tripped
 
         facade = cast("CoreV2SessionFacade", self)
         legacy_sweep = getattr(facade._legacy, "sweep_idle_sessions", None)
@@ -286,6 +287,8 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
 
         def _can_reap_v2(sid: str, *, zero_turn: bool, rec: Any = None) -> bool:
             """Whether ``sid`` is still an idle, unwatched local session past the TTL."""
+            if zero_turn and session_host_reaping_tripped():
+                return False  # the KillSwitch restores the prior 0-turn skip
             rec = rec if rec is not None else facade._registry.get(sid)
             if rec is None or facade._closed or facade._is_draining():
                 return False
