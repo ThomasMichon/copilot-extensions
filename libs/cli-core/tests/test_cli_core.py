@@ -211,7 +211,6 @@ def test_sqlite_wal_job_ledger_captures_emergent_artifacts_end_to_end(
 def test_job_launch_failures_bookkeeping_and_descendant_timeout_containment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    import os
     import time
 
     # 1. Standalone `killswitches.yaml` disables TTY refusal without `agent_killswitch`.
@@ -274,29 +273,13 @@ def test_job_launch_failures_bookkeeping_and_descendant_timeout_containment(
     timed_job, _ = ledger.run_command([sys.executable, "-c", spawner_code], timeout=0.8)
     assert timed_job.status == "timed_out" and timed_job.returncode == 124
     if grandchild_pid_file.is_file():
+        from agent_cli_core.jobs import pid_is_alive
+
         gc_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
         # Poll briefly for OS process-table reap after Job/PGID kill.
         alive = True
         for _ in range(20):
-            try:
-                if sys.platform == "win32":
-                    import ctypes
-
-                    windll = getattr(ctypes, "windll", None)
-                    assert windll is not None
-                    h = windll.kernel32.OpenProcess(0x1000, False, gc_pid)
-                    if not h:
-                        alive = False
-                        break
-                    code = ctypes.c_ulong()
-                    windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
-                    windll.kernel32.CloseHandle(h)
-                    if code.value != 259:  # STILL_ACTIVE
-                        alive = False
-                        break
-                else:
-                    os.kill(gc_pid, 0)
-            except OSError:
+            if not pid_is_alive(gc_pid):
                 alive = False
                 break
             time.sleep(0.05)
@@ -539,6 +522,16 @@ def test_idempotency_key_replay_concurrency_and_conflict(
     delayed_rec, _ = ledger.run_command(fast_ok, idempotency_key="delayed-launch-key")
     t_delay.join(timeout=3.0)
     assert delayed_rec.status == "succeeded" and delayed_rec.returncode == 0
+
+    # 7. Zombie owner / child processes (e.g. `Z` state in `ps` or unreaped child) are treated
+    #    as dead by `pid_is_alive` and replay recovery rather than hanging!
+    if sys.platform != "win32":
+        from agent_cli_core.jobs import pid_is_alive
+
+        unreaped = subprocess.Popen([sys.executable, "-c", "raise SystemExit(0)"])
+        time.sleep(0.15)
+        assert pid_is_alive(unreaped.pid) is False
+        unreaped.wait(timeout=2.0)
 
 
 def test_windows_suspended_job_assignment_failure_prevents_execution(

@@ -137,7 +137,8 @@ class _WindowsJobScope:
         windll.kernel32.CloseHandle(h)
 
 
-def _pid_is_alive(pid: int) -> bool:
+def pid_is_alive(pid: int) -> bool:
+    """Return True if ``pid`` is a live, non-zombie OS process."""
     if pid <= 0:
         return False
     if sys.platform == "win32":
@@ -154,13 +155,51 @@ def _pid_is_alive(pid: int) -> bool:
             return int(code.value) == _STILL_ACTIVE
         finally:
             windll.kernel32.CloseHandle(ctypes.c_void_p(h))
+
+    waitpid = getattr(os, "waitpid", None)
+    wnohang = int(getattr(os, "WNOHANG", 1))
+    if callable(waitpid):
+        with contextlib.suppress(ChildProcessError, OSError):
+            wpid, _ = waitpid(pid, wnohang)
+            if wpid == pid:
+                return False
     try:
         os.kill(pid, 0)
-        return True
     except PermissionError:
-        return True
+        pass
     except OSError:
         return False
+
+    proc_stat = Path(f"/proc/{pid}/stat")
+    if proc_stat.is_file():
+        try:
+            stat_txt = proc_stat.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        rpar = stat_txt.rfind(")")
+        if rpar != -1:
+            fields = stat_txt[rpar + 1 :].strip().split()
+            if fields and fields[0].upper().startswith(("Z", "X")):
+                return False
+        return True
+
+    try:
+        ps_proc = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    stat_out = (ps_proc.stdout or "").strip().upper()
+    if ps_proc.returncode != 0 or not stat_out or stat_out.startswith("Z"):
+        return False
+    return True
+
+
+_pid_is_alive = pid_is_alive
 
 
 def _terminate_process_scope(
