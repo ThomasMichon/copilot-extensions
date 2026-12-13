@@ -57,6 +57,8 @@ class PRSnapshot:
     """Effective authority captured by the provider read; absent means unknown."""
     reviews_complete: bool | None = None
     """Review-page coverage, not an atomic candidate snapshot or approval policy."""
+    commit_shas: tuple[str, ...] = ()
+    """Optional verified commit ancestry ending at head_sha (oldest to newest)."""
 
     @property
     def max_review_id(self) -> int:
