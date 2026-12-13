@@ -20,3 +20,4 @@ def test_host_exports_each_required_procutil_member_once(
         members = archive.namelist()
         assert len(members) == len(set(members))
         assert members.count("agent_procutil/_windows_owned_output.py") == 1
+        assert members.count("agent_remote_driver/windows_env.py") == 1

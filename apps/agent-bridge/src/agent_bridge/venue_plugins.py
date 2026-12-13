@@ -24,7 +24,9 @@ async def local_plugin_request(
     """Build a readonly producer plan for the actual allocated checkout."""
     from plugin_resolve.conventions import SETTINGS_RELS
     from plugin_resolve.registration import _settings_document
-    from .related_plugins import control_plane_anchors, is_harness_plugin, related_plugins_for_repo
+    from .related_plugins import (
+        control_plane_anchors, is_harness_plugin, related_planning_roots, related_plugins_for_repo,
+    )
 
     if not isinstance(workspace, str) or not workspace.strip():
         raise ValueError("Local plugin preparation requires the allocated execution checkout")
@@ -43,20 +45,19 @@ async def local_plugin_request(
         controller = await resolve_controller_cwd(
             target, caller_session_id=provenance.get("controller_session_id"),
         )
-    roots = list(dict.fromkeys([
-        *([Path(controller)] if controller else []), *control_plane_anchors(),
-    ]))
     def plan_request() -> dict[str, Any]:
-        for root in roots:
+        anchors = [Path(controller), *control_plane_anchors()] if controller else None
+        plan_roots = related_planning_roots(anchors)
+        for root in plan_roots:
             for relative in SETTINGS_RELS:
                 _settings_document(root.joinpath(*relative))
         specs = [
             ref.selection()
-            for ref in related_plugins_for_repo(target.project, anchors=roots)
+            for ref in related_plugins_for_repo(target.project, anchors=anchors)
             if not is_harness_plugin(ref.source)
         ]
         plan = build_plan(
-            specs, roots, allow_external=True, local_mode="reference",
+            specs, plan_roots, allow_external=True, local_mode="reference",
             target_checkout=checkout, environment=environment,
         )
         return {"repo": str(checkout), **plan, "local_mode": "reference"}
@@ -298,7 +299,9 @@ async def venue_plugin_plan(
     codespace: bool = False,
 ) -> dict[str, Any]:
     """Select current-controller plugins independently of the receiver transport."""
-    from .related_plugins import control_plane_anchors, is_harness_plugin, related_plugins_for_repo
+    from .related_plugins import (
+        control_plane_anchors, is_harness_plugin, related_planning_roots, related_plugins_for_repo,
+    )
     from .session_host.container_transport import _run_provider
     from .transport import _reresolve_stale_interpreter
 
@@ -312,15 +315,14 @@ async def venue_plugin_plan(
         controller_cwd = await resolve_controller_cwd(
             caller, **({"caller_session_id": session_id} if session_id is not None else {}),
         )
-    roots = list(dict.fromkeys(
-        [*([Path(controller_cwd)] if controller_cwd is not None else []), *control_plane_anchors()]
-    ))
+    anchors = [Path(controller_cwd), *control_plane_anchors()] if controller_cwd is not None else None
+    plan_roots = related_planning_roots(anchors)
     specs = [selection_spec(value) for value in target.get("related_plugins", [])]
     selected_related = {
         spec["source"]: spec for spec in specs if not is_harness_plugin(spec["source"])
     }
     if target.get("repo"):
-        for ref in related_plugins_for_repo(target["repo"], anchors=roots):
+        for ref in related_plugins_for_repo(target["repo"], anchors=anchors):
             spec = ref.selection()
             if not is_harness_plugin(spec["source"]):
                 selected_related.setdefault(spec["source"], spec)
@@ -352,9 +354,9 @@ async def venue_plugin_plan(
         plan = json.loads(out)
     if selected_related:
         binding: dict[str, Any] = {}
-        if target.get("repo") and requires_repository_binding(list(selected_related.values()), roots):
+        if target.get("repo") and requires_repository_binding(list(selected_related.values()), plan_roots):
             binding = await _registered_target_binding(target["repo"])
-        related = build_plan(list(selected_related.values()), roots, **binding)
+        related = build_plan(list(selected_related.values()), plan_roots, **binding)
         if (
             plan.get("target_repository") and related.get("target_repository")
             and plan["target_repository"] != related["target_repository"]

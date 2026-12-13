@@ -16,6 +16,7 @@ _LEGACY_MAIN = "agent_remote_driver.session_host.legacy_launcher:main"
 _DRIVER_MODULES = (
     "__init__.py",
     "winjob.py",
+    "windows_env.py",
     "native_arguments.py",
     "mux_creation.py",
     "mux_observation_types.py",
