@@ -3375,7 +3375,7 @@ declaration with what the legacy installer actually creates; the uninstall tests
 use fixed fixtures, and [footprint conformance](../tools/footprint_conformance.md)
 covers the Manager-owned application footprint, not this layout. An isolated
 install, inventory and uninstall check for it is tracked in the
-[Conflict-Free Submissions effort](../efforts/active/conflict-free-submissions/README.md). The complete append-only
+[Conflict-Free Submissions effort](../efforts/2026/12/13%20conflict-free-submissions/README.md). The complete append-only
 manifest has a separate bounded 1 MiB reader; selectors, deployment evidence and
 completion markers retain their 64 KiB budget. Construction and the source guard
 use the same manifest reader, so valid history is not mistaken for one small

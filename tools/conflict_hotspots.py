@@ -9,7 +9,7 @@ against the commits that landed on ``dev`` while it was open::
 The three-way merge applies the PR's squash diff to ``dev`` as it was when the
 PR was opened, so a conflict means the PR and the commits that landed during
 its review edited the same lines. The method and the baseline measurement are
-in ``efforts/active/conflict-free-submissions/README.md``.
+in ``efforts/2026/12/13 conflict-free-submissions/README.md``.
 
 Two agents editing the same real source is a legitimate conflict. A
 *non-source* file (data, documentation, workflow, manifest: anything without a
