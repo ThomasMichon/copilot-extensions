@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
-import json
 import re
 import sqlite3
 from typing import TYPE_CHECKING, Literal
@@ -17,6 +15,7 @@ from .creation_launch_custody import _CreationLaunchCustodyMixin, launch_observa
 from .runtime_custody import (
     RuntimeAdmission, RuntimeCustodyError, RuntimeInstallation, encode, nonblank,
 )
+from .spawn_target import creation_digest_matches, creation_facts_digest
 
 if TYPE_CHECKING:
     from .db import Database
@@ -67,7 +66,7 @@ class CreationRequest:
     @property
     def facts_digest(self) -> str:
         # Match the existing creation owners' digest, including JSON spacing.
-        return hashlib.sha256(json.dumps(decode(self.facts_json), sort_keys=True).encode()).hexdigest()
+        return creation_facts_digest(decode(self.facts_json))
 
 
 def original_creation(row: sqlite3.Row | dict, kind: CreationKind) -> CreationRequest | None:
@@ -80,7 +79,7 @@ def original_creation(row: sqlite3.Row | dict, kind: CreationKind) -> CreationRe
     RuntimeAdmission.parse(association)
     original = CreationRequest(kind, row["key_digest"], facts)
     nonblank(row["session_id"])
-    if original.facts_digest != row["facts_digest"]:
+    if not creation_digest_matches(decode(facts), row["facts_digest"]):
         raise RuntimeCustodyError("Creation facts disagree with their original digest")
     return original
 
@@ -122,7 +121,8 @@ class CreationJournal(_CreationLaunchCustodyMixin):
     ) -> dict:
         if row is None:
             raise RuntimeCustodyError("Creation requires its retained original attempt")
-        if original_creation(row, request.kind) != request:
+        original = original_creation(row, request.kind)
+        if original is None or original.facts_digest != request.facts_digest:
             raise RuntimeCustodyError("Creation requires its original admission and facts")
         if admission is not None and row["runtime_custody_json"] != admission.document():
             raise RuntimeCustodyError("Creation cannot replace its original admission")

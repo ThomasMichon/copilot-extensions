@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Collection
 from dataclasses import asdict, dataclass, field
@@ -43,6 +44,34 @@ def without_bridge_preapproval(args: list[str]) -> list[str]:
             del result[index]
             break
     return result
+
+
+def creation_target_facts(target: dict[str, Any]) -> dict[str, Any]:
+    """Serialized target facts that identify one keyed creation.
+
+    Automatic plugin arguments are re-derived for every request and may drift
+    between replays of one creation key, so only the caller's base arguments
+    take part in the identity.
+    """
+    data = json.loads(json.dumps(target))
+    preparation = ((data.get("venue") or {}).get(REQUEST_OVERRIDES_KEY) or {}).get("plugin_preparation")
+    plugin_args = (preparation or {}).get("static_plugin_args")
+    if plugin_args is not None:
+        data["copilot_args"] = list(plugin_args["base"])
+        preparation["static_plugin_args"] = {"base": plugin_args["base"]}
+    return data
+
+
+def creation_facts_digest(facts: dict[str, Any]) -> str:
+    """Digest retained creation facts without changing the retained document."""
+    normalized = {**facts, "target": creation_target_facts(facts["target"])}
+    return hashlib.sha256(json.dumps(normalized, sort_keys=True).encode()).hexdigest()
+
+
+def creation_digest_matches(facts: dict[str, Any], stored: object) -> bool:
+    """Accept the current digest or one retained before automatic plugin arguments were excluded."""
+    legacy = hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()
+    return stored in {creation_facts_digest(facts), legacy}
 
 
 class StaticPluginArgs(TypedDict):

@@ -14,6 +14,7 @@ from typing import Any, cast
 
 from .acquisition_contract import AcquisitionRefused, WorktreeWriterRequirement
 from . import acquisition_worktree_writer as writers
+from .spawn_target import creation_digest_matches, creation_facts_digest
 
 CAPABILITY = "retained_workspace_creation_writer"
 RESUME_CAPABILITY = "retained_workspace_creation_writer_resume"
@@ -62,12 +63,11 @@ def _binding(row: dict[str, Any]) -> tuple[CreationWriterScope, writers.Retained
         ):
             raise ValueError("invalid binding")
         facts = data["facts"]
-        digest = hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()
         requirement = WorktreeWriterRequirement.model_validate(data["worktree_writer"])
         saved = json.loads(row["worktree_json"])
         target = facts["target"]
         if (
-            digest != row["facts_digest"] or target["type"] != "local"
+            not creation_digest_matches(facts, row["facts_digest"]) or target["type"] != "local"
             or target["worktree_id"] != saved["id"] or target["project"] != saved["repo"]
             or saved["creation_nonce"] != requirement.creation_nonce
             or facts["options"]["worktree_writer"] != requirement.model_dump()
@@ -166,7 +166,7 @@ def creation_writer(method: Callable[..., Awaitable[Any]]) -> Callable[..., Awai
                         "INSERT INTO workspace_embodiments "
                         "(key_digest,facts_digest,state,session_id,worktree_json,creation_writer_json) "
                         "VALUES (?,?,'allocated',?,?,?)",
-                        (digest, hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest(),
+                        (digest, creation_facts_digest(facts),
                          str(uuid.uuid4())[:12], json.dumps(saved), document),
                     )
                 original = _read(manager.db, digest)
@@ -175,7 +175,8 @@ def creation_writer(method: Callable[..., Awaitable[Any]]) -> Callable[..., Awai
             scope, _writer = _binding(original)
             if (
                 scope.worktree_writer != requirement
-                or json.loads(original["creation_writer_json"])["facts"] != facts
+                or creation_facts_digest(json.loads(original["creation_writer_json"])["facts"])
+                != creation_facts_digest(facts)
             ):
                 raise _refuse("creation key is bound to another writer or embodiment")
             async with retained(manager.db, original):

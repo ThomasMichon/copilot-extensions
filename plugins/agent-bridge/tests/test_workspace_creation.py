@@ -64,6 +64,54 @@ async def test_original_creation_custody_refuses_ordinary_allocation(
     assert CreationJournal(rig.db).read(request) == row
 
 
+def _plugin_target(base: list[str], automatic: list[str]) -> SpawnTarget:
+    return SpawnTarget(
+        type="local", project="example", copilot_args=[*base, *automatic],
+        static_plugin_args={"base": list(base), "automatic": list(automatic)},
+    )
+
+
+def test_creation_identity_ignores_automatic_plugin_drift_but_not_caller_args() -> None:
+    from agent_bridge.creation_allocation import creation_request
+    from agent_bridge.spawn_target import creation_facts_digest, creation_target_facts
+
+    original = _plugin_target(["--model", "m"], ["--plugin-dir", "a"])
+    drifted = _plugin_target(["--model", "m"], ["--plugin-dir", "b"])
+    changed = _plugin_target(["--model", "n"], ["--plugin-dir", "a"])
+    requests = [creation_request(target, "key", "go", {}) for target in (original, drifted, changed)]
+    assert requests[0].facts_digest == requests[1].facts_digest != requests[2].facts_digest
+    # Retained launch facts still carry the automatic arguments the launch needs.
+    assert json.loads(requests[1].facts_json)["target"]["copilot_args"] == ["--model", "m", "--plugin-dir", "b"]
+    legacy = [creation_facts_digest(workspace_creation.creation_facts(target, "go", {}))
+              for target in (original, drifted, changed)]
+    assert legacy[0] == legacy[1] != legacy[2]
+    assert workspace_creation.creation_facts(original, "other", {}) != workspace_creation.creation_facts(original, "go", {})
+    keyed = [creation_target_facts(json.loads(target.to_json())) for target in (original, drifted, changed)]
+    assert keyed[0] == keyed[1] != keyed[2]
+
+
+def test_keyed_create_resolution_accepts_pre_normalization_binding(tmp_path: Path) -> None:
+    from agent_bridge.core_v2.operations import OperationConflictError
+    from agent_bridge.core_v2.session_view import (
+        SessionRegistryStore, canonical_payload_hash, resolve_keyed_create_id, serialize_spawn_target,
+    )
+    from agent_bridge.spawn_target import creation_target_facts
+
+    def payload(target: SpawnTarget) -> tuple[dict[str, Any], dict[str, Any]]:
+        serialized = serialize_spawn_target(target)
+        return {"target": creation_target_facts(serialized), "agent_name": "worker"}, serialized
+
+    store = SessionRegistryStore(tmp_path / "sessions.db")
+    current, serialized = payload(_plugin_target(["--flag-a"], ["--plugin-dir", "/p1"]))
+    # Earlier releases bound create keys with the full serialized target.
+    store.resolve_create_key("legacy-key", canonical_payload_hash({**current, "target": serialized}), "v2-legacy")
+    assert resolve_keyed_create_id(store, "legacy-key", current, serialized, "v2-new") == "v2-legacy"
+    changed, changed_serialized = payload(_plugin_target(["--flag-b"], ["--plugin-dir", "/p1"]))
+    with pytest.raises(OperationConflictError):
+        resolve_keyed_create_id(store, "legacy-key", changed, changed_serialized, "v2-new")
+    assert resolve_keyed_create_id(store, "new-key", current, serialized, "v2-new") == "v2-new"
+
+
 @pytest.fixture
 def creation_rig(rig: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
     from agent_bridge import local_launch_preparation
@@ -429,6 +477,107 @@ async def test_exact_lost_response_replay_keeps_workspace_session_and_turn(creat
     with pytest.raises(AcquisitionRefused, match="different embodiment facts"):
         await workspace_creation.start(rig.manager, rig.target, key="logical-work", prompt="Changed", agent_name="worker")
     await asyncio.sleep(0)
+
+
+def _drifting_target(rig: Any, base: list[str], automatic: list[str]) -> SpawnTarget:
+    return replace(
+        rig.target, copilot_args=[*base, *automatic],
+        static_plugin_args={"base": list(base), "automatic": list(automatic)},
+    )
+
+
+@pytest.mark.asyncio
+async def test_automatic_plugin_drift_replays_but_caller_args_conflict(creation_rig: Any) -> None:
+    rig = creation_rig
+    first, result = await workspace_creation.start(
+        rig.manager, _drifting_target(rig, ["--flag-a"], ["--plugin-dir", "/p1"]),
+        key="logical-work", prompt="Do the work", agent_name="worker",
+    )
+    second, replay = await workspace_creation.start(
+        rig.manager, _drifting_target(rig, ["--flag-a"], ["--plugin-dir", "/p1", "--plugin-dir", "/p2"]),
+        key="logical-work", prompt="Do the work", agent_name="worker",
+    )
+    assert first is second and replay["replayed"]
+    assert replay["native_session_id"] == result["native_session_id"] == rig.head["id"]
+    assert rig.row["id"] == "worktree-a" and len(rig.manager.list_sessions()) == 1
+    assert sum(args[0] == "create" for args, _ in rig.calls) == 1
+    with pytest.raises(AcquisitionRefused) as refused:
+        await workspace_creation.start(
+            rig.manager, _drifting_target(rig, ["--flag-b"], ["--plugin-dir", "/p1"]),
+            key="logical-work", prompt="Do the work", agent_name="worker",
+        )
+    assert refused.value.code == "creation_conflict"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_bound", [False, True])
+async def test_keyed_v2_replay_ignores_automatic_plugin_drift(tmp_path: Path, legacy_bound: bool) -> None:
+    from types import SimpleNamespace
+    from agent_bridge.core_v2.facade_compat import _FacadeCompatMixin
+    from agent_bridge.core_v2.session_view import SessionRegistryStore, canonical_payload_hash, serialize_spawn_target
+
+    store = SessionRegistryStore(tmp_path / "sessions.db")
+    store.upsert(session_id="sess-a", venue_id="local", secret_hex="00", cwd=str(tmp_path), launch_id="launch-a")
+    # The first resolve binds the key's payload hash, as the original creation does.
+    registry = SimpleNamespace(
+        lookup_create_key=lambda _key: "sess-a", resolve_create_key=store.resolve_create_key, get=store.get,
+    )
+    facade = SimpleNamespace(_registry=registry, get_session=lambda sid: SimpleNamespace(acp_session_id=None))
+
+    def target(base: list[str], automatic: list[str]) -> SpawnTarget:
+        return SpawnTarget(
+            type="local", project="test-project", cwd=str(tmp_path), copilot_args=[*base, *automatic],
+            static_plugin_args={"base": list(base), "automatic": list(automatic)},
+        )
+
+    async def start(base: list[str], automatic: list[str]) -> dict[str, Any]:
+        _session, info = await _FacadeCompatMixin.start_keyed_v2_session(
+            facade, target(base, automatic), creation_key="logical-work",
+        )
+        return info
+
+    if legacy_bound:
+        # A key bound before automatic plugin arguments were excluded hashed the full target.
+        store.resolve_create_key("logical-work", canonical_payload_hash({
+            "target": serialize_spawn_target(target(["--flag-a"], ["--plugin-dir", "/p1"])),
+            "agent_name": None, "caller_id": "logical-work", "caller_session_id": None,
+            "caller_owner_ref": None, "model": None, "effort": None, "mcp_servers": None,
+            "copilot_args": None, "env_overrides": None,
+            "creation_prompt_present": False, "creation_prompt": "",
+        }), "sess-a")
+    assert (await start(["--flag-a"], ["--plugin-dir", "/p1"]))["session_id"] == "sess-a"
+    if not legacy_bound:
+        replay = await start(["--flag-a"], ["--plugin-dir", "/p1", "--plugin-dir", "/p2"])
+        assert replay["replayed"] and replay["session_id"] == "sess-a"
+    with pytest.raises(AcquisitionRefused) as refused:
+        await start(["--flag-b"], ["--plugin-dir", "/p1"])
+    assert refused.value.code == "creation_conflict"
+
+
+@pytest.mark.asyncio
+async def test_workspace_key_bound_before_plugin_normalization_still_replays(
+    creation_rig: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = creation_rig
+    target = _drifting_target(rig, ["--flag-a"], ["--plugin-dir", "/p1"])
+    with monkeypatch.context() as patch:
+        # Retain the full-document digest that earlier releases stored.
+        patch.setattr(workspace_creation, "creation_facts_digest",
+                      lambda facts: hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest())
+        first, _result = await workspace_creation.start(
+            rig.manager, target, key="logical-work", prompt="Do the work", agent_name="worker",
+        )
+    second, replay = await workspace_creation.start(
+        rig.manager, target, key="logical-work", prompt="Do the work", agent_name="worker",
+    )
+    assert second is first and replay["replayed"]
+    with pytest.raises(AcquisitionRefused) as refused:
+        await workspace_creation.start(
+            rig.manager, _drifting_target(rig, ["--flag-b"], ["--plugin-dir", "/p1"]),
+            key="logical-work", prompt="Do the work", agent_name="worker",
+        )
+    assert refused.value.code == "creation_conflict"
+
 
 @pytest.mark.asyncio
 async def test_drain_after_owner_revalidation_restores_allocated_creation_for_same_key(

@@ -35,6 +35,41 @@ def native_creation(tmp_db):
     return tmp_db, installation, producer, admission, journal, request, handoff
 
 
+def test_pre_normalization_allocation_row_hands_off_its_retained_digest(tmp_db, monkeypatch):
+    import hashlib
+    import json
+    from agent_bridge import creation_custody
+    from agent_bridge.creation_custody import CreationRequest
+    from agent_bridge.spawn_target import REQUEST_OVERRIDES_KEY
+
+    installation, _producer, admission = enrolled(tmp_db)
+    plugin_args = {"base": ["--flag-a"], "automatic": ["--plugin-dir", "/p1"]}
+    target = {
+        "type": "local", "project": "fixture", "copilot_args": ["--flag-a", "--plugin-dir", "/p1"],
+        "venue": {REQUEST_OVERRIDES_KEY: {"plugin_preparation": {
+            "static_plugin_args": plugin_args, "local_plugin_preparation": False,
+        }}},
+    }
+    request = CreationRequest.capture("workspace", "a" * 64, {
+        "target": target, "options": {"model": "fixture-model"}, "prompt": "Original work",
+    })
+    journal = CreationJournal(tmp_db)
+    with monkeypatch.context() as patch:
+        # Earlier releases stored the digest of the full facts document.
+        patch.setattr(creation_custody, "creation_facts_digest",
+                      lambda facts: hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest())
+        legacy = journal.claim(request, installation, admission)["facts_digest"]
+    assert legacy != request.facts_digest
+    journal.begin_allocation(request, installation, admission)
+    journal.report_allocation(request, {
+        "id": "workspace-a", "repo": "fixture", "path": "/synthetic/workspace",
+        "creation_nonce": "allocation-a",
+    })
+    handoff = journal.prepare_launch(request, installation, admission, consumer_incarnation="consumer-a")
+    assert handoff["facts_digest"] == legacy
+    assert journal.read_launch(request)["handoff"] == handoff
+
+
 def test_creation_launch_keeps_all_original_inputs_and_one_unknown(native_creation):
     db, owner, producer, admission, journal, request, handoff = native_creation
     original = journal.read(request)

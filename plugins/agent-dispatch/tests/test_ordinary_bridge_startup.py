@@ -181,7 +181,8 @@ def test_launch_debug_preserves_real_boundary_contract(startup, monkeypatch, tmp
         assert call[2] == {
             "input": None if call[0] == "create" else calls[-1][2]["input"],
             "capture_output": True, "text": True, "encoding": "utf-8",
-            "check": False, "timeout": 180, **ordinary_bridge.no_window_kwargs(),
+            "check": False, "timeout": 360.0 if call[0] == "create" else 180,
+            **ordinary_bridge.no_window_kwargs(),
         }
     assert queue.get(task["id"]).status == "queued"
     traces = list((root / "logs" / "bridge-cli").glob("*.jsonl")) if mode != "sink-error" else []
@@ -667,6 +668,59 @@ def test_create_failure_retains_reservation_without_prompt(startup, monkeypatch,
                               charter="reviewer", prompt="assigned task")
     assert [call[0] for call in calls] == ["create"]
     assert queue.get_reservation(task["spawn_reservation_key"]).state == "reserving"
+
+
+@pytest.mark.parametrize("code", ["creation_conflict", "creation_terminal"])
+def test_terminal_create_refusal_holds_task_and_stops_reconcile(startup, monkeypatch, code):
+    queue, task, client, _ = startup
+    holds = []
+
+    def set_hold(task_id, **kwargs):
+        holds.append(kwargs)
+        return queue.set_hold(task_id, **kwargs)
+
+    client.set_hold = set_hold
+    detail = json.dumps({"detail": {"code": code, "message": "creation key is bound to different embodiment facts"}})
+    monkeypatch.setattr(ordinary_bridge.subprocess, "run",
+                        lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", f"HTTP 409: {detail}"))
+    with pytest.raises(ordinary_bridge.CreatedAgentUnrecorded):
+        ordinary_bridge.start(task, client=client, agent="local", project="example",
+                              charter="reviewer", prompt="assigned task")
+    assert len(holds) == 1 and holds[0]["actor"] == "ordinary-bridge" and code in holds[0]["reason"]
+    held = asdict(queue.get(task["id"]))
+    assert held["hold_reason"]
+    deferred = []
+    supervisor = SimpleNamespace(
+        supervisor_id="supervisor", reserving_timeout=0,
+        local_body_verdict_fn=lambda _: "gone", local_body_activity_fn=lambda _: "IDLE",
+        client=SimpleNamespace(defer_spawn=lambda key, **kw: deferred.append(key)),
+    )
+    res = asdict(queue.get_reservation(task["spawn_reservation_key"]))
+    assert ordinary_bridge.reconcile_created(supervisor, res, held) == 0
+    assert deferred == []
+    # Without the hold the same reservation would be deferred and retried forever.
+    assert ordinary_bridge.reconcile_created(supervisor, res, {**held, "hold_reason": None}) == 1
+
+
+def test_bare_409_create_replay_stays_retryable_without_hold(startup, monkeypatch):
+    queue, task, client, _ = startup
+    client.set_hold = lambda *a, **kw: pytest.fail("pending keyed replay must stay retryable")
+    stderr = "HTTP 409: bridge did not prove keyed embodiment; retain the original creation key"
+    monkeypatch.setattr(ordinary_bridge.subprocess, "run",
+                        lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", stderr))
+    with pytest.raises(ordinary_bridge.CreatedAgentUnrecorded):
+        ordinary_bridge.start(task, client=client, agent="local", project="example",
+                              charter="reviewer", prompt="assigned task")
+    assert queue.get(task["id"]).hold_reason is None
+
+
+@pytest.mark.parametrize(("create_timeout", "expected"), [(None, 360.0), (90.0, 90.0)])
+def test_bridge_create_uses_create_timeout_and_send_keeps_timeout(startup, create_timeout, expected):
+    _, task, client, calls = startup
+    ordinary_bridge.start(task, client=client, agent="local", project="example", charter="reviewer",
+                          prompt="assigned task", create_timeout=create_timeout)
+    timeouts = {call[0]: call[2]["timeout"] for call in calls if call[0] in {"create", "send"}}
+    assert timeouts == {"create": expected, "send": 180}
 
 
 def test_supervisor_poll_reserves_creates_stores_sends_and_records(startup, monkeypatch):

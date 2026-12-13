@@ -769,7 +769,8 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         """Idempotently create/reuse a ``core_v2`` session for ``/sessions/workspace-creations``."""
         from agent_bridge.acquisition_contract import AcquisitionRefused
         from .operations import OperationConflictError
-        from .session_view import canonical_payload_hash, serialize_spawn_target
+        from agent_bridge.spawn_target import creation_target_facts
+        from .session_view import canonical_payload_hash, resolve_keyed_create_id, serialize_spawn_target
 
         facade = cast("CoreV2SessionFacade", self)
         prompt_present = bool(creation_prompt and creation_prompt.strip())
@@ -784,7 +785,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             else ([dict(item) for item in target.mcp_servers] if target.mcp_servers else None)
         )
         create_payload = {
-            "target": serialize_spawn_target(target),
+            "target": creation_target_facts(serialize_spawn_target(target)),
             "agent_name": agent_name,
             "caller_id": effective_caller,
             "caller_session_id": caller_session_id,
@@ -802,8 +803,8 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         if existing_id is not None:
             # Verify payload matches stored creation key (409 on any mismatch).
             try:
-                facade._registry.resolve_create_key(
-                    creation_key, canonical_payload_hash(create_payload), existing_id
+                resolve_keyed_create_id(
+                    facade._registry, creation_key, create_payload, serialize_spawn_target(target), existing_id,
                 )
             except (ValueError, OperationConflictError) as exc:
                 raise AcquisitionRefused("creation_conflict", str(exc)) from exc

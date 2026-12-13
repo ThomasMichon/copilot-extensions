@@ -18,6 +18,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from agent_bridge.events import EventLog
+from agent_bridge.spawn_target import creation_target_facts
 from agent_bridge.transport import SpawnTarget
 
 from .acp_driver import AcpDriverConfig
@@ -32,7 +33,7 @@ from .session_view import (
     CoreV2SessionView,
     SessionRegistryStore,
     build_session_view,
-    canonical_payload_hash,
+    resolve_keyed_create_id,
     serialize_spawn_target,
 )
 from .transport_builder import supports_core_v2_target
@@ -558,7 +559,7 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
                 sid = session_id
             elif effective_key is not None:
                 create_payload = {
-                    "target": serialized_target,
+                    "target": creation_target_facts(serialized_target),
                     "agent_name": agent_name,
                     "caller_id": caller_id,
                     "caller_session_id": caller_session_id,
@@ -577,9 +578,8 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
                         else {}
                     ),
                 }
-                sid = self._registry.resolve_create_key(
-                    effective_key,
-                    canonical_payload_hash(create_payload),
+                sid = resolve_keyed_create_id(
+                    self._registry, effective_key, create_payload, serialized_target,
                     f"v2-{uuid.uuid4().hex[:12]}",
                 )
             else:

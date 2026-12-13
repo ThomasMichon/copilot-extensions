@@ -159,7 +159,7 @@ class _CreationLaunchCustodyMixin:
                 raise RuntimeCustodyError("Creation native launch requires its original prepared placement")
             handoff = {
                 "version": 1, "id": uuid.uuid4().hex, "key_digest": request.key_digest,
-                "facts_digest": request.facts_digest, "admission": admission.document(),
+                "facts_digest": row["facts_digest"], "admission": admission.document(),
                 "consumer": {
                     "session_id": row["session_id"], "native_session_id": None,
                     "consumer_incarnation": consumer_incarnation,

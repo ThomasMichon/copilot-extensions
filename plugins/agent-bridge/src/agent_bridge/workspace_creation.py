@@ -25,6 +25,7 @@ from .preference_models import PreferenceSource
 from .routes.worktrees import _fresh_start_locks
 from .session_start_models import StartSessionRequest
 from .session_status import SessionStatus
+from .spawn_target import creation_digest_matches, creation_facts_digest
 from .worktree_head import parse_head_payload
 from .db import Database
 from .transport import SpawnTarget
@@ -230,10 +231,16 @@ async def start(
     facts = creation_facts(target, prompt, {
         **options, **({"worktree_writer": worktree_writer.model_dump()} if worktree_writer else {}),
     })
-    facts_digest = hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()
+    facts_digest = creation_facts_digest(facts)
     with executor(db, f"creation:{digest}"):
         operation = legacy_creation(db, "workspace", digest, facts_digest)
-        if operation["facts_digest"] != facts_digest:
+        # A writer row proves its retained facts; accept drift that its own digest allows.
+        stored = operation.get("creation_writer_json")
+        stored_facts = json.loads(stored)["facts"] if stored else None
+        if not creation_digest_matches(facts, operation["facts_digest"]) and not (
+            stored_facts is not None and creation_facts_digest(stored_facts) == facts_digest
+            and creation_digest_matches(stored_facts, operation["facts_digest"])
+        ):
             raise AcquisitionRefused("creation_conflict", "creation key is bound to different embodiment facts")
         saved = json.loads(operation["worktree_json"]) if operation["worktree_json"] else None
         if operation["state"] == "terminal" and saved is None:
