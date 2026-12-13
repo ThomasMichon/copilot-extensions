@@ -905,3 +905,171 @@ def test_wezterm_normalization_sets_tab_title_provenance_preserving_user_vars(tm
     assert by_id[8].machine == "host-b/lin" and by_id[8].machine_from_tab_title is False
     assert by_id[10].worktree_id == "pane-nine-9999" and by_id[10].worktree_from_tab_title is True
     assert by_id[10].machine == "host-b/lin" and by_id[10].machine_from_tab_title is True
+
+
+def test_pending_cleanup_suppresses_stale_title_and_survives_in_memory_register() -> None:
+    fail_clear = [True]
+
+    class _FlakyBackend(_FakeDriverBackend):
+        def set_tab_title(self, pane_id: int, title: str, *, expected_incarnation: str | None = None) -> None:
+            if title == "" and fail_clear[0]:
+                raise terminal_control.TerminalControlError("transient busy", code="command-failed")
+            super().set_tab_title(pane_id, title, expected_incarnation=expected_incarnation)
+
+    backend = _FlakyBackend()
+    backend.panes = [
+        TerminalPane(
+            pane_id=8, tab_id=3, window_id=0, title="pwsh.exe",
+            tab_title="[host/lin] exited-wt-8888", cwd="", is_active=True, workspace="default",
+            worktree_id="exited-wt-8888", machine="host/lin",
+            worktree_from_tab_title=True, machine_from_tab_title=True,
+        ),
+        TerminalPane(
+            pane_id=9, tab_id=4, window_id=0, title="pwsh.exe", tab_title="",
+            cwd="", is_active=False, workspace="default",
+        ),
+    ]
+    # In-memory store (path=None) must retain pane 8's pending cleanup even when pane 9 registers.
+    store = terminal_control.TerminalAttachmentStore(None, pid_alive=lambda _pid: True)
+    rt = terminal_control.TerminalControlRuntime(backend=backend)
+    rt._attachments = store
+    rt.activate()
+
+    assert rt.handle({
+        "contract_version": 1, "op": "attach_register", "attachment_id": "att-p8",
+        "worktree_id": "exited-wt-8888", "tab_title": "[host/lin] exited-wt-8888",
+        "wrapper_pid": 9101, "anchor_driver": "wezterm",
+        "anchor_incarnation": backend.incarnation(), "anchor_pane_id": 8, "anchor_tab_id": 3,
+    })["ok"] is True
+
+    # Release fails transiently -> non-live pending record retained.
+    rel = rt.handle({"contract_version": 1, "op": "attach_release", "attachment_id": "att-p8"})
+    assert rel["ok"] is True and rel["title_cleared"] is False
+
+    # Even with zero live leases, terminal list/focus must NOT match pane 8 via its stale tab title.
+    listed = rt.handle({"contract_version": 1, "op": "list"})
+    assert listed["panes"][0]["worktree_id"] is None
+    focus = rt.handle({"contract_version": 1, "op": "focus", "worktree_id": "exited-wt-8888"})
+    assert focus["ok"] is False and focus["error"]["code"] == "not-found"
+
+    # Registering on pane 9 in-memory must NOT discard pane 8's pending cleanup record.
+    assert rt.handle({
+        "contract_version": 1, "op": "attach_register", "attachment_id": "att-p9",
+        "worktree_id": "other-wt-9999", "tab_title": "[host/lin] other-wt-9999",
+        "wrapper_pid": 9102, "anchor_driver": "wezterm",
+        "anchor_incarnation": backend.incarnation(), "anchor_pane_id": 9, "anchor_tab_id": 4,
+    })["ok"] is True
+    _, pending = store.list_live(delete_dead=False)
+    assert [a.attachment_id for a in pending] == ["att-p8"]
+
+    # Once backend recovers, attach_list retries and clears pane 8's title.
+    fail_clear[0] = False
+    after = rt.handle({"contract_version": 1, "op": "attach_list"})
+    assert after["reaped_count"] == 1
+    assert (8, "", backend.incarnation()) in backend.titles
+
+
+def test_vanished_pane_clears_via_surviving_split_and_untitled_survivor_clears_stale_title(
+    tmp_path: Path,
+) -> None:
+    class _VanishingPaneBackend(_FakeDriverBackend):
+        def set_tab_title(self, pane_id: int, title: str, *, expected_incarnation: str | None = None) -> None:
+            if not any(p.pane_id == pane_id for p in self.panes):
+                raise terminal_control.TerminalControlError(f"pane {pane_id} missing", code="command-failed")
+            super().set_tab_title(pane_id, title, expected_incarnation=expected_incarnation)
+
+    backend = _VanishingPaneBackend()
+    backend.panes = [
+        TerminalPane(pane_id=8, tab_id=3, window_id=0, title="ssh.exe", tab_title="", cwd="", is_active=True, workspace="default"),
+        TerminalPane(pane_id=9, tab_id=3, window_id=0, title="pwsh.exe", tab_title="", cwd="", is_active=False, workspace="default"),
+    ]
+    store = terminal_control.TerminalAttachmentStore(tmp_path / "vanish.sqlite3", pid_alive=lambda _pid: True)
+    rt = terminal_control.TerminalControlRuntime(backend=backend)
+    rt._attachments = store
+    rt.activate()
+
+    # Case 1: pane 8 had a titled lease while pane 9 has an untitled lease on tab 3 -> releasing pane 8 clears title via pane 9.
+    assert rt.handle({
+        "contract_version": 1, "op": "attach_register", "attachment_id": "att-u9",
+        "worktree_id": "untitled-wt-9", "tab_title": "", "wrapper_pid": 9201,
+        "anchor_driver": "wezterm", "anchor_incarnation": backend.incarnation(),
+        "anchor_pane_id": 9, "anchor_tab_id": 3,
+    })["ok"] is True
+    assert rt.handle({
+        "contract_version": 1, "op": "attach_register", "attachment_id": "att-t8",
+        "worktree_id": "titled-wt-8", "tab_title": "[host/lin] titled-wt-8", "wrapper_pid": 9202,
+        "anchor_driver": "wezterm", "anchor_incarnation": backend.incarnation(),
+        "anchor_pane_id": 8, "anchor_tab_id": 3,
+    })["ok"] is True
+    rel8 = rt.handle({"contract_version": 1, "op": "attach_release", "attachment_id": "att-t8"})
+    assert rel8["ok"] is True and rel8["title_cleared"] is True
+    assert backend.titles[-1] == (9, "", backend.incarnation())
+
+    # Case 2: release untitled pane 9, re-register pane 8, then close pane 8 while unleased split pane 9 survives.
+    assert rt.handle({"contract_version": 1, "op": "attach_release", "attachment_id": "att-u9"})["ok"] is True
+    assert rt.handle({
+        "contract_version": 1, "op": "attach_register", "attachment_id": "att-v8",
+        "worktree_id": "vanished-wt-8", "tab_title": "[host/lin] vanished-wt-8", "wrapper_pid": 9203,
+        "anchor_driver": "wezterm", "anchor_incarnation": backend.incarnation(),
+        "anchor_pane_id": 8, "anchor_tab_id": 3,
+    })["ok"] is True
+    backend.panes = [backend.panes[1]]  # pane 8 vanished; pane 9 survives in tab 3.
+    backend.titles.clear()
+    rel_v8 = rt.handle({"contract_version": 1, "op": "attach_release", "attachment_id": "att-v8"})
+    assert rel_v8["ok"] is True and rel_v8["title_cleared"] is True
+    assert backend.titles == [(9, "", backend.incarnation())]
+    _, remaining = store.list_live(delete_dead=False)
+    assert remaining == []
+
+
+def test_concrete_drivers_retire_obsolete_incarnation_cleanup(tmp_path: Path) -> None:
+    import subprocess
+
+    fake_exe = tmp_path / "wezterm"
+    fake_exe.write_text("", encoding="utf-8")
+    sock_new = tmp_path / "gui-sock-new"
+    sock_new.write_text("", encoding="utf-8")
+    wez = terminal_control.WezTermCliBackend(
+        executable=str(fake_exe),
+        runner=lambda *_a, **_kw: subprocess.CompletedProcess(["wezterm"], 0, stdout="[]", stderr=""),
+    )
+    wez._select_socket = lambda **_kw: (sock_new, "wezterm:sock:new:2:2", False)  # type: ignore[method-assign]
+    store = terminal_control.TerminalAttachmentStore(tmp_path / "obsolete.sqlite3", pid_alive=lambda _pid: False)
+    store.register(terminal_control.TerminalAttachment(
+        attachment_id="att-old-mux", origin_env_id="h:lin", worktree_id="old-wt-1",
+        machine="h", env="lin", tab_title="[h/lin] old-wt-1", wrapper_pid=9301,
+        anchor_driver="wezterm", anchor_incarnation="wezterm:sock:old:1:1",
+        anchor_pane_id=8, anchor_tab_id=3,
+    ))
+    terminal_control_attachments.reap_and_clear_attachments(store, wez)
+    _, remaining = store.list_live(delete_dead=False)
+    assert remaining == []
+
+    # Concrete KonsoleBackend: confirmed different D-Bus owner retires obsolete lease;
+    # transient qdbus discovery failure retains it for retry.
+    fake_qdbus = tmp_path / "qdbus"
+    fake_qdbus.write_text("", encoding="utf-8")
+    qdbus_mode = ["transient"]
+
+    def _konsole_runner(argv: Any, **_kw: Any) -> subprocess.CompletedProcess[str]:
+        if qdbus_mode[0] == "transient":
+            return subprocess.CompletedProcess(list(argv), 1, stdout="", stderr="dbus timeout")
+        if len(argv) == 1:
+            return subprocess.CompletedProcess(list(argv), 0, stdout="org.kde.konsole-999\n", stderr="")
+        return subprocess.CompletedProcess(list(argv), 0, stdout=":1.999\n", stderr="")
+
+    konsole = terminal_control.KonsoleBackend(
+        executable=str(fake_exe), qdbus_executable=str(fake_qdbus), runner=_konsole_runner,
+    )
+    kstore = terminal_control.TerminalAttachmentStore(tmp_path / "k-obsolete.sqlite3", pid_alive=lambda _pid: False)
+    kstore.register(terminal_control.TerminalAttachment(
+        attachment_id="att-old-konsole", origin_env_id="b:lin", worktree_id="old-k-1",
+        machine="b", env="lin", tab_title="[b/lin] old-k-1", wrapper_pid=9302,
+        anchor_driver="konsole", anchor_incarnation="konsole:dbus::1.100",
+        anchor_pane_id=5, anchor_tab_id=5,
+    ))
+    terminal_control_attachments.reap_and_clear_attachments(kstore, konsole)
+    assert len(kstore.list_live(delete_dead=False)[1]) == 1  # retained on transient error
+    qdbus_mode[0] = "changed"
+    terminal_control_attachments.reap_and_clear_attachments(kstore, konsole)
+    assert kstore.list_live(delete_dead=False)[1] == []  # retired on confirmed owner change

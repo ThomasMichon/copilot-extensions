@@ -583,27 +583,35 @@ class KonsoleBackend:
         owner = (proc.stdout or "").strip()
         return owner if _DBUS_UNIQUE_NAME_RE.fullmatch(owner) else None
 
-    def _select_service(self, *, deadline: float) -> str | None:
+    def _select_service_with_status(self, *, deadline: float) -> tuple[str | None, bool]:
+        """Return ``(unique_owner, confirmed_absent)``; ``confirmed_absent`` distinguishes exit from error."""
         qdbus = self._qdbus_path()
         if not qdbus:
-            return None
+            return None, False
         env_service = os.environ.get("KONSOLE_DBUS_SERVICE", "").strip()
         if env_service and _KONSOLE_SERVICE_RE.fullmatch(env_service):
-            return self._resolve_unique_owner(qdbus, env_service, deadline=deadline)
+            owner = self._resolve_unique_owner(qdbus, env_service, deadline=deadline)
+            return owner, False
         try:
             proc = self._run_cmd([qdbus], deadline=deadline)
         except TerminalControlError:
-            return None
+            return None, False
         if proc.returncode != 0:
-            return None
+            return None, False
         services = sorted(
             line.strip()
             for line in (proc.stdout or "").splitlines()
             if _KONSOLE_SERVICE_RE.fullmatch(line.strip())
         )
+        if not services:
+            return None, True
         if len(services) != 1:
-            return None
-        return self._resolve_unique_owner(qdbus, services[0], deadline=deadline)
+            return None, False
+        return self._resolve_unique_owner(qdbus, services[0], deadline=deadline), False
+
+    def _select_service(self, *, deadline: float) -> str | None:
+        owner, _ = self._select_service_with_status(deadline=deadline)
+        return owner
 
     def incarnation(self) -> str | None:
         deadline = time.monotonic() + self._timeout_s
@@ -622,15 +630,20 @@ class KonsoleBackend:
         if expected_incarnation is not None:
             prefix = "konsole:dbus:"
             if not expected_incarnation.startswith(prefix):
-                raise TerminalControlError("invalid Konsole incarnation", code="unavailable")
+                raise TerminalControlError("invalid Konsole incarnation", code="unavailable", obsolete=True)
             expected_owner = expected_incarnation[len(prefix):]
             if not _DBUS_UNIQUE_NAME_RE.fullmatch(expected_owner):
-                raise TerminalControlError("Konsole incarnation is not bound to a unique D-Bus owner", code="unavailable")
-            current_owner = self._select_service(deadline=deadline)
+                raise TerminalControlError(
+                    "Konsole incarnation is not bound to a unique D-Bus owner",
+                    code="unavailable",
+                    obsolete=True,
+                )
+            current_owner, confirmed_absent = self._select_service_with_status(deadline=deadline)
             if current_owner != expected_owner:
                 raise TerminalControlError(
                     "Konsole D-Bus service owner changed after target lookup; inspect terminal.list and retry",
                     code="unavailable",
+                    obsolete=(current_owner is not None or confirmed_absent),
                 )
             return qdbus, expected_owner
         owner = self._select_service(deadline=deadline)

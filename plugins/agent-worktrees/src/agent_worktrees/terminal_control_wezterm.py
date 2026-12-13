@@ -54,9 +54,10 @@ def _parse_canonical_worktree_token(token: str) -> str | None:
 class TerminalControlError(Exception):
     """Structured error raised by terminal-control validation or backend execution."""
 
-    def __init__(self, message: str, *, code: str = "invalid-request") -> None:
+    def __init__(self, message: str, *, code: str = "invalid-request", obsolete: bool = False) -> None:
         super().__init__(message)
         self.code = code
+        self.obsolete = obsolete
 
 
 def normalize_pane_cwd(raw_cwd: str) -> str:
@@ -439,6 +440,7 @@ class WezTermCliBackend:
                 raise TerminalControlError(
                     "terminal mux changed or disappeared after target lookup; inspect terminal.list and retry",
                     code="unavailable",
+                    obsolete=True,
                 )
             env_bound = dict(os.environ)
             env_bound["WEZTERM_UNIX_SOCKET"] = str(sock_path.resolve())
