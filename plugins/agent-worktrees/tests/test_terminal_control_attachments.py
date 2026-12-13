@@ -7,6 +7,7 @@ import os
 import sqlite3
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +64,8 @@ class _FakeDriverBackend:
         pass
 
     def set_tab_title(self, pane_id: int, title: str, *, expected_incarnation: str | None = None) -> None:
+        if expected_incarnation is not None and expected_incarnation != self._incarnation:
+            raise terminal_control.TerminalControlError("incarnation mismatch", code="stale-target")
         self.titles.append((pane_id, title, expected_incarnation))
 
 
@@ -538,6 +541,28 @@ def test_split_pane_tab_preserves_and_restores_surviving_attachment_title(tmp_pa
     assert rel8["title_cleared"] is False
     assert backend.titles[-1] == (9, "[host-b/lin] pane-nine-9999", backend.incarnation())
 
+    # Simulate WezTerm reflecting tab 3's restored title onto both split panes:
+    # pane 8 must NOT falsely inherit pane 9's worktree_id, so focus stays unambiguous.
+    backend.panes = [
+        TerminalPane(
+            pane_id=8, tab_id=3, window_id=0, title="pwsh.exe", tab_title="[host-b/lin] pane-nine-9999",
+            cwd="C:/Users/demo", is_active=True, workspace="default",
+            worktree_id="pane-nine-9999", machine="host-b/lin",
+        ),
+        TerminalPane(
+            pane_id=9, tab_id=3, window_id=0, title="ssh.exe", tab_title="[host-b/lin] pane-nine-9999",
+            cwd="", is_active=False, workspace="default",
+            worktree_id="pane-nine-9999", machine="host-b/lin",
+        ),
+    ]
+    listed = rt.handle({"contract_version": 1, "op": "list"})
+    assert listed["ok"] is True
+    by_id = {p["pane_id"]: p for p in listed["panes"]}
+    assert by_id[8]["worktree_id"] is None
+    assert by_id[9]["worktree_id"] == "pane-nine-9999"
+    focused = rt.handle({"contract_version": 1, "op": "focus", "worktree_id": "pane-nine-9999"})
+    assert focused["ok"] is True and focused["pane_id"] == 9
+
     # Once the last live attachment on tab 3 releases, the tab title clears cleanly.
     rel9 = rt.handle({"contract_version": 1, "op": "attach_release", "attachment_id": "att-pane9"})
     assert rel9["ok"] is True
@@ -656,3 +681,104 @@ def test_list_live_avoids_write_tx_without_reaping_and_snapshot_bounds_timeouts(
     assert [op for op, _ in seen_timeouts] == ["set_tab_title", "list_panes"]
     for _, t in seen_timeouts:
         assert t is not None and 0.0 < t <= 0.4
+
+
+def test_deadline_exhaustion_and_title_lock_contention_retain_pending_cleanup(tmp_path: Path) -> None:
+    alive_pids = {7001, 7002}
+    backend = _FakeDriverBackend()
+    backend.panes = [
+        TerminalPane(pane_id=8, tab_id=3, window_id=0, title="ssh.exe", tab_title="", cwd="", is_active=True, workspace="default", worktree_id=None, machine=None),
+        TerminalPane(pane_id=9, tab_id=4, window_id=0, title="ssh.exe", tab_title="", cwd="", is_active=False, workspace="default", worktree_id=None, machine=None),
+    ]
+    store = terminal_control.TerminalAttachmentStore(
+        tmp_path / "pending-cleanup.sqlite3",
+        pid_alive=lambda pid: pid in alive_pids,
+    )
+    rt = terminal_control.TerminalControlRuntime(backend=backend)
+    rt._attachments = store
+    rt.activate()
+
+    for idx, (pid, pane_id, tab_id) in enumerate([(7001, 8, 3), (7002, 9, 4)], start=1):
+        res = rt.handle({
+            "contract_version": 1,
+            "op": "attach_register",
+            "attachment_id": f"att-d{idx}",
+            "worktree_id": f"dead-wt-{idx}",
+            "tab_title": f"[host/lin] dead-wt-{idx}",
+            "wrapper_pid": pid,
+            "anchor_driver": "wezterm",
+            "anchor_incarnation": backend.incarnation(),
+            "anchor_pane_id": pane_id,
+            "anchor_tab_id": tab_id,
+        })
+        assert res["ok"] is True
+
+    # Both wrappers die; hold tab 3's lock so a short-budget reap skips tab 3 without hanging,
+    # clears tab 4, deletes ONLY tab 4's row, and retains tab 3 for retry once unlocked.
+    alive_pids.clear()
+    backend.titles.clear()
+    with store.acquire_title_lock(("tab", "wezterm", str(backend.incarnation()), 3)) as locked:
+        assert locked is True
+        t0 = time.monotonic()
+        live_now = terminal_control_attachments.reap_and_clear_attachments(
+            store, backend, deadline=t0 + 0.12,
+        )
+        elapsed = time.monotonic() - t0
+
+    assert live_now == []
+    assert elapsed < 0.8
+    # Tab 3 row was retained because its lock was busy within budget; retry now clears and removes it.
+    _, still_pending = store.list_live(delete_dead=False)
+    assert any(a.attachment_id == "att-d1" for a in still_pending)
+    terminal_control_attachments.reap_and_clear_attachments(store, backend)
+    _, after_retry = store.list_live(delete_dead=False)
+    assert after_retry == []
+    assert (8, "", backend.incarnation()) in backend.titles
+
+
+def test_konsole_fast_tab_id_and_retry_uses_latest_stored_title(tmp_path: Path) -> None:
+    list_calls = 0
+    inc_calls = 0
+
+    class _KonsoleSpy(_FakeDriverBackend):
+        def list_panes(self, *, timeout_s: float | None = None) -> list[TerminalPane]:
+            nonlocal list_calls
+            list_calls += 1
+            return super().list_panes(timeout_s=timeout_s)
+
+        def incarnation(self) -> str | None:
+            nonlocal inc_calls
+            inc_calls += 1
+            return super().incarnation()
+
+    backend = _KonsoleSpy(name="konsole", incarnation="konsole:dbus::1.42")
+    store = terminal_control.TerminalAttachmentStore(
+        tmp_path / "konsole-fast.sqlite3",
+        pid_alive=lambda _pid: True,
+    )
+    rt = terminal_control.TerminalControlRuntime(backend=backend)
+    rt._attachments = store
+    rt.activate()
+
+    reg = rt.handle({
+        "contract_version": 1,
+        "op": "attach_register",
+        "attachment_id": "att-k1",
+        "worktree_id": "konsole-wt-1",
+        "tab_title": "[borealis/lin] konsole-wt-1",
+        "wrapper_pid": 8001,
+        "anchor_driver": "konsole",
+        "anchor_incarnation": "konsole:dbus::1.42",
+        "anchor_pane_id": 7,
+    })
+    assert reg["ok"] is True
+    assert reg["attachment"]["anchor_tab_id"] == 7
+    assert list_calls == 0
+    assert inc_calls == 0
+
+    # Same-ID retry stores newer title; applying using stale object must write the latest stored title.
+    stale_att = store.list_live()[0][0]
+    store.register(replace(stale_att, tab_title="[borealis/lin] konsole-wt-1 v2"))
+    applied = terminal_control_attachments.apply_attachment_title(store, backend, stale_att)
+    assert applied is True
+    assert backend.titles[-1] == (7, "[borealis/lin] konsole-wt-1 v2", "konsole:dbus::1.42")
