@@ -33,6 +33,7 @@ import os
 import platform
 import tempfile
 import time
+from typing import Any
 from pathlib import Path
 
 # Bumped only on a breaking change to the on-disk shape; readers tolerate an
@@ -109,13 +110,13 @@ def _start_time_darwin(pid: int) -> str | None:
     return birth_time(pid)
 
 
-_WIN_KERNEL32: object | None = None
-_WIN_NT_QUERY: object | None = None
-_WIN_NT_STRUCTS: tuple[type, int] | None = None
+_WIN_KERNEL32: Any = None
+_WIN_NT_QUERY: Any = None
+_WIN_NT_STRUCTS: tuple[Any, int] | None = None
 _WIN_NT_BUF_SIZE = 1 << 20
 
 
-def _win_kernel32():
+def _win_kernel32() -> Any:
     global _WIN_KERNEL32
     if _WIN_KERNEL32 is not None:
         return _WIN_KERNEL32
@@ -167,7 +168,7 @@ def _start_time_windows(pid: int) -> str | None:
         k32.CloseHandle(handle)
 
 
-def windows_process_table() -> dict[int, dict[str, object]] | None:
+def windows_process_table() -> dict[int, dict[str, Any]] | None:
     """Snapshot all Windows processes ``{pid: {ppid, name, start_time}}`` via one ``NtQuerySystemInformation`` call.
 
     Returns ``None`` if the native NT query is unavailable so callers can fall
@@ -209,13 +210,13 @@ def windows_process_table() -> dict[int, dict[str, object]] | None:
             _WIN_NT_QUERY = query
             _WIN_NT_STRUCTS = (_SystemProcessInfo, ctypes.sizeof(_SystemProcessInfo))
 
-        query_fn: object = _WIN_NT_QUERY
+        query_fn: Any = _WIN_NT_QUERY
         info_cls, struct_size = _WIN_NT_STRUCTS
         size = _WIN_NT_BUF_SIZE
         while True:
             buf = ctypes.create_string_buffer(size)
             needed = wintypes.ULONG()
-            status = query_fn(5, buf, size, ctypes.byref(needed))  # type: ignore[operator]
+            status = query_fn(5, buf, size, ctypes.byref(needed))
             if status == 0:
                 if size > _WIN_NT_BUF_SIZE:
                     _WIN_NT_BUF_SIZE = size
@@ -224,7 +225,7 @@ def windows_process_table() -> dict[int, dict[str, object]] | None:
                 return None
             size = max(size * 2, int(needed.value) + 65536)
 
-        table: dict[int, dict[str, object]] = {}
+        table: dict[int, dict[str, Any]] = {}
         offset = 0
         while offset + struct_size <= size:
             entry = info_cls.from_buffer(buf, offset)
@@ -271,7 +272,7 @@ def _start_time_posix(pid: int) -> str | None:
 # ---------------------------------------------------------------------------
 
 def write_lock(
-    path: Path | str, *, pid: int | None = None, extra: dict | None = None,
+    path: Path | str, *, pid: int | None = None, extra: dict[str, Any] | None = None,
 ) -> bool:
     """Atomically write a provable-liveness lock file. Returns success.
 
@@ -283,7 +284,7 @@ def write_lock(
     """
     p = Path(path)
     owner = os.getpid() if pid is None else pid
-    payload: dict = {
+    payload: dict[str, Any] = {
         "schema": LOCK_SCHEMA,
         "pid": owner,
         "start_time": process_start_time(owner),
@@ -310,7 +311,7 @@ def write_lock(
         return False
 
 
-def read_lock(path: Path | str) -> dict | None:
+def read_lock(path: Path | str) -> dict[str, Any] | None:
     """Parse a lock file's JSON payload, or None when absent/torn/unreadable."""
     try:
         text = Path(path).read_text(encoding="utf-8")
@@ -323,7 +324,7 @@ def read_lock(path: Path | str) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def lock_is_live(data: dict | None) -> bool:
+def lock_is_live(data: dict[str, Any] | None) -> bool:
     """Whether a parsed lock payload denotes a **currently live** owner.
 
     Live iff the recorded pid is still alive AND (its start-time is unknown, or
@@ -352,7 +353,7 @@ def lock_live(path: Path | str) -> bool:
     return lock_is_live(read_lock(path))
 
 
-def lock_is_running(data: dict | None) -> bool:
+def lock_is_running(data: dict[str, Any] | None) -> bool:
     """Keep unknown owners live, but reject a retained, already-exited process."""
     if not isinstance(data, dict) or not lock_is_live(data):
         return False
