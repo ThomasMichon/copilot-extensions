@@ -324,9 +324,18 @@ class RepositoryProjection:
                         valid_commits = (
                             validate_commit_shas(raw_commits) if raw_commits is not None else None
                         )
+                        initial_facts: dict[str, Any] | None = None
+                        if valid_commits is not None and pull["activity"] is not None:
+                            cand_id = pull["activity"]["candidate"]["event_id"]
+                            cand_event = next(
+                                (ev for ev in state["events"] if ev["event_id"] == cand_id),
+                                None,
+                            )
+                            if cand_event is not None and isinstance(cand_event.get("facts"), dict):
+                                initial_facts = cand_event["facts"]
                         pull["activity"] = advance(
                             previous, facts, pull["activity"], event_id, observed_at,
-                            commit_shas=valid_commits,
+                            commit_shas=valid_commits, initial_candidate_facts=initial_facts,
                         )
                     pull.update(facts=facts, observed_at=observed_at, error="")
             _trim_bytes(state, now, first_new, 2 if self.store.repository_continuing else 1)
