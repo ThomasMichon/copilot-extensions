@@ -113,6 +113,29 @@ def test_index_host_detected_from_config_yaml_role_or_running_service(tmp_path: 
     }
 
 
+def test_config_role_takes_precedence_over_engine_regardless_of_file_order(
+    tmp_path: Path,
+) -> None:
+    _seed_legacy_index(tmp_path)
+    config = tmp_path / ".agent-index" / "config.yaml"
+
+    write(config, "engine: host\nrole: client\n")
+    assert lifecycle.index_host_installed(tmp_path) is False
+    assert lifecycle.footprint_extras(tmp_path, ("worktree-manager", "agent-index")) == {}
+
+    write(config, "engine: client\nrole: host\n")
+    assert lifecycle.index_host_installed(tmp_path) is True
+    assert lifecycle.footprint_extras(tmp_path, ("worktree-manager", "agent-index")) == {
+        "agent-index": ("server", "store"),
+    }
+
+    # Malformed YAML still prefers role over engine via line fallback.
+    write(config, "bad: [unterminated\nengine: host\nrole: client\n")
+    assert lifecycle.index_host_installed(tmp_path) is False
+    write(config, "bad: [unterminated\nengine: client\nrole: host\n")
+    assert lifecycle.index_host_installed(tmp_path) is True
+
+
 def test_client_only_index_does_not_request_host_extras(tmp_path: Path) -> None:
     slot = _seed_legacy_index(tmp_path)
     write(tmp_path / ".agent-index" / "config.yaml", "role: client\n")
@@ -321,6 +344,94 @@ def test_real_footprints_produce_passes_index_host_extras_when_legacy_host_exist
     assert captured == [{
         "deadline": captured[0]["deadline"],
         "environment": {},
+        "applications": ("worktree-manager", "agent-index"),
+        "extras": {"agent-index": ("server", "store")},
+    }]
+
+
+def test_running_host_only_evidence_flows_from_stage_into_produce_and_local_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Running agent-index without legacy host packages or role file still produces host extras."""
+    from collections.abc import Sequence
+    from contextlib import contextmanager
+    from worktree_manager import (
+        footprint_migration_processes as processes,
+        footprint_migration_state as states,
+        promoted_footprint,
+    )
+
+    home = tmp_path / "home"
+    _seed_legacy_index(home)
+    assert lifecycle.index_host_installed(home) is False
+
+    # 1. Stage passes running_apps from context.holders into Footprints.produce(),
+    #    so a producer honoring running_apps passes staged-extras validation cleanly.
+    seen_running: list[tuple[str, ...]] = []
+
+    class _RunningAwareFootprints(FakeFootprints):
+        def produce(
+            self, target_home: Path, output: Path, deadline: float, *,
+            running_apps: Sequence[str] = (),
+        ) -> Path:
+            seen_running.append(tuple(running_apps))
+            extras = lifecycle.footprint_extras(
+                target_home, ("worktree-manager", "agent-index"), running_apps=running_apps,
+            )
+            _write_staged_declaration(output, "agent-index", list(extras.get("agent-index", ())))
+            return super().produce(target_home, output, deadline, running_apps=running_apps)
+
+    world = World(home)
+    steps = world.steps(_RunningAwareFootprints(home, INDEX_APPS))
+    external_daemon = processes.ProcessInfo(
+        pid=90001, parent=1,
+        exe=str(tmp_path / "external-python" / "python.exe"),
+        cmdline=(
+            f'"{tmp_path / "external-python" / "python.exe"}" -I -B -X utf8 '
+            f"-m agent_index start --host 127.0.0.1 --port 8765 --passive"
+        ),
+    )
+    context = migration.Context(
+        migration_id="mig-running-host",
+        direction=migration.FORWARD,
+        home=home,
+        state=states.build_map(home),
+        holders=(external_daemon,),
+    )
+    staged = steps.stage(context)
+    assert staged["status"] == "staged"
+    assert seen_running == [("agent-index",)]
+
+    # 2. RealFootprints.produce(..., running_apps=("agent-index",)) also forwards host extras
+    #    on the local-promotion preparation path.
+    local_captured: list[dict[str, Any]] = []
+
+    @contextmanager
+    def _fake_lease(*_args: Any, **_kwargs: Any) -> Any:
+        yield tmp_path / "leased"
+
+    def _fake_local_prepare(_tool: Path, _folder: Path, out: Path, **kw: Any) -> Path:
+        local_captured.append(kw)
+        return out
+
+    monkeypatch.setattr(
+        promoted_footprint, "resolve_promoted_footprint_override",
+        lambda **_kw: (
+            tmp_path / "promoted",
+            {"kind": "local-promotion", "manifest": {"source_commit": "a" * 40}},
+        ),
+    )
+    monkeypatch.setattr(prepare, "preparer", lambda: tmp_path / "local_install_source.py")
+    monkeypatch.setattr(prepare, "lease_local_footprint", _fake_lease)
+    monkeypatch.setattr(prepare, "prepare_local_footprint", _fake_local_prepare)
+
+    receivers.RealFootprints().produce(
+        home, tmp_path / "local-output", time.monotonic() + 60,
+        running_apps=("agent-index",),
+    )
+    assert local_captured == [{
+        "commit": "a" * 40,
+        "deadline": local_captured[0]["deadline"],
         "applications": ("worktree-manager", "agent-index"),
         "extras": {"agent-index": ("server", "store")},
     }]

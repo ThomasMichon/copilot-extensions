@@ -28,9 +28,9 @@ ADMISSION_MARKER = b"# maintenance admission: token-env-v1"
 INDEX_LIFECYCLE_MARKER = b"# maintenance lifecycle admission: index-v1"
 INDEX_HOST_EXTRAS = ("server", "store")
 _INDEX_HOST_ROLES = frozenset({"host", "engine", "server", "indexer"})
-_INDEX_ROLE_LINE = re.compile(
-    r"^[ \t]*(?:role|engine)[ \t]*:[ \t]*[\"']?([A-Za-z]+)[\"']?[ \t]*(?:#.*)?$",
-    re.MULTILINE | re.IGNORECASE,
+_INDEX_KEY_LINES = tuple(
+    re.compile(rf"^[ \t]*{key}[ \t]*:[ \t]*[\"']?([A-Za-z]+)[\"']?[ \t]*(?:#.*)?$", re.MULTILINE | re.IGNORECASE)
+    for key in ("role", "engine")
 )
 _RESOLVERS = ("_installation_context_maintenance.py", "installation-context.sh")
 _GATE_DIRECTORIES = ("bin/installation-context", "scripts/installation-context")
@@ -248,6 +248,30 @@ def _slot_has_index_host_packages(slot: Path) -> bool:
     )
 
 
+def _read_index_config_role(config: Path) -> str | None:
+    """Read top-level ``role`` before falling back to ``engine``."""
+    try:
+        text = config.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    try:
+        import yaml
+
+        data = yaml.safe_load(text)
+    except Exception:  # noqa: BLE001 - fall back to line scanner on malformed YAML
+        data = None
+    if isinstance(data, dict):
+        for key in ("role", "engine"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip().casefold()
+    for pattern in _INDEX_KEY_LINES:
+        match = pattern.search(text)
+        if match is not None:
+            return match.group(1).strip().casefold()
+    return None
+
+
 def index_host_installed(home: Path) -> bool:
     """Whether legacy ``~/.agent-index`` is provisioned or configured as a host."""
     root = home / ".agent-index"
@@ -263,12 +287,8 @@ def index_host_installed(home: Path) -> bool:
                 return True
     config = root / "config.yaml"
     if config.is_file():
-        try:
-            text = config.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = ""
-        match = _INDEX_ROLE_LINE.search(text)
-        if match is not None and match.group(1).casefold() in _INDEX_HOST_ROLES:
+        role = _read_index_config_role(config)
+        if role is not None and role in _INDEX_HOST_ROLES:
             return True
     return False
 
