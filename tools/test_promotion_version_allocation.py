@@ -8,7 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from typing import Any, NoReturn
+from typing import Any, NoReturn, TypedDict
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -30,6 +30,13 @@ from test_promote_release import (
 
 repo = _repo_fixture
 no_ambient_git_identity = _identity_fixture
+
+
+class PromotionInputs(TypedDict):
+    repo: Path
+    dev_ref: str
+    main_ref: str
+    promotion_time: str
 
 
 def _change(repo: Path, name: str) -> None:
@@ -72,7 +79,7 @@ def test_local_composition_keeps_main_versions_and_changefiles_on_source(
 
     def load(path: Path, name: str) -> Any:
         module = loader(path, name)
-        if name == "promote_accumulate_bumps":
+        if name == "promote_changefile":
             reader = module.read_changefiles
             calls: list[bool] = []
             reads.append(calls)
@@ -82,13 +89,13 @@ def test_local_composition_keeps_main_versions_and_changefiles_on_source(
                 return reader()
 
             module.read_changefiles = read
-            if legacy:
-                consume = module._consume_changefiles
+        if name == "promote_accumulate_bumps" and legacy:
+            consume = module._consume_changefiles
 
-                def consume_legacy() -> None:
-                    consume()
+            def consume_legacy() -> None:
+                consume()
 
-                module._consume_changefiles = consume_legacy
+            module._consume_changefiles = consume_legacy
         return module
 
     monkeypatch.setattr(promotion, "_load_module", load)
@@ -154,7 +161,7 @@ def test_composition_changefile_workers_require_caller_context_admission(
 
     def load(path: Path, name: str) -> Any:
         module = loader(path, name)
-        if name == "promote_accumulate_bumps":
+        if name == "promote_changefile":
             reader = module.read_changefiles
 
             def read(*, parallel: bool = False) -> Any:
@@ -373,7 +380,7 @@ def test_selected_application_export_keeps_full_tree_roster_and_dependency_bytes
     assert (repo / ".git/index").read_bytes() == before_index
     assert (repo / ".changefiles/local-change.json").is_file()
     refused = tmp_path / "refused"
-    with pytest.raises(ValueError, match="declared Python projects"):
+    with pytest.raises(ValueError, match="selected Python project is absent"):
         local_install_source.compose(repo, source, seed, refused, projects=("not-declared",))
     assert not refused.exists()
     assert len(_git(["worktree", "list"], repo).splitlines()) == 1
@@ -385,7 +392,9 @@ def test_local_composition_requires_exact_commits(repo: Path, field: str) -> Non
     arguments: dict[str, Any] = dict(source_commit=commit, main_seed=commit)
     arguments[field] = "main"
     with pytest.raises(promotion.PromotionError, match="requires an exact"):
-        local_runtime_promotion.compose(repo, **arguments)
+        local_runtime_promotion.compose(
+            repo, source_commit=arguments["source_commit"], main_seed=arguments["main_seed"],
+        )
     assert len(_git(["worktree", "list"], repo).splitlines()) == 1
 
 
@@ -461,7 +470,7 @@ def test_unlanded_alias_does_not_change_main_derived_dependency_versions(repo: P
     _git(["checkout", "-q", "dev"], repo)
     _change(repo, "first")
     _commit(repo, "first pending source")
-    kwargs: dict[str, Any] = dict(
+    kwargs: PromotionInputs = dict(
         repo=repo, dev_ref="dev", main_ref="main", promotion_time="2026-10-20T10:00:00Z",
     )
     first = promotion.promote(**kwargs)
@@ -525,7 +534,7 @@ def test_exact_source_retry_is_independent_of_unlanded_aliases(repo: Path, annot
     _git(["checkout", "-q", "dev"], repo)
     _change(repo, "first")
     _commit(repo, "pending source")
-    kwargs: dict[str, Any] = dict(
+    kwargs: PromotionInputs = dict(
         repo=repo, dev_ref="dev", main_ref="main", promotion_time="2026-10-20T10:00:00Z",
     )
     first = promotion.promote(**kwargs)
@@ -584,7 +593,7 @@ def test_noncommit_plugin_version_alias_does_not_block_source_composition(repo: 
         [sys.executable, promotion.__file__, "--repo", str(repo),
          "--dev-ref", "dev", "--main-ref", "main", "--dry-run"],
         capture_output=True, text=True, timeout=30,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
     )
     assert command.returncode == 0, command.stderr
     assert "Traceback" not in command.stderr
@@ -651,6 +660,10 @@ def test_native_index_five_project_release_closure_uses_library_changefile(repo:
             shutil.copytree(source / original / "src", target / "src", ignore=shutil.ignore_patterns(
                 "__pycache__", "*.pyc",
             ))
+    from materialize_installer_engine import derived_file_pairs
+    for canonical, _ in derived_file_pairs(repo, repo):
+        canonical.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / canonical.relative_to(repo), canonical)
     plugin = repo / "plugins/native-index"
     shutil.copytree(
         source / "plugins/agent-index/libs/dropin-registry",
@@ -694,7 +707,7 @@ def test_native_index_five_project_release_closure_uses_library_changefile(repo:
             for relative in projects
         ]
         versions: dict[str, Version] = {canonicalize_name(p["name"]): Version(p["version"]) for p in metadata}
-        assert versions["agent-procutil"] == Version("0.1.0.dev8")
+        assert versions[canonicalize_name("agent-procutil")] == Version("0.1.0.dev8")
         checked: list[str] = []
         for project in metadata:
             for dependency in project.get("dependencies", []):
