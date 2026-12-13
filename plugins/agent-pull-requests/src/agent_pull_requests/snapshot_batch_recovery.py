@@ -183,6 +183,65 @@ def read_recovery(
     )
 
 
+def stale_pending_eligible(
+    document: Document, key: str, now: float, *, cooldown_seconds: int,
+) -> str | None:
+    """Return the pending token if ``key`` is past cooldown and within recovery capacity."""
+    state = document[STATE_FIELD]
+    row = next((r for r in state["scopes"] if r["key"] == key), None)
+    if row is None or row["pending"] is None:
+        return None
+    if not _instant(now) or now < row["observed_at"] or now < row["observed_at"] + cooldown_seconds:
+        return None
+    if len(state.get("recoveries", [])) >= MAX_RECOVERIES:
+        return None
+    return str(row["pending"])
+
+
+def apply_stale_pending_recovery(
+    document: Document,
+    key: str,
+    expected_pending: str,
+    now: float,
+    *,
+    backoff_seconds: int = DEFAULT_STALE_PENDING_BACKOFF_SECONDS,
+) -> RecoveryRecord | None:
+    """Apply an in-place v2 ``outcome-unknown`` stale-pending transition on a locked document."""
+    state = document[STATE_FIELD]
+    history: list[RecoveryRecord] = state.get("recoveries", [])
+    row = next((r for r in state["scopes"] if r["key"] == key), None)
+    if row is None or row["pending"] != expected_pending:
+        return None
+    if not _instant(now) or now < row["observed_at"] or len(history) >= MAX_RECOVERIES:
+        return None
+    backoff_until = now + backoff_seconds
+    if not _instant(backoff_until):
+        raise ValueError("invalid snapshot batch recovery backoff instant")
+    existing_ids = {r["recovery_id"] for r in history}
+    recovery_id = uuid.uuid4().hex
+    while recovery_id in existing_ids:
+        recovery_id = uuid.uuid4().hex
+    result: RecoveryRecord = {
+        "key": key,
+        "pending": expected_pending,
+        "recovery_id": recovery_id,
+        "observed_at": row["observed_at"],
+        "primary_until": row["primary_until"],
+        "secondary_until": row["secondary_until"],
+        "recorded_at": now,
+        "disposition": _DISPOSITION,
+    }
+    history.append(result)
+    state["recoveries"] = history
+    document[VERSION_FIELD] = 2
+    row.update(
+        pending=None,
+        observed_at=now,
+        secondary_until=max(row["secondary_until"], backoff_until),
+    )
+    return result
+
+
 def recover_stale_pending(
     store: ReplayStore,
     key: str,
@@ -214,16 +273,9 @@ def recover_stale_pending(
         raise ValueError("snapshot query recovery checkpoint must be callable")
 
     def eligible(document: Document) -> str | None:
-        state = document[STATE_FIELD]
-        row = next((r for r in state["scopes"] if r["key"] == key), None)
-        if row is None or row["pending"] is None:
-            return None
-        now = store.clock()
-        if not _instant(now) or now < row["observed_at"] or now < row["observed_at"] + cooldown_seconds:
-            return None
-        if len(state.get("recoveries", [])) >= MAX_RECOVERIES:
-            return None
-        return str(row["pending"])
+        return stale_pending_eligible(
+            document, key, store.clock(), cooldown_seconds=cooldown_seconds,
+        )
 
     stale_pending = store._review_transaction(
         eligible, expires_at=expires_at, checkpoint=checkpoint, persist=False,
@@ -241,43 +293,15 @@ def recover_stale_pending(
 
     def transition(document: Document) -> RecoveryRecord | None:
         nonlocal recorded_at
-        state = document[STATE_FIELD]
-        history: list[RecoveryRecord] = state.get("recoveries", [])
-        row = next((r for r in state["scopes"] if r["key"] == key), None)
-        if row is None or row["pending"] != stale_pending:
-            return None
         now = store.clock()
-        if not _instant(now) or now < row["observed_at"] or now < row["observed_at"] + cooldown_seconds:
+        if stale_pending_eligible(
+            document, key, now, cooldown_seconds=cooldown_seconds,
+        ) != stale_pending:
             return None
-        if len(history) >= MAX_RECOVERIES:
-            return None
-        backoff_until = now + backoff_seconds
-        if not _instant(backoff_until):
-            raise ValueError("invalid snapshot batch recovery backoff instant")
-        existing_ids = {r["recovery_id"] for r in history}
-        recovery_id = uuid.uuid4().hex
-        while recovery_id in existing_ids:
-            recovery_id = uuid.uuid4().hex
         recorded_at = now
-        result: RecoveryRecord = {
-            "key": key,
-            "pending": stale_pending,
-            "recovery_id": recovery_id,
-            "observed_at": row["observed_at"],
-            "primary_until": row["primary_until"],
-            "secondary_until": row["secondary_until"],
-            "recorded_at": now,
-            "disposition": _DISPOSITION,
-        }
-        history.append(result)
-        state["recoveries"] = history
-        document[VERSION_FIELD] = 2
-        row.update(
-            pending=None,
-            observed_at=now,
-            secondary_until=max(row["secondary_until"], backoff_until),
+        return apply_stale_pending_recovery(
+            document, key, stale_pending, now, backoff_seconds=backoff_seconds,
         )
-        return result
 
     return store._review_transaction(
         transition, expires_at=expires_at, checkpoint=current, before_replace=current,

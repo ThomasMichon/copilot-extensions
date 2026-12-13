@@ -152,39 +152,91 @@ class BatchAdmission:
         self, key: str, *, query: bool, expires_at: int,
         checkpoint: Callable[[], None] | None = None,
     ) -> bool:
-        def check(row: Document) -> bool:
+        is_allowed, _ = self.allowed_with_stale_check(
+            key, query=query, expires_at=expires_at, checkpoint=checkpoint,
+        )
+        return is_allowed
+
+    def allowed_with_stale_check(
+        self, key: str, *, query: bool, expires_at: int,
+        checkpoint: Callable[[], None] | None = None,
+    ) -> tuple[bool, bool]:
+        """Single read-only transaction checking admission and opt-in stale-recovery eligibility."""
+        cooldown = self.store.stale_pending_cooldown_seconds
+
+        def check(document: Document) -> tuple[bool, bool]:
+            rows = document[STATE_FIELD]["scopes"]
+            row = next((r for r in rows if r["key"] == key), None)
+            if row is None:
+                return True, False
             now = self.store.clock()
-            return bool(
+            is_allowed = bool(
                 row["pending"] is None and now >= row["observed_at"]
                 and now >= row["secondary_until"]
                 and (not query or now >= row["primary_until"])
             )
-        return self._transaction(key, check, expires_at=expires_at, checkpoint=checkpoint, persist=False)
+            if is_allowed or row["pending"] is None or cooldown is None:
+                return is_allowed, False
+            from .snapshot_batch_recovery import stale_pending_eligible
+            return False, (
+                stale_pending_eligible(document, key, now, cooldown_seconds=cooldown) is not None
+            )
+
+        return self.store._review_transaction(
+            check, expires_at=expires_at, checkpoint=checkpoint, persist=False,
+        )
 
     def begin(
         self, key: str, *, expires_at: int, checkpoint: Callable[[], None] | None = None,
         native_deadline: float | None = None,
     ) -> str | None:
         reserved: str | None = None
+        recovered_at: float | None = None
+        cooldown = self.store.stale_pending_cooldown_seconds
+
         def admitted() -> None:
             if checkpoint is not None:
                 checkpoint()
             if native_deadline is not None and monotonic() >= native_deadline:
                 raise NativeCommandNotStarted("native cutoff reached before query admission")
-        def reserve(row: Document) -> str | None:
-            nonlocal reserved
+            if recovered_at is not None and not recovered_at <= self.store.clock():
+                raise ValueError("snapshot batch clock moved backwards")
+
+        def reserve(document: Document) -> str | None:
+            nonlocal reserved, recovered_at
             admitted()
+            rows = document[STATE_FIELD]["scopes"]
+            row = next((r for r in rows if r["key"] == key), None)
+            if row is None:
+                if len(rows) == MAX_SCOPES:
+                    raise ValueError("snapshot batch admission capacity exhausted")
+                row = {
+                    "key": key, "pending": None, "primary_until": 0,
+                    "secondary_until": 0, "observed_at": 0,
+                }
+                rows.append(row)
             now = self.store.clock()
-            if row["pending"] is not None or now < max(
-                row["observed_at"], row["primary_until"], row["secondary_until"],
-            ):
+            if row["pending"] is not None:
+                if cooldown is not None:
+                    from .snapshot_batch_recovery import (
+                        apply_stale_pending_recovery, stale_pending_eligible,
+                    )
+                    stale = stale_pending_eligible(document, key, now, cooldown_seconds=cooldown)
+                    if stale is not None:
+                        recovered_at = now
+                        apply_stale_pending_recovery(document, key, stale, now)
+                return None
+            if now < max(row["observed_at"], row["primary_until"], row["secondary_until"]):
                 return None
             reserved = uuid.uuid4().hex
             row["pending"] = reserved
             row["observed_at"] = now
             return reserved
+
         try:
-            return self._transaction(key, reserve, expires_at=expires_at, checkpoint=admitted, persist=True)
+            return self.store._review_transaction(
+                reserve, expires_at=expires_at, checkpoint=admitted, persist=True,
+            )
         except NativeCommandNotStarted:
             if reserved is not None:
                 self.cancel_prelaunch(key, reserved, expires_at=expires_at, checkpoint=checkpoint)

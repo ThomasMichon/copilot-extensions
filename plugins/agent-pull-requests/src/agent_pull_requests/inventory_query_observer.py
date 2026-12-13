@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 from .filtered_state import Checkpoint, Document
 from .inventory_query_native import acquire
 from .native_command import NativeCommandNotStarted
-from .snapshot_batch_observer import _maybe_recover_stale
 from .snapshot_batch_state import BatchAdmission, scope
 
 if TYPE_CHECKING:
@@ -22,7 +21,6 @@ def inventory(
     identity = binding.repository_identity
     assert identity is not None
     admission, key = BatchAdmission(owner.store), scope(identity)
-    _maybe_recover_stale(owner, key, expires_at=expires_at, checkpoint=checkpoint)
     operation: str | None = None
     deadline = time.monotonic() + max(0, expires_at - owner.store.clock())
 

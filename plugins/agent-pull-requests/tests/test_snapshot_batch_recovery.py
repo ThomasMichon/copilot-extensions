@@ -341,3 +341,76 @@ def test_replay_store_stale_pending_cooldown_validation(tmp_path: Path, bad: Any
             tmp_path, "test", repository_cache=True, repository_continuing=True,
             github_snapshot_batches=False, stale_pending_cooldown_seconds=300,
         )
+
+
+def test_stale_pending_recovery_adds_zero_extra_transactions_on_healthy_and_fenced_polls(
+    tmp_path: Path,
+) -> None:
+    """Work-count guard: healthy, backoff, and pre-cooldown paths match disabled parity."""
+    def run_workload(root: Path, *, cooldown: int | None) -> dict[str, int]:
+        clock = [1000.]
+        store = ReplayStore(
+            root, "test", clock=lambda: clock[0], repository_cache=True,
+            repository_continuing=True, github_snapshot_batches=True,
+            stale_pending_cooldown_seconds=cooldown,
+        )
+        store.provision()
+        tx_count = 0
+        original_tx = store._review_transaction
+
+        def counted_tx(*args: Any, **kwargs: Any) -> Any:
+            nonlocal tx_count
+            tx_count += 1
+            return original_tx(*args, **kwargs)
+
+        store._review_transaction = counted_tx  # type: ignore[method-assign]
+        admission = BatchAdmission(store)
+        counts: dict[str, int] = {}
+
+        # Healthy poll: allowed + begin + finish.
+        tx_count = 0
+        assert admission.allowed_with_stale_check(KEY, query=False, expires_at=5000) == (True, False)
+        op = admission.begin(KEY, expires_at=5000)
+        assert op is not None
+        admission.finish(KEY, op, None, expires_at=5000)
+        counts["healthy"] = tx_count
+
+        # Active secondary backoff poll.
+        op = admission.begin(KEY, expires_at=5000)
+        assert op is not None
+        admission.finish(KEY, op, {
+            "resource": "shared-secondary", "not_before": 1100., "reason": "secondary",
+        }, expires_at=5000)
+        tx_count = 0
+        assert admission.allowed_with_stale_check(KEY, query=False, expires_at=5000) == (False, False)
+        assert admission.begin(KEY, expires_at=5000) is None
+        counts["backoff"] = tx_count
+
+        # Pre-cooldown pending fence poll.
+        clock[0] = 1100.
+        pending = admission.begin(KEY, expires_at=5000)
+        assert pending is not None
+        clock[0] = 1399.
+        tx_count = 0
+        assert admission.allowed_with_stale_check(KEY, query=False, expires_at=5000) == (False, False)
+        assert admission.begin(KEY, expires_at=5000) is None
+        counts["pre_cooldown"] = tx_count
+
+        # Past-cooldown in-place recovery inside begin(): single transaction!
+        clock[0] = 1400.
+        tx_count = 0
+        assert admission.begin(KEY, expires_at=5000) is None
+        counts["begin_past_cooldown"] = tx_count
+        if cooldown is not None:
+            doc = json.loads(store.path.read_bytes())
+            assert doc[VERSION_FIELD] == 2
+            assert len(doc[STATE_FIELD]["recoveries"]) == 1
+            assert doc[STATE_FIELD]["scopes"][0]["pending"] is None
+            assert doc[STATE_FIELD]["scopes"][0]["secondary_until"] == 1460.
+        return counts
+
+    disabled = run_workload(tmp_path / "disabled", cooldown=None)
+    enabled = run_workload(tmp_path / "enabled", cooldown=300)
+    assert enabled == disabled == {
+        "healthy": 3, "backoff": 2, "pre_cooldown": 2, "begin_past_cooldown": 1,
+    }

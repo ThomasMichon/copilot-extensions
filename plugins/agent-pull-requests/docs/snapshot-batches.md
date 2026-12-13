@@ -175,10 +175,12 @@ by setting `stale_pending_cooldown_seconds` (an integer from `60` to `86400`)
 on `ReplayStore` or in the standalone local profile alongside
 `github_snapshot_batches: true`. Omission preserves strict manual-only fencing.
 
-When selected, the active serialized observer calls
-`snapshot_batch_recovery.recover_stale_pending()` before checking admission for
-a scope whose `pending` marker has aged at least `stale_pending_cooldown_seconds`
-past `observed_at` (never under a backward clock). The atomic transition:
+When selected, `BatchAdmission` reuses its existing admission transactions
+(`allowed_with_stale_check()` and `begin()`) to check stale-pending eligibility
+with zero extra replay-owner transactions on healthy, backoff, pre-cooldown, or
+capacity-exhausted polls. Once a scope's `pending` marker has aged at least
+`stale_pending_cooldown_seconds` past `observed_at` (never under a backward
+clock), the atomic transition:
 - records the unresolved fence in `recoveries` with `disposition: "outcome-unknown"`
   (selecting metadata version 2, never evicting past `MAX_RECOVERIES` (64), and
   failing closed once recovery capacity is exhausted),
