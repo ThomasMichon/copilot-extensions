@@ -400,7 +400,11 @@ def _split_global_gh_prefix(args: Sequence[str]) -> tuple[list[str], list[str]]:
 
 
 def _infer_slug_and_host(
-    target: str, tokens: Sequence[str], env: Mapping[str, str]
+    target: str,
+    tokens: Sequence[str],
+    env: Mapping[str, str],
+    *,
+    cwd: Path | None = None,
 ) -> tuple[str, str]:
     default_host = env.get("GH_HOST", "").strip()
     other_valued = _CLI_VALUED_FLAGS - {"-R", "--repo"}
@@ -433,6 +437,25 @@ def _infer_slug_and_host(
         parsed_env = _parse_repo_spec_and_host(gh_repo, default_host)
         if parsed_env is not None:
             return parsed_env
+    if cwd is not None and cwd.is_dir():
+        try:
+            origin_proc = subprocess.run(
+                ["git", "-C", str(cwd), "config", "--get", "remote.origin.url"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+                timeout=3.0,
+                **no_window_kwargs(),
+            )
+            if origin_proc.returncode == 0 and origin_proc.stdout.strip():
+                raw_remote = origin_proc.stdout.strip()
+                c_slug = str(repos.github_slug(raw_remote) or "")
+                c_host = str(repos.derive_https_host(raw_remote) or default_host)
+                if c_slug and _SLUG_RE.fullmatch(c_slug):
+                    return c_slug, c_host
+        except (OSError, subprocess.SubprocessError):
+            pass
     if _SLUG_RE.fullmatch(target.strip()):
         return target.strip(), default_host
     try:
@@ -746,7 +769,7 @@ def prepare_gh_invocation(
             return args, []
 
         default_slug, default_host = _infer_slug_and_host(
-            target, [*global_prefix, *sub_args[2:]], env
+            target, [*global_prefix, *sub_args[2:]], env, cwd=cwd
         )
         stripped_tail, body_spec, selectors, head_branch, base_branch, fill_mode = (
             _extract_cli_body_arg(sub_args[2:], allow_fill=(group == "pr" and verb == "create"))
