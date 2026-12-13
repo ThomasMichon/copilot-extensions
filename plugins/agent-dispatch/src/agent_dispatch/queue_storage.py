@@ -40,7 +40,12 @@ from .queue_producer_fences import (
 from .queue_execution_handoff import require_execution_admission
 from .queue_records import Status, TaskError
 from .queue_dedup import find_live_dedup_task
-from .task_execution import creation_contract_fields, execution_mode as validate_execution_mode, require_matching_execution_intent
+from .task_execution import (
+    creation_contract_fields,
+    encode_creation_intent,
+    execution_mode as validate_execution_mode,
+    require_matching_execution_intent,
+)
 
 log = logging.getLogger("agent-dispatch.queue")
 
@@ -115,66 +120,32 @@ class QueueStorageMixin(StorageOwner):
         machine: str | None,
         detach_reason: str,
     ) -> None:
-        """Append to the task's durable attachment history when the owner session changes."""
-        if old_session_id == new_session_id:
-            return
-        if old_session_id is not None:
-            conn.execute(
-                "UPDATE task_attachments SET detached_at = ?, detach_reason = ? "
-                "WHERE task_id = ? AND session_id = ? AND detached_at IS NULL",
-                (ts, detach_reason, task_id, old_session_id),
-            )
-        if new_session_id is not None:
-            from .attachment_workspace import capture
-            attached = conn.execute(
-                "INSERT INTO task_attachments "
-                "(task_id, session_id, worktree_id, machine, attached_at, detached_at) "
-                "VALUES (?, ?, ?, ?, ?, NULL)",
-                (task_id, new_session_id, worktree_id, machine, ts),
-            )
-            capture(conn, attached.lastrowid, task_id, new_session_id, worktree_id, machine)
+        from .attachment_workspace import record_attachment
+
+        record_attachment(
+            conn,
+            task_id,
+            ts=ts,
+            old_session_id=old_session_id,
+            new_session_id=new_session_id,
+            worktree_id=worktree_id,
+            machine=machine,
+            detach_reason=detach_reason,
+        )
 
     def attachment_history(self, task_id: str) -> list[AttachmentRecord]:
         """Every session that has ever attached to ``task_id``, newest first."""
+        from .attachment_workspace import fetch_attachment_history
+
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT session_id, worktree_id, machine, attached_at, detached_at, "
-                "detach_reason FROM task_attachments WHERE task_id = ? "
-                "ORDER BY attached_at DESC",
-                (task_id,),
-            ).fetchall()
-        return [
-            AttachmentRecord(
-                session_id=row["session_id"],
-                worktree_id=row["worktree_id"],
-                machine=row["machine"],
-                attached_at=row["attached_at"],
-                detached_at=row["detached_at"],
-                detach_reason=row["detach_reason"],
-            )
-            for row in rows
-        ]
+            return fetch_attachment_history(conn, task_id)
 
     def tasks_for_session(self, session_id: str) -> list[TaskAttachmentEntry]:
         """Every task ``session_id`` has ever attached to, newest first."""
+        from .attachment_workspace import fetch_tasks_for_session
+
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT task_id, worktree_id, machine, attached_at, detached_at, "
-                "detach_reason FROM task_attachments WHERE session_id = ? "
-                "ORDER BY attached_at DESC",
-                (session_id,),
-            ).fetchall()
-        return [
-            TaskAttachmentEntry(
-                task_id=row["task_id"],
-                worktree_id=row["worktree_id"],
-                machine=row["machine"],
-                attached_at=row["attached_at"],
-                detached_at=row["detached_at"],
-                detach_reason=row["detach_reason"],
-            )
-            for row in rows
-        ]
+            return fetch_tasks_for_session(conn, session_id)
 
     def _fetch(self, conn: sqlite3.Connection, task_id: str) -> Task | None:
         row = conn.execute(f"SELECT {_TASK_SELECT} FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -849,18 +820,12 @@ class QueueStorageMixin(StorageOwner):
                                 to_status=Status.ABANDONED,
                                 note=f"superseded by exclusive task {task_id}",
                             )
-                    stored_creation_intent: dict[str, object] = {
-                        "proposed": status == Status.PROPOSED,
-                        "claim": bool(claim_as and status == Status.QUEUED),
-                        "claim_as": claim_as if (claim_as and status == Status.QUEUED) else None,
-                        "supersede_exclusive_key": bool(supersede_exclusive_key),
-                    }
-                    if isinstance(creation_intent, Mapping):
-                        if "spawn" in creation_intent:
-                            stored_creation_intent["spawn"] = bool(creation_intent["spawn"])
-                        req_fp = creation_intent.get("request_fingerprint")
-                        if isinstance(req_fp, str) and req_fp:
-                            stored_creation_intent["request_fingerprint"] = req_fp
+                    intent_json = encode_creation_intent(
+                        status=status,
+                        claim_as=claim_as,
+                        supersede_exclusive_key=supersede_exclusive_key,
+                        extra=creation_intent,
+                    )
                     conn.execute(
                         "INSERT INTO tasks (id, title, prompt, status, repo, requires, excludes,"
                         " affinity, labels, payload_ref, payload_inline, target_machine,"
@@ -902,7 +867,7 @@ class QueueStorageMixin(StorageOwner):
                             category,
                             standing_parent_id,
                             execution_mode,
-                            json.dumps(stored_creation_intent, sort_keys=True),
+                            intent_json,
                         ),
                     )
                     self._audit(

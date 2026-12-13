@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from .queue_records import TaskError
+from .queue_records import Status, TaskError
 
 if TYPE_CHECKING:
     from .queue_common import Task
@@ -63,6 +64,29 @@ def creation_contract_fields(
     if standing_parent_id is not None:
         fields["standing_parent_id"] = standing_parent_id
     return fields
+
+
+def encode_creation_intent(
+    *,
+    status: str,
+    claim_as: str | None,
+    supersede_exclusive_key: bool,
+    extra: Mapping[str, object] | None = None,
+) -> str:
+    """Serialize normalized creation-mode options for cross-machine reconciliation."""
+    stored: dict[str, object] = {
+        "proposed": status == Status.PROPOSED,
+        "claim": bool(claim_as and status == Status.QUEUED),
+        "claim_as": claim_as if (claim_as and status == Status.QUEUED) else None,
+        "supersede_exclusive_key": bool(supersede_exclusive_key),
+    }
+    if isinstance(extra, Mapping):
+        if "spawn" in extra:
+            stored["spawn"] = bool(extra["spawn"])
+        req_fp = extra.get("request_fingerprint")
+        if isinstance(req_fp, str) and req_fp:
+            stored["request_fingerprint"] = req_fp
+    return json.dumps(stored, sort_keys=True)
 
 
 def migrate_execution_intent(conn: sqlite3.Connection) -> None:
