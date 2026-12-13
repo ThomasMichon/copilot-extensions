@@ -37,9 +37,10 @@ from ._job_models import (
     _connect_job_db,
     _ensure_private_dir,
     _init_schema_db,
+    _insert_artifact_row,
     _open_private_wb,
     _parse_receipt_file,
-    _row_to_artifact,
+    _query_artifact_rows,
     _row_to_job,
     _tail_log_text,
     _utc_now_iso,
@@ -149,6 +150,60 @@ def _probe_wait_pid(pid: int, ps_alive_until: dict[int, float]) -> bool:
         ps_alive_until[pid] = now + _PS_ZOMBIE_TTL_S
         return True
     ps_alive_until.pop(pid, None)
+    return False
+
+
+def _probe_scope_alive(pid: int, ps_alive_until: dict[int, float]) -> bool:
+    """Return True if ``pid`` or any POSIX process-group member in PGID ``pid`` is alive."""
+    if _probe_wait_pid(pid, ps_alive_until):
+        return True
+    if sys.platform == "win32" or pid <= 0:
+        return False
+    killpg_fn = getattr(os, "killpg", None)
+    if not callable(killpg_fn):
+        return False
+    try:
+        killpg_fn(pid, 0)
+    except PermissionError:
+        pass
+    except OSError:
+        ps_alive_until.pop(-pid, None)
+        return False
+    if _HAS_PROCFS:
+        for stat_file in Path("/proc").glob("[0-9]*/stat"):
+            try:
+                txt = stat_file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            rpar = txt.rfind(")")
+            if rpar == -1:
+                continue
+            fields = txt[rpar + 1 :].strip().split()
+            if len(fields) >= 3 and not fields[0].upper().startswith(("Z", "X")):
+                try:
+                    if int(fields[2]) == pid:
+                        return True
+                except ValueError:
+                    continue
+        return False
+    now = time.monotonic()
+    if now < ps_alive_until.get(-pid, 0.0):
+        return True
+    try:
+        ps_proc = subprocess.run(
+            ["ps", "-o", "stat=", "-g", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    states = [ln.strip().upper() for ln in (ps_proc.stdout or "").splitlines() if ln.strip()]
+    if ps_proc.returncode == 0 and any(not st.startswith("Z") for st in states):
+        ps_alive_until[-pid] = now + _PS_ZOMBIE_TTL_S
+        return True
+    ps_alive_until.pop(-pid, None)
     return False
 
 
@@ -407,35 +462,8 @@ class JobLedger:
         parent_claim_ref: str = "",
         metadata: Mapping[str, object] | None = None,
     ) -> bool:
-        clean_job = job_id.strip()
-        clean_kind = kind.strip()
-        clean_ref = ref.strip()
-        if not clean_job or not clean_kind or not clean_ref:
-            return False
-        meta_json = json.dumps(dict(metadata or {}), sort_keys=True, ensure_ascii=False)
         with self._connect() as conn:
-            cur = conn.execute(
-                """
-                INSERT OR IGNORE INTO job_artifacts (
-                    job_id, parent_claim_ref, kind, ref, metadata_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    clean_job,
-                    parent_claim_ref.strip(),
-                    clean_kind,
-                    clean_ref,
-                    meta_json,
-                    _utc_now_iso(),
-                ),
-            )
-            if cur.rowcount > 0:
-                return True
-            existing = conn.execute(
-                "SELECT 1 FROM job_artifacts WHERE job_id = ? AND kind = ? AND ref = ?",
-                (clean_job, clean_kind, clean_ref),
-            ).fetchone()
-            return existing is not None
+            return _insert_artifact_row(conn, job_id, kind, ref, parent_claim_ref, metadata)
 
     def list_artifacts(
         self,
@@ -444,24 +472,10 @@ class JobLedger:
         parent_claim_ref: str | None = None,
         kind: str | None = None,
     ) -> list[JobArtifact]:
-        clauses: list[str] = []
-        params: list[object] = []
-        if job_id:
-            clauses.append("job_id = ?")
-            params.append(job_id)
-        if parent_claim_ref:
-            clauses.append("parent_claim_ref = ?")
-            params.append(parent_claim_ref)
-        if kind:
-            clauses.append("kind = ?")
-            params.append(kind)
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connect() as conn:
-            rows = conn.execute(
-                f"SELECT * FROM job_artifacts {where} ORDER BY artifact_id ASC",
-                params,
-            ).fetchall()
-        return [_row_to_artifact(r) for r in rows]
+            return _query_artifact_rows(
+                conn, job_id=job_id, parent_claim_ref=parent_claim_ref, kind=kind
+            )
 
     def get_job(self, job_id: str) -> JobRecord | None:
         with self._connect() as conn:
@@ -607,7 +621,7 @@ class JobLedger:
             if recovered_late is not None:
                 current = recovered_late
                 break
-            child_alive = current.pid is not None and _probe_wait_pid(
+            child_alive = current.pid is not None and _probe_scope_alive(
                 current.pid, ps_alive_until
             )
             if child_alive:
@@ -679,7 +693,9 @@ class JobLedger:
         if not command:
             raise ValueError("job run requires a non-empty command")
         base_env = os.environ if environ is None else environ
-        active_outer_job = base_env.get(CE_JOB_ID, "").strip()
+        active_outer_job = (
+            base_env.get(CE_JOB_ID, "").strip() or os.environ.get(CE_JOB_ID, "").strip()
+        )
         if active_outer_job:
             raise ValueError(
                 f"Nested job run inside active CE_JOB_ID={active_outer_job!r} is unsupported; "
@@ -830,8 +846,8 @@ class JobLedger:
                                     os.close(child_fd)
                             sentinel_w = None
                         self._update_pid(job_id, proc.pid)
-                        gate_payload = b"1" + json.dumps(child_env, ensure_ascii=False).encode(
-                            "utf-8"
+                        gate_payload = b"1" + json.dumps(child_env, ensure_ascii=True).encode(
+                            "ascii"
                         )
                         view = memoryview(gate_payload)
                         written = 0
@@ -892,8 +908,7 @@ class JobLedger:
                     child_still_running = (
                         cleanup_failed
                         and proc is not None
-                        and proc.poll() is None
-                        and (ownership_lost[0] or pid_is_alive(proc.pid))
+                        and (ownership_lost[0] or _probe_scope_alive(proc.pid, {}))
                     )
                     if not child_still_running:
                         err_ended = _utc_now_iso()

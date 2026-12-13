@@ -1158,13 +1158,17 @@ def test_active_job_lock_abandoned_owner_and_cleanup_exception_receipt(
         assert json.loads(capsys.readouterr().out)["ok"] is True
     assert len(ledger.list_artifacts(job_id=art_job.job_id)) == 1
 
-    # 1c. Nested `run_command` inside active `CE_JOB_ID` fails fast before spawning a session,
-    #     and outer job timeout still terminates the outer job cleanly!
+    # 1c. Nested `run_command` inside active `CE_JOB_ID` (including sanitized `environ={}`)
+    #     fails fast before spawning a session, and outer job timeout still terminates cleanly!
     with pytest.raises(ValueError, match="Nested job run"):
         ledger.run_command(
             [sys.executable, "-c", "pass"],
             environ={"CE_JOB_ID": "job-outer-1"},
         )
+    monkeypatch.setenv("CE_JOB_ID", "job-ambient-outer")
+    with pytest.raises(ValueError, match="Nested job run"):
+        ledger.run_command([sys.executable, "-c", "pass"], environ={})
+    monkeypatch.delenv("CE_JOB_ID", raising=False)
     nested_effect = tmp_path / "nested-escaped.txt"
     lib_src = str(Path(__file__).resolve().parents[1] / "src")
     outer_nested_code = "\n".join(
@@ -1376,3 +1380,74 @@ def test_active_job_lock_abandoned_owner_and_cleanup_exception_receipt(
         },
     )
     assert non_py_rec.status == "succeeded" and non_py_rec.returncode == 0
+
+    # 4c. Surrogateescaped environment values encode/decode cleanly in the gate payload,
+    #     and POSIX `_probe_scope_alive` detects surviving PGID descendants after root exit!
+    surrogate_env = {"SURROGATE_PATH": "dir-\udcff-entry"}
+    encoded_gate = b"1" + json.dumps(surrogate_env, ensure_ascii=True).encode("ascii")
+    assert json.loads(encoded_gate[1:].decode("ascii")) == surrogate_env
+    if sys.platform != "win32":
+        sur_rec, _ = ledger.run_command(
+            ["/bin/sh", "-c", "exit 0"],
+            environ={**__import__("os").environ, **surrogate_env},
+        )
+        assert sur_rec.status == "succeeded"
+
+    if sys.platform != "win32":
+        desc_ready = tmp_path / "desc-ready.txt"
+        posix_owner_code = (
+            f"import json, os, pathlib, subprocess, sys, time; sys.path.insert(0, {lib_src!r}); "
+            "from agent_cli_core.jobs import JobLedger; "
+            "from agent_cli_core._job_models import _ActiveJobLock; "
+            f"led = JobLedger(db_path=pathlib.Path({str(db)!r})); "
+            "jid = 'job-posix-desc-1'; "
+            "lk = _ActiveJobLock.acquire(jid, led._active_lock_path(jid)); "
+            "root_p = subprocess.Popen(["
+            "sys.executable, '-c', "
+            "\"import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.50)']) \""
+            "], start_new_session=True); "
+            "root_p.wait(timeout=3.0); "
+            "ctx = led._connect(); conn = ctx.__enter__(); "
+            "conn.execute(\"INSERT INTO jobs (job_id, name, command_json, cwd, parent_claim_ref, "
+            "idempotency_key, owner_pid, status, pid, returncode, stdout_path, stderr_path, "
+            "started_at, ended_at) VALUES (?, 'desc', ?, ?, '', 'posix-desc-key', ?, 'running', "
+            "?, NULL, '', '', '2026-01-01T00:00:00Z', NULL)\", "
+            f"(jid, {json.dumps(cmd_target)!r}, {str(Path.cwd().resolve())!r}, os.getpid(), root_p.pid)); "
+            "ctx.__exit__(None, None, None); "
+            f"pathlib.Path({str(desc_ready)!r}).write_text(str(root_p.pid)); "
+            "time.sleep(30)"
+        )
+        po = subprocess.Popen([sys.executable, "-c", posix_owner_code])
+        try:
+            for _ in range(60):
+                if desc_ready.is_file():
+                    break
+                time.sleep(0.05)
+            assert desc_ready.is_file()
+        finally:
+            po.kill()
+            po.wait(timeout=5.0)
+        desc_short, _ = ledger.run_command(
+            cmd_target, idempotency_key="posix-desc-key", timeout=0.05
+        )
+        assert desc_short.status == "timed_out"
+        desc_row = ledger.get_job("job-posix-desc-1")
+        assert desc_row is not None and desc_row.status == "running"
+        desc_settled, _ = ledger.run_command(
+            cmd_target, idempotency_key="posix-desc-key", timeout=3.0
+        )
+        assert desc_settled.status == "failed" and desc_settled.ended_at is not None
+    else:
+        import os as _os_mod
+
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.setattr(jobs_mod, "_HAS_PROCFS", False)
+        monkeypatch.setattr(jobs_mod, "_probe_wait_pid", lambda _p, _c: False)
+        monkeypatch.setattr(_os_mod, "killpg", lambda _pg, _sig: None, raising=False)
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda cmd, *a, **k: subprocess.CompletedProcess(cmd, 0, stdout="S\n", stderr=""),
+        )
+        assert jobs_mod._probe_scope_alive(55555, {}) is True
+        monkeypatch.undo()

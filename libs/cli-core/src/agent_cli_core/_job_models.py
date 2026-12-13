@@ -641,7 +641,7 @@ _POSIX_GATE_TRAMPOLINE = (
     "raw = b''.join(chunks)\n"
     "if not raw.startswith(b'1'):\n"
     "    raise SystemExit(125)\n"
-    "target_env = json.loads(raw[1:].decode('utf-8'))\n"
+    "target_env = json.loads(raw[1:].decode('ascii'))\n"
     "try:\n"
     "    os.execvpe(sys.argv[3], sys.argv[3:], target_env)\n"
     "except OSError as exc:\n"
@@ -675,3 +675,60 @@ def _parse_receipt_file(receipt_path: Path) -> tuple[str, int | None, str] | Non
     rec_rc = int(raw_rc) if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
     rec_ended = str(raw.get("ended_at") or _utc_now_iso())
     return rec_status, rec_rc, rec_ended
+
+
+def _insert_artifact_row(
+    conn: sqlite3.Connection,
+    job_id: str,
+    kind: str,
+    ref: str,
+    parent_claim_ref: str,
+    metadata: Mapping[str, object] | None,
+) -> bool:
+    clean_job = job_id.strip()
+    clean_kind = kind.strip()
+    clean_ref = ref.strip()
+    if not clean_job or not clean_kind or not clean_ref:
+        return False
+    meta_json = json.dumps(dict(metadata or {}), sort_keys=True, ensure_ascii=False)
+    cur = conn.execute(
+        """
+        INSERT OR IGNORE INTO job_artifacts (
+            job_id, parent_claim_ref, kind, ref, metadata_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (clean_job, parent_claim_ref.strip(), clean_kind, clean_ref, meta_json, _utc_now_iso()),
+    )
+    if cur.rowcount > 0:
+        return True
+    existing = conn.execute(
+        "SELECT 1 FROM job_artifacts WHERE job_id = ? AND kind = ? AND ref = ?",
+        (clean_job, clean_kind, clean_ref),
+    ).fetchone()
+    return existing is not None
+
+
+def _query_artifact_rows(
+    conn: sqlite3.Connection,
+    *,
+    job_id: str | None = None,
+    parent_claim_ref: str | None = None,
+    kind: str | None = None,
+) -> list[JobArtifact]:
+    clauses: list[str] = []
+    params: list[object] = []
+    if job_id:
+        clauses.append("job_id = ?")
+        params.append(job_id)
+    if parent_claim_ref:
+        clauses.append("parent_claim_ref = ?")
+        params.append(parent_claim_ref)
+    if kind:
+        clauses.append("kind = ?")
+        params.append(kind)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = conn.execute(
+        f"SELECT * FROM job_artifacts {where} ORDER BY artifact_id ASC", params
+    ).fetchall()
+    return [_row_to_artifact(r) for r in rows]
+
