@@ -23,12 +23,12 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .terminal_control_drivers import KonsoleBackend, backend_supported_ops
 from .terminal_control_wezterm import (
     TerminalBackend, TerminalControlError, TerminalPane, WezTermCliBackend,
-    infer_machine_tag, infer_worktree_id,
+    infer_worktree_id,
 )
 
 _KONSOLE_SESSION_PATH_RE = re.compile(r"^/Sessions/(\d+)$")
@@ -95,19 +95,12 @@ class TerminalAttachment:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "attachment_id": self.attachment_id,
-            "origin_env_id": self.origin_env_id,
-            "worktree_id": self.worktree_id,
-            "machine": self.machine,
-            "env": self.env,
-            "tab_title": self.tab_title,
-            "wrapper_pid": self.wrapper_pid,
-            "anchor_driver": self.anchor_driver,
-            "anchor_incarnation": self.anchor_incarnation,
-            "anchor_pane_id": self.anchor_pane_id,
-            "anchor_tab_id": self.anchor_tab_id,
-            "anchor_session": self.anchor_session,
-            "created_at": self.created_at,
+            "attachment_id": self.attachment_id, "origin_env_id": self.origin_env_id,
+            "worktree_id": self.worktree_id, "machine": self.machine, "env": self.env,
+            "tab_title": self.tab_title, "wrapper_pid": self.wrapper_pid,
+            "anchor_driver": self.anchor_driver, "anchor_incarnation": self.anchor_incarnation,
+            "anchor_pane_id": self.anchor_pane_id, "anchor_tab_id": self.anchor_tab_id,
+            "anchor_session": self.anchor_session, "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
 
@@ -115,59 +108,24 @@ class TerminalAttachment:
 def capture_terminal_anchor(env: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Capture opaque host-terminal anchor handles from the calling shell environment."""
     env_map = os.environ if env is None else env
-
     raw_wez_pane = env_map.get("WEZTERM_PANE", "").strip()
     if raw_wez_pane.isdigit():
         sock_raw = env_map.get("WEZTERM_UNIX_SOCKET", "").strip()
-        inc = ""
-        if sock_raw:
-            sock_key = WezTermCliBackend._socket_key(Path(sock_raw))
-            if sock_key:
-                inc = sock_key
-        return {
-            "anchor_driver": "wezterm",
-            "anchor_incarnation": inc,
-            "anchor_pane_id": int(raw_wez_pane),
-            "anchor_session": "",
-        }
-
+        inc = (WezTermCliBackend._socket_key(Path(sock_raw)) or "") if sock_raw else ""
+        return {"anchor_driver": "wezterm", "anchor_incarnation": inc, "anchor_pane_id": int(raw_wez_pane), "anchor_session": ""}
     raw_konsole_session = env_map.get("KONSOLE_DBUS_SESSION", "").strip()
     konsole_match = _KONSOLE_SESSION_PATH_RE.match(raw_konsole_session)
     if konsole_match:
-        inc = KonsoleBackend().incarnation() or ""
         return {
-            "anchor_driver": "konsole",
-            "anchor_incarnation": inc,
-            "anchor_pane_id": int(konsole_match.group(1)),
-            "anchor_session": raw_konsole_session,
+            "anchor_driver": "konsole", "anchor_incarnation": KonsoleBackend().incarnation() or "",
+            "anchor_pane_id": int(konsole_match.group(1)), "anchor_session": raw_konsole_session,
         }
-
     wt_session = env_map.get("WT_SESSION", "").strip()
     if wt_session:
-        return {
-            "anchor_driver": "wt",
-            "anchor_incarnation": "",
-            "anchor_pane_id": None,
-            "anchor_session": wt_session[:128],
-        }
-
-    if (
-        env_map.get("TERM_PROGRAM", "").strip().casefold() == "tabby"
-        or env_map.get("TABBY_CONFIG_DIRECTORY", "").strip()
-    ):
-        return {
-            "anchor_driver": "tabby",
-            "anchor_incarnation": "",
-            "anchor_pane_id": None,
-            "anchor_session": "",
-        }
-
-    return {
-        "anchor_driver": "",
-        "anchor_incarnation": "",
-        "anchor_pane_id": None,
-        "anchor_session": "",
-    }
+        return {"anchor_driver": "wt", "anchor_incarnation": "", "anchor_pane_id": None, "anchor_session": wt_session[:128]}
+    if env_map.get("TERM_PROGRAM", "").strip().casefold() == "tabby" or env_map.get("TABBY_CONFIG_DIRECTORY", "").strip():
+        return {"anchor_driver": "tabby", "anchor_incarnation": "", "anchor_pane_id": None, "anchor_session": ""}
+    return {"anchor_driver": "", "anchor_incarnation": "", "anchor_pane_id": None, "anchor_session": ""}
 
 
 def new_attachment_id() -> str:
@@ -340,10 +298,13 @@ class TerminalAttachmentStore:
                 except sqlite3.Error:
                     pass
 
+    def _is_live(self, att: TerminalAttachment) -> bool:
+        return att.wrapper_pid > 0 and self._pid_alive(att.wrapper_pid)
+
     def _prune_dead_memory_locked(self) -> list[TerminalAttachment]:
         dead_ids = [
             att_id for att_id, att in self._memory.items()
-            if not self._pid_alive(att.wrapper_pid)
+            if not self._is_live(att)
         ]
         reaped: list[TerminalAttachment] = []
         for att_id in dead_ids:
@@ -372,36 +333,30 @@ class TerminalAttachmentStore:
                         (tab_id is not None and v.anchor_tab_id == tab_id)
                         or (pane_id is not None and v.anchor_pane_id == pane_id)
                     )
-                    and self._pid_alive(v.wrapper_pid)
+                    and self._is_live(v)
                 ]
                 return sorted(matches, key=lambda v: (v.updated_at, v.attachment_id), reverse=True)
         if not self.path.exists():
             return []
         with self._open_conn(deadline=deadline, write=False) as conn:
-            if tab_id is not None and pane_id is not None:
-                rows = conn.execute(
-                    f"SELECT {_SELECT_COLS} FROM terminal_attachments "
-                    "WHERE anchor_driver = ? AND anchor_incarnation = ? "
-                    "AND (anchor_tab_id = ? OR anchor_pane_id = ?) "
-                    "ORDER BY updated_at DESC, attachment_id DESC",
-                    (driver, incarnation, tab_id, pane_id),
-                ).fetchall()
-            elif tab_id is not None:
-                rows = conn.execute(
-                    f"SELECT {_SELECT_COLS} FROM terminal_attachments "
-                    "WHERE anchor_driver = ? AND anchor_incarnation = ? AND anchor_tab_id = ? "
-                    "ORDER BY updated_at DESC, attachment_id DESC",
-                    (driver, incarnation, tab_id),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    f"SELECT {_SELECT_COLS} FROM terminal_attachments "
-                    "WHERE anchor_driver = ? AND anchor_incarnation = ? AND anchor_pane_id = ? "
-                    "ORDER BY updated_at DESC, attachment_id DESC",
-                    (driver, incarnation, pane_id),
-                ).fetchall()
+            conds: list[str] = []
+            params: list[Any] = [driver, incarnation]
+            if tab_id is not None:
+                conds.append("anchor_tab_id = ?")
+                params.append(tab_id)
+            if pane_id is not None:
+                conds.append("anchor_pane_id = ?")
+                params.append(pane_id)
+            if not conds:
+                return []
+            rows = conn.execute(
+                f"SELECT {_SELECT_COLS} FROM terminal_attachments "
+                f"WHERE anchor_driver = ? AND anchor_incarnation = ? AND ({' OR '.join(conds)}) "
+                "ORDER BY updated_at DESC, attachment_id DESC",
+                tuple(params),
+            ).fetchall()
             atts = [_row_to_attachment(r) for r in rows]
-            return [a for a in atts if self._pid_alive(a.wrapper_pid)]
+            return [a for a in atts if self._is_live(a)]
 
     def register(
         self,
@@ -419,7 +374,11 @@ class TerminalAttachmentStore:
         if self.path is None:
             with self._lock:
                 existing = self._memory.get(rec.attachment_id)
-                if existing is not None and not _same_owner_and_anchor(existing, rec):
+                if (
+                    existing is not None
+                    and existing.wrapper_pid > 0
+                    and not _same_owner_and_anchor(existing, rec)
+                ):
                     raise TerminalControlError(
                         f"attachment_id {rec.attachment_id!r} is already bound to a different owner or terminal anchor",
                         code="invalid-request",
@@ -449,11 +408,13 @@ class TerminalAttachmentStore:
                     f"SELECT {_SELECT_COLS} FROM terminal_attachments WHERE attachment_id = ?",
                     (rec.attachment_id,),
                 ).fetchone()
-                if existing_row is not None and not _same_owner_and_anchor(_row_to_attachment(existing_row), rec):
-                    raise TerminalControlError(
-                        f"attachment_id {rec.attachment_id!r} is already bound to a different owner or terminal anchor",
-                        code="invalid-request",
-                    )
+                if existing_row is not None:
+                    existing_att = _row_to_attachment(existing_row)
+                    if existing_att.wrapper_pid > 0 and not _same_owner_and_anchor(existing_att, rec):
+                        raise TerminalControlError(
+                            f"attachment_id {rec.attachment_id!r} is already bound to a different owner or terminal anchor",
+                            code="invalid-request",
+                        )
                 if rec.anchor_driver and rec.anchor_incarnation and rec.anchor_pane_id is not None:
                     conn.execute(
                         "DELETE FROM terminal_attachments "
@@ -476,6 +437,38 @@ class TerminalAttachmentStore:
                     (_MAX_ATTACHMENTS,),
                 )
         return rec
+
+    def mark_released(
+        self,
+        attachment_id: str,
+        *,
+        deadline: float | None = None,
+    ) -> TerminalAttachment | None:
+        """Transition a live attachment to non-live pending-cleanup (``wrapper_pid=0``)."""
+        if self.path is None:
+            with self._lock:
+                cur = self._memory.get(attachment_id)
+                if cur is None or cur.wrapper_pid <= 0:
+                    return None
+                self._memory[attachment_id] = replace(cur, wrapper_pid=0)
+                return cur
+        if not self.path.exists():
+            return None
+        with self._open_conn(deadline=deadline, write=True) as conn:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    f"SELECT {_SELECT_COLS} FROM terminal_attachments "
+                    "WHERE attachment_id = ? AND wrapper_pid > 0",
+                    (attachment_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                conn.execute(
+                    "UPDATE terminal_attachments SET wrapper_pid = 0 WHERE attachment_id = ?",
+                    (attachment_id,),
+                )
+                return _row_to_attachment(row)
 
     def release(self, attachment_id: str, *, deadline: float | None = None) -> TerminalAttachment | None:
         if self.path is None:
@@ -538,8 +531,8 @@ class TerminalAttachmentStore:
                     live = sorted(self._memory.values(), key=lambda a: (a.created_at, a.attachment_id))
                     return live, reaped
                 all_mem = sorted(self._memory.values(), key=lambda a: (a.created_at, a.attachment_id))
-                live = [a for a in all_mem if self._pid_alive(a.wrapper_pid)]
-                dead = [a for a in all_mem if not self._pid_alive(a.wrapper_pid)]
+                live = [a for a in all_mem if self._is_live(a)]
+                dead = [a for a in all_mem if not self._is_live(a)]
                 return live, dead
         if not self.path.exists():
             return [], []
@@ -551,7 +544,7 @@ class TerminalAttachmentStore:
         live_rows: list[TerminalAttachment] = []
         reaped_rows: list[TerminalAttachment] = []
         for item in all_atts:
-            if self._pid_alive(item.wrapper_pid):
+            if self._is_live(item):
                 live_rows.append(item)
             else:
                 reaped_rows.append(item)
@@ -567,13 +560,13 @@ def _reap_dead_attachments(
     *,
     deadline: float | None = None,
 ) -> list[TerminalAttachment]:
-    """Clear dead leases' titles within *deadline*, deleting each row only once handled."""
+    """Clear dead/released leases' titles within *deadline*, deleting each row only once done."""
     cleaned: list[TerminalAttachment] = []
     for dead in dead_atts:
         if deadline is not None and deadline - time.monotonic() < 0.1:
             break
-        handled = _clear_attachment_title_checked(store, backend, dead, deadline=deadline)
-        if handled:
+        done, _ = _clear_attachment_title_checked(store, backend, dead, deadline=deadline)
+        if done:
             cleaned.append(dead)
     if cleaned:
         try:
@@ -660,15 +653,13 @@ def enrich_panes_with_attachments(
         matched = by_pane.get(pane.pane_id)
         if matched is None:
             owned_on_tab = tab_owned_wt.get(pane.tab_id) if pane.tab_id is not None else None
-            if owned_on_tab and pane.worktree_id in owned_on_tab:
-                # Clear identity inferred solely from a shared tab title owned by a sibling lease.
-                pane_own_wt = infer_worktree_id(cwd=pane.cwd, title=pane.title)
-                if pane_own_wt != pane.worktree_id:
-                    pane = replace(
-                        pane,
-                        worktree_id=pane_own_wt,
-                        machine=infer_machine_tag(tab_title=pane.title),
-                    )
+            if owned_on_tab and pane.worktree_from_tab_title and pane.worktree_id in owned_on_tab:
+                # Suppress only identity inferred from a shared tab title owned by a sibling lease.
+                pane = replace(
+                    pane,
+                    worktree_id=infer_worktree_id(cwd=pane.cwd, title=pane.title),
+                    machine=None if pane.machine_from_tab_title else pane.machine,
+                )
             enriched.append(pane)
             continue
         if matched.machine:
@@ -724,14 +715,18 @@ def _acquire_lock(lock: threading.Lock, deadline: float | None) -> Iterator[bool
             lock.release()
 
 
+_TitleSyncOutcome = Literal["applied", "obsolete", "transient"]
+_OBSOLETE_TITLE_ERRORS = frozenset({"stale-target", "not-found", "unsupported-op"})
+
+
 def _maybe_sync_attachment_title(
     backend: TerminalBackend,
     att: TerminalAttachment,
     *,
     title: str,
     deadline: float | None = None,
-) -> bool:
-    """Best-effort presentation update via the active driver (incarnation verified by driver)."""
+) -> _TitleSyncOutcome:
+    """Attempt a presentation update; distinguish applied, permanently obsolete, and transient errors."""
     if (
         "set_title" not in backend_supported_ops(backend)
         or not att.anchor_driver
@@ -739,21 +734,21 @@ def _maybe_sync_attachment_title(
         or att.anchor_pane_id is None
         or not att.anchor_incarnation
     ):
-        return False
+        return "obsolete"
     rem: float | None = None
     if deadline is not None:
         rem = deadline - time.monotonic()
         if rem < 0.05:
-            return False
+            return "transient"
     try:
         fn = backend.set_tab_title
         kwargs: dict[str, Any] = {"expected_incarnation": att.anchor_incarnation}
         if rem is not None and "timeout_s" in inspect.signature(fn).parameters:
             kwargs["timeout_s"] = rem
         fn(att.anchor_pane_id, title, **kwargs)
-        return True
-    except TerminalControlError:
-        return False
+        return "applied"
+    except TerminalControlError as exc:
+        return "obsolete" if exc.code in _OBSOLETE_TITLE_ERRORS else "transient"
 
 
 def _resolve_anchor_tab_id(
@@ -814,7 +809,7 @@ def apply_attachment_title(
         if not titled or titled[0].attachment_id != att.attachment_id:
             return False
         current = titled[0]
-        return _maybe_sync_attachment_title(backend, current, title=current.tab_title, deadline=deadline)
+        return _maybe_sync_attachment_title(backend, current, title=current.tab_title, deadline=deadline) == "applied"
 
 
 def _clear_attachment_title_checked(
@@ -823,14 +818,14 @@ def _clear_attachment_title_checked(
     att: TerminalAttachment,
     *,
     deadline: float | None = None,
-) -> bool:
-    """Attempt tab-title cleanup within *deadline*; return ``False`` if skipped due to budget/lock."""
+) -> tuple[bool, bool]:
+    """Return ``(done, title_cleared)``; ``done=False`` retains pending cleanup for retry."""
     key = _title_scope_key(att)
     if key is None or "set_title" not in backend_supported_ops(backend) or att.anchor_driver != backend.name:
-        return True
+        return True, False
     with store.acquire_title_lock(key, deadline=deadline) as acquired:
         if not acquired:
-            return False
+            return False, False
         try:
             survivors = store.live_for_title_scope(
                 att.anchor_driver,
@@ -840,16 +835,19 @@ def _clear_attachment_title_checked(
                 deadline=deadline,
             )
         except TerminalControlError:
-            return False
+            return False, False
         if deadline is not None and deadline - time.monotonic() < 0.05:
-            return False
+            return False, False
         if survivors:
             keeper = next((item for item in survivors if item.tab_title), None)
             if keeper is not None and att.tab_title:
-                _maybe_sync_attachment_title(backend, keeper, title=keeper.tab_title, deadline=deadline)
-            return True
-        _maybe_sync_attachment_title(backend, att, title="", deadline=deadline)
-        return True
+                outcome = _maybe_sync_attachment_title(
+                    backend, keeper, title=keeper.tab_title, deadline=deadline,
+                )
+                return (outcome != "transient"), False
+            return True, False
+        outcome = _maybe_sync_attachment_title(backend, att, title="", deadline=deadline)
+        return (outcome != "transient"), (outcome == "applied")
 
 
 def clear_attachment_title(
@@ -860,28 +858,8 @@ def clear_attachment_title(
     deadline: float | None = None,
 ) -> bool:
     """Clear tab title under tab lock when empty, or restore a surviving split-pane attachment's title."""
-    key = _title_scope_key(att)
-    if key is None:
-        return False
-    with store.acquire_title_lock(key, deadline=deadline) as acquired:
-        if not acquired:
-            return False
-        try:
-            survivors = store.live_for_title_scope(
-                att.anchor_driver,
-                att.anchor_incarnation,
-                pane_id=att.anchor_pane_id,
-                tab_id=att.anchor_tab_id,
-                deadline=deadline,
-            )
-        except TerminalControlError:
-            return False
-        if survivors:
-            keeper = next((item for item in survivors if item.tab_title), None)
-            if keeper is not None and att.tab_title:
-                _maybe_sync_attachment_title(backend, keeper, title=keeper.tab_title, deadline=deadline)
-            return False
-        return _maybe_sync_attachment_title(backend, att, title="", deadline=deadline)
+    _, title_cleared = _clear_attachment_title_checked(store, backend, att, deadline=deadline)
+    return title_cleared
 
 
 def dispatch_attach_op(
@@ -954,10 +932,15 @@ def dispatch_attach_op(
         att_id = _opt_str(payload.get("attachment_id"), "attachment_id", max_len=128)
         if not att_id:
             raise TerminalControlError("attach_release requires attachment_id")
-        released = store.release(att_id)
+        released = store.mark_released(att_id)
         title_cleared = False
         if released is not None:
-            title_cleared = clear_attachment_title(store, backend, released)
+            done, title_cleared = _clear_attachment_title_checked(store, backend, released)
+            if done:
+                try:
+                    store.delete_dead([replace(released, wrapper_pid=0)])
+                except TerminalControlError:
+                    pass
         return {
             "ok": True,
             "contract_version": contract_version,

@@ -132,6 +132,8 @@ class TerminalPane:
     worktree_id: str | None = None
     machine: str | None = None
     origin_env_id: str | None = None
+    worktree_from_tab_title: bool = False
+    machine_from_tab_title: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -539,6 +541,13 @@ class WezTermCliBackend:
             tab_title = str(item.get("tab_title") or "")
             cwd = normalize_pane_cwd(str(item.get("cwd") or ""))
             user_vars = item.get("user_vars") if isinstance(item.get("user_vars"), Mapping) else None
+            uv_wt = infer_worktree_id(user_vars=user_vars)
+            tab_wt = infer_worktree_id(tab_title=tab_title)
+            inferred_wt = infer_worktree_id(
+                tab_title=tab_title, title=title, cwd=cwd, user_vars=user_vars,
+            )
+            uv_machine = infer_machine_tag(user_vars=user_vars)
+            inferred_machine = infer_machine_tag(tab_title=tab_title, user_vars=user_vars)
             panes.append(
                 TerminalPane(
                     pane_id=pane_id,
@@ -549,10 +558,12 @@ class WezTermCliBackend:
                     cwd=cwd,
                     is_active=bool(item.get("is_active", False)),
                     workspace=str(item.get("workspace") or ""),
-                    worktree_id=infer_worktree_id(
-                        tab_title=tab_title, title=title, cwd=cwd, user_vars=user_vars,
+                    worktree_id=inferred_wt,
+                    machine=inferred_machine,
+                    worktree_from_tab_title=(
+                        uv_wt is None and tab_wt is not None and inferred_wt == tab_wt
                     ),
-                    machine=infer_machine_tag(tab_title=tab_title, user_vars=user_vars),
+                    machine_from_tab_title=(uv_machine is None and inferred_machine is not None),
                 )
             )
         panes.sort(key=lambda p: (p.window_id or 0, p.tab_id or 0, p.pane_id))

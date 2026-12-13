@@ -548,20 +548,46 @@ def test_split_pane_tab_preserves_and_restores_surviving_attachment_title(tmp_pa
             pane_id=8, tab_id=3, window_id=0, title="pwsh.exe", tab_title="[host-b/lin] pane-nine-9999",
             cwd="C:/Users/demo", is_active=True, workspace="default",
             worktree_id="pane-nine-9999", machine="host-b/lin",
+            worktree_from_tab_title=True, machine_from_tab_title=True,
         ),
         TerminalPane(
             pane_id=9, tab_id=3, window_id=0, title="ssh.exe", tab_title="[host-b/lin] pane-nine-9999",
             cwd="", is_active=False, workspace="default",
             worktree_id="pane-nine-9999", machine="host-b/lin",
+            worktree_from_tab_title=True, machine_from_tab_title=True,
         ),
     ]
     listed = rt.handle({"contract_version": 1, "op": "list"})
     assert listed["ok"] is True
     by_id = {p["pane_id"]: p for p in listed["panes"]}
     assert by_id[8]["worktree_id"] is None
+    assert by_id[8]["machine"] is None
     assert by_id[9]["worktree_id"] == "pane-nine-9999"
     focused = rt.handle({"contract_version": 1, "op": "focus", "worktree_id": "pane-nine-9999"})
     assert focused["ok"] is True and focused["pane_id"] == 9
+
+    # When an unleased sibling carries its OWN WT_ID / WT_MACHINE user vars (even with empty tab title),
+    # normalization preserves that provenance so worktree-targeted focus properly reports ambiguous-target.
+    backend.panes = [
+        TerminalPane(
+            pane_id=8, tab_id=3, window_id=0, title="pwsh.exe", tab_title="",
+            cwd="C:/Users/demo", is_active=True, workspace="default",
+            worktree_id="pane-nine-9999", machine="host-b/lin",
+            worktree_from_tab_title=False, machine_from_tab_title=False,
+        ),
+        TerminalPane(
+            pane_id=9, tab_id=3, window_id=0, title="ssh.exe", tab_title="",
+            cwd="", is_active=False, workspace="default",
+            worktree_id="pane-nine-9999", machine="host-b/lin",
+            worktree_from_tab_title=False, machine_from_tab_title=False,
+        ),
+    ]
+    ambig_list = rt.handle({"contract_version": 1, "op": "list"})
+    ambig_by_id = {p["pane_id"]: p for p in ambig_list["panes"]}
+    assert ambig_by_id[8]["worktree_id"] == "pane-nine-9999"
+    assert ambig_by_id[8]["machine"] == "host-b/lin"
+    ambig_focus = rt.handle({"contract_version": 1, "op": "focus", "worktree_id": "pane-nine-9999"})
+    assert ambig_focus["ok"] is False and ambig_focus["error"]["code"] == "ambiguous-target"
 
     # Once the last live attachment on tab 3 releases, the tab title clears cleanly.
     rel9 = rt.handle({"contract_version": 1, "op": "attach_release", "attachment_id": "att-pane9"})
@@ -782,3 +808,100 @@ def test_konsole_fast_tab_id_and_retry_uses_latest_stored_title(tmp_path: Path) 
     applied = terminal_control_attachments.apply_attachment_title(store, backend, stale_att)
     assert applied is True
     assert backend.titles[-1] == (7, "[borealis/lin] konsole-wt-1 v2", "konsole:dbus::1.42")
+
+
+def test_transient_title_cleanup_failure_retains_pending_record_for_release_and_reap(tmp_path: Path) -> None:
+    fail_code: list[str | None] = [None]
+    alive_pids = {9001, 9002}
+
+    class _FlakyBackend(_FakeDriverBackend):
+        def set_tab_title(self, pane_id: int, title: str, *, expected_incarnation: str | None = None) -> None:
+            if title == "" and fail_code[0] is not None:
+                raise terminal_control.TerminalControlError("transient error", code=fail_code[0])
+            super().set_tab_title(pane_id, title, expected_incarnation=expected_incarnation)
+
+    backend = _FlakyBackend()
+    backend.panes = [
+        TerminalPane(pane_id=8, tab_id=3, window_id=0, title="ssh.exe", tab_title="", cwd="", is_active=True, workspace="default"),
+        TerminalPane(pane_id=9, tab_id=4, window_id=0, title="ssh.exe", tab_title="", cwd="", is_active=False, workspace="default"),
+    ]
+    store = terminal_control.TerminalAttachmentStore(
+        tmp_path / "transient-retry.sqlite3",
+        pid_alive=lambda pid: pid in alive_pids,
+    )
+    rt = terminal_control.TerminalControlRuntime(backend=backend)
+    rt._attachments = store
+    rt.activate()
+
+    for idx, (pid, pane_id, tab_id) in enumerate([(9001, 8, 3), (9002, 9, 4)], start=1):
+        res = rt.handle({
+            "contract_version": 1,
+            "op": "attach_register",
+            "attachment_id": f"att-t{idx}",
+            "worktree_id": f"flaky-wt-{idx}",
+            "tab_title": f"[host/lin] flaky-wt-{idx}",
+            "wrapper_pid": pid,
+            "anchor_driver": "wezterm",
+            "anchor_incarnation": backend.incarnation(),
+            "anchor_pane_id": pane_id,
+            "anchor_tab_id": tab_id,
+        })
+        assert res["ok"] is True
+
+    # 1. Explicit release with transient backend failure retains non-live pending cleanup for retry.
+    fail_code[0] = "command-failed"
+    rel = rt.handle({"contract_version": 1, "op": "attach_release", "attachment_id": "att-t1"})
+    assert rel["ok"] is True and rel["released"] is True and rel["title_cleared"] is False
+    live_now, pending = store.list_live(delete_dead=False)
+    assert [a.attachment_id for a in live_now] == ["att-t2"]
+    assert [a.attachment_id for a in pending] == ["att-t1"]
+
+    # 2. Dead PID reap with transient failure also retains pending cleanup; recovery clears both.
+    alive_pids.discard(9002)
+    alist_fail = rt.handle({"contract_version": 1, "op": "attach_list"})
+    assert alist_fail["attachments"] == [] and alist_fail["reaped_count"] == 0
+    _, still_pending = store.list_live(delete_dead=False)
+    assert {a.attachment_id for a in still_pending} == {"att-t1", "att-t2"}
+
+    # Once backend recovers (or reports stale-target), pending cleanups succeed and delete cleanly.
+    fail_code[0] = None
+    alist_ok = rt.handle({"contract_version": 1, "op": "attach_list"})
+    assert alist_ok["attachments"] == [] and alist_ok["reaped_count"] == 2
+    _, remaining = store.list_live(delete_dead=False)
+    assert remaining == []
+    assert (8, "", backend.incarnation()) in backend.titles
+    assert (9, "", backend.incarnation()) in backend.titles
+
+
+def test_wezterm_normalization_sets_tab_title_provenance_preserving_user_vars(tmp_path: Path) -> None:
+    import subprocess
+
+    sock = tmp_path / "gui-sock-99"
+    sock.write_text("", encoding="utf-8")
+    raw_panes = [
+        {
+            "pane_id": 8, "tab_id": 3, "window_id": 0, "title": "pwsh.exe",
+            "tab_title": "[host-b/lin] pane-nine-9999", "cwd": "", "is_active": True,
+            "workspace": "default", "user_vars": {"WT_ID": "pane-nine-9999", "WT_MACHINE": "host-b/lin"},
+        },
+        {
+            "pane_id": 10, "tab_id": 3, "window_id": 0, "title": "pwsh.exe",
+            "tab_title": "[host-b/lin] pane-nine-9999", "cwd": "", "is_active": False,
+            "workspace": "default", "user_vars": {},
+        },
+    ]
+
+    def _runner(*_a: Any, **_kw: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(["wezterm"], 0, stdout=json.dumps(raw_panes), stderr="")
+
+    fake_exe = tmp_path / "wezterm"
+    fake_exe.write_text("", encoding="utf-8")
+    wez = terminal_control.WezTermCliBackend(executable=str(fake_exe), runner=_runner)
+    wez._select_socket = lambda **_kw: (sock, "wezterm:inc:1", False)  # type: ignore[method-assign]
+    panes, inc = wez.list_panes_with_incarnation()
+    assert inc == "wezterm:inc:1"
+    by_id = {p.pane_id: p for p in panes}
+    assert by_id[8].worktree_id == "pane-nine-9999" and by_id[8].worktree_from_tab_title is False
+    assert by_id[8].machine == "host-b/lin" and by_id[8].machine_from_tab_title is False
+    assert by_id[10].worktree_id == "pane-nine-9999" and by_id[10].worktree_from_tab_title is True
+    assert by_id[10].machine == "host-b/lin" and by_id[10].machine_from_tab_title is True
