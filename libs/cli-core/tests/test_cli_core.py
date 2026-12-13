@@ -610,3 +610,96 @@ def test_standalone_killswitch_reader_parity_with_agent_killswitch(
         assert _stdlib_table_guid_tripped(guid, env) is expected, f"no-yaml {idx}: {content!r}"
         monkeypatch.undo()
 
+
+def test_same_process_replay_preserves_nonzero_exit_and_bounds_procfs_less_probes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_cli_core import jobs as jobs_mod
+
+    db = tmp_path / "state" / "jobs.sqlite3"
+    ledger = JobLedger(db_path=db)
+
+    # 1. Concurrent same-process replays never reap the child or steal a nonzero exit status.
+    nonzero_cmd = [sys.executable, "-c", "import sys, time; time.sleep(0.12); sys.exit(7)"]
+    for round_idx in range(3):
+        key = f"nonzero-replay-{round_idx}"
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(
+                pool.map(
+                    lambda _, k=key: ledger.run_command(nonzero_cmd, idempotency_key=k),
+                    range(6),
+                )
+            )
+        assert all(rec.status == "failed" and rec.returncode == 7 for rec, _ in results)
+        persisted = ledger.get_job(results[0][0].job_id)
+        assert persisted is not None and persisted.status == "failed" and persisted.returncode == 7
+
+    # 2. On /proc-less POSIX (e.g. macOS), replay waiting throttles `ps` zombie probes and
+    #    uses bounded backoff instead of continuous subprocess churn.
+    ps_calls: list[int] = []
+    synthetic_owner = 424242
+    synthetic_child = 434343
+    live_pids = {synthetic_owner, synthetic_child}
+
+    def fake_kill(pid: int, sig: int) -> None:
+        assert sig == 0
+        if pid not in live_pids:
+            raise ProcessLookupError(pid)
+
+    def fake_run(
+        cmd: list[str], *args: object, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        assert cmd[:4] == ["ps", "-o", "stat=", "-p"]
+        target = int(cmd[4])
+        ps_calls.append(target)
+        if target in live_pids:
+            return subprocess.CompletedProcess(cmd, 0, stdout="S\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+    with ledger._connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO jobs (
+                job_id, name, command_json, cwd, parent_claim_ref, idempotency_key,
+                owner_pid, status, pid, returncode, stdout_path, stderr_path,
+                started_at, ended_at
+            ) VALUES (
+                'job-macos-wait', 'macos-wait', ?, ?, '', 'macos-wait-key', ?, 'running',
+                ?, NULL, '', '', '2026-01-01T00:00:00Z', NULL
+            )
+            """,
+            (
+                json.dumps(nonzero_cmd),
+                str(Path.cwd().resolve()),
+                synthetic_owner,
+                synthetic_child,
+            ),
+        )
+
+    import os
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(jobs_mod, "_HAS_PROCFS", False)
+    monkeypatch.setattr(os, "kill", fake_kill, raising=False)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    def finish_job() -> None:
+        time.sleep(0.55)
+        live_pids.discard(synthetic_child)
+        ledger._finalize_job_row("job-macos-wait", "failed", 7)
+
+    finisher = threading.Thread(target=finish_job)
+    finisher.start()
+    waited_rec, _ = ledger.run_command(nonzero_cmd, idempotency_key="macos-wait-key")
+    finisher.join(timeout=3.0)
+
+    assert waited_rec.status == "failed" and waited_rec.returncode == 7
+    # Over a 0.55s wait with 0.50s TTL across 2 external PIDs, at most 4 `ps` probes run
+    # (vs ~55 subprocesses under an unthrottled 20ms loop).
+    assert 1 <= len(ps_calls) <= 4, f"Unexpected ps churn: {len(ps_calls)} calls ({ps_calls})"
+
+

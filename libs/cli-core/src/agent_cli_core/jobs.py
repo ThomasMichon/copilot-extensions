@@ -137,8 +137,29 @@ class _WindowsJobScope:
         windll.kernel32.CloseHandle(h)
 
 
+_HAS_PROCFS: bool = sys.platform != "win32" and Path("/proc/self/stat").is_file()
+_PS_ZOMBIE_TTL_S: float = 0.50
+
+
+def _ps_pid_not_zombie(pid: int) -> bool:
+    try:
+        ps_proc = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    stat_out = (ps_proc.stdout or "").strip().upper()
+    if ps_proc.returncode != 0 or not stat_out or stat_out.startswith("Z"):
+        return False
+    return True
+
+
 def pid_is_alive(pid: int) -> bool:
-    """Return True if ``pid`` is a live, non-zombie OS process."""
+    """Return True if ``pid`` is a live, non-zombie OS process without reaping it."""
     if pid <= 0:
         return False
     if sys.platform == "win32":
@@ -156,13 +177,6 @@ def pid_is_alive(pid: int) -> bool:
         finally:
             windll.kernel32.CloseHandle(ctypes.c_void_p(h))
 
-    waitpid = getattr(os, "waitpid", None)
-    wnohang = int(getattr(os, "WNOHANG", 1))
-    if callable(waitpid):
-        with contextlib.suppress(ChildProcessError, OSError):
-            wpid, _ = waitpid(pid, wnohang)
-            if wpid == pid:
-                return False
     try:
         os.kill(pid, 0)
     except PermissionError:
@@ -170,10 +184,12 @@ def pid_is_alive(pid: int) -> bool:
     except OSError:
         return False
 
-    proc_stat = Path(f"/proc/{pid}/stat")
-    if proc_stat.is_file():
+    if pid == os.getpid():
+        return True
+
+    if _HAS_PROCFS:
         try:
-            stat_txt = proc_stat.read_text(encoding="utf-8", errors="replace")
+            stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
         except OSError:
             return False
         rpar = stat_txt.rfind(")")
@@ -183,23 +199,37 @@ def pid_is_alive(pid: int) -> bool:
                 return False
         return True
 
-    try:
-        ps_proc = subprocess.run(
-            ["ps", "-o", "stat=", "-p", str(pid)],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return True
-    stat_out = (ps_proc.stdout or "").strip().upper()
-    if ps_proc.returncode != 0 or not stat_out or stat_out.startswith("Z"):
-        return False
-    return True
+    return _ps_pid_not_zombie(pid)
 
 
 _pid_is_alive = pid_is_alive
+
+
+def _probe_wait_pid(pid: int, ps_alive_until: dict[int, float]) -> bool:
+    """Check PID liveness during replay waits without reaping or ``ps`` churn."""
+    if _pid_is_alive is not pid_is_alive:
+        return _pid_is_alive(pid)
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if sys.platform == "win32" or _HAS_PROCFS:
+        return pid_is_alive(pid)
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        pass
+    except OSError:
+        ps_alive_until.pop(pid, None)
+        return False
+    now = time.monotonic()
+    if now < ps_alive_until.get(pid, 0.0):
+        return True
+    if _ps_pid_not_zombie(pid):
+        ps_alive_until[pid] = now + _PS_ZOMBIE_TTL_S
+        return True
+    ps_alive_until.pop(pid, None)
+    return False
 
 
 def _terminate_process_scope(
@@ -571,7 +601,11 @@ class JobLedger:
         self, existing_job: JobRecord, *, timeout: float | None
     ) -> tuple[JobRecord, list[JobArtifact]]:
         deadline = (time.monotonic() + timeout) if timeout is not None else None
+        ps_alive_until: dict[int, float] = {}
+        poll_sleep = 0.02
+        dead_owner_since: float | None = None
         dead_owner_polls = 0
+        child_exited_since: float | None = None
         child_exited_polls = 0
         current = existing_job
         while current.status == "running" and current.ended_at is None:
@@ -579,9 +613,15 @@ class JobLedger:
             if recovered is not None:
                 current = recovered
                 break
-            if deadline is not None and time.monotonic() >= deadline:
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
                 break
-            time.sleep(0.02)
+            sleep_for = (
+                min(poll_sleep, max(0.0, deadline - now))
+                if deadline is not None
+                else poll_sleep
+            )
+            time.sleep(sleep_for)
             refreshed = self.get_job(current.job_id)
             if refreshed is None:
                 break
@@ -593,22 +633,38 @@ class JobLedger:
                 current = recovered
                 break
             owner_alive = (
-                _pid_is_alive(current.owner_pid)
+                _probe_wait_pid(current.owner_pid, ps_alive_until)
                 if current.owner_pid is not None
                 else False
             )
-            child_alive = current.pid is not None and _pid_is_alive(current.pid)
+            child_alive = (
+                current.pid is not None
+                and _probe_wait_pid(current.pid, ps_alive_until)
+            )
+            now = time.monotonic()
             if child_alive or (owner_alive and current.pid is None):
+                dead_owner_since = None
                 dead_owner_polls = 0
+                child_exited_since = None
                 child_exited_polls = 0
+                poll_sleep = min(0.20, poll_sleep * 1.6)
                 continue
+            poll_sleep = 0.05
             if owner_alive:
+                dead_owner_since = None
+                dead_owner_polls = 0
+                if child_exited_since is None:
+                    child_exited_since = now
                 child_exited_polls += 1
-                if child_exited_polls < 25:
+                if child_exited_polls < 2 or (now - child_exited_since) < 0.45:
                     continue
             else:
+                child_exited_since = None
+                child_exited_polls = 0
+                if dead_owner_since is None:
+                    dead_owner_since = now
                 dead_owner_polls += 1
-                if dead_owner_polls < 6:
+                if dead_owner_polls < 2 or (now - dead_owner_since) < 0.12:
                     continue
             recovered_late = self._recover_from_receipt(current)
             if recovered_late is not None:
