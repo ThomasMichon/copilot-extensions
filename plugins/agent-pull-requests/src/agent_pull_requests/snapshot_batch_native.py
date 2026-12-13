@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 CHECK_IDENTITY = "commit-check-suites-latest/v1"
 PREFIX_REFUSAL_PROTOCOL = "agent-worktrees.pr-snapshot-batch-refusal/v1"
 # A query admitted with less time than this cannot settle, leaving an unresolved fence.
-MINIMUM_QUERY_SECONDS = 10
+MINIMUM_QUERY_SECONDS = 25
 
 
 def qualify(value: object) -> None:
