@@ -13,7 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO
@@ -34,124 +34,15 @@ from ._job_models import (
     _utc_now_iso,
 )
 from ._job_models import (
+    _WindowsJobScope as _WindowsJobScope,
+)
+from ._job_models import (
     default_jobs_db_path as default_jobs_db_path,
 )
 
 _CREATE_NO_WINDOW = 0x08000000
 _CREATE_SUSPENDED = 0x00000004
-_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
-_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _STILL_ACTIVE = 259
-
-
-class _IO_COUNTERS(ctypes.Structure):
-    _fields_ = [
-        ("ReadOperationCount", ctypes.c_ulonglong),
-        ("WriteOperationCount", ctypes.c_ulonglong),
-        ("OtherOperationCount", ctypes.c_ulonglong),
-        ("ReadTransferCount", ctypes.c_ulonglong),
-        ("WriteTransferCount", ctypes.c_ulonglong),
-        ("OtherTransferCount", ctypes.c_ulonglong),
-    ]
-
-
-class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
-    _fields_ = [
-        ("PerProcessUserTimeLimit", ctypes.c_longlong),
-        ("PerJobUserTimeLimit", ctypes.c_longlong),
-        ("LimitFlags", ctypes.c_uint32),
-        ("MinimumWorkingSetSize", ctypes.c_size_t),
-        ("MaximumWorkingSetSize", ctypes.c_size_t),
-        ("ActiveProcessLimit", ctypes.c_uint32),
-        ("Affinity", ctypes.c_size_t),
-        ("PriorityClass", ctypes.c_uint32),
-        ("SchedulingClass", ctypes.c_uint32),
-    ]
-
-
-class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
-    _fields_ = [
-        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
-        ("IoInfo", _IO_COUNTERS),
-        ("ProcessMemoryLimit", ctypes.c_size_t),
-        ("JobMemoryLimit", ctypes.c_size_t),
-        ("PeakProcessMemoryUsed", ctypes.c_size_t),
-        ("PeakJobMemoryUsed", ctypes.c_size_t),
-    ]
-
-
-class _WindowsJobScope:
-    """Contain a spawned Windows process and its descendants in a kill-on-close Job."""
-
-    def __init__(self, handle: int = 0) -> None:
-        self._handle: int = handle
-
-    @classmethod
-    def open(cls) -> _WindowsJobScope:
-        if sys.platform != "win32":
-            return cls(0)
-        windll = getattr(ctypes, "windll", None)
-        if windll is None:
-            raise OSError("ctypes.windll is unavailable on Windows")
-        k32 = windll.kernel32
-        k32.CreateJobObjectW.restype = ctypes.c_void_p
-        raw_h = k32.CreateJobObjectW(None, None)
-        if not raw_h:
-            raise OSError("CreateJobObjectW failed while initializing job containment")
-        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if not k32.SetInformationJobObject(
-            ctypes.c_void_p(raw_h),
-            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-            ctypes.byref(info),
-            ctypes.sizeof(info),
-        ):
-            k32.CloseHandle(ctypes.c_void_p(raw_h))
-            raise OSError("SetInformationJobObject failed while configuring kill-on-close Job")
-        return cls(int(raw_h))
-
-    def assign(self, proc: subprocess.Popen[bytes]) -> None:
-        if sys.platform != "win32":
-            return
-        windll = getattr(ctypes, "windll", None)
-        proc_h = int(getattr(proc, "_handle", 0) or 0)
-        if not self._handle or not proc_h or windll is None:
-            raise OSError("Missing Windows Job or process handle for child assignment")
-        ok = bool(
-            windll.kernel32.AssignProcessToJobObject(
-                ctypes.c_void_p(self._handle), ctypes.c_void_p(proc_h)
-            )
-        )
-        if not ok:
-            raise OSError("AssignProcessToJobObject failed; refusing to resume uncontained child")
-
-    def resume(self, proc: subprocess.Popen[bytes]) -> None:
-        if sys.platform != "win32":
-            return
-        windll = getattr(ctypes, "windll", None)
-        proc_h = int(getattr(proc, "_handle", 0) or 0)
-        if not proc_h or windll is None:
-            raise OSError("Missing Windows process handle for child resume")
-        ntstatus = int(windll.ntdll.NtResumeProcess(ctypes.c_void_p(proc_h)))
-        if ntstatus != 0:
-            raise OSError(f"NtResumeProcess failed (ntstatus=0x{ntstatus & 0xFFFFFFFF:08x})")
-
-    def terminate_and_close(self) -> None:
-        windll = getattr(ctypes, "windll", None)
-        if not self._handle or sys.platform != "win32" or windll is None:
-            return
-        h = ctypes.c_void_p(self._handle)
-        self._handle = 0
-        windll.kernel32.TerminateJobObject(h, 1)
-        windll.kernel32.CloseHandle(h)
-
-    def close(self) -> None:
-        windll = getattr(ctypes, "windll", None)
-        if not self._handle or sys.platform != "win32" or windll is None:
-            return
-        h = ctypes.c_void_p(self._handle)
-        self._handle = 0
-        windll.kernel32.CloseHandle(h)
 
 
 _HAS_PROCFS: bool = sys.platform != "win32" and Path("/proc/self/stat").is_file()
@@ -303,13 +194,45 @@ def _drain_sentinel_pipe(sentinel_r: int | None, *, max_wait: float = 2.0) -> No
             break
 
 
+def _require_posix_sigchld_default() -> None:
+    if sys.platform == "win32":
+        return
+    sigchld = getattr(signal, "SIGCHLD", None)
+    if sigchld is not None and signal.getsignal(sigchld) != signal.SIG_DFL:
+        raise OSError("POSIX job custody requires the default SIGCHLD disposition")
+
+
+def _reap_owned_posix_child(
+    proc: subprocess.Popen[bytes], ownership_lost: list[bool]
+) -> int | None:
+    if proc.returncode is not None:
+        return proc.returncode
+    waitpid_fn = getattr(os, "waitpid", None)
+    if callable(waitpid_fn):
+        try:
+            wpid, wstatus = waitpid_fn(proc.pid, 0)
+        except ChildProcessError:
+            ownership_lost[0] = True
+            return None
+        if wpid != proc.pid:
+            ownership_lost[0] = True
+            return None
+        to_rc = getattr(os, "waitstatus_to_exitcode", None)
+        rc = int(to_rc(wstatus)) if callable(to_rc) else int(wstatus >> 8)
+        proc.returncode = rc
+        return rc
+    return proc.wait(timeout=5)
+
+
 def _wait_and_settle_posix_scope(
     proc: subprocess.Popen[bytes],
     sentinel_r: int | None,
     *,
     timeout: float | None,
     command: Sequence[str],
-) -> int:
+    ownership_lost: list[bool],
+    on_settling: Callable[[], None] | None = None,
+) -> int | None:
     """Wait for root exit without reaping, retire remaining group members, then reap root."""
     deadline = (time.monotonic() + timeout) if timeout is not None else None
     waitid_fn = getattr(os, "waitid", None)
@@ -317,29 +240,53 @@ def _wait_and_settle_posix_scope(
     wexited = getattr(os, "WEXITED", None)
     wnowait = getattr(os, "WNOWAIT", None)
     wnohang = int(getattr(os, "WNOHANG", 1))
+    has_waitid = (
+        callable(waitid_fn)
+        and p_pid is not None
+        and wexited is not None
+        and wnowait is not None
+    )
+    ps_alive_until: dict[int, float] = {}
     sleep_s = 0.005
 
     while proc.returncode is None:
-        if (
-            callable(waitid_fn)
-            and p_pid is not None
-            and wexited is not None
-            and wnowait is not None
-        ):
+        if has_waitid:
             try:
+                assert callable(waitid_fn) and p_pid is not None
+                assert wexited is not None and wnowait is not None
                 info = waitid_fn(p_pid, proc.pid, int(wexited) | int(wnowait) | wnohang)
                 if info is not None:
                     break
             except ChildProcessError:
+                ownership_lost[0] = True
                 break
             except OSError:
-                if not pid_is_alive(proc.pid):
-                    break
-        elif not pid_is_alive(proc.pid):
-            break
+                has_waitid = False
+                continue
+        else:
+            try:
+                os.kill(proc.pid, 0)
+            except PermissionError:
+                pass
+            except OSError:
+                ownership_lost[0] = True
+                break
+            if not _probe_wait_pid(proc.pid, ps_alive_until):
+                break
 
         now = time.monotonic()
         if deadline is not None and now >= deadline:
+            if not has_waitid:
+                ps_alive_until.pop(proc.pid, None)
+                try:
+                    os.kill(proc.pid, 0)
+                except PermissionError:
+                    pass
+                except OSError:
+                    ownership_lost[0] = True
+                    break
+                if not pid_is_alive(proc.pid):
+                    break
             raise subprocess.TimeoutExpired(list(command), timeout or 0.0)
         wait_step = (
             min(sleep_s, max(0.0, deadline - now)) if deadline is not None else sleep_s
@@ -347,20 +294,30 @@ def _wait_and_settle_posix_scope(
         time.sleep(wait_step)
         sleep_s = min(0.05, sleep_s * 1.5)
 
-    # While `proc.returncode is None`, the exited leader remains an unreaped zombie in our
-    # process table, so numeric PGID `proc.pid` cannot be reused while we retire descendants.
+    if on_settling is not None:
+        with contextlib.suppress(OSError, sqlite3.Error):
+            on_settling()
+
+    if ownership_lost[0]:
+        _drain_sentinel_pipe(sentinel_r, max_wait=2.0)
+        return None
+
+    # While `proc.returncode is None` and ownership is retained, the exited leader remains an
+    # unreaped zombie in our process table, pinning numeric PGID `proc.pid` against reuse.
     if sys.platform != "win32" and proc.returncode is None:
         kill_sig = int(getattr(signal, "SIGKILL", signal.SIGTERM))
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(proc.pid, kill_sig)
     _drain_sentinel_pipe(sentinel_r, max_wait=2.0)
-    return proc.wait(timeout=5)
+    return _reap_owned_posix_child(proc, ownership_lost)
 
 
 def _terminate_process_scope(
     proc: subprocess.Popen[bytes] | None,
     win_job: _WindowsJobScope,
     sentinel_r: int | None = None,
+    *,
+    ownership_lost: bool = False,
 ) -> None:
     if sys.platform == "win32":
         win_job.terminate_and_close()
@@ -370,16 +327,18 @@ def _terminate_process_scope(
                     proc.kill()
                 proc.wait(timeout=5)
         return
-    if proc is not None and proc.returncode is None:
-        kill_sig = int(getattr(signal, "SIGKILL", signal.SIGTERM))
-        try:
-            os.killpg(proc.pid, kill_sig)
-        except (ProcessLookupError, PermissionError, OSError):
-            with contextlib.suppress(OSError):
-                proc.kill()
+    if ownership_lost or proc is None or proc.returncode is not None:
         _drain_sentinel_pipe(sentinel_r, max_wait=2.0)
-        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-            proc.wait(timeout=5)
+        return
+    kill_sig = int(getattr(signal, "SIGKILL", signal.SIGTERM))
+    try:
+        os.killpg(proc.pid, kill_sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        with contextlib.suppress(OSError):
+            proc.kill()
+    _drain_sentinel_pipe(sentinel_r, max_wait=2.0)
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        proc.wait(timeout=5)
 
 
 class JobLedger:
@@ -444,6 +403,10 @@ class JobLedger:
                 conn.execute("ALTER TABLE jobs ADD COLUMN idempotency_key TEXT")
             if "owner_pid" not in cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN owner_pid INTEGER")
+            if "settling" not in cols:
+                conn.execute(
+                    "ALTER TABLE jobs ADD COLUMN settling INTEGER NOT NULL DEFAULT 0"
+                )
             conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency_key "
                 "ON jobs(idempotency_key) WHERE idempotency_key IS NOT NULL"
@@ -584,11 +547,23 @@ class JobLedger:
                 if "owner_pid" in row.keys() and row["owner_pid"] is not None
                 else None
             ),
+            settling=bool(
+                int(row["settling"])
+                if "settling" in row.keys() and row["settling"] is not None
+                else 0
+            ),
         )
 
     def _update_pid(self, job_id: str, pid: int) -> None:
         with self._connect() as conn:
             conn.execute("UPDATE jobs SET pid = ? WHERE job_id = ?", (pid, job_id))
+
+    def _mark_settling(self, job_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET settling = 1 WHERE job_id = ? AND status = 'running'",
+                (job_id,),
+            )
 
     def _outcome_receipt_path(self, job_id: str) -> Path:
         return self.logs_dir / f"{job_id}.outcome.json"
@@ -716,7 +691,8 @@ class JobLedger:
                 if child_exited_since is None:
                     child_exited_since = now
                 child_exited_polls += 1
-                if child_exited_polls < 2 or (now - child_exited_since) < 0.45:
+                grace_s = 5.0 if current.settling else 0.45
+                if child_exited_polls < 2 or (now - child_exited_since) < grace_s:
                     continue
             else:
                 child_exited_since = None
@@ -845,8 +821,10 @@ class JobLedger:
         proc: subprocess.Popen[bytes] | None = None
         sentinel_r: int | None = None
         sentinel_w: int | None = None
+        ownership_lost: list[bool] = [False]
         win_job = _WindowsJobScope(0)
         try:
+            _require_posix_sigchld_default()
             win_job = _WindowsJobScope.open()
             with (
                 _open_private_wb(stdout_file) as out_fh,
@@ -867,6 +845,7 @@ class JobLedger:
                     win_job.resume(proc)
                     try:
                         rc = proc.wait(timeout=timeout)
+                        self._mark_settling(job_id)
                         win_job.terminate_and_close()
                         status = "succeeded" if rc == 0 else "failed"
                     except subprocess.TimeoutExpired:
@@ -893,15 +872,31 @@ class JobLedger:
                     self._update_pid(job_id, proc.pid)
                     try:
                         rc = _wait_and_settle_posix_scope(
-                            proc, sentinel_r, timeout=timeout, command=command
+                            proc,
+                            sentinel_r,
+                            timeout=timeout,
+                            command=command,
+                            ownership_lost=ownership_lost,
+                            on_settling=lambda: self._mark_settling(job_id),
                         )
-                        status = "succeeded" if rc == 0 else "failed"
+                        status = (
+                            "succeeded"
+                            if (not ownership_lost[0] and rc == 0)
+                            else "failed"
+                        )
                     except subprocess.TimeoutExpired:
-                        _terminate_process_scope(proc, win_job, sentinel_r=sentinel_r)
+                        _terminate_process_scope(
+                            proc,
+                            win_job,
+                            sentinel_r=sentinel_r,
+                            ownership_lost=ownership_lost[0],
+                        )
                         rc = 124
                         status = "timed_out"
         except BaseException:
-            _terminate_process_scope(proc, win_job, sentinel_r=sentinel_r)
+            _terminate_process_scope(
+                proc, win_job, sentinel_r=sentinel_r, ownership_lost=ownership_lost[0]
+            )
             with contextlib.suppress(Exception):
                 with self._connect() as conn:
                     conn.execute(

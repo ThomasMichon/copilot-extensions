@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
+import subprocess
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -10,6 +13,119 @@ from pathlib import Path
 
 CE_PARENT_CLAIM_REF = "CE_PARENT_CLAIM_REF"
 CE_JOB_ID = "CE_JOB_ID"
+
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_ulonglong),
+        ("WriteOperationCount", ctypes.c_ulonglong),
+        ("OtherOperationCount", ctypes.c_ulonglong),
+        ("ReadTransferCount", ctypes.c_ulonglong),
+        ("WriteTransferCount", ctypes.c_ulonglong),
+        ("OtherTransferCount", ctypes.c_ulonglong),
+    ]
+
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_longlong),
+        ("PerJobUserTimeLimit", ctypes.c_longlong),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    ]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class _WindowsJobScope:
+    """Contain a spawned Windows process and its descendants in a kill-on-close Job."""
+
+    def __init__(self, handle: int = 0) -> None:
+        self._handle: int = handle
+
+    @classmethod
+    def open(cls) -> _WindowsJobScope:
+        if sys.platform != "win32":
+            return cls(0)
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            raise OSError("ctypes.windll is unavailable on Windows")
+        k32 = windll.kernel32
+        k32.CreateJobObjectW.restype = ctypes.c_void_p
+        raw_h = k32.CreateJobObjectW(None, None)
+        if not raw_h:
+            raise OSError("CreateJobObjectW failed while initializing job containment")
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(
+            ctypes.c_void_p(raw_h),
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        ):
+            k32.CloseHandle(ctypes.c_void_p(raw_h))
+            raise OSError("SetInformationJobObject failed while configuring kill-on-close Job")
+        return cls(int(raw_h))
+
+    def assign(self, proc: subprocess.Popen[bytes]) -> None:
+        if sys.platform != "win32":
+            return
+        windll = getattr(ctypes, "windll", None)
+        proc_h = int(getattr(proc, "_handle", 0) or 0)
+        if not self._handle or not proc_h or windll is None:
+            raise OSError("Missing Windows Job or process handle for child assignment")
+        ok = bool(
+            windll.kernel32.AssignProcessToJobObject(
+                ctypes.c_void_p(self._handle), ctypes.c_void_p(proc_h)
+            )
+        )
+        if not ok:
+            raise OSError("AssignProcessToJobObject failed; refusing to resume uncontained child")
+
+    def resume(self, proc: subprocess.Popen[bytes]) -> None:
+        if sys.platform != "win32":
+            return
+        windll = getattr(ctypes, "windll", None)
+        proc_h = int(getattr(proc, "_handle", 0) or 0)
+        if not proc_h or windll is None:
+            raise OSError("Missing Windows process handle for child resume")
+        ntstatus = int(windll.ntdll.NtResumeProcess(ctypes.c_void_p(proc_h)))
+        if ntstatus != 0:
+            raise OSError(f"NtResumeProcess failed (ntstatus=0x{ntstatus & 0xFFFFFFFF:08x})")
+
+    def terminate_and_close(self) -> None:
+        windll = getattr(ctypes, "windll", None)
+        if not self._handle or sys.platform != "win32" or windll is None:
+            return
+        h = ctypes.c_void_p(self._handle)
+        self._handle = 0
+        windll.kernel32.TerminateJobObject(h, 1)
+        windll.kernel32.CloseHandle(h)
+
+    def close(self) -> None:
+        windll = getattr(ctypes, "windll", None)
+        if not self._handle or sys.platform != "win32" or windll is None:
+            return
+        h = ctypes.c_void_p(self._handle)
+        self._handle = 0
+        windll.kernel32.CloseHandle(h)
 
 
 def _utc_now_iso() -> str:
@@ -74,6 +190,7 @@ class JobRecord:
     ended_at: str | None
     idempotency_key: str | None = None
     owner_pid: int | None = None
+    settling: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {

@@ -822,5 +822,139 @@ def test_sqlite_init_failure_reaped_pgid_guard_and_private_permissions(
         assert jobs_mod.pid_is_alive(bg_pid) is False
 
 
+def test_posix_ownership_loss_cached_owner_probe_and_long_settling_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import signal
+    import threading
+    import time
+
+    from agent_cli_core import jobs as jobs_mod
+
+    db = tmp_path / "state" / "jobs.sqlite3"
+    ledger = JobLedger(db_path=db)
+
+    # 1a. Non-default SIGCHLD disposition is rejected before launch on POSIX!
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(signal, "SIGCHLD", signal.SIGTERM, raising=False)
+    monkeypatch.setattr(signal, "getsignal", lambda _sig: signal.SIG_IGN)
+    with pytest.raises(OSError, match="SIGCHLD"):
+        ledger.run_command([sys.executable, "-c", "pass"])
+    assert ledger.list_jobs()[0].status == "failed"
+    monkeypatch.undo()
+
+    # 1b. Externally reaped child (`ChildProcessError`) marks ownership lost, avoids `killpg`,
+    #     and returns `None` (`failed`) instead of synthesizing exit code 0!
+    killpg_calls: list[int] = []
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(
+        os, "killpg", lambda pgid, _sig: killpg_calls.append(pgid), raising=False
+    )
+    def raise_echild(*_a: object) -> object:
+        raise ChildProcessError()
+
+    monkeypatch.setattr(os, "waitid", raise_echild, raising=False)
+    monkeypatch.setattr(os, "P_PID", 1, raising=False)
+    monkeypatch.setattr(os, "WEXITED", 4, raising=False)
+    monkeypatch.setattr(os, "WNOWAIT", 0x01000000, raising=False)
+
+    class _DummyPosixProc:
+        pid = 765432
+        returncode: int | None = None
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    lost = [False]
+    rc_stolen = jobs_mod._wait_and_settle_posix_scope(
+        _DummyPosixProc(),  # type: ignore[arg-type]
+        None,
+        timeout=1.0,
+        command=["cmd"],
+        ownership_lost=lost,
+    )
+    assert lost == [True] and rc_stolen is None and killpg_calls == []
+    jobs_mod._terminate_process_scope(
+        _DummyPosixProc(),  # type: ignore[arg-type]
+        jobs_mod._WindowsJobScope(0),
+        ownership_lost=True,
+    )
+    assert killpg_calls == []
+    monkeypatch.undo()
+
+    # 2. `/proc`-less, `waitid`-less POSIX owner loop caches `ps` probes (`<=2` probes across
+    #    a 0.35s run) AND performs an uncached check at the timeout boundary so a recently
+    #    exited zombie does not falsely raise `TimeoutExpired`!
+    ps_owner_calls: list[int] = []
+    child_zombie = [False]
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(jobs_mod, "_HAS_PROCFS", False)
+    monkeypatch.setattr(os, "waitid", None, raising=False)
+    monkeypatch.setattr(os, "kill", lambda _pid, _sig: None, raising=False)
+    monkeypatch.setattr(
+        os, "killpg", lambda pgid, _sig: killpg_calls.append(pgid), raising=False
+    )
+    monkeypatch.setattr(os, "waitpid", lambda pid, _opts: (pid, 0), raising=False)
+    monkeypatch.setattr(os, "waitstatus_to_exitcode", lambda st: st, raising=False)
+
+    def fake_ps(
+        cmd: list[str], *a: object, **kw: object
+    ) -> subprocess.CompletedProcess[str]:
+        ps_owner_calls.append(int(cmd[4]))
+        state = "Z\n" if child_zombie[0] else "S\n"
+        return subprocess.CompletedProcess(cmd, 0, stdout=state, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_ps)
+
+    def mark_zombie_before_deadline() -> None:
+        time.sleep(0.12)
+        child_zombie[0] = True
+
+    zt = threading.Thread(target=mark_zombie_before_deadline)
+    zt.start()
+    lost2 = [False]
+    rc_ok = jobs_mod._wait_and_settle_posix_scope(
+        _DummyPosixProc(),  # type: ignore[arg-type]
+        None,
+        timeout=0.22,
+        command=["cmd"],
+        ownership_lost=lost2,
+    )
+    zt.join(timeout=2.0)
+    assert rc_ok == 0 and lost2 == [False]
+    assert 1 <= len(ps_owner_calls) <= 2
+    monkeypatch.undo()
+
+    # 3. Same-key replay waits through an active `settling = 1` drain longer than 450 ms
+    #    (`0.80s`) instead of prematurely reporting `failed`!
+    fast_cmd = [sys.executable, "-c", "pass"]
+    with ledger._connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO jobs (
+                job_id, name, command_json, cwd, parent_claim_ref, idempotency_key,
+                owner_pid, settling, status, pid, returncode, stdout_path, stderr_path,
+                started_at, ended_at
+            ) VALUES (
+                'job-long-settle', 'settle', ?, ?, '', 'long-settle-key', ?, 1,
+                'running', -99, NULL, '', '', '2026-01-01T00:00:00Z', NULL
+            )
+            """,
+            (json.dumps(fast_cmd), str(Path.cwd().resolve()), os.getpid()),
+        )
+
+    def finish_after_long_drain() -> None:
+        time.sleep(0.80)
+        ledger._finalize_job_row("job-long-settle", "succeeded", 0)
+
+    dt = threading.Thread(target=finish_after_long_drain)
+    dt.start()
+    settled_replay, _ = ledger.run_command(fast_cmd, idempotency_key="long-settle-key")
+    dt.join(timeout=3.0)
+    assert settled_replay.status == "succeeded" and settled_replay.returncode == 0
+
+
+
 
 
