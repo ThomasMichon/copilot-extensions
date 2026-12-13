@@ -201,14 +201,17 @@ def _pr_matches_host(pr: tracking.PRRecord, target_host: str) -> bool:
         u_host = _canonicalize_authority(pr.url, repo_slug=(pr.repo or ""))
         if u_host:
             return u_host == want
-    if "://" in want or "/" in want:
-        return False
+    obs_base = getattr(pr, "head_observed_api_base", "") or ""
+    if obs_base:
+        obs_host = _canonicalize_authority(
+            obs_base, provider_name=(pr.provider or ""), repo_slug=(pr.repo or "")
+        )
+        if obs_host:
+            return obs_host == want
     prov = (pr.provider or "").strip().casefold()
     if want == "github.com":
         return prov in {"", "github"}
-    if prov == "github":
-        return False
-    return True
+    return False
 
 
 def _project_for_slug(
@@ -344,6 +347,7 @@ def _find_target_pr_and_owner(
     if head_branch:
         clean_head = head_branch.split(":", 1)[-1].strip()
         terminal_match: tuple[tracking.WorktreeRecord, tracking.PRRecord] | None = None
+        active_branch_match: tracking.WorktreeRecord | None = None
         branch_only_match: tracking.WorktreeRecord | None = None
         for rec in records:
             for pr in rec.prs:
@@ -360,12 +364,17 @@ def _find_target_pr_and_owner(
                     if not is_terminal:
                         return rec, (pr if eff_include_branch_pr else None)
                     terminal_match = (rec, pr)
-            if rec.branch == clean_head and branch_only_match is None:
-                branch_only_match = rec
-        if terminal_match is not None:
-            return terminal_match[0], None
+            if rec.branch == clean_head:
+                if rec.status == "active" and active_branch_match is None:
+                    active_branch_match = rec
+                elif branch_only_match is None:
+                    branch_only_match = rec
+        if active_branch_match is not None:
+            return active_branch_match, None
         if branch_only_match is not None:
             return branch_only_match, None
+        if terminal_match is not None:
+            return terminal_match[0], None
     return None, None
 
 

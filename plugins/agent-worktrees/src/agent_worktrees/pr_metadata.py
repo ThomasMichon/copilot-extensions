@@ -129,7 +129,7 @@ def update(
             if callable(auth_fn)
             else (prcfg.api_base or "").strip()
         )
-        resolved_host = auto_attribution._canonicalize_host(
+        resolved_host = auto_attribution._canonicalize_authority(
             raw_auth, provider_name=prcfg.provider
         )
 

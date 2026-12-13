@@ -539,5 +539,132 @@ def test_selectorless_pr_commands_and_unset_remote_head_default_branch(
         for p in tip_clean:
             p.unlink(missing_ok=True)
 
+    # 6. URL-less custom-host PR records compare `head_observed_api_base` (and do not match
+    #    arbitrary hosts without endpoint evidence); `branch_only_match` wins over an older
+    #    worktree's closed PR on a reused branch; and `pr_metadata.update_metadata` preserves
+    #    Gitea subpath authority (`/new-app`) when recovering frozen policy!
+    import dataclasses
+
+    from agent_worktrees import pr_metadata, providers
+
+    src_track_dir = cfg.tracking_dir("target-repo")
+    active_y = src_track_dir / "bright-sprocket-3c4d.yaml"
+    older_yaml = src_track_dir / "retired-hinge-9f9f.yaml"
+    older_rec = dataclasses.replace(
+        tracking.load_record(active_y),
+        worktree_id="retired-hinge-9f9f",
+        branch="worktree/retired-hinge-9f9f",
+        worktree_path=str(tmp_path / "retired-wt"),
+        status="finalized",
+        codename="retired-hinge-9f9f",
+        codename_source="built-in",
+        prs=[
+            tracking.PRRecord(
+                number=3,
+                repo="example/target-repo",
+                branch="feat/reused-across-wts",
+                state="closed",
+                closed_at="2026-12-10T00:00:00Z",
+                provider="github",
+            )
+        ],
+    )
+    tracking.save_record(older_rec, older_yaml)
+
+    active_r = tracking.load_record(active_y)
+    active_r.branch = "feat/reused-across-wts"
+    active_r.prs = [
+        tracking.PRRecord(
+            number=50,
+            repo="example/target-repo",
+            branch="feat/urlless-gitea",
+            url="",
+            head_observed_api_base="https://old-forge.example.com",
+            state="open",
+            provider="gitea",
+            attribution_mode="codename",
+            attribution_explicit=True,
+        ),
+        tracking.PRRecord(
+            number=51,
+            repo="example/target-repo",
+            branch="feat/urlless-no-ep",
+            url="",
+            state="open",
+            provider="gitea",
+            attribution_mode="codename",
+            attribution_explicit=True,
+        ),
+        tracking.PRRecord(
+            number=77,
+            repo="example/target-repo",
+            branch="feat/new-app-frozen",
+            url="https://forge.example.com/new-app/example/target-repo/pulls/77",
+            state="open",
+            provider="gitea",
+            attribution_mode="codename",
+            attribution_explicit=True,
+        ),
+    ]
+    tracking.save_record(active_r, active_y)
+
+    # Active worktree currently on `feat/reused-across-wts` wins over `older_rec`'s closed PR:
+    monkeypatch.setattr(cfg, "load_project_config", lambda _name: target_cfg)
+    resolved_src, _, _, _, _ = auto_attribution.resolve_source_and_agent_records(
+        "example/target-repo",
+        head_branch="feat/reused-across-wts",
+        target_host="github.com",
+        cwd=tmp_path,
+        config=target_cfg,
+        include_branch_pr=False,
+    )
+    assert resolved_src is not None and resolved_src.worktree_id == "bright-sprocket-3c4d"
+
+    # URL-less Gitea PR #50 (`old-forge`) and #51 (no endpoint) do NOT match `new-app`:
+    monkeypatch.setattr(cfg, "load_project_config", lambda _name: new_app_cfg)
+    for num_unmatched in (50, 51):
+        _, _, _, _, m_none = auto_attribution.resolve_source_and_agent_records(
+            "example/target-repo",
+            pr_number=num_unmatched,
+            target_host="https://forge.example.com/new-app",
+            config=new_app_cfg,
+        )
+        assert m_none is None
+
+    # `pr_metadata.update_metadata` on `/new-app` matches PR #77's frozen `codename` policy
+    # even though `new_app_cfg` now sets `source_attribution=False`:
+    gitea_77_state: dict[str, object] = {
+        "number": 77,
+        "base": {"repo": {"full_name": "example/target-repo"}},
+        "state": "open",
+        "merged": False,
+        "draft": False,
+        "title": "Subpath PR",
+        "body": "Markerless body",
+    }
+    monkeypatch.setattr(providers, "account_token_for_slug", lambda *_a, **_k: "gtok")
+    gitea_prov = providers.get_provider("gitea")
+
+    def _fake_gitea_curl(
+        method: str,
+        _url: str,
+        _token: str | None,
+        *,
+        payload: dict[str, str] | None = None,
+        **_kw: object,
+    ) -> tuple[int, str]:
+        if method == "PATCH" and payload is not None:
+            gitea_77_state.update(payload)
+        return 200, json.dumps(gitea_77_state)
+
+    monkeypatch.setattr(gitea_prov, "_curl", _fake_gitea_curl)
+    monkeypatch.setattr(providers, "get_provider", lambda _name: gitea_prov)
+    meta_77 = pr_metadata.update_metadata(
+        new_app_cfg, "example/target-repo", 77, body="Rewritten under new-app"
+    )
+    assert meta_77["ok"] is True
+    assert "codename=bright-sprocket-3c4d" in str(gitea_77_state["body"])
+
+
 
 
