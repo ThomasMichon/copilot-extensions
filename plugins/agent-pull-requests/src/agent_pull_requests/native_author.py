@@ -81,6 +81,12 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
             action="store_true",
             help="emit a structured DryRunPlan without mutating the pull request",
         )
+        if name in ("update", "comment", "review", "close"):
+            author.add_argument(
+                "--allow-mentions",
+                action="store_true",
+                help="preserve bare @mentions without inline-code neutralization",
+            )
         if name == "close":
             author.add_argument("--number", required=True, type=int)
             author.add_argument("--expected-head", required=True)

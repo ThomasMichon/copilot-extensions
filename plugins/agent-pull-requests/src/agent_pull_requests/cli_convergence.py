@@ -10,13 +10,11 @@ KillSwitch GUID.
 from __future__ import annotations
 
 import argparse
-import contextlib
-import hashlib
 import json
+import os
 import re
-import sqlite3
 import sys
-import time
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -31,6 +29,7 @@ from agent_cli_core import (
 )
 from agent_killswitch import tripped
 
+from .cli_idempotency import IdempotencyLedger
 from .github_contract import parse_repo_slug, validate_repo_slug
 from .github_peer import graphql_pr_args
 
@@ -71,13 +70,15 @@ LIST_QUERY = (
 )
 
 CHECKS_QUERY = (
-    "query($owner: String!, $name: String!, $number: Int!) { "
+    "query($owner: String!, $name: String!, $number: Int!, $cursor: String) { "
     "repository(owner: $owner, name: $name) { "
     "pullRequest(number: $number) { "
     "headRefOid "
     "commits(last: 1) { nodes { commit { statusCheckRollup { "
     "state "
-    "contexts(first: 100) { nodes { "
+    "contexts(first: 100, after: $cursor) { "
+    "pageInfo { hasNextPage endCursor } "
+    "nodes { "
     "__typename "
     "... on CheckRun { name status conclusion detailsUrl } "
     "... on StatusContext { context state targetUrl } "
@@ -85,8 +86,9 @@ CHECKS_QUERY = (
     "} } }"
 )
 
-_PROTECTED_SPAN_RE = re.compile(
-    r"(<!--[\s\S]*?-->|```+[\s\S]*?```+|~~~+[\s\S]*?~~~+|(`+)(?!`)[^\n]*?(?<!`)\2(?!`))"
+_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+_INLINE_PROTECTED_RE = re.compile(
+    r"(<!--[\s\S]*?-->|(`+)(?!`)[^\n]*?(?<!`)\2(?!`)|https?://[^\s<>\"\)\]]+)"
 )
 _BARE_MENTION_RE = re.compile(
     r"(?<![\w`/.-])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:/[A-Za-z0-9_.-]+)?)"
@@ -135,21 +137,88 @@ def _rewrite_tokens(tokens: list[str]) -> list[str]:
     return updated
 
 
+def _sanitize_unfenced_chunk(chunk: str) -> str:
+    if not chunk or "@" not in chunk:
+        return chunk
+    out: list[str] = []
+    pos = 0
+    for match in _INLINE_PROTECTED_RE.finditer(chunk):
+        start, end = match.span(1)
+        if start > pos:
+            out.append(_BARE_MENTION_RE.sub(r"`@\1`", chunk[pos:start]))
+        out.append(match.group(1))
+        pos = end
+    if pos < len(chunk):
+        out.append(_BARE_MENTION_RE.sub(r"`@\1`", chunk[pos:]))
+    return "".join(out)
+
+
 def sanitize_outbound_mentions(text: str) -> str:
     """Wrap bare ``@user`` / ``@org/team`` mentions in inline code outside code/URLs/emails."""
     if not text or "@" not in text or not convergence_enabled():
         return text
-    out: list[str] = []
-    pos = 0
-    for match in _PROTECTED_SPAN_RE.finditer(text):
-        start, end = match.span(1)
-        if start > pos:
-            out.append(_BARE_MENTION_RE.sub(r"`@\1`", text[pos:start]))
-        out.append(match.group(1))
-        pos = end
-    if pos < len(text):
-        out.append(_BARE_MENTION_RE.sub(r"`@\1`", text[pos:]))
-    return "".join(out)
+    lines = text.splitlines(keepends=True)
+    result: list[str] = []
+    unfenced: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in lines:
+        stripped_nl = line.rstrip("\r\n")
+        if fence_char:
+            result.append(line)
+            close_re = re.compile(
+                rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$"
+            )
+            if close_re.match(stripped_nl):
+                fence_char = ""
+                fence_len = 0
+            continue
+        open_m = _FENCE_OPEN_RE.match(stripped_nl)
+        if open_m is not None:
+            marker, info = open_m.group(1), open_m.group(2)
+            if marker[0] == "~" or "`" not in info:
+                if unfenced:
+                    result.append(_sanitize_unfenced_chunk("".join(unfenced)))
+                    unfenced.clear()
+                fence_char = marker[0]
+                fence_len = len(marker)
+                result.append(line)
+                continue
+        unfenced.append(line)
+    if unfenced:
+        result.append(_sanitize_unfenced_chunk("".join(unfenced)))
+    return "".join(result)
+
+
+def prepare_sanitized_namespace(
+    args: argparse.Namespace,
+) -> tuple[argparse.Namespace, list[Path]]:
+    """Sanitize outbound text and file-backed body/comment inputs unless opted out."""
+    copied = argparse.Namespace(**vars(args))
+    if not convergence_enabled() or bool(getattr(args, "allow_mentions", False)):
+        return copied, []
+    cleanup: list[Path] = []
+    for attr_name in ("title", "body", "comment"):
+        raw_val = getattr(copied, attr_name, None)
+        if isinstance(raw_val, str) and raw_val:
+            setattr(copied, attr_name, sanitize_outbound_mentions(raw_val))
+    has_claimant_dir = getattr(copied, "claimant_dir", None) is not None
+    from .native_author import anchor_caller_path
+
+    for file_attr in ("body_file", "comment_file"):
+        raw_path = getattr(copied, file_attr, None)
+        if not isinstance(raw_path, str) or not raw_path:
+            continue
+        anchored = Path(anchor_caller_path(raw_path, has_claimant_dir=has_claimant_dir))
+        original_text = anchored.read_text(encoding="utf-8")
+        sanitized_text = sanitize_outbound_mentions(original_text)
+        fd, tmp_name = tempfile.mkstemp(prefix="apr-sanitized-", suffix=".md")
+        tmp_path = Path(tmp_name)
+        cleanup.append(tmp_path)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(sanitized_text)
+        setattr(copied, file_attr, str(tmp_path))
+    return copied, cleanup
 
 
 def select_output_format(
@@ -229,9 +298,16 @@ def list_rows_from_payload(repo: str, payload: Mapping[str, Any]) -> list[dict[s
     return rows
 
 
-def checks_rows_from_payload(
+def graphql_checks_args(repo: str, number: int, *, cursor: str | None = None) -> list[str]:
+    gh_args = graphql_pr_args(repo, number, CHECKS_QUERY)
+    if cursor:
+        gh_args.extend(["-F", f"cursor={cursor}"])
+    return gh_args
+
+
+def checks_page_from_payload(
     repo: str, number: int, payload: Mapping[str, Any]
-) -> list[dict[str, object]]:
+) -> tuple[list[dict[str, object]], bool, str | None]:
     data = payload.get("data")
     repository = data.get("repository") if isinstance(data, Mapping) else None
     pr = repository.get("pullRequest") if isinstance(repository, Mapping) else None
@@ -249,10 +325,17 @@ def checks_rows_from_payload(
                 rollup = cand
     rollup_state = str(rollup.get("state") or "").lower() if rollup is not None else ""
     ctx_container = rollup.get("contexts") if rollup is not None else None
+    page_info = ctx_container.get("pageInfo") if isinstance(ctx_container, Mapping) else None
+    has_next = bool(page_info.get("hasNextPage")) if isinstance(page_info, Mapping) else False
+    end_cursor = (
+        str(page_info.get("endCursor") or "") or None
+        if isinstance(page_info, Mapping)
+        else None
+    )
     ctx_nodes = ctx_container.get("nodes") if isinstance(ctx_container, Mapping) else []
     rows: list[dict[str, object]] = []
     if not isinstance(ctx_nodes, list):
-        return rows
+        return rows, False, None
     for ctx in ctx_nodes:
         if not isinstance(ctx, Mapping):
             continue
@@ -286,6 +369,13 @@ def checks_rows_from_payload(
                     "details_url": str(ctx.get("detailsUrl") or ""),
                 }
             )
+    return rows, has_next, end_cursor
+
+
+def checks_rows_from_payload(
+    repo: str, number: int, payload: Mapping[str, Any]
+) -> list[dict[str, object]]:
+    rows, _, _ = checks_page_from_payload(repo, number, payload)
     return rows
 
 
@@ -309,6 +399,7 @@ def build_mutation_dry_run(args: argparse.Namespace) -> DryRunPlan:
     cmd = str(getattr(args, "command", "") or "")
     repo = str(getattr(args, "repo", "") or "")
     num = getattr(args, "number", None)
+    allow_mentions = bool(getattr(args, "allow_mentions", False))
     target = f"{repo}#{num}" if isinstance(num, int) and num > 0 else repo
     tier = (
         Tier.DESTRUCTIVE
@@ -319,10 +410,16 @@ def build_mutation_dry_run(args: argparse.Namespace) -> DryRunPlan:
     if isinstance(num, int) and num > 0:
         step["number"] = num
     if cmd == "create":
+        raw_title = str(getattr(args, "title", "") or "")
         step["head"] = str(getattr(args, "head", "") or "")
         step["base"] = getattr(args, "base", None)
-        step["title"] = sanitize_outbound_mentions(str(getattr(args, "title", "") or ""))
+        step["title"] = (
+            raw_title if allow_mentions else sanitize_outbound_mentions(raw_title)
+        )
         step["draft"] = bool(getattr(args, "draft", False))
+    elif cmd == "push":
+        step["head"] = str(getattr(args, "head", "") or "")
+        step["expected_head"] = str(getattr(args, "expected_head", "") or "")
     elif cmd == "merge":
         step["method"] = str(getattr(args, "method", "squash") or "squash")
         step["consent"] = bool(getattr(args, "consent", False))
@@ -341,86 +438,6 @@ def record_created_pr_artifact(repo: str, number: int, url: str) -> None:
     if not convergence_enabled() or number <= 0 or not repo:
         return
     record_emergent_artifact("pr", f"{repo}#{number}", metadata={"url": url})
-
-
-class IdempotencyLedger:
-    """Scoped SQLite-WAL idempotency store for ``agent-pull-requests --key`` mutations."""
-
-    def __init__(self, db_path: Path | None = None) -> None:
-        if db_path is None:
-            from .watch_daemon import state_dir
-
-            db_path = state_dir() / "idempotency.sqlite3"
-        self._db_path = db_path
-
-    def _connect(self) -> sqlite3.Connection:
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self._db_path), timeout=5.0)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS mutation_receipts ("
-            "scope TEXT NOT NULL, "
-            "idem_key TEXT NOT NULL, "
-            "payload_sha256 TEXT NOT NULL, "
-            "response_json TEXT NOT NULL, "
-            "recorded_at REAL NOT NULL, "
-            "PRIMARY KEY (scope, idem_key))"
-        )
-        return conn
-
-    @staticmethod
-    def fingerprint(payload: Mapping[str, object]) -> str:
-        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
-
-    def lookup(
-        self, scope: str, idem_key: str, payload_sha256: str
-    ) -> dict[str, Any] | None:
-        clean_key = idem_key.strip()
-        if not clean_key:
-            return None
-        with contextlib.closing(self._connect()) as conn, conn:
-            row = conn.execute(
-                "SELECT payload_sha256, response_json FROM mutation_receipts "
-                "WHERE scope = ? AND idem_key = ?",
-                (scope, clean_key),
-            ).fetchone()
-        if row is None:
-            return None
-        stored_hash, raw_json = str(row[0]), str(row[1])
-        if stored_hash != payload_sha256:
-            raise ValueError(
-                f"idempotency --key {clean_key!r} was already used for {scope} "
-                "with different parameters"
-            )
-        parsed = json.loads(raw_json)
-        if not isinstance(parsed, dict):
-            return None
-        replay = dict(parsed)
-        replay["replayed"] = True
-        if "created" in replay or scope.startswith("create:"):
-            replay["created"] = False
-        return replay
-
-    def store(
-        self,
-        scope: str,
-        idem_key: str,
-        payload_sha256: str,
-        response: Mapping[str, Any],
-    ) -> None:
-        clean_key = idem_key.strip()
-        if not clean_key:
-            return
-        serialized = json.dumps(dict(response), sort_keys=True)
-        with contextlib.closing(self._connect()) as conn, conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO mutation_receipts "
-                "(scope, idem_key, payload_sha256, response_json, recorded_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (scope, clean_key, payload_sha256, serialized, time.time()),
-            )
 
 
 def _emit_error(
@@ -467,9 +484,24 @@ def run_checks(
     if type(args.number) is not int or args.number < 1:
         _emit_error("--number must be positive", repo=args.repo, json_mode=want_json)
         return 2
+    rows: list[dict[str, object]] = []
+    cursor: str | None = None
     try:
-        payload = gh_runner(args.repo, graphql_pr_args(args.repo, args.number, CHECKS_QUERY))
-        rows = checks_rows_from_payload(args.repo, args.number, payload)
+        for _page in range(50):
+            payload = gh_runner(
+                args.repo, graphql_checks_args(args.repo, args.number, cursor=cursor)
+            )
+            page_rows, has_next, next_cursor = checks_page_from_payload(
+                args.repo, args.number, payload
+            )
+            rows.extend(page_rows)
+            if not has_next:
+                break
+            if not next_cursor or next_cursor == cursor:
+                raise RuntimeError("GitHub statusCheckRollup pagination stalled without cursor")
+            cursor = next_cursor
+        else:
+            raise RuntimeError("GitHub statusCheckRollup exceeded 5000 check contexts")
     except (RuntimeError, ValueError, OSError) as exc:
         _emit_error(str(exc), repo=args.repo, json_mode=want_json, number=args.number)
         return 1
@@ -491,15 +523,25 @@ def run_converged_create(
     github_create: Callable[[str, str, str | None, str, str, bool], dict[str, Any]],
     journal_claim: Callable[..., str | None],
 ) -> int:
-    allow_mentions = bool(getattr(args, "allow_mentions", False))
-    eff_title = (
-        args.title if allow_mentions else sanitize_outbound_mentions(str(args.title or ""))
-    )
-    eff_body = (
-        args.body if allow_mentions else sanitize_outbound_mentions(str(args.body or ""))
-    )
+    is_dry = bool(getattr(args, "dry_run", False))
+    raw_key = str(getattr(args, "key", "") or "").strip()
+    if is_dry and not convergence_enabled():
+        _emit_error(
+            "--dry-run on create is disabled by killswitch; refusing to execute a real mutation",
+            repo=args.repo,
+            json_mode=bool(args.json),
+        )
+        return 2
+    if raw_key and not convergence_enabled():
+        _emit_error(
+            "--key on create is disabled by killswitch; refusing unkeyed execution",
+            repo=args.repo,
+            json_mode=bool(args.json),
+        )
+        return 2
+
     if args.worktrees_command is not None:
-        if getattr(args, "dry_run", False) and convergence_enabled():
+        if is_dry:
             try:
                 from .native_author import claimant_run_kwargs
 
@@ -517,10 +559,24 @@ def run_converged_create(
             plan = build_mutation_dry_run(args)
             print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
             return 0
-        forwarded = argparse.Namespace(**vars(args))
-        forwarded.title = eff_title
-        forwarded.body = eff_body
-        return native_runner(forwarded)
+        try:
+            forwarded, cleanup = prepare_sanitized_namespace(args)
+        except OSError as exc:
+            _emit_error(str(exc), repo=args.repo, json_mode=bool(args.json))
+            return 1
+        try:
+            return native_runner(forwarded)
+        finally:
+            for tmp in cleanup:
+                tmp.unlink(missing_ok=True)
+
+    allow_mentions = bool(getattr(args, "allow_mentions", False))
+    eff_title = (
+        args.title if allow_mentions else sanitize_outbound_mentions(str(args.title or ""))
+    )
+    eff_body = (
+        args.body if allow_mentions else sanitize_outbound_mentions(str(args.body or ""))
+    )
 
     if (
         any(
@@ -557,7 +613,6 @@ def run_converged_create(
             print(claimant_refusal, file=sys.stderr)
         return 2
 
-    raw_key = str(getattr(args, "key", "") or "").strip()
     scope = f"create:github:{args.repo.casefold()}"
     fp = IdempotencyLedger.fingerprint(
         {
@@ -570,35 +625,43 @@ def run_converged_create(
             "worktree_id": worktree_id,
         }
     )
-    ledger = IdempotencyLedger() if (raw_key and convergence_enabled()) else None
-    if ledger is not None:
-        try:
-            cached = ledger.lookup(scope, raw_key, fp)
-        except ValueError as exc:
-            _emit_error(str(exc), repo=args.repo, json_mode=bool(args.json))
-            return 2
-    else:
-        cached = None
-
-    if getattr(args, "dry_run", False) and convergence_enabled():
+    ledger = IdempotencyLedger() if raw_key else None
+    if is_dry:
+        if ledger is not None:
+            try:
+                ledger.lookup(scope, raw_key, fp)
+            except ValueError as exc:
+                _emit_error(str(exc), repo=args.repo, json_mode=bool(args.json))
+                return 2
         plan = build_mutation_dry_run(args)
         print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
         return 0
 
-    if cached is not None:
-        if args.json:
-            print(json.dumps(cached, indent=2, sort_keys=True))
-        else:
-            print(f"replayed: {cached.get('url', '')}")
-        return 0
+    token = ""
+    if ledger is not None:
+        try:
+            token, cached = ledger.acquire_or_wait(scope, raw_key, fp)
+        except (ValueError, RuntimeError) as exc:
+            _emit_error(str(exc), repo=args.repo, json_mode=bool(args.json))
+            return 2
+        if cached is not None:
+            if args.json:
+                print(json.dumps(cached, indent=2, sort_keys=True))
+            else:
+                print(f"replayed: {cached.get('url', '')}")
+            return 0
 
     try:
         result = github_create(
             args.repo, args.head, args.base, eff_title, eff_body, bool(args.draft)
         )
-    except RuntimeError as exc:
-        _emit_error(str(exc), repo=args.repo, json_mode=bool(args.json))
-        return 1
+    except Exception as exc:
+        if ledger is not None:
+            ledger.release_failed(scope, raw_key, token)
+        if isinstance(exc, RuntimeError):
+            _emit_error(str(exc), repo=args.repo, json_mode=bool(args.json))
+            return 1
+        raise
 
     claim_note = f"PR #{result['number']} ({result['repo']})"
     claim_error = (
@@ -615,7 +678,7 @@ def run_converged_create(
         )
     record_created_pr_artifact(str(result["repo"]), int(result["number"]), str(result["url"]))
     if ledger is not None:
-        ledger.store(scope, raw_key, fp, {**result, "created": True})
+        ledger.complete(scope, raw_key, token, {**result, "created": True})
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
@@ -663,6 +726,14 @@ def run_converged_merge(
         return 2
 
     raw_key = str(getattr(args, "key", "") or "").strip()
+    if raw_key and not convergence_enabled():
+        _emit_error(
+            "--key on merge is disabled by killswitch; refusing unkeyed execution",
+            repo=args.repo,
+            json_mode=bool(args.json),
+            number=args.number,
+        )
+        return 2
     scope = f"merge:github:{args.repo.casefold()}:{args.number}"
     fp = IdempotencyLedger.fingerprint(
         {
@@ -673,11 +744,12 @@ def run_converged_merge(
             "delete_branch": bool(args.delete_branch),
         }
     )
-    ledger = IdempotencyLedger() if (raw_key and convergence_enabled()) else None
+    ledger = IdempotencyLedger() if raw_key else None
+    token = ""
     if ledger is not None:
         try:
-            cached = ledger.lookup(scope, raw_key, fp)
-        except ValueError as exc:
+            token, cached = ledger.acquire_or_wait(scope, raw_key, fp)
+        except (ValueError, RuntimeError) as exc:
             _emit_error(str(exc), repo=args.repo, json_mode=bool(args.json), number=args.number)
             return 2
         if cached is not None:
@@ -691,11 +763,15 @@ def run_converged_merge(
         result = github_merge(
             args.repo, args.number, args.method, bool(args.auto), bool(args.delete_branch)
         )
-    except RuntimeError as exc:
-        _emit_error(str(exc), repo=args.repo, json_mode=bool(args.json), number=args.number)
-        return 1
+    except Exception as exc:
+        if ledger is not None:
+            ledger.release_failed(scope, raw_key, token)
+        if isinstance(exc, RuntimeError):
+            _emit_error(str(exc), repo=args.repo, json_mode=bool(args.json), number=args.number)
+            return 1
+        raise
     if ledger is not None:
-        ledger.store(scope, raw_key, fp, result)
+        ledger.complete(scope, raw_key, token, result)
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
