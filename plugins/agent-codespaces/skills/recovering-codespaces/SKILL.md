@@ -19,9 +19,7 @@ semantics. `agent-bridge` owns session liveness and reattachment.
 `borrowing-codespaces` owns claims and lease semantics. This skill supplies only
 the destructive-recovery safety gates and ordered orchestration.
 
-Use the exact `argv` from the agent-codespaces session command catalog for
-CodeSpace operations. Append the arguments shown below; never substitute a same-named command
-found through `PATH`.
+Invoke the plugin CLI directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 ## Diagnose: disconnect or corruption
 
@@ -82,7 +80,7 @@ When normal finalization cannot operate on a proven-corrupt resource and the
 audit gates passed:
 
 ```bash
-<agent-codespaces catalog argv[0]> delete <name> --force
+agent-codespaces delete <name> --force
 ```
 
 Use the lifecycle's normal finalize/delete path whenever it remains available.

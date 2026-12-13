@@ -24,11 +24,7 @@ description: >
 
 # Envisioning
 
-Use the exact `argv[0]` from the agent-worktrees session command catalog for
-the state-root operation below. Replace
-`<agent-worktrees catalog argv[0]>` with the raw path and quote it at the shell
-call site on POSIX; in PowerShell invoke it as
-`& "<agent-worktrees catalog argv[0]>" <args>`.
+Invoke `agent-worktrees` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 A **vision** is a persistent, self-consistent statement of what a system,
 service, tool, or product is *ultimately meant to be*: its purpose, its
@@ -181,7 +177,7 @@ a stateless harness sets implicitly. In that case, visions split by subject.
 Resolve the **state root** first:
 
 ```
-<agent-worktrees catalog argv[0]> state-root --json    # source/repo/stateless/requires_external/bound
+agent-worktrees state-root --json    # source/repo/stateless/requires_external/bound
 ```
 
 - A vision **about the harness's own build-out** (how the shareable harness/tool

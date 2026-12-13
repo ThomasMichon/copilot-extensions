@@ -22,12 +22,7 @@ description: >
 
 # agent-vault Setup
 
-Use installer paths below for install, update, supervision, status, and
-uninstall: those are explicit management boundaries that run outside session
-command context. For runtime CLI checks, use the exact `argv[0]` from the
-plugin's session command catalog. Replace
-`<agent-vault catalog argv[0]>` with that path; in PowerShell invoke it as
-`& "<agent-vault catalog argv[0]>" <args>`.
+Invoke `agent-vault` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 `agent-vault` is a runtime plugin: a Python package/venv, binstub(s), and an
 optional always-on local daemon. It is also **standalone**: setup does not depend
@@ -162,9 +157,9 @@ There is no `doctor` subcommand today. Use installer status plus these runtime
 checks:
 
 ```bash
-<agent-vault catalog argv[0]> which --json
-<agent-vault catalog argv[0]> ping
-<agent-vault catalog argv[0]> cache-status --json
+agent-vault which --json
+agent-vault ping
+agent-vault cache-status --json
 ```
 
 Common findings:
@@ -184,14 +179,14 @@ After install/stamp, configure the database before reading entries:
 
 ```powershell
 $env:KPDB = "C:\Users\you\Secrets\vault.kdbx"
-& "<agent-vault catalog argv[0]>" which
-& "<agent-vault catalog argv[0]>" unlock
+agent-vault which
+agent-vault unlock
 ```
 
 ```bash
 export KPDB="$HOME/Secrets/vault.kdbx"
-<agent-vault catalog argv[0]> which
-<agent-vault catalog argv[0]> unlock
+agent-vault which
+agent-vault unlock
 ```
 
 For multi-vault setup, use the payload-local `vault add` and

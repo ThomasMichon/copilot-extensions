@@ -22,14 +22,7 @@ description: >
 
 # Copilot Extensions Setup
 
-Use the exact `argv[0]` from each plugin's session command catalog for
-interactive checks and configuration below. Replace the
-`<agent-worktrees catalog argv[0]>`, `<agent-bridge catalog argv[0]>`,
-`<agent-codespaces catalog argv[0]>`, `<agent-containers catalog argv[0]>`,
-and `<agent-mcp catalog argv[0]>` placeholders with their published paths.
-Substitute each raw path, then quote it at its shell call site.
-Installer, service, and unified-update commands explicitly labeled as
-management boundaries remain literal global-wrapper invocations.
+Invoke `agent-bridge`, `agent-codespaces`, `agent-containers`, `agent-mcp`, `agent-worktrees` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 Install and adopt flows for the **core runtime** copilot-extensions plugins
 (the bridge **mesh** plus standalone agent-mcp). The full suite is larger — see
@@ -294,7 +287,7 @@ rosters, and `terminal_profiles` selection in config. They are written to
 
 ```bash
 {repo-name}              # launches worktree picker
-<agent-worktrees catalog argv[0]> status   # shows adopted repo
+agent-worktrees status   # shows adopted repo
 ```
 
 ---
@@ -366,8 +359,8 @@ plugin-owned versions.
 ### Verify
 
 ```bash
-<agent-bridge catalog argv[0]> version
-<agent-bridge catalog argv[0]> status
+agent-bridge version
+agent-bridge status
 ```
 
 ### Other Actions
@@ -397,11 +390,11 @@ profile** in `~/.agent-bridge/config.yaml` pointing to the same <!-- marketplace
 
 ```bash
 # Auto-discovers machines.yaml (the roster is derived from it)
-<agent-bridge catalog argv[0]> config adopt --repo /path/to/repo --profile multi-machine system
+agent-bridge config adopt --repo /path/to/repo --profile multi-machine system
 
 # Verify
-<agent-bridge catalog argv[0]> config show
-<agent-bridge catalog argv[0]> config validate
+agent-bridge config show
+agent-bridge config validate
 ```
 
 ### Auto-Discovery Paths
@@ -430,7 +423,7 @@ guide the user interactively through:
 ### Explicit Paths
 
 ```bash
-<agent-bridge catalog argv[0]> config adopt \
+agent-bridge config adopt \
   --repo /path/to/repo --profile multi-machine system \
   --machines-yaml /custom/machines.yaml \
   --agents-config /custom/agents.json
@@ -439,8 +432,8 @@ guide the user interactively through:
 ### Multiple Repos
 
 ```bash
-<agent-bridge catalog argv[0]> config adopt --repo ~/src/my-project --profile my-project
-<agent-bridge catalog argv[0]> config adopt --repo ~/src/dotfiles --profile dotfiles
+agent-bridge config adopt --repo ~/src/my-project --profile my-project
+agent-bridge config adopt --repo ~/src/dotfiles --profile dotfiles
 ```
 
 ### After Adopt
@@ -455,14 +448,14 @@ agent-bridge service restart # marketplace-isolation: allow service-management
 systemctl --user restart agent-bridge.service  # marketplace-isolation: allow deployed-runtime-diagnostics
 
 # Then verify
-<agent-bridge catalog argv[0]> machines
-<agent-bridge catalog argv[0]> agents
+agent-bridge machines
+agent-bridge agents
 ```
 
 ### Remove a Profile
 
 ```bash
-<agent-bridge catalog argv[0]> config remove my-profile
+agent-bridge config remove my-profile
 ```
 
 ---
@@ -498,11 +491,11 @@ copilot plugin install agent-bridge@copilot-extensions
 #    -> pulls in agent-codespaces + agent-containers for the
 #       codespace: / container: resolvers
 # 4. Wire topology
-<agent-bridge catalog argv[0]> config adopt --repo /path/to/repo --profile my-control-harness
+agent-bridge config adopt --repo /path/to/repo --profile my-control-harness
 
 # 5. Install agent-codespaces runtime      (optional-plugins-setup.md §5)
 # 6. Adopt the repo for codespaces         (optional-plugins-setup.md §6)
-cs='<agent-codespaces catalog argv[0]>'
+cs='agent-codespaces'
 cd /path/to/repo && "$cs" config adopt
 
 # 7. Install agent-containers runtime      (optional-plugins-setup.md §7)
@@ -512,10 +505,10 @@ cd /path/to/repo && "$cs" config adopt
 agent-bridge start  # marketplace-isolation: allow service-management
 
 # 10. Verify everything
-<agent-worktrees catalog argv[0]> --version && <agent-worktrees catalog argv[0]> status
-<agent-bridge catalog argv[0]> version && <agent-bridge catalog argv[0]> machines && <agent-bridge catalog argv[0]> agents
-<agent-codespaces catalog argv[0]> version && <agent-codespaces catalog argv[0]> status
-<agent-containers catalog argv[0]> version && <agent-containers catalog argv[0]> fleet
+agent-worktrees --version && agent-worktrees status
+agent-bridge version && agent-bridge machines && agent-bridge agents
+agent-codespaces version && agent-codespaces status
+agent-containers version && agent-containers fleet
 # agent-mcp status   # if installed
 ```
 

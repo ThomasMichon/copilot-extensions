@@ -13,17 +13,17 @@ metadata commit whose **OID is the fencing token**; release appends a
 **tombstone** (ABA-safe); every read strictly validates linear history.
 
 ```bash
-<agent-worktrees catalog argv[0]> lease acquire <kind> <key> --holder <ref> [--ttl N]  # atomic CAS
-<agent-worktrees catalog argv[0]> lease renew   <kind> <key> --token <oid> [--ttl N]   # keep the grip
-<agent-worktrees catalog argv[0]> lease release <kind> <key> --token <oid>             # tombstone
-<agent-worktrees catalog argv[0]> lease inspect <kind> <key>                           # current record
-<agent-worktrees catalog argv[0]> lease list [--kind <kind>]                           # fabric-wide view
+agent-worktrees lease acquire <kind> <key> --holder <ref> [--ttl N]  # atomic CAS
+agent-worktrees lease renew   <kind> <key> --token <oid> [--ttl N]   # keep the grip
+agent-worktrees lease release <kind> <key> --token <oid>             # tombstone
+agent-worktrees lease inspect <kind> <key>                           # current record
+agent-worktrees lease list [--kind <kind>]                           # fabric-wide view
 ```
 
 - **Holder** = the qualified **ClaimRef** (`machine/project/worktree_id[#session]`),
-  from `<agent-worktrees catalog argv[0]> get owner-ref` — directly resolvable for stale-takeover.
+  from `agent-worktrees get owner-ref` — directly resolvable for stale-takeover.
 - **Store origin** = the resolved lease store repo, from
-  `<agent-worktrees catalog argv[0]> get lease-origin` (the `AGENT_WORKTREES_LEASE_ORIGIN` override,
+  `agent-worktrees get lease-origin` (the `AGENT_WORKTREES_LEASE_ORIGIN` override,
   else the bound control-plane/knowledge repo's origin). The current project's
   source remote is never an implicit fallback. Every agent of one harness
   resolves the **same** explicitly selected origin — so coordination is
