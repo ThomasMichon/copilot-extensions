@@ -93,11 +93,11 @@ def installed_gaps(
             for name in _RESOLVERS if (root / directory / name).is_file()
         ]
         gaps = _unmarked(files)
-        if (
-            app == "agent-index" and app in active
-            and selected is not None and selected.name in ("runtime-gate.ps1", "runtime-gate.sh")
-        ):
-            gaps.extend(_unmarked([selected], marker=INDEX_LIFECYCLE_MARKER))
+        if app == "agent-index" and app in active and selected is not None:
+            if selected.name in ("runtime-gate.ps1", "runtime-gate.sh"):
+                gaps.extend(_unmarked([selected], marker=INDEX_LIFECYCLE_MARKER))
+            elif _pin:
+                gaps.append(str(selected))
         if gaps:
             result[app] = gaps
     return result

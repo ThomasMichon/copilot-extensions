@@ -1394,8 +1394,17 @@ def test_e28_agent_index_quiesce_switch_rollback_resume_and_preflight_gate(
         "agent-index": ("0.12.17-dev1", ("agent-index",)),
     }
 
-    # 1. Preflight flags an outdated legacy agent-index runtime-gate ONLY when agent-index is active.
+    # 1. Preflight flags an outdated legacy agent-index runtime-gate ONLY when agent-index is active,
+    #    even when the legacy venv exposes versions/<current>/bin/agent-index (POSIX console script).
     gate_name = "runtime-gate.ps1" if os.name == "nt" else "runtime-gate.sh"
+    console_script = write(
+        home / ".agent-index" / "versions" / "0.12.16-dev1" / "bin" / _door_name("agent-index"),
+        "#!/bin/sh\n# legacy venv console script\n",
+    )
+    # Without a runtime-gate at all, an ungated side-local console script is flagged when active.
+    assert lifecycle.installed_gaps(home, ("agent-index",), active_apps=("agent-index",)) == {
+        "agent-index": [str(console_script)],
+    }
     payload = home / ".copilot" / "installed-plugins" / "copilot-extensions" / "agent-index"
     write(payload / "plugin.json", '{"name":"agent-index"}\n')
     write(
@@ -1403,6 +1412,8 @@ def test_e28_agent_index_quiesce_switch_rollback_resume_and_preflight_gate(
         lifecycle.ADMISSION_MARKER.decode("utf-8") + "\n",
     )
     unmarked_gate = write(payload / "scripts" / gate_name, "# legacy gate without index lifecycle admission\n")
+    # Legacy side_launcher must prefer payload runtime-gate over versions/<current>/bin/agent-index.
+    assert services.side_launcher(home, "agent-index", "legacy") == (unmarked_gate, True)
     assert lifecycle.installed_gaps(home, ("agent-index",)) == {}
     assert lifecycle.installed_gaps(home, ("agent-index",), active_apps=("agent-index",)) == {
         "agent-index": [str(unmarked_gate)],
@@ -1413,6 +1424,7 @@ def test_e28_agent_index_quiesce_switch_rollback_resume_and_preflight_gate(
         unmarked_gate,
         lifecycle.INDEX_LIFECYCLE_MARKER.decode("utf-8") + "\n",
     )
+    assert services.side_launcher(home, "agent-index", "legacy") == (unmarked_gate, True)
     assert lifecycle.installed_gaps(home, ("agent-index",), active_apps=("agent-index",)) == {}
 
     # 2. Full legacy->new apply, new->legacy rollback, and failed-switch resume with a running
