@@ -530,3 +530,98 @@ def test_detailed_search_propagates_native_vector_read_failure(
     )
     with pytest.raises(RuntimeError, match="vector backend failed"):
         engine.search_detailed("fixture", mode=mode)
+
+
+@pytest.mark.parametrize("source_aware", [False, True], ids=["legacy", "source-aware"])
+def test_hosted_v2_search_modes_and_degradation_match_native_core(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source_aware: bool,
+) -> None:
+    from agent_index.search import engine as search_engine
+
+    monkeypatch.setenv("AGENT_INDEX_STORE_LAYOUT", LAYOUT if source_aware else "")
+    monkeypatch.setenv("AGENT_INDEX_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("AGENT_INDEX_DATA_DIR", str(tmp_path / "data"))
+    profile = ModelProfile("first", "fixture", table_name="vectors_first", dim=2)
+    config = IndexConfig(data_dir=tmp_path / "data", model_profiles={"first": profile})
+    if source_aware:
+        store = initialize_source_store(config)
+    else:
+        store = MultiModelStore(config.lance_dir)
+        store.register_model(profile)
+    selected = _chunk("selected")
+    store.upsert("first", [selected], np.array([[1.0, 0.0]], dtype=np.float32))
+    assert store.ensure_fts_index()
+    vector = np.array([1.0, 0.0], dtype=np.float32)
+    monkeypatch.setattr(EngineClient, "embed_query", lambda self, query: vector)
+    engine = SearchEngine(
+        {"first": EngineClient(base_url="http://fixture.invalid", model_id="first")},
+        store,
+    )
+    monkeypatch.setattr(search_engine, "create_search_engine", lambda: engine)
+    http = TestClient(build_app())
+    database = store.content_store.db
+    versions = {name: database.open_table(name).version for name in database.list_tables().tables}
+    domain = store._source_domain
+    receipt = domain.receipt() if domain is not None else None
+
+    for mode, expected_score_type, expected_engines in (
+        ("hybrid", "rrf_normalized", ["first"]),
+        ("vector", "cosine", ["first"]),
+        ("fts", "bm25", []),
+    ):
+        response = http.post(
+            "/search",
+            json={
+                "query_contract_version": 2,
+                "query": "searchable",
+                "mode": mode,
+                "include_metadata": True,
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["query_contract_version"] == 2
+        assert payload["available"] is True
+        assert [hit["chunk_id"] for hit in payload["hits"]] == [selected.chunk_id]
+        assert payload["hits"][0]["metadata"] == METADATA
+        assert payload["execution"] == {
+            "mode": mode,
+            "score_type": expected_score_type,
+            "degraded": False,
+            "degradation_reason": None,
+            "used_engines": expected_engines,
+            "unavailable_engines": [],
+        }
+
+    def down(self: EngineClient, query: str) -> np.ndarray[Any, Any]:
+        raise EngineUnavailableError("fixture down")
+
+    monkeypatch.setattr(EngineClient, "embed_query", down)
+    fallback = http.post(
+        "/search",
+        json={"query_contract_version": 2, "query": "searchable", "mode": "hybrid"},
+    ).json()
+    assert fallback["query_contract_version"] == 2 and fallback["available"] is True
+    assert fallback["execution"] == {
+        "mode": "fts_fallback",
+        "score_type": "bm25",
+        "degraded": True,
+        "degradation_reason": "all_engines_unavailable_fts_fallback",
+        "used_engines": [],
+        "unavailable_engines": ["first"],
+    }
+    strict_fail = http.post(
+        "/search",
+        json={"query_contract_version": 2, "query": "searchable", "mode": "vector"},
+    ).json()
+    assert strict_fail["query_contract_version"] == 2
+    assert strict_fail["available"] is False and strict_fail["hits"] == []
+    assert "execution" not in strict_fail
+    assert "EngineUnavailableError" in strict_fail["error"]
+    assert {
+        name: database.open_table(name).version for name in database.list_tables().tables
+    } == versions
+    if domain is not None:
+        assert domain.receipt() == receipt

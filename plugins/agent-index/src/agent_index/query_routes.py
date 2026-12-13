@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import FastAPI, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from .hosted_query_contract import VERSION
-from .query_surface import format_error, hit_to_dict
+from .hosted_query_contract import DETAILED_VERSION, VERSION
+from .query_surface import execution_to_dict, format_error, hit_to_dict
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -21,7 +21,6 @@ log = logging.getLogger("agent-index.server")
 class _QueryRead(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
-    query_contract_version: Annotated[int, Field(strict=True, ge=VERSION, le=VERSION)]
     limit: int = 10
     source: str | None = None
     language: str | None = None
@@ -34,17 +33,33 @@ class _QueryRead(BaseModel):
 
 
 class SearchRead(_QueryRead):
-    """Versioned selectors for the existing search operation."""
+    """Version 1 selectors for the existing search operation."""
 
+    query_contract_version: Annotated[int, Field(strict=True, ge=VERSION, le=VERSION)]
     query: str
     model: str | None = None
 
 
-class SimilarRead(_QueryRead):
-    """Versioned selectors for the indexed chunk's own embedding space."""
+class SearchReadV2(_QueryRead):
+    """Version 2 search selectors with explicit mode and execution metadata."""
 
+    query_contract_version: Annotated[
+        int, Field(strict=True, ge=DETAILED_VERSION, le=DETAILED_VERSION)
+    ]
+    query: str
+    model: str | None = None
+    mode: Literal["hybrid", "vector", "fts"] = "hybrid"
+
+
+class SimilarRead(_QueryRead):
+    """Version 1 selectors for the indexed chunk's own embedding space."""
+
+    query_contract_version: Annotated[int, Field(strict=True, ge=VERSION, le=VERSION)]
     chunk_id: str
     min_score: float = 0.0
+
+
+SearchPayload = SearchRead | SearchReadV2
 
 
 def _run_query(
@@ -73,6 +88,47 @@ def _run_query(
             exc_info=True,
         )
         return {key: term, "available": False, "error": format_error(exc), "hits": []}
+
+
+def _run_detailed_query(
+    get_engine: Callable[[], Any],
+    invalidate_engine: Callable[[], None],
+    term: str,
+    filters: dict[str, Any],
+    *,
+    include_metadata: bool = False,
+) -> dict[str, Any]:
+    try:
+        engine = get_engine()
+        execution = engine.search_detailed(term, **filters)
+        return {
+            "query_contract_version": DETAILED_VERSION,
+            "query": term,
+            "available": True,
+            "hits": [
+                hit_to_dict(hit, include_metadata=include_metadata) for hit in execution.hits
+            ],
+            "execution": execution_to_dict(execution),
+        }
+    except ValueError as exc:
+        log.debug("Detailed search rejected request", exc_info=True)
+        return {
+            "query_contract_version": DETAILED_VERSION,
+            "query": term,
+            "available": False,
+            "error": format_error(exc),
+            "hits": [],
+        }
+    except Exception as exc:
+        invalidate_engine()
+        log.debug("Detailed search unavailable", exc_info=True)
+        return {
+            "query_contract_version": DETAILED_VERSION,
+            "query": term,
+            "available": False,
+            "error": format_error(exc),
+            "hits": [],
+        }
 
 
 def register_query_routes(
@@ -126,13 +182,24 @@ def register_query_routes(
             )
 
     @app.post("/search")
-    def search_read(request: Request, body: SearchRead) -> dict[str, Any]:
+    def search_read(request: Request, body: SearchPayload) -> dict[str, Any]:
         with track_read(request):
+            filters = body.model_dump(
+                exclude={"query", "query_contract_version", "include_metadata"}
+            )
+            if isinstance(body, SearchReadV2):
+                return _run_detailed_query(
+                    get_engine,
+                    invalidate_engine,
+                    body.query,
+                    filters,
+                    include_metadata=body.include_metadata,
+                )
             result = _run_query(
                 get_engine,
                 invalidate_engine,
                 body.query,
-                body.model_dump(exclude={"query", "query_contract_version", "include_metadata"}),
+                filters,
                 include_metadata=body.include_metadata,
             )
             return {"query_contract_version": VERSION, **result}
