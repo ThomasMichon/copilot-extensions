@@ -508,6 +508,38 @@ def test_idempotency_key_replay_concurrency_and_conflict(
     assert recovered_rec.status == "succeeded" and recovered_rec.returncode == 0
     assert int(once_counter.read_text(encoding="utf-8")) == 1
 
+    # 6. Delayed pre-launch (live owner_pid with pid=None >0.6s) keeps replay non-terminal
+    #    until the owner finishes launching and completes!
+    with ledger._connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO jobs (
+                job_id, name, command_json, cwd, parent_claim_ref, idempotency_key,
+                owner_pid, status, pid, returncode, stdout_path, stderr_path,
+                started_at, ended_at
+            ) VALUES (
+                ?, 'delayed-launch', ?, ?, '', 'delayed-launch-key', ?, 'running',
+                NULL, NULL, '', '', '2026-01-01T00:00:00Z', NULL
+            )
+            """,
+            (
+                "job-delayed-launch-1",
+                json.dumps(fast_ok),
+                str(Path.cwd().resolve()),
+                __import__("os").getpid(),
+            ),
+        )
+
+    def complete_delayed_owner() -> None:
+        time.sleep(0.65)
+        ledger._finalize_job_row("job-delayed-launch-1", "succeeded", 0)
+
+    t_delay = threading.Thread(target=complete_delayed_owner)
+    t_delay.start()
+    delayed_rec, _ = ledger.run_command(fast_ok, idempotency_key="delayed-launch-key")
+    t_delay.join(timeout=3.0)
+    assert delayed_rec.status == "succeeded" and delayed_rec.returncode == 0
+
 
 def test_windows_suspended_job_assignment_failure_prevents_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
