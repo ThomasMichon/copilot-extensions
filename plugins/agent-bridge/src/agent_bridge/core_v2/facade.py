@@ -870,7 +870,7 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
         sid: str,
         snap: SessionSnapshot,
         *,
-        child_identity: tuple[int, float, float | None] | None = None,
+        child_identity: tuple[int, str, float | None] | None = None,
     ) -> CoreV2SessionView:
         """Remove a confirmed-ended session from active registries and clean up state."""
         from agent_bridge.session_status import SessionStatus

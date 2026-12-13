@@ -1193,19 +1193,20 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
     from agent_bridge.core_v2 import facade_native_compat
     from agent_bridge.session_manager import SessionManager
 
-    pid_births: dict[int, float] = {
-        10101: 1_700_000_100.0,
-        20202: 1_700_000_200.0,
-        30303: 1_700_000_300.0,
-        40404: 1_700_000_400.0,
+    pid_tokens: dict[int, str] = {
+        10101: "birth-10101",
+        20202: "birth-20202",
+        30303: "birth-30303",
+        40404: "birth-40404",
+        50505: "birth-50505",
     }
     monkeypatch.setattr(
         facade_native_compat,
-        "_local_process_started_at",
-        lambda pid: pid_births.get(pid),
+        "_local_process_birth_token",
+        lambda pid: pid_tokens.get(pid),
     )
 
-    next_pids = iter([10101, 20202, 30303, 40404])
+    next_pids = iter([10101, 20202, 30303, 40404, 50505])
 
     def make_driver(c: Any) -> _StubDriver:
         c.attachment.hello.child_pid = next(next_pids)
@@ -1244,8 +1245,7 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
         rec = registry.get("v2-stop")
         assert rec is not None and rec.acp_session_id == "acp-v2-stop"
 
-        # Simulate extension's `Date.now()/1000 - process.uptime()` drifting 0.35s from OS birth
-        # (well outside deregister_live_session's 1us tolerance).
+        # Simulate extension's pinned `Date.now()/1000 - process.uptime()` value.
         db.register_live_session(
             "acp-v2-stop",
             machine="test-host",
@@ -1256,7 +1256,7 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
             pid=10101,
             role=None,
             now=time.time(),
-            process_started_at=pid_births[10101] + 0.35,
+            process_started_at=1_700_000_100.35,
         )
         assert db.get_live_session("acp-v2-stop") is not None
 
@@ -1264,7 +1264,7 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
         await facade.stop_session("v2-stop", reap_host=False)
         assert db.get_live_session("acp-v2-stop") is not None
 
-        # Reaping the Host with a dedup_key deregisters the stopped child's matching row despite 0.35s skew.
+        # Reaping the Host with a dedup_key deregisters the stopped child's exact verified row.
         await facade.stop_session("v2-stop", reap_host=True, dedup_key="stop-v2-stop-1")
         assert db.get_live_session("acp-v2-stop") is None
 
@@ -1280,7 +1280,7 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
             pid=20202,
             role=None,
             now=time.time(),
-            process_started_at=pid_births[20202] + 0.15,
+            process_started_at=1_700_000_200.15,
         )
         db.enqueue_live_message(
             "acp-v2-stop",
@@ -1295,11 +1295,10 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
         assert db.get_live_session("acp-v2-stop") is not None
         assert len(db.list_pending_live_messages("acp-v2-stop")) == 1
 
-        # An interactive replacement process (even with a recycled PID 20202 started 60s later)
-        # resuming the same acp_session_id must survive stopping and ending the old Bridge record.
-        db.deregister_live_session(
-            "acp-v2-stop", pid=20202, process_started_at=pid_births[20202] + 0.15
-        )
+        # An interactive replacement process reusing PID 20202 with a new birth token and
+        # timestamp only 0.1s later must survive stopping and ending the old Bridge record.
+        db.deregister_live_session("acp-v2-stop", pid=20202, process_started_at=1_700_000_200.15)
+        pid_tokens[20202] = "birth-20202-reused"
         db.register_live_session(
             "acp-v2-stop",
             machine="test-host",
@@ -1310,7 +1309,7 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
             pid=20202,
             role=None,
             now=time.time(),
-            process_started_at=pid_births[20202] + 60.0,
+            process_started_at=1_700_000_200.25,
         )
         db.enqueue_live_message(
             "acp-v2-stop",
@@ -1324,7 +1323,36 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
         assert surviving is not None and surviving["pid"] == 20202
         assert len(db.list_pending_live_messages("acp-v2-stop")) == 1
 
-        # end_session_if_idle cleans up when the live row matches the stopped ACP child (pid=30303).
+        # Even if the original ACP child never registered while alive, a replacement process
+        # reusing its PID 0.1s later (new OS birth token) must never be inferred & deleted at teardown.
+        await facade.start_session(session_id="v2-unreg", cwd=str(ws))
+        await facade.submit_prompt("v2-unreg", "hi")
+        await facade.wait_turn("v2-unreg")
+        pid_tokens[30303] = "birth-30303-reused"
+        db.register_live_session(
+            "acp-v2-unreg",
+            machine="test-host",
+            cwd=str(ws),
+            worktree_id="wt-unreg",
+            repo="repo",
+            branch="main",
+            pid=30303,
+            role=None,
+            now=time.time(),
+            process_started_at=1_700_000_300.1,
+        )
+        db.enqueue_live_message(
+            "acp-v2-unreg",
+            sender="operator",
+            kind="steer",
+            body="reused pid msg",
+            now=time.time(),
+        )
+        await facade.end_session("v2-unreg")
+        assert db.get_live_session("acp-v2-unreg") is not None
+        assert len(db.list_pending_live_messages("acp-v2-unreg")) == 1
+
+        # end_session_if_idle cleans up when the live row matches the stopped ACP child (pid=40404).
         await facade.start_session(session_id="v2-idle", cwd=str(ws))
         await facade.submit_prompt("v2-idle", "hi")
         await facade.wait_turn("v2-idle")
@@ -1335,17 +1363,17 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
             worktree_id="wt-idle",
             repo="repo",
             branch="main",
-            pid=30303,
+            pid=40404,
             role=None,
             now=time.time(),
-            process_started_at=pid_births[30303] + 0.2,
+            process_started_at=1_700_000_400.2,
         )
         assert db.get_live_session("acp-v2-idle") is not None
         await facade.end_session_if_idle("v2-idle")
         assert db.get_live_session("acp-v2-idle") is None
 
         # Detach -> daemon restart (empty in-memory cache, STOPPED record skipped at startup) -> end_session
-        # must still recover persisted child identity and deregister the live_sessions row.
+        # must still recover persisted verified child identity and deregister the live_sessions row.
         await facade.start_session(session_id="v2-restart", cwd=str(ws))
         await facade.submit_prompt("v2-restart", "hi")
         await facade.wait_turn("v2-restart")
@@ -1356,10 +1384,10 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
             worktree_id="wt-restart",
             repo="repo",
             branch="main",
-            pid=40404,
+            pid=50505,
             role=None,
             now=time.time(),
-            process_started_at=pid_births[40404] + 0.4,
+            process_started_at=1_700_000_500.4,
         )
         await facade.stop_session("v2-restart", reap_host=False)
         await facade.shutdown_core_v2()

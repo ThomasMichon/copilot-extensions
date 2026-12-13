@@ -6,10 +6,7 @@ import asyncio
 import contextlib
 import json
 import math
-import os
-import sys
 import time
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from .actor import SessionSnapshot, SessionState
@@ -20,16 +17,11 @@ if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
     from .session_view import CoreV2SessionRecord
 
-_WINDOWS_EPOCH_OFFSET_S = 11644473600.0
-# Node's `Date.now()/1000 - process.uptime()` can drift slightly from OS `/proc`
-# birth time due to wall-clock ticks and extension load jitter; 5s comfortably
-# covers same-process skew while still rejecting a recycled-PID replacement.
-_CHILD_BIRTH_MATCH_WINDOW_S = 5.0
 _CHILD_IDENTITY_META_KEY = "_local_child_identity"
 
 
-def _local_process_started_at(pid: int) -> float | None:
-    """Return Unix epoch start time (seconds) for a live local *pid*, or ``None``."""
+def _local_process_birth_token(pid: int) -> str | None:
+    """Return the OS-native birth token for a live local *pid*, or ``None``."""
     if pid <= 0:
         return None
     try:
@@ -38,39 +30,7 @@ def _local_process_started_at(pid: int) -> float | None:
         token = process_start_time(pid)
     except Exception:
         return None
-    if not isinstance(token, str) or not token:
-        return None
-    try:
-        if sys.platform == "linux":
-            if not token.isdigit():
-                return None
-            btime: int | None = None
-            for line in Path("/proc/stat").read_text(encoding="ascii", errors="ignore").splitlines():
-                if line.startswith("btime "):
-                    parts = line.split()
-                    if len(parts) >= 2 and parts[1].isdigit():
-                        btime = int(parts[1])
-                    break
-            if btime is None:
-                return None
-            clk_tck = os.sysconf("SC_CLK_TCK")
-            if clk_tck <= 0:
-                return None
-            started = float(btime) + int(token) / float(clk_tck)
-        elif sys.platform == "darwin":
-            sec_s, sep, usec_s = token.partition(":")
-            if not sep or not sec_s.isdigit() or not usec_s.isdigit():
-                return None
-            started = float(int(sec_s)) + int(usec_s) / 1_000_000.0
-        elif sys.platform == "win32":
-            if not token.isdigit():
-                return None
-            started = (int(token) / 10_000_000.0) - _WINDOWS_EPOCH_OFFSET_S
-        else:
-            return None
-    except (OSError, ValueError, AttributeError):
-        return None
-    return started if math.isfinite(started) and started > 0 else None
+    return token if isinstance(token, str) and token else None
 
 
 class _FacadeNativeCompatMixin:
@@ -79,7 +39,7 @@ class _FacadeNativeCompatMixin:
     def _persisted_child_identity(
         self,
         record: CoreV2SessionRecord | None,
-    ) -> tuple[int, float, float | None] | None:
+    ) -> tuple[int, str, float | None] | None:
         if record is None or not record.venue_id.startswith("local"):
             return None
         raw = record.metadata.get(_CHILD_IDENTITY_META_KEY)
@@ -94,14 +54,13 @@ class _FacadeNativeCompatMixin:
         ):
             return None
         pid = raw.get("pid")
-        os_started = raw.get("os_started_at")
+        birth_token = raw.get("birth_token")
         reg_started = raw.get("registered_started_at")
         if (
             not isinstance(pid, int)
             or pid <= 0
-            or not isinstance(os_started, (int, float))
-            or not math.isfinite(float(os_started))
-            or float(os_started) <= 0
+            or not isinstance(birth_token, str)
+            or not birth_token
         ):
             return None
         reg_val = (
@@ -111,14 +70,15 @@ class _FacadeNativeCompatMixin:
             and float(reg_started) > 0
             else None
         )
-        return (pid, float(os_started), reg_val)
+        return (pid, birth_token, reg_val)
 
-    def _lookup_registered_started_at(
+    def _lookup_live_registered_started_at(
         self,
         acp_session_id: str | None,
         pid: int,
-        os_started_at: float,
+        birth_token: str,
     ) -> float | None:
+        """Read ``process_started_at`` only while *pid* still matches *birth_token* live."""
         if not acp_session_id:
             return None
         facade = cast("CoreV2SessionFacade", self)
@@ -129,12 +89,11 @@ class _FacadeNativeCompatMixin:
             row = db.get_live_session(acp_session_id)
             if not isinstance(row, dict) or row.get("pid") != pid:
                 return None
+            # Confirm our exact child incarnation is still alive before accepting its row.
+            if _local_process_birth_token(pid) != birth_token:
+                return None
             reg = row.get("process_started_at")
-            if (
-                isinstance(reg, (int, float))
-                and math.isfinite(float(reg))
-                and abs(float(reg) - os_started_at) <= _CHILD_BIRTH_MATCH_WINDOW_S
-            ):
+            if isinstance(reg, (int, float)) and math.isfinite(float(reg)) and float(reg) > 0:
                 return float(reg)
         return None
 
@@ -143,10 +102,10 @@ class _FacadeNativeCompatMixin:
         sid: str,
         record: CoreV2SessionRecord | None,
         actor: SessionActor | None,
-    ) -> tuple[int, float, float | None] | None:
-        """Capture and persist ``(child_pid, os_started_at, registered_started_at)``."""
+    ) -> tuple[int, str, float | None] | None:
+        """Capture and persist ``(child_pid, birth_token, registered_started_at)`` while live."""
         facade = cast("CoreV2SessionFacade", self)
-        identities: dict[str, tuple[int, float, float | None]] = facade.__dict__.setdefault(
+        identities: dict[str, tuple[int, str, float | None]] = facade.__dict__.setdefault(
             "_local_child_identities", {}
         )
         if record is None or not record.venue_id.startswith("local"):
@@ -160,19 +119,19 @@ class _FacadeNativeCompatMixin:
         if isinstance(raw_pid, int) and raw_pid > 0:
             cached = identities.get(sid)
             if cached is not None and cached[0] == raw_pid:
-                os_started = cached[1]
+                birth_token = cached[1]
                 reg_started = cached[2]
             else:
-                os_started_opt = _local_process_started_at(raw_pid)
-                if os_started_opt is None:
+                birth_opt = _local_process_birth_token(raw_pid)
+                if birth_opt is None:
                     return None
-                os_started = os_started_opt
+                birth_token = birth_opt
                 reg_started = None
             if reg_started is None:
-                reg_started = self._lookup_registered_started_at(
-                    record.acp_session_id, raw_pid, os_started
+                reg_started = self._lookup_live_registered_started_at(
+                    record.acp_session_id, raw_pid, birth_token
                 )
-            ident = (raw_pid, os_started, reg_started)
+            ident = (raw_pid, birth_token, reg_started)
             identities[sid] = ident
             live_launch_id = (
                 actor.snapshot().launch_id
@@ -186,7 +145,7 @@ class _FacadeNativeCompatMixin:
                         _CHILD_IDENTITY_META_KEY: {
                             "launch_id": live_launch_id,
                             "pid": raw_pid,
-                            "os_started_at": os_started,
+                            "birth_token": birth_token,
                             "registered_started_at": reg_started,
                         }
                     },
@@ -205,14 +164,14 @@ class _FacadeNativeCompatMixin:
         sid: str,
         *,
         clear_persisted: bool = False,
-    ) -> tuple[int, float, float | None] | None:
+    ) -> tuple[int, str, float | None] | None:
         facade = cast("CoreV2SessionFacade", self)
         identities = facade.__dict__.get("_local_child_identities")
-        popped: tuple[int, float, float | None] | None = None
+        popped: tuple[int, str, float | None] | None = None
         if isinstance(identities, dict):
             val = identities.pop(sid, None)
             if isinstance(val, tuple) and len(val) == 3:
-                popped = cast("tuple[int, float, float | None]", val)
+                popped = cast("tuple[int, str, float | None]", val)
         if clear_persisted:
             with contextlib.suppress(Exception):
                 if facade._registry.get(sid) is not None:
@@ -224,9 +183,9 @@ class _FacadeNativeCompatMixin:
         acp_session_id: str | None,
         *,
         snap: SessionSnapshot,
-        child_identity: tuple[int, float, float | None] | None,
+        child_identity: tuple[int, str, float | None] | None,
     ) -> None:
-        """Deregister a stopped local ACP child's ``live_sessions`` row by exact PID and birth time."""
+        """Deregister a stopped local ACP child using only its verified live registration identity."""
         if (
             not acp_session_id
             or snap.state is not SessionState.STOPPED
@@ -234,25 +193,23 @@ class _FacadeNativeCompatMixin:
             or child_identity is None
         ):
             return
-        pid, os_started_at, reg_started_at = child_identity
-        if pid <= 0 or not math.isfinite(os_started_at) or os_started_at <= 0:
+        pid, _birth_token, reg_started_at = child_identity
+        if (
+            pid <= 0
+            or reg_started_at is None
+            or not math.isfinite(reg_started_at)
+            or reg_started_at <= 0
+        ):
             return
         facade = cast("CoreV2SessionFacade", self)
         db = facade._legacy_db()
         if db is None or not callable(getattr(db, "deregister_live_session", None)):
             return
-        target_started = reg_started_at
-        if target_started is None:
-            target_started = self._lookup_registered_started_at(
-                acp_session_id, pid, os_started_at
-            )
-        if target_started is None:
-            target_started = os_started_at
         with contextlib.suppress(Exception):
             db.deregister_live_session(
                 acp_session_id,
                 pid=pid,
-                process_started_at=target_started,
+                process_started_at=reg_started_at,
             )
 
     def _finish_reaped_stop(
@@ -260,7 +217,7 @@ class _FacadeNativeCompatMixin:
         sid: str,
         record: CoreV2SessionRecord,
         snap: SessionSnapshot,
-        child_identity: tuple[int, float, float | None] | None,
+        child_identity: tuple[int, str, float | None] | None,
     ) -> Any:
         facade = cast("CoreV2SessionFacade", self)
         if snap.state is SessionState.STOPPED and snap.launch_id is None:
@@ -333,7 +290,7 @@ class _FacadeNativeCompatMixin:
             if bg_tasks:
                 raise SessionBusyError(sid, bg_tasks)
 
-            child_identity: tuple[int, float, float | None] | None = None
+            child_identity: tuple[int, str, float | None] | None = None
             if if_idle:
                 if actor.driver is None and (
                     fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
