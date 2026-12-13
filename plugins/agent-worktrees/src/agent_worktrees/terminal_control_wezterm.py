@@ -440,7 +440,7 @@ class WezTermCliBackend:
                 raise TerminalControlError(
                     "terminal mux changed or disappeared after target lookup; inspect terminal.list and retry",
                     code="unavailable",
-                    obsolete=True,
+                    obsolete=(current_inc is not None and current_inc != expected_incarnation),
                 )
             env_bound = dict(os.environ)
             env_bound["WEZTERM_UNIX_SOCKET"] = str(sock_path.resolve())

@@ -1073,3 +1073,81 @@ def test_concrete_drivers_retire_obsolete_incarnation_cleanup(tmp_path: Path) ->
     qdbus_mode[0] = "changed"
     terminal_control_attachments.reap_and_clear_attachments(kstore, konsole)
     assert kstore.list_live(delete_dead=False)[1] == []  # retired on confirmed owner change
+
+
+def test_konsole_pending_cleanup_suppression_pending_id_reuse_and_ambiguous_wezterm_socket(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    # 1. Ambiguous WezTerm socket selection (sock=None, inc=None) is transient, not obsolete.
+    fake_exe = tmp_path / "wezterm"
+    fake_exe.write_text("", encoding="utf-8")
+    wez_ambig = terminal_control.WezTermCliBackend(
+        executable=str(fake_exe),
+        runner=lambda *_a, **_kw: subprocess.CompletedProcess(["wezterm"], 0, stdout="[]", stderr=""),
+    )
+    wez_ambig._select_socket = lambda **_kw: (None, None, False)  # type: ignore[method-assign]
+    wstore = terminal_control.TerminalAttachmentStore(tmp_path / "ambig.sqlite3", pid_alive=lambda _pid: False)
+    wstore.register(terminal_control.TerminalAttachment(
+        attachment_id="att-ambig", origin_env_id="h:lin", worktree_id="ambig-wt-1",
+        machine="h", env="lin", tab_title="[h/lin] ambig-wt-1", wrapper_pid=9401,
+        anchor_driver="wezterm", anchor_incarnation="wezterm:sock:live:1:1",
+        anchor_pane_id=8, anchor_tab_id=3,
+    ))
+    terminal_control_attachments.reap_and_clear_attachments(wstore, wez_ambig)
+    assert [a.attachment_id for a in wstore.list_live(delete_dead=False)[1]] == ["att-ambig"]
+
+    # 2. Pending-cleanup row (wrapper_pid=0) still rejects cross-pane attachment_id reuse.
+    wstore.mark_released("att-ambig")
+    with pytest.raises(terminal_control.TerminalControlError) as exc_info:
+        wstore.register(terminal_control.TerminalAttachment(
+            attachment_id="att-ambig", origin_env_id="h:lin", worktree_id="other-wt-2",
+            machine="h", env="lin", tab_title="[h/lin] other-wt-2", wrapper_pid=9402,
+            anchor_driver="wezterm", anchor_incarnation="wezterm:sock:live:1:1",
+            anchor_pane_id=9, anchor_tab_id=4,
+        ))
+    assert exc_info.value.code == "invalid-request"
+
+    # 3. KonsoleBackend preserves tab_title provenance so pending cleanup suppresses stale title identity.
+    fake_qdbus = tmp_path / "qdbus"
+    fake_qdbus.write_text("", encoding="utf-8")
+
+    def _konsole_runner(argv: Any, **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(str(x) for x in argv)
+        if len(argv) == 1:
+            return subprocess.CompletedProcess(list(argv), 0, stdout="org.kde.konsole-42\n", stderr="")
+        if "GetNameOwner" in joined:
+            return subprocess.CompletedProcess(list(argv), 0, stdout=":1.42\n", stderr="")
+        if len(argv) == 2:
+            return subprocess.CompletedProcess(list(argv), 0, stdout="/Sessions/5\n/Windows/1\n", stderr="")
+        if "sessionList" in joined:
+            return subprocess.CompletedProcess(list(argv), 0, stdout="5\n", stderr="")
+        if "Session.title" in joined:
+            return subprocess.CompletedProcess(list(argv), 0, stdout="[borealis/lin] calm-otter-1a2b\n", stderr="")
+        if "processId" in joined:
+            return subprocess.CompletedProcess(list(argv), 0, stdout="0\n", stderr="")
+        if "setTitle" in joined:
+            return subprocess.CompletedProcess(list(argv), 1, stdout="", stderr="transient dbus error")
+        return subprocess.CompletedProcess(list(argv), 0, stdout="", stderr="")
+
+    konsole = terminal_control.KonsoleBackend(
+        executable=str(fake_exe), qdbus_executable=str(fake_qdbus), runner=_konsole_runner,
+    )
+    kstore = terminal_control.TerminalAttachmentStore(tmp_path / "k-suppress.sqlite3", pid_alive=lambda _pid: True)
+    rt = terminal_control.TerminalControlRuntime(backend=konsole)
+    rt._attachments = kstore
+    rt.activate()
+
+    assert rt.handle({
+        "contract_version": 1, "op": "attach_register", "attachment_id": "att-k5",
+        "worktree_id": "calm-otter-1a2b", "tab_title": "[borealis/lin] calm-otter-1a2b",
+        "wrapper_pid": 9405, "anchor_driver": "konsole",
+        "anchor_incarnation": "konsole:dbus::1.42", "anchor_pane_id": 5,
+    })["ok"] is True
+    rel = rt.handle({"contract_version": 1, "op": "attach_release", "attachment_id": "att-k5"})
+    assert rel["ok"] is True and rel["title_cleared"] is False
+    listed = rt.handle({"contract_version": 1, "op": "list"})
+    assert listed["ok"] is True
+    assert listed["panes"][0]["worktree_id"] is None
+    assert listed["panes"][0]["machine"] is None

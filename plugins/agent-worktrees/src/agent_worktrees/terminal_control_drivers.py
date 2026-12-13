@@ -730,6 +730,7 @@ class KonsoleBackend:
                 deadline=deadline,
             ).stdout.strip()
             cwd = self._proc_cwd(pid_out)
+            tab_wt = infer_worktree_id(tab_title=tab_title)
             wt_id = infer_worktree_id(tab_title=tab_title, title=tab_title, cwd=cwd)
             machine = infer_machine_tag(tab_title=tab_title)
             panes.append(
@@ -744,6 +745,8 @@ class KonsoleBackend:
                     workspace="default",
                     worktree_id=wt_id,
                     machine=machine,
+                    worktree_from_tab_title=(tab_wt is not None and wt_id == tab_wt),
+                    machine_from_tab_title=(machine is not None),
                 )
             )
         return panes, inc

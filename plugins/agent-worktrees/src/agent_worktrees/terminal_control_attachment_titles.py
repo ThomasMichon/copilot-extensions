@@ -119,6 +119,8 @@ def _retry_clear_via_surviving_tab_pane(
         panes, serving_inc = _list_panes_raw(backend, timeout_s=rem)
     except TerminalControlError as exc:
         return "obsolete" if (exc.code in _OBSOLETE_TITLE_ERRORS or exc.obsolete) else "transient"
+    if serving_inc is None:
+        return "transient"
     if serving_inc != att.anchor_incarnation:
         return "obsolete"
     if any(p.pane_id == att.anchor_pane_id for p in panes):
@@ -276,15 +278,23 @@ def _reap_with_pending(
     return live_atts, still_pending
 
 
+_DEFAULT_CLEANUP_BUDGET_S = 1.5
+
+
 def list_panes_snapshot(
     store: TerminalAttachmentStore,
     backend: TerminalBackend,
     *,
     timeout_s: float | None = None,
 ) -> tuple[list[TerminalPane], str | None]:
-    """Reap dead leases, list backend panes within one monotonic budget, and enrich."""
-    deadline = (time.monotonic() + timeout_s) if timeout_s is not None else None
-    live_atts, pending_atts = _reap_with_pending(store, backend, deadline=deadline)
+    """Reap dead leases within a bounded budget, list backend panes, and enrich."""
+    now = time.monotonic()
+    deadline = (now + timeout_s) if timeout_s is not None else None
+    cleanup_deadline = (
+        min(deadline, now + _DEFAULT_CLEANUP_BUDGET_S)
+        if deadline is not None else (now + _DEFAULT_CLEANUP_BUDGET_S)
+    )
+    live_atts, pending_atts = _reap_with_pending(store, backend, deadline=cleanup_deadline)
     list_timeout = timeout_s
     if deadline is not None:
         rem = deadline - time.monotonic()
@@ -355,9 +365,10 @@ def enrich_panes_with_attachments(
                 suppressed.update(tab_suppressed_wt.get(pane.tab_id, ()))
             suppressed.update(pane_suppressed_wt.get(pane.pane_id, ()))
             if suppressed and pane.worktree_from_tab_title and pane.worktree_id in suppressed:
+                fallback_title = "" if pane.title == pane.tab_title else pane.title
                 pane = replace(
                     pane,
-                    worktree_id=infer_worktree_id(cwd=pane.cwd, title=pane.title),
+                    worktree_id=infer_worktree_id(cwd=pane.cwd, title=fallback_title),
                     machine=None if pane.machine_from_tab_title else pane.machine,
                 )
             enriched.append(pane)

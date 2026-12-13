@@ -380,11 +380,7 @@ class TerminalAttachmentStore:
         if self.path is None:
             with self._lock:
                 existing = self._memory.get(rec.attachment_id)
-                if (
-                    existing is not None
-                    and existing.wrapper_pid > 0
-                    and not _same_owner_and_anchor(existing, rec)
-                ):
+                if existing is not None and not _same_owner_and_anchor(existing, rec):
                     raise TerminalControlError(
                         f"attachment_id {rec.attachment_id!r} is already bound to a different owner or terminal anchor",
                         code="invalid-request",
@@ -416,7 +412,7 @@ class TerminalAttachmentStore:
                 ).fetchone()
                 if existing_row is not None:
                     existing_att = _row_to_attachment(existing_row)
-                    if existing_att.wrapper_pid > 0 and not _same_owner_and_anchor(existing_att, rec):
+                    if not _same_owner_and_anchor(existing_att, rec):
                         raise TerminalControlError(
                             f"attachment_id {rec.attachment_id!r} is already bound to a different owner or terminal anchor",
                             code="invalid-request",
@@ -687,7 +683,10 @@ def dispatch_attach_op(
     wt_filter = _opt_str(payload.get("worktree_id"), "worktree_id", max_len=128) or None
     origin_filter = _opt_str(payload.get("origin_env_id"), "origin_env_id", max_len=128).lower() or None
     live, dead = store.list_live(delete_dead=False)
-    cleaned, _ = _reap_dead_attachments(store, backend, dead) if dead else ([], [])
+    cleaned, _ = (
+        _reap_dead_attachments(store, backend, dead, deadline=time.monotonic() + 1.5)
+        if dead else ([], [])
+    )
     if wt_filter is not None:
         live = [a for a in live if a.worktree_id == wt_filter]
     if origin_filter is not None:
