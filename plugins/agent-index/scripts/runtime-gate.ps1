@@ -1095,6 +1095,22 @@ switch ($Command) {
     }
 }
 
+if ($MaintenanceLifecycleAdmitted) {
+    if ($Command -ceq 'stop' -and -not $Role) {
+        # Let an already-selected older runtime resolve its own local active.json
+        # endpoint without requiring a machine-local role or leaving cwd in an
+        # un-opted-in git repository.
+        Remove-Item Env:AGENT_INDEX_REPO -ErrorAction SilentlyContinue
+        $env:AGENT_INDEX_ROLE = 'host'
+        if (Test-Path -LiteralPath $Root -PathType Container) {
+            Set-Location -LiteralPath $Root
+            [IO.Directory]::SetCurrentDirectory($Root)
+        }
+    } elseif ($Command -ceq 'restart' -and $ActualMode -cne 'namespaced') {
+        Remove-Item Env:COPILOT_EXTENSIONS_MAINTENANCE_TOKEN -ErrorAction SilentlyContinue
+    }
+}
+
 if (-not $Python) {
     if (Test-Path Env:AGENT_INDEX_FORWARDED) {
         Write-RuntimeUnavailable $RuntimeState $Role

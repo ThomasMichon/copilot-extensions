@@ -849,6 +849,19 @@ case "$COMMAND" in
         ;;
 esac
 
+if [ "$MAINTENANCE_LIFECYCLE_ADMITTED" = 1 ]; then
+    if [ "$COMMAND" = stop ] && [ -z "$ROLE" ]; then
+        # Let an already-selected older runtime resolve its own local active.json
+        # endpoint without requiring a machine-local role or leaving cwd in an
+        # un-opted-in git repository.
+        unset AGENT_INDEX_REPO
+        export AGENT_INDEX_ROLE=host
+        [ -d "$ROOT" ] && cd "$ROOT"
+    elif [ "$COMMAND" = restart ] && [ "$ACTUAL_MODE" != namespaced ]; then
+        unset COPILOT_EXTENSIONS_MAINTENANCE_TOKEN
+    fi
+fi
+
 if [ -z "${AGENT_RT_PY:-}" ]; then
     if [ -n "${AGENT_INDEX_FORWARDED:-}" ]; then
         _emit_runtime_unavailable "$RUNTIME_STATE" "$ROLE"

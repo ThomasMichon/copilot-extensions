@@ -2047,3 +2047,88 @@ def test_maintenance_lifecycle_admission_preserves_opt_in_gate_when_unadmitted(
     assert "cannot provision" in res_no_rt.stderr
     assert not Path(env["AGENT_INDEX_HOME"]).exists()
 
+
+@pytest.mark.parametrize("shell", ["bash", "pwsh"])
+def test_maintenance_admitted_new_payload_works_with_older_runtime_stop_and_restart(
+    tmp_path: Path, shell: str
+) -> None:
+    """New-payload/old-runtime compatibility: stop resolves local active.json without cmd_stop fallback."""
+    if shell == "bash" and (os.name == "nt" or shutil.which("bash") is None):
+        pytest.skip("POSIX runtime-gate test")
+    fixture_root = tmp_path / "fixture"
+    fixture_root.mkdir()
+    script, env = _fixture(fixture_root, shell)
+    root = tmp_path / "index-home"
+    root.mkdir(parents=True)
+    env["AGENT_INDEX_HOME"] = str(root)
+    (root / "active.json").write_text(
+        json.dumps({"active": {"bind": "127.0.0.1", "port": 41234, "pid": 4242}}) + "\n",
+        encoding="utf-8",
+    )
+    outside = tmp_path / "outside-home"
+    outside.mkdir()
+    unopted_repo = tmp_path / "unopted-repo"
+    subprocess.run(
+        ["git", "init", "--quiet", str(unopted_repo)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    captured = tmp_path / f"old-runtime-{shell}.json"
+    # Simulates an older pre-fallback runtime whose cmd_stop relies solely on client_url()
+    # (which fails if cwd is inside an un-opted-in git repo or AGENT_INDEX_ROLE != 'host').
+    old_runtime = (
+        "import json, os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+        "in_git = subprocess.run(['git', 'rev-parse', '--show-toplevel'], "
+        "capture_output=True, text=True).returncode == 0\n"
+        "role = (os.environ.get('AGENT_INDEX_ROLE') or '').strip().lower()\n"
+        "repo = os.environ.get('AGENT_INDEX_REPO')\n"
+        "active = Path(os.environ['AGENT_INDEX_HOME']) / 'active.json'\n"
+        "stopped_url = None\n"
+        "if cmd == 'stop' and not repo and not in_git and role == 'host' and active.is_file():\n"
+        "    data = json.loads(active.read_text(encoding='utf-8'))['active']\n"
+        "    stopped_url = f\"http://{data['bind']}:{data['port']}\"\n"
+        f"Path({str(captured)!r}).write_text(json.dumps({{\n"
+        "    'cmd': cmd, 'role': role, 'repo': repo, 'in_git': in_git,\n"
+        "    'stopped_url': stopped_url,\n"
+        "    'has_token': 'COPILOT_EXTENSIONS_MAINTENANCE_TOKEN' in os.environ,\n"
+        f"}}), encoding='utf-8')\n"
+    )
+    env["TEST_PYTHON"] = str(_fake_runtime(tmp_path, old_runtime))
+    env.pop("AGENT_INDEX_REPO", None)
+    env.pop("AGENT_INDEX_ROLE", None)
+    env["COPILOT_EXTENSIONS_MAINTENANCE_TOKEN"] = "d" * 32
+    env["TEST_INSTALLATION_STATUS"] = json.dumps(
+        {
+            "status": "ready",
+            "reason": "policy-default-false",
+            "actualMode": "legacy",
+            "desiredMode": "legacy",
+            "maintenance": {
+                "state": "active",
+                "scope": "user",
+                "marker": str(tmp_path / "maintenance"),
+                "sidecar": str(tmp_path / "maintenance.json"),
+            },
+            "policy": {"state": "missing", "enabled": False},
+        }
+    )
+
+    for cwd in (outside, unopted_repo):
+        res_stop = _run(shell, script, env, "stop", cwd=cwd)
+        assert res_stop.returncode == 0, res_stop.stdout + res_stop.stderr
+        data = json.loads(captured.read_text(encoding="utf-8"))
+        assert data["cmd"] == "stop"
+        assert data["role"] == "host"
+        assert data["repo"] is None
+        assert data["in_git"] is False
+        assert data["stopped_url"] == "http://127.0.0.1:41234"
+
+    res_restart = _run(shell, script, env, "restart", cwd=outside)
+    assert res_restart.returncode == 0, res_restart.stdout + res_restart.stderr
+    restart_data = json.loads(captured.read_text(encoding="utf-8"))
+    assert restart_data["cmd"] == "restart"
+    assert restart_data["has_token"] is False
+
