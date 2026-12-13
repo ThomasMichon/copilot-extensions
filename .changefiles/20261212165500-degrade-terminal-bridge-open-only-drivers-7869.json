@@ -1,0 +1,9 @@
+{
+  "comment": "Degrade terminal jump/reconcile cleanly on open-only terminal drivers and stamp Picker local/SSH tab identity",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "minor"
+    }
+  ]
+}

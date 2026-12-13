@@ -1245,6 +1245,118 @@ def test_resident_call_accepts_large_snapshot_over_256kib_and_caps_control_frame
     assert health is None
 
 
+def test_jump_and_reconcile_degrade_cleanly_on_open_only_drivers(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sample_entry = {
+        "origin_env_id": "node-a:windows",
+        "worktree_id": "calm-otter-1a2b",
+        "machine": "node-a",
+        "env": "windows",
+        "is_local": True,
+        "status": "active",
+        "state": "clean",
+        "mux_live": True,
+        "recovery_candidate": False,
+        "startup_policy": "manual",
+        "tab_title": "[node-a/win] calm-otter-1a2b ✓",
+        "attach_argv": ["psmux", "attach-session", "-t", "wt-calm-otter-1a2b"],
+        "parked_resume_argv": None,
+    }
+    monkeypatch.setattr(
+        terminal_bridge,
+        "read_warm_snapshot",
+        lambda _p, **kw: {"ok": True, "entries": [sample_entry]},
+    )
+
+    seen_ops: list[str] = []
+
+    def open_only_caller(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        op = str(payload.get("op") or "")
+        seen_ops.append(op)
+        if op == "list":
+            return {"ok": False, "error": {"code": "unsupported-op", "message": "wt is open-only"}}
+        if op == "open":
+            return {"ok": True, "backend": "wt", "pane_id": None, "launched": True}
+        return {"ok": False, "error": {"code": "unsupported-op", "message": "unsupported"}}
+
+    monkeypatch.setattr(terminal_bridge, "call_resident_terminal_control", open_only_caller)
+
+    # jump degrades cleanly on unsupported list -> opens directly.
+    rc_jump = terminal_bridge_cli.main([
+        "--json", "jump", "--project", "demo-proj", "--worktree-id", "calm-otter-1a2b",
+    ])
+    assert rc_jump == 0
+    jump_res = json.loads(capsys.readouterr().out)
+    assert jump_res["ok"] is True
+    assert jump_res["action"] == "opened"
+    assert seen_ops == ["list", "open"]
+
+    # reconcile --apply skips safely instead of opening blind duplicate tabs.
+    seen_ops.clear()
+    rc_apply = terminal_bridge_cli.main(["--json", "reconcile", "--project", "demo-proj", "--apply"])
+    assert rc_apply == 0
+    apply_res = json.loads(capsys.readouterr().out)
+    assert apply_res["ok"] is True
+    assert apply_res["skipped"] is True
+    assert apply_res["list_supported"] is False
+    assert apply_res["reason"] == "unsupported-op"
+    assert apply_res["applied"] == []
+    assert seen_ops == ["list"]
+
+    # reconcile --dry-run succeeds and reports list_supported=False.
+    rc_dry = terminal_bridge_cli.main(["--json", "reconcile", "--project", "demo-proj", "--dry-run"])
+    assert rc_dry == 0
+    dry_res = json.loads(capsys.readouterr().out)
+    assert dry_res["ok"] is True
+    assert dry_res["list_supported"] is False
+
+
+def test_picker_stamp_terminal_identity_marks_remote_ssh_and_wezterm_pane(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import sys as _sys
+    from worktree_manager import engine_client, launcher
+
+    buf = io.StringIO()
+    buf.isatty = lambda: True  # type: ignore[method-assign]
+    monkeypatch.setattr(_sys, "stdout", buf)
+    monkeypatch.setenv("WEZTERM_PANE", "8")
+
+    rpc_calls: list[dict[str, Any]] = []
+
+    def _record_rpc(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        rpc_calls.append(dict(payload))
+        return {"ok": True}
+
+    monkeypatch.setattr(terminal_bridge, "call_resident_terminal_control", _record_rpc)
+
+    plan = engine_client.LaunchPlan(
+        action="remote",
+        worktree_id="",
+        work_dir="",
+        status_path="",
+        cmd=[],
+        env={},
+        post_exit=False,
+        no_mux=True,
+        exit_code=0,
+        seed_claimed=False,
+        raw={
+            "ssh_alias": "host-a-wsl",
+            "remote_command": "bash -lc 'demo-proj --worktree-id calm-otter-1a2b'",
+        },
+    )
+    launcher.stamp_terminal_identity(plan)
+    rendered = buf.getvalue()
+    assert "\x1b]0;[host-a/WSL] calm-otter-1a2b\x07" in rendered
+    assert "\x1b]1337;SetUserVar=WT_ID=" in rendered
+    assert "\x1b]1337;SetUserVar=WT_ORIGIN=" in rendered
+    assert rpc_calls == [{"op": "set_title", "pane_id": 8, "title": "[host-a/WSL] calm-otter-1a2b"}]
+
+
 
 
 

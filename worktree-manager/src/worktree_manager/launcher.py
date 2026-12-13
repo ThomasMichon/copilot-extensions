@@ -229,6 +229,82 @@ def execute(le: LaunchExec) -> int:
     return proc.returncode
 
 
+def _extract_worktree_id_from_plan(plan: LaunchPlan) -> str:
+    if plan.worktree_id and str(plan.worktree_id).strip():
+        return str(plan.worktree_id).strip()
+    remote_cmd = str(plan.raw.get("remote_command") or "")
+    if remote_cmd:
+        import re
+
+        match = re.search(r"--worktree-id\s+['\"]?([A-Za-z0-9][A-Za-z0-9._-]{2,63})", remote_cmd)
+        if match:
+            return match.group(1)
+    return ""
+
+
+def stamp_terminal_identity(plan: LaunchPlan) -> None:
+    """Best-effort terminal tab title and OSC 1337 user-var stamp for Picker launches.
+
+    Ensures local and remote SSH sessions launched inside an existing terminal pane
+    (WezTerm, Konsole, Tabby, Windows Terminal) carry their worktree/machine identity
+    even when ConPTY or SSH overwrites the transient process title.
+    """
+    wt_id = _extract_worktree_id_from_plan(plan)
+    if not wt_id:
+        return
+    from . import terminal_bridge
+
+    raw = plan.raw if isinstance(plan.raw, dict) else {}
+    machine = str(raw.get("machine") or "").strip()
+    env_label = str(raw.get("env") or raw.get("platform") or "").strip()
+    if plan.action == "remote" and not machine:
+        alias = str(raw.get("ssh_alias") or "").strip()
+        if alias.lower().endswith("-wsl") and len(alias) > 4:
+            machine = alias[:-4]
+            env_label = env_label or "wsl"
+        elif alias:
+            machine = alias
+            env_label = env_label or "linux"
+    if not machine:
+        machine = os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or ""
+    if not env_label:
+        env_label = "windows" if _windows_host() else "linux"
+    origin_env_id = f"{machine.lower()}:{env_label.lower()}" if machine else ""
+    badge = terminal_bridge.format_machine_tag(machine, env_label).strip("[]")
+    tab_title = f"[{badge}] {wt_id}" if badge else wt_id
+
+    try:
+        if sys.stdout.isatty():
+            import base64
+
+            parts: list[str] = [f"\x1b]0;{tab_title}\x07"]
+            user_vars = {
+                "WT_ID": wt_id,
+                "WT_TAB_TITLE": tab_title,
+            }
+            if origin_env_id:
+                user_vars["WT_ORIGIN"] = origin_env_id
+            if badge:
+                user_vars["WT_MACHINE"] = badge
+            for key, value in user_vars.items():
+                encoded = base64.b64encode(value.encode("utf-8")).decode("ascii")
+                parts.append(f"\x1b]1337;SetUserVar={key}={encoded}\x07")
+            sys.stdout.write("".join(parts))
+            sys.stdout.flush()
+    except OSError:
+        pass
+
+    raw_pane = os.environ.get("WEZTERM_PANE", "").strip()
+    if raw_pane.isdigit():
+        try:
+            terminal_bridge.call_resident_terminal_control(
+                {"op": "set_title", "pane_id": int(raw_pane), "title": tab_title},
+                timeout=1.5,
+            )
+        except Exception:
+            pass
+
+
 def launch(
     plan: LaunchPlan,
     capability: MuxCapability | None = None,
@@ -244,6 +320,8 @@ def launch(
         except engine_client.EngineError as error:
             print(f"error: repository hosting admission refused: {error}")
             return 1
+    if plan.action in {"exec", "remote"}:
+        stamp_terminal_identity(plan)
     return execute(compose_launch(plan, capability, want_mux=want_mux))
 
 
