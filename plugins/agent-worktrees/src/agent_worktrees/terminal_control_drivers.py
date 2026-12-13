@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -41,11 +42,50 @@ ENV_QDBUS_BIN = "AGENT_WORKTREES_QDBUS_BIN"
 DRIVER_NAMES = ("wezterm", "konsole", "tabby", "wt", "none")
 
 FULL_OPS = frozenset({"capabilities", "list", "open", "focus", "close", "set_title"})
+KONSOLE_DBUS_OPS = frozenset({"capabilities", "list", "open", "focus", "set_title"})
 OPEN_ONLY_OPS = frozenset({"capabilities", "open"})
 CAPABILITIES_ONLY_OPS = frozenset({"capabilities"})
 
 _KONSOLE_SESSION_RE = re.compile(r"^/Sessions/(\d+)$")
+_KONSOLE_WINDOW_RE = re.compile(r"^/Windows/(\d+)$")
 _KONSOLE_SERVICE_RE = re.compile(r"^(org\.kde\.konsole(?:-[0-9]+)?)$")
+
+
+def _launch_persistent_gui(
+    cmd: list[str],
+    *,
+    spawner: Callable[..., Any] = subprocess.Popen,
+    timeout_s: float = DEFAULT_COMMAND_TIMEOUT_S,
+    label: str,
+    cwd: str | None = None,
+) -> None:
+    """Spawn a GUI terminal command detached so cold launches are not killed on timeout.
+
+    Existing-instance forwarding exits quickly with 0; cold GUI launches remain running
+    past the short startup probe and are left detached without closing or signaling them.
+    """
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        **no_window_kwargs(),
+    }
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    if cwd:
+        popen_kwargs["cwd"] = cwd
+    try:
+        proc = spawner(cmd, **popen_kwargs)
+    except OSError as exc:
+        raise TerminalControlError(f"{label} could not be launched: {exc}", code="backend-unavailable") from exc
+    probe_wait = min(0.25, max(0.05, timeout_s))
+    try:
+        rc = proc.wait(timeout=probe_wait)
+    except subprocess.TimeoutExpired:
+        # Cold GUI launch stayed running past the short startup check; leave it running.
+        return
+    if rc != 0:
+        raise TerminalControlError(f"{label} failed: exit code {rc}", code="command-failed")
 
 
 def _discover_explicit_or_which(
@@ -350,11 +390,11 @@ class TabbyBackend:
         *,
         executable: str | None = None,
         timeout_s: float = DEFAULT_COMMAND_TIMEOUT_S,
-        runner: SubprocessRunner = subprocess.run,
+        spawner: Callable[..., Any] = subprocess.Popen,
     ) -> None:
         self._executable = executable
         self._timeout_s = max(0.5, float(timeout_s))
-        self._runner = runner
+        self._spawner = spawner
 
     @property
     def name(self) -> str:
@@ -386,37 +426,24 @@ class TabbyBackend:
         binary = self.executable_path()
         if not binary:
             raise TerminalControlError("Tabby executable not found", code="backend-unavailable")
+        if argv and cwd:
+            # Tabby's 'run' CLI passes a null cwd when forwarding to an already-running instance.
+            raise TerminalControlError(
+                "Tabby CLI 'tabby run' does not preserve cwd when forwarding to an existing instance; "
+                "omit cwd or pass the directory inside the command",
+                code="unsupported-op",
+            )
         if argv:
             cmd = [binary, "run", *argv]
         else:
             cmd = [binary, "open", cwd or str(Path.home())]
         effective_timeout = self._timeout_s if timeout_s is None else max(0.1, float(timeout_s))
-        run_kwargs: dict[str, Any] = {
-            "stdin": subprocess.DEVNULL,
-            "capture_output": True,
-            "text": True,
-            "encoding": "utf-8",
-            "errors": "replace",
-            "timeout": effective_timeout,
-            **no_window_kwargs(),
-        }
-        if cwd and Path(cwd).is_dir():
-            run_kwargs["cwd"] = cwd
-        try:
-            proc = self._runner(cmd, **run_kwargs)
-        except subprocess.TimeoutExpired as exc:
-            raise TerminalControlError(
-                f"tabby CLI timed out after {effective_timeout:.1f}s",
-                code="timeout",
-            ) from exc
-        except OSError as exc:
-            raise TerminalControlError(
-                f"tabby CLI could not be launched: {exc}",
-                code="backend-unavailable",
-            ) from exc
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip()[:400] or f"exit code {proc.returncode}"
-            raise TerminalControlError(f"tabby CLI failed: {detail}", code="command-failed")
+        _launch_persistent_gui(
+            cmd,
+            spawner=self._spawner,
+            timeout_s=effective_timeout,
+            label="tabby CLI",
+        )
         return {
             "pane_id": None,
             "tab_id": None,
@@ -460,11 +487,13 @@ class KonsoleBackend:
         qdbus_executable: str | None = None,
         timeout_s: float = DEFAULT_COMMAND_TIMEOUT_S,
         runner: SubprocessRunner = subprocess.run,
+        spawner: Callable[..., Any] = subprocess.Popen,
     ) -> None:
         self._executable = executable
         self._qdbus_executable = qdbus_executable
         self._timeout_s = max(0.5, float(timeout_s))
         self._runner = runner
+        self._spawner = spawner
 
     @property
     def name(self) -> str:
@@ -480,12 +509,20 @@ class KonsoleBackend:
         return self.executable_path() is not None
 
     def supported_ops(self) -> frozenset[str]:
+        # Konsole's Session::close() is non-scriptable on D-Bus, so close is excluded.
         if self._qdbus_path() is not None:
-            return FULL_OPS
+            return KONSOLE_DBUS_OPS
         return OPEN_ONLY_OPS
 
-    def _run_cmd(self, argv: list[str], *, timeout_s: float | None = None) -> subprocess.CompletedProcess[str]:
-        effective_timeout = self._timeout_s if timeout_s is None else max(0.1, float(timeout_s))
+    @staticmethod
+    def _remaining(deadline: float, label: str) -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.01:
+            raise TerminalControlError(f"{label} timed out", code="timeout")
+        return remaining
+
+    def _run_cmd(self, argv: list[str], *, deadline: float) -> subprocess.CompletedProcess[str]:
+        effective_timeout = self._remaining(deadline, argv[0])
         try:
             return self._runner(
                 argv,
@@ -508,7 +545,7 @@ class KonsoleBackend:
                 code="backend-unavailable",
             ) from exc
 
-    def _select_service(self, *, timeout_s: float | None = None) -> str | None:
+    def _select_service(self, *, deadline: float) -> str | None:
         qdbus = self._qdbus_path()
         if not qdbus:
             return None
@@ -516,7 +553,7 @@ class KonsoleBackend:
         if env_service and _KONSOLE_SERVICE_RE.fullmatch(env_service):
             return env_service
         try:
-            proc = self._run_cmd([qdbus], timeout_s=timeout_s)
+            proc = self._run_cmd([qdbus], deadline=deadline)
         except TerminalControlError:
             return None
         if proc.returncode != 0:
@@ -529,19 +566,20 @@ class KonsoleBackend:
         return services[0] if len(services) == 1 else None
 
     def incarnation(self) -> str | None:
-        service = self._select_service()
+        deadline = time.monotonic() + self._timeout_s
+        service = self._select_service(deadline=deadline)
         return f"konsole:dbus:{service}" if service else None
 
     def _require_dbus_service(
         self,
         *,
+        deadline: float,
         expected_incarnation: str | None = None,
-        timeout_s: float | None = None,
     ) -> tuple[str, str]:
         qdbus = self._qdbus_path()
         if not qdbus:
             raise TerminalControlError("qdbus is not available for Konsole D-Bus control", code="unsupported-op")
-        service = self._select_service(timeout_s=timeout_s)
+        service = self._select_service(deadline=deadline)
         if not service:
             raise TerminalControlError("no unambiguous running Konsole D-Bus service found", code="unavailable")
         inc = f"konsole:dbus:{service}"
@@ -551,6 +589,32 @@ class KonsoleBackend:
                 code="unavailable",
             )
         return qdbus, service
+
+    def _discover_window_sessions(
+        self,
+        qdbus: str,
+        service: str,
+        window_ids: Sequence[int],
+        *,
+        deadline: float,
+    ) -> dict[int, int]:
+        """Map each Konsole session ID to its owning ``/Windows/<N>`` window ID."""
+        session_to_window: dict[int, int] = {}
+        for wid in sorted(window_ids):
+            proc = self._run_cmd(
+                [qdbus, service, f"/Windows/{wid}", "org.kde.konsole.Window.sessionList"],
+                deadline=deadline,
+            )
+            if proc.returncode != 0:
+                continue
+            for token in (proc.stdout or "").split():
+                try:
+                    sid = int(token)
+                except ValueError:
+                    continue
+                if sid > 0 and sid not in session_to_window:
+                    session_to_window[sid] = wid
+        return session_to_window
 
     @staticmethod
     def _proc_cwd(pid_text: str) -> str:
@@ -565,32 +629,54 @@ class KonsoleBackend:
         except OSError:
             return ""
 
-    def list_panes(self, *, timeout_s: float | None = None) -> list[TerminalPane]:
-        qdbus, service = self._require_dbus_service(timeout_s=timeout_s)
-        proc = self._run_cmd([qdbus, service], timeout_s=timeout_s)
+    def list_panes_with_incarnation(
+        self,
+        *,
+        timeout_s: float | None = None,
+    ) -> tuple[list[TerminalPane], str | None]:
+        """Return Konsole panes bound atomically to the D-Bus service that served them."""
+        budget = self._timeout_s if timeout_s is None else max(0.05, float(timeout_s))
+        deadline = time.monotonic() + budget
+        qdbus, service = self._require_dbus_service(deadline=deadline)
+        inc = f"konsole:dbus:{service}"
+        proc = self._run_cmd([qdbus, service], deadline=deadline)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()[:400] or f"exit code {proc.returncode}"
             raise TerminalControlError(f"Konsole D-Bus inspection failed: {detail}", code="command-failed")
         session_ids: list[int] = []
+        window_ids: list[int] = []
         for raw_line in (proc.stdout or "").splitlines():
-            match = _KONSOLE_SESSION_RE.match(raw_line.strip())
-            if match:
-                session_ids.append(int(match.group(1)))
+            line = raw_line.strip()
+            s_match = _KONSOLE_SESSION_RE.match(line)
+            if s_match:
+                session_ids.append(int(s_match.group(1)))
+                continue
+            w_match = _KONSOLE_WINDOW_RE.match(line)
+            if w_match:
+                window_ids.append(int(w_match.group(1)))
+        session_to_window = self._discover_window_sessions(
+            qdbus, service, window_ids, deadline=deadline,
+        )
         panes: list[TerminalPane] = []
         for sid in sorted(session_ids):
             obj = f"/Sessions/{sid}"
-            tab_title = self._run_cmd([qdbus, service, obj, "org.kde.konsole.Session.title", "1"], timeout_s=timeout_s).stdout.strip()
-            pane_title = self._run_cmd([qdbus, service, obj, "org.kde.konsole.Session.title", "0"], timeout_s=timeout_s).stdout.strip()
-            pid_out = self._run_cmd([qdbus, service, obj, "org.kde.konsole.Session.processId"], timeout_s=timeout_s).stdout.strip()
+            tab_title = self._run_cmd(
+                [qdbus, service, obj, "org.kde.konsole.Session.title", "1"],
+                deadline=deadline,
+            ).stdout.strip()
+            pid_out = self._run_cmd(
+                [qdbus, service, obj, "org.kde.konsole.Session.processId"],
+                deadline=deadline,
+            ).stdout.strip()
             cwd = self._proc_cwd(pid_out)
-            wt_id = infer_worktree_id(tab_title=tab_title, title=pane_title, cwd=cwd)
+            wt_id = infer_worktree_id(tab_title=tab_title, title=tab_title, cwd=cwd)
             machine = infer_machine_tag(tab_title=tab_title)
             panes.append(
                 TerminalPane(
                     pane_id=sid,
                     tab_id=sid,
-                    window_id=1,
-                    title=pane_title,
+                    window_id=session_to_window.get(sid),
+                    title=tab_title,
                     tab_title=tab_title,
                     cwd=cwd,
                     is_active=False,
@@ -599,6 +685,10 @@ class KonsoleBackend:
                     machine=machine,
                 )
             )
+        return panes, inc
+
+    def list_panes(self, *, timeout_s: float | None = None) -> list[TerminalPane]:
+        panes, _ = self.list_panes_with_incarnation(timeout_s=timeout_s)
         return panes
 
     def open_pane(
@@ -623,10 +713,13 @@ class KonsoleBackend:
         if argv:
             cmd.append("-e")
             cmd.extend(argv)
-        proc = self._run_cmd(cmd, timeout_s=timeout_s)
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip()[:400] or f"exit code {proc.returncode}"
-            raise TerminalControlError(f"konsole failed: {detail}", code="command-failed")
+        effective_timeout = self._timeout_s if timeout_s is None else max(0.1, float(timeout_s))
+        _launch_persistent_gui(
+            cmd,
+            spawner=self._spawner,
+            timeout_s=effective_timeout,
+            label="konsole",
+        )
         return {
             "pane_id": None,
             "tab_id": None,
@@ -636,8 +729,32 @@ class KonsoleBackend:
         }
 
     def focus_pane(self, pane_id: int, *, expected_incarnation: str | None = None) -> None:
-        qdbus, service = self._require_dbus_service(expected_incarnation=expected_incarnation)
-        proc = self._run_cmd([qdbus, service, "/Windows/1", "org.kde.konsole.Window.setCurrentSession", str(pane_id)])
+        deadline = time.monotonic() + self._timeout_s
+        qdbus, service = self._require_dbus_service(
+            deadline=deadline, expected_incarnation=expected_incarnation,
+        )
+        obj_proc = self._run_cmd([qdbus, service], deadline=deadline)
+        if obj_proc.returncode != 0:
+            detail = (obj_proc.stderr or obj_proc.stdout or "").strip()[:400] or f"exit code {obj_proc.returncode}"
+            raise TerminalControlError(f"Konsole window lookup failed: {detail}", code="command-failed")
+        window_ids = [
+            int(m.group(1))
+            for line in (obj_proc.stdout or "").splitlines()
+            if (m := _KONSOLE_WINDOW_RE.match(line.strip())) is not None
+        ]
+        session_to_window = self._discover_window_sessions(
+            qdbus, service, window_ids, deadline=deadline,
+        )
+        owner_window = session_to_window.get(pane_id)
+        if owner_window is None:
+            raise TerminalControlError(
+                f"Konsole session {pane_id} not found in any open window",
+                code="not-found",
+            )
+        proc = self._run_cmd(
+            [qdbus, service, f"/Windows/{owner_window}", "org.kde.konsole.Window.setCurrentSession", str(pane_id)],
+            deadline=deadline,
+        )
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()[:400] or f"exit code {proc.returncode}"
             raise TerminalControlError(f"Konsole focus failed: {detail}", code="command-failed")
@@ -649,11 +766,10 @@ class KonsoleBackend:
         timeout_s: float | None = None,
         expected_incarnation: str | None = None,
     ) -> None:
-        qdbus, service = self._require_dbus_service(expected_incarnation=expected_incarnation, timeout_s=timeout_s)
-        proc = self._run_cmd([qdbus, service, f"/Sessions/{pane_id}", "org.kde.konsole.Session.close"], timeout_s=timeout_s)
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip()[:400] or f"exit code {proc.returncode}"
-            raise TerminalControlError(f"Konsole close failed: {detail}", code="command-failed")
+        raise TerminalControlError(
+            "Konsole D-Bus does not expose a scriptable session close method",
+            code="unsupported-op",
+        )
 
     def set_tab_title(
         self,
@@ -662,8 +778,14 @@ class KonsoleBackend:
         *,
         expected_incarnation: str | None = None,
     ) -> None:
-        qdbus, service = self._require_dbus_service(expected_incarnation=expected_incarnation)
-        proc = self._run_cmd([qdbus, service, f"/Sessions/{pane_id}", "org.kde.konsole.Session.setTitle", "1", title])
+        deadline = time.monotonic() + self._timeout_s
+        qdbus, service = self._require_dbus_service(
+            deadline=deadline, expected_incarnation=expected_incarnation,
+        )
+        proc = self._run_cmd(
+            [qdbus, service, f"/Sessions/{pane_id}", "org.kde.konsole.Session.setTitle", "1", title],
+            deadline=deadline,
+        )
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()[:400] or f"exit code {proc.returncode}"
             raise TerminalControlError(f"Konsole setTitle failed: {detail}", code="command-failed")

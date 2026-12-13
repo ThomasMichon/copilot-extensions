@@ -54,17 +54,8 @@ SUPPORTED_OPS = frozenset({"capabilities", "list", "open", "focus", "close", "se
 _LIST_FIELDS = frozenset({"contract_version", "op", "worktree_id", "workspace", "window_id"})
 _CAPABILITIES_FIELDS = frozenset({"contract_version", "op"})
 _OPEN_FIELDS = frozenset({
-    "contract_version",
-    "op",
-    "argv",
-    "cwd",
-    "window_id",
-    "new_window",
-    "workspace",
-    "tab_title",
-    "worktree_id",
-    "operation_key",
-    "timeout_s",
+    "contract_version", "op", "argv", "cwd", "window_id", "new_window",
+    "workspace", "tab_title", "worktree_id", "operation_key", "timeout_s",
 })
 _RECEIPT_TTL_S = 300.0
 _MAX_RECEIPTS = 256
@@ -471,27 +462,25 @@ class TerminalControlRuntime:
                         stored_inc = existing_rec.get("incarnation")
                         current_inc = backend.incarnation()
                         cached_pid = cached_res.get("pane_id")
-                        # Validate replay strictly by stable mux incarnation + live pane_id
-                        # (never mutable tab titles) so renames or partial title failures still replay,
-                        # while mux restarts or unobservable mux identity fail closed.
-                        stale = (
-                            not isinstance(stored_inc, str)
-                            or not stored_inc
-                            or not isinstance(current_inc, str)
-                            or not current_inc
-                            or stored_inc != current_inc
-                            or type(cached_pid) is not int
-                        )
-                        if not stale:
-                            try:
-                                live_panes, list_inc = self._list_panes_snapshot(
-                                    backend, timeout_s=max(0.1, deadline - time.monotonic()),
-                                )
-                            except TerminalControlError:
-                                stale = True
-                            else:
-                                if list_inc != stored_inc or not any(p.pane_id == cached_pid for p in live_panes):
+                        # Replay launch-only acks directly; retain live-pane + incarnation validation when pane_id is tracked.
+                        if cached_res.get("launched") is True and cached_pid is None and stored_inc is None:
+                            stale = False
+                        else:
+                            stale = (
+                                not isinstance(stored_inc, str) or not stored_inc
+                                or not isinstance(current_inc, str) or not current_inc
+                                or stored_inc != current_inc or type(cached_pid) is not int
+                            )
+                            if not stale:
+                                try:
+                                    live_panes, list_inc = self._list_panes_snapshot(
+                                        backend, timeout_s=max(0.1, deadline - time.monotonic()),
+                                    )
+                                except TerminalControlError:
                                     stale = True
+                                else:
+                                    if list_inc != stored_inc or not any(p.pane_id == cached_pid for p in live_panes):
+                                        stale = True
                         if stale:
                             stale_err = error_envelope(
                                 "stale-receipt",

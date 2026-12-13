@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,7 @@ def test_infer_machine_tag_supports_slash_environment_badges() -> None:
     assert terminal_control.infer_worktree_id(tab_title="[host-a/wsl] gentle-fox-1234 ✚") == "gentle-fox-1234"
 
 
-def test_windows_terminal_driver_escapes_semicolons_and_enforces_open_only_capabilities(
+def test_windows_terminal_driver_escapes_semicolons_and_replays_keyed_opens(
     tmp_path: Path,
 ) -> None:
     wt_bin = _touch_bin(tmp_path, "wt.exe")
@@ -34,8 +35,9 @@ def test_windows_terminal_driver_escapes_semicolons_and_enforces_open_only_capab
         calls.append(list(argv))
         return subprocess.CompletedProcess(argv, 0, "", "")
 
+    state_file = tmp_path / "wt-state.sqlite3"
     backend = terminal_control.WindowsTerminalBackend(executable=str(wt_bin), runner=runner)
-    rt = terminal_control.TerminalControlRuntime(backend=backend)
+    rt = terminal_control.TerminalControlRuntime(backend=backend, state_path=state_file)
     rt.activate()
 
     cap = rt.handle({"contract_version": 1, "op": "capabilities"})
@@ -44,24 +46,38 @@ def test_windows_terminal_driver_escapes_semicolons_and_enforces_open_only_capab
     assert cap["available"] is True
     assert cap["ops"] == ["capabilities", "open"]
 
-    opened = rt.handle({
+    req = {
         "contract_version": 1,
         "op": "open",
         "cwd": str(tmp_path),
         "tab_title": "[host/win] calm-otter-1a2b",
         "worktree_id": "calm-otter-1a2b",
+        "operation_key": "wt-key-1",
         "argv": ["pwsh.exe", "-Command", "echo a; echo b"],
-    })
+    }
+    opened = rt.handle(req)
     assert opened["ok"] is True
     assert opened["backend"] == "wt"
     assert opened["launched"] is True
     assert opened["title_applied"] is True
+    assert opened["replayed"] is False
     assert calls == [[
         str(wt_bin), "-w", "0", "new-tab",
         "-d", str(tmp_path),
         "--title", "[host/win] calm-otter-1a2b", "--suppressApplicationTitle",
         "--", "pwsh.exe", "-Command", r"echo a\; echo b",
     ]]
+
+    # Sequential replay and replay across runtime restart both return replayed=True without re-launching.
+    replayed_same = rt.handle(req)
+    assert replayed_same["ok"] is True and replayed_same["replayed"] is True
+    assert len(calls) == 1
+
+    rt_restarted = terminal_control.TerminalControlRuntime(backend=backend, state_path=state_file)
+    rt_restarted.activate()
+    replayed_restart = rt_restarted.handle(req)
+    assert replayed_restart["ok"] is True and replayed_restart["replayed"] is True
+    assert len(calls) == 1
 
     # Unsupported ops fail cleanly with unsupported-op rather than crashing.
     for op_payload in (
@@ -75,17 +91,34 @@ def test_windows_terminal_driver_escapes_semicolons_and_enforces_open_only_capab
         assert resp["error"]["code"] == "unsupported-op"
 
 
-def test_tabby_driver_supports_run_and_open_without_requiring_wezterm(
+class _FakePersistentProc:
+    def __init__(self, *, exit_code: int | None) -> None:
+        self._exit_code = exit_code
+        self.killed = False
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self._exit_code is None:
+            raise subprocess.TimeoutExpired(["gui"], timeout or 0.1)
+        return self._exit_code
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+def test_tabby_driver_handles_cold_launch_existing_handoff_and_rejects_run_with_cwd(
     tmp_path: Path,
 ) -> None:
     tabby_bin = _touch_bin(tmp_path, "tabby")
-    calls: list[list[str]] = []
+    spawned: list[tuple[list[str], _FakePersistentProc]] = []
+    next_exit: list[int | None] = [None, 0]
 
-    def runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        calls.append(list(argv))
-        return subprocess.CompletedProcess(argv, 0, "", "")
+    def spawner(argv: list[str], **_kwargs: Any) -> _FakePersistentProc:
+        code = next_exit.pop(0)
+        proc = _FakePersistentProc(exit_code=code)
+        spawned.append((list(argv), proc))
+        return proc
 
-    backend = terminal_control.TabbyBackend(executable=str(tabby_bin), runner=runner)
+    backend = terminal_control.TabbyBackend(executable=str(tabby_bin), spawner=spawner)
     rt = terminal_control.TerminalControlRuntime(backend=backend)
     rt.activate()
 
@@ -94,74 +127,135 @@ def test_tabby_driver_supports_run_and_open_without_requiring_wezterm(
     assert cap["backend"] == "tabby"
     assert cap["ops"] == ["capabilities", "open"]
 
+    # 1. Cold GUI launch remains running (TimeoutExpired on short probe) and is NOT killed.
     r1 = rt.handle({"contract_version": 1, "op": "open", "argv": ["tmux", "attach-session", "-t", "wt-demo"]})
     assert r1["ok"] is True and r1["launched"] is True
+    assert spawned[0][0] == [str(tabby_bin), "run", "tmux", "attach-session", "-t", "wt-demo"]
+    assert spawned[0][1].killed is False
+
+    # 2. Existing-instance forwarding exits 0 cleanly.
     r2 = rt.handle({"contract_version": 1, "op": "open", "cwd": str(tmp_path)})
     assert r2["ok"] is True and r2["launched"] is True
-    assert calls == [
-        [str(tabby_bin), "run", "tmux", "attach-session", "-t", "wt-demo"],
-        [str(tabby_bin), "open", str(tmp_path)],
-    ]
+    assert spawned[1][0] == [str(tabby_bin), "open", str(tmp_path)]
+
+    # 3. Combined argv + cwd is refused BEFORE spawning because Tabby 'run' drops cwd on forward.
+    r_combo = rt.handle({
+        "contract_version": 1,
+        "op": "open",
+        "cwd": str(tmp_path),
+        "argv": ["echo", "hi"],
+    })
+    assert r_combo["ok"] is False
+    assert r_combo["error"]["code"] == "unsupported-op"
+    assert len(spawned) == 2
 
     listed = rt.handle({"contract_version": 1, "op": "list"})
     assert listed["ok"] is False
     assert listed["error"]["code"] == "unsupported-op"
 
 
-def test_konsole_driver_supports_dbus_list_focus_title_close_and_open_only_fallback(
+def test_konsole_driver_multi_window_atomic_incarnation_deadline_and_detached_launch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     konsole_bin = _touch_bin(tmp_path, "konsole")
     qdbus_bin = _touch_bin(tmp_path, "qdbus")
     calls: list[list[str]] = []
+    active_service = {"name": "org.kde.konsole-4242"}
 
     def runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append(list(argv))
+        svc = active_service["name"]
         if argv == [str(qdbus_bin)]:
-            return subprocess.CompletedProcess(argv, 0, "org.kde.konsole-4242\norg.freedesktop.DBus\n", "")
-        if argv == [str(qdbus_bin), "org.kde.konsole-4242"]:
-            return subprocess.CompletedProcess(argv, 0, "/Windows/1\n/Sessions/3\n", "")
-        if argv[-2:] == ["org.kde.konsole.Session.title", "1"]:
+            return subprocess.CompletedProcess(argv, 0, f"{svc}\norg.freedesktop.DBus\n", "")
+        if argv == [str(qdbus_bin), svc]:
+            return subprocess.CompletedProcess(argv, 0, "/Windows/2\n/Windows/5\n/Sessions/3\n/Sessions/7\n", "")
+        if argv == [str(qdbus_bin), svc, "/Windows/2", "org.kde.konsole.Window.sessionList"]:
+            return subprocess.CompletedProcess(argv, 0, "3\n", "")
+        if argv == [str(qdbus_bin), svc, "/Windows/5", "org.kde.konsole.Window.sessionList"]:
+            return subprocess.CompletedProcess(argv, 0, "7\n", "")
+        if argv[-3:] == ["/Sessions/3", "org.kde.konsole.Session.title", "1"]:
             return subprocess.CompletedProcess(argv, 0, "[node-b/lin] calm-otter-1a2b ✚\n", "")
-        if argv[-2:] == ["org.kde.konsole.Session.title", "0"]:
-            return subprocess.CompletedProcess(argv, 0, "bash\n", "")
+        if argv[-3:] == ["/Sessions/7", "org.kde.konsole.Session.title", "1"]:
+            return subprocess.CompletedProcess(argv, 0, "[node-b/lin] brisk-fern-22cc ✓\n", "")
         if argv[-1] == "org.kde.konsole.Session.processId":
             return subprocess.CompletedProcess(argv, 0, "999999\n", "")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
+    spawned: list[tuple[list[str], _FakePersistentProc]] = []
+
+    def spawner(argv: list[str], **_kwargs: Any) -> _FakePersistentProc:
+        proc = _FakePersistentProc(exit_code=None)
+        spawned.append((list(argv), proc))
+        return proc
+
     monkeypatch.delenv("KONSOLE_DBUS_SERVICE", raising=False)
     backend = terminal_control.KonsoleBackend(
-        executable=str(konsole_bin), qdbus_executable=str(qdbus_bin), runner=runner,
+        executable=str(konsole_bin), qdbus_executable=str(qdbus_bin), runner=runner, spawner=spawner,
     )
     rt = terminal_control.TerminalControlRuntime(backend=backend)
     rt.activate()
 
+    # close is excluded because Konsole Session::close() is non-scriptable on D-Bus.
     cap = rt.handle({"contract_version": 1, "op": "capabilities"})
     assert cap["ok"] is True
     assert cap["backend"] == "konsole"
-    assert set(cap["ops"]) == set(terminal_control.SUPPORTED_OPS)
+    assert cap["ops"] == ["capabilities", "focus", "list", "open", "set_title"]
+    closed = rt.handle({"contract_version": 1, "op": "close", "pane_id": 3})
+    assert closed["ok"] is False and closed["error"]["code"] == "unsupported-op"
 
-    listed = rt.handle({"contract_version": 1, "op": "list"})
+    # Multi-window discovery reports true owning window_id and supports window_id filtering.
+    listed = rt.handle({"contract_version": 1, "op": "list", "window_id": 5})
     assert listed["ok"] is True
     assert len(listed["panes"]) == 1
     pane = listed["panes"][0]
-    assert pane["pane_id"] == 3
-    assert pane["worktree_id"] == "calm-otter-1a2b"
+    assert pane["pane_id"] == 7
+    assert pane["window_id"] == 5
+    assert pane["worktree_id"] == "brisk-fern-22cc"
     assert pane["machine"] == "node-b/lin"
 
-    focused = rt.handle({"contract_version": 1, "op": "focus", "worktree_id": "calm-otter-1a2b"})
-    assert focused["ok"] is True and focused["pane_id"] == 3
+    # Focus resolves and targets owning /Windows/5 (never hardcoded /Windows/1).
+    calls.clear()
+    focused = rt.handle({"contract_version": 1, "op": "focus", "worktree_id": "brisk-fern-22cc"})
+    assert focused["ok"] is True and focused["pane_id"] == 7
+    assert [str(qdbus_bin), "org.kde.konsole-4242", "/Windows/5", "org.kde.konsole.Window.setCurrentSession", "7"] in calls
 
-    renamed = rt.handle({"contract_version": 1, "op": "set_title", "pane_id": 3, "title": "[node-b/lin] calm-otter-1a2b ✓"})
-    assert renamed["ok"] is True
+    # Atomic incarnation binding: if service changes after list_panes_with_incarnation, mutation refuses.
+    panes_snap, snap_inc = backend.list_panes_with_incarnation()
+    assert snap_inc == "konsole:dbus:org.kde.konsole-4242"
+    assert len(panes_snap) == 2
+    active_service["name"] = "org.kde.konsole-9999"
+    with pytest.raises(terminal_control.TerminalControlError) as exc_info:
+        backend.set_tab_title(7, "renamed", expected_incarnation=snap_inc)
+    assert exc_info.value.code == "unavailable"
 
-    closed = rt.handle({"contract_version": 1, "op": "close", "pane_id": 3})
-    assert closed["ok"] is True
+    # Cold Konsole launch uses detached spawner and does not kill persistent GUI process.
+    opened = rt.handle({"contract_version": 1, "op": "open", "cwd": str(tmp_path), "argv": ["bash"]})
+    assert opened["ok"] is True and opened["launched"] is True
+    assert spawned[0][1].killed is False
+
+    # Single monotonic deadline caps multi-session listing and stops immediately on expiry.
+    now = {"t": 100.0}
+    monkeypatch.setattr(time, "monotonic", lambda: now["t"])
+    qdbus_count = {"n": 0}
+
+    def slow_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        qdbus_count["n"] += 1
+        assert kwargs["timeout"] <= 1.0
+        now["t"] += 0.4
+        return runner(argv, **kwargs)
+
+    bounded_backend = terminal_control.KonsoleBackend(
+        executable=str(konsole_bin), qdbus_executable=str(qdbus_bin), runner=slow_runner,
+    )
+    with pytest.raises(terminal_control.TerminalControlError) as timeout_exc:
+        bounded_backend.list_panes_with_incarnation(timeout_s=1.0)
+    assert timeout_exc.value.code == "timeout"
+    assert qdbus_count["n"] <= 3
 
     # Without qdbus, Konsole degrades honestly to open-only.
     monkeypatch.setattr(terminal_control_drivers, "discover_qdbus_binary", lambda *_a, **_kw: None)
-    open_only = terminal_control.KonsoleBackend(executable=str(konsole_bin), runner=runner)
+    open_only = terminal_control.KonsoleBackend(executable=str(konsole_bin), runner=runner, spawner=spawner)
     rt2 = terminal_control.TerminalControlRuntime(backend=open_only)
     rt2.activate()
     cap2 = rt2.handle({"contract_version": 1, "op": "capabilities"})
