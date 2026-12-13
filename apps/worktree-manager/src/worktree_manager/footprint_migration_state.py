@@ -64,6 +64,8 @@ WORKTREES_IN_PLACE = frozenset({"accounts.yaml", "control-plane-providers.d"})
 MANAGER_DAEMON_OWNED = frozenset({
     "mux-mapping.json", "mux-daemon-routing", "picker-sessions", "update-check.json",
 })
+# Disposable Manager source-checkout and wheel-preparation caches; rebuilt on demand.
+MANAGER_DISPOSABLE_CACHES = frozenset({"manager-source", "runtime-sources"})
 
 _EXCLUDED_NAMES = frozenset({
     "versions", "current-version", "last-known-good", "bin", "scripts", "psmux", "staging",
@@ -359,7 +361,10 @@ def build_map(home: Path) -> StateMap:
             })
         elif app == "worktree-manager":
             state.roots.append(
-                StateRoot(app, "app", legacy, apps / app, skip=MANAGER_DAEMON_OWNED)
+                StateRoot(
+                    app, "app", legacy, apps / app,
+                    skip=MANAGER_DAEMON_OWNED | MANAGER_DISPOSABLE_CACHES,
+                )
             )
         else:
             state.roots.append(StateRoot(app, "app", legacy, apps / app))

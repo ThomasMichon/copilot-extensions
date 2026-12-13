@@ -746,3 +746,89 @@ def test_copied_state_is_durable_before_the_selector_switches(
     durable = at_switch[0]
     assert {target.parent for target in targets} <= durable
     assert _apps(home).parent in durable
+
+
+def test_e29_manager_disposable_source_caches_excluded_both_ways(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E29: manager-source/ and runtime-sources/ under worktree-manager never plan or copy."""
+    legacy_profile(home)
+    mgr_legacy = home / ".worktree-manager"
+    # Disposable Manager caches (including nested trees) must be pruned at depth 1.
+    write(mgr_legacy / "manager-source" / "repo" / "blob.bin", "x" * 1024)
+    write(mgr_legacy / "runtime-sources" / "prepared" / "pkg.whl", "y" * 1024)
+    # Durable Manager state must still migrate in both directions.
+    write(mgr_legacy / "config.yaml", "channel: dev\n")
+    write(mgr_legacy / "automatic-updates" / "state.json", '{"enabled": true}\n')
+    write(mgr_legacy / "seed-history" / "seed.json", '{"seed": 1}\n')
+    # Same-named folders inside a project root remain ordinary project state.
+    write(home / ".demo" / "manager-source" / "keep.txt", "project-1\n")
+    write(home / ".demo" / "runtime-sources" / "keep.txt", "project-2\n")
+
+    # Verify walk() never even enters manager-source/ or runtime-sources/ (O(1) prune).
+    real_scandir = os.scandir
+    scanned: list[str] = []
+
+    def tracking_scandir(path: Any = ".") -> Any:
+        scanned.append(os.path.normcase(os.fspath(path)))
+        return real_scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", tracking_scandir)
+        plan = migration.plan(home, FakeSteps(home), enumerator=nothing_running)
+
+    mgr_row = next(r for r in plan["stateMap"]["roots"] if r["app"] == "worktree-manager")
+    assert {"manager-source", "runtime-sources"} <= set(mgr_row["skip"])
+    assert not any(
+        entry.endswith((os.sep + "manager-source", os.sep + "runtime-sources"))
+        and ".worktree-manager" in entry
+        for entry in scanned
+    )
+
+    applied = run(migration.apply, home, FakeSteps(home))
+    assert applied["outcome"] == "applied", applied
+
+    mgr_new = _apps(home) / "worktree-manager"
+    assert not (mgr_new / "manager-source").exists()
+    assert not (mgr_new / "runtime-sources").exists()
+    assert (mgr_new / "config.yaml").read_text(encoding="utf-8") == "channel: dev\n"
+    assert (mgr_new / "automatic-updates" / "state.json").read_text(encoding="utf-8") == (
+        '{"enabled": true}\n'
+    )
+    assert (mgr_new / "seed-history" / "seed.json").read_text(encoding="utf-8") == '{"seed": 1}\n'
+    demo_new = home / ".copilot-extensions" / "repos" / "demo"
+    assert (demo_new / "manager-source" / "keep.txt").read_text(encoding="utf-8") == "project-1\n"
+    assert (demo_new / "runtime-sources" / "keep.txt").read_text(encoding="utf-8") == "project-2\n"
+
+    # Caches created on the new side during soak are neither foreign state nor copied back.
+    write(mgr_new / "manager-source" / "soak.bin", "soak-cache\n")
+    write(mgr_new / "runtime-sources" / "prepared" / "soak.whl", "soak-wheel\n")
+    write(mgr_new / "automatic-updates" / "state.json", '{"enabled": false}\n')
+    write(demo_new / "manager-source" / "keep.txt", "project-1-soak\n")
+    assert states.foreign_state(home, states.build_map(home)) == []
+
+    # Even if an earlier pre-fix apply journaled a cache entry, rollback skips it.
+    applied_journal_path = states.migration_dir(home, applied["migrationId"]) / "journal.json"
+    record = json.loads(applied_journal_path.read_text(encoding="utf-8"))
+    legacy_old = write(mgr_legacy / "manager-source" / "old.bin", "legacy-old\n")
+    new_old = write(mgr_new / "manager-source" / "old.bin", "soak-old\n")
+    record["entries"].append({
+        "source": str(legacy_old), "target": str(new_old),
+        "sourceRoot": str(mgr_legacy), "targetRoot": str(mgr_new),
+        "kind": "file", "sha256Before": copying.sha256(legacy_old),
+        "sha256After": copying.sha256(legacy_old),
+    })
+    applied_journal_path.write_text(json.dumps(record), encoding="utf-8")
+
+    rolled = run(migration.rollback, home, FakeSteps(home))
+    assert rolled["outcome"] == "rolled-back", rolled
+    assert not (mgr_legacy / "manager-source" / "soak.bin").exists()
+    assert not (mgr_legacy / "runtime-sources" / "prepared" / "soak.whl").exists()
+    assert legacy_old.read_text(encoding="utf-8") == "legacy-old\n"
+    assert (mgr_legacy / "automatic-updates" / "state.json").read_text(encoding="utf-8") == (
+        '{"enabled": false}\n'
+    )
+    assert (home / ".demo" / "manager-source" / "keep.txt").read_text(encoding="utf-8") == (
+        "project-1-soak\n"
+    )
+
