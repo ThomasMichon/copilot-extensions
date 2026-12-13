@@ -741,3 +741,37 @@ def list_local_wt_mux_sessions(
     if any(marker in combined for marker in _NO_MUX_SERVER_MARKERS):
         return [], None
     return None, f"mux list-sessions exited rc={rc}: {(err or out).strip()[:160]}"
+
+
+def analyze_picker_captures(captures: Sequence[str]) -> tuple[str, str, dict[str, Any]]:
+    """Analyze scraped Picker TUI screens for crashes/tracebacks and stale ``MUX(?)`` rows."""
+    non_empty = [c for c in captures if c.strip()]
+    if not non_empty:
+        return "fail", "Picker TUI produced empty screen capture", {"mux_unknown_count": 0, "tracebacks": []}
+    tracebacks: list[str] = []
+    mux_unknown_lines: list[str] = []
+    for screen in non_empty:
+        for marker in TRACEBACK_MARKERS:
+            if marker in screen and marker not in tracebacks:
+                tracebacks.append(marker)
+        for line in screen.splitlines():
+            if "MUX(?)" in line:
+                mux_unknown_lines.append(line.strip()[:140])
+    details = {
+        "screens_captured": len(non_empty),
+        "tracebacks": tracebacks,
+        "mux_unknown_count": len(mux_unknown_lines),
+        "mux_unknown_sample": mux_unknown_lines[:5],
+    }
+    if tracebacks:
+        return "fail", f"Picker TUI crashed: {', '.join(tracebacks)}", details
+    if mux_unknown_lines:
+        return (
+            "warn",
+            (
+                f"Picker rendered cleanly across {len(non_empty)} screen(s), "
+                f"but found {len(mux_unknown_lines)} stale MUX(?) line(s)"
+            ),
+            details,
+        )
+    return "pass", f"Picker rendered cleanly across {len(non_empty)} pivot capture(s), 0 MUX(?)", details
