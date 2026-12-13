@@ -2,8 +2,9 @@
 
 Back to the [canonical effort](README.md).
 
-**Receiver/client source merged and qualified; published-release and
-consumed-receiver qualification remain open. No ordinary caller migration.**
+**Receiver/client v1 and v2 merged, published on `main` (`agent-index`
+`0.12.14-dev1`), and receiving-qualified by a downstream multi-model consumer.
+No ordinary caller migration.**
 [Issue #15091](https://github.com/ThomasMichon/copilot-extensions/issues/15091)
 owns this finite query-transport slice. The existing
 [standalone-service effort](../agent-index-standalone-service/README.md)
@@ -121,7 +122,10 @@ particular model's quality or complete dual-model host configuration.
       baseline GET/output or query/filter/lifecycle owners.
 - [x] Add conditional Python-client use and truthful unsupported-peer and
       rollback behavior; leave ordinary CLI/MCP/Gateway callers unchanged.
-- [ ] Publish and qualify the consumed receiver separately from source merge.
+- [x] Publish and qualify the consumed receiver separately from source merge
+      ([2026-12-12 release and receiving qualification](journal/2026/12.12%20hosted-query-v2-release.md):
+      published `main` `5b33451b75dd`, `agent-index` `0.12.14-dev1`, v1 + v2
+      offline receiving qualification across legacy and source-aware stores).
 
 ## Validation Plan
 
