@@ -189,6 +189,8 @@ def _title_scope_key(att: TerminalAttachment) -> _TitleLockKey | None:
 def _same_owner_and_anchor(a: TerminalAttachment, b: TerminalAttachment) -> bool:
     return (
         a.wrapper_pid == b.wrapper_pid
+        and a.worktree_id == b.worktree_id
+        and not (a.tab_title and not b.tab_title)
         and a.anchor_driver == b.anchor_driver
         and a.anchor_incarnation == b.anchor_incarnation
         and a.anchor_pane_id == b.anchor_pane_id
@@ -669,12 +671,9 @@ def dispatch_attach_op(
                     and d.anchor_pane_id == stored.anchor_pane_id
                 ]
                 if same_pane_pending:
-                    if title_applied:
-                        store.delete_dead(same_pane_pending)
-                    elif not stored.tab_title:
-                        _reap_dead_attachments(
-                            store, backend, same_pane_pending, deadline=time.monotonic() + 1.5,
-                        )
+                    _reap_dead_attachments(
+                        store, backend, same_pane_pending, deadline=time.monotonic() + 1.5,
+                    )
             except TerminalControlError:
                 pass
         return {

@@ -644,6 +644,13 @@ def test_rejects_conflicting_attachment_id_reuse_across_panes(
     assert cross_pid["ok"] is False
     assert cross_pid["error"]["code"] == "invalid-request"
 
+    # Retargeting the same attachment_id to another worktree_id or clearing its title is also rejected.
+    cross_wt = rt.handle({**base_req, "worktree_id": "other-wt-9999"})
+    assert cross_wt["ok"] is False and cross_wt["error"]["code"] == "invalid-request"
+
+    drop_title = rt.handle({**base_req, "tab_title": ""})
+    assert drop_title["ok"] is False and drop_title["error"]["code"] == "invalid-request"
+
     # Original pane 8 attachment remains intact.
     live, _ = store.list_live()
     assert len(live) == 1
