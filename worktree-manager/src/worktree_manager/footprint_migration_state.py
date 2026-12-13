@@ -95,10 +95,20 @@ _ROOT_RUNTIME = frozenset({
     "update-in-progress.refcount", "serve.sock.endpoint",
 })
 
+_EXCLUDED_PREFIXES = ("mux-daemon", ".mux-link-cache-")
 _EXCLUDED_SUFFIXES = (
     ".log", ".lock", ".pid", ".token", ".tmp", ".bak", "-wal", "-shm", "-journal",
     "-locks", "-routing", "-leases", ".migrating",
 )
+# Transient per-session telemetry directories under a project state root: live
+# Copilot sessions and the telemetry uploader continuously create, drain, and
+# regenerate them while sessions follow the move. Durable files directly under
+# ``telemetry/`` (such as ``state.db`` or config) still migrate.
+PROJECT_TRANSIENT_PATHS = frozenset({
+    ("telemetry", "spool"),
+    ("telemetry", "runtime"),
+    ("telemetry", "hook-runs"),
+})
 _PROJECT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
 _PROJECT_MARKERS = ("config.yaml", "worktrees", "reserved-worktree-ids")
 _RESERVED = re.compile(r"(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)")
@@ -121,7 +131,7 @@ def excluded(name: str) -> bool:
     folded = name.casefold()
     return (
         folded in _EXCLUDED_NAMES or ".bak" in folded
-        or ".tmp-" in folded or folded.startswith("mux-daemon")
+        or ".tmp-" in folded or folded.startswith(_EXCLUDED_PREFIXES)
         or folded.endswith(_EXCLUDED_SUFFIXES)
     )
 
@@ -145,23 +155,25 @@ class StateRoot:
     only: frozenset[str] | None = None
     skip: frozenset[str] = frozenset()
 
-    def _admits(self, top: str) -> bool:
+    def _admits(self, rel: tuple[str, ...]) -> bool:
+        top = rel[0].casefold()
+        if top in _fold(self.skip):
+            return False
+        if self.kind == "project":
+            return len(rel) < 2 or (top, rel[1].casefold()) not in PROJECT_TRANSIENT_PATHS
         # Installer scaffolding sits only at an application root; a project's
         # identically named files are ordinary state.
-        return top not in _fold(self.skip) and (
-            self.kind == "project"
-            or (
-                top not in _ROOT_SCAFFOLDING and top not in _ROOT_RUNTIME
-                and not top.startswith(".ensure")
-            )
+        return (
+            top not in _ROOT_SCAFFOLDING and top not in _ROOT_RUNTIME
+            and not top.startswith(".ensure")
         )
 
     def forward(self, rel: tuple[str, ...]) -> bool:
         top = rel[0].casefold()
-        return (self.only is None or top in _fold(self.only)) and self._admits(top)
+        return (self.only is None or top in _fold(self.only)) and self._admits(rel)
 
     def reverse(self, rel: tuple[str, ...]) -> bool:
-        return self._admits(rel[0].casefold())
+        return self._admits(rel)
 
     def report(self) -> dict[str, Any]:
         return {
