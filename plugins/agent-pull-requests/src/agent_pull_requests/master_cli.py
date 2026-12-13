@@ -197,8 +197,55 @@ def run_master_command(
             if args.reviewer:
                 req["reviewer"] = args.reviewer
             return _emit(args, client.audit(args.target, req))
+        if sub == "emit-reviewer":
+            from .master_emitter import (
+                ReviewerEmitterConfig,
+                collect_reviewer_batch,
+                steer_retained_tasks,
+            )
+
+            emitter_cfg = ReviewerEmitterConfig(
+                target=args.target,
+                reviewer=args.reviewer,
+                task_label=args.task_label,
+                dispatch_repo=args.dispatch_repo,
+                max_age_seconds=args.max_age_seconds,
+                change_ref=args.change_ref,
+                expected_repo=args.repo,
+                expected_provider=args.provider,
+                expected_endpoint=args.endpoint,
+                expected_account=args.account,
+                expected_namespace=args.namespace,
+            )
+            batch = collect_reviewer_batch(client, emitter_cfg)
+            steered = 0
+            if args.dispatch_command is not None:
+                from .watch_storage import state_dir
+
+                state_file = (
+                    Path(args.steer_state_file)
+                    if args.steer_state_file
+                    else state_dir() / "emitter-steer-state.json"
+                )
+                steered = steer_retained_tasks(
+                    batch.tasks,
+                    dispatch_command=Path(args.dispatch_command),
+                    freshness_check=batch.assert_fresh,
+                    state_path=state_file,
+                )
+            batch.assert_fresh()
+            print(
+                f"pr_reviewer_emitter tasks={len(batch.tasks)} "
+                f"unavailable={batch.unavailable_count} steered={steered}",
+                file=sys.stderr,
+            )
+            print(json.dumps(batch.tasks, allow_nan=False))
+            return 0
         raise MasterUnavailableError("master_unknown_command", str(sub))
     except (MasterUnavailableError, ValueError, OSError) as exc:
+        if getattr(args, "master_command", None) == "emit-reviewer":
+            print("pr_reviewer_emitter_unavailable", file=sys.stderr)
+            return 2
         return _emit(args, {"error": str(exc)}, code=2)
 
 
@@ -267,3 +314,37 @@ def add_parser(subparsers: Any) -> None:
     audit.add_argument("--master-config", default=None, help=cfg_help)
     audit.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     audit.set_defaults(handler=_cmd_master)
+
+    emit_rev = master_sub.add_parser(
+        "emit-reviewer",
+        help="emit fail-closed agent-dispatch reviewer task JSON from the upstream master",
+    )
+    emit_rev.add_argument("--target", required=True, help="configured master target slug")
+    emit_rev.add_argument("--reviewer", required=True, help="reviewer actor login")
+    emit_rev.add_argument("--task-label", required=True, help="dispatch worker task label")
+    emit_rev.add_argument(
+        "--dispatch-repo", required=True,
+        help="canonical agent-dispatch lane remote (host/owner/repo; PR repo goes in target_repo)",
+    )
+    emit_rev.add_argument("--max-age-seconds", type=int, default=1800)
+    emit_rev.add_argument(
+        "--change-ref", default=None, help="optional owner/repo#N side-load scope",
+    )
+    emit_rev.add_argument("--repo", default=None, help="optional expected owner/repo assertion")
+    emit_rev.add_argument(
+        "--provider", choices=("github", "gitea"), default=None,
+        help="optional expected forge provider assertion",
+    )
+    emit_rev.add_argument("--endpoint", default=None, help="optional expected HTTPS endpoint")
+    emit_rev.add_argument("--account", default=None, help="optional expected observer account")
+    emit_rev.add_argument("--namespace", default=None, help="optional expected cache namespace")
+    emit_rev.add_argument(
+        "--dispatch-command", default=None,
+        help="optional absolute agent-dispatch CLI path to steer/wake suspended retained tasks",
+    )
+    emit_rev.add_argument(
+        "--steer-state-file", default=None,
+        help="optional absolute JSON cache file for unchanged retained-task steering revisions",
+    )
+    emit_rev.add_argument("--master-config", default=None, help=cfg_help)
+    emit_rev.set_defaults(handler=_cmd_master)

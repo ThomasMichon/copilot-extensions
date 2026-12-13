@@ -1,3 +1,3 @@
 """Independent host for the existing PR watch core, not a second watcher."""
 
-__version__ = "0.2.7-dev1"
+__version__ = "0.3.0-dev1"
