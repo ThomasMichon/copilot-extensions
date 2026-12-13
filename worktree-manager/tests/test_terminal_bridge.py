@@ -1397,6 +1397,68 @@ def test_reconcile_apply_treats_unsupported_set_title_as_skipped_while_preservin
     assert "unsupported_ops" not in res_failed
 
 
+def test_build_direct_attach_supports_generalized_ssh_and_venue_transports_with_native_wrapper(
+    tmp_path: Path,
+) -> None:
+    ps1 = tmp_path / "launch-session.ps1"
+    sh = tmp_path / "launch-session.sh"
+    ps1.write_text("# ps1\n", encoding="utf-8")
+    sh.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    # 1. agent-ssh prefix ending with "--" appends remote mux attach command and wraps in native ps1.
+    agent_ssh_argv = terminal_bridge.build_direct_attach_argv(
+        project="demo-proj",
+        worktree_id="calm-otter-1a2b",
+        is_local=False,
+        env="linux",
+        mux_session="wt-calm-otter-1a2b",
+        mux_live=True,
+        transport_argv=["agent-ssh", "connect", "node-b", "--"],
+        wrap_remote_script=ps1,
+        origin_env_id="node-b:linux",
+        machine="node-b",
+        tab_title="[node-b/lin] calm-otter-1a2b",
+        host_is_windows=True,
+    )
+    assert agent_ssh_argv[:6] == ["pwsh.exe", "-NoProfile", "-NoLogo", "-File", str(ps1), "--remote-attach"]
+    sep = agent_ssh_argv.index("--")
+    assert agent_ssh_argv[sep + 1 : sep + 5] == ["agent-ssh", "connect", "node-b", "--"]
+    assert "tmux attach-session -t =wt-calm-otter-1a2b" in agent_ssh_argv[sep + 5]
+
+    # 2. Full venue CLI (agent-codespaces / agent-containers) wraps cleanly on POSIX bash.
+    cs_argv = terminal_bridge.build_direct_attach_argv(
+        project="demo-proj",
+        worktree_id="my-cs-1",
+        is_local=False,
+        env="venue",
+        mux_session=None,
+        mux_live=False,
+        transport_argv=["agent-codespaces", "copilot", "my-cs-1"],
+        wrap_remote_script=sh,
+        origin_env_id="agent-codespaces:my-cs-1",
+        machine="agent-codespaces",
+        tab_title="[agent-codespaces] my-cs-1",
+        host_is_windows=False,
+    )
+    assert cs_argv[:3] == ["bash", str(sh), "--remote-attach"]
+    sep_cs = cs_argv.index("--")
+    assert cs_argv[sep_cs + 1 :] == ["agent-codespaces", "copilot", "my-cs-1"]
+
+    # 3. agent-containers ssh -- target also works seamlessly.
+    ctr_argv = terminal_bridge.build_direct_attach_argv(
+        project="demo-proj",
+        worktree_id="calm-otter-1a2b",
+        is_local=False,
+        env="linux",
+        mux_session=None,
+        mux_live=False,
+        transport_argv=["agent-containers", "ssh", "ctr-1", "--"],
+        wrap_remote_script=None,
+    )
+    assert ctr_argv[:4] == ["agent-containers", "ssh", "ctr-1", "--"]
+    assert "demo-proj --worktree-id calm-otter-1a2b" in ctr_argv[4]
+
+
 def test_read_warm_snapshot_and_watch_cache_reuse_default_runtime_home(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

@@ -293,7 +293,10 @@ def _run_parked_prompt(args: argparse.Namespace) -> int:
         shell_cmd = os.environ.get("SHELL") or ("pwsh" if os.name == "nt" else "/bin/sh")
         return subprocess.call([shell_cmd])
     if choice in {"", "r", "resume"}:
+        from . import relocated_launch
+
         is_remote = bool(args.ssh_alias and args.ssh_shell)
+        wrap_script = relocated_launch._relocated_launch_script() if is_remote else None
         argv = terminal_bridge.build_direct_attach_argv(
             project=args.project,
             worktree_id=args.worktree_id,
@@ -303,10 +306,16 @@ def _run_parked_prompt(args: argparse.Namespace) -> int:
             mux_live=False,
             ssh_alias=args.ssh_alias if is_remote else None,
             ssh_shell=args.ssh_shell if is_remote else None,
+            wrap_remote_script=wrap_script,
+            origin_env_id=str(getattr(args, "origin_env_id", "") or ""),
+            machine=str(getattr(args, "machine", "") or ""),
+            tab_title=str(getattr(args, "title", "") or ""),
         )
         if not argv:
             print("error: no usable resume command for parked worktree", file=sys.stderr)
             return 1
+        if is_remote and os.name != "nt":
+            os.execvp(argv[0], argv)
         return subprocess.call(argv)
     return 0
 
