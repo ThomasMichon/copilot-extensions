@@ -441,6 +441,7 @@ def _entry_from_row(
                 machine=machine,
                 title=title or codename,
                 origin_env_id=resolved_origin,
+                remote_env="" if is_local else norm_env,
                 ssh_alias=None if is_local else ssh_alias,
                 ssh_shell=None if is_local else ssh_shell,
                 transport_argv=None if is_local else row_transport,

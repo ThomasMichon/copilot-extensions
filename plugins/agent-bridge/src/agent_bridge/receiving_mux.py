@@ -492,8 +492,11 @@ def _apply_source_status_bar(attempt: Path, request: dict[str, Any]) -> None:
     if not tmux_bin:
         return
     socket = attempt / "tmux.sock"
+    lstat = getattr(socket, "lstat", None)
+    if not callable(lstat):
+        return
     try:
-        info = socket.lstat()
+        info = lstat()
         if not stat.S_ISSOCK(info.st_mode):
             return
     except OSError:

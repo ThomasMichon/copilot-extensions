@@ -72,8 +72,11 @@ def _resolve_remote_transport_argv(
     ssh_shell: str | None,
     is_windows: bool,
     remote_inner_argv: list[str],
+    worktree_id: str,
+    mux_session: str | None = None,
+    mux_live: bool = False,
 ) -> list[str]:
-    """Build remote transport argv for plain ``ssh``, ``agent-ssh``, or ``agent-* ssh``/venue CLIs."""
+    """Build interactive PTY-capable remote transport argv for ``ssh``, ``gh ... --``, or venue CLIs."""
     if transport_argv:
         prefix = [str(part) for part in transport_argv if str(part)]
         if not prefix:
@@ -81,11 +84,39 @@ def _resolve_remote_transport_argv(
         for part in prefix:
             if "\x00" in part or "\n" in part or "\r" in part:
                 raise ValueError("transport_argv contains disallowed control characters")
-        if prefix[-1] in {"--", "--remote-cmd"} or Path(prefix[0]).stem.lower() == "ssh":
+        exe = Path(prefix[0]).stem.lower()
+        if exe == "ssh":
+            if "-T" in prefix[1:]:
+                return []
+            shell = (ssh_shell or ("pwsh" if is_windows else "bash")).strip().lower()
+            remote_cmd = remote_terminal_launch.shell_command(shell, remote_inner_argv)
+            if not any(tok in {"-t", "-tt"} for tok in prefix[1:]):
+                return [prefix[0], "-t", *prefix[1:], remote_cmd]
+            return [*prefix, remote_cmd]
+        if prefix[-1] == "--":
             shell = (ssh_shell or ("pwsh" if is_windows else "bash")).strip().lower()
             remote_cmd = remote_terminal_launch.shell_command(shell, remote_inner_argv)
             return [*prefix, remote_cmd]
-        return prefix
+        # Interactive TTY venue launchers (`agent-codespaces copilot <name>` /
+        # `agent-containers copilot <name>`) allocate a remote PTY and address
+        # the exact worktree (and its canonical `wt-<id>` mux) via `--worktree-id`.
+        if exe in {"agent-codespaces", "agent-containers"} and len(prefix) >= 3 and prefix[1] == "copilot":
+            canonical_mux = f"wt-{worktree_id.replace('.', '_')}"
+            if mux_live and mux_session and mux_session != canonical_mux:
+                return []
+            explicit_wt: str | None = None
+            for idx, tok in enumerate(prefix[2:], start=2):
+                if tok == "--worktree-id":
+                    explicit_wt = prefix[idx + 1] if idx + 1 < len(prefix) else ""
+                    break
+                if tok.startswith("--worktree-id="):
+                    explicit_wt = tok.split("=", 1)[1]
+                    break
+            if explicit_wt is not None:
+                return prefix if explicit_wt == worktree_id else []
+            return [*prefix, "--worktree-id", worktree_id]
+        # Reject non-PTY or non-worktree-addressable transports rather than opening the wrong session.
+        return []
     alias = (ssh_alias or "").strip()
     if alias and not alias.startswith("-") and not any(ch.isspace() for ch in alias):
         shell = (ssh_shell or ("pwsh" if is_windows else "bash")).strip().lower()
@@ -139,6 +170,9 @@ def build_direct_attach_argv(
             ssh_shell=ssh_shell,
             is_windows=is_windows,
             remote_inner_argv=remote_inner,
+            worktree_id=safe_wt,
+            mux_session=safe_session,
+            mux_live=True,
         )
         return wrap_remote_attach_argv(
             inner,
@@ -161,6 +195,7 @@ def build_direct_attach_argv(
         ssh_shell=ssh_shell,
         is_windows=is_windows,
         remote_inner_argv=[safe_project, "--worktree-id", safe_wt],
+        worktree_id=safe_wt,
     )
     return wrap_remote_attach_argv(
         inner,
@@ -181,6 +216,7 @@ def build_parked_resume_argv(
     machine: str = "",
     title: str = "",
     origin_env_id: str = "",
+    remote_env: str = "",
     ssh_alias: str | None = None,
     ssh_shell: str | None = None,
     transport_argv: Sequence[str] | None = None,
@@ -195,13 +231,15 @@ def build_parked_resume_argv(
         argv.extend(["--machine", machine.strip()])
     if origin_env_id.strip():
         argv.extend(["--origin-env-id", origin_env_id.strip()])
+    if remote_env.strip():
+        argv.extend(["--remote-env", remote_env.strip()])
     if ssh_alias and ssh_shell:
         argv.extend(["--ssh-alias", ssh_alias.strip(), "--ssh-shell", ssh_shell.strip()])
     if transport_argv:
         for part in transport_argv:
             tok = str(part)
             if tok and not any(ch in tok for ch in ("\x00", "\n", "\r")):
-                argv.extend(["--transport-arg", tok])
+                argv.append(f"--transport-arg={tok}")
     clean_title = re.sub(r"[\r\n\t\x00]+", " ", title or "").strip()
     if clean_title:
         argv.extend(["--title", clean_title[:120]])
