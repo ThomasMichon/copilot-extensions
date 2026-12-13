@@ -47,9 +47,7 @@ class _FakeBridgeClient:
             {"id": 3, "event": "turn_complete", "data": {"turn": 1}},
         ]
         return [
-            e
-            for e in all_events
-            if int(e["id"]) >= start and (end is None or int(e["id"]) <= end)
+            e for e in all_events if int(e["id"]) >= start and (end is None or int(e["id"]) <= end)
         ]
 
     def stream_events(
@@ -155,3 +153,176 @@ def test_bridge_cli_convergence_drill2_feed_ndjson_dry_run_key_and_killswitch(
     with pytest.raises(SystemExit) as ks_fmt:
         cli.main(["sessions", "--format", "jsonl"])
     assert ks_fmt.value.code == 2
+
+
+def test_bridge_round2_routing_fingerprint_streaming_recovery_and_catalog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Covers routing scope, intent fingerprinting, live streaming, recovery, and catalog."""
+    import io
+
+    durable = tmp_path / "durable"
+    durable.mkdir()
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DURABLE_HOME", str(durable))
+    monkeypatch.setenv("AGENT_HOME", str(tmp_path / "agent-home"))
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+
+    fake_client: Any = _FakeBridgeClient()
+    fake_client._base = "http://127.0.0.1:4770"
+    fake_client.list_targets = lambda **_k: {
+        "targets": [
+            {"handle": "sess-101", "kind": "managed", "sources": ["managed"]},
+            {"handle": "wt-live-1", "kind": "worktree", "sources": ["worktree"], "project": "p1"},
+        ],
+        "sources": {"managed": {"completeness": "complete"}},
+    }
+    monkeypatch.setattr(cli, "_get_client", lambda **_k: fake_client)
+    monkeypatch.setattr(cli, "_caller_id_for", lambda _a: "caller-test")
+    monkeypatch.setattr(cli, "_sender_repo", lambda: "repo-alpha")
+
+    # 1. `feed --follow` rejects `--format json` / `--format table` before opening stream:
+    with pytest.raises(SystemExit) as bad_follow_json:
+        cli.main(["feed", "sess-101", "--follow", "--format", "json"])
+    assert bad_follow_json.value.code == 2
+    with pytest.raises(SystemExit) as bad_follow_tbl:
+        cli.main(["feed", "sess-101", "--follow", "--format", "table"])
+    assert bad_follow_tbl.value.code == 2
+    capsys.readouterr()
+
+    # 2. `sessions --all-sources --format jsonl` preserves multi-source catalog targets:
+    from agent_bridge import local_session_catalog
+
+    monkeypatch.setattr(local_session_catalog, "complete_catalog", lambda _c, res: res)
+    cli.main(["sessions", "--all-sources", "--format", "jsonl"])
+    cat_rows = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines()]
+    assert [r["handle"] for r in cat_rows] == ["sess-101", "wt-live-1"]
+
+    # 3. Effective routing scope (`--host`) and intent (`--notify`, `--sender`) isolate keys:
+    seen: list[tuple[str | None, str | None, bool, str | None]] = []
+
+    def inspect_inner_send(args: Any) -> None:
+        # Verify `--prompt-file -` is preserved for `--plugin-context-stdin` while stdin read once:
+        resolved = session_targeting_cli._resolve_prompt(args, required=True)
+        seen.append((getattr(args, "host", None), args.prompt_file, bool(args.notify), resolved))
+        print(
+            json.dumps(
+                {"target": args.target, "host": getattr(args, "host", None), "outcome": "steered"}
+            )
+        )
+
+    monkeypatch.setattr(session_targeting_cli, "_cmd_send_inner", inspect_inner_send)
+
+    cli.main(["--json", "send", "wt-1", "Check", "--host", "host-a", "--key", "route-k1"])
+    out_a = json.loads(capsys.readouterr().out)
+    assert out_a["host"] == "host-a" and len(seen) == 1
+
+    # Different `--host` with same `--key` must send to host-b rather than replaying host-a:
+    cli.main(["--json", "send", "wt-1", "Check", "--host", "host-b", "--key", "route-k1"])
+    out_b = json.loads(capsys.readouterr().out)
+    assert out_b["host"] == "host-b" and len(seen) == 2
+
+    # Changing `--notify` or `--sender` on same route + key must fail closed (exit 2):
+    cli.main(["--json", "send", "live:m1:repo-alpha:wt-1", "Check", "--key", "intent-k1"])
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as intent_mismatch:
+        cli.main(
+            [
+                "--json",
+                "send",
+                "live:m1:repo-alpha:wt-1",
+                "Check",
+                "--notify",
+                "--key",
+                "intent-k1",
+            ]
+        )
+    assert intent_mismatch.value.code == 2
+    with pytest.raises(SystemExit) as sender_mismatch:
+        cli.main(
+            [
+                "--json",
+                "send",
+                "live:m1:repo-alpha:wt-1",
+                "Check",
+                "--sender",
+                "other",
+                "--key",
+                "intent-k1",
+            ]
+        )
+    assert sender_mismatch.value.code == 2
+    capsys.readouterr()
+
+    # 4. `--plugin-context-stdin --prompt-file -` keeps `args.prompt_file == "-"` intact:
+    envelope = json.dumps(
+        {"plugin_context": {"version": 1, "cwd": str(tmp_path), "plugins": []}, "prompt": "Boot"}
+    )
+    monkeypatch.setattr("sys.stdin", io.StringIO(envelope))
+    cli.main(
+        [
+            "--json",
+            "send",
+            "live:m1:repo-alpha:wt-1",
+            "--plugin-context-stdin",
+            "--prompt-file",
+            "-",
+            "--key",
+            "ctx-k1",
+        ]
+    )
+    capsys.readouterr()
+    assert seen[-1][1] == "-" and seen[-1][3] == envelope
+
+    # 5. Busy refusal (75) forwards structured JSON to stdout AND releases uncommitted receipt:
+    busy_attempts = 0
+
+    def busy_then_ok(args: Any) -> None:
+        nonlocal busy_attempts
+        busy_attempts += 1
+        if busy_attempts == 1:
+            print(
+                json.dumps(
+                    {
+                        "outcome": "refused_busy",
+                        "target": args.target,
+                        "retryable": True,
+                        "reason": "busy",
+                    }
+                )
+            )
+            raise SystemExit(75)
+        print(json.dumps({"outcome": "delivered", "target": args.target}))
+
+    monkeypatch.setattr(session_targeting_cli, "_cmd_send_inner", busy_then_ok)
+    with pytest.raises(SystemExit) as busy_exc:
+        cli.main(["--json", "send", "sess-101", "Work", "--key", "busy-k1"])
+    assert busy_exc.value.code == 75
+    busy_out = json.loads(capsys.readouterr().out)
+    assert busy_out["outcome"] == "refused_busy"
+
+    # Subsequent retry after 75 succeeds cleanly:
+    cli.main(["--json", "send", "sess-101", "Work", "--key", "busy-k1"])
+    ok_out = json.loads(capsys.readouterr().out)
+    assert ok_out["outcome"] == "delivered" and busy_attempts == 2
+
+    # 6. Uncertain receipt on receiver-deduplicated `live:` target recovers via receiver retry:
+    crash_attempts = 0
+
+    def crash_then_dedup(args: Any) -> None:
+        nonlocal crash_attempts
+        crash_attempts += 1
+        if crash_attempts == 1:
+            raise RuntimeError("connection dropped mid-flight")
+        assert args.idempotency_key == "unc-k1"
+        print(json.dumps({"outcome": "duplicate", "target": args.target, "message_id": 88}))
+
+    monkeypatch.setattr(session_targeting_cli, "_cmd_send_inner", crash_then_dedup)
+    with pytest.raises(RuntimeError):
+        cli.main(["--json", "send", "live:m1:repo-alpha:wt-1", "Ping", "--key", "unc-k1"])
+    capsys.readouterr()
+
+    cli.main(["--json", "send", "live:m1:repo-alpha:wt-1", "Ping", "--key", "unc-k1"])
+    rec_out = json.loads(capsys.readouterr().out)
+    assert rec_out["outcome"] == "duplicate" and rec_out["message_id"] == 88

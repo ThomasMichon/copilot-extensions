@@ -11,27 +11,24 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import hashlib
 import json
 import os
-import sqlite3
 import sys
-import threading
-import time
-import uuid
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from agent_cli_core import (
-    DryRunPlan,
-    OutputFormat,
-    Tier,
-    emit_records,
-    format_relearn_card,
-    record_emergent_artifact,
+from ._bridge_key_ledger import (
+    NON_ADMISSION_EXIT_CODES,
+    NON_ADMISSION_OUTCOMES,
+    BridgeReconcileResult,
+    LiveStdoutObserver,
 )
-from agent_killswitch import tripped
+from ._bridge_key_ledger import (
+    BridgeKeyLedger as BridgeKeyLedger,
+)
+
+if TYPE_CHECKING:
+    from agent_cli_core import OutputFormat
 
 AGENT_BRIDGE_CONVERGENCE_GUID = "6c2e94b1-8d37-4f52-a190-3e7b5c8d2a14"
 
@@ -74,342 +71,14 @@ PROC_EXAMPLES: tuple[str, ...] = (
 
 _DRY_RUN_COMMANDS: frozenset[str] = frozenset({"create", "send", "stop", "end"})
 
-_LOCK_MUTEX = threading.Lock()
-_ACTIVE_KEYS: set[str] = set()
-_HELD_MUTEX = threading.Lock()
-_HELD_LOCKS: dict[str, _ActiveBridgeLock] = {}
-
 
 def convergence_enabled() -> bool:
     """Return True unless ``agent-bridge`` subsystem or Wave 4D GUID is tripped."""
+    try:
+        from agent_killswitch import tripped
+    except ModuleNotFoundError:
+        return True
     return not (tripped("agent-bridge") or tripped(AGENT_BRIDGE_CONVERGENCE_GUID))
-
-
-def _lock_fd_nb(fd: int) -> None:
-    os.lseek(fd, 0, os.SEEK_SET)
-    if sys.platform == "win32":
-        import msvcrt
-
-        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        return
-    import fcntl
-
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
-def _unlock_fd(fd: int) -> None:
-    if sys.platform == "win32":
-        import msvcrt
-
-        with contextlib.suppress(OSError):
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        return
-    import fcntl
-
-    with contextlib.suppress(OSError):
-        fcntl.flock(fd, fcntl.LOCK_UN)
-
-
-def _ensure_private_dir(path: Path) -> None:
-    missing: list[Path] = []
-    cur = path
-    while not cur.exists():
-        missing.append(cur)
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
-    path.mkdir(parents=True, exist_ok=True)
-    if sys.platform != "win32" and os.name != "nt":
-        for target in (path, *missing):
-            with contextlib.suppress(OSError):
-                os.chmod(target, 0o700)
-
-
-def _harden_sqlite_permissions(db_path: Path) -> None:
-    if sys.platform == "win32" or os.name == "nt":
-        return
-    for candidate in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
-        if candidate.is_file():
-            with contextlib.suppress(OSError):
-                os.chmod(candidate, 0o600)
-
-
-class _ActiveBridgeLock:
-    """OS-backed exclusive file lock + in-process guard for live ``send --key`` calls."""
-
-    def __init__(self, lock_id: str, path: Path, fd: int | None) -> None:
-        self._lock_id = lock_id
-        self._path = path
-        self._fd = fd
-
-    @classmethod
-    def acquire(cls, lock_id: str, path: Path) -> _ActiveBridgeLock:
-        with _LOCK_MUTEX:
-            if lock_id in _ACTIVE_KEYS:
-                raise BlockingIOError("bridge key lock held in current process")
-            _ensure_private_dir(path.parent)
-            flags = os.O_RDWR | os.O_CREAT
-            if sys.platform != "win32" and os.name != "nt":
-                fd = os.open(path, flags, 0o600)
-                with contextlib.suppress(OSError):
-                    os.fchmod(fd, 0o600)
-            else:
-                fd = os.open(path, flags)
-            try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                os.write(fd, b"1")
-                _lock_fd_nb(fd)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-                raise
-            _ACTIVE_KEYS.add(lock_id)
-            return cls(lock_id, path, fd)
-
-    def release(self) -> None:
-        """Release the OS lock and fd while keeping the per-key lock file persistent."""
-        with _LOCK_MUTEX:
-            fd = self._fd
-            self._fd = None
-            _ACTIVE_KEYS.discard(self._lock_id)
-            if fd is not None:
-                try:
-                    _unlock_fd(fd)
-                finally:
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
-
-
-def _default_bridge_idem_db_path() -> Path:
-    durable = os.environ.get("COPILOT_EXTENSIONS_DURABLE_HOME", "").strip()
-    if durable:
-        return Path(durable) / "agent-bridge" / "cli-idempotency.sqlite3"
-    agent_home = os.environ.get("AGENT_HOME", "").strip()
-    if agent_home:
-        return Path(agent_home) / ".agent-bridge" / "cli-idempotency.sqlite3"
-    return Path.home() / ".copilot-extensions" / "agent-bridge" / "cli-idempotency.sqlite3"
-
-
-class BridgeKeyLedger:
-    """Scoped SQLite-WAL idempotency store for ``agent-bridge send --key``."""
-
-    def __init__(self, db_path: Path | None = None) -> None:
-        self._db_path = db_path or _default_bridge_idem_db_path()
-
-    def _lock_path(self, scope: str, clean_key: str) -> tuple[str, Path]:
-        digest = hashlib.sha256(
-            f"{self._db_path.resolve()}\0{scope}\0{clean_key}".encode()
-        ).hexdigest()[:32]
-        return digest, self._db_path.parent / "idempotency-locks" / f"{digest}.lock"
-
-    def _connect(self) -> sqlite3.Connection:
-        _ensure_private_dir(self._db_path.parent)
-        if sys.platform != "win32" and os.name != "nt" and not self._db_path.is_dir():
-            fd = os.open(self._db_path, os.O_RDWR | os.O_CREAT, 0o600)
-            try:
-                with contextlib.suppress(OSError):
-                    os.fchmod(fd, 0o600)
-            finally:
-                os.close(fd)
-        conn = sqlite3.connect(str(self._db_path), timeout=5.0, isolation_level=None)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS bridge_key_receipts ("
-            "scope TEXT NOT NULL, "
-            "idem_key TEXT NOT NULL, "
-            "payload_sha256 TEXT NOT NULL, "
-            "state TEXT NOT NULL, "
-            "owner_token TEXT NOT NULL, "
-            "response_json TEXT NOT NULL, "
-            "recorded_at REAL NOT NULL, "
-            "PRIMARY KEY (scope, idem_key))"
-        )
-        _harden_sqlite_permissions(self._db_path)
-        return conn
-
-    @staticmethod
-    def fingerprint(payload: Mapping[str, object]) -> str:
-        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
-
-    def lookup(self, scope: str, idem_key: str, fp: str) -> dict[str, Any] | None:
-        clean_key = idem_key.strip()
-        with contextlib.closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT payload_sha256, state, response_json FROM bridge_key_receipts "
-                "WHERE scope = ? AND idem_key = ?",
-                (scope, clean_key),
-            ).fetchone()
-        if row is None:
-            return None
-        stored_fp, state, raw_json = str(row[0]), str(row[1]), str(row[2])
-        if stored_fp != fp:
-            raise ValueError(
-                f"idempotency --key {clean_key!r} was already used for {scope} "
-                "with different parameters"
-            )
-        if state != "completed":
-            return None
-        parsed = json.loads(raw_json)
-        return {**parsed, "replayed": True} if isinstance(parsed, dict) else None
-
-    def acquire_or_wait(
-        self, scope: str, idem_key: str, fp: str, *, wait_timeout: float = 30.0
-    ) -> tuple[str, dict[str, Any] | None]:
-        clean_key = idem_key.strip()
-        lock_id, lock_file = self._lock_path(scope, clean_key)
-        deadline = time.monotonic() + wait_timeout
-        while True:
-            cached = self.lookup(scope, clean_key, fp)
-            if cached is not None:
-                return "", cached
-            try:
-                active_lock = _ActiveBridgeLock.acquire(lock_id, lock_file)
-            except OSError:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(
-                        f"concurrent send with --key {clean_key!r} is still in progress"
-                    ) from None
-                time.sleep(0.05)
-                continue
-            try:
-                now = time.time()
-                with contextlib.closing(self._connect()) as conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    try:
-                        row = conn.execute(
-                            "SELECT payload_sha256, state, response_json "
-                            "FROM bridge_key_receipts WHERE scope = ? AND idem_key = ?",
-                            (scope, clean_key),
-                        ).fetchone()
-                        if row is None:
-                            token = uuid.uuid4().hex
-                            conn.execute(
-                                "INSERT INTO bridge_key_receipts "
-                                "(scope, idem_key, payload_sha256, state, owner_token, "
-                                "response_json, recorded_at) "
-                                "VALUES (?, ?, ?, 'reserved', ?, '{}', ?)",
-                                (scope, clean_key, fp, token, now),
-                            )
-                            conn.execute("COMMIT")
-                            with _HELD_MUTEX:
-                                _HELD_LOCKS[token] = active_lock
-                            return token, None
-                        stored_fp, state, raw_json = str(row[0]), str(row[1]), str(row[2])
-                        if stored_fp != fp:
-                            conn.execute("COMMIT")
-                            active_lock.release()
-                            raise ValueError(
-                                f"idempotency --key {clean_key!r} was already used "
-                                f"for {scope} with different parameters"
-                            )
-                        if state == "completed":
-                            conn.execute("COMMIT")
-                            active_lock.release()
-                            parsed = json.loads(raw_json)
-                            if isinstance(parsed, dict):
-                                return "", {**parsed, "replayed": True}
-                        if state == "reserved":
-                            token = uuid.uuid4().hex
-                            conn.execute(
-                                "UPDATE bridge_key_receipts "
-                                "SET owner_token = ?, recorded_at = ? "
-                                "WHERE scope = ? AND idem_key = ? AND state = 'reserved'",
-                                (token, now, scope, clean_key),
-                            )
-                            conn.execute("COMMIT")
-                            with _HELD_MUTEX:
-                                _HELD_LOCKS[token] = active_lock
-                            return token, None
-                        conn.execute("COMMIT")
-                        active_lock.release()
-                        raise RuntimeError(
-                            f"previous send with --key {clean_key!r} left an unconfirmed "
-                            "outcome; inspect delivery-receipt before retrying"
-                        )
-                    except Exception:
-                        with contextlib.suppress(sqlite3.Error):
-                            conn.execute("ROLLBACK")
-                        raise
-            except BaseException:
-                with _HELD_MUTEX:
-                    unassigned = active_lock not in _HELD_LOCKS.values()
-                if unassigned:
-                    active_lock.release()
-                raise
-
-    def mark_dispatched(self, scope: str, idem_key: str, token: str) -> None:
-        if not token:
-            return
-        with contextlib.closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                "UPDATE bridge_key_receipts SET state = 'dispatched', recorded_at = ? "
-                "WHERE scope = ? AND idem_key = ? AND owner_token = ?",
-                (time.time(), scope, idem_key.strip(), token),
-            )
-            conn.execute("COMMIT")
-
-    def complete(self, scope: str, idem_key: str, token: str, response: Mapping[str, Any]) -> None:
-        if not token:
-            return
-        serialized = json.dumps(dict(response), sort_keys=True)
-        try:
-            with contextlib.closing(self._connect()) as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "UPDATE bridge_key_receipts "
-                    "SET state = 'completed', owner_token = '', response_json = ?, "
-                    "recorded_at = ? WHERE scope = ? AND idem_key = ? AND owner_token = ?",
-                    (serialized, time.time(), scope, idem_key.strip(), token),
-                )
-                conn.execute("COMMIT")
-        finally:
-            self._drop_lock(token)
-
-    def mark_uncertain(self, scope: str, idem_key: str, token: str, detail: str) -> None:
-        if not token:
-            return
-        err_json = json.dumps({"error": detail}, sort_keys=True)
-        try:
-            with contextlib.closing(self._connect()) as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "UPDATE bridge_key_receipts "
-                    "SET state = 'uncertain', owner_token = '', response_json = ?, "
-                    "recorded_at = ? WHERE scope = ? AND idem_key = ? AND owner_token = ? "
-                    "AND state != 'completed'",
-                    (err_json, time.time(), scope, idem_key.strip(), token),
-                )
-                conn.execute("COMMIT")
-        finally:
-            self._drop_lock(token)
-
-    def release_not_attempted(self, scope: str, idem_key: str, token: str) -> None:
-        if not token:
-            return
-        try:
-            with contextlib.closing(self._connect()) as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "DELETE FROM bridge_key_receipts "
-                    "WHERE scope = ? AND idem_key = ? AND owner_token = ? "
-                    "AND state = 'reserved'",
-                    (scope, idem_key.strip(), token),
-                )
-                conn.execute("COMMIT")
-        finally:
-            self._drop_lock(token)
-
-    @staticmethod
-    def _drop_lock(token: str) -> None:
-        with _HELD_MUTEX:
-            held = _HELD_LOCKS.pop(token, None)
-        if held is not None:
-            held.release()
 
 
 def _find_verb_index(tokens: Sequence[str]) -> int:
@@ -452,6 +121,8 @@ def _rewrite_tokens(tokens: list[str]) -> list[str]:
     canonical = MIGRATION_MAP.get(verb)
     if canonical is None:
         return tokens
+    from agent_cli_core import format_relearn_card
+
     card, _ = format_relearn_card(
         "agent-bridge",
         verb,
@@ -466,9 +137,7 @@ def _rewrite_tokens(tokens: list[str]) -> list[str]:
     return updated
 
 
-def add_format_flag(
-    parser: argparse.ArgumentParser, *, default: str | None = None
-) -> None:
+def add_format_flag(parser: argparse.ArgumentParser, *, default: str | None = None) -> None:
     parser.add_argument(
         "--format",
         dest="out_format",
@@ -491,6 +160,8 @@ def emit_sessions_formatted(sessions: Sequence[Mapping[str, Any]], raw_fmt: str)
     if not convergence_enabled():
         print("[FAIL] --format is disabled by killswitch.", file=sys.stderr)
         sys.exit(2)
+    from agent_cli_core import emit_records
+
     fmt: OutputFormat = (
         "jsonl" if raw_fmt == "jsonl" else ("json" if raw_fmt == "json" else "table")
     )
@@ -498,6 +169,29 @@ def emit_sessions_formatted(sessions: Sequence[Mapping[str, Any]], raw_fmt: str)
         sessions,
         fmt=fmt,
         columns=("session_id", "agent_name", "status", "turn_count", "updated_at"),
+    )
+
+
+def emit_catalog_formatted(catalog: Mapping[str, Any], raw_fmt: str) -> None:
+    if not convergence_enabled():
+        print("[FAIL] --format is disabled by killswitch.", file=sys.stderr)
+        sys.exit(2)
+    if raw_fmt == "json":
+        print(json.dumps(dict(catalog), indent=2, sort_keys=True))
+        return
+    from agent_cli_core import emit_records
+
+    fmt: OutputFormat = "jsonl" if raw_fmt == "jsonl" else "table"
+    raw_targets = catalog.get("targets")
+    rows: list[Mapping[str, object]] = [
+        item
+        for item in (raw_targets if isinstance(raw_targets, list) else [])
+        if isinstance(item, Mapping)
+    ]
+    emit_records(
+        rows,
+        fmt=fmt,
+        columns=("handle", "kind", "sources", "project", "owner"),
     )
 
 
@@ -514,6 +208,8 @@ def maybe_handle_dry_run(args: argparse.Namespace) -> bool:
             file=sys.stderr,
         )
         sys.exit(2)
+    from agent_cli_core import DryRunPlan, Tier
+
     step: dict[str, object] = {"step": f"bridge-{cmd}"}
     if cmd in ("create", "send"):
         target = str(getattr(args, "target", "") or "")
@@ -533,8 +229,6 @@ def maybe_handle_dry_run(args: argparse.Namespace) -> bool:
             from .session_targeting_cli import _resolve_prompt
 
             prompt = _resolve_prompt(args, required=True)
-            args.prompt = prompt
-            args.prompt_file = None
             step["prompt_chars"] = len(prompt or "")
             eff_key = effective_send_key(args)
             if eff_key:
@@ -543,11 +237,7 @@ def maybe_handle_dry_run(args: argparse.Namespace) -> bool:
         target = str(getattr(args, "session_id", "") or "")
         step["session_id"] = target
         step["force"] = bool(getattr(args, "force", False))
-    tier = (
-        Tier.DESTRUCTIVE
-        if cmd == "end"
-        else (Tier.SAFE if cmd == "stop" else Tier.MUTATE)
-    )
+    tier = Tier.DESTRUCTIVE if cmd == "end" else (Tier.SAFE if cmd == "stop" else Tier.MUTATE)
     plan = DryRunPlan(
         action=f"agent-bridge {cmd}",
         tier=tier,
@@ -578,6 +268,155 @@ def effective_send_key(args: argparse.Namespace) -> str | None:
     return str(existing).strip() if existing else None
 
 
+def _effective_send_routing(args: argparse.Namespace, core: Any) -> dict[str, object]:
+    from .bridge_send_cli import selected as bridge_selected
+
+    bridge_enabled = bridge_selected(args)
+    all_projects = bool(
+        getattr(args, "all_projects", False)
+        or (getattr(args, "fleet", False) and not getattr(args, "project", None))
+    )
+    inferred_project: str | None = None
+    if not all_projects:
+        explicit_proj = getattr(args, "project", None)
+        if explicit_proj:
+            inferred_project = str(explicit_proj)
+        else:
+            sender_repo = getattr(core, "_sender_repo", None)
+            if callable(sender_repo):
+                with contextlib.suppress(Exception):
+                    resolved_proj = sender_repo()
+                    if resolved_proj:
+                        inferred_project = str(resolved_proj)
+    endpoint = os.environ.get("AGENT_BRIDGE_URL", "").strip()
+    get_client = getattr(core, "_get_client", None)
+    if callable(get_client):
+        with contextlib.suppress(Exception):
+            probe_client = get_client(ensure=False)
+            base = getattr(probe_client, "_base", None)
+            if isinstance(base, str) and base:
+                endpoint = base
+    return {
+        "bridge_enabled": bridge_enabled,
+        "endpoint": endpoint,
+        "project": inferred_project,
+        "all_projects": all_projects,
+        "host": getattr(args, "host", None),
+        "machine": getattr(args, "machine", None),
+        "namespace": getattr(args, "namespace", None),
+        "target": str(getattr(args, "target", "") or ""),
+        "expected_session_id": getattr(args, "expected_session_id", None),
+        "expected_native_session_id": getattr(args, "expected_native_session_id", None),
+    }
+
+
+def _normalized_send_request(
+    args: argparse.Namespace,
+    routing: Mapping[str, object],
+    prompt: str,
+) -> dict[str, object]:
+    from .session_targeting_cli import _live_message_delivery, _live_message_kind
+
+    effective_kind = _live_message_kind(args)
+    effective_delivery = (
+        "queue"
+        if bool(getattr(args, "plugin_context_stdin", False))
+        else _live_message_delivery(args)
+    )
+    return {
+        "routing": dict(routing),
+        "prompt": prompt,
+        "kind": effective_kind,
+        "delivery": effective_delivery,
+        "sender": getattr(args, "sender", None),
+        "reply_to": getattr(args, "reply_to", None),
+        "plugin_context_stdin": bool(getattr(args, "plugin_context_stdin", False)),
+        "queue": bool(getattr(args, "queue", False)),
+        "force": bool(getattr(args, "force", False)),
+        "no_resume": bool(getattr(args, "no_resume", False)),
+        "live_exact": bool(getattr(args, "live_exact", False)),
+        "live_exact_notify": bool(getattr(args, "live_exact_notify", False)),
+        "min_daemon_protocol": getattr(args, "min_daemon_protocol", None),
+        "require_agent_hosting": bool(getattr(args, "require_agent_hosting", False)),
+        "full_history": bool(getattr(args, "full_history", False)),
+    }
+
+
+def _reconcile_bridge_send(
+    args: argparse.Namespace,
+    core: Any,
+    routing: Mapping[str, object],
+    prompt: str,
+    clean_key: str,
+) -> BridgeReconcileResult:
+    expected_native = getattr(args, "expected_native_session_id", None)
+    get_client = getattr(core, "_get_client", None)
+    if expected_native is not None:
+        if callable(get_client):
+            with contextlib.suppress(Exception):
+                from .client import BridgeClientError
+                from .native_send_receipt import observe as observe_native_receipt
+
+                client = get_client(ensure=False)
+                caller_fn = getattr(core, "_caller_id_for", None)
+                caller_id = caller_fn(args) if callable(caller_fn) else None
+                try:
+                    obs = observe_native_receipt(
+                        client,
+                        str(args.target),
+                        prompt,
+                        expected_native_session_id=str(expected_native),
+                        idempotency_key=clean_key,
+                        caller_id=caller_id,
+                        min_protocol=int(getattr(args, "min_daemon_protocol", None) or 0),
+                        no_resume=bool(getattr(args, "no_resume", False)),
+                    )
+                    if isinstance(obs, dict):
+                        return ("applied", {**obs, "outcome": "accepted"})
+                except BridgeClientError as exc:
+                    if exc.status == 404:
+                        return ("not_applied", None)
+        return ("retry_via_receiver", None)
+
+    target_str = str(getattr(args, "target", "") or "")
+    if (
+        target_str.startswith("live:")
+        or bool(getattr(args, "live_exact", False))
+        or bool(getattr(args, "live_exact_notify", False))
+    ):
+        return ("retry_via_receiver", None)
+
+    if callable(get_client):
+        with contextlib.suppress(Exception):
+            client = get_client(ensure=False)
+            resolve_live = getattr(client, "resolve_live_session", None)
+            if callable(resolve_live) and resolve_live(target_str):
+                return ("retry_via_receiver", None)
+            if bool(routing.get("bridge_enabled")):
+                resolve_bridge = getattr(client, "resolve_bridge", None)
+                if callable(resolve_bridge):
+                    host = routing.get("host")
+                    loc: dict[str, object] = {"hosts": [host]} if host else {"local_only": True}
+                    row = resolve_bridge(
+                        target_str,
+                        **loc,
+                        project=routing.get("project"),
+                        machine=routing.get("machine"),
+                        namespace=routing.get("namespace"),
+                        all_projects=bool(routing.get("all_projects", False)),
+                    )
+                    bridge_info = row.get("bridge") if isinstance(row, Mapping) else None
+                    if isinstance(bridge_info, Mapping) and bridge_info.get(
+                        "registered_session_id"
+                    ):
+                        return ("retry_via_receiver", None)
+    return (
+        "uncertain",
+        f"previous send with --key {clean_key!r} left an unconfirmed outcome; "
+        "inspect delivery-receipt before retrying",
+    )
+
+
 def run_converged_send(
     args: argparse.Namespace,
     legacy_send: Callable[[argparse.Namespace], None],
@@ -589,36 +428,30 @@ def run_converged_send(
     if not convergence_enabled():
         print("[FAIL] --key on send is disabled by killswitch.", file=sys.stderr)
         sys.exit(2)
+    if getattr(args, "new", False):
+        legacy_send(args)
+        return
     key_err = validate_send_key_flags(args)
     if key_err is not None:
         print(f"[FAIL] {key_err}", file=sys.stderr)
         sys.exit(2)
     clean_key = str(raw_key).strip()
+    from . import __main__ as core
     from .session_targeting_cli import _resolve_prompt
 
+    routing = _effective_send_routing(args, core)
     prompt = _resolve_prompt(args, required=True)
-    args.prompt = prompt
-    args.prompt_file = None
     args.idempotency_key = clean_key
 
-    project = str(getattr(args, "project", None) or "")
-    scope = f"send:{project}:{args.target}"
-    fp = BridgeKeyLedger.fingerprint(
-        {
-            "project": project,
-            "target": args.target,
-            "prompt": prompt,
-            "kind": getattr(args, "kind", "prompt"),
-            "delivery": getattr(args, "delivery", "steer"),
-            "queue": bool(getattr(args, "queue", False)),
-            "force": bool(getattr(args, "force", False)),
-            "expected_session_id": getattr(args, "expected_session_id", None),
-            "expected_native_session_id": getattr(args, "expected_native_session_id", None),
-        }
-    )
+    scope = f"send:{BridgeKeyLedger.fingerprint(routing)}"
+    fp = BridgeKeyLedger.fingerprint(_normalized_send_request(args, routing, prompt or ""))
     ledger = BridgeKeyLedger()
+
+    def _reconcile() -> BridgeReconcileResult:
+        return _reconcile_bridge_send(args, core, routing, prompt or "", clean_key)
+
     try:
-        token, replay = ledger.acquire_or_wait(scope, clean_key, fp)
+        token, replay = ledger.acquire_or_wait(scope, clean_key, fp, reconcile_fn=_reconcile)
     except (ValueError, RuntimeError) as exc:
         print(f"[FAIL] {exc}", file=sys.stderr)
         sys.exit(2)
@@ -629,18 +462,18 @@ def run_converged_send(
             print(f"[replayed] Session {replay.get('target', args.target)} -- key {clean_key}")
         return
 
-    import io
-
-    buf = io.StringIO()
+    observer = LiveStdoutObserver(sys.stdout)
     ledger.mark_dispatched(scope, clean_key, token)
     try:
-        with contextlib.redirect_stdout(buf):
+        with contextlib.redirect_stdout(observer):  # type: ignore[type-var]
             legacy_send(args)
     except SystemExit as exc:
+        parsed_err = observer.parsed_json_dict()
+        err_outcome = str(parsed_err.get("outcome") or "") if isinstance(parsed_err, dict) else ""
         if exc.code in (0, None):
             pass
-        elif exc.code == 2:
-            ledger.release_not_attempted(scope, clean_key, token)
+        elif exc.code in NON_ADMISSION_EXIT_CODES or err_outcome in NON_ADMISSION_OUTCOMES:
+            ledger.release_uncommitted(scope, clean_key, token)
             raise
         else:
             ledger.mark_uncertain(scope, clean_key, token, f"send exited {exc.code}")
@@ -649,25 +482,33 @@ def run_converged_send(
         ledger.mark_uncertain(scope, clean_key, token, str(exc))
         raise
 
-    raw_out = buf.getvalue()
-    receipt: dict[str, Any] = {"target": args.target, "key": clean_key, "accepted": True}
-    with contextlib.suppress(ValueError, TypeError):
-        parsed = json.loads(raw_out)
-        if isinstance(parsed, dict):
-            receipt = dict(parsed)
+    parsed_out = observer.parsed_json_dict()
+    if (
+        isinstance(parsed_out, dict)
+        and str(parsed_out.get("outcome") or "") in NON_ADMISSION_OUTCOMES
+    ):
+        ledger.release_uncommitted(scope, clean_key, token)
+        return
+    receipt: dict[str, Any] = (
+        dict(parsed_out)
+        if isinstance(parsed_out, dict)
+        else {"target": args.target, "key": clean_key, "accepted": True}
+    )
     ledger.complete(scope, clean_key, token, receipt)
-    if raw_out:
-        sys.stdout.write(raw_out)
 
 
 def record_created_session_artifact(session_id: str, *, target: str) -> None:
     if not convergence_enabled() or not session_id:
         return
+    from agent_cli_core import record_emergent_artifact
+
     record_emergent_artifact("bridge-session", session_id, metadata={"target": target})
 
 
 def cmd_feed(args: argparse.Namespace) -> None:
     """Stream structured turn/session events as NDJSON, JSON, or table (Drill 2)."""
+    from agent_cli_core import emit_records
+
     from . import __main__ as core
     from .client import BridgeClientError
 
@@ -675,6 +516,14 @@ def cmd_feed(args: argparse.Namespace) -> None:
         print("[FAIL] feed is disabled by killswitch.", file=sys.stderr)
         sys.exit(2)
     raw_fmt = getattr(args, "out_format", None)
+    if getattr(args, "follow", False) and (
+        raw_fmt in ("json", "table") or (raw_fmt is None and getattr(args, "json", False))
+    ):
+        print(
+            "[FAIL] feed --follow streams incremental events and only supports --format jsonl.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
     fmt: OutputFormat = (
         "json"
         if (raw_fmt == "json" or (raw_fmt is None and getattr(args, "json", False)))
@@ -752,3 +601,20 @@ def register_feed_command(sub: argparse._SubParsersAction[Any]) -> None:
     add_format_flag(feed_p, default=None)
     feed_p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     feed_p.set_defaults(func=cmd_feed)
+
+
+def augment_bridge_parser(sub: argparse._SubParsersAction[Any]) -> None:
+    """Attach Wave 4D ``--format``, ``--dry-run``, ``--key``, and ``feed`` to ``sub``."""
+    sessions_p = sub.choices.get("sessions")
+    if sessions_p is not None:
+        add_format_flag(sessions_p)
+    send_p = sub.choices.get("send")
+    if send_p is not None:
+        send_p.add_argument(
+            "--key", dest="idem_key", default=None, help="[PROC] scoped idempotency key"
+        )
+    for verb in ("create", "send", "stop", "end"):
+        target_p = sub.choices.get(verb)
+        if target_p is not None:
+            add_dry_run_flag(target_p)
+    register_feed_command(sub)

@@ -12,30 +12,25 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import hashlib
 import json
 import os
 import shutil
-import sqlite3
 import subprocess
 import sys
-import threading
-import time
-import uuid
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any
 
-from agent_cli_core import (
-    CE_PARENT_CLAIM_REF,
-    DryRunPlan,
-    OutputFormat,
-    Tier,
-    emit_records,
-    format_relearn_card,
-    record_emergent_artifact,
+from ._dispatch_key_ledger import (
+    DispatchKeyLedger as DispatchKeyLedger,
 )
-from agent_killswitch import tripped
+from ._dispatch_key_ledger import (
+    ReconcileResult,
+    lookup_historical_or_live_dedup,
+    matches_normalized_create_request,
+)
+
+if TYPE_CHECKING:
+    from agent_cli_core import OutputFormat
 
 AGENT_DISPATCH_CONVERGENCE_GUID = "3f7a1c84-5e29-4b10-9d63-8a4e2f7c1b50"
 
@@ -93,399 +88,14 @@ _DRY_RUN_COMMANDS: frozenset[str] = frozenset(
     {"create", "propose", "claim", "bind", "complete", "yield", "release", "abandon"}
 )
 
-ReconcileResult = tuple[
-    Literal["applied", "not_applied", "uncertain"],
-    dict[str, Any] | str | None,
-]
-
-_LOCK_MUTEX = threading.Lock()
-_ACTIVE_KEYS: set[str] = set()
-_HELD_MUTEX = threading.Lock()
-_HELD_LOCKS: dict[str, _ActiveKeyLock] = {}
-
 
 def convergence_enabled() -> bool:
     """Return True unless ``agent-dispatch`` subsystem or Wave 4D GUID is tripped."""
+    try:
+        from agent_killswitch import tripped
+    except ModuleNotFoundError:
+        return True
     return not (tripped("agent-dispatch") or tripped(AGENT_DISPATCH_CONVERGENCE_GUID))
-
-
-def _lock_fd_nb(fd: int) -> None:
-    os.lseek(fd, 0, os.SEEK_SET)
-    if sys.platform == "win32":
-        import msvcrt
-
-        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        return
-    import fcntl
-
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
-def _unlock_fd(fd: int) -> None:
-    if sys.platform == "win32":
-        import msvcrt
-
-        with contextlib.suppress(OSError):
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        return
-    import fcntl
-
-    with contextlib.suppress(OSError):
-        fcntl.flock(fd, fcntl.LOCK_UN)
-
-
-def _ensure_private_dir(path: Path) -> None:
-    missing: list[Path] = []
-    cur = path
-    while not cur.exists():
-        missing.append(cur)
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
-    path.mkdir(parents=True, exist_ok=True)
-    if sys.platform != "win32" and os.name != "nt":
-        for target in (path, *missing):
-            with contextlib.suppress(OSError):
-                os.chmod(target, 0o700)
-
-
-def _harden_sqlite_permissions(db_path: Path) -> None:
-    if sys.platform == "win32" or os.name == "nt":
-        return
-    for candidate in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
-        if candidate.is_file():
-            with contextlib.suppress(OSError):
-                os.chmod(candidate, 0o600)
-
-
-class _ActiveKeyLock:
-    """OS-backed exclusive file lock + in-process guard for live keyed mutations."""
-
-    def __init__(self, lock_id: str, path: Path, fd: int | None) -> None:
-        self._lock_id = lock_id
-        self._path = path
-        self._fd = fd
-
-    @classmethod
-    def acquire(cls, lock_id: str, path: Path) -> _ActiveKeyLock:
-        with _LOCK_MUTEX:
-            if lock_id in _ACTIVE_KEYS:
-                raise BlockingIOError("key lock held in current process")
-            _ensure_private_dir(path.parent)
-            flags = os.O_RDWR | os.O_CREAT
-            if sys.platform != "win32" and os.name != "nt":
-                fd = os.open(path, flags, 0o600)
-                with contextlib.suppress(OSError):
-                    os.fchmod(fd, 0o600)
-            else:
-                fd = os.open(path, flags)
-            try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                os.write(fd, b"1")
-                _lock_fd_nb(fd)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-                raise
-            _ACTIVE_KEYS.add(lock_id)
-            return cls(lock_id, path, fd)
-
-    def release(self) -> None:
-        """Release the OS lock and fd while keeping the per-key lock file persistent."""
-        with _LOCK_MUTEX:
-            fd = self._fd
-            self._fd = None
-            _ACTIVE_KEYS.discard(self._lock_id)
-            if fd is not None:
-                try:
-                    _unlock_fd(fd)
-                finally:
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
-
-
-def _default_idem_db_path() -> Path:
-    durable = os.environ.get("COPILOT_EXTENSIONS_DURABLE_HOME", "").strip()
-    if durable:
-        return Path(durable) / "agent-dispatch" / "cli-idempotency.sqlite3"
-    agent_home = os.environ.get("AGENT_HOME", "").strip()
-    if agent_home:
-        return Path(agent_home) / ".agent-dispatch" / "cli-idempotency.sqlite3"
-    return Path.home() / ".copilot-extensions" / "agent-dispatch" / "cli-idempotency.sqlite3"
-
-
-class DispatchKeyLedger:
-    """Scoped SQLite-WAL idempotency store for ``agent-dispatch create --key``."""
-
-    def __init__(self, db_path: Path | None = None) -> None:
-        self._db_path = db_path or _default_idem_db_path()
-
-    def _lock_path(self, scope: str, clean_key: str) -> tuple[str, Path]:
-        digest = hashlib.sha256(
-            f"{self._db_path.resolve()}\0{scope}\0{clean_key}".encode()
-        ).hexdigest()[:32]
-        return digest, self._db_path.parent / "idempotency-locks" / f"{digest}.lock"
-
-    def _connect(self) -> sqlite3.Connection:
-        _ensure_private_dir(self._db_path.parent)
-        if sys.platform != "win32" and os.name != "nt" and not self._db_path.is_dir():
-            fd = os.open(self._db_path, os.O_RDWR | os.O_CREAT, 0o600)
-            try:
-                with contextlib.suppress(OSError):
-                    os.fchmod(fd, 0o600)
-            finally:
-                os.close(fd)
-        conn = sqlite3.connect(str(self._db_path), timeout=5.0, isolation_level=None)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS dispatch_key_receipts ("
-            "scope TEXT NOT NULL, "
-            "idem_key TEXT NOT NULL, "
-            "payload_sha256 TEXT NOT NULL, "
-            "state TEXT NOT NULL, "
-            "owner_token TEXT NOT NULL, "
-            "response_json TEXT NOT NULL, "
-            "recorded_at REAL NOT NULL, "
-            "PRIMARY KEY (scope, idem_key))"
-        )
-        _harden_sqlite_permissions(self._db_path)
-        return conn
-
-    @staticmethod
-    def fingerprint(payload: Mapping[str, object]) -> str:
-        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
-
-    def lookup(self, scope: str, idem_key: str, fp: str) -> dict[str, Any] | None:
-        clean_key = idem_key.strip()
-        with contextlib.closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT payload_sha256, state, response_json FROM dispatch_key_receipts "
-                "WHERE scope = ? AND idem_key = ?",
-                (scope, clean_key),
-            ).fetchone()
-        if row is None:
-            return None
-        stored_fp, state, raw_json = str(row[0]), str(row[1]), str(row[2])
-        if stored_fp != fp:
-            raise ValueError(
-                f"idempotency --key {clean_key!r} was already used for {scope} "
-                "with different parameters"
-            )
-        if state != "completed":
-            return None
-        parsed = json.loads(raw_json)
-        if not isinstance(parsed, dict):
-            return None
-        return {**parsed, "created": False, "replayed": True}
-
-    def acquire_or_wait(
-        self,
-        scope: str,
-        idem_key: str,
-        fp: str,
-        *,
-        wait_timeout: float = 30.0,
-        reconcile_fn: Callable[[], ReconcileResult] | None = None,
-    ) -> tuple[str, dict[str, Any] | None]:
-        clean_key = idem_key.strip()
-        lock_id, lock_file = self._lock_path(scope, clean_key)
-        deadline = time.monotonic() + wait_timeout
-        while True:
-            cached = self.lookup(scope, clean_key, fp)
-            if cached is not None:
-                return "", cached
-            try:
-                active_lock = _ActiveKeyLock.acquire(lock_id, lock_file)
-            except OSError:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(
-                        f"concurrent mutation with --key {clean_key!r} is still in progress"
-                    ) from None
-                time.sleep(0.05)
-                continue
-
-            needs_reconcile = False
-            try:
-                now = time.time()
-                with contextlib.closing(self._connect()) as conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    try:
-                        row = conn.execute(
-                            "SELECT payload_sha256, state, response_json "
-                            "FROM dispatch_key_receipts WHERE scope = ? AND idem_key = ?",
-                            (scope, clean_key),
-                        ).fetchone()
-                        if row is None:
-                            token = uuid.uuid4().hex
-                            conn.execute(
-                                "INSERT INTO dispatch_key_receipts "
-                                "(scope, idem_key, payload_sha256, state, owner_token, "
-                                "response_json, recorded_at) "
-                                "VALUES (?, ?, ?, 'reserved', ?, '{}', ?)",
-                                (scope, clean_key, fp, token, now),
-                            )
-                            conn.execute("COMMIT")
-                            with _HELD_MUTEX:
-                                _HELD_LOCKS[token] = active_lock
-                            return token, None
-                        stored_fp, state, raw_json = str(row[0]), str(row[1]), str(row[2])
-                        if stored_fp != fp:
-                            conn.execute("COMMIT")
-                            active_lock.release()
-                            raise ValueError(
-                                f"idempotency --key {clean_key!r} was already used "
-                                f"for {scope} with different parameters"
-                            )
-                        if state == "completed":
-                            conn.execute("COMMIT")
-                            active_lock.release()
-                            parsed = json.loads(raw_json)
-                            if isinstance(parsed, dict):
-                                return "", {**parsed, "created": False, "replayed": True}
-                        if state == "reserved":
-                            token = uuid.uuid4().hex
-                            conn.execute(
-                                "UPDATE dispatch_key_receipts "
-                                "SET owner_token = ?, recorded_at = ? "
-                                "WHERE scope = ? AND idem_key = ? AND state = 'reserved'",
-                                (token, now, scope, clean_key),
-                            )
-                            conn.execute("COMMIT")
-                            with _HELD_MUTEX:
-                                _HELD_LOCKS[token] = active_lock
-                            return token, None
-                        conn.execute("COMMIT")
-                        needs_reconcile = True
-                    except Exception:
-                        with contextlib.suppress(sqlite3.Error):
-                            conn.execute("ROLLBACK")
-                        raise
-
-                if needs_reconcile:
-                    outcome: ReconcileResult = (
-                        reconcile_fn()
-                        if reconcile_fn is not None
-                        else ("uncertain", "previous --key outcome is unconfirmed")
-                    )
-                    kind, info = outcome
-                    if kind == "applied" and isinstance(info, dict):
-                        serialized = json.dumps(info, sort_keys=True)
-                        with contextlib.closing(self._connect()) as conn:
-                            conn.execute("BEGIN IMMEDIATE")
-                            conn.execute(
-                                "UPDATE dispatch_key_receipts "
-                                "SET state = 'completed', owner_token = '', "
-                                "response_json = ?, recorded_at = ? "
-                                "WHERE scope = ? AND idem_key = ?",
-                                (serialized, time.time(), scope, clean_key),
-                            )
-                            conn.execute("COMMIT")
-                        active_lock.release()
-                        return "", {**info, "created": False, "replayed": True}
-                    if kind == "not_applied":
-                        token = uuid.uuid4().hex
-                        with contextlib.closing(self._connect()) as conn:
-                            conn.execute("BEGIN IMMEDIATE")
-                            conn.execute(
-                                "UPDATE dispatch_key_receipts "
-                                "SET state = 'reserved', owner_token = ?, "
-                                "response_json = '{}', recorded_at = ? "
-                                "WHERE scope = ? AND idem_key = ?",
-                                (token, time.time(), scope, clean_key),
-                            )
-                            conn.execute("COMMIT")
-                        with _HELD_MUTEX:
-                            _HELD_LOCKS[token] = active_lock
-                        return token, None
-                    active_lock.release()
-                    raise RuntimeError(
-                        str(info)
-                        if isinstance(info, str) and info
-                        else f"previous --key {clean_key!r} attempt left an unconfirmed outcome"
-                    )
-            except BaseException:
-                with _HELD_MUTEX:
-                    unassigned = active_lock not in _HELD_LOCKS.values()
-                if unassigned:
-                    active_lock.release()
-                raise
-
-    def mark_dispatched(self, scope: str, idem_key: str, token: str) -> None:
-        if not token:
-            return
-        with contextlib.closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                "UPDATE dispatch_key_receipts SET state = 'dispatched', recorded_at = ? "
-                "WHERE scope = ? AND idem_key = ? AND owner_token = ?",
-                (time.time(), scope, idem_key.strip(), token),
-            )
-            conn.execute("COMMIT")
-
-    def complete(self, scope: str, idem_key: str, token: str, response: Mapping[str, Any]) -> None:
-        if not token:
-            return
-        serialized = json.dumps(dict(response), sort_keys=True)
-        try:
-            with contextlib.closing(self._connect()) as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                cur = conn.execute(
-                    "UPDATE dispatch_key_receipts "
-                    "SET state = 'completed', owner_token = '', response_json = ?, "
-                    "recorded_at = ? WHERE scope = ? AND idem_key = ? AND owner_token = ?",
-                    (serialized, time.time(), scope, idem_key.strip(), token),
-                )
-                if cur.rowcount != 1:
-                    conn.execute("ROLLBACK")
-                    raise RuntimeError("dispatch idempotency reservation token is no longer valid")
-                conn.execute("COMMIT")
-        finally:
-            self._drop_lock(token)
-
-    def mark_uncertain(self, scope: str, idem_key: str, token: str, detail: str) -> None:
-        if not token:
-            return
-        err_json = json.dumps({"error": detail}, sort_keys=True)
-        try:
-            with contextlib.closing(self._connect()) as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "UPDATE dispatch_key_receipts "
-                    "SET state = 'uncertain', owner_token = '', response_json = ?, "
-                    "recorded_at = ? WHERE scope = ? AND idem_key = ? AND owner_token = ? "
-                    "AND state != 'completed'",
-                    (err_json, time.time(), scope, idem_key.strip(), token),
-                )
-                conn.execute("COMMIT")
-        finally:
-            self._drop_lock(token)
-
-    def release_not_attempted(self, scope: str, idem_key: str, token: str) -> None:
-        if not token:
-            return
-        try:
-            with contextlib.closing(self._connect()) as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "DELETE FROM dispatch_key_receipts "
-                    "WHERE scope = ? AND idem_key = ? AND owner_token = ? "
-                    "AND state = 'reserved'",
-                    (scope, idem_key.strip(), token),
-                )
-                conn.execute("COMMIT")
-        finally:
-            self._drop_lock(token)
-
-    @staticmethod
-    def _drop_lock(token: str) -> None:
-        with _HELD_MUTEX:
-            held = _HELD_LOCKS.pop(token, None)
-        if held is not None:
-            held.release()
 
 
 def _find_verb_index(tokens: Sequence[str]) -> int:
@@ -526,6 +136,8 @@ def _rewrite_tokens(tokens: list[str]) -> list[str]:
     canonical = MIGRATION_MAP.get(verb)
     if canonical is None:
         return tokens
+    from agent_cli_core import format_relearn_card
+
     card, _ = format_relearn_card(
         "agent-dispatch",
         verb,
@@ -573,6 +185,8 @@ def emit_formatted(
         return 2
     if raw_fmt == "json":
         return default_emit(payload)
+    from agent_cli_core import emit_records
+
     fmt: OutputFormat = "jsonl" if raw_fmt == "jsonl" else "table"
     rows: list[Mapping[str, object]]
     if isinstance(payload, list):
@@ -653,6 +267,8 @@ def maybe_handle_dry_run(args: argparse.Namespace, core: Any) -> int | None:
         step["task_id"] = tid
         if cmd == "bind":
             step["allocate"] = bool(getattr(args, "allocate", False))
+    from agent_cli_core import DryRunPlan, Tier
+
     tier = Tier.DESTRUCTIVE if cmd == "abandon" else Tier.MUTATE
     plan = DryRunPlan(
         action=f"agent-dispatch {cmd}",
@@ -676,19 +292,176 @@ def _validate_create_key_flags(args: argparse.Namespace) -> str | None:
     return None
 
 
-def _matches_existing_task(existing: Mapping[str, Any], args: argparse.Namespace) -> bool:
-    if str(existing.get("title") or "") != str(args.title or ""):
-        return False
-    if str(existing.get("prompt") or "") != str(args.prompt or ""):
-        return False
-    if str(existing.get("category") or "work") != str(getattr(args, "category", "work")):
-        return False
-    for attr in ("target_machine", "target_worktree", "target_repo", "exclusive_key", "goal"):
-        req_val = getattr(args, attr, None)
-        ex_val = existing.get(attr)
-        if (req_val or None) != (ex_val or None):
-            return False
-    return True
+def _resolve_coordinator_scope(args: argparse.Namespace, core: Any, repo: str) -> str:
+    """Derive receipt scope from the exact coordinator/routing authority selected by CLI."""
+    from . import remote_dispatch
+    from .client_authority import client_authority
+    from .task_worker_cli import task_worker
+
+    authority = client_authority(args)
+    if remote_dispatch.is_cross_machine(args):
+        return f"create:cross-machine:{args.target_machine}:{repo}"
+    is_worker = task_worker(args) is not None
+    endpoint = ""
+    client_fn = getattr(core, "_client", None)
+    if callable(client_fn):
+        with contextlib.suppress(Exception), client_fn(args) as probe_client:
+            base = getattr(probe_client, "base_url", None) or getattr(probe_client, "_base", None)
+            if isinstance(base, str) and base:
+                endpoint = base.rstrip("/")
+    if not endpoint:
+        resolve_target = getattr(core, "_resolve_client_target", None)
+        if callable(resolve_target):
+            with contextlib.suppress(Exception):
+                url, _tok = resolve_target(args)
+                if isinstance(url, str) and url:
+                    endpoint = url.rstrip("/")
+    if not endpoint:
+        endpoint = str(
+            getattr(args, "url", None)
+            or (
+                os.environ.get("AGENT_DISPATCH_SHARED_URL", "")
+                if getattr(args, "shared", False)
+                else os.environ.get("AGENT_DISPATCH_URL", "local")
+            )
+            or "local"
+        ).rstrip("/")
+    return f"create:{authority}:{'worker' if is_worker else 'cli'}:{endpoint}:{repo}"
+
+
+def _prepare_normalized_create_request(
+    args: argparse.Namespace,
+    core: Any,
+    repo: str,
+) -> tuple[dict[str, object] | None, int]:
+    """Validate and normalize all creation inputs into one canonical request dictionary."""
+    if getattr(args, "execution_mode", "legacy") == "coordination" and getattr(
+        args, "spawn", False
+    ):
+        print("agent-dispatch create: coordination tasks cannot use --spawn", file=sys.stderr)
+        return None, 2
+    from . import remote_dispatch
+    from .client_authority import client_authority
+
+    if remote_dispatch.is_cross_machine(args) and client_authority(args) != "legacy":
+        print(
+            "agent-dispatch create: an explicit task authority cannot switch to another "
+            "machine's queue; enqueue with --target-machine and let that machine's "
+            "supervisor acquire it",
+            file=sys.stderr,
+        )
+        return None, 2
+
+    payload_inline = getattr(args, "payload_inline", None)
+    producer_capability = getattr(args, "producer_capability", None)
+    if getattr(args, "remote_create_envelope", None):
+        if getattr(args, "payload_file", None) or payload_inline is not None:
+            print(
+                "agent-dispatch create: --remote-create-envelope cannot be "
+                "combined with --payload-file/--payload-inline",
+                file=sys.stderr,
+            )
+            return None, 2
+        try:
+            envelope = json.loads(core._read_payload_file(args.remote_create_envelope))
+        except (OSError, ValueError) as exc:
+            print(f"agent-dispatch create: invalid remote create envelope: {exc}", file=sys.stderr)
+            return None, 2
+        if (
+            not isinstance(envelope, dict)
+            or set(envelope) != {"payload", "producer_capability"}
+            or (envelope["payload"] is not None and not isinstance(envelope["payload"], str))
+            or not isinstance(envelope["producer_capability"], str)
+            or not envelope["producer_capability"]
+        ):
+            print(
+                "agent-dispatch create: remote create envelope must contain "
+                "exactly payload (string or null) and producer_capability (non-empty string)",
+                file=sys.stderr,
+            )
+            return None, 2
+        payload_inline = envelope["payload"]
+        producer_capability = envelope["producer_capability"]
+        args.payload_inline = payload_inline
+        args.producer_capability = producer_capability
+        args.remote_create_envelope = None
+    elif getattr(args, "payload_file", None):
+        payload_inline = core._read_payload_file(args.payload_file)
+        args.payload_inline = payload_inline
+        args.payload_file = None
+
+    claim_as: str | None = None
+    if getattr(args, "claim", False):
+        claim_as = core._owner_from_identity(args)
+        if claim_as is None:
+            print(
+                "agent-dispatch create --claim: could not resolve this worktree's "
+                "identity to claim as; run inside a worktree or pass --machine/--worktree.",
+                file=sys.stderr,
+            )
+            return None, 2
+
+    labels = list(getattr(args, "label", None) or [])
+    if getattr(args, "criteria_json", None):
+        try:
+            criteria = json.loads(args.criteria_json)
+        except ValueError as exc:
+            print(
+                f"agent-dispatch create: --criteria-json must be valid JSON: {exc}",
+                file=sys.stderr,
+            )
+            return None, 2
+        if not isinstance(criteria, list) or any(
+            not isinstance(item, str) or not item for item in criteria
+        ):
+            print(
+                "agent-dispatch create: --criteria-json must be a JSON array of non-empty strings",
+                file=sys.stderr,
+            )
+            return None, 2
+        labels.extend(criteria)
+
+    parse_aff = getattr(core, "_parse_affinity", None)
+    affinity = (
+        parse_aff(getattr(args, "affinity", None))
+        if callable(parse_aff)
+        else list(getattr(args, "affinity", None) or [])
+    )
+    normalized: dict[str, object] = {
+        "repo": repo,
+        "title": getattr(args, "title", None),
+        "prompt": getattr(args, "prompt", None),
+        "category": getattr(args, "category", "work") or "work",
+        "execution_mode": getattr(args, "execution_mode", "legacy") or "legacy",
+        "proposed": bool(getattr(args, "proposed", False)),
+        "requires": list(getattr(args, "require", None) or []),
+        "excludes": list(getattr(args, "exclude", None) or []),
+        "affinity": affinity,
+        "labels": labels,
+        "payload_ref": getattr(args, "payload_ref", None),
+        "payload_inline": payload_inline,
+        "target_machine": getattr(args, "target_machine", None),
+        "target_worktree": getattr(args, "target_worktree", None),
+        "target_repo": getattr(args, "target_repo", None),
+        "exclusive_key": getattr(args, "exclusive_key", None),
+        "supersede_exclusive_key": bool(getattr(args, "supersede_exclusive_key", False)),
+        "source": getattr(args, "source", None),
+        "origin_ref": getattr(args, "origin_ref", None),
+        "evaluator_ref": getattr(args, "evaluator_ref", None),
+        "require_verification": bool(getattr(args, "require_verification", False)),
+        "standing_parent_id": getattr(args, "standing_parent", None),
+        "producer_id": getattr(args, "producer_id", None),
+        "producer_generation": getattr(args, "producer_generation", None),
+        "producer_capability": producer_capability,
+        "producer_request_id": getattr(args, "producer_request_id", None),
+        "goal": getattr(args, "goal", None),
+        "done_criteria": getattr(args, "done_criteria", None),
+        "not_before": float(getattr(args, "not_before", None) or 0.0),
+        "claim": bool(getattr(args, "claim", False)),
+        "claim_as": claim_as,
+        "spawn": bool(getattr(args, "spawn", False) and not getattr(args, "proposed", False)),
+    }
+    return normalized, 0
 
 
 def run_keyed_or_tracked_create(
@@ -711,51 +484,30 @@ def run_keyed_or_tracked_create(
     if not repo:
         print(core._REPO_UNRESOLVED, file=sys.stderr)
         return 2
-    if getattr(args, "payload_file", None):
-        args.payload_inline = core._read_payload_file(args.payload_file)
-        args.payload_file = None
+
+    normalized_req, prep_rc = _prepare_normalized_create_request(args, core, str(repo))
+    if normalized_req is None:
+        return prep_rc
     args.dedup_key = clean_key
 
-    coord_hint = str(getattr(args, "url", None) or os.environ.get("AGENT_DISPATCH_URL", "local"))
-    scope = f"create:{coord_hint}:{repo}"
-    fp = DispatchKeyLedger.fingerprint(
-        {
-            "repo": repo,
-            "title": args.title,
-            "prompt": args.prompt,
-            "payload_inline": args.payload_inline,
-            "payload_ref": args.payload_ref,
-            "proposed": bool(args.proposed),
-            "category": getattr(args, "category", "work"),
-            "execution_mode": getattr(args, "execution_mode", "legacy"),
-            "requires": list(args.require or []),
-            "excludes": list(args.exclude or []),
-            "affinity": list(args.affinity or []),
-            "labels": list(args.label or []),
-            "criteria_json": getattr(args, "criteria_json", None),
-            "target_machine": args.target_machine,
-            "target_worktree": args.target_worktree,
-            "target_repo": args.target_repo,
-            "exclusive_key": args.exclusive_key,
-            "goal": args.goal,
-            "done_criteria": args.done_criteria,
-            "claim": bool(getattr(args, "claim", False)),
-        }
-    )
+    scope = _resolve_coordinator_scope(args, core, str(repo))
+    fp = DispatchKeyLedger.fingerprint(normalized_req)
     ledger = DispatchKeyLedger()
+    title_hint = str(getattr(args, "title", "") or "")
 
     def _reconcile_coord() -> ReconcileResult:
-        with contextlib.suppress(Exception):
-            with core._client(args) as client:
-                rows = client.lookup_dedup(clean_key, repo=repo)
-                if rows:
-                    found = rows[0]
-                    if not _matches_existing_task(found, args):
-                        return (
-                            "uncertain",
-                            f"idempotency --key {clean_key!r} conflicts with existing live task",
-                        )
-                    return ("applied", dict(core._enrich(found)))
+        with contextlib.suppress(Exception), core._client(args) as client:
+            state, found = lookup_historical_or_live_dedup(
+                client, clean_key, repo=str(repo), title_hint=title_hint
+            )
+            if state == "found" and found is not None:
+                if not matches_normalized_create_request(found, normalized_req, client=client):
+                    return (
+                        "uncertain",
+                        f"idempotency --key {clean_key!r} conflicts with existing task",
+                    )
+                return ("applied", dict(core._enrich(found)))
+            if state == "absent":
                 return ("not_applied", None)
         return ("uncertain", f"could not reconcile --key {clean_key!r} with coordinator")
 
@@ -767,50 +519,57 @@ def run_keyed_or_tracked_create(
     if replay is not None:
         return int(core._emit(replay))
 
-    with contextlib.suppress(Exception):
-        with core._client(args) as client:
-            existing_rows = client.lookup_dedup(clean_key, repo=repo)
-            if existing_rows:
-                found = existing_rows[0]
-                if not _matches_existing_task(found, args):
-                    ledger.release_not_attempted(scope, clean_key, token)
-                    print(
-                        f"agent-dispatch create: idempotency --key {clean_key!r} was already "
-                        "used with different parameters",
-                        file=sys.stderr,
-                    )
-                    return 2
-                enriched_existing = dict(core._enrich(found))
-                ledger.complete(scope, clean_key, token, enriched_existing)
-                return int(
-                    core._emit({**enriched_existing, "created": False, "replayed": True})
+    with contextlib.suppress(Exception), core._client(args) as client:
+        hist_state, existing_task = lookup_historical_or_live_dedup(
+            client, clean_key, repo=str(repo), title_hint=title_hint
+        )
+        if hist_state == "found" and existing_task is not None:
+            if not matches_normalized_create_request(existing_task, normalized_req, client=client):
+                ledger.release_uncommitted(scope, clean_key, token)
+                print(
+                    f"agent-dispatch create: idempotency --key {clean_key!r} was already "
+                    "used with different parameters",
+                    file=sys.stderr,
                 )
+                return 2
+            enriched_existing = dict(core._enrich(existing_task))
+            ledger.complete(scope, clean_key, token, enriched_existing)
+            return int(core._emit({**enriched_existing, "created": False, "replayed": True}))
 
-    import io
+    settled = False
+    dispatched = False
 
-    buf = io.StringIO()
-    ledger.mark_dispatched(scope, clean_key, token)
+    def _before_rpc() -> None:
+        nonlocal dispatched
+        dispatched = True
+        ledger.mark_dispatched(scope, clean_key, token)
+
+    def _on_created(created_task: dict[str, Any]) -> dict[str, Any]:
+        nonlocal settled
+        record_created_task_artifact(str(repo), created_task)
+        enriched = dict(core._enrich(created_task))
+        ledger.complete(scope, clean_key, token, enriched)
+        settled = True
+        return {**created_task, "created": True, "replayed": False}
+
+    args._before_create_rpc = _before_rpc
+    args._on_task_created = _on_created
     try:
-        with contextlib.redirect_stdout(buf):
-            rc = legacy_create(args)
+        rc = legacy_create(args)
     except BaseException as exc:
-        ledger.mark_uncertain(scope, clean_key, token, str(exc))
+        if not settled:
+            status = getattr(exc, "status", None)
+            if not dispatched or status in (400, 403, 404, 409, 422):
+                ledger.release_uncommitted(scope, clean_key, token)
+            else:
+                ledger.mark_uncertain(scope, clean_key, token, str(exc))
         raise
-    raw_out = buf.getvalue()
-    if rc != 0:
-        ledger.mark_uncertain(scope, clean_key, token, f"create exited {rc}")
-        if raw_out:
-            sys.stdout.write(raw_out)
-        return rc
-    parsed_out = json.loads(raw_out)
-    if isinstance(parsed_out, dict):
-        record_created_task_artifact(str(repo), parsed_out)
-        stored = {**parsed_out, "created": True, "replayed": False}
-        ledger.complete(scope, clean_key, token, parsed_out)
-        return int(core._emit(stored))
-    ledger.release_not_attempted(scope, clean_key, token)
-    sys.stdout.write(raw_out)
-    return 0
+    if not settled:
+        if not dispatched or rc == 2:
+            ledger.release_uncommitted(scope, clean_key, token)
+        else:
+            ledger.mark_uncertain(scope, clean_key, token, f"create exited {rc}")
+    return rc
 
 
 def record_created_task_artifact(repo: str, task: Mapping[str, Any]) -> None:
@@ -819,6 +578,8 @@ def record_created_task_artifact(repo: str, task: Mapping[str, Any]) -> None:
     tid = str(task.get("id") or "").strip()
     if not tid:
         return
+    from agent_cli_core import record_emergent_artifact
+
     record_emergent_artifact(
         "dispatch-task",
         f"{repo}:{tid}" if repo else tid,
@@ -845,19 +606,25 @@ def _journal_parent_claim(
     ref: str,
     note: str,
     worktrees_cmd: str | None = None,
-) -> tuple[bool, str | None]:
-    parts = parent_ref.split("/", 2)
-    parent_wt = parts[2] if len(parts) == 3 else parent_ref.strip()
-    if not parent_wt:
-        return False, "empty CE_PARENT_CLAIM_REF worktree id"
+) -> tuple[bool, bool, str | None]:
+    """Journal outbound parent claim via ``--owner-ref`` (qualified) or ``--worktree`` (bare)."""
+    cleaned = parent_ref.strip()
+    if not cleaned:
+        return False, False, "empty CE_PARENT_CLAIM_REF"
     exe = worktrees_cmd or shutil.which("agent-worktrees")
     if not exe:
-        return False, "agent-worktrees command not found on PATH"
-    argv = [exe, "claims", "add", kind, ref, "--worktree", parent_wt, "--note", note, "--json"]
+        return False, False, "agent-worktrees command not found on PATH"
+    selector_flags = ["--owner-ref", cleaned] if "/" in cleaned else ["--worktree", cleaned]
+    argv = [exe, "claims", "add", kind, ref, *selector_flags, "--note", note, "--json"]
     proc = _run_claims_subprocess(argv)
     if proc.returncode != 0:
-        return False, (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
-    return True, None
+        return False, False, (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+    with contextlib.suppress(ValueError, TypeError):
+        parsed = json.loads(proc.stdout or "")
+        if isinstance(parsed, Mapping) and bool(parsed.get("deferred", False)):
+            reason = str(parsed.get("reason") or "deferred")
+            return False, True, reason
+    return True, False, None
 
 
 def cmd_bind(args: argparse.Namespace) -> int:
@@ -908,31 +675,39 @@ def cmd_bind(args: argparse.Namespace) -> int:
             return 1
 
     allocate = bool(getattr(args, "allocate", False))
-    claim_ref = getattr(args, "bridge_ref", None) or f"dispatch-task:{args.task_id}"
-    claim_kind = "bridge" if getattr(args, "bridge_ref", None) else "pr"
-    parent_ref = os.environ.get(CE_PARENT_CLAIM_REF, "").strip()
+    bridge_ref = getattr(args, "bridge_ref", None)
+    parent_ref = os.environ.get("CE_PARENT_CLAIM_REF", "").strip()
     claim_recorded = False
+    claim_deferred = False
     claim_warning: str | None = None
     if allocate:
+        from agent_cli_core import record_emergent_artifact
+
         record_emergent_artifact(
             "dispatch-task",
             str(args.task_id),
-            metadata={"owner": worker_id, "bridge_ref": getattr(args, "bridge_ref", None)},
+            metadata={"owner": worker_id, "bridge_ref": bridge_ref},
         )
         if parent_ref:
-            claim_recorded, claim_warning = _journal_parent_claim(
+            note = f"task:{args.task_id}" + (f" bridge:{bridge_ref}" if bridge_ref else "")
+            claim_recorded, claim_deferred, detail = _journal_parent_claim(
                 parent_ref,
-                kind=claim_kind,
-                ref=claim_ref,
-                note=f"task:{args.task_id}",
+                kind="task",
+                ref=str(args.task_id),
+                note=note,
                 worktrees_cmd=getattr(args, "worktrees_command", None),
             )
+            if claim_deferred:
+                claim_warning = f"deferred ({detail})" if detail else "deferred"
+            elif detail:
+                claim_warning = detail
     result: dict[str, Any] = {
         **dict(core._enrich(bound_task)),
         "bound": True,
         "allocated": allocate,
         "parent_claim_ref": parent_ref or None,
         "claim_recorded": claim_recorded,
+        "claim_deferred": claim_deferred,
     }
     if claim_warning:
         result["claim_warning"] = claim_warning

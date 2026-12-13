@@ -45,6 +45,10 @@ def _read_prompt_from_file(path: str) -> str:
 
 
 def _resolve_prompt(args: argparse.Namespace, *, required: bool) -> str | None:
+    if hasattr(args, "_resolved_prompt"):
+        cached = getattr(args, "_resolved_prompt")
+        if cached is not None or not required:
+            return cast(str | None, cached)
     positional = getattr(args, "prompt", None)
     prompt_file = getattr(args, "prompt_file", None)
     if positional is not None and prompt_file:
@@ -54,22 +58,24 @@ def _resolve_prompt(args: argparse.Namespace, *, required: bool) -> str | None:
             file=sys.stderr,
         )
         sys.exit(2)
+    resolved: str | None = None
     if prompt_file:
-        return _read_prompt_from_file(prompt_file)
-    if positional == "-":
+        resolved = _read_prompt_from_file(prompt_file)
+    elif positional == "-":
         # `send <target> -` is the conventional "read stdin"; sending a literal
         # "-" as the message is never what the caller meant.
-        return _read_prompt_from_file("-")
-    if positional is not None:
-        return cast(str, positional)
-    if required:
+        resolved = _read_prompt_from_file("-")
+    elif positional is not None:
+        resolved = cast(str, positional)
+    elif required:
         print(
             "[FAIL] No prompt given. Provide it as the positional argument or "
             "via --prompt-file <path> (or --prompt-file - to read stdin).",
             file=sys.stderr,
         )
         sys.exit(2)
-    return None
+    setattr(args, "_resolved_prompt", resolved)
+    return resolved
 
 
 def _companion_seed_prompt(prompt: str | None) -> str | None:
@@ -80,9 +86,12 @@ def _companion_seed_prompt(prompt: str | None) -> str | None:
 
 
 def _cmd_send(args: argparse.Namespace) -> None:
-    from .cli_convergence import run_converged_send
+    if getattr(args, "idem_key", None) is not None:
+        from .cli_convergence import run_converged_send
 
-    run_converged_send(args, _cmd_send_inner)
+        run_converged_send(args, _cmd_send_inner)
+        return
+    _cmd_send_inner(args)
 
 
 def _cmd_send_inner(args: argparse.Namespace) -> None:
@@ -818,9 +827,10 @@ def _cmd_create(args: argparse.Namespace) -> None:
                 pass
             print(f"[FAIL] Could not write --session-id-file {session_id_file!r}: {exc}", file=sys.stderr)
             sys.exit(1)
-    from .cli_convergence import record_created_session_artifact
+    if os.environ.get("CE_JOB_ID", "").strip():
+        from .cli_convergence import record_created_session_artifact
 
-    record_created_session_artifact(session_id, target=str(target))
+        record_created_session_artifact(session_id, target=str(target))
 
     prompt = _resolve_prompt(args, required=False)
     if not prompt:
@@ -940,11 +950,7 @@ def register_session_targeting_commands(sub: argparse._SubParsersAction[Any]) ->
     add_native_keyed_arguments(send_p)
     core._add_stream_args(send_p)
     from .bridge_send_cli import register as register_bridge_send
-    from .cli_convergence import add_dry_run_flag
-
     register_bridge_send(send_p)
-    send_p.add_argument("--key", dest="idem_key", default=None, help="[PROC] scoped idempotency key")
-    add_dry_run_flag(send_p)
     send_p.set_defaults(func=_cmd_send)
     from .live_delivery_client import command as delivery_receipt
 
@@ -973,5 +979,4 @@ def register_session_targeting_commands(sub: argparse._SubParsersAction[Any]) ->
     create_p.add_argument("--receiving-support", choices=["portable"], default=None,
                          help="With --cli --detach on a CodeSpace: select portable Bridge receiving support.")
     core._add_stream_args(create_p)
-    add_dry_run_flag(create_p)
     create_p.set_defaults(func=_cmd_create)

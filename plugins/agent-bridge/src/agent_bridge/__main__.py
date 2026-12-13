@@ -596,8 +596,8 @@ def build_parser() -> argparse.ArgumentParser:
     register_relationship(sub)
     from .receiving_cli import register as register_receiving_support
     register_receiving_support(sub)
-    from .cli_convergence import register_feed_command
-    register_feed_command(sub)
+    from .cli_convergence import augment_bridge_parser
+    augment_bridge_parser(sub)
     return parser
 
 

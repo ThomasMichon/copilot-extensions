@@ -1,0 +1,545 @@
+"""Persistent OS-locked SQLite-WAL idempotency ledger and reconciliation for ``agent-dispatch``."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import threading
+import time
+import uuid
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any, Literal
+
+ReconcileResult = tuple[
+    Literal["applied", "not_applied", "uncertain"],
+    dict[str, Any] | str | None,
+]
+
+HistoryLookupState = Literal["found", "absent", "truncated"]
+
+_LOCK_MUTEX = threading.Lock()
+_ACTIVE_KEYS: set[str] = set()
+_HELD_MUTEX = threading.Lock()
+_HELD_LOCKS: dict[str, _ActiveKeyLock] = {}
+
+_TERMINAL_STATUSES = "submitted,completed,abandoned,dead_letter"
+_TERMINAL_SCAN_LIMIT = 500
+
+
+def _lock_fd_nb(fd: int) -> None:
+    os.lseek(fd, 0, os.SEEK_SET)
+    if sys.platform == "win32":
+        import msvcrt
+
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        return
+    import fcntl
+
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_fd(fd: int) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        with contextlib.suppress(OSError):
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        return
+    import fcntl
+
+    with contextlib.suppress(OSError):
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _ensure_private_dir(path: Path) -> None:
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists():
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    path.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "win32":
+        for d in reversed(missing):
+            with contextlib.suppress(OSError):
+                os.chmod(d, 0o700)
+
+
+def _tighten_sqlite_perms(db_path: Path) -> None:
+    if sys.platform == "win32":
+        return
+    for candidate in (
+        db_path,
+        Path(f"{db_path}-wal"),
+        Path(f"{db_path}-shm"),
+    ):
+        if candidate.exists():
+            with contextlib.suppress(OSError):
+                os.chmod(candidate, 0o600)
+
+
+class _ActiveKeyLock:
+    """Process-scoped OS file lock held across an in-flight ``--key`` create."""
+
+    def __init__(self, key_id: str, fd: int) -> None:
+        self._key_id = key_id
+        self._fd: int | None = fd
+
+    @classmethod
+    def acquire(cls, key_id: str, lock_file: Path) -> _ActiveKeyLock:
+        with _LOCK_MUTEX:
+            if key_id in _ACTIVE_KEYS:
+                raise OSError(f"dispatch key {key_id} already active in process")
+            _ACTIVE_KEYS.add(key_id)
+        fd: int | None = None
+        try:
+            _ensure_private_dir(lock_file.parent)
+            fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+            _lock_fd_nb(fd)
+            return cls(key_id, fd)
+        except BaseException:
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            with _LOCK_MUTEX:
+                _ACTIVE_KEYS.discard(key_id)
+            raise
+
+    def release(self) -> None:
+        fd = self._fd
+        if fd is None:
+            return
+        self._fd = None
+        try:
+            _unlock_fd(fd)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            with _LOCK_MUTEX:
+                _ACTIVE_KEYS.discard(self._key_id)
+
+
+def _default_receipts_db_path() -> Path:
+    durable = os.environ.get("COPILOT_EXTENSIONS_DURABLE_HOME", "").strip()
+    if durable:
+        return Path(durable) / "agent-dispatch" / "cli-idempotency.sqlite3"
+    agent_home = os.environ.get("AGENT_HOME", "").strip()
+    if agent_home:
+        return Path(agent_home) / ".agent-dispatch" / "cli-idempotency.sqlite3"
+    return Path.home() / ".copilot-extensions" / "agent-dispatch" / "cli-idempotency.sqlite3"
+
+
+class DispatchKeyLedger:
+    """SQLite-WAL idempotency ledger for ``agent-dispatch create --key <k>``."""
+
+    def __init__(self, db_path: Path | None = None) -> None:
+        self._db_path = (db_path or _default_receipts_db_path()).resolve()
+        self._locks_dir = self._db_path.parent / "key-locks"
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        _ensure_private_dir(self._db_path.parent)
+        conn = sqlite3.connect(str(self._db_path), timeout=30.0, isolation_level=None)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        _tighten_sqlite_perms(self._db_path)
+        return conn
+
+    def _init_db(self) -> None:
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dispatch_key_receipts (
+                    scope TEXT NOT NULL,
+                    idem_key TEXT NOT NULL,
+                    payload_sha256 TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'completed',
+                    owner_token TEXT NOT NULL DEFAULT '',
+                    response_json TEXT NOT NULL,
+                    recorded_at REAL NOT NULL,
+                    PRIMARY KEY (scope, idem_key)
+                )
+                """
+            )
+        _tighten_sqlite_perms(self._db_path)
+
+    @staticmethod
+    def fingerprint(params: Mapping[str, object]) -> str:
+        raw = json.dumps(dict(params), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    def _lock_path(self, scope: str, clean_key: str) -> tuple[str, Path]:
+        digest = hashlib.sha256(f"{scope}\0{clean_key}".encode()).hexdigest()[:32]
+        return f"{self._db_path}:{digest}", self._locks_dir / f"{digest}.lock"
+
+    def lookup(self, scope: str, idem_key: str, fp: str) -> dict[str, Any] | None:
+        clean_key = idem_key.strip()
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT payload_sha256, state, response_json FROM dispatch_key_receipts "
+                "WHERE scope = ? AND idem_key = ?",
+                (scope, clean_key),
+            ).fetchone()
+        if row is None:
+            return None
+        stored_fp, state, raw_json = str(row[0]), str(row[1]), str(row[2])
+        if stored_fp != fp:
+            raise ValueError(
+                f"idempotency --key {clean_key!r} was already used for {scope} "
+                "with different parameters"
+            )
+        if state != "completed":
+            return None
+        parsed = json.loads(raw_json)
+        return {**parsed, "created": False, "replayed": True} if isinstance(parsed, dict) else None
+
+    def acquire_or_wait(
+        self,
+        scope: str,
+        idem_key: str,
+        fp: str,
+        *,
+        reconcile_fn: Callable[[], ReconcileResult] | None = None,
+        wait_timeout: float = 30.0,
+    ) -> tuple[str, dict[str, Any] | None]:
+        clean_key = idem_key.strip()
+        lock_id, lock_file = self._lock_path(scope, clean_key)
+        deadline = time.monotonic() + wait_timeout
+        while True:
+            cached = self.lookup(scope, clean_key, fp)
+            if cached is not None:
+                return "", cached
+            try:
+                active_lock = _ActiveKeyLock.acquire(lock_id, lock_file)
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"concurrent create with --key {clean_key!r} is still in progress"
+                    ) from None
+                time.sleep(0.05)
+                continue
+            try:
+                now = time.time()
+                needs_reconcile = False
+                with contextlib.closing(self._connect()) as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        row = conn.execute(
+                            "SELECT payload_sha256, state, response_json "
+                            "FROM dispatch_key_receipts WHERE scope = ? AND idem_key = ?",
+                            (scope, clean_key),
+                        ).fetchone()
+                        if row is None:
+                            token = uuid.uuid4().hex
+                            conn.execute(
+                                "INSERT INTO dispatch_key_receipts "
+                                "(scope, idem_key, payload_sha256, state, owner_token, "
+                                "response_json, recorded_at) "
+                                "VALUES (?, ?, ?, 'reserved', ?, '{}', ?)",
+                                (scope, clean_key, fp, token, now),
+                            )
+                            conn.execute("COMMIT")
+                            with _HELD_MUTEX:
+                                _HELD_LOCKS[token] = active_lock
+                            return token, None
+                        stored_fp, state, raw_json = str(row[0]), str(row[1]), str(row[2])
+                        if stored_fp != fp:
+                            conn.execute("COMMIT")
+                            active_lock.release()
+                            raise ValueError(
+                                f"idempotency --key {clean_key!r} was already used "
+                                f"for {scope} with different parameters"
+                            )
+                        if state == "completed":
+                            conn.execute("COMMIT")
+                            active_lock.release()
+                            parsed = json.loads(raw_json)
+                            if isinstance(parsed, dict):
+                                return "", {**parsed, "created": False, "replayed": True}
+                        if state == "reserved":
+                            token = uuid.uuid4().hex
+                            conn.execute(
+                                "UPDATE dispatch_key_receipts "
+                                "SET owner_token = ?, recorded_at = ? "
+                                "WHERE scope = ? AND idem_key = ? AND state = 'reserved'",
+                                (token, now, scope, clean_key),
+                            )
+                            conn.execute("COMMIT")
+                            with _HELD_MUTEX:
+                                _HELD_LOCKS[token] = active_lock
+                            return token, None
+                        conn.execute("COMMIT")
+                        needs_reconcile = True
+                    except Exception:
+                        with contextlib.suppress(sqlite3.Error):
+                            conn.execute("ROLLBACK")
+                        raise
+
+                if needs_reconcile:
+                    outcome: ReconcileResult = (
+                        reconcile_fn()
+                        if reconcile_fn is not None
+                        else ("uncertain", "previous --key outcome is unconfirmed")
+                    )
+                    kind, info = outcome
+                    if kind == "applied" and isinstance(info, dict):
+                        serialized = json.dumps(info, sort_keys=True)
+                        with contextlib.closing(self._connect()) as conn:
+                            conn.execute("BEGIN IMMEDIATE")
+                            conn.execute(
+                                "UPDATE dispatch_key_receipts "
+                                "SET state = 'completed', owner_token = '', "
+                                "response_json = ?, recorded_at = ? "
+                                "WHERE scope = ? AND idem_key = ?",
+                                (serialized, time.time(), scope, clean_key),
+                            )
+                            conn.execute("COMMIT")
+                        active_lock.release()
+                        return "", {**info, "created": False, "replayed": True}
+                    if kind == "not_applied":
+                        token = uuid.uuid4().hex
+                        with contextlib.closing(self._connect()) as conn:
+                            conn.execute("BEGIN IMMEDIATE")
+                            conn.execute(
+                                "UPDATE dispatch_key_receipts "
+                                "SET state = 'reserved', owner_token = ?, "
+                                "response_json = '{}', recorded_at = ? "
+                                "WHERE scope = ? AND idem_key = ?",
+                                (token, time.time(), scope, clean_key),
+                            )
+                            conn.execute("COMMIT")
+                        with _HELD_MUTEX:
+                            _HELD_LOCKS[token] = active_lock
+                        return token, None
+                    active_lock.release()
+                    raise RuntimeError(
+                        str(info)
+                        if isinstance(info, str) and info
+                        else f"previous --key {clean_key!r} attempt left an unconfirmed outcome"
+                    )
+            except BaseException:
+                with _HELD_MUTEX:
+                    unassigned = active_lock not in _HELD_LOCKS.values()
+                if unassigned:
+                    active_lock.release()
+                raise
+
+    def mark_dispatched(self, scope: str, idem_key: str, token: str) -> None:
+        if not token:
+            return
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE dispatch_key_receipts SET state = 'dispatched', recorded_at = ? "
+                "WHERE scope = ? AND idem_key = ? AND owner_token = ?",
+                (time.time(), scope, idem_key.strip(), token),
+            )
+            conn.execute("COMMIT")
+
+    def complete(self, scope: str, idem_key: str, token: str, response: Mapping[str, Any]) -> None:
+        if not token:
+            return
+        serialized = json.dumps(dict(response), sort_keys=True)
+        try:
+            with contextlib.closing(self._connect()) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    "UPDATE dispatch_key_receipts "
+                    "SET state = 'completed', owner_token = '', response_json = ?, "
+                    "recorded_at = ? WHERE scope = ? AND idem_key = ? AND owner_token = ?",
+                    (serialized, time.time(), scope, idem_key.strip(), token),
+                )
+                if cur.rowcount != 1:
+                    conn.execute("ROLLBACK")
+                    raise RuntimeError("dispatch idempotency reservation token is no longer valid")
+                conn.execute("COMMIT")
+        finally:
+            self._drop_lock(token)
+
+    def mark_uncertain(self, scope: str, idem_key: str, token: str, detail: str) -> None:
+        if not token:
+            return
+        err_json = json.dumps({"error": detail}, sort_keys=True)
+        try:
+            with contextlib.closing(self._connect()) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "UPDATE dispatch_key_receipts "
+                    "SET state = 'uncertain', owner_token = '', response_json = ?, "
+                    "recorded_at = ? WHERE scope = ? AND idem_key = ? AND owner_token = ? "
+                    "AND state != 'completed'",
+                    (err_json, time.time(), scope, idem_key.strip(), token),
+                )
+                conn.execute("COMMIT")
+        finally:
+            self._drop_lock(token)
+
+    def release_uncommitted(self, scope: str, idem_key: str, token: str) -> None:
+        if not token:
+            return
+        try:
+            with contextlib.closing(self._connect()) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "DELETE FROM dispatch_key_receipts "
+                    "WHERE scope = ? AND idem_key = ? AND owner_token = ? "
+                    "AND state IN ('reserved', 'dispatched')",
+                    (scope, idem_key.strip(), token),
+                )
+                conn.execute("COMMIT")
+        finally:
+            self._drop_lock(token)
+
+    def release_not_attempted(self, scope: str, idem_key: str, token: str) -> None:
+        self.release_uncommitted(scope, idem_key, token)
+
+    @staticmethod
+    def _drop_lock(token: str) -> None:
+        with _HELD_MUTEX:
+            held = _HELD_LOCKS.pop(token, None)
+        if held is not None:
+            held.release()
+
+
+def lookup_historical_or_live_dedup(
+    client: Any,
+    clean_key: str,
+    *,
+    repo: str,
+    title_hint: str | None = None,
+) -> tuple[HistoryLookupState, dict[str, Any] | None]:
+    """Locate any live or terminal task matching ``(repo, clean_key)``.
+
+    Checks ``lookup_dedup`` first for live occupants, then scans terminal states
+    (``submitted,completed,abandoned,dead_letter``) across all categories so a
+    completed task never looks like non-admission on retry.
+    """
+    live_rows = client.lookup_dedup(clean_key, repo=repo)
+    if live_rows:
+        first = live_rows[0]
+        get_fn = getattr(client, "get", None)
+        if callable(get_fn) and first.get("id") and "prompt" not in first:
+            with contextlib.suppress(Exception):
+                fetched = get_fn(str(first["id"]))
+                if isinstance(fetched, dict):
+                    return "found", fetched
+        return "found", dict(first)
+
+    list_fn = getattr(client, "list", None)
+    if not callable(list_fn):
+        return "absent", None
+
+    try:
+        terminal_rows = list_fn(
+            repo=repo,
+            status=_TERMINAL_STATUSES,
+            category="all",
+            limit=_TERMINAL_SCAN_LIMIT,
+        )
+    except Exception:
+        terminal_rows = list_fn(repo=repo, status=_TERMINAL_STATUSES, limit=_TERMINAL_SCAN_LIMIT)
+
+    if isinstance(terminal_rows, list):
+        for row in terminal_rows:
+            if isinstance(row, Mapping) and row.get("dedup_key") == clean_key:
+                get_fn = getattr(client, "get", None)
+                if callable(get_fn) and row.get("id") and "prompt" not in row:
+                    with contextlib.suppress(Exception):
+                        fetched = get_fn(str(row["id"]))
+                        if isinstance(fetched, dict):
+                            return "found", fetched
+                return "found", dict(row)
+        if len(terminal_rows) < _TERMINAL_SCAN_LIMIT:
+            return "absent", None
+
+    find_fn = getattr(client, "find", None)
+    if title_hint and callable(find_fn):
+        with contextlib.suppress(Exception):
+            matched = find_fn(title_hint, repo=repo, category="all", limit=_TERMINAL_SCAN_LIMIT)
+            if isinstance(matched, list):
+                for row in matched:
+                    if isinstance(row, Mapping) and row.get("dedup_key") == clean_key:
+                        return "found", dict(row)
+    return "truncated", None
+
+
+def matches_normalized_create_request(
+    existing: Mapping[str, Any],
+    req: Mapping[str, Any],
+    *,
+    client: Any = None,
+) -> bool:
+    """Verify an existing live or terminal task matches the normalized creation request."""
+    if str(existing.get("title") or "") != str(req.get("title") or ""):
+        return False
+    if str(existing.get("prompt") or "") != str(req.get("prompt") or ""):
+        return False
+    if str(existing.get("category") or "work") != str(req.get("category") or "work"):
+        return False
+    if str(existing.get("execution_mode") or "legacy") != str(
+        req.get("execution_mode") or "legacy"
+    ):
+        return False
+    for list_field in ("requires", "excludes", "labels"):
+        ex_list = list(existing.get(list_field) or [])
+        req_list = list(req.get(list_field) or [])
+        if ex_list != req_list:
+            return False
+    ex_aff = dict(existing.get("affinity") or {})
+    req_aff = dict(req.get("affinity") or {})
+    if ex_aff != req_aff:
+        return False
+    for opt_field in (
+        "payload_ref",
+        "target_machine",
+        "target_worktree",
+        "target_repo",
+        "exclusive_key",
+        "source",
+        "origin_ref",
+        "evaluator_ref",
+        "standing_parent_id",
+        "goal",
+        "done_criteria",
+    ):
+        if (existing.get(opt_field) or None) != (req.get(opt_field) or None):
+            return False
+    if bool(existing.get("require_verification", False)) != bool(
+        req.get("require_verification", False)
+    ):
+        return False
+    ex_nb = float(existing.get("not_before") or 0.0)
+    req_nb = float(req.get("not_before") or 0.0)
+    if abs(ex_nb - req_nb) > 1e-6:
+        return False
+    req_inline = req.get("payload_inline")
+    has_payload = bool(existing.get("has_payload") or existing.get("payload_inline") is not None)
+    if req_inline is None:
+        if has_payload:
+            return False
+    else:
+        if "payload_inline" in existing and existing.get("payload_inline") is not None:
+            if str(existing.get("payload_inline")) != str(req_inline):
+                return False
+        elif has_payload:
+            payload_fn = getattr(client, "payload", None)
+            if callable(payload_fn) and existing.get("id"):
+                with contextlib.suppress(Exception):
+                    fetched_payload = payload_fn(str(existing["id"]))
+                    if isinstance(fetched_payload, Mapping) and "payload" in fetched_payload:
+                        return str(fetched_payload.get("payload") or "") == str(req_inline)
+        else:
+            return False
+    return True

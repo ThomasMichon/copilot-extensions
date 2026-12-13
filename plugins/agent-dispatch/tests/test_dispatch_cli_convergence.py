@@ -17,8 +17,16 @@ from agent_dispatch import cli_convergence
 
 
 class _FakeDispatchClient:
-    def __init__(self, store: dict[str, dict[str, Any]]) -> None:
+    _LIVE_STATES = frozenset({"proposed", "queued", "claimed", "started", "suspended"})
+
+    def __init__(
+        self,
+        store: dict[str, dict[str, Any]],
+        *,
+        base_url: str = "http://127.0.0.1:4771",
+    ) -> None:
         self._store = store
+        self.base_url = base_url
 
     def __enter__(self) -> _FakeDispatchClient:
         return self
@@ -30,7 +38,9 @@ class _FakeDispatchClient:
         return [
             dict(row)
             for row in self._store.values()
-            if row.get("repo") == repo and row.get("dedup_key") == dedup_key
+            if row.get("repo") == repo
+            and row.get("dedup_key") == dedup_key
+            and row.get("status") in self._LIVE_STATES
         ]
 
     def create(self, title: str, **kwargs: Any) -> dict[str, Any]:
@@ -49,13 +59,26 @@ class _FakeDispatchClient:
             "status": "proposed" if kwargs.get("proposed") else "queued",
             "category": kwargs.get("category", "work"),
             "execution_mode": kwargs.get("execution_mode", "legacy"),
+            "requires": list(kwargs.get("requires") or []),
+            "excludes": list(kwargs.get("excludes") or []),
+            "affinity": dict(kwargs.get("affinity") or {}),
+            "labels": list(kwargs.get("labels") or []),
+            "payload_ref": kwargs.get("payload_ref"),
             "payload_inline": kwargs.get("payload_inline"),
+            "has_payload": kwargs.get("payload_inline") is not None,
             "dedup_key": dedup_key,
             "target_machine": kwargs.get("target_machine"),
             "target_worktree": kwargs.get("target_worktree"),
             "target_repo": kwargs.get("target_repo"),
             "exclusive_key": kwargs.get("exclusive_key"),
+            "source": kwargs.get("source"),
+            "origin_ref": kwargs.get("origin_ref"),
+            "evaluator_ref": kwargs.get("evaluator_ref"),
+            "require_verification": bool(kwargs.get("require_verification", False)),
+            "standing_parent_id": kwargs.get("standing_parent_id"),
             "goal": kwargs.get("goal"),
+            "done_criteria": kwargs.get("done_criteria"),
+            "not_before": float(kwargs.get("not_before") or 0.0),
             "owner": kwargs.get("claim_as"),
         }
         if kwargs.get("claim_as"):
@@ -66,11 +89,27 @@ class _FakeDispatchClient:
     def get(self, task_id: str) -> dict[str, Any]:
         return dict(self._store[task_id])
 
+    def payload(self, task_id: str) -> dict[str, Any]:
+        return {"payload": self._store[task_id].get("payload_inline")}
+
     def progress_log(self, _task_id: str) -> builtins.list[dict[str, Any]]:
         return []
 
-    def list(self, **_kwargs: Any) -> builtins.list[dict[str, Any]]:
-        return [dict(row) for row in self._store.values()]
+    def worktree_status_relays(
+        self, _refs: builtins.list[tuple[str, str]]
+    ) -> dict[tuple[str, str], dict[str, Any] | None]:
+        return {}
+
+    def list(self, **kwargs: Any) -> builtins.list[dict[str, Any]]:
+        rows = [dict(row) for row in self._store.values()]
+        repo = kwargs.get("repo")
+        if repo is not None:
+            rows = [r for r in rows if r.get("repo") == repo]
+        status = kwargs.get("status")
+        if isinstance(status, str) and status:
+            allowed = {s.strip() for s in status.split(",") if s.strip()}
+            rows = [r for r in rows if r.get("status") in allowed]
+        return rows
 
     def events(self, task_id: str) -> builtins.list[dict[str, Any]]:
         return [
@@ -235,10 +274,10 @@ def test_dispatch_cli_convergence_drill2_ndjson_dry_run_key_and_killswitch(
         "/fake/agent-worktrees",
         "claims",
         "add",
-        "bridge",
-        "bridge://host-beta/sess-worker-1",
+        "task",
+        task_id,
     ]
-    assert "--worktree" in claimed_calls[0] and "wt-parent" in claimed_calls[0]
+    assert "--owner-ref" in claimed_calls[0] and "host-alpha/control/wt-parent" in claimed_calls[0]
 
     # 4. `[DATA]` `--format jsonl` on `list` and `events`, plus `MIGRATION_MAP` re-learn:
     assert cli.main(["task-list", "--format", "jsonl"]) == 0
@@ -257,3 +296,203 @@ def test_dispatch_cli_convergence_drill2_ndjson_dry_run_key_and_killswitch(
     assert cli.main(["create", "Blocked", "--key", "k-ks"]) == 2
     assert cli.main(["list", "--format", "jsonl"]) == 2
     assert len(store) == 1
+
+
+def test_dispatch_round2_scope_completed_dedup_spawn_deferred_claims_and_peer_board_format(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Covers coordinator scope, terminal dedup, `--spawn`, deferred claims, and peer/board."""
+    from agent_dispatch import remote_dispatch
+
+    durable = tmp_path / "durable"
+    durable.mkdir()
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DURABLE_HOME", str(durable))
+    monkeypatch.setenv("AGENT_HOME", str(tmp_path / "agent-home"))
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+
+    local_store: dict[str, dict[str, Any]] = {}
+    shared_store: dict[str, dict[str, Any]] = {}
+
+    def select_client(args: Any, **_kw: Any) -> _FakeDispatchClient:
+        if getattr(args, "shared", False):
+            return _FakeDispatchClient(shared_store, base_url="https://shared.example/dispatch")
+        return _FakeDispatchClient(local_store, base_url="http://127.0.0.1:4771")
+
+    monkeypatch.setattr(cli, "_client", select_client)
+    monkeypatch.setattr(cli, "_scope_repo", lambda _a: "https://github.com/acme/control.git")
+    monkeypatch.setattr(cli, "_enrich", lambda val, **_k: val)
+
+    # 1. `--local` vs `--shared` isolate receipt scopes:
+    assert (
+        cli.main(["--local", "create", "Scoped task", "--prompt", "Run", "--key", "scope-k1"]) == 0
+    )
+    loc_created = json.loads(capsys.readouterr().out)
+    assert loc_created["created"] is True and len(local_store) == 1 and len(shared_store) == 0
+
+    assert (
+        cli.main(["--shared", "create", "Scoped task", "--prompt", "Run", "--key", "scope-k1"])
+        == 0
+    )
+    shr_created = json.loads(capsys.readouterr().out)
+    assert shr_created["created"] is True and len(shared_store) == 1
+
+    # 2. Completed task without local receipt deduplicates via terminal history (no duplicate!)
+    #    and rejects mismatched `--require-verification` / `--not-before` / `--payload-inline`:
+    local_store["task-done"] = {
+        "id": "task-done",
+        "title": "Already finished",
+        "repo": "https://github.com/acme/control.git",
+        "prompt": "Verify",
+        "status": "completed",
+        "category": "work",
+        "execution_mode": "legacy",
+        "requires": [],
+        "excludes": [],
+        "affinity": {},
+        "labels": [],
+        "payload_ref": None,
+        "payload_inline": "body-v1",
+        "has_payload": True,
+        "dedup_key": "done-k1",
+        "require_verification": True,
+        "not_before": 100.0,
+    }
+    assert (
+        cli.main(
+            [
+                "create",
+                "Already finished",
+                "--prompt",
+                "Verify",
+                "--payload-inline",
+                "body-v1",
+                "--require-verification",
+                "--not-before",
+                "100",
+                "--key",
+                "done-k1",
+            ]
+        )
+        == 0
+    )
+    done_replay = json.loads(capsys.readouterr().out)
+    assert done_replay["id"] == "task-done" and done_replay["replayed"] is True
+    assert len(local_store) == 2
+
+    # Mismatched `--payload-inline` against coordinator history fails closed:
+    assert (
+        cli.main(
+            [
+                "create",
+                "Already finished",
+                "--prompt",
+                "Verify",
+                "--payload-inline",
+                "CHANGED-BODY",
+                "--require-verification",
+                "--not-before",
+                "100",
+                "--key",
+                "done-k2-mismatch",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    # Wipe local SQLite DB to force cross-machine coordinator reconciliation check:
+    for db_file in durable.rglob("*.sqlite3*"):
+        db_file.unlink()
+    assert (
+        cli.main(
+            [
+                "create",
+                "Already finished",
+                "--prompt",
+                "Verify",
+                "--payload-inline",
+                "DIFFERENT",
+                "--require-verification",
+                "--not-before",
+                "100",
+                "--key",
+                "done-k2-mismatch",
+            ]
+        )
+        == 2
+    )
+    capsys.readouterr()
+
+    # 3. `create --key ... --spawn` settles receipt structurally when `_spawn_worker_for` writes:
+    def noisy_spawn(_args: Any, task: dict[str, Any]) -> None:
+        print(f"[spawn] worker launched for {task['id']}")
+
+    monkeypatch.setattr(cli, "_spawn_worker_for", noisy_spawn)
+    assert (
+        cli.main(["create", "Spawned keyed", "--prompt", "Go", "--spawn", "--key", "sp-k1"]) == 0
+    )
+    spawn_out = capsys.readouterr().out
+    assert "[spawn] worker launched" in spawn_out
+    assert (
+        cli.main(["create", "Spawned keyed", "--prompt", "Go", "--spawn", "--key", "sp-k1"]) == 0
+    )
+    spawn_replay = json.loads(capsys.readouterr().out)
+    assert spawn_replay["replayed"] is True and spawn_replay["created"] is False
+
+    # 4. Deferred cross-machine claim (`{"deferred": true}`) sets `claim_deferred: true`:
+    monkeypatch.setenv(CE_PARENT_CLAIM_REF, "remote-box/control/wt-parent")
+    monkeypatch.setattr(
+        cli_convergence,
+        "_run_claims_subprocess",
+        lambda argv: subprocess.CompletedProcess(
+            argv, 0, stdout='{"deferred": true, "reason": "cross-machine-owner"}\n', stderr=""
+        ),
+    )
+    target_tid = str(loc_created["id"])
+    assert (
+        cli.main(
+            [
+                "bind",
+                target_tid,
+                "--allocate",
+                "--machine",
+                "host-b",
+                "--worktree",
+                "wt-b",
+                "--worktrees-command",
+                "/fake/agent-worktrees",
+            ]
+        )
+        == 0
+    )
+    deferred_res = json.loads(capsys.readouterr().out)
+    assert deferred_res["claim_recorded"] is False and deferred_res["claim_deferred"] is True
+
+    # 5. Peer `list --machine` and `inbox --board` honor `--format jsonl`:
+    monkeypatch.setattr(remote_dispatch, "is_peer_machine", lambda m: m == "peer-host")
+    monkeypatch.setattr(
+        remote_dispatch,
+        "browse_remote",
+        lambda _m, _argv: subprocess.CompletedProcess(
+            ["ssh"],
+            0,
+            stdout=json.dumps([{"id": "p-1", "status": "queued", "title": "Peer item"}]),
+            stderr="",
+        ),
+    )
+    assert cli.main(["list", "--machine", "peer-host", "--format", "jsonl"]) == 0
+    peer_lines = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines()]
+    assert peer_lines == [{"id": "p-1", "status": "queued", "title": "Peer item"}]
+
+    local_store["prop-1"] = {
+        "id": "prop-1",
+        "title": "Board item",
+        "repo": "https://github.com/acme/control.git",
+        "status": "proposed",
+        "category": "work",
+        "target_machine": "local-box",
+    }
+    assert cli.main(["inbox", "--machine", "local-box", "--board", "--format", "jsonl"]) == 0
+    board_lines = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines()]
+    assert any(r.get("id") == "prop-1" and r.get("group") == "Proposed" for r in board_lines)

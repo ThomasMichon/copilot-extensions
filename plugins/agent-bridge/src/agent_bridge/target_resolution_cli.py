@@ -253,8 +253,10 @@ def discover_mux(session: str, pin: str) -> dict[str, Any]:
     return observation
 
 
-def command(args: Any, *, include_local: bool = False, ensure: bool = False) -> None:
-    """List the typed union, preserving source availability in JSON output."""
+def collect_target_catalog(
+    args: Any, *, include_local: bool = False, ensure: bool = False
+) -> dict[str, Any]:
+    """Collect the typed union catalog across sources before rendering."""
     from . import __main__ as core
 
     client = core._get_client(ensure=ensure)
@@ -286,6 +288,14 @@ def command(args: Any, *, include_local: bool = False, ensure: bool = False) -> 
         result = {**result, "targets": selected}
     if getattr(args, "discover_mux", None):
         result = {**result, "sources": {**result["sources"], "pinned_mux": discover_mux(*args.discover_mux)}}
+    return result
+
+
+def command(args: Any, *, include_local: bool = False, ensure: bool = False) -> None:
+    """List the typed union, preserving source availability in JSON output."""
+    from . import __main__ as core
+
+    result = collect_target_catalog(args, include_local=include_local, ensure=ensure)
     if args.json:
         core._json_out(result)
         return

@@ -694,10 +694,7 @@ def register_session_lifecycle_commands(sub: argparse._SubParsersAction[argparse
     stop_p.add_argument("--grace", type=_grace_seconds, default=None, metavar="SECONDS", help="Cooperative stop: queue a wind-down notice (never interrupting a running turn), wait up to SECONDS for the agent to act on it and settle, then stop the session either way. A notice still queued at the deadline is withdrawn.")
     stop_p.add_argument("--reap-host", action="store_true", help="Also retire the owned Session Host child instead of preserving it for reattachment")
     from . import bridge_stop_cli
-    from .cli_convergence import add_dry_run_flag
-
     bridge_stop_cli.register(stop_p)
-    add_dry_run_flag(stop_p)
     stop_p.set_defaults(func=_cmd_stop)
 
     end_p = sub.add_parser("end", help="End (delete) a session")
@@ -706,7 +703,6 @@ def register_session_lifecycle_commands(sub: argparse._SubParsersAction[argparse
     end_p.add_argument("--if-idle", action="store_true", help="End only if the session is still idle or stopped and has no queued prompts")
     from . import bridge_end_cli
     bridge_end_cli.register(end_p)
-    add_dry_run_flag(end_p)
     end_p.set_defaults(func=_cmd_end)
 
     resume_p = sub.add_parser("resume", help="Resume a stopped session, or load/take-over a worktree by handle")

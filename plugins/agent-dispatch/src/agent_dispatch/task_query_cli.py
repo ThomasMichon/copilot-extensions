@@ -116,13 +116,36 @@ def _browse_peer(args: argparse.Namespace, subcommand: str, *, repo: str | None 
             file=sys.stderr,
         )
         return 2
-    if result.stdout:
-        sys.stdout.write(result.stdout)
     if result.returncode != 0:
+        if result.stdout:
+            sys.stdout.write(result.stdout)
         diagnosis = remote_dispatch.diagnose_remote_failure(
             args.machine, result.returncode, result.stderr
         )
         print(f"agent-dispatch: {diagnosis}", file=sys.stderr)
+        return result.returncode
+    raw_fmt = getattr(args, "out_format", None)
+    if raw_fmt is not None and result.stdout:
+        try:
+            parsed_peer = json.loads(result.stdout)
+        except ValueError:
+            sys.stdout.write(result.stdout)
+            return result.returncode
+        from .cli_convergence import emit_formatted
+
+        cols = (
+            ("id", "status", "target_machine", "title")
+            if subcommand == "inbox"
+            else ("id", "status", "owner", "title")
+        )
+        return emit_formatted(
+            parsed_peer,
+            raw_fmt=raw_fmt,
+            default_emit=_core()._emit,
+            columns=cols,
+        )
+    if result.stdout:
+        sys.stdout.write(result.stdout)
     return result.returncode
 
 def register_list_command(
@@ -222,12 +245,16 @@ def _cmd_list(args: argparse.Namespace) -> int:
             limit=args.limit,
         )
     from . import tracking
-    from .cli_convergence import emit_formatted
 
     enriched = tracking.enrich_tasks(_core()._enrich(tasks))
+    raw_fmt = getattr(args, "out_format", None)
+    if raw_fmt is None:
+        return _core()._emit(enriched)
+    from .cli_convergence import emit_formatted
+
     return emit_formatted(
         enriched,
-        raw_fmt=getattr(args, "out_format", None),
+        raw_fmt=raw_fmt,
         default_emit=_core()._emit,
         columns=("id", "status", "owner", "title"),
     )
@@ -403,7 +430,17 @@ def _cmd_inbox(args: argparse.Namespace) -> int:
                 recent_mins=getattr(args, "recent_mins", 120),
                 relay_fetch_many=_relay_fetch_many,
             )
-        return _core()._emit(inbox)
+        raw_board_fmt = getattr(args, "out_format", None)
+        if raw_board_fmt is None:
+            return _core()._emit(inbox)
+        from .cli_convergence import emit_formatted
+
+        return emit_formatted(
+            inbox,
+            raw_fmt=raw_board_fmt,
+            default_emit=_core()._emit,
+            columns=("id", "group", "status", "target_machine", "title"),
+        )
     # --awaiting-steer widens the fetch to the owned states (a task blocked on
     # operator steering is `claimed`/`started`, not a filterable "held" -- HELD
     # is a derived category), then keeps only the *pickable* (`proposed`) rows
@@ -420,11 +457,15 @@ def _cmd_inbox(args: argparse.Namespace) -> int:
     inbox = [t for t in tasks if machine_matches(t.get("target_machine"), machine)]
     if steer_only:
         inbox = [t for t in inbox if t.get("status") == "proposed" or t.get("awaiting_steer")]
+    rows = _core()._enrich(inbox)
+    raw_fmt = getattr(args, "out_format", None)
+    if raw_fmt is None:
+        return _core()._emit(rows)
     from .cli_convergence import emit_formatted
 
     return emit_formatted(
-        _core()._enrich(inbox),
-        raw_fmt=getattr(args, "out_format", None),
+        rows,
+        raw_fmt=raw_fmt,
         default_emit=_core()._emit,
         columns=("id", "status", "target_machine", "title"),
     )
@@ -442,15 +483,18 @@ def _cmd_find(args: argparse.Namespace) -> int:
     if not repo:
         print(_core()._REPO_UNRESOLVED, file=sys.stderr)
         return 2
-    from .cli_convergence import emit_formatted
-
     with _core()._client(args) as c:
         rows = _core()._enrich(
             c.find(args.query, repo=repo, limit=args.limit, category=getattr(args, "category", None))
         )
+    raw_fmt = getattr(args, "out_format", None)
+    if raw_fmt is None:
+        return _core()._emit(rows)
+    from .cli_convergence import emit_formatted
+
     return emit_formatted(
         rows,
-        raw_fmt=getattr(args, "out_format", None),
+        raw_fmt=raw_fmt,
         default_emit=_core()._emit,
         columns=("id", "status", "owner", "title"),
     )
@@ -460,15 +504,18 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     if not repo:
         print(_core()._REPO_UNRESOLVED, file=sys.stderr)
         return 2
-    from .cli_convergence import emit_formatted
-
     with _core()._client(args) as c:
         rows = _core()._enrich(
             c.sweep(repo=repo, limit=args.limit, category=getattr(args, "category", None))
         )
+    raw_fmt = getattr(args, "out_format", None)
+    if raw_fmt is None:
+        return _core()._emit(rows)
+    from .cli_convergence import emit_formatted
+
     return emit_formatted(
         rows,
-        raw_fmt=getattr(args, "out_format", None),
+        raw_fmt=raw_fmt,
         default_emit=_core()._emit,
         columns=("id", "status", "owner", "title"),
     )

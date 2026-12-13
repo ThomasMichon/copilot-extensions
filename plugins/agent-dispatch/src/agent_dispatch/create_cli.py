@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 import sys
 import uuid
-import subprocess
 from types import ModuleType
 from typing import Any, cast
 
@@ -148,6 +149,9 @@ def _cmd_create_unkeyed(args: argparse.Namespace) -> int:
             return 2
         labels.extend(criteria)
     with _core()._client(args) as c:
+        before_rpc = getattr(args, "_before_create_rpc", None)
+        if callable(before_rpc):
+            before_rpc()
         task = c.create(
             args.title,
             repo=repo,
@@ -184,11 +188,15 @@ def _cmd_create_unkeyed(args: argparse.Namespace) -> int:
             not_before=args.not_before,
             claim_as=claim_as,
         )
-    from .cli_convergence import record_created_task_artifact
     from .client_authority import qualify_task
 
     task = qualify_task(args, task)
-    if getattr(args, "idem_key", None) is None:
+    on_created = getattr(args, "_on_task_created", None)
+    if callable(on_created):
+        task = cast(dict[str, Any], on_created(task))
+    elif getattr(args, "idem_key", None) is None and os.environ.get("CE_JOB_ID", "").strip():
+        from .cli_convergence import record_created_task_artifact
+
         record_created_task_artifact(str(repo), task)
     if claim_as is not None:
         # Signal whether THIS call won the create-and-claim (mine now) or lost the
