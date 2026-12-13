@@ -16,7 +16,6 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO
 
 from ._job_models import (
     CE_JOB_ID as CE_JOB_ID,
@@ -31,6 +30,9 @@ from ._job_models import (
     JobRecord as JobRecord,
 )
 from ._job_models import (
+    _ensure_private_dir,
+    _init_schema_db,
+    _open_private_wb,
     _utc_now_iso,
 )
 from ._job_models import (
@@ -138,38 +140,6 @@ def _probe_wait_pid(pid: int, ps_alive_until: dict[int, float]) -> bool:
         return True
     ps_alive_until.pop(pid, None)
     return False
-
-
-def _ensure_private_dir(path: Path, *, created_only: bool = False) -> None:
-    """Create ``path`` safely; restrict newly created/owned dirs to ``0700`` on POSIX."""
-    missing: list[Path] = []
-    cur = path
-    while not cur.exists():
-        missing.append(cur)
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
-    path.mkdir(parents=True, exist_ok=True)
-    if sys.platform != "win32" and os.name != "nt":
-        targets = missing if created_only else [path, *missing]
-        for target in targets:
-            with contextlib.suppress(OSError):
-                os.chmod(target, 0o700)
-
-
-def _open_private_wb(path: Path) -> BinaryIO:
-    """Open ``path`` for binary write with ``0600`` mode on POSIX."""
-    if sys.platform != "win32" and os.name != "nt":
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with contextlib.suppress(OSError):
-                os.fchmod(fd, 0o600)
-            return os.fdopen(fd, "wb")
-        except BaseException:
-            os.close(fd)
-            raise
-    return open(path, "wb")
 
 
 def _drain_sentinel_pipe(sentinel_r: int | None, *, max_wait: float = 2.0) -> None:
@@ -377,57 +347,7 @@ class JobLedger:
             conn.close()
 
     def _init_schema(self) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS jobs (
-                    job_id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    command_json TEXT NOT NULL,
-                    cwd TEXT NOT NULL,
-                    parent_claim_ref TEXT NOT NULL,
-                    idempotency_key TEXT,
-                    owner_pid INTEGER,
-                    status TEXT NOT NULL,
-                    pid INTEGER,
-                    returncode INTEGER,
-                    stdout_path TEXT NOT NULL,
-                    stderr_path TEXT NOT NULL,
-                    started_at TEXT NOT NULL,
-                    ended_at TEXT
-                )
-                """
-            )
-            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
-            if "idempotency_key" not in cols:
-                conn.execute("ALTER TABLE jobs ADD COLUMN idempotency_key TEXT")
-            if "owner_pid" not in cols:
-                conn.execute("ALTER TABLE jobs ADD COLUMN owner_pid INTEGER")
-            if "settling" not in cols:
-                conn.execute(
-                    "ALTER TABLE jobs ADD COLUMN settling INTEGER NOT NULL DEFAULT 0"
-                )
-            conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency_key "
-                "ON jobs(idempotency_key) WHERE idempotency_key IS NOT NULL"
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS job_artifacts (
-                    artifact_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    job_id TEXT NOT NULL,
-                    parent_claim_ref TEXT NOT NULL,
-                    kind TEXT NOT NULL,
-                    ref TEXT NOT NULL,
-                    metadata_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    UNIQUE(job_id, kind, ref)
-                )
-                """
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_job_artifacts_job ON job_artifacts(job_id)"
-            )
+        _init_schema_db(self.db_path)
 
     def record_artifact(
         self,

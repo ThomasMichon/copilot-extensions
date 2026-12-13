@@ -2,20 +2,38 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
+import sqlite3
 import subprocess
 import sys
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import BinaryIO
 
 CE_PARENT_CLAIM_REF = "CE_PARENT_CLAIM_REF"
 CE_JOB_ID = "CE_JOB_ID"
 
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+
+
+class _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("TotalUserTime", ctypes.c_int64),
+        ("TotalKernelTime", ctypes.c_int64),
+        ("ThisPeriodTotalUserTime", ctypes.c_int64),
+        ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+        ("TotalPageFaultCount", ctypes.c_uint32),
+        ("TotalProcesses", ctypes.c_uint32),
+        ("ActiveProcesses", ctypes.c_uint32),
+        ("TotalTerminatedProcesses", ctypes.c_uint32),
+    ]
 
 
 class _IO_COUNTERS(ctypes.Structure):
@@ -110,14 +128,37 @@ class _WindowsJobScope:
         if ntstatus != 0:
             raise OSError(f"NtResumeProcess failed (ntstatus=0x{ntstatus & 0xFFFFFFFF:08x})")
 
-    def terminate_and_close(self) -> None:
+    def terminate_and_close(self, timeout_seconds: float = 5.0) -> None:
         windll = getattr(ctypes, "windll", None)
         if not self._handle or sys.platform != "win32" or windll is None:
             return
+        k32 = windll.kernel32
         h = ctypes.c_void_p(self._handle)
-        self._handle = 0
-        windll.kernel32.TerminateJobObject(h, 1)
-        windll.kernel32.CloseHandle(h)
+        if not k32.TerminateJobObject(h, 1):
+            raise OSError("TerminateJobObject failed while settling Windows Job scope")
+        deadline = time.monotonic() + max(0.05, timeout_seconds)
+        while True:
+            accounting = _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
+            returned = ctypes.c_uint32()
+            if not k32.QueryInformationJobObject(
+                h,
+                _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                ctypes.byref(accounting),
+                ctypes.sizeof(accounting),
+                ctypes.byref(returned),
+            ):
+                raise OSError("QueryInformationJobObject failed while settling Windows Job scope")
+            if int(returned.value) != ctypes.sizeof(accounting):
+                raise OSError("QueryInformationJobObject returned an unexpected accounting size")
+            if int(accounting.ActiveProcesses) == 0:
+                if not k32.CloseHandle(h):
+                    raise OSError("CloseHandle failed after confirming empty Windows Job scope")
+                self._handle = 0
+                return
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("Windows Job still has active processes after termination")
+            time.sleep(min(0.02, rem))
 
     def close(self) -> None:
         windll = getattr(ctypes, "windll", None)
@@ -126,6 +167,119 @@ class _WindowsJobScope:
         h = ctypes.c_void_p(self._handle)
         self._handle = 0
         windll.kernel32.CloseHandle(h)
+
+
+def _ensure_private_dir(path: Path, *, created_only: bool = False) -> None:
+    """Create ``path`` safely; restrict newly created/owned dirs to ``0700`` on POSIX."""
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists():
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    path.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "win32" and os.name != "nt":
+        targets = missing if created_only else [path, *missing]
+        for target in targets:
+            with contextlib.suppress(OSError):
+                os.chmod(target, 0o700)
+
+
+def _open_private_wb(path: Path) -> BinaryIO:
+    """Open ``path`` for binary write with ``0600`` mode on POSIX."""
+    if sys.platform != "win32" and os.name != "nt":
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+            return os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+    return open(path, "wb")
+
+
+def _init_schema_db(db_path: Path) -> None:
+    _ensure_private_dir(db_path.parent, created_only=True)
+    if sys.platform != "win32" and os.name != "nt" and not db_path.is_dir():
+        fd = os.open(db_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS jobs (
+                    job_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    command_json TEXT NOT NULL,
+                    cwd TEXT NOT NULL,
+                    parent_claim_ref TEXT NOT NULL,
+                    idempotency_key TEXT,
+                    owner_pid INTEGER,
+                    settling INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    pid INTEGER,
+                    returncode INTEGER,
+                    stdout_path TEXT NOT NULL,
+                    stderr_path TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    ended_at TEXT
+                )
+                """
+            )
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+            if "idempotency_key" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN idempotency_key TEXT")
+            if "owner_pid" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN owner_pid INTEGER")
+            if "settling" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN settling INTEGER NOT NULL DEFAULT 0")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency_key "
+                "ON jobs(idempotency_key) WHERE idempotency_key IS NOT NULL"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS job_artifacts (
+                    artifact_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id TEXT NOT NULL,
+                    parent_claim_ref TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    ref TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(job_id, kind, ref)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_job_artifacts_job ON job_artifacts(job_id)"
+            )
+            conn.execute("COMMIT")
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK")
+            raise
+        if sys.platform != "win32" and os.name != "nt":
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(f"{db_path}{suffix}")
+                if sidecar.is_file():
+                    with contextlib.suppress(OSError):
+                        os.chmod(sidecar, 0o600)
+    finally:
+        conn.close()
 
 
 def _utc_now_iso() -> str:

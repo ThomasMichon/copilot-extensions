@@ -954,6 +954,100 @@ def test_posix_ownership_loss_cached_owner_probe_and_long_settling_replay(
     dt.join(timeout=3.0)
     assert settled_replay.status == "succeeded" and settled_replay.returncode == 0
 
+    # 4. Concurrent independent `JobLedger` constructors migrating an older schema (`jobs`
+    #    without `settling`/`owner_pid`/`idempotency_key`) serialize cleanly via BEGIN IMMEDIATE!
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+
+    legacy_db = tmp_path / "legacy-migrate" / "jobs.sqlite3"
+    legacy_db.parent.mkdir(parents=True)
+    raw_conn = sqlite3.connect(str(legacy_db))
+    try:
+        raw_conn.execute("PRAGMA journal_mode=WAL")
+        raw_conn.execute(
+            """
+            CREATE TABLE jobs (
+                job_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                command_json TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                parent_claim_ref TEXT NOT NULL,
+                status TEXT NOT NULL,
+                pid INTEGER,
+                returncode INTEGER,
+                stdout_path TEXT NOT NULL,
+                stderr_path TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                ended_at TEXT
+            )
+            """
+        )
+        raw_conn.commit()
+    finally:
+        raw_conn.close()
+
+    barrier = threading.Barrier(6)
+
+    def init_migrated_ledger(_i: int) -> JobLedger:
+        barrier.wait(timeout=5.0)
+        return JobLedger(db_path=legacy_db)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        migrated = list(pool.map(init_migrated_ledger, range(6)))
+    assert len(migrated) == 6
+
+    # 5. Windows `_WindowsJobScope.terminate_and_close` waits for `ActiveProcesses == 0` before
+    #    closing the handle, and retains `_handle` when native termination or wait fails!
+    from agent_cli_core import _job_models as jm
+
+    fake_ops: list[str] = []
+    active_seq = iter([2, 1, 0])
+
+    class _FakeK32:
+        @staticmethod
+        def TerminateJobObject(_h: object, _code: int) -> int:
+            fake_ops.append("terminate")
+            return 1
+
+        @staticmethod
+        def QueryInformationJobObject(
+            _h: object, kind: int, ptr: object, size: int, ret_ptr: object
+        ) -> int:
+            assert kind == 1
+            fake_ops.append("query")
+            obj_attr = "_obj"
+            getattr(ptr, obj_attr).ActiveProcesses = next(active_seq)
+            getattr(ret_ptr, obj_attr).value = size
+            return 1
+
+        @staticmethod
+        def CloseHandle(_h: object) -> int:
+            fake_ops.append("close")
+            return 1
+
+    class _FailTermK32(_FakeK32):
+        @staticmethod
+        def TerminateJobObject(_h: object, _code: int) -> int:
+            return 0
+
+    import ctypes
+    from types import SimpleNamespace
+
+    fake_windll = SimpleNamespace(kernel32=_FakeK32())
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+    scope = jm._WindowsJobScope(999)
+    scope.terminate_and_close(1.0)
+    assert scope._handle == 0
+    assert fake_ops == ["terminate", "query", "query", "query", "close"]
+
+    fake_windll.kernel32 = _FailTermK32()
+    bad_scope = jm._WindowsJobScope(888)
+    with pytest.raises(OSError, match="TerminateJobObject"):
+        bad_scope.terminate_and_close(0.2)
+    assert bad_scope._handle == 888
+
+
 
 
 
