@@ -338,6 +338,63 @@ def test_application_components_read_the_roster_from_the_commit(tmp_path: Path) 
         footprint.application_components(tmp_path, commit, ("absent",), deadline=deadline)
 
 
+def test_cli_forwards_and_validates_application_extras(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import local_install_source
+
+    output = tmp_path / "output"
+    seen_dev: list[Any] = []
+    seen_wip: list[Any] = []
+
+    def components(
+        _repo: Path, _commit: str, apps: tuple[str, ...], **_kw: Any,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        return apps, apps
+
+    def prepare(
+        _repo: Path, _commit: str, _main: str, _dest: Path, **options: Any,
+    ) -> dict[str, str]:
+        seen_dev.append(options.get("extras"))
+        return {name: str(tmp_path / name) for name in options["components"]}
+
+    def prepare_wip(
+        _repo: Path, _commit: str, _main: str, _dev: str, _dest: Path, **options: Any,
+    ) -> dict[str, str]:
+        seen_wip.append(options.get("extras"))
+        return {name: str(tmp_path / name) for name in options["components"]}
+
+    monkeypatch.setattr(footprint, "application_components", components)
+    monkeypatch.setattr(local_install_source, "prepare_applications", prepare)
+    monkeypatch.setattr(footprint, "prepare_frozen", prepare_wip)
+    monkeypatch.setattr(footprint, "export_prepared", lambda _s, dest, **_kw: dest / "footprint")
+
+    extras_json = json.dumps({"agent-index": ["server", "store"]})
+    assert footprint.main([
+        "--source-checkout", str(tmp_path), "--source-commit", "a" * 40, "--main-head", "b" * 40,
+        "--branch", "dev", "--output", str(output), "--timeout", "30",
+        "--application", "worktree-manager", "--application", "agent-index",
+        "--application-extras", extras_json,
+    ]) == 0
+    assert seen_dev == [{"agent-index": ("server", "store")}]
+
+    assert footprint.main([
+        "--source-checkout", str(tmp_path), "--source-commit", "a" * 40, "--main-head", "b" * 40,
+        "--branch", "wip", "--dev-head", "c" * 40, "--output", str(output), "--timeout", "30",
+        "--application", "worktree-manager", "--application", "agent-index",
+        "--application-extras", extras_json,
+    ]) == 0
+    assert seen_wip == [{"agent-index": ("server", "store")}]
+
+    with pytest.raises(ValueError, match="Invalid --application-extras"):
+        footprint._parse_application_extras(extras_json, ("worktree-manager",))
+    with pytest.raises(ValueError, match="Invalid --application-extras"):
+        footprint._parse_application_extras('{"agent-index": ["server", "server"]}', ("agent-index",))
+    with pytest.raises(ValueError, match="Invalid --application-extras"):
+        footprint._parse_application_extras("not-json", ("agent-index",))
+
+
+
 @pytest.mark.parametrize("options", [("--branch", "wip"), ("--branch", "dev", "--dev-head", "c" * 40)])
 def test_cli_requires_explicit_dev_seed_only_for_frozen_wip(
     tmp_path: Path, options: tuple[str, ...],

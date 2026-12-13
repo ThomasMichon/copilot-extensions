@@ -422,6 +422,33 @@ def source_line(repository: Path, commit: str, *, deadline: float) -> tuple[str,
     return matches[0], tips["main"]
 
 
+def _parse_application_extras(
+    raw: str | None, allowed: tuple[str, ...],
+) -> dict[str, tuple[str, ...]]:
+    if raw is None:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError as error:
+        raise ValueError("Invalid --application-extras JSON") from error
+    if not isinstance(parsed, dict) or len(parsed) > 64:
+        raise ValueError("--application-extras must be a bounded JSON object")
+    extras: dict[str, tuple[str, ...]] = {}
+    selected = set(allowed)
+    for name, values in parsed.items():
+        if (
+            not isinstance(name, str) or _NAME.fullmatch(name) is None
+            or name not in selected
+            or not isinstance(values, list) or len(values) > 64
+            or any(not isinstance(value, str) or _NAME.fullmatch(value) is None for value in values)
+            or len(set(values)) != len(values)
+        ):
+            raise ValueError(f"Invalid --application-extras entry for {name!r}")
+        if values:
+            extras[name] = tuple(values)
+    return extras
+
+
 def main(argv: list[str] | None = None) -> int:
     """Prepare the reference through the existing promotion owner, then export."""
     import local_install_source as preparation
@@ -443,6 +470,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--application", action="append", default=[], metavar="NAME",
         help="Prepare this application and its first-party closure (repeatable; default: Manager only)",
+    )
+    parser.add_argument(
+        "--application-extras",
+        help="Per-application extras as a JSON object mapping component name to extra names",
     )
     args = parser.parse_args(argv)
     if not math.isfinite(args.timeout) or not 0 < args.timeout <= 7200:
@@ -469,16 +500,19 @@ def main(argv: list[str] | None = None) -> int:
             components, published = application_components(
                 args.source_checkout, args.source_commit, tuple(args.application), deadline=deadline,
             )
+        extras = _parse_application_extras(args.application_extras, published)
         if args.branch == "wip":
             snapshots = prepare_frozen(
                 args.source_checkout, args.source_commit, args.main_head, args.dev_head, args.output,
                 uv=uv, deadline=deadline, components=components,
+                extras=extras or None,
                 published_applications=args.published_applications,
             )
         else:
             snapshots = preparation.prepare_applications(
                 args.source_checkout, args.source_commit, args.main_head, args.output,
                 components=components, branch=args.branch, uv=uv, deadline=deadline,
+                extras=extras or None,
                 published_applications=args.published_applications,
                 **({"source_descriptor": json.loads(args.source_descriptor)}
                    if args.source_descriptor is not None else {}),

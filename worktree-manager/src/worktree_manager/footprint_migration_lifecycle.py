@@ -14,16 +14,24 @@ again with the root their stopped process carried.
 
 from __future__ import annotations
 
+import json
 import re
 import zipfile
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from .footprint_migration_processes import ProcessInfo
 
 # The canonical resolver carries this line exactly when it admits the env token.
 ADMISSION_MARKER = b"# maintenance admission: token-env-v1"
 INDEX_LIFECYCLE_MARKER = b"# maintenance lifecycle admission: index-v1"
+INDEX_HOST_EXTRAS = ("server", "store")
+_INDEX_HOST_ROLES = frozenset({"host", "engine", "server", "indexer"})
+_INDEX_KEY_LINES = tuple(
+    re.compile(rf"^[ \t]*{key}[ \t]*:[ \t]*[\"']?([A-Za-z]+)[\"']?[ \t]*(?:#.*)?$", re.MULTILINE | re.IGNORECASE)
+    for key in ("role", "engine")
+)
 _RESOLVERS = ("_installation_context_maintenance.py", "installation-context.sh")
 _GATE_DIRECTORIES = ("bin/installation-context", "scripts/installation-context")
 _ARGUMENT = re.compile(r'(?:[^\s"]+|"[^"]*")+')
@@ -216,3 +224,137 @@ def configuration_prefix(processes: Sequence[ProcessInfo]) -> tuple[str, ...]:
                 split = [argument.partition("=")[2], *arguments[index + 1:]]
                 roots.add(_value(split, 0, exact))
     return ("--configuration-root", roots.pop()) if len(roots) == 1 else ()
+
+
+_INDEX_HOST_PACKAGES = ("fastapi", "uvicorn", "numpy", "pyarrow", "lancedb")
+
+
+def _slot_has_index_host_packages(slot: Path) -> bool:
+    """Whether ``slot`` owns a sibling server venv or full host site-packages."""
+    for relative in (
+        ("server", "Scripts", "python.exe"),
+        ("server", "bin", "python"),
+        ("server", "bin", "python3"),
+    ):
+        if (slot / Path(*relative)).is_file():
+            return True
+    site_dirs = [slot / "Lib" / "site-packages", slot / ".venv" / "Lib" / "site-packages"]
+    for base in (slot / "lib", slot / ".venv" / "lib"):
+        if base.is_dir():
+            site_dirs.extend(base.glob("python*/site-packages"))
+    return any(
+        all((site / pkg).exists() or (site / f"{pkg}.py").exists() for pkg in _INDEX_HOST_PACKAGES)
+        for site in site_dirs
+    )
+
+
+def _read_index_config_role(config: Path) -> str | None:
+    """Read top-level ``role`` before falling back to ``engine``."""
+    try:
+        text = config.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    try:
+        import yaml
+
+        data = yaml.safe_load(text)
+    except Exception:  # noqa: BLE001 - fall back to line scanner on malformed YAML
+        data = None
+    if isinstance(data, dict):
+        for key in ("role", "engine"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip().casefold()
+    for pattern in _INDEX_KEY_LINES:
+        match = pattern.search(text)
+        if match is not None:
+            return match.group(1).strip().casefold()
+    return None
+
+
+def index_host_installed(home: Path) -> bool:
+    """Whether legacy ``~/.agent-index`` is provisioned or configured as a host."""
+    root = home / ".agent-index"
+    current = root / "current-version"
+    if current.is_file():
+        try:
+            version = current.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            version = ""
+        if version and Path(version).name == version and version not in (".", ".."):
+            slot = root / "versions" / version
+            if slot.is_dir() and _slot_has_index_host_packages(slot):
+                return True
+    config = root / "config.yaml"
+    if config.is_file():
+        role = _read_index_config_role(config)
+        if role is not None and role in _INDEX_HOST_ROLES:
+            return True
+    return False
+
+
+def footprint_extras(
+    home: Path, apps: Iterable[str], *, running_apps: Iterable[str] = (),
+) -> dict[str, tuple[str, ...]]:
+    """Per-application extras required to preserve host runtimes across migration."""
+    selected = set(apps)
+    if "agent-index" in selected and (
+        "agent-index" in set(running_apps) or index_host_installed(home)
+    ):
+        return {"agent-index": INDEX_HOST_EXTRAS}
+    return {}
+
+
+def staged_extras_gaps(
+    footprint: Path, apps: Iterable[str], expected: Mapping[str, tuple[str, ...]],
+) -> dict[str, list[str]]:
+    """Staged applications whose ``application.json`` lacks required extras."""
+    result: dict[str, list[str]] = {}
+    for app in apps:
+        required = expected.get(app)
+        if not required:
+            continue
+        declaration = footprint / "apps" / app / "application.json"
+        if not declaration.is_file():
+            continue
+        try:
+            data = json.loads(declaration.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            result[app] = [f"{declaration}: {type(error).__name__}"]
+            continue
+        construction = data.get("construction") if isinstance(data, dict) else None
+        if not isinstance(construction, dict):
+            continue
+        raw_extras = construction.get("extras")
+        present = {str(item) for item in raw_extras} if isinstance(raw_extras, list) else set()
+        missing = sorted(set(required) - present)
+        if missing:
+            result[app] = missing
+    return result
+
+
+def staged_refusals(
+    footprint: Path, apps: Sequence[str], *,
+    expected_extras: Mapping[str, tuple[str, ...]] | None = None,
+) -> list[dict[str, Any]]:
+    """Refusal records for staged applications lacking migration prerequisites."""
+    refusals: list[dict[str, Any]] = []
+    gated = staged_gaps(footprint, apps)
+    if gated:
+        refusals.append({"step": "stage", "reason": "maintenance-admission-unsupported",
+                         "apps": gated})
+    undeferred = deferral_gaps(footprint, apps)
+    if undeferred:
+        refusals.append({
+            "step": "stage", "reason": "activation-deferral-unsupported", "apps": undeferred,
+            "detail": "activating these would start writers that undoing a failed switch "
+            "cannot stop; stage a footprint whose applications defer them",
+        })
+    missing_extras = staged_extras_gaps(footprint, apps, expected_extras or {})
+    if missing_extras:
+        refusals.append({
+            "step": "stage", "reason": "staged-extras-missing", "apps": missing_extras,
+            "detail": "staged applications lack required host runtime extras (e.g. "
+            "agent-index [server, store]); prepare a footprint with those extras",
+        })
+    return refusals

@@ -88,7 +88,10 @@ class Footprints(Protocol):
     def preflight(self, home: Path, prepared: bool) -> list[dict[str, Any]]:
         """Refusals for missing tools; must not change anything."""
 
-    def produce(self, home: Path, output: Path, deadline: float) -> Path:
+    def produce(
+        self, home: Path, output: Path, deadline: float, *,
+        running_apps: Sequence[str] = (),
+    ) -> Path:
         """Prepare a complete footprint under ``output`` and return its directory."""
 
     def plan(self, footprint: Path, apps_root: Path, selected: tuple[str, ...]) -> list[AppPlan]:
@@ -143,7 +146,10 @@ class RealFootprints:
                              "detail": str(error)})
         return refusals
 
-    def produce(self, home: Path, output: Path, deadline: float) -> Path:
+    def produce(
+        self, home: Path, output: Path, deadline: float, *,
+        running_apps: Sequence[str] = (),
+    ) -> Path:
         from . import promoted_footprint, source_config, update_auth
         from .runtime_application_update import _acquisition_root, _selection
         from .runtime_source import acquire
@@ -156,6 +162,8 @@ class RealFootprints:
         override = promoted_footprint.resolve_promoted_footprint_override(
             root=home / ".copilot-extensions", deadline=deadline,
         )
+        apps = footprint_applications(home)
+        extras = lifecycle.footprint_extras(home, apps, running_apps=running_apps) or None
         if override is not None and override[1]["kind"] == "local-promotion":
             folder, metadata = override
             tool = preparer()
@@ -163,7 +171,7 @@ class RealFootprints:
                 return prepare_local_footprint(
                     tool, leased_target, output,
                     commit=metadata["manifest"]["source_commit"], deadline=deadline,
-                    applications=footprint_applications(home),
+                    applications=apps, extras=extras,
                 )
         if override is not None:
             folder, metadata = override
@@ -183,7 +191,7 @@ class RealFootprints:
             )
             return prepare_footprint(
                 preparer(), resolved, output, deadline=deadline, environment=environment,
-                applications=footprint_applications(home),
+                applications=apps, extras=extras,
             )
 
     def plan(self, footprint: Path, apps_root: Path, selected: tuple[str, ...]) -> list[AppPlan]:
@@ -218,22 +226,6 @@ class RealFootprints:
         finally:
             os.environ.clear()
             os.environ.update(saved)
-
-
-def _staged_refusals(footprint: Path, apps: list[str]) -> list[dict[str, Any]]:
-    refusals: list[dict[str, Any]] = []
-    gated = lifecycle.staged_gaps(footprint, apps)
-    if gated:
-        refusals.append({"step": "stage", "reason": "maintenance-admission-unsupported",
-                         "apps": gated})
-    undeferred = lifecycle.deferral_gaps(footprint, apps)
-    if undeferred:
-        refusals.append({
-            "step": "stage", "reason": "activation-deferral-unsupported", "apps": undeferred,
-            "detail": "activating these would start writers that undoing a failed switch "
-            "cannot stop; stage a footprint whose applications defer them",
-        })
-    return refusals
 
 
 @contextlib.contextmanager
@@ -391,7 +383,13 @@ class ReceiverSteps:
                     planned, problems = [], [{"step": "stage", "reason": "stage-footprint-invalid",
                                               "detail": f"{type(error).__name__}: {error}"}]
                 refusals += problems
-                refusals += _staged_refusals(self.footprint, [app.name for app in planned])
+                planned_names = [app.name for app in planned]
+                refusals += lifecycle.staged_refusals(
+                    self.footprint, planned_names,
+                    expected_extras=lifecycle.footprint_extras(
+                        home, planned_names, running_apps=services.services(context.holders),
+                    ),
+                )
         else:
             applied = states.latest_applied(home)
             if applied is not None:
@@ -621,12 +619,21 @@ class ReceiverSteps:
         deadline = time.monotonic() + self.stage_deadline
         footprint = self.footprint
         produced = footprint is None
+        running = tuple(services.services(context.holders))
         if footprint is None:
             output = states.migration_dir(home, context.migration_id) / "footprint-source"
-            footprint = self.footprints.produce(home, output.absolute(), deadline)
+            footprint = self.footprints.produce(
+                home, output.absolute(), deadline, running_apps=running,
+            )
             self.footprint = footprint
         planned, refusals = self._selection(home, footprint)
-        refusals += _staged_refusals(footprint, [app.name for app in planned])
+        planned_names = [app.name for app in planned]
+        refusals += lifecycle.staged_refusals(
+            footprint, planned_names,
+            expected_extras=lifecycle.footprint_extras(
+                home, planned_names, running_apps=running,
+            ),
+        )
         if refusals:
             raise RuntimeError(f"stage refused: {json.dumps(refusals)}")
         self.apps = planned

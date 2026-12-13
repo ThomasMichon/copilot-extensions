@@ -74,7 +74,10 @@ class FakeFootprints:
         self.calls.append(("preflight", prepared))
         return []
 
-    def produce(self, home: Path, output: Path, deadline: float) -> Path:
+    def produce(
+        self, home: Path, output: Path, deadline: float, *,
+        running_apps: Sequence[str] = (),
+    ) -> Path:
         self.calls.append(("produce", output))
         output.mkdir(parents=True, exist_ok=True)
         return output
@@ -753,9 +756,12 @@ def test_stage_refuses_a_footprint_whose_gates_would_refuse_the_migrations_own_v
     stale: list[str] = []
 
     class Producing(FakeFootprints):
-        def produce(self, home: Path, output: Path, deadline: float) -> Path:
+        def produce(
+            self, home: Path, output: Path, deadline: float, *,
+            running_apps: Sequence[str] = (),
+        ) -> Path:
             stale.append(stale_gates(output / "apps" / "agent-dispatch"))
-            return super().produce(home, output, deadline)
+            return super().produce(home, output, deadline, running_apps=running_apps)
 
     world = World(home)
     world.start("agent-dispatch", "legacy")
@@ -1638,9 +1644,12 @@ def test_stage_refuses_a_footprint_whose_activation_would_start_supervisors(
     undeferred: list[str] = []
 
     class Producing(FakeFootprints):
-        def produce(self, home: Path, output: Path, deadline: float) -> Path:
+        def produce(
+            self, home: Path, output: Path, deadline: float, *,
+            running_apps: Sequence[str] = (),
+        ) -> Path:
             undeferred.append(staged_start(output / "apps" / "agent-dispatch", deferring=False))
-            return super().produce(home, output, deadline)
+            return super().produce(home, output, deadline, running_apps=running_apps)
 
     world = World(home)
     world.start("agent-dispatch", "legacy")
