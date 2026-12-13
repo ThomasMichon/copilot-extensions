@@ -12,6 +12,7 @@ _KERNEL: Any = None
 _NT_QUERY_PROCESS: Any = None
 _NT_QUERY_SYSTEM: Any = None
 _NT_SYSTEM_BUF_SIZE = 1 << 20
+_REAL_WINDLL: Any = getattr(ctypes, "WinDLL", None)
 
 
 class _UnicodeString(ctypes.Structure):
@@ -30,7 +31,8 @@ class _ProcessInformation(ctypes.Structure):
 
 def _kernel() -> Any:
     global _KERNEL
-    if _KERNEL is not None:
+    loader = getattr(_native, "WinDLL", None)
+    if _KERNEL is not None and loader is _REAL_WINDLL and _REAL_WINDLL is not None:
         return _KERNEL
     kernel = _native.WinDLL("kernel32", use_last_error=True)
     kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
@@ -41,28 +43,35 @@ def _kernel() -> Any:
     kernel.GetProcessTimes.restype = w.BOOL
     kernel.GetExitCodeProcess.argtypes = [w.HANDLE, ctypes.POINTER(w.DWORD)]
     kernel.GetExitCodeProcess.restype = w.BOOL
-    _KERNEL = kernel
+    if loader is _REAL_WINDLL and _REAL_WINDLL is not None:
+        _KERNEL = kernel
     return kernel
 
 
 def _nt_query_process() -> Any:
     global _NT_QUERY_PROCESS
-    if _NT_QUERY_PROCESS is None:
-        query = _native.WinDLL("ntdll", use_last_error=True).NtQueryInformationProcess
-        query.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.ULONG, ctypes.POINTER(w.ULONG)]
-        query.restype = ctypes.c_long
+    loader = getattr(_native, "WinDLL", None)
+    if _NT_QUERY_PROCESS is not None and loader is _REAL_WINDLL and _REAL_WINDLL is not None:
+        return _NT_QUERY_PROCESS
+    query = _native.WinDLL("ntdll", use_last_error=True).NtQueryInformationProcess
+    query.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.ULONG, ctypes.POINTER(w.ULONG)]
+    query.restype = ctypes.c_long
+    if loader is _REAL_WINDLL and _REAL_WINDLL is not None:
         _NT_QUERY_PROCESS = query
-    return _NT_QUERY_PROCESS
+    return query
 
 
 def _nt_query_system() -> Any:
     global _NT_QUERY_SYSTEM
-    if _NT_QUERY_SYSTEM is None:
-        query = _native.WinDLL("ntdll", use_last_error=True).NtQuerySystemInformation
-        query.argtypes = [ctypes.c_int, ctypes.c_void_p, w.ULONG, ctypes.POINTER(w.ULONG)]
-        query.restype = ctypes.c_long
+    loader = getattr(_native, "WinDLL", None)
+    if _NT_QUERY_SYSTEM is not None and loader is _REAL_WINDLL and _REAL_WINDLL is not None:
+        return _NT_QUERY_SYSTEM
+    query = _native.WinDLL("ntdll", use_last_error=True).NtQuerySystemInformation
+    query.argtypes = [ctypes.c_int, ctypes.c_void_p, w.ULONG, ctypes.POINTER(w.ULONG)]
+    query.restype = ctypes.c_long
+    if loader is _REAL_WINDLL and _REAL_WINDLL is not None:
         _NT_QUERY_SYSTEM = query
-    return _NT_QUERY_SYSTEM
+    return query
 
 
 def process_start_time(pid: int) -> str | None:

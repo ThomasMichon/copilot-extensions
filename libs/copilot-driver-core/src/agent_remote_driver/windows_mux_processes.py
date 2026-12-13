@@ -35,11 +35,13 @@ class _ProcessEntry(ctypes.Structure):
 
 
 _KERNEL32: Any = None
+_REAL_WINDLL: Any = getattr(ctypes, "WinDLL", None)
 
 
 def _kernel32() -> Any:
     global _KERNEL32
-    if _KERNEL32 is not None:
+    loader = getattr(_native, "WinDLL", None)
+    if _KERNEL32 is not None and loader is _REAL_WINDLL and _REAL_WINDLL is not None:
         return _KERNEL32
     kernel = _native.WinDLL("kernel32", use_last_error=True)
     kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
@@ -50,7 +52,8 @@ def _kernel32() -> Any:
         function.restype = wintypes.BOOL
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
-    _KERNEL32 = kernel
+    if loader is _REAL_WINDLL and _REAL_WINDLL is not None:
+        _KERNEL32 = kernel
     return kernel
 
 

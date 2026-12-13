@@ -118,11 +118,12 @@ _WIN_NT_BUF_SIZE = 1 << 20
 
 def _win_kernel32() -> Any:
     global _WIN_KERNEL32
-    if _WIN_KERNEL32 is not None:
-        return _WIN_KERNEL32
     import ctypes
     from ctypes import wintypes
 
+    real_windll = getattr(ctypes, "WinDLL", None)
+    if _WIN_KERNEL32 is not None and _WIN_KERNEL32[0] is real_windll and real_windll is not None:
+        return _WIN_KERNEL32[1]
     k32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
     k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     k32.OpenProcess.restype = wintypes.HANDLE
@@ -136,7 +137,8 @@ def _win_kernel32() -> Any:
         ctypes.POINTER(wintypes.FILETIME),
     ]
     k32.GetProcessTimes.restype = wintypes.BOOL
-    _WIN_KERNEL32 = k32
+    if real_windll is not None:
+        _WIN_KERNEL32 = (real_windll, k32)
     return k32
 
 
@@ -179,7 +181,7 @@ def windows_process_table() -> dict[int, dict[str, Any]] | None:
     from ctypes import wintypes
 
     try:
-        if _WIN_NT_QUERY is None or _WIN_NT_STRUCTS is None:
+        if _WIN_NT_STRUCTS is None:
             class _UnicodeString(ctypes.Structure):
                 _fields_ = [
                     ("length", wintypes.USHORT),
@@ -204,13 +206,18 @@ def windows_process_table() -> dict[int, dict[str, Any]] | None:
                     ("ppid", ctypes.c_void_p),
                 ]
 
+            _WIN_NT_STRUCTS = (_SystemProcessInfo, ctypes.sizeof(_SystemProcessInfo))
+
+        real_windll = getattr(ctypes, "WinDLL", None)
+        if _WIN_NT_QUERY is not None and _WIN_NT_QUERY[0] is real_windll and real_windll is not None:
+            query_fn: Any = _WIN_NT_QUERY[1]
+        else:
             query = getattr(ctypes, "WinDLL")("ntdll", use_last_error=True).NtQuerySystemInformation
             query.argtypes = [ctypes.c_int, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
             query.restype = ctypes.c_long
-            _WIN_NT_QUERY = query
-            _WIN_NT_STRUCTS = (_SystemProcessInfo, ctypes.sizeof(_SystemProcessInfo))
-
-        query_fn: Any = _WIN_NT_QUERY
+            if real_windll is not None:
+                _WIN_NT_QUERY = (real_windll, query)
+            query_fn = query
         info_cls, struct_size = _WIN_NT_STRUCTS
         size = _WIN_NT_BUF_SIZE
         while True:
