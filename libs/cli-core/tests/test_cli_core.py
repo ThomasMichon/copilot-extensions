@@ -703,3 +703,96 @@ def test_same_process_replay_preserves_nonzero_exit_and_bounds_procfs_less_probe
     assert 1 <= len(ps_calls) <= 4, f"Unexpected ps churn: {len(ps_calls)} calls ({ps_calls})"
 
 
+def test_sqlite_init_failure_reaped_pgid_guard_and_private_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import os
+
+    from agent_cli_core import jobs as jobs_mod
+
+    # 1. Invalid/corrupt SQLite file during `JobLedger` initialization emits structured JSON
+    #    instead of raising an uncaught `sqlite3.DatabaseError`!
+    corrupt_db = tmp_path / "corrupt-dir" / "jobs.sqlite3"
+    corrupt_db.parent.mkdir(parents=True)
+    corrupt_db.write_bytes(b"not a valid sqlite3 database header" * 4)
+
+    rc_run = run_job_cli(
+        ["run", "--json", "--", sys.executable, "-c", "pass"], db_path=corrupt_db
+    )
+    assert rc_run == 1
+    run_err = json.loads(capsys.readouterr().out)
+    assert run_err["ok"] is False and run_err["error"]
+
+    rc_status = run_job_cli(["status", "--json"], db_path=corrupt_db)
+    assert rc_status == 1
+    status_err = json.loads(capsys.readouterr().out)
+    assert status_err["ok"] is False and status_err["error"]
+
+    # 2. On POSIX cancellation cleanup, an already-reaped `Popen` (`returncode is not None`)
+    #    never signals `os.killpg` (preventing termination of a reused PGID)!
+    killpg_targets: list[tuple[int, int]] = []
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(
+        os, "killpg", lambda pgid, sig: killpg_targets.append((pgid, sig)), raising=False
+    )
+
+    class _ReapedProc:
+        pid = 987654
+        returncode: int | None = 0
+        killed = False
+
+        def kill(self) -> None:
+            self.killed = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    reaped = _ReapedProc()
+    jobs_mod._terminate_process_scope(
+        reaped,  # type: ignore[arg-type]
+        jobs_mod._WindowsJobScope(0),
+    )
+    assert killpg_targets == [] and reaped.killed is False
+
+    class _LiveProc(_ReapedProc):
+        returncode = None
+
+    live = _LiveProc()
+    jobs_mod._terminate_process_scope(
+        live,  # type: ignore[arg-type]
+        jobs_mod._WindowsJobScope(0),
+    )
+    assert len(killpg_targets) == 1 and killpg_targets[0][0] == 987654
+    monkeypatch.undo()
+
+    # 3. Private storage permissions (`0700` on newly created state/log dirs, `0600` on DB/logs,
+    #    without modifying an existing caller-supplied parent directory)!
+    caller_parent = tmp_path / "existing-caller-dir"
+    caller_parent.mkdir(mode=0o755)
+    chmod_calls: list[tuple[Path, int]] = []
+    orig_chmod = os.chmod
+
+    def spy_chmod(target: str | os.PathLike[str], mode: int, *a: object, **kw: object) -> None:
+        chmod_calls.append((Path(target).resolve(), mode))
+        if os.name != "nt":
+            orig_chmod(target, mode)
+
+    monkeypatch.setattr(os, "chmod", spy_chmod)
+    priv_db = caller_parent / "nested-state" / "jobs.sqlite3"
+    priv_ledger = JobLedger(db_path=priv_db)
+    priv_job, _ = priv_ledger.run_command([sys.executable, "-c", "print('secret-token-out')"])
+    assert priv_job.status == "succeeded"
+    if os.name != "nt":
+        assert (caller_parent.stat().st_mode & 0o777) != 0o700 or all(
+            p != caller_parent.resolve() for p, _ in chmod_calls
+        )
+        assert (priv_db.parent.stat().st_mode & 0o777) == 0o700
+        assert (priv_ledger.logs_dir.stat().st_mode & 0o777) == 0o700
+        assert (priv_db.stat().st_mode & 0o777) == 0o600
+        assert (Path(priv_job.stdout_path).stat().st_mode & 0o777) == 0o600
+        assert (Path(priv_job.stderr_path).stat().st_mode & 0o777) == 0o600
+    else:
+        assert all(p != caller_parent.resolve() for p, _ in chmod_calls)
+
+
+

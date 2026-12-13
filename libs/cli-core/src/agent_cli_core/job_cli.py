@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -131,8 +132,8 @@ def run_job_cli(
             )
             print(json.dumps(plan.to_dict(), indent=2 if not args.json else None))
             return 0
-        ledger = JobLedger(db_path=db_path)
         try:
+            ledger = JobLedger(db_path=db_path)
             job_rec, artifacts = ledger.run_command(
                 cmd,
                 name=args.name,
@@ -140,7 +141,7 @@ def run_job_cli(
                 idempotency_key=idem_key,
                 timeout=args.timeout,
             )
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             if args.json:
                 print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
             else:
@@ -160,88 +161,105 @@ def run_job_cli(
             )
         return 0 if job_rec.status == "succeeded" else (job_rec.returncode or 1)
 
-    ledger = JobLedger(db_path=db_path)
+    wants_json = bool(args.json) or getattr(args, "format", None) in ("json", "jsonl")
+    try:
+        ledger = JobLedger(db_path=db_path)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        if wants_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"{prog} {args.verb} failed: {exc}", file=sys.stderr)
+        return 1
 
-    if args.verb == "status":
-        fmt = _parse_fmt(args.format, bool(args.json))
-        if args.job_id:
-            found = ledger.get_job(args.job_id)
-            if found is None:
-                if args.json or fmt in ("json", "jsonl"):
-                    print(json.dumps({"ok": False, "error": f"unknown job_id: {args.job_id}"}))
-                else:
-                    print(f"Unknown job_id: {args.job_id}", file=sys.stderr)
-                return 1
-            if fmt == "json" and args.json and args.format is None:
-                print(json.dumps(found.to_dict(), ensure_ascii=False))
+    try:
+        if args.verb == "status":
+            fmt = _parse_fmt(args.format, bool(args.json))
+            if args.job_id:
+                found = ledger.get_job(args.job_id)
+                if found is None:
+                    if args.json or fmt in ("json", "jsonl"):
+                        print(json.dumps({"ok": False, "error": f"unknown job_id: {args.job_id}"}))
+                    else:
+                        print(f"Unknown job_id: {args.job_id}", file=sys.stderr)
+                    return 1
+                if fmt == "json" and args.json and args.format is None:
+                    print(json.dumps(found.to_dict(), ensure_ascii=False))
+                    return 0
+                emit_records(
+                    [found.to_dict()],
+                    fmt=fmt,
+                    columns=("job_id", "name", "status", "returncode", "started_at"),
+                )
                 return 0
+            jobs = [j.to_dict() for j in ledger.list_jobs(limit=args.limit)]
             emit_records(
-                [found.to_dict()],
-                fmt=fmt,
-                columns=("job_id", "name", "status", "returncode", "started_at"),
+                jobs, fmt=fmt, columns=("job_id", "name", "status", "returncode", "started_at")
             )
             return 0
-        jobs = [j.to_dict() for j in ledger.list_jobs(limit=args.limit)]
-        emit_records(
-            jobs, fmt=fmt, columns=("job_id", "name", "status", "returncode", "started_at")
-        )
-        return 0
 
-    if args.verb == "artifacts":
-        fmt = _parse_fmt(args.format, bool(args.json))
-        items = [a.to_dict() for a in ledger.list_artifacts(job_id=args.job_id, kind=args.kind)]
-        emit_records(
-            items,
-            fmt=fmt,
-            columns=("artifact_id", "job_id", "kind", "ref", "parent_claim_ref"),
-        )
-        return 0
+        if args.verb == "artifacts":
+            fmt = _parse_fmt(args.format, bool(args.json))
+            items = [
+                a.to_dict() for a in ledger.list_artifacts(job_id=args.job_id, kind=args.kind)
+            ]
+            emit_records(
+                items,
+                fmt=fmt,
+                columns=("artifact_id", "job_id", "kind", "ref", "parent_claim_ref"),
+            )
+            return 0
 
-    if args.verb == "collect":
-        try:
-            bundle = ledger.collect(args.job_id, max_bytes=args.max_bytes)
-        except KeyError as exc:
+        if args.verb == "collect":
+            try:
+                bundle = ledger.collect(args.job_id, max_bytes=args.max_bytes)
+            except KeyError as exc:
+                if args.json:
+                    print(json.dumps({"ok": False, "error": str(exc)}))
+                else:
+                    print(str(exc), file=sys.stderr)
+                return 1
             if args.json:
-                print(json.dumps({"ok": False, "error": str(exc)}))
+                print(json.dumps(bundle, ensure_ascii=False))
             else:
-                print(str(exc), file=sys.stderr)
-            return 1
-        if args.json:
-            print(json.dumps(bundle, ensure_ascii=False))
-        else:
-            job_d = bundle["job"]
-            assert isinstance(job_d, dict)
-            print(f"Job: {job_d['job_id']} ({job_d['status']}, rc={job_d['returncode']})")
-            if bundle["stdout"]:
-                print(f"--- stdout ---\n{bundle['stdout']}", end="")
-            if bundle["stderr"]:
-                print(f"--- stderr ---\n{bundle['stderr']}", end="")
-        return 0 if bundle["ok"] else 1
+                job_d = bundle["job"]
+                assert isinstance(job_d, dict)
+                print(f"Job: {job_d['job_id']} ({job_d['status']}, rc={job_d['returncode']})")
+                if bundle["stdout"]:
+                    print(f"--- stdout ---\n{bundle['stdout']}", end="")
+                if bundle["stderr"]:
+                    print(f"--- stderr ---\n{bundle['stderr']}", end="")
+            return 0 if bundle["ok"] else 1
 
-    if args.verb == "record-artifact":
-        try:
-            meta_obj = json.loads(args.meta)
-        except ValueError as exc:
-            print(f"Invalid --meta JSON: {exc}", file=sys.stderr)
-            return 2
-        target_job = (args.job_id or os.environ.get(CE_JOB_ID, "")).strip()
-        if not target_job:
-            ok = record_emergent_artifact(
-                args.kind,
-                args.ref,
-                metadata=meta_obj if isinstance(meta_obj, dict) else {},
-                db_path=db_path,
-            )
+        if args.verb == "record-artifact":
+            try:
+                meta_obj = json.loads(args.meta)
+            except ValueError as exc:
+                print(f"Invalid --meta JSON: {exc}", file=sys.stderr)
+                return 2
+            target_job = (args.job_id or os.environ.get(CE_JOB_ID, "")).strip()
+            if not target_job:
+                ok = record_emergent_artifact(
+                    args.kind,
+                    args.ref,
+                    metadata=meta_obj if isinstance(meta_obj, dict) else {},
+                    db_path=db_path,
+                )
+            else:
+                ok = ledger.record_artifact(
+                    target_job,
+                    args.kind,
+                    args.ref,
+                    parent_claim_ref=os.environ.get(CE_PARENT_CLAIM_REF, ""),
+                    metadata=meta_obj if isinstance(meta_obj, dict) else {},
+                )
+            if args.json:
+                print(json.dumps({"ok": ok, "kind": args.kind, "ref": args.ref}))
+            return 0 if ok else 1
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        if wants_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         else:
-            ok = ledger.record_artifact(
-                target_job,
-                args.kind,
-                args.ref,
-                parent_claim_ref=os.environ.get(CE_PARENT_CLAIM_REF, ""),
-                metadata=meta_obj if isinstance(meta_obj, dict) else {},
-            )
-        if args.json:
-            print(json.dumps({"ok": ok, "kind": args.kind, "ref": args.ref}))
-        return 0 if ok else 1
+            print(f"{prog} {args.verb} failed: {exc}", file=sys.stderr)
+        return 1
 
     return 2

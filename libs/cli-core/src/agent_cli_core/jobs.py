@@ -16,6 +16,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import BinaryIO
 
 CE_PARENT_CLAIM_REF = "CE_PARENT_CLAIM_REF"
 CE_JOB_ID = "CE_JOB_ID"
@@ -232,6 +233,38 @@ def _probe_wait_pid(pid: int, ps_alive_until: dict[int, float]) -> bool:
     return False
 
 
+def _ensure_private_dir(path: Path, *, created_only: bool = False) -> None:
+    """Create ``path`` safely; restrict newly created/owned dirs to ``0700`` on POSIX."""
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists():
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    path.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "win32" and os.name != "nt":
+        targets = missing if created_only else [path, *missing]
+        for target in targets:
+            with contextlib.suppress(OSError):
+                os.chmod(target, 0o700)
+
+
+def _open_private_wb(path: Path) -> BinaryIO:
+    """Open ``path`` for binary write with ``0600`` mode on POSIX."""
+    if sys.platform != "win32" and os.name != "nt":
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+            return os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+    return open(path, "wb")
+
+
 def _terminate_process_scope(
     proc: subprocess.Popen[bytes] | None, win_job: _WindowsJobScope
 ) -> None:
@@ -243,9 +276,10 @@ def _terminate_process_scope(
                     proc.kill()
                 proc.wait(timeout=5)
         return
-    if proc is not None:
+    if proc is not None and proc.returncode is None:
+        kill_sig = int(getattr(signal, "SIGKILL", signal.SIGTERM))
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(proc.pid, kill_sig)
         except (ProcessLookupError, PermissionError, OSError):
             with contextlib.suppress(OSError):
                 proc.kill()
@@ -344,13 +378,26 @@ class JobLedger:
 
     @contextlib.contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(self.db_path.parent, created_only=True)
+        if sys.platform != "win32" and os.name != "nt" and not self.db_path.is_dir():
+            fd = os.open(self.db_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=5000")
+            if sys.platform != "win32" and os.name != "nt":
+                for suffix in ("-wal", "-shm"):
+                    sidecar = Path(f"{self.db_path}{suffix}")
+                    if sidecar.is_file():
+                        with contextlib.suppress(OSError):
+                            os.chmod(sidecar, 0o600)
             with conn:
                 yield conn
         finally:
@@ -538,14 +585,13 @@ class JobLedger:
         path = self._outcome_receipt_path(job_id)
         tmp = path.with_suffix(".json.tmp")
         with contextlib.suppress(OSError):
-            self.logs_dir.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(
-                json.dumps(
-                    {"status": status, "returncode": rc, "ended_at": ended_at},
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
-            )
+            _ensure_private_dir(self.logs_dir, created_only=False)
+            payload = json.dumps(
+                {"status": status, "returncode": rc, "ended_at": ended_at},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            with _open_private_wb(tmp) as fh:
+                fh.write(payload)
             os.replace(tmp, path)
 
     def _recover_from_receipt(self, current: JobRecord) -> JobRecord | None:
@@ -722,7 +768,7 @@ class JobLedger:
         job_id = f"job-{ts}-{secrets.token_hex(4)}"
         job_name = (name or Path(command[0]).stem or "job").strip()
         work_dir = str((cwd or Path.cwd()).resolve())
-        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(self.logs_dir, created_only=False)
         stdout_file = self.logs_dir / f"{job_id}.stdout.log"
         stderr_file = self.logs_dir / f"{job_id}.stderr.log"
         started = _utc_now_iso()
@@ -787,8 +833,8 @@ class JobLedger:
         try:
             win_job = _WindowsJobScope.open()
             with (
-                open(stdout_file, "wb") as out_fh,
-                open(stderr_file, "wb") as err_fh,
+                _open_private_wb(stdout_file) as out_fh,
+                _open_private_wb(stderr_file) as err_fh,
             ):
                 if sys.platform == "win32":
                     proc = subprocess.Popen(
