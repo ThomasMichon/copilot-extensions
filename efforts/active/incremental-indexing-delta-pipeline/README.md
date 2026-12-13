@@ -357,8 +357,11 @@ separately budgeted reconciliation; this proposal authorizes no live operation.
   correctness-owner and consumer/rollout gate; this bounded retrieval check
   neither substitutes for them nor waits for whole-engine completion.
 
-- [ ] Pass the [count-based matrix](validation.md) at 100, 10,000 and 100,000
-  unchanged synthetic items without ordinary work growing with corpus size.
+- [x] Pass the [count-based matrix](validation.md) at 100, 10,000 and 100,000
+  unchanged synthetic items without ordinary work growing with corpus size
+  ([2026-12-12 LanceDB 0.42.1 native matrix verification](journal/2026/12.12%20native-matrix-lancedb-042.md):
+  all eight opt-in native 100 / 10,000 / 100,000 matrix files passed with
+  `measure_round()` hooking both `to_arrow()` and `to_batches()`).
 - [ ] Preserve metadata freshness, tombstones/renames, model backfill, complete
   checkpoint advancement, interrupted-run recovery and source/account isolation.
 - [x] Demonstrate duplicate and active-round event bursts are losslessly
@@ -392,6 +395,13 @@ Implementation should use dependency-ordered, reviewable PRs, with explicit
 source-owner coordination rather than one large rewrite.
 
 ## Journal
+
+### 2026-12-12 - Native 100 / 10,000 / 100,000 scale matrix on LanceDB 0.42.1
+
+[Native scale-matrix verification](journal/2026/12.12%20native-matrix-lancedb-042.md)
+fixes `measure_round()` to count direct `to_arrow()` / `to_list()` queries on
+LanceDB 0.42.1+ without double-counting legacy delegation and records passing
+runs across all eight opt-in 100 / 10,000 / 100,000 native matrix suites.
 
 ### 2026-12-12 - Hosted query v2 and published receiver qualification
 
