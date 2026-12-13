@@ -549,6 +549,13 @@ def test_master_cli_emit_reviewer_end_to_end_and_fail_closed(
         out_mismatch = capsys.readouterr()
         assert out_mismatch.out == ""
         assert out_mismatch.err == "pr_reviewer_emitter_unavailable\n"
+
+        # Non-string identity fields (e.g. numeric endpoint) fail closed cleanly without traceback.
+        live_page["identity"] = {**_identity(), "endpoint": 123}
+        assert master_cli.run_master_command(args) == 2
+        out_bad_type = capsys.readouterr()
+        assert out_bad_type.out == ""
+        assert out_bad_type.err == "pr_reviewer_emitter_unavailable\n"
     finally:
         server.shutdown()
         server.server_close()

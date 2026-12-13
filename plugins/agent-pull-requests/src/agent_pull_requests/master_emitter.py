@@ -129,9 +129,14 @@ class ReviewerEmitterConfig:
 def _validate_identity(
     raw: object, config: ReviewerEmitterConfig,
 ) -> dict[str, str]:
+    if not isinstance(raw, dict) or any(
+        not isinstance(raw.get(field), str)
+        for field in ("namespace", "provider", "endpoint", "account", "repo")
+    ):
+        raise MasterUnavailableError("feed_unavailable_or_scope_changed")
     try:
         parsed = RepositoryIdentity.parse(raw)
-    except ValueError:
+    except (ValueError, TypeError, AttributeError):
         raise MasterUnavailableError("feed_unavailable_or_scope_changed") from None
     if parsed.provider not in {"github", "gitea"}:
         raise MasterUnavailableError("feed_unavailable_or_scope_changed")
