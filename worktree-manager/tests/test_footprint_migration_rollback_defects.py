@@ -1378,6 +1378,148 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
         assert auth_lock.stat().st_size >= 1
 
 
+def test_e28_agent_index_quiesce_switch_rollback_resume_and_preflight_gate(
+    home: Path,
+) -> None:
+    """E28: running repo-opted-in agent-index stops/restarts cleanly across apply, rollback and resume."""
+    import json
 
+    from worktree_manager import footprint_migration_lifecycle as lifecycle
+
+    dispatch_profile(home)
+    write(home / ".agent-index" / "current-version", "0.12.16-dev1\n")
+    install_launcher(home, "agent-index", "legacy agent-index\n")
+    apps_plan = {
+        **DISPATCH,
+        "agent-index": ("0.12.17-dev1", ("agent-index",)),
+    }
+
+    # 1. Preflight flags an outdated legacy agent-index runtime-gate ONLY when agent-index is active,
+    #    even when the legacy venv exposes versions/<current>/bin/agent-index (POSIX console script).
+    gate_name = "runtime-gate.ps1" if os.name == "nt" else "runtime-gate.sh"
+    console_script = write(
+        home / ".agent-index" / "versions" / "0.12.16-dev1" / "bin" / _door_name("agent-index"),
+        "#!/bin/sh\n# legacy venv console script\n",
+    )
+    # Without a runtime-gate at all, an ungated side-local console script is flagged when active.
+    assert lifecycle.installed_gaps(home, ("agent-index",), active_apps=("agent-index",)) == {
+        "agent-index": [str(console_script)],
+    }
+    payload = home / ".copilot" / "installed-plugins" / "copilot-extensions" / "agent-index"
+    write(payload / "plugin.json", '{"name":"agent-index"}\n')
+    write(
+        payload / "scripts" / "installation-context" / "_installation_context_maintenance.py",
+        lifecycle.ADMISSION_MARKER.decode("utf-8") + "\n",
+    )
+    unmarked_gate = write(payload / "scripts" / gate_name, "# legacy gate without index lifecycle admission\n")
+    # Legacy side_launcher must prefer payload runtime-gate over versions/<current>/bin/agent-index.
+    assert services.side_launcher(home, "agent-index", "legacy") == (unmarked_gate, True)
+    assert lifecycle.installed_gaps(home, ("agent-index",)) == {}
+    assert lifecycle.installed_gaps(home, ("agent-index",), active_apps=("agent-index",)) == {
+        "agent-index": [str(unmarked_gate)],
+    }
+
+    # Once updated with the lifecycle admission marker, installed_gaps passes even when active.
+    write(
+        unmarked_gate,
+        lifecycle.INDEX_LIFECYCLE_MARKER.decode("utf-8") + "\n",
+    )
+    assert services.side_launcher(home, "agent-index", "legacy") == (unmarked_gate, True)
+    assert lifecycle.installed_gaps(home, ("agent-index",), active_apps=("agent-index",)) == {}
+
+    # 2. Full legacy->new apply, new->legacy rollback, and failed-switch resume with a running
+    #    passive agent-index daemon attributed via active.json.
+    class IndexWorld(World):
+        def start(self, app: str, side: str) -> None:
+            if app != "agent-index":
+                super().start(app, side)
+                return
+            self._next += 1
+            pid = self._next
+            root = self.root(app, side)
+            write(root / "active.json", json.dumps({"active": {"pid": pid, "port": 41234}}) + "\n")
+            cmdline = (
+                f'"{self.python}" -I -B -X utf8 -m agent_index start '
+                "--host 127.0.0.1 --port 41234 --passive"
+            )
+            self.running[app] = ProcessInfo(pid, None, self.python, cmdline)
+
+        def runner(
+            self, argv: Any, env: Any, timeout: float, log: Path,
+        ) -> int:
+            # Side-local runtime-gate invocation on legacy, or global launcher on new.
+            if any(Path(str(arg)).name == gate_name for arg in argv):
+                gate_idx = next(i for i, arg in enumerate(argv) if Path(str(arg)).name == gate_name)
+                verb = tuple(argv[gate_idx + 1:])
+                app = "agent-index"
+                side = "legacy"
+                self.verbs.append((app, verb, side))
+                self.environments.append(dict(env))
+                key = (app, " ".join(verb))
+                if key in self.failures:
+                    return self.failures[key]
+                if verb == services.service(app).stop:
+                    self.running.pop(app, None)
+                elif verb == services.service(app).start:
+                    self.start(app, side)
+                return self.codes.get(key, 0)
+            return super().runner(argv, env, timeout, log)
+
+    world = IndexWorld(home)
+    world.start("agent-index", "legacy")
+    footprints = FakeFootprints(home, apps_plan)
+
+    applied = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+    assert applied["outcome"] == "applied", applied
+    assert world.verbs == [
+        ("agent-index", ("stop",), "legacy"),
+        ("agent-index", ("restart",), "new"),
+    ]
+    assert all(lifecycle.admission_env() in env for env in world.environments)
+    assert "agent-index" in world.running
+
+    # Rollback (new -> legacy) stops new and restarts legacy with maintenance token.
+    world.verbs.clear()
+    world.environments.clear()
+    rolled = run(migration.rollback, home, world.steps(footprints), enumerator=world.enumerate)
+    assert rolled["outcome"] == "rolled-back", rolled
+    assert world.verbs == [
+        ("agent-index", ("stop",), "new"),
+        ("agent-index", ("restart",), "legacy"),
+    ]
+    assert all(lifecycle.admission_env() in env for env in world.environments)
+
+    # Failed switch triggers resume, restarting legacy agent-index with maintenance admission.
+    world.verbs.clear()
+    world.environments.clear()
+
+    def fail_only_new(argv: Any, env: Any, timeout: float, log: Path) -> int:
+        if not any(Path(str(arg)).name == gate_name for arg in argv) and argv[-1] == "restart":
+            world.verbs.append(("agent-index", ("restart",), "new"))
+            world.environments.append(dict(env))
+            return 1
+        return world.runner(argv, env, timeout, log)
+
+    steps_fail = world.steps(footprints)
+    steps_fail.runner = fail_only_new
+    failed = run(migration.apply, home, steps_fail, enumerator=world.enumerate)
+    assert failed["outcome"] == "failed", failed
+    assert ("agent-index", ("stop",), "legacy") in world.verbs
+    assert ("agent-index", ("restart",), "new") in world.verbs
+    assert ("agent-index", ("restart",), "legacy") in world.verbs
+    assert all(lifecycle.admission_env() in env for env in world.environments)
+
+    # 3. Negative case: when agent-index is NOT running, migrate never stops or starts it.
+    world_idle = IndexWorld(home)
+    applied_idle = run(migration.apply, home, world_idle.steps(footprints), enumerator=world_idle.enumerate)
+    assert applied_idle["outcome"] == "applied", applied_idle
+    assert not any(app == "agent-index" for app, _verb, _side in world_idle.verbs)
+    assert "agent-index" not in world_idle.running
+
+    # 4. Both platform gates carry the lifecycle admission marker.
+    repo_root = Path(__file__).resolve().parents[2]
+    for name in ("runtime-gate.ps1", "runtime-gate.sh"):
+        gate_file = repo_root / "plugins" / "agent-index" / "scripts" / name
+        assert lifecycle.INDEX_LIFECYCLE_MARKER in gate_file.read_bytes()
 
 

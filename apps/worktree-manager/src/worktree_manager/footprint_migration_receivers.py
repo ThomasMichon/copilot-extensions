@@ -403,11 +403,18 @@ class ReceiverSteps:
                 except (OSError, ValueError) as error:
                     refusals.append({"step": "switch", "reason": "launcher-snapshot-invalid",
                                      "detail": f"{type(error).__name__}: {error}"})
-        for app in services.services(context.holders):
+        running_apps = list(services.services(context.holders))
+        for app in running_apps:
             if services.launcher(home, app) is None:
                 refusals.append({"step": "quiesce", "reason": "service-launcher-missing",
                                  "app": app})
-        gated = lifecycle.installed_gaps(home, [service.app for service in services.SERVICES])
+        owed_apps = states.owed_starts(
+            home, forward=context.direction == FORWARD, current=context.migration_id,
+        )
+        gated = lifecycle.installed_gaps(
+            home, [service.app for service in services.SERVICES],
+            active_apps=[*running_apps, *owed_apps],
+        )
         if gated:
             refusals.append({
                 "step": "quiesce", "reason": "maintenance-admission-unsupported", "apps": gated,
