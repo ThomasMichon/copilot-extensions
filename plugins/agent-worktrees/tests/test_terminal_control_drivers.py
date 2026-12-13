@@ -361,6 +361,23 @@ def test_null_driver_and_auto_resolution_without_wezterm(
     assert terminal_control.resolve_terminal_backend(env={"AGENT_WORKTREES_TERMINAL_DRIVER": "tabby"}).name == "tabby"
 
 
+def test_invalid_terminal_driver_env_does_not_abort_runtime_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENT_WORKTREES_TERMINAL_DRIVER", "bogus-driver-typo")
+    rt_bad = terminal_control.TerminalControlRuntime()
+    rt_bad.activate()
+    cap_bad = rt_bad.handle({"contract_version": 1, "op": "capabilities"})
+    assert cap_bad["ok"] is True
+    assert cap_bad["backend"] == "none"
+    assert cap_bad["available"] is False
+    assert "bogus-driver-typo" in str(cap_bad.get("config_error") or "")
+    open_bad = rt_bad.handle({"contract_version": 1, "op": "open", "argv": ["echo"]})
+    assert open_bad["ok"] is False
+    assert open_bad["error"]["code"] == "invalid-request"
+    assert "bogus-driver-typo" in open_bad["error"]["message"]
+
+
 def test_persistent_gui_launch_uses_breakaway_and_refuses_restricted_windows_job(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

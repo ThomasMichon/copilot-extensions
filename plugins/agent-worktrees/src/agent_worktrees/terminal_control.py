@@ -168,7 +168,15 @@ class TerminalControlRuntime:
         state_path: Path | None = None,
     ) -> None:
         self._lock = threading.Lock()
-        self._backend: TerminalBackend = backend if backend is not None else resolve_terminal_backend()
+        self._config_error: str | None = None
+        if backend is not None:
+            self._backend: TerminalBackend = backend
+        else:
+            try:
+                self._backend = resolve_terminal_backend()
+            except TerminalControlError as exc:
+                self._backend = NullTerminalBackend()
+                self._config_error = str(exc)
         self._admitted = admitted
         self._closed: str | None = "unready"
         self._state_store = TerminalControlStateStore(
@@ -182,6 +190,7 @@ class TerminalControlRuntime:
     def set_backend(self, backend: TerminalBackend) -> None:
         with self._lock:
             self._backend = backend
+            self._config_error = None
 
     def activate(self) -> None:
         with self._lock:
@@ -808,17 +817,18 @@ class TerminalControlRuntime:
             if op == "capabilities":
                 if set(payload) - _CAPABILITIES_FIELDS:
                     raise TerminalControlError("unexpected fields for capabilities")
-                return {
-                    "ok": True,
-                    "contract_version": CONTRACT_VERSION,
-                    "capability": CAPABILITY,
-                    "backend": backend.name,
-                    "available": backend.is_available(),
-                    "executable": backend.executable_path(),
-                    "ops": sorted(backend_ops),
+                cap_res: dict[str, Any] = {
+                    "ok": True, "contract_version": CONTRACT_VERSION, "capability": CAPABILITY,
+                    "backend": backend.name, "available": backend.is_available(),
+                    "executable": backend.executable_path(), "ops": sorted(backend_ops),
                     "available_drivers": discover_available_drivers(),
                 }
+                if self._config_error is not None:
+                    cap_res["config_error"] = self._config_error
+                return cap_res
 
+            if self._config_error is not None:
+                raise TerminalControlError(self._config_error, code="invalid-request")
             if op not in backend_ops:
                 raise TerminalControlError(
                     f"terminal backend {backend.name!r} does not support {op!r}",
