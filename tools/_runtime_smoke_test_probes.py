@@ -500,6 +500,27 @@ def detect_version_drift(
     return stale, exempted
 
 
+def _local_runtime_is_ready(
+    unit_cmd: str,
+    readiness: Mapping[str, Mapping[str, Any]],
+    *,
+    env: Mapping[str, str],
+    deadline: float,
+) -> bool:
+    """Confirm the local runtime is ready before downgrading an inactive/failed systemd unit."""
+    if unit_cmd == "agent-dispatch":
+        ad = shutil.which("agent-dispatch", path=env.get("PATH"))
+        if not ad:
+            return False
+        budget = remaining_budget(deadline, cap=10.0)
+        if budget is None:
+            return False
+        rc, out, _err, err_msg = run_cmd([ad, "--local", "installer-readiness"], env=env, timeout=budget)
+        parsed = extract_json(out) if err_msg is None and rc == 0 else None
+        return isinstance(parsed, dict) and parsed.get("state") == "ready"
+    return readiness.get(unit_cmd, {}).get("state") == "ready"
+
+
 def check_services_and_convergence(
     *,
     env: Mapping[str, str],
@@ -602,7 +623,7 @@ def check_services_and_convergence(
                 if (
                     err_a is None
                     and unit_state in {"inactive", "failed"}
-                    and readiness.get(unit_cmd, {}).get("state") == "ready"
+                    and _local_runtime_is_ready(unit_cmd, readiness, env=env, deadline=deadline)
                 ):
                     zdd_superseded_units.append(f"{unit}({unit_state})")
                     continue

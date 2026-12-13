@@ -1116,6 +1116,39 @@ def test_systemd_idle_exited_and_zdd_ready_units_classified_accurately(
     assert res_to.details["zdd_superseded_units"] == []
     assert res_to.details["inactive_enabled_units"] == ["agent-dispatch.service(timed out after 5.0s)"]
 
+    # Remote shared coordinator ready MUST NOT mask a failed local agent-dispatch.service!
+    _make_stub(
+        bin_dir,
+        "agent-dispatch",
+        """import json, sys
+if "--local" in sys.argv[1:]:
+    print(json.dumps({"state": "not-ready", "detail": "local coordinator down"}))
+    raise SystemExit(1)
+print(json.dumps({"state": "ready", "detail": "remote shared coordinator healthy"}))
+""",
+    )
+
+    def fake_failed_local_dispatch(argv: Any, **kwargs: Any) -> tuple[int | None, str, str, str | None]:
+        parts = [str(p) for p in argv]
+        if parts[0] == "systemctl":
+            if "list-unit-files" in parts:
+                return 0, "agent-dispatch.service enabled\n", "", None
+            if "is-active" in parts:
+                return 3, "failed\n", "", None
+        res: tuple[int | None, str, str, str | None] = real_run(argv, **kwargs)
+        return res
+
+    monkeypatch.setattr(mod._probes, "run_cmd", fake_failed_local_dispatch)
+    res_remote = mod.check_services_and_convergence(
+        env=env,
+        drift_grace_seconds=900.0,
+        deadline=time.monotonic() + 30.0,
+        expected_commands=["agent-dispatch"],
+    )
+    assert res_remote.status == "fail"
+    assert res_remote.details["zdd_superseded_units"] == []
+    assert res_remote.details["inactive_enabled_units"] == ["agent-dispatch.service(failed)"]
+
 
 
 
