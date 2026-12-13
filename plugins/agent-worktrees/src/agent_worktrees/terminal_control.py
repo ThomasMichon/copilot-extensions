@@ -19,18 +19,21 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .json_contract import unique_object
+from .terminal_control_drivers import (
+    DRIVER_NAMES as DRIVER_NAMES, ENV_TERMINAL_DRIVER as ENV_TERMINAL_DRIVER,
+    KonsoleBackend as KonsoleBackend, NullTerminalBackend as NullTerminalBackend,
+    TabbyBackend as TabbyBackend, WindowsTerminalBackend as WindowsTerminalBackend,
+    backend_supported_ops as backend_supported_ops,
+    discover_available_drivers as discover_available_drivers,
+    resolve_terminal_backend as resolve_terminal_backend,
+)
 from .terminal_control_state import ReceiptStoreUnavailable, TerminalControlStateStore
 from .terminal_control_wezterm import (
-    DEFAULT_COMMAND_TIMEOUT_S as DEFAULT_COMMAND_TIMEOUT_S,
-    ENV_WEZTERM_BIN as ENV_WEZTERM_BIN,
-    SubprocessRunner as SubprocessRunner,
-    TerminalBackend as TerminalBackend,
-    TerminalControlError as TerminalControlError,
-    TerminalPane as TerminalPane,
-    WezTermCliBackend as WezTermCliBackend,
-    discover_wezterm_binary as discover_wezterm_binary,
-    infer_machine_tag as infer_machine_tag,
-    infer_worktree_id as infer_worktree_id,
+    DEFAULT_COMMAND_TIMEOUT_S as DEFAULT_COMMAND_TIMEOUT_S, ENV_WEZTERM_BIN as ENV_WEZTERM_BIN,
+    SubprocessRunner as SubprocessRunner, TerminalBackend as TerminalBackend,
+    TerminalControlError as TerminalControlError, TerminalPane as TerminalPane,
+    WezTermCliBackend as WezTermCliBackend, discover_wezterm_binary as discover_wezterm_binary,
+    infer_machine_tag as infer_machine_tag, infer_worktree_id as infer_worktree_id,
     normalize_pane_cwd as normalize_pane_cwd,
 )
 
@@ -174,7 +177,7 @@ class TerminalControlRuntime:
         state_path: Path | None = None,
     ) -> None:
         self._lock = threading.Lock()
-        self._backend: TerminalBackend = backend if backend is not None else WezTermCliBackend()
+        self._backend: TerminalBackend = backend if backend is not None else resolve_terminal_backend()
         self._admitted = admitted
         self._closed: str | None = "unready"
         self._state_store = TerminalControlStateStore(
@@ -811,6 +814,7 @@ class TerminalControlRuntime:
             if not isinstance(op, str) or op not in SUPPORTED_OPS:
                 raise TerminalControlError(f"unsupported terminal-control op: {op!r}")
 
+            backend_ops = backend_supported_ops(backend)
             if op == "capabilities":
                 if set(payload) - _CAPABILITIES_FIELDS:
                     raise TerminalControlError("unexpected fields for capabilities")
@@ -821,8 +825,15 @@ class TerminalControlRuntime:
                     "backend": backend.name,
                     "available": backend.is_available(),
                     "executable": backend.executable_path(),
-                    "ops": sorted(SUPPORTED_OPS),
+                    "ops": sorted(backend_ops),
+                    "available_drivers": discover_available_drivers(),
                 }
+
+            if op not in backend_ops:
+                raise TerminalControlError(
+                    f"terminal backend {backend.name!r} does not support {op!r}",
+                    code="unsupported-op",
+                )
 
             if op == "list":
                 if set(payload) - _LIST_FIELDS:
