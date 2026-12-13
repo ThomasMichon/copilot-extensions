@@ -481,43 +481,6 @@ def _scoped_finalize_context(project_name: str, row_tdir: Path) -> Iterator[None
         cfg.set_active_project(prev_proj)
 
 
-def _with_real_default_branch(loaded: cfg.Config, rname: str, anchor: Path) -> cfg.Config:
-    rcfg = loaded.repos[rname]
-    eff_loaded = (
-        loaded if loaded.repo_name == rname else dataclasses.replace(loaded, repo_name=rname)
-    )
-    if rcfg.default_branch != "master":
-        return eff_loaded
-    remote = rcfg.remote or "origin"
-    has_master = (
-        git_ops.git(
-            "rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/master",
-            cwd=str(anchor), check=False,
-        ).returncode == 0
-        or git_ops.git(
-            "rev-parse", "--verify", "--quiet", "refs/heads/master",
-            cwd=str(anchor), check=False,
-        ).returncode == 0
-    )
-    if has_master:
-        return eff_loaded
-    sym = git_ops.git(
-        "symbolic-ref", "--short", f"refs/remotes/{remote}/HEAD", cwd=str(anchor), check=False
-    )
-    real_db = ""
-    if sym.returncode == 0 and "/" in sym.stdout.strip():
-        real_db = sym.stdout.strip().split("/", 1)[1]
-    else:
-        br = git_ops.git("rev-parse", "--abbrev-ref", "HEAD", cwd=str(anchor), check=False)
-        if br.returncode == 0 and br.stdout.strip() and br.stdout.strip() != "HEAD":
-            real_db = br.stdout.strip()
-    if not real_db or real_db == rcfg.default_branch:
-        return eff_loaded
-    new_repos = dict(eff_loaded.repos)
-    new_repos[rname] = dataclasses.replace(rcfg, default_branch=real_db)
-    return dataclasses.replace(eff_loaded, repos=new_repos)
-
-
 def _resolve_finalize_config(
     project_name: str, rec: tracking.WorktreeRecord, row_tdir: Path
 ) -> cfg.Config:
@@ -528,22 +491,24 @@ def _resolve_finalize_config(
     try:
         loaded = cfg.load_config(project=project_name or None)
         if Path(loaded.default_repo.anchor).resolve() == resolved_anchor:
-            return _with_real_default_branch(loaded, loaded.repo_name, anchor)
+            return loaded
         for rname, rcfg in loaded.repos.items():
             if rcfg.anchor and Path(rcfg.anchor).resolve() == resolved_anchor:
-                return _with_real_default_branch(loaded, rname, anchor)
+                return dataclasses.replace(loaded, repo_name=rname)
     except Exception:
         pass
-    default_branch = "main"
-    sym = git_ops.git(
-        "symbolic-ref", "--short", "refs/remotes/origin/HEAD", cwd=str(anchor), check=False
-    )
-    if sym.returncode == 0 and "/" in sym.stdout.strip():
-        default_branch = sym.stdout.strip().split("/", 1)[1]
-    else:
-        br = git_ops.git("rev-parse", "--abbrev-ref", "HEAD", cwd=str(anchor), check=False)
-        if br.returncode == 0 and br.stdout.strip() and br.stdout.strip() != "HEAD":
-            default_branch = br.stdout.strip()
+    from . import hooks
+
+    raw_inrepo = hooks._inrepo(anchor).get("default_branch")
+    default_branch = str(raw_inrepo).strip() if raw_inrepo else ""
+    if not default_branch:
+        sym = git_ops.git(
+            "symbolic-ref", "--short", "refs/remotes/origin/HEAD", cwd=str(anchor), check=False
+        )
+        if sym.returncode == 0 and "/" in sym.stdout.strip():
+            default_branch = sym.stdout.strip().split("/", 1)[1]
+    if not default_branch:
+        raise RuntimeError("cannot resolve repository default branch for finalization")
     pr_repo = next((p.repo for p in rec.prs if p.repo), "")
     pr_provider = next((p.provider for p in rec.prs if p.provider), "github")
     eff_name = project_name or rec.repo or anchor.name

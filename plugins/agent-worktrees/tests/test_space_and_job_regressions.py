@@ -559,9 +559,13 @@ def test_concluded_sessions_asserted_head_stale_advisory_and_locked_finalize_gua
     (t_race.parent / "config.yaml").write_text(
         yaml.safe_dump(
             {
-                "anchor": str(anchor),
-                "worktree_root": str(wt_clean.parent),
-                "default_branch": "main",
+                "repos": {
+                    "race-proj": {
+                        "anchor": str(anchor),
+                        "worktree_root": str(wt_clean.parent),
+                        "default_branch": "main",
+                    }
+                }
             }
         ),
         encoding="utf-8",
@@ -692,6 +696,44 @@ def test_concluded_sessions_asserted_head_stale_advisory_and_locked_finalize_gua
     assert resolved_fcfg.default_repo.remote == "custom-upstream"
     assert resolved_fcfg.default_repo.default_branch == "develop"
     assert resolved_fcfg.default_repo.pr.repository == "acme/preserved"
+
+    # Configured `default_branch='master'` is preserved even when `master` refs do not exist
+    # locally, and unconfigured fallback refuses when `origin/HEAD` is unset instead of using
+    # the anchor's checked-out branch:
+    import dataclasses
+
+    master_cfg = dataclasses.replace(
+        older_root_cfg,
+        repos={
+            "race-proj": dataclasses.replace(
+                older_root_cfg.default_repo, default_branch="master"
+            )
+        },
+    )
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: master_cfg)
+    assert (
+        space_pipeline_cli._resolve_finalize_config(
+            "race-proj", tracking.load_record(y_cleaned), t_race
+        ).default_repo.default_branch
+        == "master"
+    )
+    subprocess.run(
+        ["git", "-C", str(anchor), "remote", "set-head", "origin", "-d"],
+        check=False,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(anchor), "checkout", "-b", "feat/unfinished-anchor"],
+        check=True,
+        capture_output=True,
+    )
+    monkeypatch.setattr(
+        cfg, "load_config", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("unconfigured"))
+    )
+    with pytest.raises(RuntimeError, match="cannot resolve repository default branch"):
+        space_pipeline_cli._resolve_finalize_config(
+            "race-proj", tracking.load_record(y_cleaned), t_race
+        )
 
     sel_fn = current_roster_entry.select_job_or_space(["spaces", "list", "--help"])
     assert sel_fn is not None

@@ -944,8 +944,12 @@ def terminate_processes_under_executable(
     else:
         killer = _terminate_posix
 
+    sacred_pids = _registered_sacred_daemon_pids()
     results: list[dict[str, Any]] = []
     for t in targets:
+        if _is_sacred_process_name(t.get("name")) or int(t["pid"]) in sacred_pids:
+            results.append({**t, "killed": False, "sacred_skipped": True})
+            continue
         ok = False
         try:
             ok = killer(t["pid"])

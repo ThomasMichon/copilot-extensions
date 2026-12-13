@@ -630,6 +630,7 @@ def test_drill_4_batch_worktree_at_rest_sweep_and_dirty_triage(
                 "repos": {
                     "demo-repo": {
                         "class": "worktree",
+                        "default_branch": "main",
                         plat: str(anchor),
                     }
                 },
@@ -939,6 +940,28 @@ def test_drill_5_instant_guid_killswitch_revert_and_breakglass(
         assert sacred_pids.isdisjoint(signaled_pids)
         assert signaled_pids == [9200]
         assert {r["pid"] for r in term_results if r.get("sacred_skipped")} == sacred_pids
+
+        # Executable-based teardown (`terminate_processes_under_executable`) also protects
+        # `copilot`, `sshd`, and registered interpreter-backed Session Host PIDs:
+        signaled_pids.clear()
+        monkeypatch.setattr(
+            procs,
+            "processes_with_executable_under",
+            lambda *_a, **_k: [
+                {"pid": 9101, "name": "copilot.exe", "executable": "/slot/copilot.exe"},
+                {
+                    "pid": host_proc.pid,
+                    "name": Path(sys.executable).name,
+                    "executable": sys.executable,
+                },
+                {"pid": 9103, "name": "sshd", "executable": "/usr/sbin/sshd"},
+                {"pid": 9300, "name": "stale-slot-worker", "executable": "/slot/python"},
+            ],
+        )
+        exe_results = procs.terminate_processes_under_executable("/slot")
+        assert sacred_pids.isdisjoint(signaled_pids)
+        assert signaled_pids == [9300]
+        assert {r["pid"] for r in exe_results if r.get("sacred_skipped")} == sacred_pids
     finally:
         host_proc.terminate()
         host_proc.wait(timeout=5)
