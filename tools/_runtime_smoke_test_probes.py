@@ -546,6 +546,8 @@ def check_services_and_convergence(
             unready.append(f"{cmd}=error")
 
     inactive_enabled: list[str] = []
+    idle_exited_units: list[str] = []
+    zdd_superseded_units: list[str] = []
     if os.name != "nt" and shutil.which("systemctl", path=env.get("PATH")):
         list_budget = remaining_budget(deadline, cap=10.0)
         if list_budget is None:
@@ -569,8 +571,26 @@ def check_services_and_convergence(
                 rc_a, out_a, _err_a, err_a = run_cmd(
                     ["systemctl", "--user", "is-active", unit], env=env, timeout=unit_budget,
                 )
-                if err_a is not None or rc_a != 0 or out_a.strip() != "active":
-                    inactive_enabled.append(f"{unit}({out_a.strip() or err_a or 'inactive'})")
+                unit_state = out_a.strip()
+                if err_a is None and rc_a == 0 and unit_state == "active":
+                    continue
+                if err_a is None and unit_state == "inactive":
+                    show_budget = remaining_budget(deadline, cap=5.0)
+                    if show_budget is not None:
+                        rc_sh, out_sh, _err_sh, err_sh = run_cmd(
+                            ["systemctl", "--user", "show", "-p", "Result", "-p", "ExecMainStatus", "--value", unit],
+                            env=env,
+                            timeout=show_budget,
+                        )
+                        props = [p.strip() for p in out_sh.splitlines() if p.strip()]
+                        if err_sh is None and rc_sh == 0 and len(props) >= 2 and props[0] == "success" and props[1] == "0":
+                            idle_exited_units.append(unit)
+                            continue
+                unit_cmd = unit[:-8] if unit.endswith(".service") else unit
+                if readiness.get(unit_cmd, {}).get("state") == "ready":
+                    zdd_superseded_units.append(f"{unit}({unit_state or err_a or 'inactive'})")
+                    continue
+                inactive_enabled.append(f"{unit}({unit_state or err_a or 'inactive'})")
 
     processes, proc_err = _list_processes(env, deadline=deadline)
     stale: list[dict[str, Any]] = []
@@ -581,6 +601,7 @@ def check_services_and_convergence(
         )
 
     issues: list[str] = []
+    warnings: list[str] = []
     if unready:
         issues.append(f"unready runtimes: {', '.join(unready)}")
     if inactive_enabled:
@@ -589,12 +610,16 @@ def check_services_and_convergence(
         issues.append(f"process census unavailable: {proc_err}")
     elif stale:
         issues.append(f"{len(stale)} stale non-exempt daemon(s) past {int(drift_grace_seconds)}s grace")
+    if zdd_superseded_units:
+        warnings.append(
+            f"systemd shim unit(s) not active while runtime reports ready: {', '.join(zdd_superseded_units)}"
+        )
 
-    status = "fail" if issues else "pass"
+    status = "fail" if issues else ("warn" if warnings else "pass")
     summary = (
         f"{len(readiness)} runtime(s) ready, 0 stale daemons ({len(exempted)} drift-spanning exempt)"
-        if not issues
-        else "; ".join(issues)
+        if not (issues or warnings)
+        else "; ".join(issues + warnings)
     )
     return CheckResult(
         name="services_and_convergence",
@@ -604,6 +629,8 @@ def check_services_and_convergence(
         details={
             "readiness": readiness,
             "inactive_enabled_units": inactive_enabled,
+            "idle_exited_units": idle_exited_units,
+            "zdd_superseded_units": zdd_superseded_units,
             "process_census_error": proc_err,
             "stale_processes": stale,
             "exempt_drift_processes": exempted,

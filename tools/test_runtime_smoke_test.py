@@ -1016,6 +1016,53 @@ def test_uncertain_new_session_timeout_still_runs_scoped_cleanup(
     assert all("-L" in call and "kill-session" in call for call in kill_calls)
 
 
+def test_systemd_idle_exited_and_zdd_ready_units_classified_accurately(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    _make_stub(bin_dir, "agent-dispatch", "import json; print(json.dumps({'state': 'ready'}))\n")
+    _make_stub(bin_dir, "systemctl", "")
+    env = _test_env(tmp_path, bin_dir)
+    env["PATH"] = str(bin_dir)
+
+    real_run = mod._probes.run_cmd
+
+    def fake_run(argv: Any, **kwargs: Any) -> tuple[int | None, str, str, str | None]:
+        parts = [str(p) for p in argv]
+        if parts[0] == "systemctl":
+            if "list-unit-files" in parts:
+                return 0, "agent-codespaces-owner.service enabled\nagent-dispatch.service enabled\n", "", None
+            if "is-active" in parts:
+                unit = parts[-1]
+                if unit == "agent-codespaces-owner.service":
+                    return 3, "inactive\n", "", None
+                if unit == "agent-dispatch.service":
+                    return 3, "failed\n", "", None
+            if "show" in parts:
+                unit = parts[-1]
+                if unit == "agent-codespaces-owner.service":
+                    return 0, "success\n0\n", "", None
+                return 0, "exit-code\n2\n", "", None
+        res: tuple[int | None, str, str, str | None] = real_run(argv, **kwargs)
+        return res
+
+    monkeypatch.setattr(mod._probes, "run_cmd", fake_run)
+    monkeypatch.setattr(mod._probes, "_list_processes", lambda _env, **_kw: ([], None))
+    monkeypatch.setattr(mod._probes.os, "name", "posix")
+
+    res = mod.check_services_and_convergence(
+        env=env,
+        drift_grace_seconds=900.0,
+        deadline=time.monotonic() + 30.0,
+        expected_commands=["agent-dispatch"],
+    )
+    assert res.status == "warn", res
+    assert res.details["idle_exited_units"] == ["agent-codespaces-owner.service"]
+    assert res.details["zdd_superseded_units"] == ["agent-dispatch.service(failed)"]
+    assert res.details["inactive_enabled_units"] == []
+
+
+
 
 
 
