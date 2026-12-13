@@ -236,6 +236,7 @@ class BatchAdmission:
         try:
             return self.store._review_transaction(
                 reserve, expires_at=expires_at, checkpoint=admitted, persist=True,
+                before_replace=admitted if cooldown is not None else None,
             )
         except NativeCommandNotStarted:
             if reserved is not None:

@@ -414,3 +414,55 @@ def test_stale_pending_recovery_adds_zero_extra_transactions_on_healthy_and_fenc
     assert enabled == disabled == {
         "healthy": 3, "backoff": 2, "pre_cooldown": 2, "begin_past_cooldown": 1,
     }
+
+
+@pytest.mark.parametrize("failure", ["withdrawn", "expired", "backwards", "lock"])
+def test_staged_begin_stale_recovery_cannot_replace_after_authority_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    from single_instance_lease import OperationOwnershipError
+
+    clock = [1000.]
+    store = ReplayStore(
+        tmp_path, "test", clock=lambda: clock[0], repository_cache=True,
+        repository_continuing=True, github_snapshot_batches=True,
+        stale_pending_cooldown_seconds=300,
+    )
+    store.provision()
+    admission = BatchAdmission(store)
+    pending = admission.begin(KEY, expires_at=EXPIRES)
+    assert pending is not None
+    clock[0] = 1300.
+    before = store.path.read_bytes()
+    fsync = os.fsync
+    staged = withdrawn = False
+
+    def interrupt_staging(descriptor: int) -> None:
+        nonlocal staged, withdrawn
+        fsync(descriptor)
+        if staged:
+            return
+        staged = True
+        if failure == "withdrawn":
+            withdrawn = True
+        elif failure == "expired":
+            clock[0] = EXPIRES
+        elif failure == "backwards":
+            clock[0] = 1299.
+        else:
+            replacement = tmp_path / "replacement.lock"
+            replacement.write_bytes(b"")
+            replacement.replace(tmp_path / "watch-replay.lock")
+
+    def checkpoint() -> None:
+        if withdrawn:
+            raise PermissionError("fixture caller withdrawn during staging")
+
+    expected = {
+        "withdrawn": PermissionError, "expired": ReplayCallerExpired,
+        "backwards": ValueError, "lock": OperationOwnershipError,
+    }
+    monkeypatch.setattr(os, "fsync", interrupt_staging)
+    with pytest.raises(expected[failure]):
+        admission.begin(KEY, expires_at=EXPIRES, checkpoint=checkpoint)
+    assert staged and store.path.read_bytes() == before
