@@ -20,7 +20,7 @@ from .fleet_mirror import (
 )
 from .fleet_peer_lifecycle import FleetPeerController, parse_peer_spec_payload
 from .fleet_peer_transport import FleetTransportAdapter
-from .handoff_prompt_receipt_control import unique_object
+from .json_contract import unique_object
 
 if TYPE_CHECKING:
     from .status_monitor_cutover import ControlServer

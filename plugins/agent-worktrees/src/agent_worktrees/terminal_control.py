@@ -18,7 +18,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .handoff_prompt_receipt_control import unique_object
+from .json_contract import unique_object
 from .terminal_control_state import ReceiptStoreUnavailable, TerminalControlStateStore
 from .terminal_control_wezterm import (
     DEFAULT_COMMAND_TIMEOUT_S as DEFAULT_COMMAND_TIMEOUT_S,
