@@ -650,10 +650,13 @@ def read_warm_snapshot(
     """Read unified local + mirrored remote worktrees from resident ``status-monitor``."""
     safe_project = _validate_safe_token(project, _SAFE_PROJECT_RE, "project")
     caller = resident_caller if resident_caller is not None else _resident_call
-    resolved_home = (
-        runtime_home if runtime_home is not None
-        else (_default_runtime_home() if resident_caller is None else None)
-    )
+    resolved_home = _default_runtime_home() if (runtime_home is None and resident_caller is None) else runtime_home
+    if runtime_home is None and resident_caller is None and resolved_home is None:
+        return {
+            "ok": False, "contract_version": 1, "project": safe_project,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "local_available": False, "mirror_available": False, "peers": [], "entries": [],
+        }
     local_resp = caller(
         "worktrees-read", {"contract_version": 1, "project": safe_project},
         runtime_home=resolved_home, timeout=timeout,
@@ -673,11 +676,8 @@ def read_warm_snapshot(
                 if not isinstance(raw, Mapping):
                     continue
                 entry = _entry_from_row(
-                    raw,
-                    project=safe_project,
-                    is_local=True,
-                    reporting_context=local_reporter,
-                    manager_command=manager_command,
+                    raw, project=safe_project, is_local=True,
+                    reporting_context=local_reporter, manager_command=manager_command,
                 )
                 if entry is not None:
                     seen_keys.add((entry.origin_env_id, entry.project, entry.worktree_id))

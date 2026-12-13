@@ -471,7 +471,7 @@ def watch_title_cache(
     out_path: Path | None = None,
     runtime_home: Path | None = None,
     home_dir: Path | None = None,
-    interval_s: float = 30.0,
+    interval_s: float = 5.0,
     once: bool = False,
     max_iterations: int | None = None,
     stop_event: threading.Event | None = None,
@@ -503,9 +503,13 @@ def watch_title_cache(
                     cached_home = terminal_bridge._default_runtime_home()
                 effective_home = cached_home
                 feed._runtime_home = effective_home
+                snap = (
+                    reader(project, runtime_home=effective_home)
+                    if effective_home is not None
+                    else {"ok": False, "entries": []}
+                )
             else:
-                effective_home = runtime_home
-            snap = reader(project, runtime_home=effective_home)
+                snap = reader(project, runtime_home=runtime_home)
             read_ok = bool(snap.get("ok"))
             write_failed = False
             if read_ok:

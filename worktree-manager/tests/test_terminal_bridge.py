@@ -1501,6 +1501,48 @@ def test_select_complete_slot_skips_versions_iterdir_when_current_marker_valid(
     assert len(iterdir_calls) == 1
 
 
+def test_missing_default_runtime_home_does_not_repeat_discovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """When _default_runtime_home() returns None, snapshot and watch_title_cache skip redundant scans."""
+    from worktree_manager import terminal_bridge_cache
+
+    resolve_calls = 0
+    resident_calls = 0
+
+    def _none_home() -> Path | None:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return None
+
+    def _fail_resident(*_a: Any, **_kw: Any) -> dict[str, Any] | None:
+        nonlocal resident_calls
+        resident_calls += 1
+        return None
+
+    monkeypatch.setattr(terminal_bridge, "_default_runtime_home", _none_home)
+    monkeypatch.setattr(terminal_bridge, "_resident_call", _fail_resident)
+
+    snap = terminal_bridge.read_warm_snapshot("demo-proj")
+    assert snap["ok"] is False
+    assert resolve_calls == 1
+    assert resident_calls == 0
+
+    resolve_calls = 0
+    sleeps: list[float] = []
+    res = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "missing.json",
+        interval_s=0.1,
+        max_iterations=2,
+        sleep_fn=lambda sec, _ev: sleeps.append(sec),
+    )
+    assert res["ok"] is False
+    assert resolve_calls == 2
+    assert resident_calls == 0
+    assert len(sleeps) == 1
+
+
 
 
 
