@@ -712,9 +712,11 @@ class WezTermCliBackend:
         title: str,
         *,
         expected_incarnation: str | None = None,
+        timeout_s: float | None = None,
     ) -> None:
         self._run_cli(
             ["set-tab-title", "--pane-id", str(pane_id), "--", title],
+            timeout_s=timeout_s,
             no_auto_start=True,
             allow_socket_rediscovery=False,
             expected_incarnation=expected_incarnation,

@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -368,12 +369,14 @@ def test_attachment_store_sqlite_errors_return_unavailable_and_list_degrades(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backend = _FakeDriverBackend()
-    store = terminal_control.TerminalAttachmentStore(tmp_path / "broken.sqlite3")
+    db_path = tmp_path / "broken.sqlite3"
+    db_path.write_bytes(b"")
+    store = terminal_control.TerminalAttachmentStore(db_path)
     rt = terminal_control.TerminalControlRuntime(backend=backend)
     rt._attachments = store
     rt.activate()
 
-    def _boom() -> sqlite3.Connection:
+    def _boom(*_a: Any, **_kw: Any) -> sqlite3.Connection:
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(store, "_connect", _boom)
@@ -476,3 +479,180 @@ def test_cli_rejects_direct_for_attachment_ops(
     assert out["ok"] is False
     assert out["error"]["code"] == "invalid-request"
     assert called == []
+
+
+def test_split_pane_tab_preserves_and_restores_surviving_attachment_title(tmp_path: Path) -> None:
+    backend = _FakeDriverBackend()
+    backend.panes = [
+        TerminalPane(
+            pane_id=8, tab_id=3, window_id=0, title="ssh.exe", tab_title="",
+            cwd="", is_active=True, workspace="default", worktree_id=None, machine=None,
+        ),
+        TerminalPane(
+            pane_id=9, tab_id=3, window_id=0, title="ssh.exe", tab_title="",
+            cwd="", is_active=False, workspace="default", worktree_id=None, machine=None,
+        ),
+    ]
+    store = terminal_control.TerminalAttachmentStore(
+        tmp_path / "split-tab.sqlite3",
+        pid_alive=lambda _pid: True,
+    )
+    rt = terminal_control.TerminalControlRuntime(backend=backend)
+    rt._attachments = store
+    rt.activate()
+
+    reg9 = rt.handle({
+        "contract_version": 1,
+        "op": "attach_register",
+        "attachment_id": "att-pane9",
+        "worktree_id": "pane-nine-9999",
+        "tab_title": "[host-b/lin] pane-nine-9999",
+        "wrapper_pid": 4009,
+        "anchor_driver": "wezterm",
+        "anchor_incarnation": backend.incarnation(),
+        "anchor_pane_id": 9,
+    })
+    assert reg9["ok"] is True
+    assert reg9["attachment"]["anchor_tab_id"] == 3
+    assert backend.titles[-1] == (9, "[host-b/lin] pane-nine-9999", backend.incarnation())
+
+    reg8 = rt.handle({
+        "contract_version": 1,
+        "op": "attach_register",
+        "attachment_id": "att-pane8",
+        "worktree_id": "pane-eight-8888",
+        "tab_title": "[host-a/WSL] pane-eight-8888",
+        "wrapper_pid": 4008,
+        "anchor_driver": "wezterm",
+        "anchor_incarnation": backend.incarnation(),
+        "anchor_pane_id": 8,
+    })
+    assert reg8["ok"] is True
+    assert reg8["attachment"]["anchor_tab_id"] == 3
+    assert backend.titles[-1] == (8, "[host-a/WSL] pane-eight-8888", backend.incarnation())
+
+    # Releasing pane 8 must NOT clear tab 3 to ""; it restores pane 9's surviving live title.
+    rel8 = rt.handle({"contract_version": 1, "op": "attach_release", "attachment_id": "att-pane8"})
+    assert rel8["ok"] is True
+    assert rel8["released"] is True
+    assert rel8["title_cleared"] is False
+    assert backend.titles[-1] == (9, "[host-b/lin] pane-nine-9999", backend.incarnation())
+
+    # Once the last live attachment on tab 3 releases, the tab title clears cleanly.
+    rel9 = rt.handle({"contract_version": 1, "op": "attach_release", "attachment_id": "att-pane9"})
+    assert rel9["ok"] is True
+    assert rel9["released"] is True
+    assert rel9["title_cleared"] is True
+    assert backend.titles[-1] == (9, "", backend.incarnation())
+
+
+@pytest.mark.parametrize("use_sqlite", [False, True])
+def test_rejects_conflicting_attachment_id_reuse_across_panes(
+    tmp_path: Path,
+    use_sqlite: bool,
+) -> None:
+    backend = _FakeDriverBackend()
+    backend.panes.append(
+        TerminalPane(
+            pane_id=9, tab_id=4, window_id=0, title="ssh.exe", tab_title="",
+            cwd="", is_active=False, workspace="default", worktree_id=None, machine=None,
+        ),
+    )
+    store = terminal_control.TerminalAttachmentStore(
+        (tmp_path / "reuse.sqlite3") if use_sqlite else None,
+        pid_alive=lambda _pid: True,
+    )
+    rt = terminal_control.TerminalControlRuntime(backend=backend)
+    rt._attachments = store
+    rt.activate()
+
+    base_req = {
+        "contract_version": 1,
+        "op": "attach_register",
+        "attachment_id": "att-fixed-1",
+        "worktree_id": "first-wt-1111",
+        "tab_title": "[host-a/WSL] first-wt-1111",
+        "wrapper_pid": 5001,
+        "anchor_driver": "wezterm",
+        "anchor_incarnation": backend.incarnation(),
+        "anchor_pane_id": 8,
+    }
+    first = rt.handle(base_req)
+    assert first["ok"] is True
+
+    # Idempotent retry with identical owner + anchor is allowed.
+    retry = rt.handle({**base_req, "tab_title": "[host-a/WSL] first-wt-1111 updated"})
+    assert retry["ok"] is True
+
+    # Reusing the same attachment_id on a different pane or different PID must fail atomically.
+    cross_pane = rt.handle({**base_req, "anchor_pane_id": 9})
+    assert cross_pane["ok"] is False
+    assert cross_pane["error"]["code"] == "invalid-request"
+
+    cross_pid = rt.handle({**base_req, "wrapper_pid": 5002})
+    assert cross_pid["ok"] is False
+    assert cross_pid["error"]["code"] == "invalid-request"
+
+    # Original pane 8 attachment remains intact.
+    live, _ = store.list_live()
+    assert len(live) == 1
+    assert live[0].anchor_pane_id == 8 and live[0].wrapper_pid == 5001
+
+
+def test_list_live_avoids_write_tx_without_reaping_and_snapshot_bounds_timeouts(tmp_path: Path) -> None:
+    seen_timeouts: list[tuple[str, float | None]] = []
+    alive_pids = {6001, 6002}
+
+    class _BudgetBackend(_FakeDriverBackend):
+        def list_panes(self, *, timeout_s: float | None = None) -> list[TerminalPane]:
+            seen_timeouts.append(("list_panes", timeout_s))
+            return super().list_panes(timeout_s=timeout_s)
+
+        def set_tab_title(
+            self,
+            pane_id: int,
+            title: str,
+            *,
+            expected_incarnation: str | None = None,
+            timeout_s: float | None = None,
+        ) -> None:
+            seen_timeouts.append(("set_tab_title", timeout_s))
+            super().set_tab_title(pane_id, title, expected_incarnation=expected_incarnation)
+
+    db_path = tmp_path / "budget.sqlite3"
+    backend = _BudgetBackend()
+    store = terminal_control.TerminalAttachmentStore(db_path, pid_alive=lambda pid: pid in alive_pids)
+    rt = terminal_control.TerminalControlRuntime(backend=backend)
+    rt._attachments = store
+    rt.activate()
+
+    reg = rt.handle({
+        "contract_version": 1,
+        "op": "attach_register",
+        "attachment_id": "att-live",
+        "worktree_id": "live-wt-6001",
+        "tab_title": "[host-a/WSL] live-wt-6001",
+        "wrapper_pid": 6001,
+        "anchor_driver": "wezterm",
+        "anchor_incarnation": backend.incarnation(),
+        "anchor_pane_id": 8,
+    })
+    assert reg["ok"] is True
+
+    # Hold a concurrent SQLite write lock; list_live() must still succeed read-only when nothing is dead.
+    writer = sqlite3.connect(str(db_path), timeout=0.5, isolation_level=None)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        live, reaped = store.list_live(deadline=time.monotonic() + 0.5)
+        assert len(live) == 1 and reaped == []
+    finally:
+        writer.execute("ROLLBACK")
+        writer.close()
+
+    # When reaping a dead attachment during _list_panes_snapshot, remaining timeout_s is threaded cleanly.
+    alive_pids.discard(6001)
+    seen_timeouts.clear()
+    rt._list_panes_snapshot(backend, timeout_s=0.4)
+    assert [op for op, _ in seen_timeouts] == ["set_tab_title", "list_panes"]
+    for _, t in seen_timeouts:
+        assert t is not None and 0.0 < t <= 0.4

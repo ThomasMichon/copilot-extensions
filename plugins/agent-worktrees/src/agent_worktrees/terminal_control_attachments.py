@@ -10,6 +10,7 @@ or transient ConPTY/SSH process titles.
 from __future__ import annotations
 
 import ctypes
+import inspect
 import os
 import re
 import secrets
@@ -84,6 +85,7 @@ class TerminalAttachment:
     anchor_driver: str = ""
     anchor_incarnation: str = ""
     anchor_pane_id: int | None = None
+    anchor_tab_id: int | None = None
     anchor_session: str = ""
     created_at: float = 0.0
     updated_at: float = 0.0
@@ -100,6 +102,7 @@ class TerminalAttachment:
             "anchor_driver": self.anchor_driver,
             "anchor_incarnation": self.anchor_incarnation,
             "anchor_pane_id": self.anchor_pane_id,
+            "anchor_tab_id": self.anchor_tab_id,
             "anchor_session": self.anchor_session,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -168,6 +171,13 @@ def new_attachment_id() -> str:
     return f"att-{secrets.token_hex(8)}"
 
 
+_SELECT_COLS = (
+    "attachment_id, origin_env_id, worktree_id, machine, env, tab_title, "
+    "wrapper_pid, anchor_driver, anchor_incarnation, anchor_pane_id, anchor_tab_id, "
+    "anchor_session, created_at, updated_at"
+)
+
+
 def _row_to_attachment(row: tuple[Any, ...]) -> TerminalAttachment:
     return TerminalAttachment(
         attachment_id=str(row[0]),
@@ -180,14 +190,15 @@ def _row_to_attachment(row: tuple[Any, ...]) -> TerminalAttachment:
         anchor_driver=str(row[7]),
         anchor_incarnation=str(row[8]),
         anchor_pane_id=int(row[9]) if row[9] is not None else None,
-        anchor_session=str(row[10]),
-        created_at=float(row[11]),
-        updated_at=float(row[12]),
+        anchor_tab_id=int(row[10]) if row[10] is not None else None,
+        anchor_session=str(row[11]),
+        created_at=float(row[12]),
+        updated_at=float(row[13]),
     )
 
 
 class _AnchorLock:
-    """Weak-referenceable lock wrapper for per-anchor presentation serialization."""
+    """Weak-referenceable lock wrapper for per-tab/per-pane presentation serialization."""
 
     __slots__ = ("lock", "__weakref__")
 
@@ -195,10 +206,27 @@ class _AnchorLock:
         self.lock = threading.Lock()
 
 
-def _anchor_key(att: TerminalAttachment) -> tuple[str, str, int] | None:
-    if att.anchor_driver and att.anchor_incarnation and att.anchor_pane_id is not None:
-        return (att.anchor_driver, att.anchor_incarnation, att.anchor_pane_id)
+_TitleLockKey = tuple[str, str, str, int]
+
+
+def _title_scope_key(att: TerminalAttachment) -> _TitleLockKey | None:
+    if not (att.anchor_driver and att.anchor_incarnation):
+        return None
+    if att.anchor_tab_id is not None:
+        return ("tab", att.anchor_driver, att.anchor_incarnation, att.anchor_tab_id)
+    if att.anchor_pane_id is not None:
+        return ("pane", att.anchor_driver, att.anchor_incarnation, att.anchor_pane_id)
     return None
+
+
+def _same_owner_and_anchor(a: TerminalAttachment, b: TerminalAttachment) -> bool:
+    return (
+        a.wrapper_pid == b.wrapper_pid
+        and a.anchor_driver == b.anchor_driver
+        and a.anchor_incarnation == b.anchor_incarnation
+        and a.anchor_pane_id == b.anchor_pane_id
+        and a.anchor_session == b.anchor_session
+    )
 
 
 class TerminalAttachmentStore:
@@ -214,12 +242,13 @@ class TerminalAttachmentStore:
         self._pid_alive = pid_alive
         self._lock = threading.Lock()
         self._memory: dict[str, TerminalAttachment] = {}
+        self._schema_ready = False
         self._anchor_locks_guard = threading.Lock()
-        self._anchor_locks: weakref.WeakValueDictionary[tuple[str, str, int], _AnchorLock] = (
+        self._anchor_locks: weakref.WeakValueDictionary[_TitleLockKey, _AnchorLock] = (
             weakref.WeakValueDictionary()
         )
 
-    def get_anchor_lock(self, key: tuple[str, str, int]) -> _AnchorLock:
+    def get_anchor_lock(self, key: _TitleLockKey) -> _AnchorLock:
         with self._anchor_locks_guard:
             holder = self._anchor_locks.get(key)
             if holder is None:
@@ -227,11 +256,7 @@ class TerminalAttachmentStore:
                 self._anchor_locks[key] = holder
             return holder
 
-    def _connect(self) -> sqlite3.Connection:
-        assert self.path is not None
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.path), timeout=3.0, isolation_level=None)
-        conn.execute("PRAGMA busy_timeout = 3000")
+    def _ensure_schema(self, conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute(
             "CREATE TABLE IF NOT EXISTS terminal_attachments ("
@@ -245,18 +270,49 @@ class TerminalAttachmentStore:
             "anchor_driver TEXT NOT NULL, "
             "anchor_incarnation TEXT NOT NULL, "
             "anchor_pane_id INTEGER, "
+            "anchor_tab_id INTEGER, "
             "anchor_session TEXT NOT NULL, "
             "created_at REAL NOT NULL, "
             "updated_at REAL NOT NULL)"
         )
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(terminal_attachments)").fetchall()}
+        if "anchor_tab_id" not in cols:
+            conn.execute("ALTER TABLE terminal_attachments ADD COLUMN anchor_tab_id INTEGER")
+        self._schema_ready = True
+
+    def _connect(self, *, timeout_s: float | None = None, write: bool = True) -> sqlite3.Connection:
+        assert self.path is not None
+        wait_s = 3.0 if timeout_s is None else max(0.05, min(3.0, float(timeout_s)))
+        if write or not self.path.exists():
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.path), timeout=wait_s, isolation_level=None)
+        conn.execute(f"PRAGMA busy_timeout = {int(wait_s * 1000)}")
+        if write or not self._schema_ready:
+            self._ensure_schema(conn)
         return conn
 
     @contextmanager
-    def _open_conn(self) -> Iterator[sqlite3.Connection]:
+    def _open_conn(
+        self,
+        *,
+        deadline: float | None = None,
+        write: bool = True,
+    ) -> Iterator[sqlite3.Connection]:
+        timeout_s: float | None = None
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0.02:
+                raise TerminalControlError(
+                    "terminal attachment store deadline exhausted",
+                    code="timeout",
+                )
+            timeout_s = rem
         conn: sqlite3.Connection | None = None
         try:
-            conn = self._connect()
+            conn = self._connect(timeout_s=timeout_s, write=write)
             yield conn
+        except TerminalControlError:
+            raise
         except (sqlite3.Error, OSError) as exc:
             raise TerminalControlError(
                 f"terminal attachment store unavailable: {exc}",
@@ -281,44 +337,63 @@ class TerminalAttachmentStore:
                 reaped.append(removed)
         return reaped
 
-    def current_for_anchor(
+    def live_for_title_scope(
         self,
         driver: str,
         incarnation: str,
-        pane_id: int,
-    ) -> TerminalAttachment | None:
-        """Return the current live attachment bound to ``(driver, incarnation, pane_id)``."""
+        *,
+        pane_id: int | None,
+        tab_id: int | None,
+        deadline: float | None = None,
+    ) -> list[TerminalAttachment]:
+        """Return live attachments sharing a tab (or pane) title scope, newest first."""
         if self.path is None:
             with self._lock:
                 matches = [
                     v for v in self._memory.values()
                     if v.anchor_driver == driver
                     and v.anchor_incarnation == incarnation
-                    and v.anchor_pane_id == pane_id
+                    and (
+                        (tab_id is not None and v.anchor_tab_id == tab_id)
+                        or (pane_id is not None and v.anchor_pane_id == pane_id)
+                    )
                     and self._pid_alive(v.wrapper_pid)
                 ]
-                if not matches:
-                    return None
-                return max(matches, key=lambda v: v.updated_at)
-        with self._open_conn() as conn:
-            row = conn.execute(
-                "SELECT attachment_id, origin_env_id, worktree_id, machine, env, tab_title, "
-                "wrapper_pid, anchor_driver, anchor_incarnation, anchor_pane_id, anchor_session, "
-                "created_at, updated_at FROM terminal_attachments "
-                "WHERE anchor_driver = ? AND anchor_incarnation = ? AND anchor_pane_id = ? "
-                "ORDER BY updated_at DESC LIMIT 1",
-                (driver, incarnation, pane_id),
-            ).fetchone()
-            if row is None:
-                return None
-            att = _row_to_attachment(row)
-            return att if self._pid_alive(att.wrapper_pid) else None
+                return sorted(matches, key=lambda v: (v.updated_at, v.attachment_id), reverse=True)
+        if not self.path.exists():
+            return []
+        with self._open_conn(deadline=deadline, write=False) as conn:
+            if tab_id is not None and pane_id is not None:
+                rows = conn.execute(
+                    f"SELECT {_SELECT_COLS} FROM terminal_attachments "
+                    "WHERE anchor_driver = ? AND anchor_incarnation = ? "
+                    "AND (anchor_tab_id = ? OR anchor_pane_id = ?) "
+                    "ORDER BY updated_at DESC, attachment_id DESC",
+                    (driver, incarnation, tab_id, pane_id),
+                ).fetchall()
+            elif tab_id is not None:
+                rows = conn.execute(
+                    f"SELECT {_SELECT_COLS} FROM terminal_attachments "
+                    "WHERE anchor_driver = ? AND anchor_incarnation = ? AND anchor_tab_id = ? "
+                    "ORDER BY updated_at DESC, attachment_id DESC",
+                    (driver, incarnation, tab_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT {_SELECT_COLS} FROM terminal_attachments "
+                    "WHERE anchor_driver = ? AND anchor_incarnation = ? AND anchor_pane_id = ? "
+                    "ORDER BY updated_at DESC, attachment_id DESC",
+                    (driver, incarnation, pane_id),
+                ).fetchall()
+            atts = [_row_to_attachment(r) for r in rows]
+            return [a for a in atts if self._pid_alive(a.wrapper_pid)]
 
     def register(
         self,
         attachment: TerminalAttachment,
         *,
         now_wall: float | None = None,
+        deadline: float | None = None,
     ) -> TerminalAttachment:
         now = time.time() if now_wall is None else now_wall
         rec = replace(
@@ -328,6 +403,12 @@ class TerminalAttachmentStore:
         )
         if self.path is None:
             with self._lock:
+                existing = self._memory.get(rec.attachment_id)
+                if existing is not None and not _same_owner_and_anchor(existing, rec):
+                    raise TerminalControlError(
+                        f"attachment_id {rec.attachment_id!r} is already bound to a different owner or terminal anchor",
+                        code="invalid-request",
+                    )
                 self._prune_dead_memory_locked()
                 # Replace any older attachment bound to the exact same terminal pane anchor.
                 if rec.anchor_driver and rec.anchor_incarnation and rec.anchor_pane_id is not None:
@@ -346,9 +427,18 @@ class TerminalAttachmentStore:
                         self._memory.pop(item.attachment_id, None)
             return rec
 
-        with self._open_conn() as conn:
+        with self._open_conn(deadline=deadline, write=True) as conn:
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
+                existing_row = conn.execute(
+                    f"SELECT {_SELECT_COLS} FROM terminal_attachments WHERE attachment_id = ?",
+                    (rec.attachment_id,),
+                ).fetchone()
+                if existing_row is not None and not _same_owner_and_anchor(_row_to_attachment(existing_row), rec):
+                    raise TerminalControlError(
+                        f"attachment_id {rec.attachment_id!r} is already bound to a different owner or terminal anchor",
+                        code="invalid-request",
+                    )
                 if rec.anchor_driver and rec.anchor_incarnation and rec.anchor_pane_id is not None:
                     conn.execute(
                         "DELETE FROM terminal_attachments "
@@ -356,15 +446,13 @@ class TerminalAttachmentStore:
                         (rec.anchor_driver, rec.anchor_incarnation, rec.anchor_pane_id),
                     )
                 conn.execute(
-                    "INSERT OR REPLACE INTO terminal_attachments("
-                    "attachment_id, origin_env_id, worktree_id, machine, env, tab_title, "
-                    "wrapper_pid, anchor_driver, anchor_incarnation, anchor_pane_id, anchor_session, "
-                    "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    f"INSERT OR REPLACE INTO terminal_attachments({_SELECT_COLS}) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         rec.attachment_id, rec.origin_env_id, rec.worktree_id, rec.machine,
                         rec.env, rec.tab_title, rec.wrapper_pid, rec.anchor_driver,
-                        rec.anchor_incarnation, rec.anchor_pane_id, rec.anchor_session,
-                        rec.created_at, rec.updated_at,
+                        rec.anchor_incarnation, rec.anchor_pane_id, rec.anchor_tab_id,
+                        rec.anchor_session, rec.created_at, rec.updated_at,
                     ),
                 )
                 conn.execute(
@@ -374,17 +462,17 @@ class TerminalAttachmentStore:
                 )
         return rec
 
-    def release(self, attachment_id: str) -> TerminalAttachment | None:
+    def release(self, attachment_id: str, *, deadline: float | None = None) -> TerminalAttachment | None:
         if self.path is None:
             with self._lock:
                 return self._memory.pop(attachment_id, None)
-        with self._open_conn() as conn:
+        if not self.path.exists():
+            return None
+        with self._open_conn(deadline=deadline, write=True) as conn:
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
-                    "SELECT attachment_id, origin_env_id, worktree_id, machine, env, tab_title, "
-                    "wrapper_pid, anchor_driver, anchor_incarnation, anchor_pane_id, anchor_session, "
-                    "created_at, updated_at FROM terminal_attachments WHERE attachment_id = ?",
+                    f"SELECT {_SELECT_COLS} FROM terminal_attachments WHERE attachment_id = ?",
                     (attachment_id,),
                 ).fetchone()
                 if row is None:
@@ -395,49 +483,83 @@ class TerminalAttachmentStore:
                 )
                 return _row_to_attachment(row)
 
-    def list_live(self) -> tuple[list[TerminalAttachment], list[TerminalAttachment]]:
-        """Return ``(live_attachments, reaped_dead_attachments)``."""
+    def list_live(
+        self,
+        *,
+        deadline: float | None = None,
+    ) -> tuple[list[TerminalAttachment], list[TerminalAttachment]]:
+        """Return ``(live_attachments, reaped_dead_attachments)`` without writing unless reaping."""
         if self.path is None:
             with self._lock:
                 reaped = self._prune_dead_memory_locked()
                 live = sorted(self._memory.values(), key=lambda a: (a.created_at, a.attachment_id))
                 return live, reaped
-        with self._open_conn() as conn:
-            with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                rows = conn.execute(
-                    "SELECT attachment_id, origin_env_id, worktree_id, machine, env, tab_title, "
-                    "wrapper_pid, anchor_driver, anchor_incarnation, anchor_pane_id, anchor_session, "
-                    "created_at, updated_at FROM terminal_attachments ORDER BY created_at ASC, attachment_id ASC"
-                ).fetchall()
-                all_atts = [_row_to_attachment(r) for r in rows]
-                live_rows: list[TerminalAttachment] = []
-                reaped_rows: list[TerminalAttachment] = []
-                for item in all_atts:
-                    if self._pid_alive(item.wrapper_pid):
-                        live_rows.append(item)
-                    else:
-                        reaped_rows.append(item)
-                if reaped_rows:
+        if not self.path.exists():
+            return [], []
+        with self._open_conn(deadline=deadline, write=False) as conn:
+            rows = conn.execute(
+                f"SELECT {_SELECT_COLS} FROM terminal_attachments ORDER BY created_at ASC, attachment_id ASC"
+            ).fetchall()
+        all_atts = [_row_to_attachment(r) for r in rows]
+        live_rows: list[TerminalAttachment] = []
+        reaped_rows: list[TerminalAttachment] = []
+        for item in all_atts:
+            if self._pid_alive(item.wrapper_pid):
+                live_rows.append(item)
+            else:
+                reaped_rows.append(item)
+        if reaped_rows:
+            with self._open_conn(deadline=deadline, write=True) as conn:
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
                     conn.executemany(
-                        "DELETE FROM terminal_attachments WHERE attachment_id = ?",
-                        [(item.attachment_id,) for item in reaped_rows],
+                        "DELETE FROM terminal_attachments WHERE attachment_id = ? AND wrapper_pid = ?",
+                        [(item.attachment_id, item.wrapper_pid) for item in reaped_rows],
                     )
-                return live_rows, reaped_rows
+        return live_rows, reaped_rows
 
 
 def reap_and_clear_attachments(
     store: TerminalAttachmentStore,
     backend: TerminalBackend,
+    *,
+    deadline: float | None = None,
 ) -> list[TerminalAttachment]:
-    """Reap dead attachments and clear their titles; degrade to ``[]`` on store failure."""
+    """Reap dead attachments and clear their titles within *deadline*; degrade on store failure."""
     try:
-        live_atts, reaped_atts = store.list_live()
+        live_atts, reaped_atts = store.list_live(deadline=deadline)
     except TerminalControlError:
         return []
     for dead in reaped_atts:
-        clear_attachment_title(store, backend, dead)
+        if deadline is not None and deadline - time.monotonic() < 0.1:
+            break
+        clear_attachment_title(store, backend, dead, deadline=deadline)
     return live_atts
+
+
+def list_panes_snapshot(
+    store: TerminalAttachmentStore,
+    backend: TerminalBackend,
+    *,
+    timeout_s: float | None = None,
+) -> tuple[list[TerminalPane], str | None]:
+    """Reap dead leases, list backend panes within one monotonic budget, and enrich."""
+    deadline = (time.monotonic() + timeout_s) if timeout_s is not None else None
+    live_atts = reap_and_clear_attachments(store, backend, deadline=deadline)
+    list_timeout = timeout_s
+    if deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem < 0.05:
+            raise TerminalControlError("operation budget exhausted before listing terminal panes", code="timeout")
+        list_timeout = rem
+    with_inc = getattr(backend, "list_panes_with_incarnation", None)
+    panes, serving_inc = (
+        with_inc(timeout_s=list_timeout) if callable(with_inc)
+        else (backend.list_panes(timeout_s=list_timeout), backend.incarnation())
+    )
+    return enrich_panes_with_attachments(
+        panes, live_atts, backend_name=backend.name, serving_incarnation=serving_inc,
+    ), serving_inc
 
 
 def enrich_panes_with_attachments(
@@ -491,7 +613,7 @@ def enrich_panes_with_attachments(
 _ATTACH_REGISTER_FIELDS = frozenset({
     "contract_version", "op", "attachment_id", "origin_env_id", "worktree_id",
     "machine", "env", "tab_title", "wrapper_pid",
-    "anchor_driver", "anchor_incarnation", "anchor_pane_id", "anchor_session",
+    "anchor_driver", "anchor_incarnation", "anchor_pane_id", "anchor_tab_id", "anchor_session",
 })
 _ATTACH_RELEASE_FIELDS = frozenset({"contract_version", "op", "attachment_id"})
 _ATTACH_LIST_FIELDS = frozenset({"contract_version", "op", "worktree_id", "origin_env_id"})
@@ -513,6 +635,7 @@ def _maybe_sync_attachment_title(
     att: TerminalAttachment,
     *,
     title: str,
+    deadline: float | None = None,
 ) -> bool:
     """Best-effort presentation update via the active driver when anchor matches incarnation."""
     if (
@@ -523,58 +646,109 @@ def _maybe_sync_attachment_title(
         or not att.anchor_incarnation
     ):
         return False
+    rem: float | None = None
+    if deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem < 0.05:
+            return False
     try:
         current_inc = backend.incarnation()
         if current_inc != att.anchor_incarnation:
             return False
-        backend.set_tab_title(
-            att.anchor_pane_id,
-            title,
-            expected_incarnation=att.anchor_incarnation,
-        )
+        fn = backend.set_tab_title
+        kwargs: dict[str, Any] = {"expected_incarnation": att.anchor_incarnation}
+        if rem is not None and "timeout_s" in inspect.signature(fn).parameters:
+            kwargs["timeout_s"] = rem
+        fn(att.anchor_pane_id, title, **kwargs)
         return True
     except TerminalControlError:
         return False
+
+
+def _resolve_anchor_tab_id(
+    backend: TerminalBackend,
+    *,
+    driver: str,
+    incarnation: str,
+    pane_id: int | None,
+) -> int | None:
+    if (
+        pane_id is None
+        or not driver
+        or not incarnation
+        or driver != backend.name
+        or "list" not in backend_supported_ops(backend)
+    ):
+        return None
+    try:
+        if backend.incarnation() != incarnation:
+            return None
+        for pane in backend.list_panes():
+            if pane.pane_id == pane_id:
+                return pane.tab_id
+    except TerminalControlError:
+        return None
+    return None
 
 
 def apply_attachment_title(
     store: TerminalAttachmentStore,
     backend: TerminalBackend,
     att: TerminalAttachment,
+    *,
+    deadline: float | None = None,
 ) -> bool:
-    """Apply *att*'s tab title under its per-anchor lock if *att* still owns that anchor."""
-    key = _anchor_key(att)
+    """Apply *att*'s tab title under its tab-scoped lock if *att* still owns the title."""
+    key = _title_scope_key(att)
     if key is None or not att.tab_title:
         return False
     holder = store.get_anchor_lock(key)
     with holder.lock:
         try:
-            current = store.current_for_anchor(*key)
+            live = store.live_for_title_scope(
+                att.anchor_driver,
+                att.anchor_incarnation,
+                pane_id=att.anchor_pane_id,
+                tab_id=att.anchor_tab_id,
+                deadline=deadline,
+            )
         except TerminalControlError:
             return False
-        if current is None or current.attachment_id != att.attachment_id:
+        titled = [item for item in live if item.tab_title]
+        if not titled or titled[0].attachment_id != att.attachment_id:
             return False
-        return _maybe_sync_attachment_title(backend, att, title=att.tab_title)
+        return _maybe_sync_attachment_title(backend, att, title=att.tab_title, deadline=deadline)
 
 
 def clear_attachment_title(
     store: TerminalAttachmentStore,
     backend: TerminalBackend,
     att: TerminalAttachment,
+    *,
+    deadline: float | None = None,
 ) -> bool:
-    """Clear *att*'s anchor tab title under its per-anchor lock only if no live attachment replaced it."""
-    key = _anchor_key(att)
+    """Clear tab title under tab lock when empty, or restore a surviving split-pane attachment's title."""
+    key = _title_scope_key(att)
     if key is None:
         return False
     holder = store.get_anchor_lock(key)
     with holder.lock:
         try:
-            current = store.current_for_anchor(*key)
+            survivors = store.live_for_title_scope(
+                att.anchor_driver,
+                att.anchor_incarnation,
+                pane_id=att.anchor_pane_id,
+                tab_id=att.anchor_tab_id,
+                deadline=deadline,
+            )
         except TerminalControlError:
             return False
-        if current is not None:
+        if survivors:
+            keeper = next((item for item in survivors if item.tab_title), None)
+            if keeper is not None and att.tab_title:
+                _maybe_sync_attachment_title(backend, keeper, title=keeper.tab_title, deadline=deadline)
             return False
-        return _maybe_sync_attachment_title(backend, att, title="")
+        return _maybe_sync_attachment_title(backend, att, title="", deadline=deadline)
 
 
 def dispatch_attach_op(
@@ -598,6 +772,9 @@ def dispatch_attach_op(
         raw_pane = payload.get("anchor_pane_id")
         if raw_pane is not None and (type(raw_pane) is not int or raw_pane < 0):
             raise TerminalControlError("invalid anchor_pane_id: expected non-negative integer")
+        raw_tab = payload.get("anchor_tab_id")
+        if raw_tab is not None and (type(raw_tab) is not int or raw_tab < 0):
+            raise TerminalControlError("invalid anchor_tab_id: expected non-negative integer")
         att_id = _opt_str(payload.get("attachment_id"), "attachment_id", max_len=128) or new_attachment_id()
         origin = _opt_str(payload.get("origin_env_id"), "origin_env_id", max_len=128).lower()
         machine = _opt_str(payload.get("machine"), "machine", max_len=128)
@@ -606,6 +783,15 @@ def dispatch_attach_op(
             machine, _, env_from_origin = origin.partition(":")
             env_label = env_label or env_from_origin
         tab_title = _opt_str(payload.get("tab_title"), "tab_title", max_len=256)
+        anchor_driver = _opt_str(payload.get("anchor_driver"), "anchor_driver", max_len=64).lower()
+        anchor_inc = _opt_str(payload.get("anchor_incarnation"), "anchor_incarnation", max_len=512)
+        anchor_tab_id = (
+            raw_tab
+            if raw_tab is not None
+            else _resolve_anchor_tab_id(
+                backend, driver=anchor_driver, incarnation=anchor_inc, pane_id=raw_pane,
+            )
+        )
         att = TerminalAttachment(
             attachment_id=att_id,
             origin_env_id=origin,
@@ -614,9 +800,10 @@ def dispatch_attach_op(
             env=env_label,
             tab_title=tab_title,
             wrapper_pid=raw_pid,
-            anchor_driver=_opt_str(payload.get("anchor_driver"), "anchor_driver", max_len=64).lower(),
-            anchor_incarnation=_opt_str(payload.get("anchor_incarnation"), "anchor_incarnation", max_len=512),
+            anchor_driver=anchor_driver,
+            anchor_incarnation=anchor_inc,
             anchor_pane_id=raw_pane,
+            anchor_tab_id=anchor_tab_id,
             anchor_session=_opt_str(payload.get("anchor_session"), "anchor_session", max_len=256),
         )
         stored = store.register(att)

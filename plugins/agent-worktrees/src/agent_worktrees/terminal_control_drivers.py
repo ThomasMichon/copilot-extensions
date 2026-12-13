@@ -830,8 +830,10 @@ class KonsoleBackend:
         title: str,
         *,
         expected_incarnation: str | None = None,
+        timeout_s: float | None = None,
     ) -> None:
-        deadline = time.monotonic() + self._timeout_s
+        budget = self._timeout_s if timeout_s is None else max(0.05, float(timeout_s))
+        deadline = time.monotonic() + budget
         qdbus, service = self._require_dbus_service(
             deadline=deadline, expected_incarnation=expected_incarnation,
         )
