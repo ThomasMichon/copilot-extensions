@@ -49,8 +49,35 @@ def plan(
         args += ["--stage-launch-seed", "--seed=" + seed]
     if copilot_args:
         args += ["--", *copilot_args]
+    entry = selected.entry
+    raw_machine = (
+        entry.get("machine") or entry.get("key")
+        if isinstance(entry, dict)
+        else (getattr(entry, "machine", None) or getattr(entry, "key", None))
+    )
+    target_machine = str(raw_machine or machine or "").strip()
+    raw_env = (
+        entry.get("execution_platform") or entry.get("env")
+        if isinstance(entry, dict)
+        else (getattr(entry, "execution_platform", None) or getattr(entry, "env", None))
+    )
+    target_env = str(raw_env or environment or "").strip()
+    origin_env_id = (
+        f"{target_machine.lower()}:{target_env.lower()}"
+        if target_machine and target_env else ""
+    )
+    tab_title = ""
+    if worktree_id:
+        from . import terminal_bridge
+
+        badge = terminal_bridge.format_machine_tag(target_machine, target_env).strip("[]")
+        tab_title = f"[{badge}] {worktree_id}" if badge else worktree_id
     return {
         "action": "remote", "ssh_alias": alias,
         "remote_command": shell_command(shell, [project, *args]),
         "worktree_id": worktree_id, "remote_terminal_handoff_version": 1,
+        "target_machine": target_machine,
+        "target_env": target_env,
+        "origin_env_id": origin_env_id,
+        "tab_title": tab_title,
     }

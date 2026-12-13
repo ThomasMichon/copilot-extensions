@@ -261,4 +261,9 @@ def open_venue(provider: str, venue: str) -> int:
         print(f"error: '{provider}' is not on PATH." if provider
               else "error: missing provider/venue for open-venue.")
         return 1
+    from . import relocated_launch, terminal_launch as _tl
+
+    script = relocated_launch._relocated_launch_script()
+    if script is not None and (not _windows_host() or _tl.available()):
+        return relocated_launch._run_relocated_venue_launch(provider, venue, binstub, script)
     return subprocess.run([binstub, "copilot", venue]).returncode

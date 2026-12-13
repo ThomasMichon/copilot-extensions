@@ -20,6 +20,89 @@ $script:LaunchProject = $null
 $ErrorActionPreference = 'Stop'
 
 # ---------------------------------------------------------------------------
+# Terminal-agnostic remote SSH attachment wrapper (zero Python held open).
+# Registers a live attachment lease in local status-monitor before running ssh,
+# and releases it unconditionally in finally so exit/detach leaves no ghost tab.
+# ---------------------------------------------------------------------------
+function Invoke-RemoteAttachWithLease {
+    param(
+        [string]$WorktreeId = '',
+        [string]$OriginEnvId = '',
+        [string]$Machine = '',
+        [string]$EnvLabel = '',
+        [string]$TabTitle = '',
+        [Parameter(Mandatory)][string[]]$CommandArgv
+    )
+    $attId = ''
+    $awBin = $null
+    if (-not [string]::IsNullOrWhiteSpace($WorktreeId)) {
+        $awCmd = Get-Command 'agent-worktrees' -ErrorAction SilentlyContinue
+        if ($awCmd) {
+            $awBin = $awCmd.Source
+            $candidateId = 'att-' + ([guid]::NewGuid().ToString('N').Substring(0, 16))
+            $regArgs = @(
+                'terminal', '--timeout', '1.5', 'attach-register',
+                '--worktree-id', $WorktreeId,
+                '--wrapper-pid', "$PID",
+                '--attachment-id', $candidateId,
+                '--json'
+            )
+            if (-not [string]::IsNullOrWhiteSpace($OriginEnvId)) { $regArgs += @('--origin-env-id', $OriginEnvId) }
+            if (-not [string]::IsNullOrWhiteSpace($Machine)) { $regArgs += @('--machine', $Machine) }
+            if (-not [string]::IsNullOrWhiteSpace($EnvLabel)) { $regArgs += @('--env', $EnvLabel) }
+            if (-not [string]::IsNullOrWhiteSpace($TabTitle)) { $regArgs += @('--tab-title', $TabTitle) }
+            try {
+                & $awBin @regArgs *> $null
+                if ($LASTEXITCODE -eq 0) { $attId = $candidateId }
+            } catch {}
+        }
+    }
+    $sshExit = 0
+    try {
+        $exe = $CommandArgv[0]
+        $rest = if ($CommandArgv.Length -gt 1) { @($CommandArgv[1..($CommandArgv.Length - 1)]) } else { @() }
+        & $exe @rest
+        $sshExit = $LASTEXITCODE
+    } finally {
+        if ($attId -and $awBin) {
+            try {
+                & $awBin terminal --timeout 1.5 attach-release --attachment-id $attId --json *> $null
+            } catch {}
+        }
+    }
+    return $sshExit
+}
+
+if ($CopilotArgs.Length -ge 1 -and $CopilotArgs[0] -ceq '--remote-attach') {
+    $raWt = ''; $raOrigin = ''; $raMachine = ''; $raEnv = ''; $raTitle = ''
+    $raCmd = @()
+    $idx = 1
+    while ($idx -lt $CopilotArgs.Length) {
+        $tok = [string]$CopilotArgs[$idx]
+        if ($tok -ceq '--') {
+            if ($idx + 1 -lt $CopilotArgs.Length) {
+                $raCmd = @($CopilotArgs[($idx + 1)..($CopilotArgs.Length - 1)])
+            }
+            break
+        }
+        switch -CaseSensitive ($tok) {
+            '--worktree-id'   { $idx++; if ($idx -lt $CopilotArgs.Length) { $raWt = [string]$CopilotArgs[$idx] } }
+            '--origin-env-id' { $idx++; if ($idx -lt $CopilotArgs.Length) { $raOrigin = [string]$CopilotArgs[$idx] } }
+            '--machine'       { $idx++; if ($idx -lt $CopilotArgs.Length) { $raMachine = [string]$CopilotArgs[$idx] } }
+            '--env'           { $idx++; if ($idx -lt $CopilotArgs.Length) { $raEnv = [string]$CopilotArgs[$idx] } }
+            '--tab-title'     { $idx++; if ($idx -lt $CopilotArgs.Length) { $raTitle = [string]$CopilotArgs[$idx] } }
+        }
+        $idx++
+    }
+    if ($raCmd.Length -eq 0) {
+        [Console]::Error.WriteLine('error: --remote-attach requires a command after --')
+        exit 2
+    }
+    $rc = Invoke-RemoteAttachWithLease -WorktreeId $raWt -OriginEnvId $raOrigin -Machine $raMachine -EnvLabel $raEnv -TabTitle $raTitle -CommandArgv $raCmd
+    exit $rc
+}
+
+# ---------------------------------------------------------------------------
 # Setup log — per-launch log file with PID disambiguation
 # ---------------------------------------------------------------------------
 $script:SetupLogDir = Join-Path $env:TEMP 'worktree-setup-logs'
@@ -1014,9 +1097,14 @@ if ($plan.action -eq 'remote') {
     $remoteCmd = $plan.remote_command
     Write-SetupLog "Handing off to remote machine: $($plan.display_name) via $sshAlias"
     Write-Host "Connecting to $($plan.display_name)..." -ForegroundColor Cyan
-    # exec ssh with TTY allocation; the remote binstub takes over
-    & ssh -t $sshAlias $remoteCmd
-    exit $LASTEXITCODE
+    $rc = Invoke-RemoteAttachWithLease `
+        -WorktreeId ([string]($plan.worktree_id)) `
+        -OriginEnvId ([string]($plan.origin_env_id)) `
+        -Machine ([string]($plan.target_machine)) `
+        -EnvLabel ([string]($plan.target_env)) `
+        -TabTitle ([string]($plan.tab_title)) `
+        -CommandArgv @('ssh', '-t', $sshAlias, $remoteCmd)
+    exit $rc
 }
 
 # ── Picker refresh: apply the staged update, then relaunch (#1430) ───────

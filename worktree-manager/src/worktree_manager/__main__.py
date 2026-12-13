@@ -64,7 +64,7 @@ from .harness_state import (
     user_enabled_plugins,
 )
 from .model import Model, build_model, coverage, effective_prereqs
-from .relocated_launch import _relocated_launch_script, _run_relocated_mux_launch
+from .relocated_launch import _relocated_launch_script, _run_relocated_mux_launch, dispatch_remote_launch
 from .self_install import self_install
 from .self_install import status as self_status
 from .self_install_runtime import local_bin_hint
@@ -1340,10 +1340,7 @@ def _execute_launch(req: LaunchRequest) -> int:
         if use_ahp:
             print("error: AHP is supported only for same-machine launches")
             return launch_observations.refuse(attempt_id)
-        remote_plan = plan
-        return launch_observations.launch(
-            attempt_id, lambda: launcher.launch(remote_plan, want_mux=not getattr(req, "no_mux", False)),
-        )
+        return dispatch_remote_launch(plan, attempt_id=attempt_id, want_mux=not getattr(req, "no_mux", False))
     if not backend_checked:
         try:
             use_ahp = launcher.uses_ahp(req, str(getattr(plan, "worktree_id", None) or ""))
