@@ -26,9 +26,12 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 
 import agent_killswitch as ks
 import pytest
+from agent_remote_driver.session_host.client import SessionHostClient
 from fastapi.testclient import TestClient
 
-from agent_bridge import acquisition_launch_owner, interleave_points, owned_workspace
+from agent_bridge import (
+    acquisition_launch_owner, interleave_points, owned_workspace, session_manager,
+)
 from agent_bridge.acp_agent import BridgeAgent
 from agent_bridge.app import create_app
 from agent_bridge.core_v2.actor_types import SessionState
@@ -1317,3 +1320,135 @@ async def test_forced_reaping_stop_frees_an_unsettled_adopted_host(
 
     reap.assert_awaited_once()
     assert s.status == SessionStatus.STOPPED
+
+
+# -- work reported during the DETACH, and real reattaches --------------------
+
+
+@pytest.mark.asyncio
+async def test_reaping_stop_keeps_host_with_work_reported_during_detach(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A reaping stop detaches non-reapable (it reaps the Host itself afterwards), so a
+    # background task reported while the DETACH is awaited still marks the launch.
+    mgr = _mgr(tmp_path)
+    _s, client, reap = _busy_ready_session(mgr, monkeypatch)
+    detached: list[bool] = []
+
+    async def detach(reapable: bool) -> None:
+        detached.append(reapable)
+        _start_background_task(client)
+
+    client.session_host_client.detach = AsyncMock(side_effect=detach)
+
+    await mgr.stop_session("s1", reap_host=True)
+
+    assert detached == [False]
+    reap.assert_not_awaited()
+    index = mgr._host_index
+    assert index is not None and is_unreapable(index.get("s1"))
+    await _assert_successor_keeps_marked_launch(mgr, tmp_path, monkeypatch)
+
+
+def _reattachable(
+    mgr: SessionManager, monkeypatch: pytest.MonkeyPatch, *, hosted: bool,
+) -> tuple[Session, HostRecord]:
+    """A stopped session whose live Host a restarted bridge reattaches (I/O faked)."""
+    target = (
+        SpawnTarget(type="command", spawn_command=["provider", "--stdio"]) if hosted
+        else SpawnTarget(type="local", cwd="/tmp/x")
+    )
+    s = Session("s1", "s1", target)
+    s.status, s.acp_session_id, s.turn_count = SessionStatus.STOPPED, "native-1", 1
+    mgr._sessions["s1"] = s
+    mgr.db.create_session(
+        "s1", "s1", None, target.cwd, target.type, "stopped", time.time(),
+        acp_session_id="native-1", target_json=target.to_json(),
+    )
+    extra: dict[str, Any] = (
+        {"hosted_transport": "command", "host_process_start": "h", "child_process_start": "c"}
+        if hosted else {}
+    )
+    rec = HostRecord(
+        session_id="s1", port=49_998, host_pid=999_970, child_pid=999_971,
+        host_version="test", state_file="host.json", created_at=time.time(), nonce="nonce",
+        extra=extra,
+    )
+    index = mgr._host_index
+    assert index is not None
+    index.register(rec)
+    host = AsyncMock()
+    host.attach.return_value = SimpleNamespace(
+        max_seq=0, child_pid=999_971, preference_receipt=None,
+    )
+    streams = SimpleNamespace(
+        reader=object(), writer=object(), child_exit_code=None, aclose=AsyncMock(),
+    )
+    monkeypatch.setattr(mgr, "_rec_host_alive", lambda _rec: True)
+    monkeypatch.setattr(mgr, "_rec_child_alive", lambda _rec: True)
+    monkeypatch.setattr(mgr, "_ensure_forward", AsyncMock())
+    monkeypatch.setattr(SessionHostClient, "connect", AsyncMock(return_value=host))
+    monkeypatch.setattr(
+        "agent_bridge.session_host.acp_adapter.open_acp_streams",
+        AsyncMock(return_value=streams),
+    )
+    real = session_manager.AcpClient
+
+    def adopt(**kwargs: Any) -> Any:
+        client: Any = real(**kwargs)
+        client.start_streams = AsyncMock()
+        return client
+
+    monkeypatch.setattr(session_manager, "AcpClient", adopt)
+    return s, rec
+
+
+@pytest.mark.asyncio
+async def test_reattached_local_launch_is_durably_marked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A restart-adopted local agent may run sub-agents this bridge cannot see: the
+    # mark is on disk before the client is published, and outlives its settled turn.
+    mgr = _mgr(tmp_path)
+    s, rec = _reattachable(mgr, monkeypatch, hosted=False)
+
+    assert await mgr._reattach_one(rec, s, new_status=SessionStatus.IDLE)
+
+    reloaded = HostIndex(tmp_path / "hosts" / "index.json")
+    assert is_unreapable(reloaded.get("s1"))
+    client: Any = s.client
+    client.adopted_hosted_turn = False  # its adopted turn settled
+    stop = AsyncMock()
+    monkeypatch.setattr(mgr, "stop_session", stop)
+    agent = BridgeAgent(mgr, default_agent="test-agent")
+    agent._owned_sessions.add("s1")
+    await agent.cleanup()
+    stop.assert_awaited_once_with("s1", reap_host=False)
+
+
+@pytest.mark.asyncio
+async def test_reattach_publishes_nothing_when_the_mark_cannot_be_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr = _mgr(tmp_path)
+    s, rec = _reattachable(mgr, monkeypatch, hosted=False)
+    _break_index_storage(mgr, monkeypatch)
+
+    with pytest.raises(LaunchFencePendingError):
+        await mgr._reattach_one(rec, s, new_status=SessionStatus.IDLE)
+
+    assert s.client is None and s.status == SessionStatus.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_reattached_hosted_command_launch_stays_unmarked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A hosted command transport runs no hidden sub-agents: its settled turn frees it.
+    mgr = _mgr(tmp_path)
+    s, rec = _reattachable(mgr, monkeypatch, hosted=True)
+
+    assert await mgr._reattach_one(rec, s, new_status=SessionStatus.IDLE)
+
+    index = mgr._host_index
+    assert index is not None and not is_unreapable(index.get("s1"))

@@ -52,7 +52,8 @@ class _SessionLifecycleMixin:
     async def _quiesce_session(
         self, session: Session, *, cancel_turn: bool = True, preserve_host: bool = False,
         preserve_workspace: bool = False, preserve_if_busy: bool = False,
-        expected_native_session_id: str | None = None, launch_rec: Any = None,
+        defer_host_reap: bool = False, expected_native_session_id: str | None = None,
+        launch_rec: Any = None,
     ) -> bool:
         """Best-effort teardown of a session's in-flight prompt + ACP client.
 
@@ -67,9 +68,9 @@ class _SessionLifecycleMixin:
         and the host + child + turn survive for reattach.
 
         ``preserve_if_busy`` (a non-forced stop): background work or an unsettled
-        adopted turn found once the turn is settled and its task cancelled marks
-        ``launch_rec`` unreapable before the detach (raising, client and Host kept, if
-        unflushable).
+        adopted turn found once the turn is settled and its task cancelled, or during
+        the DETACH, marks ``launch_rec`` unreapable before the client goes (raising,
+        client and Host kept, if unflushable). ``defer_host_reap``: DETACH non-reapable.
         """
         self = cast("SessionManager", self)
 
@@ -83,9 +84,8 @@ class _SessionLifecycleMixin:
 
         require_exact_client()
 
-        # The stop's fence already committed, so an unsent prompt is never sent. A
-        # stop lets its turn settle first; the Host is detached only once any work
-        # found is durably marked (an unmarkable launch keeps client and Host).
+        # The stop's fence committed: an unsent prompt is never sent. A stop lets its
+        # turn settle first; the Host is detached only once found work is durably marked.
         if expected_native_session_id is None and cancel_turn and session._stop_settling:
             await self._settle_stopped_turn(session)
         detached_early = expected_native_session_id is None and preserve_host
@@ -120,14 +120,18 @@ class _SessionLifecycleMixin:
                     with contextlib.suppress(BaseException):
                         await task
         require_exact_client()
-        busy = preserve_if_busy and (
-            is_adopted(session.client) or session.has_active_background_tasks)
-        if busy:  # mark the launch before the detach; unmarkable, this raises first
+
+        def found_work() -> bool:
+            return preserve_if_busy and (
+                is_adopted(session.client) or session.has_active_background_tasks)
+
+        if busy := found_work():  # mark the launch before the detach; unmarkable, raises first
             await self._persist_unreapable(session.session_id, launch_rec)
-        if not detached_early:
-            await self._detach_host(
-                session, preserve_host=expected_native_session_id is not None or busy,
-            )
+        if not detached_early:  # a reaping stop reaps the Host itself, after the DETACH
+            await self._detach_host(session, preserve_host=(
+                expected_native_session_id is not None or busy or defer_host_reap))
+            if not busy and (busy := found_work()):  # work reported during the DETACH
+                await self._persist_unreapable(session.session_id, launch_rec)
         require_exact_client()
         if session.client:
             from .remote_relationships import client_quiescent, owned
@@ -478,14 +482,12 @@ class _SessionLifecycleMixin:
             stop_token = self._db.request_cold_recovery_stop(session_id)
             session.background_recovery_enabled = False
 
-        # Resume takes lifecycle before Codespace ownership (fresh Codespace admission
-        # takes only ownership; owned SSH startup is a disjoint path).
+        # Resume takes lifecycle before Codespace ownership; owned SSH startup is disjoint.
         async with contextlib.AsyncExitStack() as locks:
             try:
                 if exact:
                     await before_deadline(locks.enter_async_context(session._turn_start_lock))
-                # Fenced before the lifecycle wait (an admission holding only the
-                # turn-start lock re-checks); an admitted prompt drops on commit.
+                # Fenced before the lifecycle wait; an admitted prompt drops on commit.
                 fence = locks.enter_context(teardown_fence(session, defer_send=True))
                 await checkpoint("stop.fenced", session_id=session_id)
                 await before_deadline(locks.enter_async_context(session._lifecycle_lock))
@@ -545,6 +547,7 @@ class _SessionLifecycleMixin:
                         session, cancel_turn=cancel_turn,
                         preserve_host=allow_background_recovery and not reap_host,
                         preserve_if_busy=not force, launch_rec=rec,
+                        defer_host_reap=reap_host and not force,
                     )
             except BaseException as exc:
                 if exact and isinstance(exc, Exception):
@@ -561,7 +564,6 @@ class _SessionLifecycleMixin:
                     require_exact_stop()
                 except ValueError as exc:
                     raise RuntimeError("native_stop_unconfirmed") from exc
-            # Work that survived the stop keeps its Host: its launch is marked (durably).
             preserve_work = not force and (busy or (rec is not None and is_unreapable(rec)))
             relays: list[Any] = []
 
