@@ -26,26 +26,8 @@ description: >
 
 # Agent-Bridge Control Plane
 
-> **Before you start — use the payload-local session command.**
-> The agent-bridge session command catalog supplies an exact `argv[0]` owned by
-> this plugin payload. Replace `<agent-bridge catalog argv[0]>` in interactive
-> bridge operations below with that path; never search `PATH` or substitute a
-> same-named command from another payload. Commands explicitly labeled as
-> management boundaries remain literal global-wrapper invocations. In
-> PowerShell, invoke the catalog path as
-> `& "<agent-bridge catalog argv[0]>" <args>`.
->
-> Cold legacy first use observes the packaged installation driver's fixed
-> `provision` action and works without agent-worktrees. Watch for
-> `::agent-provisioning::` on stderr: its status path is driver-owned progress,
-> not readiness or an ETA. Let it finish and surface exact failures rather
-> than improvising a toolchain install; caller exit does not cancel the owner.
->
-> If session-start hooks did not publish the catalog, enumerate installed
-> payloads for this plugin and fail unless exactly one exists. Invoke that
-> payload's `bin/agent-bridge` on POSIX or `bin\agent-bridge.cmd` on Windows
-> directly; never stamp or choose a global wrapper just to recover an in-session
-> command, and never choose the first match from multiple marketplaces.
+> **Readiness (`PATH`-first).** Invoke `agent-bridge` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder retained as a compatibility forwarder when `PATH` was not inherited).
+> First use may self-provision the runtime (~30-120s; watch for `::agent-provisioning::` on stderr). Let it finish and surface any exact provisioning failure rather than improvising a toolchain install.
 
 The session-start catalog is intentionally a **static breadcrumb**, not a
 topology snapshot. It maps the logical command to its owning payload and may
@@ -58,8 +40,8 @@ Start with `list` for both CLI and ACP conversations. Use `show` with an exact
 workspace handle or native session ID from that list. Keep the same scope:
 
 ```bash
-<agent-bridge catalog argv[0]> --project example list --json
-<agent-bridge catalog argv[0]> --project example show SESSION_ID --json
+agent-bridge --project example list --json
+agent-bridge --project example show SESSION_ID --json
 ```
 
 By default, the current directory selects the project. If you do not know the
@@ -100,7 +82,7 @@ for capability requirements and older-peer behavior.
 
 An isolated disconnect caused by a network disruption or a daemon restart during
 a plugin update is **expected**. Preserve and resume the **same** session. If its
-state is unclear, use `<agent-bridge catalog argv[0]> peek <sid>` first; do not assume it is wedged
+state is unclear, use `agent-bridge peek <sid>` first; do not assume it is wedged
 and do not clear, end, or replace it.
 
 For genuinely **unexpected** bridge, provider, or session behavior -- a resume
@@ -125,8 +107,8 @@ The default response is **preserve and file**, not diagnose or repair:
 2. Unless the operator explicitly requested diagnosis or remediation, **stop
    there**.
 3. When diagnosis is requested, use the guidebook's read-only sequence:
-   `<agent-bridge catalog argv[0]> status <sid>`, a bounded
-   `<agent-bridge catalog argv[0]> read <sid> --tail N`, then `peek` / persisted traces as
+   `agent-bridge status <sid>`, a bounded
+   `agent-bridge read <sid> --tail N`, then `peek` / persisted traces as
    applicable. Mutating steps still require explicit authorization.
 
 Do **not** stop/end/recreate a session, start a replacement session, restart or
@@ -154,8 +136,8 @@ existing conversation, copy its ID or worktree handle from `list`. Use the
 same `read` and `send` commands for CLI and ACP conversations:
 
 ```text
-<agent-bridge catalog argv[0]> read ID --host HOST --all-projects
-<agent-bridge catalog argv[0]> send ID "prompt" --host HOST --all-projects --no-wait
+agent-bridge read ID --host HOST --all-projects
+agent-bridge send ID "prompt" --host HOST --all-projects --no-wait
 ```
 
 Omit `--host` for a local conversation. Omit `--all-projects` if the target
@@ -171,7 +153,7 @@ use `send <agent-name> "prompt" --legacy-selector`. Never use the
 Task tool for live cross-boundary communication -- it cannot
 reach those bridge venues.
 
-Run `<agent-bridge catalog argv[0]> agents` to see the existing provider-discovery inventory. If
+Run `agent-bridge agents` to see the existing provider-discovery inventory. If
 your deployment includes a deployment-specific adapter skill (e.g.
 `multi-machine system-agent-bridge`), it will list the concrete machine and agent
 names for your environment.
@@ -197,8 +179,8 @@ hop uses the payload-local `send` operation on **its own local bridge** to reach
 next machine. The chain is:
 
 ```
-Machine A: <agent-bridge catalog argv[0]> send agent-on-B "relay this to C" --legacy-selector
-Machine B: <agent-bridge catalog argv[0]> send agent-on-C "the message" --legacy-selector
+Machine A: agent-bridge send agent-on-B "relay this to C" --legacy-selector
+Machine B: agent-bridge send agent-on-C "the message" --legacy-selector
 ```
 
 Each machine's bridge manages its own outbound connections. Do NOT
@@ -214,7 +196,7 @@ Each machine runs its own agent-bridge instance. By default it binds an
 **OS-assigned ephemeral** loopback port and advertises the actual port via its
 routing table (`active.json`), so nothing well-known is reserved and there is no
 Windows/WSL port collision to design around (dotfiles #694); clients discover
-the port (`<agent-bridge catalog argv[0]> status` prints it). The topology
+the port (`agent-bridge status` prints it). The topology
 is a mesh -- each instance manages outbound connections to other machines
 via SSH. Sessions are persistent (SQLite-backed) and survive service
 restarts.
@@ -267,7 +249,7 @@ recorded defaults.
 Before a **new** launch, consult the native owner instead of asking the operator
 to choose ACP versus CLI. An explicit task mode wins. First confirm support
 against the **selected runtime**, not the skill payload or package version:
-`<agent-bridge catalog argv[0]> config session-mode --help` must advertise
+`agent-bridge config session-mode --help` must advertise
 `agent-bridge.session-mode/v1`. If an older runtime rejects this verb or reports
 another contract, report unsupported preference capability and the need for an
 authorized runtime update. Do not guess a mode, ask a routine mode question,
@@ -275,7 +257,7 @@ automatically update/restart, or replace a retained session. Previously supporte
 operations on existing sessions remain available. Once supported, read:
 
 ```bash
-<agent-bridge catalog argv[0]> config session-mode --operator-repo "<absolute-config-repo-root>" --repo example --venue codespace --default acp --json
+agent-bridge config session-mode --operator-repo "<absolute-config-repo-root>" --repo example --venue codespace --default acp --json
 ```
 
 Omit `--operator-repo` when no operator configuration repository is configured.
@@ -283,9 +265,9 @@ Set on the operator's behalf only at an explicit destination. For machine-local
 global/venue policy and readback:
 
 ```bash
-<agent-bridge catalog argv[0]> config session-mode --machine-local --set acp --json
-<agent-bridge catalog argv[0]> config session-mode --machine-local --venue codespace --set cli --json
-<agent-bridge catalog argv[0]> config session-mode --venue codespace --json
+agent-bridge config session-mode --machine-local --set acp --json
+agent-bridge config session-mode --machine-local --venue codespace --set cli --json
+agent-bridge config session-mode --venue codespace --json
 ```
 
 For versioned policy, replace `--machine-local` with `--operator-repo
@@ -417,14 +399,14 @@ running (`agent-bridge start`). <!-- marketplace-isolation: allow service-manage
 The essential one is **send**:
 
 ```bash
-<agent-bridge catalog argv[0]> send <exact-workspace-or-conversation-id> "<prompt>"
-<agent-bridge catalog argv[0]> send <agent-profile> "<prompt>" --legacy-selector
-<agent-bridge catalog argv[0]> agents              # list cwd-project agents
-<agent-bridge catalog argv[0]> machines            # list cwd-project machines + SSH readiness
-<agent-bridge catalog argv[0]> --json agents       # --json is a TOP-LEVEL flag -- it must come
-<agent-bridge catalog argv[0]> --json machines     # BEFORE the subcommand, not after it; `agents --json` fails
-<agent-bridge catalog argv[0]> --project <repo> agents
-<agent-bridge catalog argv[0]> agents --all-projects
+agent-bridge send <exact-workspace-or-conversation-id> "<prompt>"
+agent-bridge send <agent-profile> "<prompt>" --legacy-selector
+agent-bridge agents              # list cwd-project agents
+agent-bridge machines            # list cwd-project machines + SSH readiness
+agent-bridge --json agents       # --json is a TOP-LEVEL flag -- it must come
+agent-bridge --json machines     # BEFORE the subcommand, not after it; `agents --json` fails
+agent-bridge --project <repo> agents
+agent-bridge agents --all-projects
 ```
 
 Core service setup is standalone. Optional sibling providers compose through
@@ -444,26 +426,26 @@ configuration, see `plugins/agent-bridge/docs/machine-config.md`.
 
 ```bash
 # Ask a remote agent to check something
-<agent-bridge catalog argv[0]> send server-wsl "Check disk space on /data" --legacy-selector
+agent-bridge send server-wsl "Check disk space on /data" --legacy-selector
 
 # Ask another agent to run a command
-<agent-bridge catalog argv[0]> send workstation-wsl "Run the test suite" --legacy-selector
+agent-bridge send workstation-wsl "Run the test suite" --legacy-selector
 ```
 
 ### Multi-Turn Conversation
 
 ```bash
 # Start a session
-<agent-bridge catalog argv[0]> send dev-wsl "Set up a new project" --no-wait --legacy-selector
+agent-bridge send dev-wsl "Set up a new project" --no-wait --legacy-selector
 
 # Check sessions to get the ID
-<agent-bridge catalog argv[0]> sessions --status running
+agent-bridge sessions --status running
 
 # Send follow-up
-<agent-bridge catalog argv[0]> send <session-id> "Now add the test framework"
+agent-bridge send <session-id> "Now add the test framework"
 
 # Stopping is not concluding: stop the process, keep the conversation resumable
-<agent-bridge catalog argv[0]> stop <session-id>
+agent-bridge stop <session-id>
 
 # Conclude (`end`) only during that worktree's finalization or an explicit
 # successor handoff; `end` deletes the retained Bridge session and events.
@@ -511,13 +493,13 @@ watch for it and unblock it:
 ```bash
 # `status` surfaces a parked question as an ASK: line with its fields + the
 # exact command to answer:
-<agent-bridge catalog argv[0]> status <sid>
+agent-bridge status <sid>
 #   ASK:     Which database engine should I use?
 #            fields: db*=postgres|mysql|sqlite
-#            answer: `<agent-bridge catalog argv[0]> answer <sid> --field <key>=<value> …`
+#            answer: `agent-bridge answer <sid> --field <key>=<value> …`
 
 # Answer it -- the agent's turn then continues:
-<agent-bridge catalog argv[0]> answer <sid> --field db=postgres
+agent-bridge answer <sid> --field db=postgres
 # multiple fields: repeat --field; complex/typed values: --json '{"port": 5432}'
 # not going to answer: --decline (agent proceeds without) or --cancel
 ```
@@ -546,7 +528,7 @@ repeated experiments can fill a window without advancing the assigned outcome.
 For detailed usage on a specific session:
 
 ```bash
-<agent-bridge catalog argv[0]> session-usage <session-id>
+agent-bridge session-usage <session-id>
 ```
 
 This shows the full usage snapshot: context size/used/percentage, model,
@@ -616,10 +598,10 @@ Write the prompt to a file (or pipe it on stdin) and hand `send`/`create` a path
 ```powershell
 # From a file:
 Set-Content -Path .\dispatch.md -Value $prompt -Encoding UTF8
-& "<agent-bridge catalog argv[0]>" create --no-wait <agent> --prompt-file .\dispatch.md
+agent-bridge create --no-wait <agent> --prompt-file .\dispatch.md
 
 # ...or straight from stdin:
-$prompt | & "<agent-bridge catalog argv[0]>" create --no-wait <agent> --prompt-file -
+$prompt | agent-bridge create --no-wait <agent> --prompt-file -
 ```
 
 Do not bypass the payload command with a legacy venv path for inline prompts.
@@ -638,19 +620,19 @@ boundaries are both preserved.
   progress survives a drop, and to emit **structured progress markers** —
   `PROGRESS build=ok`, `PROGRESS tests=ok n=<count>`, `PROGRESS commit=<sha>`,
   `PROGRESS pr=<id>` — which the bridge captures (latest value per key) and
-  surfaces in `<agent-bridge catalog argv[0]> status <sid>` under **Progress:**, so you get
+  surfaces in `agent-bridge status <sid>` under **Progress:**, so you get
   ground-truth milestones (did it build? push? open a PR?) without grepping the
   feed or shelling into the host.
 
 ### 3. Monitor cheaply — through the bridge, at phase boundaries
 
-- Prefer `<agent-bridge catalog argv[0]> status <sid>` — one compact screen with the session
+- Prefer `agent-bridge status <sid>` — one compact screen with the session
   state, the **in-flight tool + elapsed** (so you can tell a busy agent from a
   hung one), and your cursor lag (`behind` N events). It surfaces the
   tool-progress liveness that a plain `read` cannot see.
 - To peek at recent output without disturbing the live cursor, use a
   cursor-neutral incremental read:
-  `<agent-bridge catalog argv[0]> read <sid> --tail N` (last N
+  `agent-bridge read <sid> --tail N` (last N
   events) or `--since <id>` (only-new after an id). These replace the old
   `--range A:B | tail` slice-the-whole-feed workaround.
 - Do this at the *expected* phase boundaries (after setup, build ETA, test ETA) —
@@ -681,7 +663,7 @@ child is **not** gone: its session host keeps the child alive. **Resume it with
 session id — no respawn) and delivers the prompt. Do **not** reflexively
 `end`+`create` a connection-loss stop; that throws away a live, resumable child
 and its in-flight work. If the state is unclear, run
-`<agent-bridge catalog argv[0]> peek <sid>`;
+`agent-bridge peek <sid>`;
 then resume the same session and verify the resumed turn did real work.
 
 **Stale-cancel on the first reattached turn.** If a session was `stop`ped (or
@@ -695,7 +677,7 @@ drains after one turn, so the fix is still legacy continuation — **`send --leg
 now-idle session continues normally:
 
 ```bash
-<agent-bridge catalog argv[0]> send <sid> "<same idempotent prompt>" --legacy-selector   # first turn ate the stale cancel; this one runs
+agent-bridge send <sid> "<same idempotent prompt>" --legacy-selector   # first turn ate the stale cancel; this one runs
 ```
 
 If it **keeps** cancelling, preserve the session and diagnose it with
@@ -786,7 +768,7 @@ e.g. `dev6` / `dev6-wsl` / `cloud1`) plus `<repo>@<machine>` agents from each
 repo's `.agent-worktrees/related.yaml`, and the local project agents
 auto-discovered from `projects.yaml`. (`acp-agents.json` is retired; an explicit
 `agents_config` is still honored as a deprecated override.) Use
-`<agent-bridge catalog argv[0]> agents` to list available agents.
+`agent-bridge agents` to list available agents.
 
 Inside an adopted repo, the payload-local `agents` and `machines` operations show
 that CWD project's catalog. Use top-level `--project <repo>` to address another
@@ -822,8 +804,8 @@ no registration). You can address one by its **raw** name or its **friendly**
 is **optional**:
 
 ```bash
-<agent-bridge catalog argv[0]> send codespace:my-feature "..." --legacy-selector   # friendly, prefixed
-<agent-bridge catalog argv[0]> send my-feature "..." --legacy-selector             # friendly, bare
+agent-bridge send codespace:my-feature "..." --legacy-selector   # friendly, prefixed
+agent-bridge send my-feature "..." --legacy-selector             # friendly, bare
 ```
 
 The bridge resolves the friendly name to the underlying raw CodeSpace and keys
@@ -853,8 +835,8 @@ leave a bridge session resumable while its worktree is still live, and stop
 worktree is being finalized:
 
 1. **End that worktree's bridge sessions first.** Run
-   `<agent-bridge catalog argv[0]> sessions` to find its sessions. End
-   each one with `<agent-bridge catalog argv[0]> end <id>` only after its work
+   `agent-bridge sessions` to find its sessions. End
+   each one with `agent-bridge end <id>` only after its work
    is upstream or explicitly handed off.
 
 2. **Run worktree cleanup.** After ending bridge sessions, run:
@@ -916,7 +898,7 @@ This marker (same family as `<system_reminder>`) means the turn came from
 `reply-to` address with the same verb you use for any agent:
 
 ```bash
-<agent-bridge catalog argv[0]> send <reply-to> "your reply"
+agent-bridge send <reply-to> "your reply"
 ```
 
 The payload-local `send` operation recognizes a live-session target and delivers into it; your
@@ -941,7 +923,7 @@ two capabilities without the destructive take-over:
   a **`driven_by`** field names the steering agent for the "driven by `<agent>`"
   banner (null = operator-launched).
 - **Messaging (write).** The inbox above
-  (`<agent-bridge catalog argv[0]> send <live-session>`)
+  (`agent-bridge send <live-session>`)
   delivers an attributed turn *into* a live interactive session — the mirror of
   the read path.
 - **Pending agent questions.** `questions <exact-native-session-id>` inspects
@@ -957,9 +939,9 @@ two capabilities without the destructive take-over:
   worktree as `venue.supervisor_ref`, so a successor (after a handoff) finds
   its workers with `live-sessions list --supervisor <machine/project/worktree_id>`.
 - **Reading the registry (CLI).**
-  `<agent-bridge catalog argv[0]> live-sessions list
+  `agent-bridge live-sessions list
   [--worktree-id <id>] [--supervisor <machine/project/worktree_id>]` and
-  `<agent-bridge catalog argv[0]> live-sessions resolve --handle
+  `agent-bridge live-sessions resolve --handle
   <session-id|worktree-handle>` expose the registry from the shell (add global
   `--json` for machine-readable output). Beyond registration/liveness the view
   carries **turn-state** derived from the represented event tail --
@@ -973,7 +955,7 @@ two capabilities without the destructive take-over:
   (best-effort;
   degrades to status+lease when the bridge is absent).
 - **Progress beat for an operator session (Phase 7 7c).**
-  `<agent-bridge catalog argv[0]> live-sessions progress --handle
+  `agent-bridge live-sessions progress --handle
   <session-id|worktree-handle> --summary "<one
   line>" [--phase <p> --pr <ref> --blocker <why>]` records a **bounded,
   latest-only** status beat on the live-session record -- the operator-session
@@ -1054,24 +1036,24 @@ PR number) to get there — this route is the one shared primitive; see
   decision tree and persisted traces are authoritative; this short list is only
   a symptom index.
 - **"agent-bridge is not responding"** -- run
-  `<agent-bridge catalog argv[0]> status`. Normal
+  `agent-bridge status`. Normal
   daemon-touching commands self-heal a down service. If that fails, capture the
   routing/log evidence from the guidebook and file a bug; do not manually
   restart the shared daemon unless the operator directs it. A passive observer
   that must not start or recover the service sets `AGENT_BRIDGE_NO_ENSURE=1`;
   those commands then only probe for a running service.
-- **"Agent not found"** -- check `<agent-bridge catalog argv[0]> agents` for available names.
-  Use `<agent-bridge catalog argv[0]> agents --all-projects` if the target belongs to another
+- **"Agent not found"** -- check `agent-bridge agents` for available names.
+  Use `agent-bridge agents --all-projects` if the target belongs to another
   topology profile.
   The topology config may not include the agent you're looking for.
 - **Session stuck in RUNNING** -- the downstream agent may be waiting for
   permission or processing a long tool call. Inspect with
-  `<agent-bridge catalog argv[0]> status <session-id>` and a bounded
-  `<agent-bridge catalog argv[0]> read <session-id> --tail N`. Do not stop or replace it merely
+  `agent-bridge status <session-id>` and a bounded
+  `agent-bridge read <session-id> --tail N`. Do not stop or replace it merely
   because the client timed out.
 - **SSH connection failures** -- verify SSH aliases work:
   `ssh <machine-alias> echo ok`. Check
-  `<agent-bridge catalog argv[0]> machines` for
+  `agent-bridge machines` for
   SSH readiness status, then follow the guidebook without changing provider
   state.
 

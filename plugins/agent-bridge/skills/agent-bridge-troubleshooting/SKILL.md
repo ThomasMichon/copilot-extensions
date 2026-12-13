@@ -17,14 +17,7 @@ description: >
 
 # Troubleshooting agent-bridge transport and dispatch
 
-Use the exact `argv[0]` from the agent-bridge session command catalog for every
-interactive bridge operation below. Replace
-`<agent-bridge catalog argv[0]>` with that path; never search `PATH` for a
-same-named command. In PowerShell, invoke it as
-`& "<agent-bridge catalog argv[0]>" <args>`. Commands explicitly labeled as
-service or provider management boundaries remain literal global-wrapper
-invocations. If the catalog is missing, follow the single-installed-payload
-fallback in the `agent-bridge` skill and fail on ambiguity.
+Invoke `agent-bridge` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 For `carrier_unavailable`, EOF, a timeout, or an apparently unavailable Bridge,
 first read [transport failure classification](../../docs/transport-diagnostics.md).
@@ -39,7 +32,7 @@ work, or erasing the evidence. Two distinct
 failure modes -- jump to the matching section:
 
 - **ACP resume-hang** --
-  `<agent-bridge catalog argv[0]> send codespace:<name>` (or any `resume`)
+  `agent-bridge send codespace:<name>` (or any `resume`)
   against a **stopped multi-turn** session stalls in `[starting]` and never
   becomes usable. -> *Is this the resume-hang?* below.
 - **Credential-relay flap** -- the dispatched agent authors + commits work fine,
@@ -85,8 +78,8 @@ during a plugin update is normal transport recovery, not a wedged-session
 signature. Preserve the session and continue in place:
 
 ```bash
-<agent-bridge catalog argv[0]> peek <session>                  # when its current state is unclear
-<agent-bridge catalog argv[0]> send <session> "<next prompt>"  # resumes the same persisted session
+agent-bridge peek <session>                  # when its current state is unclear
+agent-bridge send <session> "<next prompt>"  # resumes the same persisted session
 ```
 
 Do not `end` + `create`, start a replacement session, or restart the daemon.
@@ -181,8 +174,8 @@ worktree head and successor through the lifecycle owner, and capture any
 required Bridge history before using the destructive `end` operation:
 
 ```bash
-<agent-bridge catalog argv[0]> end <session>            # tears down the wedged session (bridge-side)
-<agent-bridge catalog argv[0]> create <target> ...      # explicit replacement, not a recovery guarantee
+agent-bridge end <session>            # tears down the wedged session (bridge-side)
+agent-bridge create <target> ...      # explicit replacement, not a recovery guarantee
 ```
 
 This trades prior-turn context for a new start; it is not a harmless diagnostic.
@@ -192,14 +185,14 @@ independently on the CodeSpace (that's what `peek` reads -- see below).
 
 ## Decide BEFORE resuming -- payload-local `peek`
 
-`<agent-bridge catalog argv[0]> peek <session|agent>` gives a **Copilot-free** reuse verdict +
+`agent-bridge peek <session|agent>` gives a **Copilot-free** reuse verdict +
 context snapshot **without launching `copilot --acp`** (the thing that stalls).
 It reads the target session's `events.jsonl` directly over SSH and distills
 lifecycle/health, the recent message tail, a tool-call summary, and usage.
 
 ```bash
-<agent-bridge catalog argv[0]> peek <session>            # human-readable snapshot + verdict
-<agent-bridge catalog argv[0]> peek <session> --json     # machine-ingestible
+agent-bridge peek <session>            # human-readable snapshot + verdict
+agent-bridge peek <session> --json     # machine-ingestible
 ```
 
 A **`risky -- resumed without clean shutdown`** verdict records a
@@ -207,14 +200,14 @@ A **`risky -- resumed without clean shutdown`** verdict records a
 not proof that the conversation is unrecoverable or permission to replace it.
 Use `peek` to classify and report the session before supported recovery.
 
-**What is it doing right now?** `<agent-bridge catalog argv[0]> presence <session|agent> [--json]`
+**What is it doing right now?** `agent-bridge presence <session|agent> [--json]`
 reads the same transcript and answers `busy` (mid-turn), `awaiting_input` (an
 unanswered permission request, or an ended turn in an interactive session),
 `idle` (an ended turn in an autopilot or headless session), `absent` (shut down) or `unknown` (nothing
 to go on, or a partial last line) -- never from self-reported activity. `peek
 --json` carries the same `presence` block.
 
-**What has it spent?** `<agent-bridge catalog argv[0]> usage <session|agent> [...] [--json]`
+**What has it spent?** `agent-bridge usage <session|agent> [...] [--json]`
 reads each transcript's newest usage report (Copilot's totals are cumulative across
 resumes): premium requests and AIU, plus token counts once a session has shut down.
 A figure the transcript doesn't carry is "not reported", never zero, and the total
@@ -316,9 +309,9 @@ conversation ID, stop gracefully, verify the process exited, then resume
 explicitly (`send` refuses a stopped conversation):
 
 ```bash
-<agent-bridge catalog argv[0]> stop <session>              # preserves the conversation
-<agent-bridge catalog argv[0]> --json resume <session> --legacy-selector --strict   # same session; refuses instead of replacing
-<agent-bridge catalog argv[0]> send <session> "<low-context task>"   # only after the native ID is verified
+agent-bridge stop <session>              # preserves the conversation
+agent-bridge --json resume <session> --legacy-selector --strict   # same session; refuses instead of replacing
+agent-bridge send <session> "<low-context task>"   # only after the native ID is verified
 ```
 
 Verify the native ID in the `resume` result matches the retained one before

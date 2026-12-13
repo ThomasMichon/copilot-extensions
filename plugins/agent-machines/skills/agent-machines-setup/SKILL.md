@@ -28,9 +28,9 @@ description: >
 > **Before you start — readiness (self-provisioning, no agent-worktrees required).**
 > The runtime can run standalone. Discovery uses agent-worktrees registries when
 > they exist, but missing registries just mean "no packages discovered." In an
-> agent session, invoke the exact `argv` from the agent-machines session command
-> catalog; the payload-local command provisions the runtime on first use. Do not
-> search `PATH` or substitute a same-named command from another payload.
+> agent session, invoke `agent-machines` directly on `PATH` (`~/.local/bin`, or
+> `.local/bin/agent-machines` in the session folder when `PATH` was not inherited);
+> the command provisions the runtime on first use.
 >
 > Outside an agent session, stamp a management binstub from an explicitly chosen
 > payload; the first command then builds the venv on demand.
@@ -66,7 +66,7 @@ scripts/init.sh          # Linux / WSL / macOS
 Verify:
 
 ```
-<catalog argv[0]> version                    # inside an agent session
+agent-machines version                    # inside an agent session
 <management-binstub-path> version            # outside a session
 ```
 
@@ -233,7 +233,7 @@ Never use `exclude` for this purpose (`exclude` prevents secret capture) or
 protects every declared bootstrap-floor plugin. Removing the user-global
 enablement of `agent-worktrees` or `agent-machines` is only an advisory.
 
-Run `<catalog argv[0]> validate` after authoring to catch conflicts.
+Run `agent-machines validate` after authoring to catch conflicts.
 
 ## Enable a regular unattended maintenance schedule (self-update watchdog)
 
@@ -304,10 +304,10 @@ Then register the actual OS scheduling (one-time, interactive, may require
 elevation):
 
 ```
-<catalog argv[0]> self-update install    # registers Scheduled Tasks for opted-in tiers
-<catalog argv[0]> self-update status     # shows opt-in + registration state
-<catalog argv[0]> self-update run --tier watchdog   # manual/on-demand invocation
-<catalog argv[0]> self-update uninstall  # removes registered tasks
+agent-machines self-update install    # registers Scheduled Tasks for opted-in tiers
+agent-machines self-update status     # shows opt-in + registration state
+agent-machines self-update run --tier watchdog   # manual/on-demand invocation
+agent-machines self-update uninstall  # removes registered tasks
 ```
 
 `install` resolves the declared config first and only attempts registration
@@ -320,15 +320,15 @@ schema and conflict-resolution rules.
 
 ## Diagnose and migrate package layout
 
-Run `<catalog argv[0]> doctor` to inspect every adopted repo for canonical,
+Run `agent-machines doctor` to inspect every adopted repo for canonical,
 legacy, mixed, malformed, unavailable, or absent package layouts. Use
 `--repo <name-or-path>` to scope it and `--json` for structured output.
 
 For a legacy-only repo:
 
 ```
-<catalog argv[0]> migrate --repo <name-or-path>          # dry-run
-<catalog argv[0]> migrate --repo <name-or-path> --apply  # move files
+agent-machines migrate --repo <name-or-path>          # dry-run
+agent-machines migrate --repo <name-or-path> --apply  # move files
 ```
 
 Migration preserves package bytes and gates, placing YAML in

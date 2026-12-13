@@ -63,9 +63,9 @@ Use the actual retained reviewer/author handle and returned message ID.
 For represented Bridge peers, the existing commands include:
 
 ```text
-<agent-bridge catalog argv[0]> send <retained-handle> "<bounded directive>" --idempotency-key <original-key> --json
-<agent-bridge catalog argv[0]> read <retained-handle> --message-id <returned-id> --max-items 5 --max-text-chars 2000 --json
-<agent-bridge catalog argv[0]> send <retained-handle> "<bounded notification>" --notify --idempotency-key <original-key> --json
+agent-bridge send <retained-handle> "<bounded directive>" --idempotency-key <original-key> --json
+agent-bridge read <retained-handle> --message-id <returned-id> --max-items 5 --max-text-chars 2000 --json
+agent-bridge send <retained-handle> "<bounded notification>" --notify --idempotency-key <original-key> --json
 ```
 
 These are examples of an existing transport contract, not flags for every host.

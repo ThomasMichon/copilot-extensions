@@ -1,9 +1,6 @@
 # Identifying a PR's Source Worktree (PR attribution & codenames)
 
-Use the exact `argv[0]` from the agent-worktrees session command catalog for
-every direct runtime operation below. Replace
-`<agent-worktrees catalog argv[0]>` with that path and never search `PATH`.
-Substitute the raw path and quote it at each shell call site.
+Invoke `agent-worktrees` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 This doc is written for the reader who is **not** the PR's author -- a
 maintainer or reviewer who has found a PR that looks stalled, unfamiliar, or
@@ -60,7 +57,7 @@ comment supersedes the original body's marker.
 ## Resolving a codename back to its worktree
 
 ```bash
-<agent-worktrees catalog argv[0]> resolve --codename <name> --dry-run
+agent-worktrees resolve --codename <name> --dry-run
 ```
 
 `--dry-run` reports what would be resolved without launching anything --
@@ -231,9 +228,9 @@ From the managed source worktree, emit a marker or prepare an existing UTF-8
 body before handing it to your existing PR-opening tool:
 
 ```text
-<agent-worktrees catalog argv[0]> attribution-prepare
-<agent-worktrees catalog argv[0]> attribution-prepare --body-file description.md --json
-<agent-worktrees catalog argv[0]> attribution-prepare --body-file description.md --tag control-harness
+agent-worktrees attribution-prepare
+agent-worktrees attribution-prepare --body-file description.md --json
+agent-worktrees attribution-prepare --body-file description.md --tag control-harness
 ```
 
 This provider-neutral command does not open or modify a remote PR, resolve
@@ -256,7 +253,7 @@ An encrypted marker is optional when the common key is unavailable, following
 the same sanitized warning contract as managed publication.
 
 - Confirm the repo actually has `pr.source_attribution` configured and not
-  set to `false` -- run `<agent-worktrees catalog argv[0]> attribution-audit`
+  set to `false` -- run `agent-worktrees attribution-audit`
   against the repo to check its configuration and branch-name-leak
   exposure.
 - A PR opened before attribution was enabled on this repo, or opened through
@@ -286,15 +283,15 @@ The optional comment-origin mode produces data for the separately reviewed
 not a PR-ownership marker or a posted comment:
 
 ```text
-<agent-worktrees catalog argv[0]> attribution-prepare --comment-origin --json
-<agent-worktrees catalog argv[0]> attribution-prepare --comment-origin --visibility internal --json
+agent-worktrees attribution-prepare --comment-origin --json
+agent-worktrees attribution-prepare --comment-origin --visibility internal --json
 ```
 
 For an independently hosted producer, discover the actual selected native
 installation's support without resolving a project, configuration or source:
 
 ```text
-<agent-worktrees catalog argv[0]> attribution-prepare --comment-origin --capabilities
+agent-worktrees attribution-prepare --comment-origin --capabilities
 ```
 
 The JSON response declares schema
@@ -311,7 +308,7 @@ After that selection, the existing operation can resolve an explicit producer
 outside any managed CWD:
 
 ```text
-<agent-worktrees catalog argv[0]> attribution-prepare --comment-origin --source-root /path/to/producer --config /path/to/project/config.yaml --json
+agent-worktrees attribution-prepare --comment-origin --source-root /path/to/producer --config /path/to/project/config.yaml --json
 ```
 
 Both references must be absolute; the configuration file must exist.
