@@ -302,6 +302,9 @@ class HoldBody(BaseModel):
     reason: str
     actor: str
     expected_status: str | None = None
+    expected_generation: StrictInt | None = None
+    expected_reservation_key: str | None = None
+    preserve_existing: bool = False
 
 
 class UnholdBody(BaseModel):

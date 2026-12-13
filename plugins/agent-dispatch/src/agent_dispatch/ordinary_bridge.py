@@ -11,6 +11,8 @@ from dataclasses import asdict
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+import httpx
+
 from .bridge import BridgeCarriedSessionBusy as BridgeCarriedSessionBusy, BridgeUnavailable
 from .procutil import agent_bridge_launch_prefix, no_window_kwargs
 from .queue_records import SpawnReservation, TaskError
@@ -698,9 +700,11 @@ def start(
                         try:
                             client.set_hold(
                                 task["id"], reason=f"ordinary bridge keyed creation refused ({code}): {detail[:200]}",
-                                actor="ordinary-bridge",
+                                actor="ordinary-bridge", expected_status=task.get("status"),
+                                expected_generation=task.get("generation"),
+                                expected_reservation_key=reservation.get("key"), preserve_existing=True,
                             )
-                        except (DispatchError, AttributeError):
+                        except (DispatchError, TaskError, AttributeError, httpx.HTTPError, OSError):
                             logging.getLogger(__name__).exception("could not hold task %s after %s", task["id"], code)
                     raise CreatedAgentUnrecorded(detail)
                 info = _json_result(created)

@@ -8,6 +8,7 @@ from dataclasses import asdict
 from types import SimpleNamespace
 from typing import Any, cast
 
+import httpx
 import pytest
 
 from agent_dispatch import bridge, ordinary_bridge
@@ -703,6 +704,115 @@ def test_terminal_create_refusal_holds_task_and_stops_reconcile(startup: Any, mo
     assert deferred == []
     # Without the hold the same reservation would be deferred and retried forever.
     assert ordinary_bridge.reconcile_created(supervisor, res, {**held, "hold_reason": None}) == 1
+
+
+def _refuse_create(monkeypatch: Any, before: Any = None) -> None:
+    detail = json.dumps({"detail": {"code": "creation_conflict", "message": "different embodiment facts"}})
+
+    def refuse(argv: Any, **kw: Any) -> Any:
+        if before:
+            before()
+        return subprocess.CompletedProcess(argv, 1, "", f"HTTP 409: {detail}")
+
+    monkeypatch.setattr(ordinary_bridge.subprocess, "run", refuse)
+
+
+def test_hold_transport_failure_does_not_mask_terminal_create_refusal(startup: Any, monkeypatch: Any) -> None:
+    queue, task, client, _ = startup
+
+    def unreachable(*a: Any, **kw: Any) -> Any:
+        raise httpx.ConnectError("fixture coordinator unreachable")
+
+    client.set_hold = unreachable
+    _refuse_create(monkeypatch)
+    with pytest.raises(ordinary_bridge.CreatedAgentUnrecorded, match="creation_conflict"):
+        ordinary_bridge.start(task, client=client, agent="local", project="example",
+                              charter="reviewer", prompt="assigned task")
+    assert queue.get(task["id"]).hold_reason is None
+
+
+@pytest.mark.parametrize("change", ["operator", "claimed", "generation", "deferred"])
+def test_terminal_create_refusal_hold_is_fenced_atomically(startup: Any, monkeypatch: Any, change: str) -> None:
+    queue, task, client, _ = startup
+    holds: list[Any] = []
+
+    def set_hold(task_id: Any, **kwargs: Any) -> Any:
+        holds.append(kwargs)
+        return queue.set_hold(task_id, **kwargs)
+
+    def concurrent() -> None:
+        # Runs while bridge create is in flight, after the task snapshot was taken.
+        if change == "operator":
+            queue.set_hold(task["id"], reason="operator pause", actor="operator")
+        elif change == "claimed":
+            queue.claim_one("other-owner", task_id=task["id"])
+        elif change == "generation":
+            with queue._connect() as conn:
+                conn.execute("UPDATE tasks SET generation=generation+1 WHERE id=?", (task["id"],))
+        else:
+            queue.defer_spawn(task["spawn_reservation_key"], detail="settled during create")
+
+    client.set_hold = set_hold
+    _refuse_create(monkeypatch, concurrent)
+    with pytest.raises(ordinary_bridge.CreatedAgentUnrecorded):
+        ordinary_bridge.start(task, client=client, agent="local", project="example",
+                              charter="reviewer", prompt="assigned task")
+    assert len(holds) == 1 and holds[0]["preserve_existing"] is True
+    assert holds[0]["expected_status"] == "queued"
+    assert holds[0]["expected_generation"] == task["generation"]
+    assert holds[0]["expected_reservation_key"] == task["spawn_reservation_key"]
+    current = queue.get(task["id"])
+    if change == "operator":
+        assert (current.hold_reason, current.hold_actor) == ("operator pause", "operator")
+    else:
+        assert current.hold_reason is None
+
+
+def test_fenced_hold_refuses_legacy_coordinator_before_post(startup: Any) -> None:
+    from agent_dispatch.client import DispatchClient
+    from agent_dispatch.client_errors import DispatchError, DispatchUpgradeRequired
+    queue, task, _, _ = startup
+    requests: list[tuple[str, str, Any]] = []
+    advertised: dict[str, Any] = {"status": "ok"}
+    legacy_fields = ("reason", "actor", "expected_status")
+
+    def coordinator(request: httpx.Request) -> httpx.Response:
+        body: Any = json.loads(request.content) if request.content else None
+        requests.append((request.method, request.url.path, body))
+        if request.url.path == "/health":
+            return httpx.Response(200, json=advertised)
+        # A legacy coordinator applies only the original fields and ignores the fences.
+        fields = body if advertised.get("fenced_hold") == 1 else {k: body[k] for k in legacy_fields}
+        held = queue.set_hold(task["id"], **fields)
+        return httpx.Response(200, json={"id": held.id, "hold_reason": held.hold_reason})
+
+    queue.set_hold(task["id"], reason="operator pause", actor="operator")
+    hold_path = f"/tasks/{task['id']}/hold"
+    fences = {"expected_generation": task["generation"],
+              "expected_reservation_key": task["spawn_reservation_key"], "preserve_existing": True}
+    with DispatchClient("http://coordinator", transport=httpx.MockTransport(coordinator)) as client:
+        # (a) Legacy coordinator + fenced hold: refused before any POST.
+        with pytest.raises(DispatchUpgradeRequired) as refused:
+            client.set_hold(task["id"], reason="bridge refusal", actor="ordinary-bridge", preserve_existing=True)
+        assert isinstance(refused.value, DispatchError)
+        assert [(method, path) for method, path, _ in requests] == [("GET", "/health")]
+        assert queue.get(task["id"]).hold_reason == "operator pause"
+        # (b) Legacy coordinator + plain hold: no capability probe, original payload.
+        requests.clear()
+        client.set_hold(task["id"], reason="operator pause 2", actor="operator")
+        assert requests == [("POST", hold_path, {
+            "reason": "operator pause 2", "actor": "operator", "expected_status": None,
+        })]
+        # (c) Upgraded coordinator + fenced hold: probes, then posts the fences.
+        requests.clear()
+        advertised["fenced_hold"] = 1
+        client.set_hold(task["id"], reason="bridge refusal", actor="ordinary-bridge", **fences)
+        assert [(method, path) for method, path, _ in requests] == [("GET", "/health"), ("POST", hold_path)]
+        assert requests[1][2] == {
+            "reason": "bridge refusal", "actor": "ordinary-bridge", "expected_status": None, **fences,
+        }
+    current = queue.get(task["id"])
+    assert (current.hold_reason, current.hold_actor) == ("operator pause 2", "operator")
 
 
 def test_bare_409_create_replay_stays_retryable_without_hold(startup: Any, monkeypatch: Any) -> None:

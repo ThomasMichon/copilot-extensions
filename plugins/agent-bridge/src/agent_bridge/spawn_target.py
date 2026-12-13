@@ -56,15 +56,20 @@ def creation_target_facts(target: dict[str, Any]) -> dict[str, Any]:
     """Serialized target facts that identify one keyed creation.
 
     Automatic plugin arguments are re-derived for every request and may drift
-    between replays of one creation key, so only the caller's base arguments
-    take part in the identity.
+    between replays of one creation key, so only that recorded span is removed;
+    the caller's base and trailing arguments take part in the identity.
     """
     data: dict[str, Any] = json.loads(json.dumps(target))
     preparation: Any = ((data.get("venue") or {}).get(REQUEST_OVERRIDES_KEY) or {}).get("plugin_preparation")
     plugin_args = (preparation or {}).get("static_plugin_args")
     if plugin_args is not None:
-        data["copilot_args"] = list(plugin_args["base"])
-        preparation["static_plugin_args"] = {"base": plugin_args["base"]}
+        base, automatic = list(plugin_args["base"]), list(plugin_args["automatic"])
+        original = [*base, *automatic]
+        copilot_args = list(data.get("copilot_args") or [])
+        # Match transport._prepared_plugin_args(): drop only the automatic span.
+        if copilot_args[:len(original)] == original:
+            data["copilot_args"] = [*base, *copilot_args[len(original):]]
+        preparation["static_plugin_args"] = {"base": base}
     return data
 
 

@@ -480,9 +480,11 @@ async def test_exact_lost_response_replay_keeps_workspace_session_and_turn(creat
     await asyncio.sleep(0)
 
 
-def _drifting_target(rig: Any, base: list[str], automatic: list[str]) -> SpawnTarget:
+def _drifting_target(
+    rig: Any, base: list[str], automatic: list[str], suffix: tuple[str, ...] = (),
+) -> SpawnTarget:
     target: SpawnTarget = replace(
-        rig.target, copilot_args=[*base, *automatic],
+        rig.target, copilot_args=[*base, *automatic, *suffix],
         static_plugin_args={"base": list(base), "automatic": list(automatic)},
     )
     return target
@@ -509,6 +511,27 @@ async def test_automatic_plugin_drift_replays_but_caller_args_conflict(creation_
             key="logical-work", prompt="Do the work", agent_name="worker",
         )
     assert refused.value.code == "creation_conflict"
+
+
+@pytest.mark.asyncio
+async def test_automatic_plugin_drift_keeps_trailing_caller_args_in_identity(creation_rig: Any) -> None:
+    rig = creation_rig
+    first, _ = await workspace_creation.start(
+        rig.manager, _drifting_target(rig, ["--flag-a"], ["--plugin-dir", "/p1"], ("--agent", "a")),
+        key="logical-work", prompt="Do the work", agent_name="worker",
+    )
+    second, replay = await workspace_creation.start(
+        rig.manager, _drifting_target(rig, ["--flag-a"], ["--plugin-dir", "/p2"], ("--agent", "a")),
+        key="logical-work", prompt="Do the work", agent_name="worker",
+    )
+    assert first is second and replay["replayed"]
+    with pytest.raises(AcquisitionRefused) as refused:
+        await workspace_creation.start(
+            rig.manager, _drifting_target(rig, ["--flag-a"], ["--plugin-dir", "/p1"], ("--agent", "b")),
+            key="logical-work", prompt="Do the work", agent_name="worker",
+        )
+    assert refused.value.code == "creation_conflict"
+    assert sum(args[0] == "create" for args, _ in rig.calls) == 1
 
 
 @pytest.mark.asyncio
