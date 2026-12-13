@@ -1277,3 +1277,70 @@ def test_list_panes_snapshot_refreshes_leases_if_ledger_mutates_during_listing(
     alive_pids.discard(9602)
     focus = rt.handle({"contract_version": 1, "op": "focus", "worktree_id": "moved-wt-1234"})
     assert focus["ok"] is False and focus["error"]["code"] == "not-found"
+
+
+def test_refresh_failure_after_mid_list_mutation_propagates_and_decouples_title_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = terminal_control.TerminalAttachmentStore(tmp_path / "refresh-err.sqlite3", pid_alive=lambda _pid: True)
+    fail_refresh = [False]
+    orig_list_live = store.list_live
+
+    def _flaky_list_live(*args: Any, **kwargs: Any) -> Any:
+        if fail_refresh[0]:
+            raise terminal_control.TerminalControlError("store unavailable during refresh", code="unavailable")
+        return orig_list_live(*args, **kwargs)
+
+    class _MutateAndBreakBackend(_FakeDriverBackend):
+        def list_panes(self, *, timeout_s: float | None = None) -> list[TerminalPane]:
+            store.mark_released("att-m1")
+            fail_refresh[0] = True
+            return super().list_panes(timeout_s=timeout_s)
+
+    backend = _MutateAndBreakBackend()
+    rt = terminal_control.TerminalControlRuntime(backend=backend)
+    rt._attachments = store
+    rt.activate()
+    assert rt.handle({
+        "contract_version": 1, "op": "attach_register", "attachment_id": "att-m1",
+        "worktree_id": "mut-wt-1111", "tab_title": "[host/lin] mut-wt-1111",
+        "wrapper_pid": 9701, "anchor_driver": "wezterm",
+        "anchor_incarnation": backend.incarnation(), "anchor_pane_id": 8, "anchor_tab_id": 3,
+    })["ok"] is True
+    monkeypatch.setattr(store, "list_live", _flaky_list_live)
+    res = rt.handle({"contract_version": 1, "op": "focus", "worktree_id": "mut-wt-1111"})
+    assert res["ok"] is False and res["error"]["code"] == "unavailable"
+
+    # Decoupled provenance: a sibling with explicit WT_ID still drops shared-title machine,
+    # and an unleased sibling drops a mismatched title-derived worktree_id.
+    att = terminal_control.TerminalAttachment(
+        attachment_id="att-t", origin_env_id="h:lin", worktree_id="lease-wt-1111",
+        machine="h", env="lin", tab_title="[h/lin] other-wt-2222", wrapper_pid=9702,
+        anchor_driver="wezterm", anchor_incarnation="inc-1", anchor_pane_id=9, anchor_tab_id=3,
+    )
+    panes = [
+        TerminalPane(
+            pane_id=8, tab_id=3, window_id=0, title="pwsh", tab_title="[h/lin] other-wt-2222",
+            cwd="", is_active=True, workspace="default",
+            worktree_id="own-wt-8888", machine="h/lin",
+            worktree_from_tab_title=False, machine_from_tab_title=True,
+        ),
+        TerminalPane(
+            pane_id=10, tab_id=3, window_id=0, title="pwsh", tab_title="[h/lin] other-wt-2222",
+            cwd="", is_active=False, workspace="default",
+            worktree_id="other-wt-2222", machine="h/lin",
+            worktree_from_tab_title=True, machine_from_tab_title=True,
+        ),
+        TerminalPane(
+            pane_id=9, tab_id=3, window_id=0, title="ssh", tab_title="[h/lin] other-wt-2222",
+            cwd="", is_active=False, workspace="default",
+        ),
+    ]
+    enriched = terminal_control_attachments.enrich_panes_with_attachments(
+        panes, [att], backend_name="wezterm", serving_incarnation="inc-1",
+    )
+    by_id = {p.pane_id: p for p in enriched}
+    assert by_id[8].worktree_id == "own-wt-8888" and by_id[8].machine is None
+    assert by_id[10].worktree_id is None and by_id[10].machine is None
+    assert by_id[9].worktree_id == "lease-wt-1111"

@@ -304,10 +304,7 @@ def list_panes_snapshot(
         list_timeout = rem
     panes, serving_inc = _list_panes_raw(backend, timeout_s=list_timeout)
     if store.revision() != rev_before:
-        try:
-            live_atts, pending_atts = store.list_live(deadline=deadline, delete_dead=False)
-        except TerminalControlError:
-            pass
+        live_atts, pending_atts = store.list_live(deadline=deadline, delete_dead=False)
     return enrich_panes_with_attachments(
         panes,
         live_atts,
@@ -342,39 +339,42 @@ def enrich_panes_with_attachments(
         ):
             by_pane[att.anchor_pane_id] = att
 
-    tab_suppressed_wt: dict[int, set[str]] = {}
-    pane_suppressed_wt: dict[int, set[str]] = {}
+    titled_tabs: set[int] = set()
+    titled_panes: set[int] = set()
     for pane in panes:
         matched = by_pane.get(pane.pane_id)
-        if matched is not None and pane.tab_id is not None:
-            tab_suppressed_wt.setdefault(pane.tab_id, set()).add(matched.worktree_id)
+        if matched is not None and matched.tab_title and pane.tab_id is not None:
+            titled_tabs.add(pane.tab_id)
     for pend in pending_cleanup:
-        if pend.anchor_driver != backend_name or pend.anchor_incarnation != serving_incarnation:
+        if pend.anchor_driver != backend_name or pend.anchor_incarnation != serving_incarnation or not pend.tab_title:
             continue
         if pend.anchor_tab_id is not None:
-            tab_suppressed_wt.setdefault(pend.anchor_tab_id, set()).add(pend.worktree_id)
+            titled_tabs.add(pend.anchor_tab_id)
         if pend.anchor_pane_id is not None:
-            pane_suppressed_wt.setdefault(pend.anchor_pane_id, set()).add(pend.worktree_id)
+            titled_panes.add(pend.anchor_pane_id)
             for pane in panes:
                 if pane.pane_id == pend.anchor_pane_id and pane.tab_id is not None:
-                    tab_suppressed_wt.setdefault(pane.tab_id, set()).add(pend.worktree_id)
+                    titled_tabs.add(pane.tab_id)
 
-    if not by_pane and not tab_suppressed_wt and not pane_suppressed_wt:
+    if not by_pane and not titled_tabs and not titled_panes:
         return list(panes)
 
     enriched: list[TerminalPane] = []
     for pane in panes:
         matched = by_pane.get(pane.pane_id)
         if matched is None:
-            suppressed: set[str] = set()
-            if pane.tab_id is not None:
-                suppressed.update(tab_suppressed_wt.get(pane.tab_id, ()))
-            suppressed.update(pane_suppressed_wt.get(pane.pane_id, ()))
-            if suppressed and pane.worktree_from_tab_title and pane.worktree_id in suppressed:
+            owns_tab_title = (
+                (pane.tab_id is not None and pane.tab_id in titled_tabs)
+                or pane.pane_id in titled_panes
+            )
+            if owns_tab_title and (pane.worktree_from_tab_title or pane.machine_from_tab_title):
                 fallback_title = "" if pane.title == pane.tab_title else pane.title
                 pane = replace(
                     pane,
-                    worktree_id=infer_worktree_id(cwd=pane.cwd, title=fallback_title),
+                    worktree_id=(
+                        infer_worktree_id(cwd=pane.cwd, title=fallback_title)
+                        if pane.worktree_from_tab_title else pane.worktree_id
+                    ),
                     machine=None if pane.machine_from_tab_title else pane.machine,
                 )
             enriched.append(pane)
