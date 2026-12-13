@@ -20,7 +20,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from agent_procutil import no_window_kwargs
+from agent_procutil import detached_kwargs, no_window_kwargs
 
 from .terminal_control_wezterm import (
     DEFAULT_COMMAND_TIMEOUT_S,
@@ -68,15 +68,19 @@ def _launch_persistent_gui(
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
-        **no_window_kwargs(),
+        **detached_kwargs(breakaway=True),
     }
-    if os.name != "nt":
-        popen_kwargs["start_new_session"] = True
     if cwd:
         popen_kwargs["cwd"] = cwd
     try:
         proc = spawner(cmd, **popen_kwargs)
     except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 5:
+            raise TerminalControlError(
+                f"{label} cannot launch with independent lifetime inside a restricted Windows Job "
+                f"({exc}); route through resident status-monitor instead of --direct",
+                code="backend-unavailable",
+            ) from exc
         raise TerminalControlError(f"{label} could not be launched: {exc}", code="backend-unavailable") from exc
     probe_wait = min(0.25, max(0.05, timeout_s))
     try:

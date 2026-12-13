@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -353,6 +354,46 @@ def test_null_driver_and_auto_resolution_without_wezterm(
     assert terminal_control.resolve_terminal_backend(env={}).name == "wezterm"
     # Explicit AGENT_WORKTREES_TERMINAL_DRIVER overrides auto detection.
     assert terminal_control.resolve_terminal_backend(env={"AGENT_WORKTREES_TERMINAL_DRIVER": "tabby"}).name == "tabby"
+
+
+def test_persistent_gui_launch_uses_breakaway_and_refuses_restricted_windows_job(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tabby_bin = _touch_bin(tmp_path, "tabby")
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def capture_spawner(argv: list[str], **kwargs: Any) -> _FakePersistentProc:
+        seen_kwargs.append(dict(kwargs))
+        return _FakePersistentProc(exit_code=None)
+
+    # Verify detached_kwargs(breakaway=True) is forwarded (including CREATE_BREAKAWAY_FROM_JOB on Windows).
+    monkeypatch.setattr(
+        terminal_control_drivers,
+        "detached_kwargs",
+        lambda *, breakaway=False: {"creationflags": 0x01000208 if breakaway else 0x00000208},
+    )
+    backend = terminal_control.TabbyBackend(executable=str(tabby_bin), spawner=capture_spawner)
+    rt = terminal_control.TerminalControlRuntime(backend=backend)
+    rt.activate()
+    res = rt.handle({"contract_version": 1, "op": "open", "cwd": str(tmp_path)})
+    assert res["ok"] is True and res["launched"] is True
+    assert seen_kwargs[0]["creationflags"] == 0x01000208
+
+    # Inside a restricted no-breakaway Windows Job (winerror=5), refuse rather than silently inheriting the Job.
+    def restricted_job_spawner(_argv: list[str], **_kwargs: Any) -> Any:
+        err = PermissionError("Access is denied")
+        setattr(err, "winerror", 5)
+        raise err
+
+    monkeypatch.setattr(os, "name", "nt")
+    restricted_backend = terminal_control.TabbyBackend(executable=str(tabby_bin), spawner=restricted_job_spawner)
+    rt_restricted = terminal_control.TerminalControlRuntime(backend=restricted_backend)
+    rt_restricted.activate()
+    refused = rt_restricted.handle({"contract_version": 1, "op": "open", "cwd": str(tmp_path), "operation_key": "job-refuse-1"})
+    assert refused["ok"] is False
+    assert refused["error"]["code"] == "backend-unavailable"
+    assert "restricted Windows Job" in refused["error"]["message"]
 
 
 def test_direct_cli_supports_driver_selection(capfd: pytest.CaptureFixture[str]) -> None:
