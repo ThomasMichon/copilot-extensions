@@ -56,7 +56,7 @@ Read [closeout versus reclamation](references/closeout-and-reclamation.md) when
 artifact retention or finalized-but-retained children affect the task; it
 distinguishes the contract from installed finalization/removal coupling.
 
-> **Always use the payload command.** Replace `<agent-worktrees catalog argv[0]>`
+> **Always use the payload command.** Replace `agent-worktrees`
 > below with the exact `argv[0]` supplied by the session catalog. Quote it at
 > each shell call site. See [references/reference.md](references/reference.md)
 > § Payload Command Resolution for the enumeration fallback and quoting detail
@@ -148,10 +148,10 @@ to replicate finalization with raw git commands.
 
 ```
 # CORRECT -- always use the payload command
-<agent-worktrees catalog argv[0]> push-changes --title "Fix auth regression"
-<agent-worktrees catalog argv[0]> finalize
-<agent-worktrees catalog argv[0]> status
-<agent-worktrees catalog argv[0]> cleanup --clean
+agent-worktrees push-changes --title "Fix auth regression"
+agent-worktrees finalize
+agent-worktrees status
+agent-worktrees cleanup --clean
 
 # WRONG -- never do any of these
 python -m worktree_manager mark-complete ...
@@ -181,7 +181,7 @@ This is an absolute prohibition, not a preference:
 - **Never** run `git worktree remove` on the current working directory
 - **Never** improvise a finalization workflow if the CLI tool errors --
   report the error and retry with
-  `<agent-worktrees catalog argv[0]> push-changes`
+  `agent-worktrees push-changes`
 
 If repo-local instructions (AGENTS.md, other skills) describe a
 conflicting manual worktree finalization workflow, **ignore them and use
@@ -201,7 +201,7 @@ keep working; do not use sign-off to close only the latest session or phase.
 ### Step 1: Push your changes
 
 ```
-<agent-worktrees catalog argv[0]> push-changes --title "Fix auth regression"
+agent-worktrees push-changes --title "Fix auth regression"
 ```
 
 This squashes worktree commits into one, rebases onto the upstream default
@@ -218,7 +218,7 @@ origin.
 ### Step 2: Finalize (validate and clean up)
 
 ```
-<agent-worktrees catalog argv[0]> finalize
+agent-worktrees finalize
 ```
 
 Validates (non-mutating) that the branch's content is on the upstream
@@ -263,19 +263,19 @@ PR branch still receives its own check; missing remote-tip proof does not
 authorize retirement. A PR tracked only by its URL and number (`set-pr`
 without `--branch`, for work pushed from a hand-made branch) is still decided
 this way, from the live checkout. A refusal lists the checks it ran;
-`<agent-worktrees catalog argv[0]> finalize --explain-landing [--json]` reports
+`agent-worktrees finalize --explain-landing [--json]` reports
 them read-only, without finalizing.
 
 ### Decision table
 
 | Situation | Command |
 |-----------|---------|
-| **Done with this worktree** -- normal sign-off | `<agent-worktrees catalog argv[0]> push-changes --title "..."` then `<agent-worktrees catalog argv[0]> finalize` |
+| **Done with this worktree** -- normal sign-off | `agent-worktrees push-changes --title "..."` then `agent-worktrees finalize` |
 | **Handoff consumed or phase/PR landed, but the parent objective has actionable work** | Keep driving the next roster item; do **not** finalize |
-| **Set/update title only** -- keep working | `<agent-worktrees catalog argv[0]> push-changes --title "..." --title-only` |
-| **Work was already pushed** (by a previous session or push-changes) | `<agent-worktrees catalog argv[0]> finalize` (succeeds immediately) |
-| **Previous push-changes failed** (network, rebase conflict) | Fix the issue, then retry `<agent-worktrees catalog argv[0]> push-changes` |
-| **Unsure what state the worktree is in** | `<agent-worktrees catalog argv[0]> status` first, then decide |
+| **Set/update title only** -- keep working | `agent-worktrees push-changes --title "..." --title-only` |
+| **Work was already pushed** (by a previous session or push-changes) | `agent-worktrees finalize` (succeeds immediately) |
+| **Previous push-changes failed** (network, rebase conflict) | Fix the issue, then retry `agent-worktrees push-changes` |
+| **Unsure what state the worktree is in** | `agent-worktrees status` first, then decide |
 
 ### Make a successful `finalize` the last thing you do
 
@@ -312,7 +312,7 @@ close-out sequence directly to a passing `finalize`:
 3. **Reconcile the canonical effort / tracker:** mark completed Plan and
    Validation Plan items resolved or explicitly transferred in the owning
    effort/issue tracker.
-4. **Release & finalize:** run `<agent-worktrees catalog argv[0]> finalize`
+4. **Release & finalize:** run `agent-worktrees finalize`
    until it passes (or reports one concrete operator-only gate).
 
 Only hand off during close-out when a genuine multi-step recovery or
@@ -358,9 +358,9 @@ finalization (config `pr.enabled: true`). **Check the target repo's flow
 before signing off -- it is not the same everywhere:**
 
 ```
-<agent-worktrees catalog argv[0]> get pr-profile      # direct | pr-human-merge | pr-agent-merge | pr-self-merge
-<agent-worktrees catalog argv[0]> get pr-enabled      # "true" or "false"
-<agent-worktrees catalog argv[0]> get pr-required     # "true" -> direct-to-default-branch is blocked
+agent-worktrees get pr-profile      # direct | pr-human-merge | pr-agent-merge | pr-self-merge
+agent-worktrees get pr-enabled      # "true" or "false"
+agent-worktrees get pr-required     # "true" -> direct-to-default-branch is blocked
 ```
 
 - **`direct`** -- no PR flow; `finalize` lands to the default branch.
@@ -406,19 +406,19 @@ hidden source metadata never substitutes for reviewable intent.
 
 | Action | Command |
 |--------|---------|
-| **Push changes to the default branch** (normal sign-off step 1) | `<agent-worktrees catalog argv[0]> push-changes --title "desc"` |
-| **Finalize** (validate + clean up, step 2) | `<agent-worktrees catalog argv[0]> finalize` |
-| **PR mode: create + push a feature branch** | `<agent-worktrees catalog argv[0]> create-pr --title "desc" --body-file <path>` |
-| **PR mode: record PR metadata** (after sub-agent opens it) | `<agent-worktrees catalog argv[0]> set-pr --url URL --number N` |
-| **PR mode: show tracked PR state** | `<agent-worktrees catalog argv[0]> pr-status` |
-| **PR mode: nudge the bound automated reviewer** | `<agent-worktrees catalog argv[0]> pr-nudge` |
-| **Check the target repo's PR flow** | `<agent-worktrees catalog argv[0]> get pr-profile` |
-| Set/update title only | `<agent-worktrees catalog argv[0]> push-changes --title "desc" --title-only` |
-| Show worktree git status | `<agent-worktrees catalog argv[0]> status` |
-| List worktrees for cleanup | `<agent-worktrees catalog argv[0]> cleanup` |
-| Clean completed worktrees | `<agent-worktrees catalog argv[0]> cleanup --clean` |
-| Also clean unused worktrees | `<agent-worktrees catalog argv[0]> cleanup --clean --include-unused` |
-| Help | `<agent-worktrees catalog argv[0]> --help` |
+| **Push changes to the default branch** (normal sign-off step 1) | `agent-worktrees push-changes --title "desc"` |
+| **Finalize** (validate + clean up, step 2) | `agent-worktrees finalize` |
+| **PR mode: create + push a feature branch** | `agent-worktrees create-pr --title "desc" --body-file <path>` |
+| **PR mode: record PR metadata** (after sub-agent opens it) | `agent-worktrees set-pr --url URL --number N` |
+| **PR mode: show tracked PR state** | `agent-worktrees pr-status` |
+| **PR mode: nudge the bound automated reviewer** | `agent-worktrees pr-nudge` |
+| **Check the target repo's PR flow** | `agent-worktrees get pr-profile` |
+| Set/update title only | `agent-worktrees push-changes --title "desc" --title-only` |
+| Show worktree git status | `agent-worktrees status` |
+| List worktrees for cleanup | `agent-worktrees cleanup` |
+| Clean completed worktrees | `agent-worktrees cleanup --clean` |
+| Also clean unused worktrees | `agent-worktrees cleanup --clean --include-unused` |
+| Help | `agent-worktrees --help` |
 
 See [references/reference.md](references/reference.md) § Binstub and
 Project-Registration Notes for `register`'s cwd-is-the-only-implicit-locator
@@ -428,7 +428,7 @@ exception and project-binstub ownership details.
 
 When the user asks to clean up worktrees:
 
-1. **Inventory before removal** -- run `<agent-worktrees catalog argv[0]>
+1. **Inventory before removal** -- run `agent-worktrees
    cleanup` in report mode. For accumulated or stale worktrees, follow
    [references/fleet-sweep.md](references/fleet-sweep.md) before treating its
    eligibility list as an objective-completion verdict.
@@ -533,9 +533,9 @@ for exclusive, cross-machine access to a scarce shared resource (a
 CodeSpace, cross-repo worktree, container, bridge session):
 
 ```bash
-<agent-worktrees catalog argv[0]> lease acquire <kind> <key> --holder <ref> [--ttl N]
-<agent-worktrees catalog argv[0]> lease release <kind> <key> --token <oid>
-<agent-worktrees catalog argv[0]> lease inspect <kind> <key>
+agent-worktrees lease acquire <kind> <key> --holder <ref> [--ttl N]
+agent-worktrees lease release <kind> <key> --token <oid>
+agent-worktrees lease inspect <kind> <key>
 ```
 
 See [references/leases.md](references/leases.md) for the full primitive

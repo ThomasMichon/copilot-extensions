@@ -10,24 +10,8 @@ description: >-
 
 # Containers Fleet
 
-> **Before you start — readiness (self-provisioning, no agent-worktrees required).**
-> The runtime works standalone. In an agent session, invoke the exact `argv`
-> from the agent-containers session command catalog; the payload-local command
-> provisions on first use. Do not search `PATH` or substitute a same-named
-> command from another payload. For bridge dispatch, use the exact `argv[0]`
-> from the agent-bridge session command catalog and replace
-> `<agent-bridge catalog argv[0]>` below with that path. Outside an agent
-> session, stamp a management binstub from an explicitly chosen payload:
->
-> - Windows:
->   `pwsh -NoProfile -ExecutionPolicy Bypass -File "<explicit-payload-path>\scripts\init.ps1" stamp`
-> - POSIX:
->   `bash "<explicit-payload-path>/scripts/init.sh" stamp`
->
-> The first call may take ~30–120s to provision (watch for `::agent-provisioning::`);
-> let it finish. If it reports a provisioning failure (e.g. missing uv / network),
-> surface the exact message — don't improvise a toolchain install. (Docker is a
-> separate prerequisite for fleet operations, not for provisioning the runtime.)
+> **Readiness (`PATH`-first).** Invoke `agent-bridge` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder retained as a compatibility forwarder when `PATH` was not inherited).
+> First use may self-provision the runtime (~30-120s; watch for `::agent-provisioning::` on stderr). Let it finish and surface any exact provisioning failure rather than improvising a toolchain install.
 
 The agent-containers runtime manages a persistent fleet of local Docker dev containers
 and brokers exclusive *leases* so an effort can borrow one without two parallel
@@ -211,7 +195,7 @@ cleanup drift.
 ## Dispatch work
 
 ```bash
-<agent-bridge catalog argv[0]> send container:myrepo-1 "run the unit tests in packages/foo"
+agent-bridge send container:myrepo-1 "run the unit tests in packages/foo"
 ```
 
 The provider manifest in `~/.agent-bridge/providers.d/agent-containers.json` <!-- marketplace-isolation: allow deployed-runtime-diagnostics -->

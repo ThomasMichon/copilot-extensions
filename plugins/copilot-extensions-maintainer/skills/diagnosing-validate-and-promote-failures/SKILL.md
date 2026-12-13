@@ -47,10 +47,10 @@ maintenance; it does not expand another contribution's scope.
 
 Route every `gh` call in this runbook through the repository-scoped account
 wrapper -- resolve the current session's actual catalog invocation name
-(`<agent-worktrees catalog argv[0]>`) rather than assuming a bare
+(`agent-worktrees`) rather than assuming a bare
 `agent-worktrees` on PATH resolves to the right runtime/account mapping; see
 `contributing-to-copilot-extensions`'s own account-routing rule. The
-commands below use `<agent-worktrees catalog argv[0]>` as that placeholder.
+commands below use `agent-worktrees` as that placeholder.
 
 ## Procedure
 
@@ -58,7 +58,7 @@ commands below use `<agent-worktrees catalog argv[0]>` as that placeholder.
    (one bad run vs. a persistent block):
 
    ```bash
-   <agent-worktrees catalog argv[0]> repos gh ThomasMichon/copilot-extensions -- run list -R ThomasMichon/copilot-extensions --workflow=validate-and-promote.yml --limit 20  # marketplace-isolation: allow diagnostic-example
+   agent-worktrees repos gh ThomasMichon/copilot-extensions -- run list -R ThomasMichon/copilot-extensions --workflow=validate-and-promote.yml --limit 20  # marketplace-isolation: allow diagnostic-example
    ```
 
 2. **Open the failing run** and read its full job list — because
@@ -68,7 +68,7 @@ commands below use `<agent-worktrees catalog argv[0]>` as that placeholder.
    diagnosis than the fan-out guidance in steps 3-4 below:
 
    ```bash
-   <agent-worktrees catalog argv[0]> repos gh ThomasMichon/copilot-extensions -- run view <run-id> -R ThomasMichon/copilot-extensions  # marketplace-isolation: allow diagnostic-example
+   agent-worktrees repos gh ThomasMichon/copilot-extensions -- run view <run-id> -R ThomasMichon/copilot-extensions  # marketplace-isolation: allow diagnostic-example
    ```
 
    Note every failing job's exact name and numeric ID from the output.
@@ -85,7 +85,7 @@ commands below use `<agent-worktrees catalog argv[0]>` as that placeholder.
    reading it inline:
 
    ```bash
-   <agent-worktrees catalog argv[0]> repos gh ThomasMichon/copilot-extensions -- run view <run-id> -R ThomasMichon/copilot-extensions --job <job-id> --log > /tmp/run-<run-id>-job-<job-id>.log  # marketplace-isolation: allow diagnostic-example
+   agent-worktrees repos gh ThomasMichon/copilot-extensions -- run view <run-id> -R ThomasMichon/copilot-extensions --job <job-id> --log > /tmp/run-<run-id>-job-<job-id>.log  # marketplace-isolation: allow diagnostic-example
    grep -n "FAILED\|short test summary\|AttributeError\|Traceback\|Error" /tmp/run-<run-id>-job-<job-id>.log
    ```
 
@@ -131,7 +131,7 @@ commands below use `<agent-worktrees catalog argv[0]>` as that placeholder.
    cd <writable checkout>   # from a `related resolve copilot-extensions` lookup
    git fetch origin dev
    git log --oneline -3 origin/dev -- <path/to/the/failing/test-or-source>
-   <agent-worktrees catalog argv[0]> repos gh ThomasMichon/copilot-extensions -- pr list -R ThomasMichon/copilot-extensions --state all --search "<test name>"  # marketplace-isolation: allow diagnostic-example
+   agent-worktrees repos gh ThomasMichon/copilot-extensions -- pr list -R ThomasMichon/copilot-extensions --state all --search "<test name>"  # marketplace-isolation: allow diagnostic-example
    ```
 
    If `origin/dev`'s tip already contains a fix, don't duplicate it —
@@ -168,7 +168,7 @@ exist there.
 
 `contributing-to-copilot-extensions` (the full PR flow, scoped test
 accountability and known-flake policy, required changefiles,
-and the `<agent-worktrees catalog argv[0]>` account-routing
+and the `agent-worktrees` account-routing
 convention); `diagnosing-copilot-extensions` (the sibling skill for
 deployed-plugin/runtime symptoms, as opposed to this repo's own CI); the
 dev-branch-release-pipeline effort (`ThomasMichon/copilot-extensions#3336`)

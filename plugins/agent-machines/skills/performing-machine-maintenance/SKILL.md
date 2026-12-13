@@ -142,10 +142,10 @@ resolved predicates.
    For state owned by this plugin:
 
    ```text
-   <agent-machines catalog argv[0]> doctor
-   <agent-machines catalog argv[0]> plan
-   <agent-machines catalog argv[0]> validate
-   <agent-machines catalog argv[0]> restore
+   agent-machines doctor
+   agent-machines plan
+   agent-machines validate
+   agent-machines restore
    ```
 
    Use `--repo <explicit-repo>` or the repository's documented scope when CWD

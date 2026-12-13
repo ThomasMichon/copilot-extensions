@@ -28,10 +28,10 @@ Global and venue-scoped machine-local settings (the flag explicitly selects the
 active service config, independent of the current checkout):
 
 ```bash
-<agent-bridge catalog argv[0]> config session-mode --machine-local --set acp --json
-<agent-bridge catalog argv[0]> config session-mode --machine-local --venue codespace --set cli --json
-<agent-bridge catalog argv[0]> config session-mode --venue codespace --json
-<agent-bridge catalog argv[0]> config session-mode --machine-local --venue codespace --unset --json
+agent-bridge config session-mode --machine-local --set acp --json
+agent-bridge config session-mode --machine-local --venue codespace --set cli --json
+agent-bridge config session-mode --venue codespace --json
+agent-bridge config session-mode --machine-local --venue codespace --unset --json
 ```
 
 For versioned operator policy, resolve that repository's authorized writable
@@ -40,10 +40,10 @@ that absolute worktree root below, review the diff, and follow its publication
 flow. Ordinary reads may use its canonical read-only checkout.
 
 ```bash
-<agent-bridge catalog argv[0]> config session-mode --operator-repo "<absolute-config-worktree-root>" --set cli --json
-<agent-bridge catalog argv[0]> config session-mode --operator-repo "<absolute-config-worktree-root>" --venue ssh --set acp --json
-<agent-bridge catalog argv[0]> config session-mode --operator-repo "<absolute-config-worktree-root>" --repo example --venue codespace --set cli --json
-<agent-bridge catalog argv[0]> config session-mode --operator-repo "<absolute-config-worktree-root>" --repo example --venue codespace --json
+agent-bridge config session-mode --operator-repo "<absolute-config-worktree-root>" --set cli --json
+agent-bridge config session-mode --operator-repo "<absolute-config-worktree-root>" --venue ssh --set acp --json
+agent-bridge config session-mode --operator-repo "<absolute-config-worktree-root>" --repo example --venue codespace --set cli --json
+agent-bridge config session-mode --operator-repo "<absolute-config-worktree-root>" --repo example --venue codespace --json
 ```
 
 The setter changes exactly the requested scope, preserves unrelated YAML values

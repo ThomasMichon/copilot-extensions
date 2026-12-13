@@ -12,16 +12,8 @@ description: >
 
 # Log Session (interactive)
 
-> **Before you start — payload-local readiness.**
-> Use the exact `argv` for command id `prepare-session-log` from the
-> agent-logger session command catalog. Append the arguments shown below; never
-> search `PATH`, scan installed marketplaces, or invoke the legacy venv path.
-> The payload-local command provisions the shared runtime on first use
-> (~30–120s; watch for `::agent-provisioning::`). Surface an exact provisioning
-> failure instead of improvising a toolchain install.
-> If the catalog is absent or the command is unavailable, fail closed and ask
-> the operator to select this payload explicitly through the host's plugin
-> management surface; do not fall back to a global command.
+> **Readiness (`PATH`-first).** Invoke the plugin CLI directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder retained as a compatibility forwarder when `PATH` was not inherited).
+> First use may self-provision the runtime (~30-120s; watch for `::agent-provisioning::` on stderr). Let it finish and surface any exact provisioning failure rather than improvising a toolchain install.
 
 Write a structured Markdown log for the **current** session, now. This skill
 is the interactive, single-session entry point to the
@@ -93,7 +85,7 @@ explicit error. Do not silently fall back when validation fails.
 > configurable root: set the **user-level** `log.root` (in
 > `~/.agent-logger/config.yaml`, which may be absolute) to the bound <!-- marketplace-isolation: allow deployed-runtime-diagnostics -->
 > **knowledge** repo's logs directory — resolvable on this machine with
-> `<agent-worktrees catalog argv[0]> state-root` (append `/logs`). The harness setup flow writes
+> `agent-worktrees state-root` (append `/logs`). The harness setup flow writes
 > this per machine; the repo-local `.agent-logger.yaml` `root` stays relative
 > (it can only point inside the launch repo, so it cannot cross into the
 > knowledge repo). For a non-stateless repo, the default `repo_root/logs` is

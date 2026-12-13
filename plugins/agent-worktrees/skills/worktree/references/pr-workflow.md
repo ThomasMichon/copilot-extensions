@@ -1,9 +1,6 @@
 # Worktree PR Workflow (PR mode)
 
-Use the exact `argv[0]` from the agent-worktrees session command catalog for
-every direct runtime operation below. Replace
-`<agent-worktrees catalog argv[0]>` with that path and never search `PATH`.
-Substitute the raw path and quote it at each shell call site.
+Invoke `agent-worktrees` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 Full reference for signing off a worktree through a **pull request** instead of
 direct-push finalization. See [SKILL.md](../SKILL.md) for the overview, the
@@ -45,13 +42,13 @@ contract is fixed, regardless of which repo you're addressing:
 - **The target repo is always an explicit argument** (`owner/name` or ADO
   `project/repo`), never inferred from "whichever repo's checkout I happen
   to be sitting in." Addressing a repo this way needs it **registered**
-  (`<agent-worktrees catalog argv[0]> repos add <name> <path> --remote <url>`)
+  (`agent-worktrees repos add <name> <path> --remote <url>`)
   so its own provider/token/policy can be resolved -- it does **not** need a
   local worktree of it.
 
 ```
-<agent-worktrees catalog argv[0]> pr-watch wait owner/other-repo 42 --timeout 1
-<agent-worktrees catalog argv[0]> pr-merge owner/other-repo 42 --now
+agent-worktrees pr-watch wait owner/other-repo 42 --timeout 1
+agent-worktrees pr-merge owner/other-repo 42 --now
 ```
 
 Both commands refuse, with actionable guidance, instead of silently doing
@@ -111,10 +108,10 @@ Different repos land work differently, and the `pr-*` verbs apply to different
 subsets. Query the repo's **flow profile** up front:
 
 ```
-<agent-worktrees catalog argv[0]> get pr-profile      # direct | pr-human-merge | pr-agent-merge | pr-self-merge
-<agent-worktrees catalog argv[0]> get pr-enabled      # "true" or "false"
-<agent-worktrees catalog argv[0]> get pr-required     # "true" -> direct-to-default-branch is blocked
-<agent-worktrees catalog argv[0]> get pr-provider     # gitea | github | azure-devops (empty in direct mode)
+agent-worktrees get pr-profile      # direct | pr-human-merge | pr-agent-merge | pr-self-merge
+agent-worktrees get pr-enabled      # "true" or "false"
+agent-worktrees get pr-required     # "true" -> direct-to-default-branch is blocked
+agent-worktrees get pr-provider     # gitea | github | azure-devops (empty in direct mode)
 ```
 
 The four configured profiles are provider-generic. A caller's effective flow
@@ -418,7 +415,7 @@ Put PR *policy* (enabled/required/provider) in the in-repo file when it should
 be identical everywhere -- it then needs no per-machine replication. A
 malformed or absent in-repo file safely falls back to machine-local. Either
 way, query the effective values with
-`<agent-worktrees catalog argv[0]> get pr-*`.
+`agent-worktrees get pr-*`.
 
 ### `pr.enabled` vs `pr.required` -- available vs mandatory
 
@@ -435,7 +432,7 @@ These are two distinct switches:
   -> merge. There is no local bypass — when `pr-required` is `true`, every
   worktree goes through a PR.
 
-If `<agent-worktrees catalog argv[0]> get pr-required` returns `true`, **do not** attempt a
+If `agent-worktrees get pr-required` returns `true`, **do not** attempt a
 direct `push-changes`/`finalize` for unmerged work — it will be refused. Go
 straight to the end-to-end PR loop below.
 
@@ -623,7 +620,7 @@ Config drop-ins validate the same deadline before activation; an invalid
 fragment is withdrawn independently without blocking valid peers.
 
 ```
-<agent-worktrees catalog argv[0]> create-pr --title "Concise PR title"
+agent-worktrees create-pr --title "Concise PR title"
 ```
 
 Provide a reviewable description with `--body` or `--body-file`. A repository
@@ -664,7 +661,7 @@ preview or skip). Without `--from-branch`, naming a different, registered
 `--repo` is refused outright -- there is no mechanism to push into it from
 a checkout that isn't its own. If the target repo isn't registered here at
 all (so neither `--repo` nor `--from-branch` can resolve it), use
-`<agent-pull-requests catalog argv[0]> create --repo <repo> --head
+`agent-pull-requests create --repo <repo> --head
 <branch>` instead -- it needs no repo registration, but its branch must
 ALSO already be pushed to that repo; neither command creates or pushes a
 branch for you.
@@ -720,7 +717,7 @@ repo **without** provider credentials configured uses the manual flow unchanged.
 
 **Manual PR metadata is still the author's responsibility.** If another tool
 opens the PR, prepare its UTF-8 description from the managed source worktree
-with `<agent-worktrees catalog argv[0]> attribution-prepare --body-file
+with `agent-worktrees attribution-prepare --body-file
 authored-pr.md`, save the prepared output, and pass it to the existing
 provider's description update flow. The command emits a marker when no body
 file is supplied and does not mutate remote PRs. See
@@ -746,7 +743,7 @@ marker. `push-changes` enforces the same block on every re-push (both the
 snapshot and refspec publish paths), since it republishes a worktree's
 recorded PR branch directly -- including one set via `set-pr --branch`, or
 one that predates this guard. Run
-`<agent-worktrees catalog argv[0]> attribution-audit` to check a repo's configured
+`agent-worktrees attribution-audit` to check a repo's configured
 `head_pattern` for this risk ahead of time.
 
 `push-changes` and an idempotent `create-pr` re-run publish the final pushed
@@ -951,11 +948,11 @@ action you request, not a CLI flag.
 After the sub-agent returns the PR URL and number:
 
 ```
-<agent-worktrees catalog argv[0]> set-pr --url <URL> --number <N>
+agent-worktrees set-pr --url <URL> --number <N>
 ```
 
 Inspect tracked PR state any time with
-`<agent-worktrees catalog argv[0]> pr-status [--json]`.
+`agent-worktrees pr-status [--json]`.
 Add `--all` to list every tracked PR (serial/parallel), not just the active
 one. Ordinary status also includes recorded ownership, all recorded open
 associations and an explicit route to the full report; `--no-live` keeps that
@@ -971,9 +968,9 @@ Open a PR as a **draft** when you want it visible (a shareable URL, or a place t
 iterate with `push-changes`) *before* inviting review:
 
 ```
-<agent-worktrees catalog argv[0]> create-pr --draft --title "..."   # opens as a DRAFT
+agent-worktrees create-pr --draft --title "..."   # opens as a DRAFT
 # ... iterate: edit -> commit -> push-changes ...
-<agent-worktrees catalog argv[0]> pr-ready          # draft -> ready-for-review
+agent-worktrees pr-ready          # draft -> ready-for-review
 ```
 
 `--draft` uses the provider's **native** not-ready-for-review state, and
@@ -1020,7 +1017,7 @@ when none are live.
   branch with:
 
   ```
-  <agent-worktrees catalog argv[0]> git sync
+  agent-worktrees git sync
   ```
 
   It drops the just-merged (squashed) commits as already-applied and keeps any
@@ -1028,7 +1025,7 @@ when none are live.
   fresh worktree. See the **`git-collaboration`** skill.
 
   **Confirming the merge is built into `pr-status`.**
-  `<agent-worktrees catalog argv[0]> pr-status`
+  `agent-worktrees pr-status`
   reconciles the active PR against the provider before reporting, so a PR merged
   externally (e.g. via the `auto-merge` label, bypassing `finalize`/`pr-watch`)
   shows `state: merged` instead of a stale `open` -- this is your authoritative
@@ -1051,7 +1048,7 @@ when none are live.
 > *continuation* of its own work.** Reusing the current worktree (sync forward,
 > keep going) is the *only* way to advance serial work, the next stretch of an
 > effort, a follow-up PR, or a finalized worktree. **Do NOT run
-> `<agent-worktrees catalog argv[0]> create`** for any of these; from inside an agent session,
+> `agent-worktrees create`** for any of these; from inside an agent session,
 > create a worktree only when the **operator explicitly requests** it.
 > - **Handoffs are in-place.** A context handoff continues in the **same
 >   worktree** via a **new session** -- the handoff prompt must **never** tell
@@ -1074,7 +1071,7 @@ To address feedback in the **same** worktree: edit, commit on `worktree/{id}`,
 then update the PR branch with:
 
 ```
-<agent-worktrees catalog argv[0]> push-changes
+agent-worktrees push-changes
 ```
 
 In PR mode `push-changes` updates the PR head, never the default branch. Feedback commits
@@ -1107,7 +1104,7 @@ Ordinary `push-changes` accepts only incremental publication or the bounded
 source-owned replay proof described above; an arbitrary squash or rewrite
 does not inherit that permission. To publish an **intentional local rebase
 or squash** outside that proof, run
-`<agent-worktrees catalog argv[0]> push-changes --rewrite-pr`.
+`agent-worktrees push-changes --rewrite-pr`.
 This is not an automatic rebase: it publishes your current committed tip
 as-is, under either head scheme, using the **previously recorded full head
 SHA** as an exact remote lease. It never fetches a new lease to overwrite
@@ -1249,7 +1246,7 @@ numbered PR from its owning worktree is line-of-business and needs no operator
 approval:
 
 ```text
-<agent-worktrees catalog argv[0]> push-changes <recovery-worktree-id> --config <project-config> --break-glass-reason "<reason>" --json
+agent-worktrees push-changes <recovery-worktree-id> --config <project-config> --break-glass-reason "<reason>" --json
 ```
 
 The command computes the exact existing PR, destination fingerprint, immutable
@@ -1338,7 +1335,7 @@ converging. After **each** new review from the bound reviewer lands on your
 head, and before you start fixing it, run:
 
 ```
-<agent-worktrees catalog argv[0]> pr rounds [<owner/name> <n> | <n> | <worktree-id>] [--reviewer <login>] --json
+agent-worktrees pr rounds [<owner/name> <n> | <n> | <worktree-id>] [--reviewer <login>] --json
 ```
 
 `--reviewer` defaults to GitHub Copilot's review account. When the repo's
@@ -1362,7 +1359,7 @@ Act on its exit code:
   in chat, so the decision shows up wherever the operator looks:
 
   ```
-  <agent-dispatch catalog argv[0]> card set <task-id> \
+  agent-dispatch card set <task-id> \
     --title "PR <n>: review loop stopped (<verdict>)" \
     --status "Needs a decision on the remaining findings" --link "<PR url>" \
     --body @rounds.md \
@@ -1385,7 +1382,7 @@ operator sets a different budget for this PR.
 ### Finalizing a PR-mode worktree
 
 ```
-<agent-worktrees catalog argv[0]> finalize
+agent-worktrees finalize
 ```
 
 **`finalize`'s HEAD-reset behavior depends on `pr.strategy`; it is never a

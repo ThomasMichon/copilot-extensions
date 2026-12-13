@@ -16,14 +16,7 @@ description: >
 
 # Session Ramp-Up
 
-> **Before you start — payload-local readiness.**
-> Use command ids `ramp-up-session` and `read-session-digest` from the
-> agent-logger session command catalog. Invoke each exact `argv`; never search
-> `PATH`, scan installed marketplaces, or invoke the legacy venv path. The first
-> call provisions the shared runtime.
-> If either catalog entry is absent or unavailable, fail closed and ask the
-> operator to select this payload explicitly through the host's plugin
-> management surface.
+> **Readiness (`PATH`-first).** Invoke the plugin CLI directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder retained as a compatibility forwarder when `PATH` was not inherited).
 
 Resume the *work* of a session that can no longer be resumed the normal way.
 Every Copilot session records its raw event stream at
@@ -128,7 +121,7 @@ Ramp into the dormant session for worktree <SUFFIX> [on machine <NAME>].
 Focus: <what to resume, if the operator said>.
 ramp_argv0: <agent-logger catalog "ramp-up-session" argv[0]>
 digest_argv0: <agent-logger catalog "read-session-digest" argv[0]>
-[effort_argv0: <agent-worktrees catalog argv[0]>, for a local worktree when available]
+[effort_argv0: agent-worktrees, for a local worktree when available]
 Return the bounded Ramp-Up Briefing.
 ```
 
@@ -161,7 +154,7 @@ and pass it to the sub-agent as `effort_argv0`. After the base worktree/session
 metadata is known, the sub-agent runs:
 
 ```
-<agent-worktrees catalog argv[0]> effort-focus show --json
+agent-worktrees effort-focus show --json
 ```
 
 from the resolved worktree. A valid open binding makes the cited effort README
