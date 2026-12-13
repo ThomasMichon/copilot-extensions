@@ -7,12 +7,188 @@ import json
 import os
 import tempfile
 import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from . import auto_attribution as core
 from . import config as cfg
 from . import pr_config
-from collections.abc import Callable
+
+
+def is_strict_encrypted_required(environ: Mapping[str, str] | None = None) -> bool:
+    from . import identity_github, identity_marker
+
+    if identity_marker.is_encrypted_identity_required():
+        return True
+    if environ is not None:
+        val = environ.get(identity_github.REQUIRE_ENCRYPTED_ENV, "").strip().lower()
+        if val in {"1", "true", "yes", "on"}:
+            return True
+    return False
+
+
+def preflight_strict_codename(
+    record: object,
+    *,
+    source_attribution_configured: bool,
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    if not is_strict_encrypted_required(environ):
+        return None
+    from . import identity_github, identity_marker, tracking
+
+    rec = record if isinstance(record, tracking.WorktreeRecord) else None
+    prev = os.environ.get(identity_github.REQUIRE_ENCRYPTED_ENV)
+    need_temp = not identity_marker.is_encrypted_identity_required()
+    if need_temp:
+        os.environ[identity_github.REQUIRE_ENCRYPTED_ENV] = "1"
+    try:
+        return identity_marker.preflight_codename_encryption(
+            rec,
+            effective_attribution="codename",
+            source_attribution_configured=source_attribution_configured,
+        )
+    finally:
+        if need_temp:
+            if prev is None:
+                os.environ.pop(identity_github.REQUIRE_ENCRYPTED_ENV, None)
+            else:
+                os.environ[identity_github.REQUIRE_ENCRYPTED_ENV] = prev
+
+
+def supplied_marker_allowed_for_destination(
+    marker: str,
+    target_repo_slug: str,
+    *,
+    target_host: str = "",
+    active_cfg: cfg.Config | None,
+    matched_pr: object,
+    source_rec: object = None,
+    source_proj: str | None = None,
+    visibility: str | None,
+    require_encrypted_codename: bool = False,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[bool, bool]:
+    from . import tracking
+    from .providers import attribution as attr
+
+    pr_obj = matched_pr if isinstance(matched_pr, tracking.PRRecord) else None
+    rec_obj = source_rec if isinstance(source_rec, tracking.WorktreeRecord) else None
+    effective_mode, frozen_explicit = core._resolve_target_policy(
+        target_repo_slug,
+        active_cfg,
+        pr_obj,
+        target_host=target_host,
+        source_rec=rec_obj,
+    )
+    if effective_mode is False:
+        return True, False
+    if frozen_explicit is None and rec_obj is not None:
+        src_cfg = core._load_project_cfg(source_proj, active_cfg)
+        if src_cfg is not None and src_cfg.default_repo.pr.source_attribution is False:
+            return True, False
+    fields = attr.parse_marker(marker) or {}
+    if "worktree" in fields:
+        return False, core._target_allows_raw_internal(
+            target_repo_slug,
+            effective_mode,
+            visibility,
+            target_host=target_host,
+            active_cfg=active_cfg,
+        )
+    if "codename" not in fields:
+        return False, False
+    if require_encrypted_codename and is_strict_encrypted_required(environ):
+        return False, bool(fields.get("enc"))
+    return False, True
+
+
+def sanitize_unattributed_body_impl(
+    body: str,
+    target_repo_slug: str,
+    *,
+    pr_number: int | None = None,
+    head_branch: str | None = None,
+    target_host: str = "",
+    cwd: Path | None = None,
+    config: cfg.Config | None = None,
+    visibility: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    from .providers.attribution_body import strip_unquoted_source_comments
+
+    if not core.auto_attribution_enabled(environ=environ):
+        return body
+    active_cfg = config
+    if active_cfg is None:
+        try:
+            active_cfg = cfg.load_config()
+        except Exception:
+            active_cfg = None
+    source_rec, source_proj, _, _, matched_pr = core.resolve_source_and_agent_records(
+        target_repo_slug,
+        pr_number=pr_number,
+        head_branch=head_branch,
+        target_host=target_host,
+        cwd=cwd,
+        config=active_cfg,
+    )
+    existing, has_nonliteral = core._inspect_source_comments(body)
+    if existing is not None:
+        anon, permitted = supplied_marker_allowed_for_destination(
+            existing,
+            target_repo_slug,
+            target_host=target_host,
+            active_cfg=active_cfg,
+            matched_pr=matched_pr,
+            source_rec=source_rec,
+            source_proj=source_proj,
+            visibility=visibility,
+        )
+        if anon:
+            return strip_unquoted_source_comments(body).rstrip(" \t\r\n")
+        if permitted:
+            return body
+    return strip_unquoted_source_comments(body).rstrip(" \t\r\n") if has_nonliteral else body
+
+
+def sync_reused_pr_metadata_impl(
+    config: cfg.Config,
+    result: dict[str, object],
+    *,
+    args: object = None,
+    repo: str | None = None,
+    title: str | None = None,
+    body: str | None = None,
+    warn: Callable[[str], None] | None = None,
+) -> None:
+    if not core.auto_attribution_enabled():
+        return
+    if args is not None and (getattr(args, "dry_run", False) or getattr(args, "no_open", False)):
+        return
+    if result.get("pr_open_skipped"):
+        return
+    num = result.get("number")
+    clean_title = title.strip() if title and title.strip() else None
+    if not isinstance(num, int) or (body is None and clean_title is None):
+        return
+    slug = str(repo or result.get("repo") or config.default_repo.pr.repository or "").strip()
+    if not slug:
+        return
+    from . import pr_metadata
+
+    try:
+        meta_res = pr_metadata.update_metadata(config, slug, num, title=clean_title, body=body)
+    except Exception as exc:
+        meta_res = {"ok": False, "error": str(exc) or type(exc).__name__}
+    result["metadata_update"] = meta_res
+    if (
+        warn is not None
+        and not getattr(args, "json", False)
+        and not meta_res.get("ok")
+        and meta_res.get("error")
+    ):
+        warn(f"Existing PR metadata update did not confirm: {meta_res['error']}")
 
 
 def prepare_native_metadata_current_and_fallback(
@@ -23,9 +199,9 @@ def prepare_native_metadata_current_and_fallback(
     *,
     provider_name: str,
     raw_host: str,
-    fallback_marker: str | None | Callable[[], str | None] = "",
+    fallback_marker: str | Callable[[], str | None] | None = "",
     config: cfg.Config | None = None,
-) -> tuple[str, str | None | Callable[[], str | None]]:
+) -> tuple[str, str | Callable[[], str | None] | None]:
     """Sanitize ``raw_current`` against destination/PR policy for native metadata updates."""
     if not core.auto_attribution_enabled():
         return raw_current, fallback_marker
@@ -182,6 +358,105 @@ def _atomic_retain_operation_cache(
         tmp_path.unlink(missing_ok=True)
 
 
+def _load_consumed_ledger_row(
+    kind: str, operation_id: str, state_dir: Path | None
+) -> dict[str, object] | None:
+    from . import pr_ado_remediation
+    from .registry_paths import registry_path
+
+    if not operation_id:
+        return None
+    op_digest = pr_ado_remediation.digest(operation_id)
+    if kind in ("comment", "review"):
+        target = f"feedback-op-{op_digest}"
+        key = f"feedback:{op_digest}"
+    elif kind == "close":
+        target = f"close-op-{op_digest}"
+        key = f"close:{op_digest}"
+    else:
+        return None
+    root = state_dir if state_dir is not None else registry_path("pr-remediation")
+    ledger_file = Path(root) / f"{target}.json"
+    if not ledger_file.is_file():
+        return None
+    try:
+        with pr_ado_remediation.Ledger(target, state_dir=state_dir).locked() as ledger:
+            row = ledger.records.get(key)
+            return dict(row) if isinstance(row, dict) else None
+    except Exception:
+        return None
+
+
+def _prior_matches_payload(
+    prior: dict[str, object],
+    *,
+    kind: str,
+    head_sha: str,
+    event: str,
+    payload: str,
+    provider_name: str = "",
+    endpoint_host: str = "",
+    repo_slug: str = "",
+    pr_number: int | None = None,
+) -> bool:
+    from . import pr_ado_remediation
+
+    req_hash = prior.get("request_hash")
+    target = prior.get("target")
+    actor = prior.get("actor")
+    norm_head = head_sha.strip().lower()
+    events = (
+        [event.strip().upper()]
+        if event.strip()
+        else (["COMMENTED", "APPROVED", "CHANGES_REQUESTED"] if kind == "review" else [""])
+    )
+    if isinstance(req_hash, str) and isinstance(target, str) and target:
+        prov = target.partition("-")[0]
+        if kind in ("comment", "review") and isinstance(actor, str):
+            for ev in events:
+                cand = pr_ado_remediation.digest(
+                    [prov, target, actor, kind, norm_head, ev, payload]
+                )
+                if cand == req_hash:
+                    return True
+        elif kind == "close":
+            cand = pr_ado_remediation.digest([prov, target, actor, norm_head, payload])
+            if cand == req_hash:
+                return True
+    caller_hash = prior.get("caller_hash")
+    if isinstance(caller_hash, str) and provider_name and repo_slug and pr_number is not None:
+        if kind in ("comment", "review"):
+            for ev in events:
+                cand_c = pr_ado_remediation.digest(
+                    [
+                        provider_name,
+                        endpoint_host,
+                        repo_slug.strip().casefold(),
+                        pr_number,
+                        kind,
+                        norm_head,
+                        ev,
+                        payload,
+                    ]
+                )
+                if cand_c == caller_hash:
+                    return True
+        elif kind == "close":
+            cand_c = pr_ado_remediation.digest(
+                [
+                    provider_name,
+                    endpoint_host,
+                    repo_slug.strip().casefold(),
+                    pr_number,
+                    norm_head,
+                    payload,
+                ]
+            )
+            if cand_c == caller_hash:
+                return True
+    return False
+
+
 def stamp_body_for_operation(
     body: str,
     target_repo_slug: str,
@@ -190,11 +465,11 @@ def stamp_body_for_operation(
     operation_id: str,
     pr_number: int | None = None,
     head_sha: str = "",
+    event: str = "",
     config: cfg.Config | None = None,
+    state_dir: Path | None = None,
 ) -> str:
     """Stamp ``body`` idempotently per ``operation_id`` scoped to provider and endpoint."""
-    if not core.auto_attribution_enabled():
-        return body
     active_cfg = config
     if active_cfg is None:
         try:
@@ -202,27 +477,13 @@ def stamp_body_for_operation(
         except Exception:
             active_cfg = None
     provider_name, endpoint_host = resolve_operation_endpoint_scope(target_repo_slug, active_cfg)
-    source_rec, _, _, _, matched_pr = core.resolve_source_and_agent_records(
-        target_repo_slug,
-        pr_number=pr_number,
-        target_host=endpoint_host,
-        config=active_cfg,
-    )
-    effective_mode, _ = core._resolve_target_policy(
-        target_repo_slug,
-        active_cfg,
-        matched_pr,
-        target_host=endpoint_host,
-        source_rec=source_rec,
-    )
-    allows_raw = core._target_allows_raw_internal(
-        target_repo_slug, effective_mode, None, target_host=endpoint_host, active_cfg=active_cfg
-    )
-    expected_scope = f"{provider_name}:{endpoint_host}:{effective_mode!r}:{allows_raw}"
+    op_scope = f"{provider_name}:{endpoint_host}"
+    canon_event = event.strip().upper() if kind == "review" else ""
     input_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
     cache_key = hashlib.sha256(
         (
-            f"{expected_scope}\0{target_repo_slug.casefold()}\0{pr_number}\0{head_sha}\0{kind}\0{operation_id}"
+            f"{op_scope}\0{target_repo_slug.casefold()}\0{pr_number}\0"
+            f"{head_sha.strip().lower()}\0{kind}\0{canon_event}\0{operation_id}"
         ).encode()
     ).hexdigest()
     durable = os.environ.get("COPILOT_EXTENSIONS_DURABLE_HOME", "").strip()
@@ -233,7 +494,62 @@ def stamp_body_for_operation(
         base = Path(agent_home).expanduser() if agent_home else Path.home()
         cache_dir = base / ".copilot-extensions" / "state" / "operation-attribution"
     cache_file = cache_dir / f"{cache_key}.json"
-    exists, hit = _read_operation_cache(cache_file, input_hash, expected_scope)
+    exists, hit = _read_operation_cache(cache_file, input_hash, op_scope)
+
+    prior = _load_consumed_ledger_row(kind, operation_id, state_dir)
+    if prior is not None:
+        if _prior_matches_payload(
+            prior,
+            kind=kind,
+            head_sha=head_sha,
+            event=event,
+            payload=body,
+            provider_name=provider_name,
+            endpoint_host=endpoint_host,
+            repo_slug=target_repo_slug,
+            pr_number=pr_number,
+        ):
+            return body
+        if hit is not None and _prior_matches_payload(
+            prior,
+            kind=kind,
+            head_sha=head_sha,
+            event=event,
+            payload=hit,
+            provider_name=provider_name,
+            endpoint_host=endpoint_host,
+            repo_slug=target_repo_slug,
+            pr_number=pr_number,
+        ):
+            return hit
+        try:
+            recomputed = core.stamp_body(
+                body,
+                target_repo_slug,
+                pr_number=pr_number,
+                head_sha=head_sha,
+                target_host=endpoint_host,
+                config=active_cfg,
+                environ={**os.environ, "CE_KILLSWITCH": ""},
+            )
+            if _prior_matches_payload(
+                prior,
+                kind=kind,
+                head_sha=head_sha,
+                event=event,
+                payload=recomputed,
+                provider_name=provider_name,
+                endpoint_host=endpoint_host,
+                repo_slug=target_repo_slug,
+                pr_number=pr_number,
+            ):
+                return recomputed
+        except Exception:
+            pass
+        return body
+
+    if not core.auto_attribution_enabled():
+        return body
     if hit is not None:
         return core.sanitize_unattributed_body(
             hit,
@@ -254,12 +570,12 @@ def stamp_body_for_operation(
     if exists:
         return stamped
     payload_bytes = json.dumps(
-        {"scope": expected_scope, "input_sha256": input_hash, "stamped_body": stamped},
+        {"scope": op_scope, "input_sha256": input_hash, "stamped_body": stamped},
         ensure_ascii=False,
     ).encode("utf-8")
     try:
         return _atomic_retain_operation_cache(
-            cache_dir, cache_file, payload_bytes, input_hash, expected_scope, stamped
+            cache_dir, cache_file, payload_bytes, input_hash, op_scope, stamped
         )
     except OSError:
         return stamped

@@ -405,6 +405,7 @@ def prepare_gh_api_args(
                 pr_number=pr_num,
                 target_host=eff_api_host,
                 cwd=cwd,
+                environ=env,
             )
             if core._safe_published_marker(sanitized_current) is not None:
                 return restore_or_preserve_description(sanitized_current, raw_body)
@@ -413,6 +414,7 @@ def prepare_gh_api_args(
                 pr_number=pr_num,
                 target_host=eff_api_host,
                 cwd=cwd,
+                environ=env,
             )
             if fallback is None:
                 return restore_or_preserve_description(
@@ -425,6 +427,7 @@ def prepare_gh_api_args(
                     pr_number=pr_num,
                     target_host=eff_api_host,
                     cwd=cwd,
+                    environ=env,
                 )
             return restore_or_preserve_description(
                 sanitized_current, raw_body, fallback_marker=fallback
@@ -435,6 +438,7 @@ def prepare_gh_api_args(
                 slug,
                 target_host=eff_api_host,
                 cwd=cwd,
+                environ=env,
             )
         if not raw_body.strip() and endpoint.endswith("/reviews"):
             return raw_body
@@ -445,6 +449,7 @@ def prepare_gh_api_args(
             head_branch=(head_hint if is_pr_create else None),
             target_host=eff_api_host,
             cwd=cwd,
+            environ=env,
         )
 
     updated = list(gh_args)

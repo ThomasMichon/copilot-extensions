@@ -6,7 +6,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from . import config as cfg, output, pr_config, pr_publication_labels_cli
+from . import config as cfg
+from . import output, pr_config, pr_publication_labels_cli
 from .providers.base import ProviderError
 
 SCHEMA = "agent-worktrees.pr-author-capabilities"
@@ -311,6 +312,7 @@ def cmd_review(args: argparse.Namespace) -> int:
                 operation_id=args.operation_id,
                 pr_number=args.number,
                 head_sha=args.expected_head,
+                event=str(args.event or ""),
                 config=config,
             )
         result = pr_author_feedback.submit_review(
@@ -401,7 +403,8 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 
 def cmd_push(args: argparse.Namespace) -> int:
-    from . import pr_cli, pr_publication_labels as labels, pr_source_publication, providers
+    from . import pr_cli, pr_source_publication, providers
+    from . import pr_publication_labels as labels
 
     try:
         identity, error = pr_cli.require_claimant_worktree("pr-push")

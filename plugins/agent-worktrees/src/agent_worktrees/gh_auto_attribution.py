@@ -100,7 +100,9 @@ def _insert_options_before_delimiter(
     return [*items, *extra_opts]
 
 
-def _subcmd_flag_sets(group: str | None, verb: str | None) -> tuple[frozenset[str], frozenset[str]]:
+def _subcmd_flag_sets(
+    group: str | None, verb: str | None
+) -> tuple[frozenset[str], frozenset[str]]:
     if group == "pr" and verb == "review":
         return (_CLI_VALUED_FLAGS - {"-a", "-r"}), (CLI_SHORT_VALUED - {"a", "r"})
     return _CLI_VALUED_FLAGS, CLI_SHORT_VALUED
@@ -471,7 +473,7 @@ def prepare_gh_invocation(
     args, saw_opt_out, seen_opts = _scan_gh_options(gh_args)
     if saw_opt_out:
         return args, []
-    if not core.auto_attribution_enabled():
+    if not core.auto_attribution_enabled(environ=env):
         return args, []
     if seen_opts & {"-h", "--help"}:
         return args, []
@@ -546,7 +548,11 @@ def prepare_gh_invocation(
         if body_spec is None:
             if group == "pr" and verb == "create" and fill_mode is not None:
                 marker = core.resolve_publication_marker(
-                    eff_slug, head_branch=head_branch, target_host=eff_dest_host, cwd=eff_cwd
+                    eff_slug,
+                    head_branch=head_branch,
+                    target_host=eff_dest_host,
+                    cwd=eff_cwd,
+                    environ=env,
                 )
                 if marker:
                     generated = compose_pr_fill_body(
@@ -594,6 +600,7 @@ def prepare_gh_invocation(
                 head_branch=head_branch,
                 target_host=eff_dest_host,
                 cwd=eff_cwd,
+                environ=env,
             )
             if core._safe_published_marker(sanitized_current) is not None:
                 final_body = restore_or_preserve_description(sanitized_current, body_text)
@@ -604,6 +611,7 @@ def prepare_gh_invocation(
                     head_branch=head_branch,
                     target_host=eff_dest_host,
                     cwd=eff_cwd,
+                    environ=env,
                 )
                 if fallback is None:
                     final_body = restore_or_preserve_description(
@@ -621,6 +629,7 @@ def prepare_gh_invocation(
                         head_branch=head_branch,
                         target_host=eff_dest_host,
                         cwd=eff_cwd,
+                        environ=env,
                     )
         else:
             if verb == "review" and not body_text.strip():
@@ -690,6 +699,7 @@ def prepare_gh_invocation(
                 head_branch=eff_head,
                 target_host=eff_dest_host,
                 cwd=eff_cwd,
+                environ=env,
             )
 
         temp = _write_temp_body(final_body, cleanup)

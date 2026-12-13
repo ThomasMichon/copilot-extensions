@@ -14,7 +14,15 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from . import codename as codename_mod
-from . import codename_tracking, pr_config, repos, root_chain, tracking, tracking_claims
+from . import (
+    codename_tracking,
+    operation_attribution,
+    pr_config,
+    repos,
+    root_chain,
+    tracking,
+    tracking_claims,
+)
 from . import config as cfg
 from .codename_attribution import public_codename
 from .providers import attribution as attr
@@ -576,8 +584,6 @@ def resolve_publication_marker(
     )
     if effective_mode is False:
         return ""
-    if source_rec is None:
-        return ""
 
     source_cfg = _load_project_cfg(source_proj, active_cfg)
     if (
@@ -594,6 +600,8 @@ def resolve_publication_marker(
         target_host=target_host,
         active_cfg=active_cfg,
     ):
+        if source_rec is None:
+            return ""
         sessions = source_rec.sessions or []
         live = [s for s in sessions if not s.ended_at]
         session_id = (live[-1] if live else sessions[-1]).session_id if sessions else ""
@@ -613,13 +621,44 @@ def resolve_publication_marker(
             head=head_sha,
         )
 
+    src_configured = (
+        frozen_explicit
+        if frozen_explicit is not None
+        else bool(
+            source_cfg.default_repo.pr.source_attribution_configured
+            if source_cfg is not None
+            else False
+        )
+    )
+    if source_rec is None:
+        strict_err = operation_attribution.preflight_strict_codename(
+            None,
+            source_attribution_configured=src_configured,
+            environ=environ,
+        )
+        if strict_err:
+            raise ValueError(strict_err)
+        return ""
+
     source_cname = _publishable_record_codename(
         source_rec,
         source_proj,
         explicit_override=frozen_explicit,
         frozen_mode=(effective_mode if frozen_explicit is not None else None),
     )
+    strict_err = operation_attribution.preflight_strict_codename(
+        source_rec,
+        source_attribution_configured=src_configured,
+        environ=environ,
+    )
+    if strict_err:
+        raise ValueError(strict_err)
     if not source_cname:
+        if operation_attribution.is_strict_encrypted_required(environ):
+            raise ValueError(
+                "Encrypted PR attribution is required, but this worktree has no valid "
+                "publishable codename."
+            )
         return ""
 
     source_cfg = _load_project_cfg(source_proj, active_cfg)
@@ -649,6 +688,12 @@ def resolve_publication_marker(
             raise ValueError(str(exc)) from exc
         except Exception:
             enc_token = None
+
+    if not enc_token and operation_attribution.is_strict_encrypted_required(environ):
+        raise ValueError(
+            "Encrypted PR attribution is required, but no encrypted identity token could "
+            "be produced."
+        )
 
     return attr.build_codename_marker(source_cname, root=root_cname, identity=enc_token)
 
@@ -706,43 +751,6 @@ def resolve_fallback_marker(
     )
 
 
-def _supplied_marker_allowed_for_destination(
-    marker: str,
-    target_repo_slug: str,
-    *,
-    target_host: str = "",
-    active_cfg: cfg.Config | None,
-    matched_pr: tracking.PRRecord | None,
-    source_rec: tracking.WorktreeRecord | None = None,
-    source_proj: str | None = None,
-    visibility: str | None,
-) -> tuple[bool, bool]:
-    """Return ``(anonymous_opt_out, marker_permitted_as_is)``."""
-    effective_mode, frozen_explicit = _resolve_target_policy(
-        target_repo_slug,
-        active_cfg,
-        matched_pr,
-        target_host=target_host,
-        source_rec=source_rec,
-    )
-    if effective_mode is False:
-        return True, False
-    if frozen_explicit is None and source_rec is not None:
-        src_cfg = _load_project_cfg(source_proj, active_cfg)
-        if src_cfg is not None and src_cfg.default_repo.pr.source_attribution is False:
-            return True, False
-    fields = attr.parse_marker(marker) or {}
-    if "worktree" in fields:
-        return False, _target_allows_raw_internal(
-            target_repo_slug,
-            effective_mode,
-            visibility,
-            target_host=target_host,
-            active_cfg=active_cfg,
-        )
-    return False, ("codename" in fields)
-
-
 def _inspect_source_comments(body: str) -> tuple[str | None, bool]:
     """Return ``(valid_marker_or_none, has_any_nonliteral_source_comment)``."""
     if not body:
@@ -771,39 +779,17 @@ def sanitize_unattributed_body(
     environ: Mapping[str, str] | None = None,
 ) -> str:
     """Sanitize disallowed or malformed raw source comments when no fallback marker applies."""
-    if not auto_attribution_enabled(environ=environ):
-        return body
-    active_cfg = config
-    if active_cfg is None:
-        try:
-            active_cfg = cfg.load_config()
-        except Exception:
-            active_cfg = None
-    source_rec, source_proj, _, _, matched_pr = resolve_source_and_agent_records(
+    return operation_attribution.sanitize_unattributed_body_impl(
+        body,
         target_repo_slug,
         pr_number=pr_number,
         head_branch=head_branch,
         target_host=target_host,
         cwd=cwd,
-        config=active_cfg,
+        config=config,
+        visibility=visibility,
+        environ=environ,
     )
-    existing, has_nonliteral = _inspect_source_comments(body)
-    if existing is not None:
-        anon, permitted = _supplied_marker_allowed_for_destination(
-            existing,
-            target_repo_slug,
-            target_host=target_host,
-            active_cfg=active_cfg,
-            matched_pr=matched_pr,
-            source_rec=source_rec,
-            source_proj=source_proj,
-            visibility=visibility,
-        )
-        if anon:
-            return strip_unquoted_source_comments(body).rstrip(" \t\r\n")
-        if permitted:
-            return body
-    return strip_unquoted_source_comments(body).rstrip(" \t\r\n") if has_nonliteral else body
 
 
 def prepare_native_metadata_current_and_fallback(
@@ -814,12 +800,10 @@ def prepare_native_metadata_current_and_fallback(
     *,
     provider_name: str,
     raw_host: str,
-    fallback_marker: str | None | Callable[[], str | None] = "",
+    fallback_marker: str | Callable[[], str | None] | None = "",
     config: cfg.Config | None = None,
-) -> tuple[str, str | None | Callable[[], str | None]]:
+) -> tuple[str, str | Callable[[], str | None] | None]:
     """Delegate native metadata sanitization to ``operation_attribution``."""
-    from . import operation_attribution
-
     return operation_attribution.prepare_native_metadata_current_and_fallback(
         raw_current,
         requested,
@@ -864,7 +848,7 @@ def stamp_body(
     )
     existing, has_nonliteral = _inspect_source_comments(body)
     if existing is not None:
-        anon, permitted = _supplied_marker_allowed_for_destination(
+        anon, permitted = operation_attribution.supplied_marker_allowed_for_destination(
             existing,
             target_repo_slug,
             target_host=target_host,
@@ -873,6 +857,8 @@ def stamp_body(
             source_rec=source_rec,
             source_proj=source_proj,
             visibility=visibility,
+            require_encrypted_codename=True,
+            environ=environ,
         )
         if anon:
             return strip_unquoted_source_comments(body).rstrip(" \t\r\n")
@@ -911,11 +897,11 @@ def stamp_body_for_operation(
     operation_id: str,
     pr_number: int | None = None,
     head_sha: str = "",
+    event: str = "",
     config: cfg.Config | None = None,
+    state_dir: Path | None = None,
 ) -> str:
     """Stamp ``body`` idempotently per ``operation_id`` scoped to provider and endpoint."""
-    from . import operation_attribution
-
     return operation_attribution.stamp_body_for_operation(
         body,
         target_repo_slug,
@@ -923,7 +909,9 @@ def stamp_body_for_operation(
         operation_id=operation_id,
         pr_number=pr_number,
         head_sha=head_sha,
+        event=event,
         config=config,
+        state_dir=state_dir,
     )
 
 
@@ -955,30 +943,6 @@ def sync_reused_pr_metadata(
     warn: Callable[[str], None] | None = None,
 ) -> None:
     """Update title/description (and restore attribution) when ``create-pr`` reuses an open PR."""
-    if not auto_attribution_enabled():
-        return
-    if args is not None and (getattr(args, "dry_run", False) or getattr(args, "no_open", False)):
-        return
-    if result.get("pr_open_skipped"):
-        return
-    num = result.get("number")
-    clean_title = title.strip() if title and title.strip() else None
-    if not isinstance(num, int) or (body is None and clean_title is None):
-        return
-    slug = str(repo or result.get("repo") or config.default_repo.pr.repository or "").strip()
-    if not slug:
-        return
-    from . import pr_metadata
-
-    try:
-        meta_res = pr_metadata.update_metadata(config, slug, num, title=clean_title, body=body)
-    except Exception as exc:
-        meta_res = {"ok": False, "error": str(exc) or type(exc).__name__}
-    result["metadata_update"] = meta_res
-    if (
-        warn is not None
-        and not getattr(args, "json", False)
-        and not meta_res.get("ok")
-        and meta_res.get("error")
-    ):
-        warn(f"Existing PR metadata update did not confirm: {meta_res['error']}")
+    operation_attribution.sync_reused_pr_metadata_impl(
+        config, result, args=args, repo=repo, title=title, body=body, warn=warn
+    )
