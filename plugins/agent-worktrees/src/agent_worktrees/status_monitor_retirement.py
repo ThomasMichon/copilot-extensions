@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Protocol, TypeVar
 
 if TYPE_CHECKING:
     from .allocation_link_runtime import AllocationLinkRuntime
-    from .handoff_prompt_receipt_control import ReceiptControl
     from .mux_link import InProcessRuntime as ManagedMuxRuntime
     from .repository_map import RepositoryMapRuntime
     from .status_monitor_cutover import ControlServer
@@ -58,7 +57,7 @@ def drain_observations(
     *, sweep_active: bool, hooks: list[_Hook], classifiers: list[_Classifier],
     writers: list[_Writer], tracking_write: ModuleType, allocation_linker: AllocationLinkRuntime,
     worktrees_runtime: WorktreesRuntime, control_server: ControlServer,
-    repositories_runtime: RepositoryMapRuntime, receipts: ReceiptControl, lifecycle_count: int,
+    repositories_runtime: RepositoryMapRuntime, lifecycle_count: int,
     segment_cache: ModuleType, worktree_status_runtime: WorktreeStatusRuntime,
 ) -> dict[str, int]:
     """Sample existing request and retained-custody counts for drain diagnostics."""
@@ -78,19 +77,23 @@ def drain_observations(
         "repos-map-read": control_server.current_read_count(repository_map.READ_ACTION),
         "configuration-owner-read": control_server.current_read_count("configuration-owner-read"),
         "repos-map-producer": int(repositories_runtime.health()["repositories"]["refreshing"]),
-        "prompt-receipt": receipts.active_count(),
         "lifecycle": lifecycle_count,
     }
     result.update(segment_cache.custody_observations(worktree_status_runtime))
     return result
 
 
+class _IdleWaiter(Protocol):
+    def wait_idle(self) -> object: ...
+
+
 def retire_monitor(
     *, close_admission: Callable[[], object], repositories_runtime: RepositoryMapRuntime,
     worktrees_runtime: WorktreesRuntime, close_request_surfaces: Callable[[], object],
-    control_server: ControlServer, receipts: ReceiptControl,
+    control_server: ControlServer,
     worktree_status_runtime: WorktreeStatusRuntime, managed_mux_runtime: ManagedMuxRuntime,
     lock: Path, original_error: BaseException | None,
+    receipts: _IdleWaiter | None = None,
     allocation_linker: AllocationLinkRuntime | None = None,
     finish_observation_custody: Callable[[], object] | None = None,
     retirement_guard: _ReleaseGuard | None = None,
@@ -134,7 +137,8 @@ def retire_monitor(
     ))
     attempt(close_request_surfaces)
     attempt(control_server.close)
-    attempt(receipts.wait_idle)
+    if receipts is not None:
+        attempt(receipts.wait_idle)
     attempt(resident_push.reset)
     attempt(worktrees_runtime.shutdown)
     if allocation_linker is not None:

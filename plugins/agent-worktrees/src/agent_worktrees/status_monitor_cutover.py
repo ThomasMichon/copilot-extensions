@@ -28,11 +28,13 @@ from .status_monitor_drain import DrainTrace
 from .status_monitor_python import direct_monitor_python
 from .status_monitor_control_frames import handle_control_request
 from .status_monitor_health import env_timeout as _env_timeout
-from .handoff_prompt_receipt_control import ACTION as RECEIPT_ACTION, FRAME_BYTES, unique_object
 
 _BIND = "127.0.0.1"
 _READ_TIMEOUT_S = 5.0
 _CUTOVER_LOCK_TIMEOUT_S = 300.0
+# Legacy action name retained as a string constant for control-client framing tests;
+# the resident handoff-prompt-receipt handler and backend are retired (#16238).
+RECEIPT_ACTION = "handoff-prompt-receipt"
 
 _DEFAULT_HEALTH_TIMEOUT_S = _env_timeout("AGENT_WORKTREES_STATUS_MONITOR_HEALTH_TIMEOUT", 60.0)
 _DEFAULT_DRAIN_TIMEOUT_S = _env_timeout("AGENT_WORKTREES_STATUS_MONITOR_DRAIN_TIMEOUT", 300.0)
@@ -90,10 +92,7 @@ class _ControlServer(socketserver.ThreadingTCPServer):
 
 class _ControlHandler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
-        handle_control_request(
-            self, read_timeout_s=_READ_TIMEOUT_S, receipt_action=RECEIPT_ACTION,
-            frame_bytes=FRAME_BYTES, unique_object=unique_object,
-        )
+        handle_control_request(self, read_timeout_s=_READ_TIMEOUT_S)
 
 
 class ControlServer:
