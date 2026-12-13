@@ -755,4 +755,171 @@ elif "resolve" in args:
     assert by_name_ko["aliases_and_contexts"]["details"]["knowledge_only_project"] is True
 
 
+def test_run_cmd_exited_wrapper_live_child_cleaned_up(tmp_path: Path) -> None:
+    pid_file = tmp_path / "orphan-child.pid"
+    wrapper_code = (
+        "import os, pathlib, subprocess, sys\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+        "os._exit(0)\n"
+    )
+    t0 = time.monotonic()
+    rc, _out, _err, err_msg = mod.run_cmd([sys.executable, "-c", wrapper_code], timeout=0.8)
+    elapsed = time.monotonic() - t0
+    assert rc is None
+    assert err_msg is not None and "timed out" in err_msg
+    assert elapsed < 6.0
+    assert pid_file.is_file()
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    if os.name != "nt":
+        deadline = time.monotonic() + 3.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        assert not alive, f"orphaned child pid {child_pid} survived after wrapper exit"
+
+
+def test_home_dir_prefers_userprofile_on_windows_and_home_on_posix(monkeypatch: Any) -> None:
+    mixed_env = {"HOME": "/git-bash/home", "USERPROFILE": "/windows/profile"}
+    monkeypatch.setattr(mod._proc, "_is_windows", lambda: True)
+    assert mod.home_dir(mixed_env) == Path("/windows/profile")
+    monkeypatch.setattr(mod._proc, "_is_windows", lambda: False)
+    assert mod.home_dir(mixed_env) == Path("/git-bash/home")
+
+
+def test_partial_windows_mux_observation_preserves_sessions_and_warns_or_fails(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    import socket
+    import threading
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    key = "A1b2C3d4E5f6G7h8I9j0"
+
+    def serve_once() -> None:
+        conn, _addr = srv.accept()
+        with conn:
+            conn.recv(4096)
+            conn.sendall(b"OK\nwt-partial-1\n")
+
+    t = threading.Thread(target=serve_once, daemon=True)
+    t.start()
+    try:
+        data_dir = tmp_path / ".psmux"
+        data_dir.mkdir()
+        (data_dir / "wt-partial-1.port").write_text(str(port), encoding="ascii")
+        (data_dir / "wt-partial-1.key").write_text(key, encoding="ascii")
+        (data_dir / "wt-partial-bad.port").write_text("bad-port", encoding="ascii")
+        (data_dir / "wt-partial-bad.key").write_text(key, encoding="ascii")
+
+        env = _test_env(tmp_path, tmp_path / "empty-bin")
+        env["PSMUX_DATA_DIR"] = str(data_dir)
+        monkeypatch.setattr(mod._proc, "_is_windows", lambda: True)
+        sessions, err = mod.list_local_wt_mux_sessions(env, deadline=time.monotonic() + 10.0)
+        t.join(timeout=3.0)
+        assert sessions == ["wt-partial-1"]
+        assert err is not None and "incomplete/unavailable" in err
+    finally:
+        srv.close()
+
+    bin_dir = tmp_path / "bin"
+    _make_stub(
+        bin_dir,
+        "agent-bridge",
+        """import json, sys
+if "status" in sys.argv[1:]:
+    print(json.dumps({"status": "ok", "version": "0.20.4", "ready": True, "topology_ready": True, "credential_relay_ready": True}))
+else:
+    print(json.dumps({"version": 1, "complete": True, "bridges": [{"worktree_id": "wt-partial-1", "live": True}]}))
+""",
+    )
+    monkeypatch.setattr(
+        mod._probes,
+        "list_local_wt_mux_sessions",
+        lambda _env, **_kw: (["wt-partial-1"], "passive Windows PSMux observation incomplete/unavailable (1 error(s): bad port)"),
+    )
+    res_warn = mod.check_bridge_and_live_sessions(env=_test_env(tmp_path, bin_dir), deadline=time.monotonic() + 20.0)
+    assert res_warn.status == "warn"
+    assert "incomplete/unavailable" in res_warn.summary
+
+    # With 0 live bridges, confirmed partial wt-* session MUST still trigger fail.
+    _make_stub(
+        bin_dir,
+        "agent-bridge",
+        """import json, sys
+if "status" in sys.argv[1:]:
+    print(json.dumps({"status": "ok", "version": "0.20.4", "ready": True, "topology_ready": True, "credential_relay_ready": True}))
+else:
+    print(json.dumps({"version": 1, "complete": True, "bridges": []}))
+""",
+    )
+    res_fail = mod.check_bridge_and_live_sessions(env=_test_env(tmp_path, bin_dir), deadline=time.monotonic() + 20.0)
+    assert res_fail.status == "fail"
+    assert "empty despite 1 active local wt-* mux" in res_fail.summary
+
+
+def test_seed_free_admission_only_resume_wrapper_runs_live_probe(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    _make_stub(bin_dir, "agent-worktrees", "")
+    _make_stub(bin_dir, "copilot", "")
+    _make_stub(bin_dir, "psmux" if os.name == "nt" else "tmux", "")
+
+    launched_cmds: list[list[str]] = []
+
+    def fake_run(argv: Any, **_kwargs: Any) -> tuple[int, str, str, str | None]:
+        parts = [str(p) for p in argv]
+        if "resolve" in parts:
+            return (
+                0,
+                json.dumps({
+                    "worktree": {"id": "wt-clean"},
+                    "launch": {
+                        "cmd": [
+                            sys.executable, "-m", "agent_worktrees.launch_seed_exec",
+                            "--record", str(tmp_path / "wt-clean.yaml"),
+                            "--admission-only", "--", "copilot", "--resume", "sess-1",
+                        ],
+                        "work_dir": str(tmp_path),
+                        "seed_pending": False,
+                        "seed_id": None,
+                        "seed_kind": None,
+                    },
+                }),
+                "",
+                None,
+            )
+        if "new-window" in parts:
+            launched_cmds.append(parts)
+        if "display-message" in parts:
+            return 0, "0\n", "", None
+        if "capture-pane" in parts:
+            return 0, "Copilot CLI ready\n", "", None
+        return 0, "", "", None
+
+    monkeypatch.setattr(mod, "run_cmd", fake_run)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    res = mod.check_launch_and_resume_probe(
+        env=_test_env(tmp_path, bin_dir),
+        project="demo-project",
+        include_resume=True,
+        resume_worktree="wt-clean",
+        deadline=time.monotonic() + 30.0,
+    )
+    assert res.status == "pass", res
+    assert res.details["resume_probe_ran"] is True
+    assert res.details["cleanup_ok"] is True
+    assert launched_cmds and "--admission-only" in launched_cmds[0]
+
+
+
 

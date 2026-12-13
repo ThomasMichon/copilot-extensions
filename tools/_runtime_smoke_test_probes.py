@@ -856,11 +856,11 @@ def check_bridge_and_live_sessions(
     if isinstance(list_doc, dict) and list_doc.get("complete") is False:
         warnings.append("bridge inventory incomplete (complete=false)")
     if mux_err is not None:
-        if os.name == "nt" and "unavailable" in mux_err.lower():
+        if "passive windows psmux observation" in mux_err.lower():
             warnings.append(mux_err)
         else:
             issues.append(f"mux session inspection failed: {mux_err}")
-    elif local_wt_mux and len(live_bridges) == 0:
+    if local_wt_mux and len(live_bridges) == 0:
         issues.append(
             f"live bridges list is empty despite {len(local_wt_mux)} active local wt-* mux session(s)"
         )

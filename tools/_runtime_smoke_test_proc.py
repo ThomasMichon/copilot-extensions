@@ -108,7 +108,10 @@ class CheckResult:
 
 
 def home_dir(env: Mapping[str, str]) -> Path:
-    raw = env.get("HOME") or env.get("USERPROFILE")
+    if _is_windows():
+        raw = env.get("USERPROFILE") or env.get("HOME")
+    else:
+        raw = env.get("HOME") or env.get("USERPROFILE")
     return Path(raw) if raw else Path.home()
 
 
@@ -120,7 +123,128 @@ def remaining_budget(deadline: float, *, cap: float, reserve: float = 0.0) -> fl
     return min(cap, left)
 
 
-def _terminate_probe_tree(proc: subprocess.Popen[str]) -> str | None:
+class _WindowsProbeJob:
+    """Best-effort kill-on-close Win32 Job Object retaining descendant control past wrapper exit."""
+
+    def __init__(self) -> None:
+        self._kernel32: Any = None
+        self._handle: int = 0
+        self.attached: bool = False
+        self.attach_error: str | None = None
+
+    def attach(self, proc: subprocess.Popen[str]) -> bool:
+        if sys.platform != "win32":
+            return False
+        import ctypes
+        from ctypes import wintypes
+
+        class _BasicLimit(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+                ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_ulonglong),
+                ("WriteOperationCount", ctypes.c_ulonglong),
+                ("OtherOperationCount", ctypes.c_ulonglong),
+                ("ReadTransferCount", ctypes.c_ulonglong),
+                ("WriteTransferCount", ctypes.c_ulonglong),
+                ("OtherTransferCount", ctypes.c_ulonglong),
+            ]
+
+        class _ExtendedLimit(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BasicLimit),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        win_dll = getattr(ctypes, "WinDLL", None)
+        if win_dll is None:
+            self.attach_error = "WinDLL unavailable"
+            return False
+        kernel32: Any = win_dll("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        job = int(kernel32.CreateJobObjectW(None, None) or 0)
+        if not job:
+            self.attach_error = f"CreateJobObjectW failed (err={ctypes.get_last_error()})"
+            return False
+        extended = _ExtendedLimit()
+        extended.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(extended), ctypes.sizeof(extended)):
+            err = ctypes.get_last_error()
+            kernel32.CloseHandle(job)
+            self.attach_error = f"SetInformationJobObject failed (err={err})"
+            return False
+        proc_handle = getattr(proc, "_handle", None)
+        if not proc_handle:
+            kernel32.CloseHandle(job)
+            self.attach_error = "process handle unavailable"
+            return False
+        if not kernel32.AssignProcessToJobObject(job, int(proc_handle)):
+            err = ctypes.get_last_error()
+            kernel32.CloseHandle(job)
+            self.attach_error = f"AssignProcessToJobObject failed (err={err})"
+            return False
+        self._kernel32 = kernel32
+        self._handle = job
+        self.attached = True
+        return True
+
+    def terminate(self) -> str | None:
+        if not self._handle or self._kernel32 is None:
+            return self.attach_error or "Windows Job Object not attached"
+        import ctypes
+
+        err_msg: str | None = None
+        if not self._kernel32.TerminateJobObject(self._handle, 1):
+            get_err = getattr(ctypes, "get_last_error", None)
+            code = get_err() if callable(get_err) else None
+            err_msg = f"TerminateJobObject failed (err={code})"
+        self.close()
+        return err_msg
+
+    def close(self) -> None:
+        if self._handle and self._kernel32 is not None:
+            try:
+                self._kernel32.CloseHandle(self._handle)
+            except OSError:
+                pass
+            self._handle = 0
+
+
+def _terminate_probe_tree(
+    proc: subprocess.Popen[str],
+    *,
+    win_job: _WindowsProbeJob | None = None,
+) -> str | None:
     """Terminate only the probe-owned process tree created by ``run_cmd``."""
     errors: list[str] = []
     if sys.platform != "win32":
@@ -164,39 +288,61 @@ def _terminate_probe_tree(proc: subprocess.Popen[str]) -> str | None:
             except subprocess.TimeoutExpired:
                 errors.append(f"pid {proc.pid} did not exit after SIGKILL")
     else:
-        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        try:
-            tk = subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=5.0,
-                stdin=subprocess.DEVNULL,
-                creationflags=no_win,
-                check=False,
-            )
-            if tk.returncode != 0 and proc.poll() is None:
-                errors.append(f"taskkill rc={tk.returncode}: {(tk.stderr or tk.stdout).strip()[:120]}")
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            errors.append(f"taskkill failed: {exc}")
-        if proc.poll() is None:
+        job_terminated = False
+        if win_job is not None and win_job.attached:
+            job_err = win_job.terminate()
+            if job_err is None:
+                job_terminated = True
+            else:
+                errors.append(job_err)
+        elif win_job is not None and win_job.attach_error:
+            errors.append(f"job containment unavailable ({win_job.attach_error})")
+
+        if not job_terminated:
+            wrapper_exited = proc.poll() is not None
+            no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             try:
-                proc.kill()
-            except OSError as exc:
-                errors.append(f"kill pid {proc.pid}: {exc}")
+                tk = subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=5.0,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=no_win,
+                    check=False,
+                )
+                if tk.returncode != 0:
+                    detail = (tk.stderr or tk.stdout).strip()[:120]
+                    if wrapper_exited:
+                        errors.append(
+                            f"wrapper pid {proc.pid} already exited; taskkill /T could not confirm child cleanup "
+                            f"(rc={tk.returncode}: {detail})"
+                        )
+                    elif proc.poll() is None:
+                        errors.append(f"taskkill rc={tk.returncode}: {detail}")
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                errors.append(f"taskkill failed: {exc}")
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError as exc:
+                    errors.append(f"kill pid {proc.pid}: {exc}")
         try:
             proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
             errors.append(f"pid {proc.pid} did not exit after tree termination")
 
-    for stream in (proc.stdin, proc.stdout, proc.stderr):
-        if stream is not None:
-            try:
-                stream.close()
-            except OSError:
-                pass
+    # Only close pipe streams when descendant termination succeeded; closing a pipe still
+    # held by a reader thread + surviving child can block past the overall budget.
+    if not errors and proc.poll() is not None:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
     if proc.poll() is None:
         return "; ".join(errors) if errors else f"pid {proc.pid} still running"
@@ -236,17 +382,24 @@ def run_cmd(
         proc = subprocess.Popen(list(argv), **kwargs)
     except OSError as exc:
         return None, "", "", f"launch failed: {exc}"
+    win_job: _WindowsProbeJob | None = None
+    if sys.platform == "win32":
+        win_job = _WindowsProbeJob()
+        win_job.attach(proc)
     try:
         out, err = proc.communicate(input=stdin_text, timeout=effective_timeout)
         return proc.returncode, out or "", err or "", None
     except subprocess.TimeoutExpired:
-        cleanup_err = _terminate_probe_tree(proc)
+        cleanup_err = _terminate_probe_tree(proc, win_job=win_job)
         if cleanup_err:
             return None, "", "", f"timed out after {timeout:.1f}s (cleanup incomplete: {cleanup_err})"
         return None, "", "", f"timed out after {timeout:.1f}s"
     except OSError as exc:
-        _terminate_probe_tree(proc)
+        _terminate_probe_tree(proc, win_job=win_job)
         return None, "", "", f"execution failed: {exc}"
+    finally:
+        if win_job is not None:
+            win_job.close()
 
 
 def extract_json(text: str) -> Any:
@@ -467,8 +620,12 @@ def _passive_windows_psmux_sessions(
         except (OSError, ValueError, TimeoutError) as exc:
             unavailable_reasons.append(f"{base}: {exc}")
 
-    if not found and unavailable_reasons:
-        return None, f"passive Windows PSMux observation unavailable ({unavailable_reasons[0]})"
+    if unavailable_reasons:
+        err_msg = (
+            f"passive Windows PSMux observation incomplete/unavailable "
+            f"({len(unavailable_reasons)} error(s): {unavailable_reasons[0]})"
+        )
+        return (found if found else None), err_msg
     return found, None
 
 

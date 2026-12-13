@@ -187,7 +187,16 @@ def _is_pending_seed_plan(
     if bool(launch_spec.get("seed_pending")) or bool(plan.get("seed_pending")):
         return True, seed_label
     if any("launch_seed_exec" in tok for tok in raw_cmd):
-        return True, seed_label or "launch_seed_exec"
+        wrapper_args = list(raw_cmd)
+        if "--" in wrapper_args:
+            wrapper_args = wrapper_args[: wrapper_args.index("--")]
+        has_admission_only = "--admission-only" in wrapper_args
+        has_seed_delivery = any(
+            tok in {"--seed-id", "--seed-file"} or tok.startswith(("--seed-id=", "--seed-file="))
+            for tok in wrapper_args
+        )
+        if has_seed_delivery or not has_admission_only:
+            return True, seed_label or "launch_seed_exec"
     return False, None
 
 
