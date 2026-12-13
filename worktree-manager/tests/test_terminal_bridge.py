@@ -1245,6 +1245,158 @@ def test_resident_call_accepts_large_snapshot_over_256kib_and_caps_control_frame
     assert health is None
 
 
+def test_jump_and_reconcile_degrade_cleanly_on_open_only_drivers(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sample_entry = {
+        "origin_env_id": "node-a:windows",
+        "worktree_id": "calm-otter-1a2b",
+        "machine": "node-a",
+        "env": "windows",
+        "is_local": True,
+        "status": "active",
+        "state": "clean",
+        "mux_live": True,
+        "recovery_candidate": False,
+        "startup_policy": "manual",
+        "tab_title": "[node-a/win] gizmo-dead calm-otter-1a2b ✓",
+        "attach_argv": ["psmux", "attach-session", "-t", "wt-calm-otter-1a2b"],
+        "parked_resume_argv": None,
+    }
+    monkeypatch.setattr(
+        terminal_bridge,
+        "read_warm_snapshot",
+        lambda _p, **kw: {"ok": True, "entries": [sample_entry]},
+    )
+
+    seen_ops: list[str] = []
+    seen_open_keys: list[str] = []
+
+    def open_only_caller(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        op = str(payload.get("op") or "")
+        seen_ops.append(op)
+        if op == "list":
+            return {"ok": False, "error": {"code": "unsupported-op", "message": "wt is open-only"}}
+        if op == "open":
+            assert payload.get("tab_title") == "[node-a/win] calm-otter-1a2b"
+            key = str(payload.get("operation_key") or "")
+            replayed = key in seen_open_keys
+            seen_open_keys.append(key)
+            return {"ok": True, "backend": "wt", "pane_id": None, "launched": True, "replayed": replayed}
+        return {"ok": False, "error": {"code": "unsupported-op", "message": "unsupported"}}
+
+    monkeypatch.setattr(terminal_bridge, "call_resident_terminal_control", open_only_caller)
+
+    # Two explicit jumps on an open-only driver mint distinct operation_keys so a second
+    # jump after closing the first tab actually opens a fresh tab instead of replaying.
+    rc_jump1 = terminal_bridge_cli.main([
+        "--json", "jump", "--project", "demo-proj", "--worktree-id", "calm-otter-1a2b",
+    ])
+    assert rc_jump1 == 0
+    jump1_res = json.loads(capsys.readouterr().out)
+    assert jump1_res["ok"] is True
+    assert jump1_res["action"] == "opened"
+    assert jump1_res["result"]["replayed"] is False
+
+    rc_jump2 = terminal_bridge_cli.main([
+        "--json", "jump", "--project", "demo-proj", "--worktree-id", "calm-otter-1a2b",
+    ])
+    assert rc_jump2 == 0
+    jump2_res = json.loads(capsys.readouterr().out)
+    assert jump2_res["ok"] is True
+    assert jump2_res["action"] == "opened"
+    assert jump2_res["result"]["replayed"] is False
+    assert len(seen_open_keys) == 2 and seen_open_keys[0] != seen_open_keys[1]
+    assert seen_ops == ["list", "open", "list", "open"]
+
+    # reconcile --apply and --dry-run both return an empty actionable plan when list is unsupported.
+    seen_ops.clear()
+    rc_apply = terminal_bridge_cli.main(["--json", "reconcile", "--project", "demo-proj", "--apply"])
+    assert rc_apply == 0
+    apply_res = json.loads(capsys.readouterr().out)
+    assert apply_res["ok"] is True
+    assert apply_res["skipped"] is True
+    assert apply_res["list_supported"] is False
+    assert apply_res["unsupported_ops"] == ["list"]
+    assert apply_res["plan"] == {"open_background_mux": [], "open_parked_recovery": [], "update_titles": []}
+    assert apply_res["reason"] == "unsupported-op"
+    assert apply_res["applied"] == []
+    assert seen_ops == ["list"]
+
+    rc_dry = terminal_bridge_cli.main(["--json", "reconcile", "--project", "demo-proj", "--dry-run"])
+    assert rc_dry == 0
+    dry_res = json.loads(capsys.readouterr().out)
+    assert dry_res["ok"] is True
+    assert dry_res["skipped"] is True
+    assert dry_res["list_supported"] is False
+    assert dry_res["unsupported_ops"] == ["list"]
+    assert dry_res["plan"] == {"open_background_mux": [], "open_parked_recovery": [], "update_titles": []}
+
+
+def test_reconcile_apply_treats_unsupported_set_title_as_skipped_while_preserving_errors(
+    tmp_path: Path,
+) -> None:
+    plan = terminal_bridge.TabReconcilePlan(
+        open_background_mux=(),
+        open_parked_recovery=(),
+        update_titles=(
+            {"op": "set_title", "pane_id": 7, "worktree_id": "calm-otter-1a2b", "title": "[node-a/lin] calm-otter-1a2b ✓"},
+        ),
+    )
+    res_unsupported = terminal_bridge.apply_tab_reconcile(
+        plan,
+        project="demo-proj",
+        dry_run=False,
+        terminal_caller=lambda _p: {"ok": False, "error": {"code": "unsupported-op", "message": "no set_title"}},
+    )
+    assert res_unsupported["ok"] is True
+    assert res_unsupported["errors"] == []
+    assert res_unsupported["unsupported_ops"] == ["set_title"]
+
+    # Opening a missing tab whose driver rejects post-open set_title as unsupported-op
+    # still succeeds and bubbles set_title into reconcile unsupported_ops.
+    open_plan = terminal_bridge.TabReconcilePlan(
+        open_background_mux=(
+            {
+                "op": "open",
+                "worktree_id": "calm-otter-1a2b",
+                "origin_env_id": "node-a:linux",
+                "machine": "node-a",
+                "env": "linux",
+                "is_local": True,
+                "tab_title": "[node-a/lin] calm-otter-1a2b ✓",
+                "argv": ["tmux", "attach-session", "-t", "wt-calm-otter-1a2b"],
+                "reason": "background-mux",
+            },
+        ),
+        open_parked_recovery=(),
+        update_titles=(),
+    )
+
+    def _open_ok_title_unsupported(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["op"] == "open":
+            return {"ok": True, "pane_id": 42}
+        return {"ok": False, "error": {"code": "unsupported-op", "message": "no set_title"}}
+
+    res_open_unsupported = terminal_bridge.apply_tab_reconcile(
+        open_plan, project="demo-proj", dry_run=False, terminal_caller=_open_ok_title_unsupported,
+    )
+    assert res_open_unsupported["ok"] is True
+    assert res_open_unsupported["errors"] == []
+    assert res_open_unsupported["unsupported_ops"] == ["set_title"]
+
+    res_failed = terminal_bridge.apply_tab_reconcile(
+        plan,
+        project="demo-proj",
+        dry_run=False,
+        terminal_caller=lambda _p: {"ok": False, "error": {"code": "command-failed", "message": "boom"}},
+    )
+    assert res_failed["ok"] is False
+    assert len(res_failed["errors"]) == 1
+    assert "unsupported_ops" not in res_failed
+
+
 
 
 

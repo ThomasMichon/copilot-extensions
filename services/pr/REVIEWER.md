@@ -180,20 +180,31 @@ Missing author/candidate identity, incomplete history, invalid reviewer
 timestamps and stale/unavailable evidence remain explicit. Blank submitted-review
 actors make the review evidence unavailable; actorless draft/request records
 remain non-verdicts. A review matching
-the current head alone does not establish its reviewed base: that result is
-`reviewed-base-unknown`, not fabricated handled feedback.
+the current head alone does not establish its reviewed base: an `APPROVED` or
+`COMMENTED` current-head verdict reports `reviewed-base-unknown`, not
+fabricated handled feedback, whereas an undismissed `REQUEST_CHANGES` /
+`CHANGES_REQUESTED` verdict on the current head places the PR in `waiting`
+(`changes-requested-on-head`) because the reviewer is waiting on the author
+regardless of base drift.
 An absent, empty or whitespace-only author remains `author-unavailable`,
 including for author-owned rebase recommendations; it cannot establish that the
 selected reviewer is a different actor.
 
 Dismissed submitted records are never current-review or causal evidence. When
-no independently qualified undismissed verdict remains for the selected reviewer,
-the unchanged unavailable-item shape reports `reason: review-dismissed`.
+no independently qualified undismissed verdict remains for the selected reviewer
+and any dismissed record matches the current head, the unchanged
+unavailable-item shape reports `reason: review-dismissed`. When all dismissed
+records have valid metadata and belong strictly to earlier commits
+(`commit_id != head_sha`, such as stale approvals auto-dismissed on an author
+push), no active verdict exists on the current head and the reviewer receives an
+`initial_verdict` action (`review: null`) so the PR is not stranded.
 With complete, valid history, distinct undismissed verdicts can independently
 supply the existing current-head or observed-before-candidate basis. Every
 qualifying undismissed signature must belong to the original candidate basis
 for a follow-up; a newly observed verdict cannot borrow an older dismissal's
-position. Current-head matching still reports `reviewed-base-unknown`.
+position. Current-head `APPROVED`/`COMMENTED` matching still reports
+`reviewed-base-unknown`, while current-head `REQUEST_CHANGES`/`CHANGES_REQUESTED`
+reports `waiting` (`changes-requested-on-head`).
 Malformed selected-reviewer metadata remains `review-activity-unavailable`,
 including malformed dismissed history or a review ID reported as both dismissed
 and undismissed. The query preserves cached records and
