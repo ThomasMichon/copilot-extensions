@@ -76,6 +76,25 @@ def _build_parser() -> argparse.ArgumentParser:
     p_title.add_argument("--title", required=True, help="New single-line tab title")
     p_title.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
+    p_areg = sub.add_parser("attach-register", help="Register a live terminal attachment lease with status-monitor")
+    p_areg.add_argument("--worktree-id", required=True, help="Target worktree ID")
+    p_areg.add_argument("--origin-env-id", default="", help="Origin environment ID (e.g. host:wsl)")
+    p_areg.add_argument("--machine", default="", help="Origin machine name")
+    p_areg.add_argument("--env", default="", help="Origin environment label (windows/wsl/linux)")
+    p_areg.add_argument("--tab-title", default="", help="Initial tab title for presentation drivers")
+    p_areg.add_argument("--wrapper-pid", type=int, required=True, help="PID of the owning shell/ps1 wrapper")
+    p_areg.add_argument("--attachment-id", default="", help="Optional caller-supplied attachment ID")
+    p_areg.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_arel = sub.add_parser("attach-release", help="Release a terminal attachment lease on wrapper exit")
+    p_arel.add_argument("--attachment-id", required=True, help="Attachment ID returned by attach-register")
+    p_arel.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_alist = sub.add_parser("attach-list", help="List live terminal attachment leases (reaping dead PIDs)")
+    p_alist.add_argument("--worktree-id", default=None, help="Filter by worktree ID")
+    p_alist.add_argument("--origin-env-id", default=None, help="Filter by origin environment ID")
+    p_alist.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
     return parser
 
 
@@ -122,6 +141,34 @@ def _build_payload(args: argparse.Namespace) -> dict[str, Any]:
             payload["worktree_id"] = args.worktree_id
         if cmd == "close" and args.operation_key is not None:
             payload["operation_key"] = args.operation_key
+        return payload
+    if cmd == "attach-register":
+        anchor = terminal_control.capture_terminal_anchor()
+        payload = {
+            "op": "attach_register",
+            "worktree_id": args.worktree_id,
+            "wrapper_pid": args.wrapper_pid,
+            **anchor,
+        }
+        if args.attachment_id:
+            payload["attachment_id"] = args.attachment_id
+        if args.origin_env_id:
+            payload["origin_env_id"] = args.origin_env_id
+        if args.machine:
+            payload["machine"] = args.machine
+        if args.env:
+            payload["env"] = args.env
+        if args.tab_title:
+            payload["tab_title"] = args.tab_title
+        return payload
+    if cmd == "attach-release":
+        return {"op": "attach_release", "attachment_id": args.attachment_id}
+    if cmd == "attach-list":
+        payload = {"op": "attach_list"}
+        if args.worktree_id is not None:
+            payload["worktree_id"] = args.worktree_id
+        if args.origin_env_id is not None:
+            payload["origin_env_id"] = args.origin_env_id
         return payload
     payload = {"op": "set_title", "title": args.title}
     if args.pane_id is not None:
@@ -185,6 +232,21 @@ def _print_human(subcommand: str, result: dict[str, Any]) -> None:
         return
     if subcommand == "close":
         print(f"closed pane={result.get('pane_id')}")
+        return
+    if subcommand == "attach-register":
+        att = result.get("attachment") or {}
+        print(f"registered attachment={att.get('attachment_id')} wt={att.get('worktree_id')} pid={att.get('wrapper_pid')}")
+        return
+    if subcommand == "attach-release":
+        print(f"released attachment={result.get('attachment_id')} ok={result.get('released')}")
+        return
+    if subcommand == "attach-list":
+        atts = result.get("attachments") or []
+        if not atts:
+            print("(no live terminal attachments)")
+            return
+        for att in atts:
+            print(f"{att.get('attachment_id')} pid={att.get('wrapper_pid')} origin={att.get('origin_env_id') or '-'} wt={att.get('worktree_id')} anchor={att.get('anchor_driver') or '-'}:{att.get('anchor_pane_id')}")
         return
     print(f"updated title on pane={result.get('pane_id')}: {result.get('title')}")
 

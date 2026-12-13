@@ -131,9 +131,10 @@ class TerminalPane:
     workspace: str
     worktree_id: str | None = None
     machine: str | None = None
+    origin_env_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "pane_id": self.pane_id,
             "tab_id": self.tab_id,
             "window_id": self.window_id,
@@ -145,6 +146,9 @@ class TerminalPane:
             "worktree_id": self.worktree_id,
             "machine": self.machine,
         }
+        if self.origin_env_id is not None:
+            data["origin_env_id"] = self.origin_env_id
+        return data
 
 
 class TerminalBackend(Protocol):

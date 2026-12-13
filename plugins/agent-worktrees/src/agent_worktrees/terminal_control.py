@@ -19,6 +19,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .json_contract import unique_object
+from .terminal_control_attachments import (
+    TerminalAttachment as TerminalAttachment, TerminalAttachmentStore as TerminalAttachmentStore,
+    capture_terminal_anchor as capture_terminal_anchor, dispatch_attach_op as dispatch_attach_op,
+    enrich_panes_with_attachments as enrich_panes_with_attachments,
+)
 from .terminal_control_drivers import (
     DRIVER_NAMES as DRIVER_NAMES, ENV_TERMINAL_DRIVER as ENV_TERMINAL_DRIVER,
     KonsoleBackend as KonsoleBackend, NullTerminalBackend as NullTerminalBackend,
@@ -50,6 +55,7 @@ MAX_ARGV_LEN = 128
 MAX_TITLE_LEN = 256
 
 SUPPORTED_OPS = frozenset({"capabilities", "list", "open", "focus", "close", "set_title"})
+ATTACHMENT_OPS = frozenset({"attach_register", "attach_release", "attach_list"})
 
 _LIST_FIELDS = frozenset({"contract_version", "op", "worktree_id", "workspace", "window_id"})
 _CAPABILITIES_FIELDS = frozenset({"contract_version", "op"})
@@ -67,32 +73,22 @@ _SET_TITLE_FIELDS = frozenset({"contract_version", "op", "pane_id", "worktree_id
 
 def error_envelope(code: str, message: str) -> dict[str, Any]:
     """Build a structured ``terminal-control-v1`` error payload."""
-    return {
-        "ok": False,
-        "contract_version": CONTRACT_VERSION,
-        "error": {"code": code, "message": message},
-    }
+    return {"ok": False, "contract_version": CONTRACT_VERSION, "error": {"code": code, "message": message}}
 
 
 def decode_request(raw: bytes, action: str) -> dict[str, Any]:
     """Strictly validate one authenticated JSON-line ``terminal-control`` request."""
-    if action not in ACTIONS:
-        raise TerminalControlError("invalid terminal-control action")
-    if len(raw) > FRAME_BYTES or not raw.endswith(b"\n"):
+    if action not in ACTIONS or len(raw) > FRAME_BYTES or not raw.endswith(b"\n"):
         raise TerminalControlError("invalid terminal-control request frame")
     try:
         value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
     except (UnicodeError, ValueError) as exc:
         raise TerminalControlError("invalid terminal-control JSON") from exc
     if (
-        not isinstance(value, dict)
-        or set(value) != {"version", "token", "action", "payload"}
-        or type(value.get("version")) is not int
-        or value["version"] != 1
-        or value.get("action") != action
-        or not isinstance(value.get("token"), str)
-        or not value["token"]
-        or not isinstance(value.get("payload"), dict)
+        not isinstance(value, dict) or set(value) != {"version", "token", "action", "payload"}
+        or type(value.get("version")) is not int or value["version"] != 1
+        or value.get("action") != action or not isinstance(value.get("token"), str)
+        or not value["token"] or not isinstance(value.get("payload"), dict)
     ):
         raise TerminalControlError("invalid terminal-control envelope")
     return value
@@ -180,10 +176,9 @@ class TerminalControlRuntime:
         self._admitted = admitted
         self._closed: str | None = "unready"
         self._state_store = TerminalControlStateStore(
-            state_path,
-            receipt_ttl_s=_RECEIPT_TTL_S,
-            max_receipts=_MAX_RECEIPTS,
+            state_path, receipt_ttl_s=_RECEIPT_TTL_S, max_receipts=_MAX_RECEIPTS,
         )
+        self._attachments = TerminalAttachmentStore(state_path)
         self._receipts: dict[str, dict[str, Any]] = {}
         self._inflight: dict[str, _InflightOp] = {}
 
@@ -300,15 +295,18 @@ class TerminalControlRuntime:
             self._prune_memory_receipts_locked(now)
         return None
 
-    @staticmethod
     def _list_panes_snapshot(
-        backend: TerminalBackend, *, timeout_s: float | None = None,
+        self, backend: TerminalBackend, *, timeout_s: float | None = None,
     ) -> tuple[list[TerminalPane], str | None]:
         with_inc = getattr(backend, "list_panes_with_incarnation", None)
         if callable(with_inc):
-            result: tuple[list[TerminalPane], str | None] = with_inc(timeout_s=timeout_s)
-            return result
-        return backend.list_panes(timeout_s=timeout_s), backend.incarnation()
+            panes, serving_inc = with_inc(timeout_s=timeout_s)
+        else:
+            panes, serving_inc = backend.list_panes(timeout_s=timeout_s), backend.incarnation()
+        live_atts, _ = self._attachments.list_live()
+        return enrich_panes_with_attachments(
+            panes, live_atts, backend_name=backend.name, serving_incarnation=serving_inc,
+        ), serving_inc
 
     def _resolve_target_pane_id(
         self,
@@ -810,6 +808,8 @@ class TerminalControlRuntime:
             if type(cv) is not int or cv != CONTRACT_VERSION:
                 raise TerminalControlError("unsupported terminal-control contract_version")
             op = payload.get("op")
+            if isinstance(op, str) and op in ATTACHMENT_OPS:
+                return dispatch_attach_op(self._attachments, backend, payload, contract_version=CONTRACT_VERSION)
             if not isinstance(op, str) or op not in SUPPORTED_OPS:
                 raise TerminalControlError(f"unsupported terminal-control op: {op!r}")
 
@@ -822,6 +822,7 @@ class TerminalControlRuntime:
                     "backend": backend.name, "available": backend.is_available(),
                     "executable": backend.executable_path(), "ops": sorted(backend_ops),
                     "available_drivers": discover_available_drivers(),
+                    "attachments_supported": True,
                 }
                 if self._config_error is not None:
                     cap_res["config_error"] = self._config_error
@@ -850,7 +851,7 @@ class TerminalControlRuntime:
                     _require_nonneg_int(payload["window_id"], "window_id")
                     if payload.get("window_id") is not None else None
                 )
-                panes = backend.list_panes()
+                panes, _ = self._list_panes_snapshot(backend)
                 if wt_filter is not None:
                     panes = [p for p in panes if p.worktree_id == wt_filter]
                 if ws_filter is not None:
