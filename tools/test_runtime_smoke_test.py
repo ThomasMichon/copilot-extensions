@@ -94,6 +94,7 @@ def test_detect_version_drift_grace_exemptions_and_home_scoping(tmp_path: Path) 
         (108, f"bash {user_home}/.worktree-manager/versions/0.12.3-dev1/payload/bin/launch-session.sh --project demo"),
         (109, f"pwsh.exe -NoProfile -NoLogo -File {user_home}/.worktree-manager/versions/0.12.3-dev1/payload/bin/launch-session.ps1 -Project demo"),
         (110, f"powershell.exe -NoProfile -ExecutionPolicy Bypass -File {user_home}/.worktree-manager/versions/0.12.3-dev1/payload/bin/pane-wrapper.ps1"),
+        (111, f"pwsh.exe -NoProfile -NoLogo -File {user_home}/.worktree-manager/versions/0.12.3-dev1/payload/bin/pane-launch.ps1"),
         # Shared-host process belonging to a DIFFERENT home directory -> MUST be ignored!
         (107, f"{other_home}/.agent-bridge/versions/0.18.0-dev1/bin/python -m agent_bridge.server"),
     ]
@@ -101,7 +102,7 @@ def test_detect_version_drift_grace_exemptions_and_home_scoping(tmp_path: Path) 
         home=user_home, processes=processes, grace_seconds=900.0, now_epoch=now,
     )
     assert [p["pid"] for p in stale] == [101]
-    assert {p["pid"] for p in exempted} == {104, 105, 106, 108, 109, 110}
+    assert {p["pid"] for p in exempted} == {104, 105, 106, 108, 109, 110, 111}
 
 
 def test_analyze_picker_captures_clean_mux_unknown_and_traceback() -> None:

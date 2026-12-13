@@ -77,8 +77,10 @@ _EXEMPT_EXECUTABLES: frozenset[str] = frozenset({
     "psmux.exe",
     "pane-wrapper.sh",
     "pane-wrapper.ps1",
+    "pane-launch.ps1",
     "launch-session.sh",
     "launch-session.ps1",
+    "launch-session.cmd",
     "runtime-smoke-test",
     "runtime_smoke_test.py",
 })
@@ -409,8 +411,10 @@ def _home_prefixes(home: Path) -> set[str]:
 _EXEMPT_SCRIPT_NAMES: frozenset[str] = frozenset({
     "pane-wrapper.sh",
     "pane-wrapper.ps1",
+    "pane-launch.ps1",
     "launch-session.sh",
     "launch-session.ps1",
+    "launch-session.cmd",
     "runtime_smoke_test.py",
     "session-host",
 })
