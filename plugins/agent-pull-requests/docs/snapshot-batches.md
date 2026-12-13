@@ -111,7 +111,7 @@ A pending marker commits **before** native query invocation. Validated response
 backoff commits before the marker clears and before another query can start.
 Local PR-range and exhausted-budget refusal occurs before that reservation.
 A group serialized late in a cycle inherits the remaining cycle deadline, so a
-query is refused unless at least `MINIMUM_QUERY_SECONDS` (10) of execution
+query is refused unless at least `MINIMUM_QUERY_SECONDS` (25) of execution
 budget remain, both before reservation and again inside the admission
 transaction after any lock contention; a shorter launch could not settle and
 would retain an unresolved admission. Refused groups are retried by a later

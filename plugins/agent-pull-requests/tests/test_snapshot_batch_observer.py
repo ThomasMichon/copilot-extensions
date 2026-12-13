@@ -493,7 +493,7 @@ def test_unrepresentable_pr_does_not_poison_valid_siblings_or_reserve_unknown_wo
     assert BatchAdmission(store).allowed(scope(identity), query=True, expires_at=expires)
 
 
-@pytest.mark.parametrize("seconds", [1, 4, snapshot_batch_native.MINIMUM_QUERY_SECONDS + 2])
+@pytest.mark.parametrize("seconds", [1, 4, 20, snapshot_batch_native.MINIMUM_QUERY_SECONDS + 2])
 def test_expired_local_budget_never_leaves_a_pending_query(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any, seconds: int,
 ) -> None:
