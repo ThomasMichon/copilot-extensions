@@ -211,11 +211,21 @@ class TerminalAttachmentStore:
         self._pid_alive = pid_alive
         self._lock = threading.Lock()
         self._memory: dict[str, TerminalAttachment] = {}
+        self._revision = 0
         self._schema_ready = False
         self._anchor_locks_guard = threading.Lock()
         self._anchor_locks: weakref.WeakValueDictionary[_TitleLockKey, _AnchorLock] = (
             weakref.WeakValueDictionary()
         )
+
+    def revision(self) -> int:
+        """Cheap in-process monotonic revision bumped on every ledger mutation."""
+        with self._lock:
+            return self._revision
+
+    def _bump_revision(self) -> None:
+        with self._lock:
+            self._revision += 1
 
     def get_anchor_lock(self, key: _TitleLockKey) -> _AnchorLock:
         with self._anchor_locks_guard:
@@ -406,6 +416,7 @@ class TerminalAttachmentStore:
                     oldest = sorted(self._memory.values(), key=lambda x: x.updated_at)[: len(self._memory) - _MAX_ATTACHMENTS]
                     for item in oldest:
                         self._memory.pop(item.attachment_id, None)
+                self._revision += 1
             return rec
 
         with self._open_conn(deadline=deadline, write=True) as conn:
@@ -450,6 +461,7 @@ class TerminalAttachmentStore:
                     "SELECT attachment_id FROM terminal_attachments ORDER BY updated_at DESC LIMIT -1 OFFSET ?)",
                     (_MAX_ATTACHMENTS,),
                 )
+        self._bump_revision()
         return rec
 
     def mark_released(
@@ -465,6 +477,7 @@ class TerminalAttachmentStore:
                 if cur is None or cur.wrapper_pid <= 0:
                     return None
                 self._memory[attachment_id] = replace(cur, wrapper_pid=0)
+                self._revision += 1
                 return cur
         if not self.path.exists():
             return None
@@ -482,12 +495,17 @@ class TerminalAttachmentStore:
                     "UPDATE terminal_attachments SET wrapper_pid = 0 WHERE attachment_id = ?",
                     (attachment_id,),
                 )
-                return _row_to_attachment(row)
+                att = _row_to_attachment(row)
+        self._bump_revision()
+        return att
 
     def release(self, attachment_id: str, *, deadline: float | None = None) -> TerminalAttachment | None:
         if self.path is None:
             with self._lock:
-                return self._memory.pop(attachment_id, None)
+                removed = self._memory.pop(attachment_id, None)
+                if removed is not None:
+                    self._revision += 1
+                return removed
         if not self.path.exists():
             return None
         with self._open_conn(deadline=deadline, write=True) as conn:
@@ -503,7 +521,9 @@ class TerminalAttachmentStore:
                     "DELETE FROM terminal_attachments WHERE attachment_id = ?",
                     (attachment_id,),
                 )
-                return _row_to_attachment(row)
+                att = _row_to_attachment(row)
+        self._bump_revision()
+        return att
 
     def delete_dead(
         self,
@@ -520,6 +540,7 @@ class TerminalAttachmentStore:
                     cur = self._memory.get(item.attachment_id)
                     if cur is not None and cur.wrapper_pid == item.wrapper_pid:
                         self._memory.pop(item.attachment_id, None)
+                self._revision += 1
             return
         if not self.path.exists():
             return
@@ -530,6 +551,7 @@ class TerminalAttachmentStore:
                     "DELETE FROM terminal_attachments WHERE attachment_id = ? AND wrapper_pid = ?",
                     [(item.attachment_id, item.wrapper_pid) for item in dead_rows],
                 )
+        self._bump_revision()
 
     def list_live(
         self,
