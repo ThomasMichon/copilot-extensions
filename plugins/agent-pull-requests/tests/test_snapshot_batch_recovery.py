@@ -254,3 +254,90 @@ def test_staged_recovery_cannot_replace_after_its_authority_changes(
             store, original, lifecycle_checkpoint=lifecycle, expires_at=EXPIRES,
         )
     assert staged and store.path.read_bytes() == before
+
+
+def test_recover_stale_pending_enforces_cooldown_backoff_audit_and_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1000.]
+    store = ReplayStore(
+        tmp_path, "test", clock=lambda: clock[0], repository_cache=True,
+        repository_continuing=True, github_snapshot_batches=True,
+        stale_pending_cooldown_seconds=300,
+    )
+    store.provision()
+    admission = BatchAdmission(store)
+    # Seed an existing primary hold (1600) that recovery must never shorten.
+    first = admission.begin(KEY, expires_at=5000)
+    assert first is not None
+    admission.finish(KEY, first, {
+        "resource": "graphql-primary", "not_before": 1600., "reason": "primary-limit",
+    }, expires_at=5000)
+    clock[0] = 1600.
+    pending = admission.begin(KEY, expires_at=5000)
+    assert pending is not None
+    before_bytes = store.path.read_bytes()
+
+    # Backwards clock and pre-cooldown checks must leave state byte-identical.
+    clock[0] = 1599.
+    assert recovery.recover_stale_pending(
+        store, KEY, cooldown_seconds=300, backoff_seconds=60, expires_at=5000,
+    ) is None
+    clock[0] = 1899.
+    assert recovery.recover_stale_pending(
+        store, KEY, cooldown_seconds=300, backoff_seconds=60, expires_at=5000,
+    ) is None
+    assert store.path.read_bytes() == before_bytes
+    assert not admission.allowed(KEY, query=False, expires_at=5000)
+
+    # At cooldown boundary (1600 + 300 = 1900): transitions to v2 with outcome-unknown
+    # and enforces secondary_until >= 1960 without shortening primary_until.
+    clock[0] = 1900.
+    record = recovery.recover_stale_pending(
+        store, KEY, cooldown_seconds=300, backoff_seconds=60, expires_at=5000,
+    )
+    assert record is not None
+    assert record["key"] == KEY and record["pending"] == pending
+    assert record["observed_at"] == 1600. and record["recorded_at"] == 1900.
+    assert record["primary_until"] == 1600. and record["secondary_until"] == 0
+    assert record["disposition"] == "outcome-unknown"
+    readback = recovery.read_recovery(
+        store, recovery.RecoverySelection(KEY, pending, record["recovery_id"], "retain-unknown"),
+        expires_at=5000,
+    )
+    assert readback == record
+
+    # Still withheld during the explicit post-recovery backoff window (1900..1959).
+    clock[0] = 1959.
+    assert not admission.allowed(KEY, query=False, expires_at=5000)
+    assert admission.begin(KEY, expires_at=5000) is None
+
+    # Re-probe admitted once backoff window elapses (1960).
+    clock[0] = 1960.
+    assert admission.allowed(KEY, query=True, expires_at=5000)
+    second = admission.begin(KEY, expires_at=5000)
+    assert second is not None and second != pending
+
+    # Capacity exhaustion fails closed without pruning prior uncertainty.
+    monkeypatch.setattr(recovery, "MAX_RECOVERIES", 1)
+    clock[0] = 3000.
+    at_capacity = store.path.read_bytes()
+    assert recovery.recover_stale_pending(
+        store, KEY, cooldown_seconds=300, backoff_seconds=60, expires_at=5000,
+    ) is None
+    assert store.path.read_bytes() == at_capacity
+    assert not admission.allowed(KEY, query=False, expires_at=5000)
+
+
+@pytest.mark.parametrize("bad", [True, False, 0, 59, 86_401, 60.0, "300"])
+def test_replay_store_stale_pending_cooldown_validation(tmp_path: Path, bad: Any) -> None:
+    with pytest.raises(ValueError, match="stale_pending_cooldown_seconds"):
+        ReplayStore(
+            tmp_path, "test", repository_cache=True, repository_continuing=True,
+            github_snapshot_batches=True, stale_pending_cooldown_seconds=bad,
+        )
+    with pytest.raises(ValueError, match="selected snapshot batch persistence"):
+        ReplayStore(
+            tmp_path, "test", repository_cache=True, repository_continuing=True,
+            github_snapshot_batches=False, stale_pending_cooldown_seconds=300,
+        )

@@ -27,16 +27,30 @@ class _AdmissionWithheld(Exception):
     """Local admission withheld a batch before any native launch."""
 
 
+def _maybe_recover_stale(
+    owner: ReplayObserver, key: str, *, expires_at: int, checkpoint: Checkpoint | None,
+) -> None:
+    cooldown = owner.store.stale_pending_cooldown_seconds
+    if cooldown is None:
+        return
+    from .snapshot_batch_recovery import recover_stale_pending
+    recover_stale_pending(
+        owner.store, key, cooldown_seconds=cooldown,
+        expires_at=expires_at, checkpoint=checkpoint,
+    )
+
+
 def allowed(
     owner: ReplayObserver, binding: NativeObservationBinding, *, expires_at: int,
     checkpoint: Checkpoint | None,
 ) -> bool:
     identity = binding.repository_identity
-    return bool(
-        not owner.store.github_snapshot_batches or identity is None or identity.provider != "github"
-        or BatchAdmission(owner.store).allowed(
-            scope(identity), query=False, expires_at=expires_at, checkpoint=checkpoint,
-        )
+    if not owner.store.github_snapshot_batches or identity is None or identity.provider != "github":
+        return True
+    key = scope(identity)
+    _maybe_recover_stale(owner, key, expires_at=expires_at, checkpoint=checkpoint)
+    return BatchAdmission(owner.store).allowed(
+        key, query=False, expires_at=expires_at, checkpoint=checkpoint,
     )
 
 
@@ -61,6 +75,7 @@ def _read_outcome(
     numbers = tuple(target.number for target in group if 1 <= target.number <= 2_147_483_647)
     if not numbers:
         return empty, False
+    _maybe_recover_stale(owner, key, expires_at=expires_at, checkpoint=checkpoint)
     operation: str | None = None
 
     def admitted(native_deadline: float) -> None:
