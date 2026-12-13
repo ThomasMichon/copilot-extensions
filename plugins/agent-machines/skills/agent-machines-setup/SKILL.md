@@ -28,9 +28,9 @@ description: >
 > **Before you start — readiness (self-provisioning, no agent-worktrees required).**
 > The runtime can run standalone. Discovery uses agent-worktrees registries when
 > they exist, but missing registries just mean "no packages discovered." In an
-> agent session, invoke the exact `argv` from the agent-machines session command
-> catalog; the payload-local command provisions the runtime on first use. Do not
-> search `PATH` or substitute a same-named command from another payload.
+> agent session, invoke `agent-machines` directly on `PATH` (`~/.local/bin`, or
+> `.local/bin/agent-machines` in the session folder when `PATH` was not inherited);
+> the command provisions the runtime on first use.
 >
 > Outside an agent session, stamp a management binstub from an explicitly chosen
 > payload; the first command then builds the venv on demand.

@@ -9,8 +9,7 @@ description: >-
 
 # Controlling Copilot updates
 
-Use the exact Agent Machines executable from this session's command catalog,
-written below as `agent-machines`. These operations change
+Invoke `agent-machines` directly on `PATH` (`~/.local/bin`, with `.local/bin/agent-machines` in the session folder available as a fallback when `PATH` was not inherited). These operations change
 live user settings, not repository policy. The complete contract and limitations
 are in `../../docs/copilot-cli.md`.
 

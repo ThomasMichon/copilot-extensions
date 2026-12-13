@@ -46,11 +46,9 @@ whoever's change happened to break it. That impact informs assigned release
 maintenance; it does not expand another contribution's scope.
 
 Route every `gh` call in this runbook through the repository-scoped account
-wrapper -- resolve the current session's actual catalog invocation name
-(`agent-worktrees`) rather than assuming a bare
-`agent-worktrees` on PATH resolves to the right runtime/account mapping; see
-`contributing-to-copilot-extensions`'s own account-routing rule. The
-commands below use `agent-worktrees` as that placeholder.
+wrapper (`agent-worktrees repos gh ThomasMichon/copilot-extensions -- ...`,
+resolved from `PATH` or `.local/bin/agent-worktrees` in the session folder);
+see `contributing-to-copilot-extensions`'s account-routing rule.
 
 ## Procedure
 
