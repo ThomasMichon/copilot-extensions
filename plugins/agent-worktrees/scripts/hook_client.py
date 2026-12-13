@@ -428,12 +428,9 @@ def _command_catalog_context() -> str:
         return ""
     finally:
         sys.dont_write_bytecode = previous_bytecode
-    return (
-        _COMMAND_CATALOG_HEADING + "\n\n"
-        "Invoke the exact `argv` below. Do not search `PATH` or substitute a "
-        "same-named command from another payload.\n\n"
-        "```json\n" + json.dumps(catalog, sort_keys=True) + "\n```"
-    )
+    pf = _load_sibling("path_first_guidance.py")
+    prose = str(pf.worktrees_catalog_prose()) if pf and hasattr(pf, "worktrees_catalog_prose") else "Invoke `agent-worktrees` directly on `PATH`.\n\n"
+    return _COMMAND_CATALOG_HEADING + "\n\n" + prose + "```json\n" + json.dumps(catalog, sort_keys=True) + "\n```"
 
 
 def _guidance_degraded_reason(error: BaseException | None = None) -> str:

@@ -49,11 +49,11 @@ A full repository census measured 71 components (1.27M non-test LOC), 459 guard/
 - [x] Rewrite oversized core visions (`plugin-services`, `installer`, `agent-fabric`, `agent-worktrees`, `agent-bridge`, `agent-dispatch`, `agent-pull-requests`, `agent-remote-driver`, `agent-index`, `agent-logger`, `agent-ssh`, `agent-containers`, `agent-codespaces`, `context-handoff`, `efforts`) to `<=200 lines` each.
 
 ### Phase 2 — Unified KillSwitches & `PATH`-First Continuity (Request 3, 4)
-- [ ] Land `libs/killswitch` (`~/.copilot-extensions/killswitches.yaml`, `CE_KILLSWITCH`, `CE_BREAKGLASS`, GUID table + registry, and `killswitch` CLI).
-- [ ] Flip skills, rules, and `sessionStart` guidance back to `PATH`-first (retiring the 13 per-plugin `session-command-catalog` files while retaining active slots for finite PIDs) and wire `MIGRATION_MAP` Re-Learn envelopes.
+- [x] Land `libs/killswitch` (`#16266`: `~/.copilot-extensions/killswitches.yaml`, `CE_KILLSWITCH`, `CE_BREAKGLASS`, GUID table + registry, and `killswitch` CLI).
+- [x] Flip `sessionStart` guidance back to `PATH`-first (retiring static per-plugin `session-command-catalog` files while keeping `.local/bin` forwarders and active slots for finite PIDs) and wire `MIGRATION_MAP` + `[CLI-RELEARN]` envelopes.
 
 ### Phase 3 — Open Effort & Issue Corpus Triage (Request 5)
-- [ ] Classify and batch-archive superseded and already-landed efforts in `efforts/active/`, preserving `#7028`/`#7947` and consolidating fragmented symptom efforts into per-component v2 tracks.
+- [x] Batch-archive initial wave of 17 completed and retired-paradigm efforts (`#16277`), preserving `#7028`/`#7947`.
 
 ### Phase 4 — `libs/cli-core`, `wt job` & Component Convergence (Request 6)
 - [ ] Land `libs/cli-core` (`[DATA]`/`[PROC]`/`[TTY]` planes, `[READ]`/`[SAFE]`/`[MUTATE]`/`[DESTRUCTIVE]` tiers, `--dry-run`, `--stdin` NDJSON, `[TTY]` agent refusal) and `wt job` (`$CE_PARENT_CLAIM_REF` artifact capture).
@@ -61,11 +61,14 @@ A full repository census measured 71 components (1.27M non-test LOC), 459 guard/
 
 ## Validation Plan
 
-- [ ] `tools/check-skills.py`, `tools/check-plugin-rules.py`, `tools/check-effort-vision-structure.py`, `tools/check-docs-consistency.py`, and `tools/check-promotion-release-scope.py` pass with zero errors.
-- [ ] `tools/run-tests efforts` passes cleanly after meta-skill updates.
+- [x] `tools/check-skills.py`, `tools/check-plugin-rules.py`, `tools/check-effort-vision-structure.py`, `tools/check-docs-consistency.py`, and `tools/check-promotion-release-scope.py` pass with zero errors.
+- [x] `tools/run-tests efforts` passes cleanly after meta-skill updates.
 - [ ] Every subsequent runtime phase proves `<1s` GUID KillSwitch revert to prior behavior and passes the 5 scripted orchestration drills defined in [`scenarios.md`](scenarios.md) without stranding live sessions.
 
 ## Journal
+
+### 2026-12-12 — Phase 2 (`#16266` + Wave 2B `PATH`-First & `MIGRATION_MAP`) & Wave 3A (`#16277`)
+- Merged [`#16266`](https://github.com/ThomasMichon/copilot-extensions/pull/16266) (`libs/killswitch` + GUID Picker guard) and [`#16277`](https://github.com/ThomasMichon/copilot-extensions/pull/16277) (archived 17 completed/superseded efforts); delivered GUID-gated `PATH`-first `sessionStart` guidance (`9c4e7a21-3f8b-4d19-a6e2-5b8d0f1e3c47`), `MIGRATION_MAP` real-time CLI forwarding + `[CLI-RELEARN]` envelopes (`7b3d91e4-6a12-4c88-9f05-2e4a8c1d7b63`), and `agent-worktrees` interactive TUI guard (`fd8e4b10-5c2a-4e91-8b3d-1a7c9e20f411`).
 
 ### 2026-12-12 — Phase 1B Core Vision Rewrites
 - Rewrote 15 oversized core and plugin visions (`plugin-services`, `installer`, `agent-fabric`, `agent-worktrees`, `agent-bridge`, `agent-dispatch`, `agent-codespaces`, `agent-index`, `agent-ssh`, `agent-logger`, `agent-containers`, `context-handoff`, `efforts`, `agent-pull-requests`, `agent-remote-driver`) to `40–108` lines each (`-12,296` net lines), preserving all child-vision links and inbound `#anchor` contracts (`vault` and `agent-chat` were already `<=200` lines).

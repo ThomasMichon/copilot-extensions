@@ -666,9 +666,9 @@ def materialize_session_launchers_and_catalogs(
             if preempted:
                 break
 
-            # Write per-plugin session-guidance file for static-catalog plugins
-            # that retired their own write-session-guidance sessionStart hook.
-            # Dynamic-guidance plugins are owned by session_dynamic_guidance.py.
+            # Under PATH-first guidance (default unless PATH_FIRST_GUIDANCE_GUID is
+            # tripped), skip emitting the 7 static per-plugin session-command-catalog
+            # files; `.local/bin` forwarders remain materialized above as a fallback.
             has_static_emitter = (
                 plugin_name not in _DYNAMIC_GUIDANCE_PLUGINS
                 and _resolve_contained_file(
@@ -676,7 +676,22 @@ def materialize_session_launchers_and_catalogs(
                 )
                 is not None
             )
-            if has_static_emitter and not _has_own_guidance_hook(plugin_dir):
+            pf_mod_path = Path(__file__).resolve().with_name("path_first_guidance.py")
+            use_path_first = True
+            if pf_mod_path.is_file():
+                try:
+                    pf_ns: dict[str, Any] = {"__file__": str(pf_mod_path)}
+                    exec(
+                        compile(pf_mod_path.read_text(encoding="utf-8"), str(pf_mod_path), "exec"),
+                        pf_ns,
+                    )
+                    fn = pf_ns.get("path_first_enabled")
+                    if callable(fn):
+                        use_path_first = bool(fn(home=home_dir))
+                except Exception:
+                    use_path_first = True
+
+            if not use_path_first and has_static_emitter and not _has_own_guidance_hook(plugin_dir):
                 rendered = _render_emit_command_catalog(plugin_dir, windows=windows)
                 title = " ".join(
                     part.capitalize() for part in plugin_name.split("-")
@@ -733,10 +748,26 @@ def materialize_session_launchers_and_catalogs(
     if index_dir is not None and manifest_path is not None:
         index_file = index_dir / "command-catalog.instructions.md"
         index_body = ""
+        pf_index_path = Path(__file__).resolve().with_name("path_first_guidance.py")
+        index_path_first = True
+        if pf_index_path.is_file():
+            try:
+                pf_idx_ns: dict[str, Any] = {"__file__": str(pf_index_path)}
+                exec(
+                    compile(pf_index_path.read_text(encoding="utf-8"), str(pf_index_path), "exec"),
+                    pf_idx_ns,
+                )
+                idx_fn = pf_idx_ns.get("path_first_enabled")
+                if callable(idx_fn):
+                    index_path_first = bool(idx_fn(home=home_dir))
+            except Exception:
+                index_path_first = True
+
         if commands:
-            index_payload = {
+            index_payload: dict[str, object] = {
                 "schema": "copilot-extensions.consolidated-command-catalog",
                 "version": 1,
+                "invocation": "path-first" if index_path_first else "session-launcher",
                 "launcher_dir": str(bin_dir),
                 "commands": [
                     {
@@ -749,10 +780,23 @@ def materialize_session_launchers_and_catalogs(
                     for c in commands
                 ],
             }
+            lead = (
+                "Invoke active suite commands directly on `PATH` (for example `agent-worktrees`, "
+                "`<repo>`, `agent-bridge`, `agent-dispatch`, `agent-vault`, `agent-mcp`, "
+                "`agent-ssh`, `agent-containers`, `agent-codespaces`, `agent-machines`, "
+                f"`agent-logger`, `agent-pr`). Session forwarders in `{bin_dir}` remain "
+                "available as a fallback when a minimal subprocess stripped user `PATH`. "
+                "If a CLI prints `[CLI-UPDATED]` or `[CLI-RELEARN]`, adopt the canonical "
+                "syntax it reports and continue."
+                if index_path_first
+                else (
+                    f"All active command launchers were materialized in `{bin_dir}` by "
+                    "one `sessionStart` pass."
+                )
+            )
             index_body = (
                 "# Copilot Extensions consolidated session command catalog\n\n"
-                f"All active command launchers were materialized in `{bin_dir}` by "
-                "one `sessionStart` pass.\n\n"
+                f"{lead}\n\n"
                 "```json\n"
                 + json.dumps(index_payload, indent=2, sort_keys=True)
                 + "\n```\n"

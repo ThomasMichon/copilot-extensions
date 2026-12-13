@@ -1,0 +1,9 @@
+{
+  "comment": "Restore PATH-first sessionStart guidance, wire agent-killswitch, and add MIGRATION_MAP real-time CLI re-learning",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

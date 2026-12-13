@@ -6349,12 +6349,10 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
     if args_list and args_list[0] == "agent-worktrees":
         args_list = args_list[1:]
 
-    # Back-compat / family alias: `pr-create` is the pr-* family name for
-    # `create-pr` (Phase 4 of the pr-command-family effort). Rewrite it to the
-    # canonical verb before argparse so both spellings share one handler; the
-    # original `create-pr` stays fully live.
-    if args_list and args_list[0] == "pr-create":
-        args_list = ["create-pr", *args_list[1:]]
+    from . import cli_relearn
+
+    args_list, _force_tty = cli_relearn.consume_force_tty(args_list)
+    args_list = cli_relearn.apply_migration_map(args_list)
 
     # ── Resolve the active project + assumed CWD (git-like) ──────────────
     # Context is discovered from the current directory, or an explicit
@@ -6420,7 +6418,13 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
     # (copilot-extensions#2670) -- this takes priority over headless/Manager
     # preference since it is a correctness guard, not a UX preference.
     if not args_list:
+        guarded = cli_relearn.guard_agent_interactive_launch(force_tty=_force_tty)
+        if guarded is not None:
+            return guarded
         return dispatch_bare_invocation(has_project)
+
+    if args_list[0] == "killswitch":
+        return cli_relearn.cmd_killswitch_dispatch(args_list[1:])
 
     # A project-requiring subcommand without any project context → balk
     # helpfully instead of raising a bare RuntimeError deep in load_config.
@@ -6475,6 +6479,9 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
     # and the COMMAND_MAP fallback still need the cross-referencing cluster.
     # Explicit one-shot reads need no deferred lifecycle helpers.
     if args_list[0] == "pr-watch":
+        relearn_rc = cli_relearn.check_pr_watch_relearn(args_list[1:])
+        if relearn_rc is not None:
+            return relearn_rc
         from . import pr_cli
         if not (len(args_list) >= 4 and args_list[1] in ("snapshot", "status", "threads", "diff")
                 and "/" in args_list[2] and not args_list[2].startswith("-")) and args_list[1:2] not in (["inventory"], ["population"], ["snapshot-batch"]):
@@ -6719,12 +6726,15 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
     # non-existent namespaces (e.g. "worktrees") silently fall into
     # cmd_launch -> resolve, which may spawn an unwanted worktree.
     if not args_list[0].startswith("-"):
-        output.err(f"Unknown subcommand: {args_list[0]}")
-        output.err("Run 'agent-worktrees --help' for available commands.")
-        return 1
+        return cli_relearn.render_unknown_subcommand(
+            args_list[0], args_list[1:], list(_ALL_KNOWN_VERBS)
+        )
 
-    # Anything else (flags like --recovery, --no-update, or unknown) →
-    # default launch with passthrough
+    guarded_launch = cli_relearn.guard_agent_interactive_launch(
+        force_tty=_force_tty, passthrough_args=args_list
+    )
+    if guarded_launch is not None:
+        return guarded_launch
     return cmd_launch(args_list)
 
 
