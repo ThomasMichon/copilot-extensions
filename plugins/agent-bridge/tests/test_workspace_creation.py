@@ -160,6 +160,53 @@ def test_keyed_v2_resolution_survives_drift_killswitch_trip(tmp_path: Path, monk
         resolve_keyed_create_id(store, "key", drifted, "v2-d")
 
 
+def test_predecessor_schema_without_normalized_facts_digest_requires_writable_preparation(tmp_path: Any) -> None:
+    from agent_bridge.creation_custody import legacy_creation
+    from agent_bridge.db import Database
+    from agent_bridge.db_adoption import open_existing_writable
+
+    path = tmp_path / "bridge.db"
+    prepared = Database(path)
+    legacy_creation(prepared, "workspace", "a" * 64, "b" * 64, normalized_facts_digest="c" * 64)
+    prepared.close()
+    passive = Database(path, read_only=True)
+    try:
+        # A predecessor (pre-upgrade) database lacks the normalized identity column.
+        with sqlite3.connect(path) as conn:
+            conn.execute("ALTER TABLE workspace_embodiments DROP COLUMN normalized_facts_digest")
+        conn.close()
+        before = path.read_bytes()
+        with pytest.raises(ValueError, match="preparation"):
+            Database(path, read_only=True)
+        with pytest.raises(ValueError, match="preparation"):
+            open_existing_writable(passive)
+        assert path.read_bytes() == before
+    finally:
+        passive.close()
+
+    Database(path).close()  # supported writable preparation adds the column
+    passive = Database(path, read_only=True)
+    writable = open_existing_writable(passive)
+    try:
+        assert [row["key_digest"] for row in writable.execute_read(
+            "SELECT key_digest FROM workspace_embodiments")] == ["a" * 64]
+        row = legacy_creation(writable, "workspace", "d" * 64, "e" * 64, normalized_facts_digest="f" * 64)
+        assert row["normalized_facts_digest"] == "f" * 64
+    finally:
+        writable.close()
+        passive.close()
+
+    # A malformed column is refused the same way.
+    malformed = tmp_path / "malformed.db"
+    Database(malformed).close()
+    with sqlite3.connect(malformed) as conn:
+        conn.execute("ALTER TABLE workspace_embodiments DROP COLUMN normalized_facts_digest")
+        conn.execute("ALTER TABLE workspace_embodiments ADD COLUMN normalized_facts_digest INTEGER")
+    conn.close()
+    with pytest.raises(ValueError, match="preparation"):
+        Database(malformed, read_only=True)
+
+
 @pytest.fixture
 def creation_rig(rig: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
     from agent_bridge import local_launch_preparation

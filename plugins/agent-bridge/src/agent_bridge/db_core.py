@@ -371,6 +371,7 @@ class _CoreMixin:
                     )
                 from .runtime_custody import validate_schema
                 from .db_schema import validate_cold_recovery_schema, validate_exact_live_schema
+                from .db_session_schema import validate_workspace_creation_identity_schema
                 from .inbox_custody import validate_schema as validate_inbox_schema
                 from .inbox_consumer_schema import validate_schema as validate_consumer_schema
                 from .turn_custody_schema import validate_schema as validate_turn_schema
@@ -387,6 +388,7 @@ class _CoreMixin:
 
                 validate_schema(self._get_conn())
                 validate_cold_recovery_schema(self._get_conn())
+                validate_workspace_creation_identity_schema(self._get_conn())
                 validate_inbox_schema(self._get_conn())
                 validate_consumer_schema(self._get_conn())
                 validate_turn_schema(self._get_conn())
