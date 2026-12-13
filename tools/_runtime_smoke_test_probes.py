@@ -25,6 +25,7 @@ from _runtime_smoke_test_proc import (
     CheckResult,
     _NO_MUX_SERVER_MARKERS,
     _is_windows,
+    analyze_picker_captures,
     discover_default_project,
     discover_expected_suite_commands,
     extract_json,
@@ -75,6 +76,11 @@ _EXEMPT_EXECUTABLES: frozenset[str] = frozenset({
     "psmux",
     "psmux.exe",
     "pane-wrapper.sh",
+    "pane-wrapper.ps1",
+    "pane-launch.ps1",
+    "launch-session.sh",
+    "launch-session.ps1",
+    "launch-session.cmd",
     "runtime-smoke-test",
     "runtime_smoke_test.py",
 })
@@ -402,6 +408,18 @@ def _home_prefixes(home: Path) -> set[str]:
     return prefixes
 
 
+_EXEMPT_SCRIPT_NAMES: frozenset[str] = frozenset({
+    "pane-wrapper.sh",
+    "pane-wrapper.ps1",
+    "pane-launch.ps1",
+    "launch-session.sh",
+    "launch-session.ps1",
+    "launch-session.cmd",
+    "runtime_smoke_test.py",
+    "session-host",
+})
+
+
 def _is_drift_exempt_process(tokens: Sequence[str]) -> bool:
     """Match drift-spanning roles by executable/module/subcommand rather than arbitrary paths."""
     if not tokens:
@@ -420,9 +438,15 @@ def _is_drift_exempt_process(tokens: Sequence[str]) -> bool:
                 if next_sub in allowed_subs:
                     return True
             return False
+    if exe_name in {"pwsh", "pwsh.exe", "powershell", "powershell.exe"}:
+        for idx, tok in enumerate(tokens[1:], start=1):
+            if tok.lower() in {"-file", "-f"} and idx + 1 < len(tokens):
+                if Path(tokens[idx + 1]).name.lower() in _EXEMPT_SCRIPT_NAMES:
+                    return True
+                break
     for tok in tokens[1:4]:
         low = tok.lower()
-        if Path(tok).name.lower() in {"pane-wrapper.sh", "runtime_smoke_test.py", "session-host"}:
+        if Path(tok).name.lower() in _EXEMPT_SCRIPT_NAMES:
             return True
         if low in _EXEMPT_ROLE_SUBCOMMANDS:
             return True
@@ -955,37 +979,3 @@ def check_bridge_and_live_sessions(
             "local_wt_mux_sample": (local_wt_mux or [])[:5],
         },
     )
-
-
-def analyze_picker_captures(captures: Sequence[str]) -> tuple[str, str, dict[str, Any]]:
-    """Analyze scraped Picker TUI screens for crashes/tracebacks and stale ``MUX(?)`` rows."""
-    non_empty = [c for c in captures if c.strip()]
-    if not non_empty:
-        return "fail", "Picker TUI produced empty screen capture", {"mux_unknown_count": 0, "tracebacks": []}
-    tracebacks: list[str] = []
-    mux_unknown_lines: list[str] = []
-    for screen in non_empty:
-        for marker in TRACEBACK_MARKERS:
-            if marker in screen and marker not in tracebacks:
-                tracebacks.append(marker)
-        for line in screen.splitlines():
-            if "MUX(?)" in line:
-                mux_unknown_lines.append(line.strip()[:140])
-    details = {
-        "screens_captured": len(non_empty),
-        "tracebacks": tracebacks,
-        "mux_unknown_count": len(mux_unknown_lines),
-        "mux_unknown_sample": mux_unknown_lines[:5],
-    }
-    if tracebacks:
-        return "fail", f"Picker TUI crashed: {', '.join(tracebacks)}", details
-    if mux_unknown_lines:
-        return (
-            "warn",
-            (
-                f"Picker rendered cleanly across {len(non_empty)} screen(s), "
-                f"but found {len(mux_unknown_lines)} stale MUX(?) line(s)"
-            ),
-            details,
-        )
-    return "pass", f"Picker rendered cleanly across {len(non_empty)} pivot capture(s), 0 MUX(?)", details
