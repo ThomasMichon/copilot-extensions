@@ -277,6 +277,13 @@ def collect_reviewer_batch(
     cursor: str | None = None
     identity: dict[str, str] | None = None
     selected_pr: int | None = None
+    cap_fn = getattr(source, "capabilities", None)
+    if callable(cap_fn):
+        cap_doc = cap_fn(config.target)
+        if not isinstance(cap_doc, dict):
+            raise MasterUnavailableError("feed_unavailable_or_scope_changed")
+        identity = _validate_identity(cap_doc.get("identity"), config)
+        selected_pr = _parse_change_ref(config.change_ref, identity["repo"])
     seen_prs: set[int] = set()
     tasks: list[dict[str, Any]] = []
     oldest_inventory: int | None = None
