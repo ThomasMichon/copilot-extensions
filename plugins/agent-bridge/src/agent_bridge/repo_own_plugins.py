@@ -418,10 +418,7 @@ def related_plugin_dir_args(
         from .related_plugins import related_planning_roots, related_plugins_for_repo
 
         anchors = list(repo_roots) if repo_roots is not None else None
-        refs = (
-            related_plugins_for_repo(repo, anchors=anchors) if anchors is not None
-            else related_plugins_for_repo(repo)
-        )
+        refs = related_plugins_for_repo(repo, anchors=anchors)
         if not refs:
             return []
         roots = related_planning_roots(anchors)

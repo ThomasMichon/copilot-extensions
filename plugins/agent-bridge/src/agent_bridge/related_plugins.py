@@ -118,100 +118,11 @@ def _unique(paths: Iterable[Path]) -> Iterator[Path]:
             yield path
 
 
-def _topology_anchor(name: str, profile: object) -> Path | None:
-    """The one existing project root a topology names, most authoritative first.
-
-    Its recorded ``source_repo``; else the Git checkout holding its
-    ``machines_yaml`` (at any depth), or that file's directory when it ships
-    its own ``related.yaml``; else the registered repo (agent-worktrees
-    ``~/.agent-worktrees/repos.yaml``) for the topology **name**, which also
-    covers stale paths and external config directories; else the file's own
-    directory.
-    """
-    from .local_cache_refresh import _checkout_root
-
-    def text(field: str) -> str:
-        value = getattr(profile, field, None)
-        return value.strip() if isinstance(value, str) else ""
-
-    def is_dir(path: Path | None) -> bool:
-        try:
-            return path is not None and path.is_dir()
-        except OSError:
-            return False
-
-    source_repo = text("source_repo")
-    if source_repo and is_dir(Path(source_repo)):
-        return Path(source_repo)
-    machines_yaml = text("machines_yaml")
-    parent = Path(machines_yaml).parent if machines_yaml else None
-    if parent is not None and is_dir(parent):
-        try:
-            repo = _checkout_root(parent)
-            if (repo / ".git").exists():
-                return repo
-            if (parent / _RELATED_REL).is_file():
-                return parent
-        except OSError:
-            pass
-    registry = _registry_anchor(name)
-    if is_dir(registry):
-        return registry
-    return parent if is_dir(parent) else None
-
-
-def control_plane_anchors() -> list[Path]:
-    """Existing project roots of the bridge's configured topologies.
-
-    At most one per topology (see :func:`_topology_anchor`); whether it
-    declares ``related.yaml`` is left to :func:`related_plugins_for_repo`.
-    De-duplicated, order-preserving. Fail-safe -> ``[]``.
-    """
+def _is_dir(path: Path | None) -> bool:
     try:
-        cfg = load_config()
-        topologies = getattr(cfg, "topologies", {}) or {}
-    except Exception:
-        topologies = {}
-
-    return list(_unique(
-        anchor for name, profile in topologies.items()
-        if (anchor := _topology_anchor(name, profile)) is not None
-    ))
-
-
-def _topology_document_roots_by_anchor() -> dict[str, list[Path]]:
-    """Each topology anchor's key -> directories beside its ``machines_yaml`` with ``related.yaml``.
-
-    An adopted topology records the adopting repo as ``source_repo`` while its
-    ``machines_yaml`` lives in a bound external repo whose related entries still
-    apply. Every anchor has an entry, possibly empty. Fail-safe -> ``{}``.
-    """
-    from .local_cache_refresh import _checkout_root
-
-    try:
-        topologies = getattr(load_config(), "topologies", {}) or {}
-    except Exception:
-        topologies = {}
-
-    documents: dict[str, list[Path]] = {}
-    for name, profile in topologies.items():
-        anchor = _topology_anchor(name, profile)
-        if anchor is None:
-            continue
-        found = documents.setdefault(_path_key(anchor), [])
-        machines_yaml = getattr(profile, "machines_yaml", None)
-        if not (isinstance(machines_yaml, str) and machines_yaml.strip()):
-            continue
-        parent = Path(machines_yaml.strip()).expanduser().parent
-        try:
-            if parent.is_dir():
-                found.extend(
-                    candidate for candidate in (parent, _checkout_root(parent))
-                    if (candidate / _RELATED_REL).is_file()
-                )
-        except OSError:
-            pass
-    return documents
+        return path is not None and path.is_dir()
+    except OSError:
+        return False
 
 
 def _has_related(path: Path) -> bool:
@@ -221,41 +132,80 @@ def _has_related(path: Path) -> bool:
         return False
 
 
-def related_planning_roots(anchors: Iterable[Path] | None = None) -> list[Path]:
-    """Roots whose ``related.yaml`` and marketplace declarations a related lookup consults.
+def _topologies() -> list[tuple[Path, list[Path]]]:
+    """Each configured topology's project anchor with its external ``related.yaml`` directories.
 
-    When ``anchors`` is supplied, the leading caller root (and any non-configured
-    root) stays ahead of its topology's external ``machines_yaml`` directories;
-    configured topology roots (all roots when ``anchors is None``, or trailing
-    configured anchors) place ``related.yaml`` roots (external ``machines_yaml``
-    directories and anchors shipping their own) ahead of document-less anchors.
-    De-duplicated, order-preserving.
+    The anchor is the topology's existing ``source_repo``; else the Git checkout
+    holding its ``machines_yaml`` (at any depth); else the registered repo
+    (agent-worktrees ``~/.agent-worktrees/repos.yaml``) for the topology
+    **name**, which also covers stale paths and external config directories;
+    else the ``machines_yaml`` directory. That directory is a document root of
+    the anchor when it is another directory shipping ``related.yaml`` (an
+    adopted external repo). Topologies sharing an anchor merge, in config
+    order. Fail-safe -> ``[]``.
     """
-    if anchors is None:
-        explicit: list[Path] = []
-        implicit = list(_unique(control_plane_anchors()))
-    else:
-        roots = list(_unique(anchors))
-        if not roots:
-            return []
-        configured_keys = {_path_key(root) for root in control_plane_anchors()}
-        explicit = [
-            root for index, root in enumerate(roots)
-            if index == 0 or _path_key(root) not in configured_keys
-        ]
-        explicit_keys = {_path_key(root) for root in explicit}
-        implicit = [root for root in roots if _path_key(root) not in explicit_keys]
-    if not explicit and not implicit:
-        return []
-    documents = _topology_document_roots_by_anchor()
-    doc_roots: list[Path] = []
-    for root in explicit:
-        doc_roots.extend(documents.get(_path_key(root), ()))
-    for root in implicit:
-        doc_roots.extend(documents.get(_path_key(root), ()))
-        if _has_related(root):
-            doc_roots.append(root)
-    return list(_unique((*explicit, *doc_roots, *implicit)))
+    from .local_cache_refresh import _checkout_root
+
+    try:
+        topologies = getattr(load_config(), "topologies", {}) or {}
+    except Exception:
+        topologies = {}
+
+    def text(profile: object, field: str) -> str:
+        value = getattr(profile, field, None)
+        return value.strip() if isinstance(value, str) else ""
+
+    by_anchor: dict[str, tuple[Path, list[Path]]] = {}
+    for name, profile in topologies.items():
+        source_repo, machines_yaml = text(profile, "source_repo"), text(profile, "machines_yaml")
+        source = Path(source_repo).expanduser() if source_repo else None
+        parent = Path(machines_yaml).expanduser().parent if machines_yaml else None
+        anchor: Path | None = None
+        try:
+            if _is_dir(source):
+                anchor = source
+            elif parent is not None and _is_dir(parent) and ((repo := _checkout_root(parent)) / ".git").exists():
+                anchor = repo
+            elif _is_dir(registry := _registry_anchor(name)):
+                anchor = registry
+            elif _is_dir(parent):
+                anchor = parent
+        except OSError:
+            continue
+        if anchor is None:
+            continue
+        key = _path_key(anchor)
+        _, docs = by_anchor.setdefault(key, (anchor, []))
+        if parent is not None and _is_dir(parent) and _path_key(parent) != key and _has_related(parent):
+            docs.append(parent)
+    return [(root, list(_unique(docs))) for root, docs in by_anchor.values()]
+
+
+def control_plane_anchors() -> list[Path]:
+    """Existing project roots of the bridge's configured topologies, one per anchor (see :func:`_topologies`)."""
+    return [anchor for anchor, _ in _topologies()]
+
+
+def _planning(anchors: Iterable[Path] | None) -> tuple[list[Path], list[Path]]:
+    """Project roots for ``anchors`` (the configured anchors when ``None``) and their document roots.
+
+    Document roots keep an explicit caller's leading root first, then every root
+    or external ``machines_yaml`` directory shipping ``related.yaml`` (a
+    topology's external directories ahead of its anchor), then the remaining
+    roots. De-duplicated, order-preserving.
+    """
+    roots = list(_unique(control_plane_anchors() if anchors is None else anchors))
+    if not roots:
+        return [], []
+    docs = {_path_key(anchor): ext for anchor, ext in _topologies()}
+    head = [roots[0]] if anchors is not None else []
+    expanded = [path for root in roots for path in (*docs.get(_path_key(root), ()), root)]
+    return roots, list(_unique((*head, *(path for path in expanded if _has_related(path)), *expanded)))
+
+
+def related_planning_roots(anchors: Iterable[Path] | None = None) -> list[Path]:
+    """Roots whose ``related.yaml`` and marketplace declarations a related lookup consults, in order."""
+    return _planning(anchors)[1]
 
 
 def _entry_repos(entry: dict[str, Any]) -> list[str]:
@@ -375,13 +325,12 @@ def related_plugins_for_repo(
     target = repo.strip().lower()
     project = _registered_project(repo.strip()) if match_registered_remote else None
     targets = {target, *([project.lower()] if project else [])}
-    roots = list(_unique(control_plane_anchors() if anchors is None else anchors))
-    doc_roots = related_planning_roots(anchors)
+    roots, doc_roots = _planning(anchors)
     # With no project root at all, user-scope active plugins still count;
     # external ``machines_yaml`` directories are documents only, never scopes.
     scopes: list[Path | None] = [*roots] if roots else [None]
     # Root documents first; each scope's plugins are scanned once, lazily.
-    documents = (_load_yaml(Path(root) / _RELATED_REL) for root in itertools.chain(
+    documents = (_load_yaml(root / _RELATED_REL) for root in itertools.chain(
         doc_roots, _unique(plugin for scope in scopes for plugin in _plugin_roots(scope)),
     ))
     for data in documents:

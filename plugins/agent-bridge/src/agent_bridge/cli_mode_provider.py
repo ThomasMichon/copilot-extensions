@@ -113,7 +113,6 @@ def _cmd_create_cli(
         from agent_procutil import no_window_flags
         from plugin_resolve.reflection import selection_cli_args
 
-        configured = control_plane_anchors()
         controller: Path | None = None
         try:
             candidate = _checkout_root(Path.cwd()).resolve(strict=True)
@@ -121,7 +120,7 @@ def _cmd_create_cli(
                 controller = candidate
         except OSError:
             pass
-        if controller is not None or configured:
+        if controller is not None or control_plane_anchors():
             repository = run_provider(
                 [*provider_command, "namespace-target-repo", name], capture_output=True, text=True,
                 check=True, timeout=90, creationflags=no_window_flags(),
@@ -129,10 +128,7 @@ def _cmd_create_cli(
             if prefix == "ssh" and repository:
                 argv += ["--expected-repository", repository]
             # Read the topology only after the probe, so plugins and roots agree.
-            anchors = (
-                list(dict.fromkeys([controller, *control_plane_anchors()]))
-                if controller is not None else None
-            )
+            anchors = [controller, *control_plane_anchors()] if controller is not None else None
             plan_roots = related_planning_roots(anchors)
             for plugin in related_plugins_for_repo(
                 repository, anchors=anchors,

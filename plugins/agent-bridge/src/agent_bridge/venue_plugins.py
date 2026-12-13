@@ -46,13 +46,11 @@ async def local_plugin_request(
             target, caller_session_id=provenance.get("controller_session_id"),
         )
     def plan_request() -> dict[str, Any]:
-        anchors = (
-            list(dict.fromkeys([Path(controller), *control_plane_anchors()])) if controller else None
-        )
+        anchors = [Path(controller), *control_plane_anchors()] if controller else None
         plan_roots = related_planning_roots(anchors)
         for root in plan_roots:
             for relative in SETTINGS_RELS:
-                _settings_document(Path(root).joinpath(*relative))
+                _settings_document(root.joinpath(*relative))
         specs = [
             ref.selection()
             for ref in related_plugins_for_repo(target.project, anchors=anchors)
@@ -317,10 +315,7 @@ async def venue_plugin_plan(
         controller_cwd = await resolve_controller_cwd(
             caller, **({"caller_session_id": session_id} if session_id is not None else {}),
         )
-    anchors = (
-        list(dict.fromkeys([Path(controller_cwd), *control_plane_anchors()]))
-        if controller_cwd is not None else None
-    )
+    anchors = [Path(controller_cwd), *control_plane_anchors()] if controller_cwd is not None else None
     plan_roots = related_planning_roots(anchors)
     specs = [selection_spec(value) for value in target.get("related_plugins", [])]
     selected_related = {
