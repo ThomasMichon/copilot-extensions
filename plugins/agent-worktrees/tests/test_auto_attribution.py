@@ -447,8 +447,15 @@ def test_internal_raw_mode_and_reused_open_pr_metadata_sync(
     agent_dir, _ = _setup_agent_and_source_worktrees(tmp_path, monkeypatch)
     monkeypatch.chdir(agent_dir)
 
-    # 1. Internal raw mode (`source_attribution=True` on non-public repo) includes
-    #    both `worktree=<source>` and `agent_worktree=<agent>`.
+    # 1. Internal raw mode (`source_attribution=True` on non-public child repo):
+    #    - Controller with `source_attribution="codename"` (default `control_cfg`) and a
+    #      codename distinct from its raw `worktree_id` does NOT disclose `agent_worktree=`.
+    #    - Controller with its own `source_attribution=True` opt-in includes `agent_worktree=`.
+    for y in tmp_path.rglob("steady-relay-1a2b.yaml"):
+        ctrl_rec = tracking.load_record(y)
+        ctrl_rec.codename = "public-controller-alias"
+        ctrl_rec.codename_source = "custom"
+        tracking.save_record(ctrl_rec, y)
     internal_cfg = cfg.Config(
         srcroot=str(tmp_path),
         machine="test-host",
@@ -468,6 +475,42 @@ def test_internal_raw_mode_and_reused_open_pr_metadata_sync(
                 ),
             )
         },
+    )
+    codename_ctrl_marker = auto_attribution.resolve_publication_marker(
+        "example/target-repo",
+        pr_number=16286,
+        head_sha="b" * 40,
+        cwd=agent_dir,
+        config=internal_cfg,
+        visibility="internal",
+    )
+    assert "worktree=bright-sprocket-3c4d" in codename_ctrl_marker
+    assert "agent_worktree=" not in codename_ctrl_marker
+    assert "steady-relay-1a2b" not in codename_ctrl_marker
+
+    raw_control_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="control-repo",
+        repos={
+            "control-repo": cfg.RepoConfig(
+                anchor=str(tmp_path / "control-anchor"),
+                worktree_root=str(agent_dir.parent),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="gitea",
+                    repository="internal/control-repo",
+                    source_attribution=True,
+                    source_attribution_configured=True,
+                ),
+            )
+        },
+    )
+    monkeypatch.setattr(
+        cfg,
+        "load_project_config",
+        lambda project=None: internal_cfg if project == "target-repo" else raw_control_cfg,
     )
     raw_marker = auto_attribution.resolve_publication_marker(
         "example/target-repo",

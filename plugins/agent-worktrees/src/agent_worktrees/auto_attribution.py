@@ -346,35 +346,17 @@ def _find_target_pr_and_owner(
     eff_include_branch_pr = include_branch_pr and (pr_number is None)
     if head_branch:
         clean_head = head_branch.split(":", 1)[-1].strip()
-        terminal_match: tuple[tracking.WorktreeRecord, tracking.PRRecord] | None = None
-        active_branch_match: tracking.WorktreeRecord | None = None
-        branch_only_match: tracking.WorktreeRecord | None = None
-        for rec in records:
-            for pr in rec.prs:
-                if (
-                    pr.branch == clean_head
-                    and (not pr.repo or pr.repo.strip().casefold() == norm_slug)
-                    and _pr_matches_host(pr, target_host)
-                ):
-                    is_terminal = (
-                        bool(pr.closed_at)
-                        or pr.provider_confirmed_terminal
-                        or str(pr.state or "").strip().lower() in {"closed", "merged"}
-                    )
-                    if not is_terminal:
-                        return rec, (pr if eff_include_branch_pr else None)
-                    terminal_match = (rec, pr)
-            if rec.branch == clean_head:
-                if rec.status == "active" and active_branch_match is None:
-                    active_branch_match = rec
-                elif branch_only_match is None:
-                    branch_only_match = rec
-        if active_branch_match is not None:
-            return active_branch_match, None
-        if branch_only_match is not None:
-            return branch_only_match, None
-        if terminal_match is not None:
-            return terminal_match[0], None
+        rec_obj, pr_obj = operation_attribution.select_branch_pr_or_owner(
+            list(records),
+            norm_slug,
+            clean_head,
+            target_host=target_host,
+            eff_include_branch_pr=eff_include_branch_pr,
+        )
+        return (
+            rec_obj if isinstance(rec_obj, tracking.WorktreeRecord) else None,
+            pr_obj if isinstance(pr_obj, tracking.PRRecord) else None,
+        )
     return None, None
 
 
@@ -441,6 +423,20 @@ def resolve_source_and_agent_records(
         target_host=target_host,
         include_branch_pr=include_branch_pr,
     )
+    if (
+        pr_owner is not None
+        and pr_number is None
+        and not include_branch_pr
+        and pr_owner.status != "active"
+        and cwd_record is not None
+        and cwd_record.status == "active"
+    ):
+        if target_project and cwd_project == target_project:
+            pr_owner, matched_pr = None, None
+        elif head_branch and _find_unique_claimed_child(
+            cwd_record, target_project, this_machine
+        ) is not None:
+            pr_owner, matched_pr = None, None
     if pr_owner is not None:
         owner_rec, owner_proj = _load_owner_record(pr_owner, target_project, this_machine)
         if (
@@ -719,10 +715,7 @@ def resolve_publication_marker(
         agent_wt = ""
         if agent_rec is not None and agent_rec.worktree_id != source_rec.worktree_id:
             agent_cfg = _load_project_cfg(agent_proj, active_cfg)
-            if agent_cfg is not None and agent_cfg.default_repo.pr.source_attribution in (
-                True,
-                "codename",
-            ):
+            if agent_cfg is not None and agent_cfg.default_repo.pr.source_attribution is True:
                 agent_wt = agent_rec.worktree_id
         return attr.build_marker(
             source_rec.worktree_id,

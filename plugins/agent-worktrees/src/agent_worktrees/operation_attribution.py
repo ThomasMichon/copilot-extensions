@@ -56,6 +56,65 @@ def preflight_strict_codename(
                 os.environ[identity_github.REQUIRE_ENCRYPTED_ENV] = prev
 
 
+def select_branch_pr_or_owner(
+    records: list[object],
+    norm_slug: str,
+    clean_head: str,
+    *,
+    target_host: str,
+    eff_include_branch_pr: bool,
+) -> tuple[object, object]:
+    """Select ``(source_rec, matched_pr)`` for ``head_branch``, preferring active owners."""
+    from . import tracking
+
+    active_pr: tuple[tracking.WorktreeRecord, tracking.PRRecord] | None = None
+    retired_pr: tuple[tracking.WorktreeRecord, tracking.PRRecord] | None = None
+    terminal_pr: tuple[tracking.WorktreeRecord, tracking.PRRecord] | None = None
+    active_branch: tracking.WorktreeRecord | None = None
+    retired_branch: tracking.WorktreeRecord | None = None
+    for item in records:
+        if not isinstance(item, tracking.WorktreeRecord):
+            continue
+        for pr in item.prs:
+            if (
+                pr.branch == clean_head
+                and (not pr.repo or pr.repo.strip().casefold() == norm_slug)
+                and core._pr_matches_host(pr, target_host)
+            ):
+                is_terminal = (
+                    bool(pr.closed_at)
+                    or pr.provider_confirmed_terminal
+                    or str(pr.state or "").strip().lower() in {"closed", "merged"}
+                )
+                if not is_terminal:
+                    if item.status == "active" and active_pr is None:
+                        active_pr = (item, pr)
+                    elif retired_pr is None:
+                        retired_pr = (item, pr)
+                elif terminal_pr is None:
+                    terminal_pr = (item, pr)
+        if item.branch == clean_head:
+            if item.status == "active" and active_branch is None:
+                active_branch = item
+            elif retired_branch is None:
+                retired_branch = item
+    if eff_include_branch_pr and active_pr is not None:
+        return active_pr
+    if active_branch is not None:
+        return active_branch, None
+    if active_pr is not None:
+        return active_pr[0], None
+    if eff_include_branch_pr and retired_pr is not None:
+        return retired_pr
+    if retired_branch is not None:
+        return retired_branch, None
+    if retired_pr is not None:
+        return retired_pr[0], None
+    if terminal_pr is not None:
+        return terminal_pr[0], None
+    return None, None
+
+
 def match_explicit_repo_pr(
     rec: object,
     target_slug: str,

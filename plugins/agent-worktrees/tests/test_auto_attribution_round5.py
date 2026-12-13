@@ -644,7 +644,14 @@ def test_selectorless_pr_commands_and_unset_remote_head_default_branch(
                 state="closed",
                 closed_at="2026-12-10T00:00:00Z",
                 provider="github",
-            )
+            ),
+            tracking.PRRecord(
+                number=4,
+                repo="example/target-repo",
+                branch="feat/reused-across-wts",
+                state="open",
+                provider="github",
+            ),
         ],
     )
     tracking.save_record(older_rec, older_yaml)
@@ -686,8 +693,19 @@ def test_selectorless_pr_commands_and_unset_remote_head_default_branch(
     ]
     tracking.save_record(active_r, active_y)
 
-    # Active worktree currently on `feat/reused-across-wts` wins over `older_rec`'s closed PR:
+    # Active worktree on `feat/reused-across-wts` wins over `older_rec`'s stale open PR #4
+    # for new creation (`include_branch_pr=False` / `gh pr create`), while explicit PR #4
+    # lookup still resolves `retired-hinge-9f9f`:
     monkeypatch.setattr(cfg, "load_project_config", lambda _name: target_cfg)
+    explicit_ret, _, _, _, explicit_pr4 = auto_attribution.resolve_source_and_agent_records(
+        "example/target-repo",
+        pr_number=4,
+        target_host="github.com",
+        cwd=tmp_path,
+        config=target_cfg,
+    )
+    assert explicit_ret is not None and explicit_ret.worktree_id == "retired-hinge-9f9f"
+    assert explicit_pr4 is not None and explicit_pr4.number == 4
     resolved_src, _, _, _, _ = auto_attribution.resolve_source_and_agent_records(
         "example/target-repo",
         head_branch="feat/reused-across-wts",
@@ -697,6 +715,32 @@ def test_selectorless_pr_commands_and_unset_remote_head_default_branch(
         include_branch_pr=False,
     )
     assert resolved_src is not None and resolved_src.worktree_id == "bright-sprocket-3c4d"
+    reused_create_args, reused_create_clean = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        [
+            "pr",
+            "create",
+            "--head",
+            "feat/reused-across-wts",
+            "--title",
+            "Active owner PR",
+            "--body",
+            "Active owner body",
+        ],
+        env={},
+        cwd=source_dir,
+        runner=_mock_gh_runner,
+    )
+    try:
+        rc_body = Path(
+            reused_create_args[reused_create_args.index("--body-file") + 1]
+        ).read_text("utf-8")
+        assert "codename=bright-sprocket-3c4d" in rc_body
+        assert "retired-hinge-9f9f" not in rc_body
+    finally:
+        for p in reused_create_clean:
+            p.unlink(missing_ok=True)
 
     # URL-less Gitea PR #50 (`old-forge`) and #51 (no endpoint) do NOT match `new-app`:
     monkeypatch.setattr(cfg, "load_project_config", lambda _name: new_app_cfg)
