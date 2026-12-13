@@ -406,7 +406,7 @@ def test_health_route_serializes_current_selection_without_factory_or_version_in
     assert observed["indexing_contract"] == legacy.intake_contract()
     assert observed["indexing_contract"]["execution_versions"] == [1]
     assert observed["query_contract"] == {
-        "schema": "agent-index.hosted-query", "versions": [1],
+        "schema": "agent-index.hosted-query", "versions": [1, 2],
     }
     assert observed["instanceToken"] == "first"
     assert api.events == before

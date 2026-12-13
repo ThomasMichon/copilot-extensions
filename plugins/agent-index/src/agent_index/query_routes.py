@@ -6,7 +6,7 @@ import logging
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import FastAPI, Query, Request
-from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag
+from pydantic import BaseModel, ConfigDict, Field
 
 from .hosted_query_contract import DETAILED_VERSION, VERSION
 from .query_surface import execution_to_dict, format_error, hit_to_dict
@@ -59,22 +59,7 @@ class SimilarRead(_QueryRead):
     min_score: float = 0.0
 
 
-def _search_version_tag(value: Any) -> str | None:
-    if isinstance(value, dict):
-        version = value.get("query_contract_version")
-        if type(version) is int and version in (VERSION, DETAILED_VERSION):
-            return str(version)
-    elif isinstance(value, SearchRead):
-        return str(VERSION)
-    elif isinstance(value, SearchReadV2):
-        return str(DETAILED_VERSION)
-    return None
-
-
-SearchPayload = Annotated[
-    Annotated[SearchRead, Tag("1")] | Annotated[SearchReadV2, Tag("2")],
-    Discriminator(_search_version_tag),
-]
+SearchPayload = SearchRead | SearchReadV2
 
 
 def _run_query(
