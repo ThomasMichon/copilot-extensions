@@ -204,8 +204,13 @@ def build_task_spec(
     repo = identity["repo"]
     parsed_ep = urlsplit(identity["endpoint"])
     base_prefix = parsed_ep.path.rstrip("/")
-    if identity["provider"] == "github" and parsed_ep.netloc.casefold() == "api.github.com":
-        target_repo = f"github.com/{repo}"
+    if identity["provider"] == "github":
+        if parsed_ep.netloc.casefold() == "api.github.com":
+            target_repo = f"github.com/{repo}"
+        else:
+            if base_prefix.endswith("/api/v3"):
+                base_prefix = base_prefix[: -len("/api/v3")]
+            target_repo = f"{parsed_ep.netloc}{base_prefix}/{repo}"
     else:
         target_repo = f"{parsed_ep.netloc}{base_prefix}/{repo}"
     descriptor = {

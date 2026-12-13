@@ -135,6 +135,16 @@ def test_collect_reviewer_tasks_pages_base_path_and_steer_helper() -> None:
     assert gh_task["target_repo"] == "github.com/owner/project"
     assert json.loads(gh_task["payload_inline"])["identity"]["endpoint"] == "https://api.github.com"
 
+    # GitHub Enterprise REST /api/v3 suffix is stripped in target_repo while kept in identity.
+    ghe_id = {**gh_id, "endpoint": "https://forge.example/api/v3"}
+    ghe_task = build_task_spec(ghe_id, cfg, _action(1))
+    assert ghe_task is not None
+    assert ghe_task["target_repo"] == "forge.example/owner/project"
+    assert (
+        json.loads(ghe_task["payload_inline"])["identity"]["endpoint"]
+        == "https://forge.example/api/v3"
+    )
+
     # Retained/suspended task steering: new head wakes suspended task; same head or hold is no-op.
     retained = {
         "id": "task-1",
