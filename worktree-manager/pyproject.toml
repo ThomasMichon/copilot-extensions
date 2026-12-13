@@ -43,10 +43,11 @@ first-party-core = [
     "agent-dropin-registry", "agent-plugin-activation", "agent-work-coalescing-singleton",
     "agent-zdd", "agent-remote-login-shell", "agent-machine-transport", "agent-ssh-manager",
     "agent-update-telemetry", "agent-update-driver", "agent-worktree-identity",
-    "agent-single-instance-lease",
+    "agent-single-instance-lease", "agent-killswitch",
 ]
 
 [tool.uv.sources]
+agent-killswitch = { path = "../libs/killswitch", editable = true }
 agent-copilot-driver-core = { path = "../libs/copilot-driver-core", editable = true }
 agent-configuration-layers = { path = "../libs/configuration-layers", editable = true }
 agent-repository-policy = { path = "../libs/repository-policy", editable = true }
@@ -128,7 +129,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 # Ship the declarative plugin-knowledge catalog inside the package.
-worktree_manager = ["data/*.toml"]
+worktree_manager = ["data/*.toml", "data/*.json"]
 
 [tool.ruff]
 target-version = "py310"

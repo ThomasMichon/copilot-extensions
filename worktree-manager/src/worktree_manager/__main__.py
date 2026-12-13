@@ -1469,52 +1469,9 @@ def _flag_value(rest: list[str], flag: str) -> str | None:
 
 
 def _cmd_source(rest: list[str]) -> int:
-    """Show or manage the self-update **source** (git repo + ref/branch).
+    from .source_cli import cmd_source
 
-    The source override is a user-level config file
-    (``~/.worktree-manager/config.toml`` ``[source]``) — not an env var — so the
-    updater can durably track a **fork** or a **canary branch** for future
-    updates. ``set`` persists an override; ``reset`` clears it.
-    """
-    from . import source_config as sc
-
-    action = rest[0] if rest else "show"
-
-    if action == "set":
-        repo = _flag_value(rest, "--repo")
-        ref = _flag_value(rest, "--ref")
-        if repo is None and ref is None:
-            print("usage: worktree-manager source set [--repo URL] [--ref BRANCH]")
-            print("  (provide at least one of --repo / --ref)")
-            return 2
-        sc.set_source(repo=repo, ref=ref)
-    elif action == "reset":
-        # --repo / --ref clear just that field; neither clears both.
-        sc.reset_source(repo="--repo" in rest, ref="--ref" in rest)
-    elif action in ("show", "--help", "-h"):
-        pass
-    else:
-        print(f"unknown source subcommand: {action!r}")
-        print("usage: worktree-manager source [show | set [--repo URL] [--ref BRANCH] | reset [--repo] [--ref]]")
-        return 2
-
-    cfg_repo, cfg_ref = sc.configured_source()
-    print()
-    print(f"  {_BANNER} — source")
-    print()
-    print(f"    repo:  {sc.resolved_repo()}"
-          f"{'' if cfg_repo else '  (default)'}")
-    print(f"    ref:   {sc.resolved_ref()}"
-          f"{'' if cfg_ref else '  (default)'}")
-    print(f"    config: {sc.config_path()}"
-          f"{'' if (cfg_repo or cfg_ref) else '  (none — using defaults)'}")
-    print()
-    if not (cfg_repo or cfg_ref):
-        print("  Track a fork / canary branch for future self-updates, e.g.:")
-        print("    worktree-manager source set --repo <fork-url> --ref canary")
-        print("  Clear with `worktree-manager source reset`.")
-        print()
-    return 0
+    return cmd_source(rest, banner=_BANNER)
 
 
 def _extract_project(rest: list[str]) -> tuple[str | None, list[str]]:
@@ -1634,16 +1591,28 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] == "footprint":
         from .footprint_migration import main as footprint
         return footprint(args[1:])
+    if args and args[0] == "killswitch":
+        from .killswitch_cli import cmd_killswitch
+        return cmd_killswitch(args[1:])
     if args and args[0] == "--project":
         if len(args) != 2 or not args[1]:
             print("error: --project needs exactly one project name")
             return 2
+        from .killswitch_cli import (
+            agent_session_blocks_interactive_tui,
+            refuse_agent_picker_launch,
+        )
+        if agent_session_blocks_interactive_tui(args):
+            return refuse_agent_picker_launch(args[1])
         return _cmd_picker([args[1]])
     if not args:
+        from .killswitch_cli import agent_session_blocks_interactive_tui
         from .production_picker.picker_tui import _interactive_stdin
 
-        if _interactive_stdin(sys.stdin) and (
-            _interactive_stdin(sys.stdout) or _interactive_stdin(sys.stderr)
+        if (
+            not agent_session_blocks_interactive_tui(args)
+            and _interactive_stdin(sys.stdin)
+            and (_interactive_stdin(sys.stdout) or _interactive_stdin(sys.stderr))
         ):
             return _run_production_picker("", front_door=True)
     _print_intro()
