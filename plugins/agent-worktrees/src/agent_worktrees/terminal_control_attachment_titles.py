@@ -294,6 +294,7 @@ def list_panes_snapshot(
         min(deadline, now + _DEFAULT_CLEANUP_BUDGET_S)
         if deadline is not None else (now + _DEFAULT_CLEANUP_BUDGET_S)
     )
+    rev_before = store.revision()
     live_atts, pending_atts = _reap_with_pending(store, backend, deadline=cleanup_deadline)
     list_timeout = timeout_s
     if deadline is not None:
@@ -301,7 +302,6 @@ def list_panes_snapshot(
         if rem < 0.05:
             raise TerminalControlError("operation budget exhausted before listing terminal panes", code="timeout")
         list_timeout = rem
-    rev_before = store.revision()
     panes, serving_inc = _list_panes_raw(backend, timeout_s=list_timeout)
     if store.revision() != rev_before:
         try:

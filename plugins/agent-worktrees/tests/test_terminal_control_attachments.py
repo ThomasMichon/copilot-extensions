@@ -1231,18 +1231,30 @@ def test_replacing_pane_lease_preserves_superseded_title_cleanup_and_suppression
     assert store.list_live(delete_dead=False)[1] == []
 
 
-def test_list_panes_snapshot_refreshes_leases_if_ledger_mutates_during_listing(tmp_path: Path) -> None:
-    store = terminal_control.TerminalAttachmentStore(tmp_path / "rev-race.sqlite3", pid_alive=lambda _pid: True)
+@pytest.mark.parametrize("use_sqlite", [False, True])
+def test_list_panes_snapshot_refreshes_leases_if_ledger_mutates_during_listing(
+    tmp_path: Path,
+    use_sqlite: bool,
+) -> None:
+    alive_pids = {9601, 9602}
+    store = terminal_control.TerminalAttachmentStore(
+        (tmp_path / "rev-race.sqlite3") if use_sqlite else None,
+        pid_alive=lambda pid: pid in alive_pids,
+    )
     mutated = [False]
 
-    class _MutatingDuringListBackend(_FakeDriverBackend):
-        def list_panes(self, *, timeout_s: float | None = None) -> list[TerminalPane]:
-            if not mutated[0]:
+    class _MutatingDuringReapBackend(_FakeDriverBackend):
+        def set_tab_title(self, pane_id: int, title: str, *, expected_incarnation: str | None = None) -> None:
+            if title == "" and not mutated[0]:
                 mutated[0] = True
                 store.mark_released("att-before")
-            return super().list_panes(timeout_s=timeout_s)
+            super().set_tab_title(pane_id, title, expected_incarnation=expected_incarnation)
 
-    backend = _MutatingDuringListBackend()
+    backend = _MutatingDuringReapBackend()
+    backend.panes = [
+        TerminalPane(pane_id=8, tab_id=3, window_id=0, title="ssh.exe", tab_title="", cwd="", is_active=True, workspace="default"),
+        TerminalPane(pane_id=9, tab_id=4, window_id=0, title="ssh.exe", tab_title="", cwd="", is_active=False, workspace="default"),
+    ]
     rt = terminal_control.TerminalControlRuntime(backend=backend)
     rt._attachments = store
     rt.activate()
@@ -1253,7 +1265,15 @@ def test_list_panes_snapshot_refreshes_leases_if_ledger_mutates_during_listing(t
         "wrapper_pid": 9601, "anchor_driver": "wezterm",
         "anchor_incarnation": backend.incarnation(), "anchor_pane_id": 8, "anchor_tab_id": 3,
     })["ok"] is True
+    assert rt.handle({
+        "contract_version": 1, "op": "attach_register", "attachment_id": "att-dead",
+        "worktree_id": "dead-wt-9602", "tab_title": "[host/lin] dead-wt-9602",
+        "wrapper_pid": 9602, "anchor_driver": "wezterm",
+        "anchor_incarnation": backend.incarnation(), "anchor_pane_id": 9, "anchor_tab_id": 4,
+    })["ok"] is True
 
-    # Release occurs mid-list_panes; snapshot detects revision change and refuses stale targeting.
+    # Release of att-before occurs during dead-lease reaping (before list_panes);
+    # rev_before captured before reap detects the mutation and refuses stale targeting.
+    alive_pids.discard(9602)
     focus = rt.handle({"contract_version": 1, "op": "focus", "worktree_id": "moved-wt-1234"})
     assert focus["ok"] is False and focus["error"]["code"] == "not-found"
