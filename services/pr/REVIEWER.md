@@ -157,7 +157,10 @@ Each result retains the full repository identity, reviewer, consumer, event
 cursor, current inventory status, `next_actions` and explicit `unavailable`
 reasons. Action rows retain full head/base candidate IDs, causing event and
 original pending time, observation/expiry, actual selected review metadata,
-priority and independent attention reasons.
+`review_basis` (`observed-before-candidate`, established either by prior cache
+observation or by verified transient PR commit ancestry `commit_shas` ending at
+`head_sha` without changing the persisted `repository_activity_version:1`
+envelope), priority and independent attention reasons.
 
 The existing pure attention owner projects and ages the queue:
 

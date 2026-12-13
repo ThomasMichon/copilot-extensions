@@ -10,7 +10,7 @@ from .pr_snapshot import PRSnapshot
 
 
 def snapshot_payload(snapshot: PRSnapshot, repo: str, number: int, provider: str, api_base: str) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "schema": "agent-worktrees.pr-snapshot", "version": 1,
         "provider": provider, "api_base": api_base, "repo": repo, "pr": number,
         "endpoint": snapshot.endpoint,
@@ -30,3 +30,6 @@ def snapshot_payload(snapshot: PRSnapshot, repo: str, number: int, provider: str
         "cursor": Baseline.from_snapshot(snapshot).to_cursor(),
         "observation": snapshot.observation.to_dict() if snapshot.observation is not None else None,
     }
+    if snapshot.commit_shas:
+        payload["commit_shas"] = list(snapshot.commit_shas)
+    return payload

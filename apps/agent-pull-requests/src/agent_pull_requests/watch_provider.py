@@ -88,6 +88,18 @@ def decode_snapshot(data: object, repo: str, number: int) -> PRSnapshot:
         or data["base_sha"] and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", data["base_sha"]) is None
     ):
         raise ValueError("invalid native snapshot target identity")
+    if "commit_shas" in data and data["commit_shas"] is not None:
+        commits = data["commit_shas"]
+        if (
+            not isinstance(commits, list) or not 1 <= len(commits) <= 250
+            or any(
+                not isinstance(oid, str)
+                or re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", oid) is None
+                for oid in commits
+            )
+            or len(set(commits)) != len(commits)
+        ):
+            raise ValueError("invalid native snapshot commit history")
     if observation is not None:
         if (
             not isinstance(observation, dict)
@@ -129,7 +141,7 @@ def decode_snapshot(data: object, repo: str, number: int) -> PRSnapshot:
                 "observation",
                 "reviews",
                 "api_base", "endpoint", "author", "cursor", "checks_complete", "check_failures",
-                "reviews_complete", "updated_at",
+                "reviews_complete", "updated_at", "commit_shas",
             ) if field in data
         },
     )
