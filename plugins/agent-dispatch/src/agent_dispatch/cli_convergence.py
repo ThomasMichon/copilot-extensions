@@ -25,12 +25,17 @@ from ._dispatch_key_ledger import (
 )
 from ._dispatch_key_ledger import (
     ReconcileResult,
+    compare_normalized_create_request,
     lookup_historical_or_live_dedup,
-    matches_normalized_create_request,
 )
 
 if TYPE_CHECKING:
     from agent_cli_core import OutputFormat
+
+
+class _CreateRaceConflictError(RuntimeError):
+    """Raised when a concurrent create with the same ``--key`` won with differing parameters."""
+
 
 AGENT_DISPATCH_CONVERGENCE_GUID = "3f7a1c84-5e29-4b10-9d63-8a4e2f7c1b50"
 
@@ -69,7 +74,18 @@ _TASK_NOUN_VERBS: frozenset[str] = frozenset(
     }
 )
 
-_GLOBAL_VALUE_FLAGS: frozenset[str] = frozenset({"--url", "--token", "--control-token"})
+_GLOBAL_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--url",
+        "--token",
+        "--control-token",
+        "--task-token",
+        "--task-token-file",
+        "--task-scope",
+        "--task-url",
+        "--task-worker",
+    }
+)
 
 DATA_EXAMPLES: tuple[str, ...] = (
     "list --repo <repo> --format jsonl",
@@ -341,13 +357,11 @@ def _prepare_normalized_create_request(
         print("agent-dispatch create: coordination tasks cannot use --spawn", file=sys.stderr)
         return None, 2
     from . import remote_dispatch
-    from .client_authority import client_authority
 
-    if remote_dispatch.is_cross_machine(args) and client_authority(args) != "legacy":
+    if remote_dispatch.is_cross_machine(args):
         print(
-            "agent-dispatch create: an explicit task authority cannot switch to another "
-            "machine's queue; enqueue with --target-machine and let that machine's "
-            "supervisor acquire it",
+            "agent-dispatch create: --key is not supported with cross-machine --spawn; "
+            "enqueue with --target-machine without --spawn or run create on the target coordinator",
             file=sys.stderr,
         )
         return None, 2
@@ -501,10 +515,16 @@ def run_keyed_or_tracked_create(
                 client, clean_key, repo=str(repo), title_hint=title_hint
             )
             if state == "found" and found is not None:
-                if not matches_normalized_create_request(found, normalized_req, client=client):
+                cmp = compare_normalized_create_request(found, normalized_req, client=client)
+                if cmp == "mismatch":
                     return (
                         "uncertain",
                         f"idempotency --key {clean_key!r} conflicts with existing task",
+                    )
+                if cmp == "unreadable":
+                    return (
+                        "uncertain",
+                        f"could not read existing payload for --key {clean_key!r}",
                     )
                 return ("applied", dict(core._enrich(found)))
             if state == "absent":
@@ -519,22 +539,43 @@ def run_keyed_or_tracked_create(
     if replay is not None:
         return int(core._emit(replay))
 
-    with contextlib.suppress(Exception), core._client(args) as client:
-        hist_state, existing_task = lookup_historical_or_live_dedup(
-            client, clean_key, repo=str(repo), title_hint=title_hint
-        )
-        if hist_state == "found" and existing_task is not None:
-            if not matches_normalized_create_request(existing_task, normalized_req, client=client):
+    try:
+        with core._client(args) as client:
+            hist_state, existing_task = lookup_historical_or_live_dedup(
+                client, clean_key, repo=str(repo), title_hint=title_hint
+            )
+            if hist_state == "found" and existing_task is not None:
+                cmp = compare_normalized_create_request(
+                    existing_task, normalized_req, client=client
+                )
+                if cmp != "match":
+                    ledger.release_uncommitted(scope, clean_key, token)
+                    msg = (
+                        f"agent-dispatch create: idempotency --key {clean_key!r} was already "
+                        "used with different parameters"
+                        if cmp == "mismatch"
+                        else f"agent-dispatch create: could not verify payload for --key {clean_key!r}"
+                    )
+                    print(msg, file=sys.stderr)
+                    return 2
+                enriched_existing = dict(core._enrich(existing_task))
+                ledger.complete(scope, clean_key, token, enriched_existing)
+                return int(core._emit({**enriched_existing, "created": False, "replayed": True}))
+            if hist_state != "absent":
                 ledger.release_uncommitted(scope, clean_key, token)
                 print(
-                    f"agent-dispatch create: idempotency --key {clean_key!r} was already "
-                    "used with different parameters",
+                    f"agent-dispatch create: could not verify historical --key {clean_key!r} "
+                    f"state on coordinator ({hist_state})",
                     file=sys.stderr,
                 )
                 return 2
-            enriched_existing = dict(core._enrich(existing_task))
-            ledger.complete(scope, clean_key, token, enriched_existing)
-            return int(core._emit({**enriched_existing, "created": False, "replayed": True}))
+    except Exception as exc:
+        ledger.release_uncommitted(scope, clean_key, token)
+        print(
+            f"agent-dispatch create: failed to reconcile --key {clean_key!r} before create ({exc})",
+            file=sys.stderr,
+        )
+        return 2
 
     settled = False
     dispatched = False
@@ -544,18 +585,36 @@ def run_keyed_or_tracked_create(
         dispatched = True
         ledger.mark_dispatched(scope, clean_key, token)
 
-    def _on_created(created_task: dict[str, Any]) -> dict[str, Any]:
+    def _on_created(
+        created_task: dict[str, Any],
+        disposition: str | None = None,
+        rpc_client: Any = None,
+    ) -> dict[str, Any]:
         nonlocal settled
-        record_created_task_artifact(str(repo), created_task)
+        cmp = compare_normalized_create_request(created_task, normalized_req, client=rpc_client)
+        if cmp != "match":
+            ledger.release_uncommitted(scope, clean_key, token)
+            settled = True
+            raise _CreateRaceConflictError(
+                f"idempotency --key {clean_key!r} collided with an existing conflicting task"
+                if cmp == "mismatch"
+                else f"could not verify returned task payload for --key {clean_key!r}"
+            )
+        was_created = disposition in (None, "created")
+        if was_created:
+            record_created_task_artifact(str(repo), created_task)
         enriched = dict(core._enrich(created_task))
         ledger.complete(scope, clean_key, token, enriched)
         settled = True
-        return {**created_task, "created": True, "replayed": False}
+        return {**created_task, "created": was_created, "replayed": not was_created}
 
     args._before_create_rpc = _before_rpc
     args._on_task_created = _on_created
     try:
         rc = legacy_create(args)
+    except _CreateRaceConflictError as exc:
+        print(f"agent-dispatch create: {exc}", file=sys.stderr)
+        return 2
     except BaseException as exc:
         if not settled:
             status = getattr(exc, "status", None)
@@ -588,6 +647,11 @@ def record_created_task_artifact(repo: str, task: Mapping[str, Any]) -> None:
 
 
 def _run_claims_subprocess(argv: list[str]) -> subprocess.CompletedProcess[str]:
+    nw_kwargs: dict[str, Any] = {}
+    with contextlib.suppress(ModuleNotFoundError):
+        from agent_procutil import no_window_kwargs
+
+        nw_kwargs = dict(no_window_kwargs())
     return subprocess.run(  # noqa: S603
         argv,
         capture_output=True,
@@ -596,6 +660,7 @@ def _run_claims_subprocess(argv: list[str]) -> subprocess.CompletedProcess[str]:
         errors="replace",
         check=False,
         timeout=30.0,
+        **nw_kwargs,
     )
 
 

@@ -326,3 +326,40 @@ def test_bridge_round2_routing_fingerprint_streaming_recovery_and_catalog(
     cli.main(["--json", "send", "live:m1:repo-alpha:wt-1", "Ping", "--key", "unc-k1"])
     rec_out = json.loads(capsys.readouterr().out)
     assert rec_out["outcome"] == "duplicate" and rec_out["message_id"] == 88
+
+    # 7. Effective `--caller` is fingerprinted, and managed-bridge (`managed_session_id`)
+    #    lost-response receipts recover via receiver-side deduplication:
+    monkeypatch.setattr(
+        cli, "_caller_id_for", lambda a: getattr(a, "caller", None) or "caller-default"
+    )
+    cli.main(["--json", "--caller", "caller-A", "send", "wt-1", "Msg", "--key", "cal-k1"])
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as caller_conflict:
+        cli.main(["--json", "--caller", "caller-B", "send", "wt-1", "Msg", "--key", "cal-k1"])
+    assert caller_conflict.value.code == 2
+    capsys.readouterr()
+
+    fake_client.resolve_bridge = lambda *_a, **_k: {
+        "bridge": {
+            "session_id": "nat-1",
+            "managed_session_id": "mgd-1",
+            "registered_session_id": None,
+        }
+    }
+    mgd_attempts = 0
+
+    def mgd_lost_then_dedup(args: Any) -> None:
+        nonlocal mgd_attempts
+        mgd_attempts += 1
+        if mgd_attempts == 1:
+            raise RuntimeError("lost HTTP response on managed bridge")
+        print(json.dumps({"outcome": "duplicate", "target": args.target, "managed": "mgd-1"}))
+
+    monkeypatch.setattr(session_targeting_cli, "_cmd_send_inner", mgd_lost_then_dedup)
+    with pytest.raises(RuntimeError):
+        cli.main(["--json", "send", "wt-managed", "Hello", "--key", "mgd-k1"])
+    capsys.readouterr()
+
+    cli.main(["--json", "send", "wt-managed", "Hello", "--key", "mgd-k1"])
+    mgd_rec = json.loads(capsys.readouterr().out)
+    assert mgd_rec["outcome"] == "duplicate" and mgd_rec["managed"] == "mgd-1"

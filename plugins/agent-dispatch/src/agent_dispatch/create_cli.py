@@ -188,16 +188,17 @@ def _cmd_create_unkeyed(args: argparse.Namespace) -> int:
             not_before=args.not_before,
             claim_as=claim_as,
         )
-    from .client_authority import qualify_task
+        create_disposition = getattr(c, "last_create_disposition", None)
+        from .client_authority import qualify_task
 
-    task = qualify_task(args, task)
-    on_created = getattr(args, "_on_task_created", None)
-    if callable(on_created):
-        task = cast(dict[str, Any], on_created(task))
-    elif getattr(args, "idem_key", None) is None and os.environ.get("CE_JOB_ID", "").strip():
-        from .cli_convergence import record_created_task_artifact
+        task = qualify_task(args, task)
+        on_created = getattr(args, "_on_task_created", None)
+        if callable(on_created):
+            task = cast(dict[str, Any], on_created(task, create_disposition, c))
+        elif getattr(args, "idem_key", None) is None and os.environ.get("CE_JOB_ID", "").strip():
+            from .cli_convergence import record_created_task_artifact
 
-        record_created_task_artifact(str(repo), task)
+            record_created_task_artifact(str(repo), task)
     if claim_as is not None:
         # Signal whether THIS call won the create-and-claim (mine now) or lost the
         # dedup race (the subject was already taken by someone else).

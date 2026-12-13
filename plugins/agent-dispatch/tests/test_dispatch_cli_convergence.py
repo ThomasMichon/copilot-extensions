@@ -496,3 +496,61 @@ def test_dispatch_round2_scope_completed_dedup_spawn_deferred_claims_and_peer_bo
     assert cli.main(["inbox", "--machine", "local-box", "--board", "--format", "jsonl"]) == 0
     board_lines = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines()]
     assert any(r.get("id") == "prop-1" and r.get("group") == "Proposed" for r in board_lines)
+
+    # 6. Global `--task-*` flags preserve `task <verb>` noun rewriting:
+    rewritten_worker = cli_convergence.rewrite_legacy_argv(
+        ["--task-token", "tok-1", "--task-scope", "prop-1", "task", "show", "prop-1"]
+    )
+    assert rewritten_worker == [
+        "--task-token",
+        "tok-1",
+        "--task-scope",
+        "prop-1",
+        "show",
+        "prop-1",
+    ]
+
+    # 7. Unreadable stored payload fails closed rather than silently matching changed payload:
+    local_store["unreadable-1"] = {
+        "id": "unreadable-1",
+        "title": "Has remote payload",
+        "repo": "https://github.com/acme/control.git",
+        "prompt": "Go",
+        "status": "completed",
+        "category": "work",
+        "execution_mode": "legacy",
+        "has_payload": True,
+        "dedup_key": "unread-k1",
+    }
+    assert (
+        cli_convergence.compare_normalized_create_request(
+            local_store["unreadable-1"],
+            {"title": "Has remote payload", "prompt": "Go", "payload_inline": "anything"},
+            client=object(),
+        )
+        == "unreadable"
+    )
+
+    # 8. Concurrent create race returning a conflicting winner fails closed (exit 2):
+    class _RacingConflictClient(_FakeDispatchClient):
+        last_create_disposition: str | None = "deduplicated"
+
+        def lookup_dedup(self, _dedup_key: str, *, repo: str | None) -> list[dict[str, Any]]:
+            del repo
+            return []
+
+        def create(self, _title: str, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "id": "race-winner",
+                "title": "OTHER HOST WINNER TITLE",
+                "repo": "https://github.com/acme/control.git",
+                "prompt": "Different",
+                "status": "queued",
+                "category": "work",
+                "execution_mode": "legacy",
+                "dedup_key": "race-k1",
+            }
+
+    monkeypatch.setattr(cli, "_client", lambda *_a, **_k: _RacingConflictClient({}))
+    assert cli.main(["create", "Loser title", "--prompt", "Mine", "--key", "race-k1"]) == 2
+    capsys.readouterr()

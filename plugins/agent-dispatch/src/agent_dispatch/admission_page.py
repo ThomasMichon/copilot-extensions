@@ -10,14 +10,18 @@ from fastapi import FastAPI, Query
 from .client import DispatchClient
 from .client_errors import DispatchError
 from .queue import TaskQueue
-from .queue_common import Task, _TASK_BULK_SELECT
+from .queue_common import _TASK_BULK_SELECT, Task
 
 PAGE_SIZE = 200
 
 
-def register(app: FastAPI, queue: TaskQueue, bulk: Callable[[Iterable[Task]], list[dict[str, Any]]]) -> None:
+def register(
+    app: FastAPI, queue: TaskQueue, bulk: Callable[[Iterable[Task]], list[dict[str, Any]]]
+) -> None:
     @app.get("/worker-admission/task-page")
-    def page(after: str = Query("", max_length=256), repo: str | None = None) -> list[dict[str, Any]]:
+    def page(
+        after: str = Query("", max_length=256), repo: str | None = None
+    ) -> list[dict[str, Any]]:
         lane = queue._canonical_repo(repo)
         repo_clause = " AND repo=?" if lane is not None else ""
         # Without ANALYZE, SQLite can prefer idx_tasks_status + a full sort.
@@ -30,17 +34,42 @@ def register(app: FastAPI, queue: TaskQueue, bulk: Callable[[Iterable[Task]], li
             ).fetchall()
         return bulk(Task._from_row(row) for row in rows)
 
+    @app.get("/tasks/dedup-history")
+    def dedup_history(
+        repo: str = Query(..., min_length=1, max_length=1024),
+        dedup_key: str = Query(..., min_length=1, max_length=1024),
+    ) -> list[dict[str, Any]]:
+        lane = queue._canonical_repo(repo)
+        key = dedup_key.strip()
+        if lane is None or not key:
+            return []
+        with queue._connect() as conn:
+            rows = conn.execute(
+                f"SELECT {_TASK_BULK_SELECT} FROM tasks WHERE repo=? AND dedup_key=? "
+                "ORDER BY created_at DESC LIMIT 20",  # noqa: S608
+                (lane, key),
+            ).fetchall()
+        return bulk(Task._from_row(row) for row in rows)
 
-def next_page(client: DispatchClient, repo: str | None, after: str) -> tuple[list[dict[str, Any]], str]:
-    result = client._unwrap(client._http.get(
-        "/worker-admission/task-page", params={"after": after, **({"repo": repo} if repo is not None else {})},
-    ))
+
+def next_page(
+    client: DispatchClient, repo: str | None, after: str
+) -> tuple[list[dict[str, Any]], str]:
+    result = client._unwrap(
+        client._http.get(
+            "/worker-admission/task-page",
+            params={"after": after, **({"repo": repo} if repo is not None else {})},
+        )
+    )
     if not isinstance(result, list) or len(result) > PAGE_SIZE:
         raise DispatchError(502, "invalid admission candidate page")
     last = after
     for row in result:
-        if not isinstance(row, dict) or not isinstance(row.get("id"), str) or row["id"] <= last or (
-            row.get("status") != "queued" or row.get("kind") != "finite"
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("id"), str)
+            or row["id"] <= last
+            or (row.get("status") != "queued" or row.get("kind") != "finite")
         ):
             raise DispatchError(502, "invalid admission candidate or nonadvancing cursor")
         last = row["id"]

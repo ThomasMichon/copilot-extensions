@@ -312,11 +312,14 @@ def _effective_send_routing(args: argparse.Namespace, core: Any) -> dict[str, ob
 
 def _normalized_send_request(
     args: argparse.Namespace,
+    core: Any,
     routing: Mapping[str, object],
     prompt: str,
 ) -> dict[str, object]:
     from .session_targeting_cli import _live_message_delivery, _live_message_kind
 
+    caller_fn = getattr(core, "_caller_id_for", None)
+    effective_caller = caller_fn(args) if callable(caller_fn) else getattr(args, "caller", None)
     effective_kind = _live_message_kind(args)
     effective_delivery = (
         "queue"
@@ -325,6 +328,7 @@ def _normalized_send_request(
     )
     return {
         "routing": dict(routing),
+        "caller_id": effective_caller,
         "prompt": prompt,
         "kind": effective_kind,
         "delivery": effective_delivery,
@@ -406,8 +410,13 @@ def _reconcile_bridge_send(
                         all_projects=bool(routing.get("all_projects", False)),
                     )
                     bridge_info = row.get("bridge") if isinstance(row, Mapping) else None
-                    if isinstance(bridge_info, Mapping) and bridge_info.get(
-                        "registered_session_id"
+                    if isinstance(bridge_info, Mapping) and any(
+                        bridge_info.get(field)
+                        for field in (
+                            "registered_session_id",
+                            "managed_session_id",
+                            "retained_managed_session_id",
+                        )
                     ):
                         return ("retry_via_receiver", None)
     return (
@@ -444,7 +453,7 @@ def run_converged_send(
     args.idempotency_key = clean_key
 
     scope = f"send:{BridgeKeyLedger.fingerprint(routing)}"
-    fp = BridgeKeyLedger.fingerprint(_normalized_send_request(args, routing, prompt or ""))
+    fp = BridgeKeyLedger.fingerprint(_normalized_send_request(args, core, routing, prompt or ""))
     ledger = BridgeKeyLedger()
 
     def _reconcile() -> BridgeReconcileResult:

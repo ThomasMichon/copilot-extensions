@@ -10,10 +10,9 @@ from dataclasses import asdict
 from typing import Any
 import uuid
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 
-from . import telemetry
-from . import emission_trace
+from . import emission_trace, telemetry
 from .assignment_workspace import AssignmentWorkspace
 from .coordinator_auth import ControlTokenLike, _make_control_auth
 from .coordinator_categories import CategorySelection, register_category_routes
@@ -259,15 +258,11 @@ def register_task_routes(
         return result
 
     @app.post("/tasks")
-    def create(body: CreateBody) -> dict[str, Any]:
+    def create(body: CreateBody, response: Response) -> dict[str, Any]:
         data = body.model_dump()
         proposed = data.pop("proposed")
         try:
-            outcome = (
-                queue.propose_outcome(**data)
-                if proposed
-                else queue.create_outcome(**data)
-            )
+            outcome = queue.propose_outcome(**data) if proposed else queue.create_outcome(**data)
             task = _task_dict(outcome.task)
         except ProducerScopeValidationError as exc:
             detail = exc.detail(operation="create")
@@ -292,6 +287,7 @@ def register_task_routes(
             emission_trace.record("dispatch.create_result", body.origin_ref, row=data, task_id=task["id"], outcome=outcome.disposition)
         if outcome.event_type is not None:
             _emit(outcome.event_type, task)
+        response.headers["X-Dispatch-Create-Disposition"] = str(outcome.disposition)
         return task
 
     @app.get("/tasks")

@@ -20,7 +20,8 @@ ReconcileResult = tuple[
     dict[str, Any] | str | None,
 ]
 
-HistoryLookupState = Literal["found", "absent", "truncated"]
+HistoryLookupState = Literal["found", "absent", "truncated", "error"]
+RequestMatchState = Literal["match", "mismatch", "unreadable"]
 
 _LOCK_MUTEX = threading.Lock()
 _ACTIVE_KEYS: set[str] = set()
@@ -422,11 +423,67 @@ def lookup_historical_or_live_dedup(
 ) -> tuple[HistoryLookupState, dict[str, Any] | None]:
     """Locate any live or terminal task matching ``(repo, clean_key)``.
 
-    Checks ``lookup_dedup`` first for live occupants, then scans terminal states
-    (``submitted,completed,abandoned,dead_letter``) across all categories so a
-    completed task never looks like non-admission on retry.
+    Prefers the coordinator's exact all-state ``/tasks/dedup-history`` endpoint,
+    falling back to ``lookup_dedup`` + terminal scan on older coordinators and
+    reporting ``truncated`` or ``error`` rather than treating incomplete reads as absence.
     """
-    live_rows = client.lookup_dedup(clean_key, repo=repo)
+    hist_fn = getattr(client, "lookup_dedup_history", None)
+    if callable(hist_fn):
+        try:
+            hist_rows = hist_fn(clean_key, repo=repo)
+        except Exception:
+            return "error", None
+        if isinstance(hist_rows, list):
+            if not hist_rows:
+                return "absent", None
+            first_h = hist_rows[0]
+            get_fn = getattr(client, "get", None)
+            if (
+                callable(get_fn)
+                and isinstance(first_h, Mapping)
+                and first_h.get("id")
+                and "prompt" not in first_h
+            ):
+                with contextlib.suppress(Exception):
+                    fetched = get_fn(str(first_h["id"]))
+                    if isinstance(fetched, dict):
+                        return "found", fetched
+            return ("found", dict(first_h)) if isinstance(first_h, Mapping) else ("error", None)
+
+    http = getattr(client, "_http", None)
+    unwrap = getattr(client, "_unwrap", None)
+    if http is not None and callable(unwrap):
+        try:
+            resp = http.get("/tasks/dedup-history", params={"repo": repo, "dedup_key": clean_key})
+            if getattr(resp, "status_code", 0) != 404:
+                rows_all = unwrap(resp)
+                if isinstance(rows_all, list):
+                    if not rows_all:
+                        return "absent", None
+                    first_all = rows_all[0]
+                    get_fn = getattr(client, "get", None)
+                    if (
+                        callable(get_fn)
+                        and isinstance(first_all, Mapping)
+                        and first_all.get("id")
+                        and "prompt" not in first_all
+                    ):
+                        with contextlib.suppress(Exception):
+                            fetched = get_fn(str(first_all["id"]))
+                            if isinstance(fetched, dict):
+                                return "found", fetched
+                    return (
+                        ("found", dict(first_all))
+                        if isinstance(first_all, Mapping)
+                        else ("error", None)
+                    )
+        except Exception:
+            return "error", None
+
+    try:
+        live_rows = client.lookup_dedup(clean_key, repo=repo)
+    except Exception:
+        return "error", None
     if live_rows:
         first = live_rows[0]
         get_fn = getattr(client, "get", None)
@@ -449,7 +506,12 @@ def lookup_historical_or_live_dedup(
             limit=_TERMINAL_SCAN_LIMIT,
         )
     except Exception:
-        terminal_rows = list_fn(repo=repo, status=_TERMINAL_STATUSES, limit=_TERMINAL_SCAN_LIMIT)
+        try:
+            terminal_rows = list_fn(
+                repo=repo, status=_TERMINAL_STATUSES, limit=_TERMINAL_SCAN_LIMIT
+            )
+        except Exception:
+            return "error", None
 
     if isinstance(terminal_rows, list):
         for row in terminal_rows:
@@ -466,41 +528,43 @@ def lookup_historical_or_live_dedup(
 
     find_fn = getattr(client, "find", None)
     if title_hint and callable(find_fn):
-        with contextlib.suppress(Exception):
+        try:
             matched = find_fn(title_hint, repo=repo, category="all", limit=_TERMINAL_SCAN_LIMIT)
-            if isinstance(matched, list):
-                for row in matched:
-                    if isinstance(row, Mapping) and row.get("dedup_key") == clean_key:
-                        return "found", dict(row)
+        except Exception:
+            return "error", None
+        if isinstance(matched, list):
+            for row in matched:
+                if isinstance(row, Mapping) and row.get("dedup_key") == clean_key:
+                    return "found", dict(row)
     return "truncated", None
 
 
-def matches_normalized_create_request(
+def compare_normalized_create_request(
     existing: Mapping[str, Any],
     req: Mapping[str, Any],
     *,
     client: Any = None,
-) -> bool:
-    """Verify an existing live or terminal task matches the normalized creation request."""
+) -> RequestMatchState:
+    """Compare an existing task against ``req``, returning ``unreadable`` if payload cannot be read."""
     if str(existing.get("title") or "") != str(req.get("title") or ""):
-        return False
+        return "mismatch"
     if str(existing.get("prompt") or "") != str(req.get("prompt") or ""):
-        return False
+        return "mismatch"
     if str(existing.get("category") or "work") != str(req.get("category") or "work"):
-        return False
+        return "mismatch"
     if str(existing.get("execution_mode") or "legacy") != str(
         req.get("execution_mode") or "legacy"
     ):
-        return False
+        return "mismatch"
     for list_field in ("requires", "excludes", "labels"):
         ex_list = list(existing.get(list_field) or [])
         req_list = list(req.get(list_field) or [])
         if ex_list != req_list:
-            return False
+            return "mismatch"
     ex_aff = dict(existing.get("affinity") or {})
     req_aff = dict(req.get("affinity") or {})
     if ex_aff != req_aff:
-        return False
+        return "mismatch"
     for opt_field in (
         "payload_ref",
         "target_machine",
@@ -515,31 +579,39 @@ def matches_normalized_create_request(
         "done_criteria",
     ):
         if (existing.get(opt_field) or None) != (req.get(opt_field) or None):
-            return False
+            return "mismatch"
     if bool(existing.get("require_verification", False)) != bool(
         req.get("require_verification", False)
     ):
-        return False
+        return "mismatch"
     ex_nb = float(existing.get("not_before") or 0.0)
     req_nb = float(req.get("not_before") or 0.0)
     if abs(ex_nb - req_nb) > 1e-6:
-        return False
+        return "mismatch"
     req_inline = req.get("payload_inline")
     has_payload = bool(existing.get("has_payload") or existing.get("payload_inline") is not None)
     if req_inline is None:
-        if has_payload:
-            return False
-    else:
-        if "payload_inline" in existing and existing.get("payload_inline") is not None:
-            if str(existing.get("payload_inline")) != str(req_inline):
-                return False
-        elif has_payload:
-            payload_fn = getattr(client, "payload", None)
-            if callable(payload_fn) and existing.get("id"):
-                with contextlib.suppress(Exception):
-                    fetched_payload = payload_fn(str(existing["id"]))
-                    if isinstance(fetched_payload, Mapping) and "payload" in fetched_payload:
-                        return str(fetched_payload.get("payload") or "") == str(req_inline)
-        else:
-            return False
-    return True
+        return "mismatch" if has_payload else "match"
+    if "payload_inline" in existing and existing.get("payload_inline") is not None:
+        return "match" if str(existing.get("payload_inline")) == str(req_inline) else "mismatch"
+    if not has_payload:
+        return "mismatch"
+    payload_fn = getattr(client, "payload", None)
+    if not callable(payload_fn) or not existing.get("id"):
+        return "unreadable"
+    try:
+        fetched_payload = payload_fn(str(existing["id"]))
+    except Exception:
+        return "unreadable"
+    if not isinstance(fetched_payload, Mapping) or "payload" not in fetched_payload:
+        return "unreadable"
+    return "match" if str(fetched_payload.get("payload") or "") == str(req_inline) else "mismatch"
+
+
+def matches_normalized_create_request(
+    existing: Mapping[str, Any],
+    req: Mapping[str, Any],
+    *,
+    client: Any = None,
+) -> bool:
+    return compare_normalized_create_request(existing, req, client=client) == "match"
