@@ -80,6 +80,12 @@ def _companion_seed_prompt(prompt: str | None) -> str | None:
 
 
 def _cmd_send(args: argparse.Namespace) -> None:
+    from .cli_convergence import run_converged_send
+
+    run_converged_send(args, _cmd_send_inner)
+
+
+def _cmd_send_inner(args: argparse.Namespace) -> None:
     from .send_outcome import run_send
     from .startup_observation import observing_send
 
@@ -812,6 +818,9 @@ def _cmd_create(args: argparse.Namespace) -> None:
                 pass
             print(f"[FAIL] Could not write --session-id-file {session_id_file!r}: {exc}", file=sys.stderr)
             sys.exit(1)
+    from .cli_convergence import record_created_session_artifact
+
+    record_created_session_artifact(session_id, target=str(target))
 
     prompt = _resolve_prompt(args, required=False)
     if not prompt:
@@ -931,7 +940,11 @@ def register_session_targeting_commands(sub: argparse._SubParsersAction[Any]) ->
     add_native_keyed_arguments(send_p)
     core._add_stream_args(send_p)
     from .bridge_send_cli import register as register_bridge_send
+    from .cli_convergence import add_dry_run_flag
+
     register_bridge_send(send_p)
+    send_p.add_argument("--key", dest="idem_key", default=None, help="[PROC] scoped idempotency key")
+    add_dry_run_flag(send_p)
     send_p.set_defaults(func=_cmd_send)
     from .live_delivery_client import command as delivery_receipt
 
@@ -960,4 +973,5 @@ def register_session_targeting_commands(sub: argparse._SubParsersAction[Any]) ->
     create_p.add_argument("--receiving-support", choices=["portable"], default=None,
                          help="With --cli --detach on a CodeSpace: select portable Bridge receiving support.")
     core._add_stream_args(create_p)
+    add_dry_run_flag(create_p)
     create_p.set_defaults(func=_cmd_create)

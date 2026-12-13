@@ -26,6 +26,14 @@ _REPO_UNRESOLVED = (
 
 
 def _cmd_create(args: argparse.Namespace) -> int:
+    if getattr(args, "idem_key", None) is not None:
+        from .cli_convergence import run_keyed_or_tracked_create
+
+        return run_keyed_or_tracked_create(args, _core(), _cmd_create_unkeyed)
+    return _cmd_create_unkeyed(args)
+
+
+def _cmd_create_unkeyed(args: argparse.Namespace) -> int:
     if (
         getattr(args, "execution_mode", "legacy") == "coordination"
         and getattr(args, "spawn", False)
@@ -176,9 +184,12 @@ def _cmd_create(args: argparse.Namespace) -> int:
             not_before=args.not_before,
             claim_as=claim_as,
         )
+    from .cli_convergence import record_created_task_artifact
     from .client_authority import qualify_task
 
     task = qualify_task(args, task)
+    if getattr(args, "idem_key", None) is None:
+        record_created_task_artifact(str(repo), task)
     if claim_as is not None:
         # Signal whether THIS call won the create-and-claim (mine now) or lost the
         # dedup race (the subject was already taken by someone else).
@@ -823,6 +834,15 @@ def _create_args_parent() -> argparse.ArgumentParser:
         action="store_true",
         help="with --spawn, don't wait for the worker (fire-and-forget)",
     )
+    from .cli_convergence import add_dry_run_flag
+
+    cp.add_argument(
+        "--key",
+        dest="idem_key",
+        default=None,
+        help="[PROC] scoped idempotency key (sets --dedup-key and validates parameter match)",
+    )
+    add_dry_run_flag(cp)
     return cp
 
 def register_create_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:

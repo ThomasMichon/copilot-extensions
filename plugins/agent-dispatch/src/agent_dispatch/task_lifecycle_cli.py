@@ -181,10 +181,15 @@ def _cmd_show(args: argparse.Namespace) -> int:
         if getattr(args, "history", False):
             task["attachments"] = c.attachments(args.task_id)
     from . import tracking
-
+    from .cli_convergence import emit_formatted
     from .client_authority import qualify_task
 
-    return _core()._emit(tracking.enrich_task(_core()._enrich(qualify_task(args, task))))
+    enriched = tracking.enrich_task(_core()._enrich(qualify_task(args, task)))
+    return emit_formatted(
+        enriched,
+        raw_fmt=getattr(args, "out_format", None),
+        default_emit=_core()._emit,
+    )
 
 def _cmd_claimant(args: argparse.Namespace) -> int:
     """task -> claiming worktree: resolve which worktree owns a task.

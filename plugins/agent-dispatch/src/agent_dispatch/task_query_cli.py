@@ -153,6 +153,48 @@ def register_list_command(
         help="read another machine's queue over the SSH mesh (peer browse); "
         "default: this machine's local coordinator",
     )
+    from .cli_convergence import add_format_flag
+
+    add_format_flag(p)
+    p.set_defaults(func=handler)
+
+
+def register_doctor_command(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser],
+    *,
+    handler: Callable[[argparse.Namespace], int],
+) -> None:
+    p = sub.add_parser(
+        "doctor",
+        help="diagnose held/suspended/queued-with-a-reservation tasks and "
+        "(with --repair) unbind + re-queue only confirmed-orphaned ones",
+    )
+    p.add_argument(
+        "--task",
+        help="diagnose exactly this one task id (any status), instead of "
+        "sweeping --repo/--label",
+    )
+    p.add_argument(
+        "--repo", help="lane to examine (local name or remote URL); default: calling repo"
+    )
+    p.add_argument("--label", help="only examine tasks carrying this label")
+    p.add_argument("--limit", type=int, default=200)
+    p.add_argument(
+        "--check-live-sessions",
+        action="store_true",
+        help="walk each task's full reservation history and probe embody-session liveness",
+    )
+    p.add_argument(
+        "--stale-lease-seconds",
+        type=float,
+        default=3600.0,
+        help="seconds a started task's lease may sit expired before flagging stale_lease",
+    )
+    p.add_argument(
+        "--repair",
+        action="store_true",
+        help="unbind + re-queue every task diagnosed orphaned_worktree_gone",
+    )
     p.set_defaults(func=handler)
 
 
@@ -180,8 +222,15 @@ def _cmd_list(args: argparse.Namespace) -> int:
             limit=args.limit,
         )
     from . import tracking
+    from .cli_convergence import emit_formatted
 
-    return _core()._emit(tracking.enrich_tasks(_core()._enrich(tasks)))
+    enriched = tracking.enrich_tasks(_core()._enrich(tasks))
+    return emit_formatted(
+        enriched,
+        raw_fmt=getattr(args, "out_format", None),
+        default_emit=_core()._emit,
+        columns=("id", "status", "owner", "title"),
+    )
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
     """Diagnose held/suspended tasks (Boundary I / #2577; #2884 session-
@@ -371,7 +420,14 @@ def _cmd_inbox(args: argparse.Namespace) -> int:
     inbox = [t for t in tasks if machine_matches(t.get("target_machine"), machine)]
     if steer_only:
         inbox = [t for t in inbox if t.get("status") == "proposed" or t.get("awaiting_steer")]
-    return _core()._emit(_core()._enrich(inbox))
+    from .cli_convergence import emit_formatted
+
+    return emit_formatted(
+        _core()._enrich(inbox),
+        raw_fmt=getattr(args, "out_format", None),
+        default_emit=_core()._emit,
+        columns=("id", "status", "target_machine", "title"),
+    )
 
 def _cmd_lookup(args: argparse.Namespace) -> int:
     repo = _core()._scope_repo(args)
@@ -386,18 +442,36 @@ def _cmd_find(args: argparse.Namespace) -> int:
     if not repo:
         print(_core()._REPO_UNRESOLVED, file=sys.stderr)
         return 2
+    from .cli_convergence import emit_formatted
+
     with _core()._client(args) as c:
-        return _core()._emit(_core()._enrich(c.find(
-            args.query, repo=repo, limit=args.limit, category=getattr(args, "category", None))))
+        rows = _core()._enrich(
+            c.find(args.query, repo=repo, limit=args.limit, category=getattr(args, "category", None))
+        )
+    return emit_formatted(
+        rows,
+        raw_fmt=getattr(args, "out_format", None),
+        default_emit=_core()._emit,
+        columns=("id", "status", "owner", "title"),
+    )
 
 def _cmd_sweep(args: argparse.Namespace) -> int:
     repo = _core()._scope_repo(args)
     if not repo:
         print(_core()._REPO_UNRESOLVED, file=sys.stderr)
         return 2
+    from .cli_convergence import emit_formatted
+
     with _core()._client(args) as c:
-        return _core()._emit(_core()._enrich(c.sweep(
-            repo=repo, limit=args.limit, category=getattr(args, "category", None))))
+        rows = _core()._enrich(
+            c.sweep(repo=repo, limit=args.limit, category=getattr(args, "category", None))
+        )
+    return emit_formatted(
+        rows,
+        raw_fmt=getattr(args, "out_format", None),
+        default_emit=_core()._emit,
+        columns=("id", "status", "owner", "title"),
+    )
 
 def _cmd_watch(args: argparse.Namespace) -> int:
     with _core()._client(args) as c:

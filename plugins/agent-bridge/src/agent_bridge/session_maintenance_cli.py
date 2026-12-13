@@ -41,6 +41,13 @@ def _cmd_gc(args: argparse.Namespace) -> None:
 
 
 def _cmd_sessions(args: argparse.Namespace) -> None:
+    raw_fmt = getattr(args, "out_format", None)
+    if raw_fmt is not None:
+        from .cli_convergence import emit_sessions_formatted
+
+        sessions = _core()._get_client().list_sessions(status=args.status)
+        emit_sessions_formatted(sessions, raw_fmt)
+        return
     if not getattr(args, "owned_only", False) and (
         not args.json or getattr(args, "all_sources", False)
     ):
@@ -362,6 +369,9 @@ def register_session_maintenance_commands(sub: argparse._SubParsersAction[Any]) 
         "--all-sources", action="store_true",
         help="Include every source in JSON output using the typed catalog envelope",
     )
+    from .cli_convergence import add_format_flag
+
+    add_format_flag(sessions_p)
     sessions_p.set_defaults(func=_cmd_sessions)
 
     peek_p = sub.add_parser(
