@@ -118,13 +118,24 @@ def format_relearn_card(
     json_mode: bool = False,
 ) -> tuple[str, int]:
     """Render a compact ``[CLI-RELEARN]`` hint card (or JSON error envelope)."""
-    mig_keys = tuple(migration_map.keys()) if migration_map else ()
-    candidates = sorted(
-        {v for v in (*known_verbs, *mig_keys) if re.match(r"^[a-z0-9][a-z0-9-]*$", v)}
+    norm_mig = (
+        {k.lower(): " ".join(v) for k, v in migration_map.items() if v} if migration_map else {}
     )
-    suggestions = difflib.get_close_matches(unknown.lower(), candidates, n=4, cutoff=0.5)
+    direct_replacement = norm_mig.get(unknown.lower())
+    candidates = sorted(
+        {v for v in (*known_verbs, *norm_mig.keys()) if re.match(r"^[a-z0-9][a-z0-9-]*$", v)}
+    )
+    raw_matches = difflib.get_close_matches(unknown.lower(), candidates, n=4, cutoff=0.5)
+    suggestions: list[str] = []
+    if direct_replacement:
+        suggestions.append(direct_replacement)
+    for match in raw_matches:
+        mapped = norm_mig.get(match, match)
+        if mapped not in suggestions:
+            suggestions.append(mapped)
+
     if json_mode:
-        payload = {
+        payload: dict[str, object] = {
             "ok": False,
             "error": "unknown-subcommand",
             "prog": prog,
@@ -132,10 +143,17 @@ def format_relearn_card(
             "suggestions": suggestions,
             "palette": {"DATA": list(data_examples), "PROC": list(proc_examples)},
         }
+        if direct_replacement:
+            payload["replacement"] = direct_replacement
         return json.dumps(payload, ensure_ascii=False), 2
 
-    did_you_mean = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
-    lines = [f"[CLI-RELEARN] Unknown subcommand '{unknown}' for '{prog}'.{did_you_mean}"]
+    if direct_replacement:
+        hint = f" Moved to '{prog} {direct_replacement}'."
+    elif suggestions:
+        hint = f" Did you mean: {', '.join(suggestions)}?"
+    else:
+        hint = ""
+    lines = [f"[CLI-RELEARN] Unknown subcommand '{unknown}' for '{prog}'.{hint}"]
     if data_examples:
         lines.append(f"  [DATA] {', '.join(data_examples)}")
     if proc_examples:

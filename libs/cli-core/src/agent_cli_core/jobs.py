@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import json
 import os
 import secrets
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -22,6 +24,118 @@ CE_PARENT_CLAIM_REF = "CE_PARENT_CLAIM_REF"
 CE_JOB_ID = "CE_JOB_ID"
 
 _CREATE_NO_WINDOW = 0x08000000
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_ulonglong),
+        ("WriteOperationCount", ctypes.c_ulonglong),
+        ("OtherOperationCount", ctypes.c_ulonglong),
+        ("ReadTransferCount", ctypes.c_ulonglong),
+        ("WriteTransferCount", ctypes.c_ulonglong),
+        ("OtherTransferCount", ctypes.c_ulonglong),
+    ]
+
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_longlong),
+        ("PerJobUserTimeLimit", ctypes.c_longlong),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    ]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class _WindowsJobScope:
+    """Contain a spawned Windows process and its descendants in a kill-on-close Job."""
+
+    def __init__(self) -> None:
+        self._handle: int = 0
+        windll = getattr(ctypes, "windll", None)
+        if sys.platform != "win32" or windll is None:
+            return
+        k32 = windll.kernel32
+        k32.CreateJobObjectW.restype = ctypes.c_void_p
+        raw_h = k32.CreateJobObjectW(None, None)
+        if not raw_h:
+            return
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(
+            ctypes.c_void_p(raw_h),
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        ):
+            k32.CloseHandle(ctypes.c_void_p(raw_h))
+            return
+        self._handle = int(raw_h)
+
+    def assign(self, proc: subprocess.Popen[bytes]) -> None:
+        windll = getattr(ctypes, "windll", None)
+        if not self._handle or sys.platform != "win32" or windll is None:
+            return
+        proc_h = int(getattr(proc, "_handle", 0) or 0)
+        if proc_h:
+            windll.kernel32.AssignProcessToJobObject(
+                ctypes.c_void_p(self._handle), ctypes.c_void_p(proc_h)
+            )
+
+    def terminate_and_close(self) -> None:
+        windll = getattr(ctypes, "windll", None)
+        if not self._handle or sys.platform != "win32" or windll is None:
+            return
+        h = ctypes.c_void_p(self._handle)
+        self._handle = 0
+        windll.kernel32.TerminateJobObject(h, 1)
+        windll.kernel32.CloseHandle(h)
+
+    def close(self) -> None:
+        windll = getattr(ctypes, "windll", None)
+        if not self._handle or sys.platform != "win32" or windll is None:
+            return
+        h = ctypes.c_void_p(self._handle)
+        self._handle = 0
+        windll.kernel32.CloseHandle(h)
+
+
+def _terminate_process_scope(
+    proc: subprocess.Popen[bytes] | None, win_job: _WindowsJobScope
+) -> None:
+    if sys.platform == "win32":
+        win_job.terminate_and_close()
+        if proc is not None:
+            with contextlib.suppress(OSError):
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=5)
+        return
+    if proc is not None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            with contextlib.suppress(OSError):
+                proc.kill()
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            proc.wait(timeout=5)
 
 
 def _utc_now_iso() -> str:
@@ -272,6 +386,10 @@ class JobLedger:
             ended_at=(str(row["ended_at"]) if row["ended_at"] is not None else None),
         )
 
+    def _update_pid(self, job_id: str, pid: int) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE jobs SET pid = ? WHERE job_id = ?", (pid, job_id))
+
     def run_command(
         self,
         command: Sequence[str],
@@ -284,6 +402,8 @@ class JobLedger:
     ) -> tuple[JobRecord, list[JobArtifact]]:
         if not command:
             raise ValueError("job run requires a non-empty command")
+        base_env = os.environ if environ is None else environ
+        eff_parent_ref = (parent_claim_ref or base_env.get(CE_PARENT_CLAIM_REF, "")).strip()
         ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         job_id = f"job-{ts}-{secrets.token_hex(4)}"
         job_name = (name or Path(command[0]).stem or "job").strip()
@@ -306,56 +426,71 @@ class JobLedger:
                     job_name,
                     json.dumps(list(command), ensure_ascii=False),
                     work_dir,
-                    parent_claim_ref,
+                    eff_parent_ref,
                     str(stdout_file),
                     str(stderr_file),
                     started,
                 ),
             )
 
-        child_env = dict(os.environ if environ is None else environ)
+        child_env = dict(base_env)
         child_env[CE_JOB_ID] = job_id
         child_env["CE_JOBS_DB_FILE"] = str(self.db_path)
-        if parent_claim_ref:
-            child_env[CE_PARENT_CLAIM_REF] = parent_claim_ref
+        if eff_parent_ref:
+            child_env[CE_PARENT_CLAIM_REF] = eff_parent_ref
+        else:
+            child_env.pop(CE_PARENT_CLAIM_REF, None)
 
         status = "failed"
         rc: int | None = None
-        pid: int | None = None
-        with (
-            open(stdout_file, "wb") as out_fh,
-            open(stderr_file, "wb") as err_fh,
-        ):
-            if sys.platform == "win32":
-                proc = subprocess.Popen(
-                    list(command),
-                    cwd=work_dir,
-                    env=child_env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=out_fh,
-                    stderr=err_fh,
-                    creationflags=_CREATE_NO_WINDOW,
-                )
-            else:
-                proc = subprocess.Popen(
-                    list(command),
-                    cwd=work_dir,
-                    env=child_env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=out_fh,
-                    stderr=err_fh,
-                )
-            pid = proc.pid
-            with self._connect() as conn:
-                conn.execute("UPDATE jobs SET pid = ? WHERE job_id = ?", (pid, job_id))
-            try:
-                rc = proc.wait(timeout=timeout)
-                status = "succeeded" if rc == 0 else "failed"
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-                rc = 124
-                status = "timed_out"
+        proc: subprocess.Popen[bytes] | None = None
+        win_job = _WindowsJobScope()
+        try:
+            with (
+                open(stdout_file, "wb") as out_fh,
+                open(stderr_file, "wb") as err_fh,
+            ):
+                if sys.platform == "win32":
+                    proc = subprocess.Popen(
+                        list(command),
+                        cwd=work_dir,
+                        env=child_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=out_fh,
+                        stderr=err_fh,
+                        creationflags=_CREATE_NO_WINDOW,
+                    )
+                    win_job.assign(proc)
+                else:
+                    proc = subprocess.Popen(
+                        list(command),
+                        cwd=work_dir,
+                        env=child_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=out_fh,
+                        stderr=err_fh,
+                        start_new_session=True,
+                    )
+                self._update_pid(job_id, proc.pid)
+                try:
+                    rc = proc.wait(timeout=timeout)
+                    status = "succeeded" if rc == 0 else "failed"
+                except subprocess.TimeoutExpired:
+                    _terminate_process_scope(proc, win_job)
+                    rc = 124
+                    status = "timed_out"
+        except BaseException:
+            _terminate_process_scope(proc, win_job)
+            with contextlib.suppress(Exception):
+                with self._connect() as conn:
+                    conn.execute(
+                        "UPDATE jobs SET status = 'failed', returncode = ?, ended_at = ? "
+                        "WHERE job_id = ?",
+                        (rc, _utc_now_iso(), job_id),
+                    )
+            raise
+        finally:
+            win_job.close()
 
         ended = _utc_now_iso()
         with self._connect() as conn:
@@ -373,12 +508,16 @@ class JobLedger:
             raise KeyError(f"Unknown job_id: {job_id}")
 
         def _tail_text(path_str: str) -> str:
+            if max_bytes <= 0:
+                return ""
             p = Path(path_str)
             if not p.is_file():
                 return ""
-            raw = p.read_bytes()
-            if len(raw) > max_bytes:
-                raw = raw[-max_bytes:]
+            with open(p, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - max_bytes), os.SEEK_SET)
+                raw = fh.read(max_bytes)
             return raw.decode("utf-8", errors="replace")
 
         return {
@@ -441,7 +580,9 @@ def run_job_cli(
     parser = argparse.ArgumentParser(prog=prog, allow_abbrev=False)
     sub = parser.add_subparsers(dest="verb", required=True)
 
-    p_run = sub.add_parser("run", help="Run a script/command and capture emergent artifacts")
+    p_run = sub.add_parser(
+        "run", allow_abbrev=False, help="Run a script/command and capture emergent artifacts"
+    )
     p_run.add_argument("--name", help="Logical job name")
     p_run.add_argument("--claim-ref", default="", help="Override CE_PARENT_CLAIM_REF")
     p_run.add_argument("--timeout", type=float, help="Wall-clock timeout in seconds")
@@ -449,24 +590,34 @@ def run_job_cli(
     p_run.add_argument("--json", action="store_true")
     p_run.add_argument("command", nargs=argparse.REMAINDER, help="-- <command...>")
 
-    p_status = sub.add_parser("status", help="Inspect one job or list recent jobs")
+    p_status = sub.add_parser(
+        "status", allow_abbrev=False, help="Inspect one job or list recent jobs"
+    )
     p_status.add_argument("job_id", nargs="?")
     p_status.add_argument("--limit", type=int, default=20)
     p_status.add_argument("--format", choices=("json", "jsonl", "table"))
     p_status.add_argument("--json", action="store_true")
 
-    p_art = sub.add_parser("artifacts", help="List emergent artifacts captured by jobs")
+    p_art = sub.add_parser(
+        "artifacts", allow_abbrev=False, help="List emergent artifacts captured by jobs"
+    )
     p_art.add_argument("job_id", nargs="?")
     p_art.add_argument("--kind", help="Filter by artifact kind (worktree, pr, task, session)")
     p_art.add_argument("--format", choices=("json", "jsonl", "table"))
     p_art.add_argument("--json", action="store_true")
 
-    p_col = sub.add_parser("collect", help="Collect job status, bounded logs, and artifacts")
+    p_col = sub.add_parser(
+        "collect", allow_abbrev=False, help="Collect job status, bounded logs, and artifacts"
+    )
     p_col.add_argument("job_id", help="Target job_id")
     p_col.add_argument("--max-bytes", type=int, default=32768)
     p_col.add_argument("--json", action="store_true")
 
-    p_rec = sub.add_parser("record-artifact", help="Register an emergent artifact into $CE_JOB_ID")
+    p_rec = sub.add_parser(
+        "record-artifact",
+        allow_abbrev=False,
+        help="Register an emergent artifact into $CE_JOB_ID",
+    )
     p_rec.add_argument("--job-id", default="", help="Explicit job_id (defaults to $CE_JOB_ID)")
     p_rec.add_argument("--kind", required=True)
     p_rec.add_argument("--ref", required=True)
@@ -474,14 +625,19 @@ def run_job_cli(
     p_rec.add_argument("--json", action="store_true")
 
     args = parser.parse_args(list(argv))
-    ledger = JobLedger(db_path=db_path)
+    preview_db = (db_path or default_jobs_db_path()).resolve()
 
     if args.verb == "run":
         cmd = list(args.command)
         if cmd[:1] == ["--"]:
             cmd = cmd[1:]
         if not cmd:
-            print(f"{prog} run: missing command after '--'", file=sys.stderr)
+            if args.json:
+                print(
+                    json.dumps({"ok": False, "error": f"{prog} run: missing command after '--'"})
+                )
+            else:
+                print(f"{prog} run: missing command after '--'", file=sys.stderr)
             return 2
         claim_ref = (
             args.claim_ref or os.environ.get(CE_PARENT_CLAIM_REF, "") or default_claim_ref
@@ -492,7 +648,7 @@ def run_job_cli(
                 tier=Tier.SAFE,
                 target=" ".join(cmd),
                 steps=(
-                    {"step": "insert-job-row", "db": str(ledger.db_path)},
+                    {"step": "insert-job-row", "db": str(preview_db)},
                     {
                         "step": "spawn-command",
                         "command": cmd,
@@ -502,9 +658,17 @@ def run_job_cli(
             )
             print(json.dumps(plan.to_dict(), indent=2 if not args.json else None))
             return 0
-        job_rec, artifacts = ledger.run_command(
-            cmd, name=args.name, parent_claim_ref=claim_ref, timeout=args.timeout
-        )
+        ledger = JobLedger(db_path=db_path)
+        try:
+            job_rec, artifacts = ledger.run_command(
+                cmd, name=args.name, parent_claim_ref=claim_ref, timeout=args.timeout
+            )
+        except (OSError, ValueError) as exc:
+            if args.json:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            else:
+                print(f"{prog} run failed: {exc}", file=sys.stderr)
+            return 1
         payload = {
             "ok": job_rec.status == "succeeded",
             "job": job_rec.to_dict(),
@@ -518,6 +682,8 @@ def run_job_cli(
                 f"artifacts={len(artifacts)})"
             )
         return 0 if job_rec.status == "succeeded" else (job_rec.returncode or 1)
+
+    ledger = JobLedger(db_path=db_path)
 
     if args.verb == "status":
         fmt = _parse_fmt(args.format, bool(args.json))

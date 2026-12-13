@@ -117,26 +117,49 @@ def test_ndjson_streaming_stdin_batching_and_relearn_cards() -> None:
     assert rc == 2
     assert "finalize" in json.loads(card)["suggestions"]
 
+    # Legacy alias in migration_map resolves to replacement command, never self!
+    mig_card, mig_rc = format_relearn_card(
+        "agent-worktrees",
+        "rm",
+        known_verbs=("list", "finalize"),
+        migration_map={"rm": ("finalize",)},
+        json_mode=True,
+    )
+    assert mig_rc == 2
+    mig_json = json.loads(mig_card)
+    assert mig_json["replacement"] == "finalize"
+    assert mig_json["suggestions"][0] == "finalize"
+    assert "rm" not in mig_json["suggestions"]
+
 
 def test_sqlite_wal_job_ledger_captures_emergent_artifacts_end_to_end(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    db = tmp_path / "state" / "jobs.sqlite3"
-    ledger = JobLedger(db_path=db)
-
-    # Dry-run emits preview without creating child processes.
+    # 1. `--dry-run` on a nonexistent DB path creates neither directory nor database file.
+    untouched_db = tmp_path / "never-created" / "jobs.sqlite3"
     assert (
         run_job_cli(
             ["run", "--dry-run", "--json", "--", sys.executable, "-c", "print('hi')"],
-            db_path=db,
+            db_path=untouched_db,
         )
         == 0
     )
     dry_out = json.loads(capsys.readouterr().out)
     assert dry_out["dry_run"] is True
+    assert not untouched_db.exists()
+    assert not untouched_db.parent.exists()
 
-    # Real `job run` propagates $CE_JOB_ID and $CE_PARENT_CLAIM_REF to child script,
-    # which records two emergent artifacts (a worktree and a task) into SQLite WAL!
+    # 2. Subparsers reject abbreviated flags (`--time` != `--timeout`).
+    with pytest.raises(SystemExit):
+        run_job_cli(
+            ["run", "--time", "1", "--", sys.executable, "-c", "pass"], db_path=untouched_db
+        )
+    capsys.readouterr()
+
+    db = tmp_path / "state" / "jobs.sqlite3"
+    ledger = JobLedger(db_path=db)
+
+    # 3. `run_command` inherits `CE_PARENT_CLAIM_REF` from `environ` consistently on job & child!
     child_code = (
         "import os; "
         "from agent_cli_core import record_emergent_artifact; "
@@ -145,11 +168,14 @@ def test_sqlite_wal_job_ledger_captures_emergent_artifacts_end_to_end(
         "assert record_emergent_artifact('task', 'task-9001', metadata={'lane': 'triage'})"
     )
     src_dir = str(Path(__file__).resolve().parents[1] / "src")
-    child_env = {**dict(__import__("os").environ), "PYTHONPATH": src_dir}
+    child_env = {
+        **dict(__import__("os").environ),
+        "PYTHONPATH": src_dir,
+        "CE_PARENT_CLAIM_REF": "host/control/agent-root-1",
+    }
     job, artifacts = ledger.run_command(
         [sys.executable, "-c", child_code],
         name="drill-triage",
-        parent_claim_ref="host/control/agent-root-1",
         environ=child_env,
     )
     assert job.status == "succeeded"
@@ -161,7 +187,13 @@ def test_sqlite_wal_job_ledger_captures_emergent_artifacts_end_to_end(
     ]
     assert artifacts[0].parent_claim_ref == "host/control/agent-root-1"
 
-    # CLI `artifacts --format jsonl` and `collect --json` return exact structured records.
+    # 4. `collect(max_bytes=0)` returns empty string and bounded seek returns exact tail.
+    zero_col = ledger.collect(job.job_id, max_bytes=0)
+    assert zero_col["stdout"] == ""
+    tail_col = ledger.collect(job.job_id, max_bytes=12)
+    assert len(str(tail_col["stdout"]).encode("utf-8")) <= 12
+
+    # 5. CLI `artifacts --format jsonl` and `collect --json` return structured records.
     assert run_job_cli(["artifacts", job.job_id, "--format", "jsonl"], db_path=db) == 0
     art_lines = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines()]
     assert len(art_lines) == 2
@@ -170,9 +202,105 @@ def test_sqlite_wal_job_ledger_captures_emergent_artifacts_end_to_end(
     assert run_job_cli(["collect", job.job_id, "--json"], db_path=db) == 0
     collected = json.loads(capsys.readouterr().out)
     assert collected["ok"] is True
-    assert "parent=host/control/agent-root-1" in collected["stdout"]
+    assert "parent=host/control/agent-root-1" in str(collected["stdout"])
+    assert isinstance(collected["artifacts"], list)
     assert len(collected["artifacts"]) == 2
     assert CE_JOB_ID == "CE_JOB_ID" and CE_PARENT_CLAIM_REF == "CE_PARENT_CLAIM_REF"
+
+
+def test_job_launch_failures_bookkeeping_and_descendant_timeout_containment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import os
+    import time
+
+    # 1. Standalone `killswitches.yaml` disables TTY refusal without `agent_killswitch`.
+    guid = "fd8e4b10-5c2a-4e91-8b3d-1a7c9e20f411"
+    monkeypatch.setitem(sys.modules, "agent_killswitch", None)
+    yaml_file = tmp_path / "durable" / "killswitches.yaml"
+    yaml_file.parent.mkdir(parents=True)
+    yaml_file.write_text(f"version: 1\ntripped_guids:\n  - {guid}\n", encoding="utf-8")
+    assert (
+        check_tty_plane(
+            "agent-worktrees",
+            environ={
+                "COPILOT_AGENT_SESSION_ID": "sess-1",
+                "COPILOT_EXTENSIONS_DURABLE_HOME": str(yaml_file.parent),
+            },
+            killswitch_guid=guid,
+        )
+        is None
+    )
+
+    # 2. Missing executable finalizes job as `failed` and returns structured JSON via CLI.
+    db = tmp_path / "state" / "jobs.sqlite3"
+    rc_missing = run_job_cli(
+        ["run", "--json", "--", str(tmp_path / "nonexistent-binary-xyz")], db_path=db
+    )
+    assert rc_missing == 1
+    err_json = json.loads(capsys.readouterr().out)
+    assert err_json["ok"] is False
+    ledger = JobLedger(db_path=db)
+    jobs = ledger.list_jobs()
+    assert len(jobs) == 1 and jobs[0].status == "failed" and jobs[0].ended_at is not None
+
+    # 3. Failed PID bookkeeping terminates spawned child AND marks job `failed`.
+    pid_marker = tmp_path / "bookkeeping-child.pid"
+    orig_update = ledger._update_pid
+
+    def boom_update(jid: str, pid: int) -> None:
+        raise RuntimeError("simulated DB lock error")
+
+    monkeypatch.setattr(ledger, "_update_pid", boom_update)
+    sleep_code = (
+        "import os, pathlib, time; "
+        f"pathlib.Path({str(pid_marker)!r}).write_text(str(os.getpid())); "
+        "time.sleep(30)"
+    )
+    with pytest.raises(RuntimeError, match="simulated DB lock"):
+        ledger.run_command([sys.executable, "-c", sleep_code])
+    monkeypatch.setattr(ledger, "_update_pid", orig_update)
+    latest = ledger.list_jobs()[0]
+    assert latest.status == "failed" and latest.ended_at is not None
+
+    # 4. Timeout terminates spawned descendant processes!
+    grandchild_pid_file = tmp_path / "grandchild.pid"
+    spawner_code = (
+        "import subprocess, sys, time, pathlib; "
+        f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(p.pid)); "
+        "time.sleep(60)"
+    )
+    timed_job, _ = ledger.run_command([sys.executable, "-c", spawner_code], timeout=0.8)
+    assert timed_job.status == "timed_out" and timed_job.returncode == 124
+    if grandchild_pid_file.is_file():
+        gc_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+        # Poll briefly for OS process-table reap after Job/PGID kill.
+        alive = True
+        for _ in range(20):
+            try:
+                if sys.platform == "win32":
+                    import ctypes
+
+                    windll = getattr(ctypes, "windll", None)
+                    assert windll is not None
+                    h = windll.kernel32.OpenProcess(0x1000, False, gc_pid)
+                    if not h:
+                        alive = False
+                        break
+                    code = ctypes.c_ulong()
+                    windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+                    windll.kernel32.CloseHandle(h)
+                    if code.value != 259:  # STILL_ACTIVE
+                        alive = False
+                        break
+                else:
+                    os.kill(gc_pid, 0)
+            except OSError:
+                alive = False
+                break
+            time.sleep(0.05)
+        assert alive is False, f"Grandchild PID {gc_pid} survived timeout containment!"
 
 
 def test_wheel_payload_passes_promotion_artifact_bundle_validation(tmp_path: Path) -> None:
