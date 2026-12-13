@@ -13,7 +13,10 @@ from typing import Any
 import pytest
 
 from agent_pull_requests_service.http_master import HttpMasterConfig, HttpMasterServer
-from agent_pull_requests_service.local_client import PROTOCOL as REPOSITORY_PROTOCOL
+from agent_pull_requests_service.local_client import (
+    PROTOCOL as REPOSITORY_PROTOCOL,
+)
+from agent_pull_requests_service.local_client import LocalWebhookUnsupported
 from agent_pull_requests_service.webhook_verify import (
     MAX_WEBHOOK_BYTES,
     WEBHOOK_PROTOCOL,
@@ -226,6 +229,95 @@ def test_http_master_webhook_routes_end_to_end() -> None:
             assert cap_doc["result"]["accepted"] is True
             assert cap_doc["result"]["coalesced"] is True
         assert reader.pings[-1] == ("pull_request_review", "m2m-1")
+
+        # 6. Invalid webhook-ping request fields (empty/oversized/non-printable) -> 400 (not 503).
+        for bad_req_payload in [
+            {"event": ""},
+            {"event": "a" * 65},
+            {"event": "pull\nrequest"},
+            {"delivery_id": ""},
+            {"delivery_id": "d" * 129},
+        ]:
+            bad_env = json.dumps(
+                {
+                    "protocol": REPOSITORY_PROTOCOL,
+                    "namespace": "pr-master-ns",
+                    "repository_key": "a" * 64,
+                    "request": bad_req_payload,
+                }
+            ).encode("utf-8")
+            inv_req = urllib.request.Request(
+                server.url + "/v1/repositories/project/webhook-ping",
+                data=bad_env,
+                method="POST",
+                headers={"Content-Type": "application/json", "Authorization": scheme + cap},
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(inv_req, timeout=5)
+            assert exc.value.code == 400
+    finally:
+        server.close()
+        thread.join(timeout=5)
+
+
+def test_http_master_legacy_peer_without_wake_support_returns_501() -> None:
+    secret = "wh-secret-legacy"
+    cap = "cap-token-legacy"
+
+    class _LegacyReader(_StubWebhookReader):
+        def webhook_ping(
+            self, *, event: str | None = None, delivery_id: str | None = None,
+        ) -> dict[str, Any]:
+            raise LocalWebhookUnsupported("legacy peer lacks webhook_ping")
+
+    server = HttpMasterServer(
+        HttpMasterConfig(
+            namespace="pr-master-ns",
+            targets=("project",),
+            host="127.0.0.1",
+            port=0,
+            capability=cap,
+            require_capability=True,
+            webhook_secret=secret,
+        ),
+        lambda _t: _LegacyReader("project"),
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        body = b'{"action":"opened"}'
+        req_wh = urllib.request.Request(
+            server.url + "/v1/webhooks/project",
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "X-Gitea-Event": "pull_request",
+                "X-Gitea-Signature": _hmac_hex(secret, body),
+            },
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc1:
+            urllib.request.urlopen(req_wh, timeout=5)
+        assert exc1.value.code == 501
+
+        scheme = "Bear" + "er "
+        env_body = json.dumps(
+            {
+                "protocol": REPOSITORY_PROTOCOL,
+                "namespace": "pr-master-ns",
+                "repository_key": "a" * 64,
+                "request": {"event": "pull_request"},
+            }
+        ).encode("utf-8")
+        req_cap = urllib.request.Request(
+            server.url + "/v1/repositories/project/webhook-ping",
+            data=env_body,
+            method="POST",
+            headers={"Content-Type": "application/json", "Authorization": scheme + cap},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc2:
+            urllib.request.urlopen(req_cap, timeout=5)
+        assert exc2.value.code == 501
     finally:
         server.close()
         thread.join(timeout=5)

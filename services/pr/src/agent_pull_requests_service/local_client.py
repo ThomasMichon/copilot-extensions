@@ -41,6 +41,10 @@ class LocalDeadlineExpired(LocalClientError):
     """The original finite polling window ended without advancing delivery."""
 
 
+class LocalWebhookUnsupported(LocalClientError):
+    """The selected local service does not advertise webhook-ping wake support."""
+
+
 class _DeadlineSocket(socket.socket):
     deadline: float
 
@@ -102,6 +106,7 @@ class LocalClient:
         self.audit = False
         self.worklists = False
         self.streaming = False
+        self.webhook_ping_supported = False
 
     def _http(self, method: str, operation: str, value: dict[str, Any] | None = None) -> dict[str, Any]:
         if self.deadline is not None and time.monotonic() >= self.deadline:
@@ -152,6 +157,10 @@ class LocalClient:
     ) -> dict[str, Any]:
         """Send an authenticated refresh ping for this target over the local Unix socket."""
         self._select()
+        if not self.webhook_ping_supported:
+            raise LocalWebhookUnsupported(
+                "selected local service does not advertise webhook-ping support"
+            )
         assert self.binding is not None
         req: dict[str, Any] = {}
         if event is not None:
@@ -171,6 +180,12 @@ class LocalClient:
         self.binding = {
             name: selected[name] for name in ("protocol", "namespace", "repository_key")
         }
+        wh = selected.get("webhook_ping")
+        self.webhook_ping_supported = (
+            isinstance(wh, dict)
+            and wh.get("protocol") == "agent-pull-requests.webhook-ping/v1"
+            and wh.get("supported") is True
+        )
         feature = selected.get("reviewer_actions")
         self.reviewer_actions = isinstance(feature, dict) and (
             feature.get("protocol") == "agent-pull-requests.reviewer-actions/v1"

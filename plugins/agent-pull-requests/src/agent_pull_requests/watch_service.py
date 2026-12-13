@@ -220,6 +220,7 @@ class WatchService:
                 raise
             if self._last_cycle is not None and self._last_cycle["status"] != "observed":
                 raise RuntimeError("watch observation outcome uncertain")
+            poll_deadline = time.monotonic() + self.interval
             stop_task = asyncio.create_task(self._stop.wait())
             wake_task = asyncio.create_task(self._wake.wait())
             try:
@@ -238,7 +239,11 @@ class WatchService:
                 if not wake_task.done():
                     wake_task.cancel()
             if not self._stop.is_set() and wake_task in done:
-                cooldown = self._min_wake_interval - (time.monotonic() - cycle_started)
+                now_mono = time.monotonic()
+                cooldown = min(
+                    self._min_wake_interval - (now_mono - cycle_started),
+                    poll_deadline - now_mono,
+                )
                 if cooldown > 0:
                     try:
                         await asyncio.wait_for(self._stop.wait(), cooldown)

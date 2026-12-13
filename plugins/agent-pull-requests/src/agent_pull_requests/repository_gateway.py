@@ -121,6 +121,10 @@ async def handle(owner: RepositoryGatewayOwner, request: LocalServiceRequest) ->
             extra["consumer_binding"] = {
                 "protocol": CONSUMER_BINDING_PROTOCOL, "consumer": scope.consumer,
             }
+            if callable(getattr(owner, "on_wake", None)):
+                extra["webhook_ping"] = {
+                    "protocol": "agent-pull-requests.webhook-ping/v1", "supported": True,
+                }
         return response(200, {**binding, **declaration(), "identity": identity.document(), **extra})
     streaming = operation == "stream" and owner.store.repository_activity and not owner.store.repository_filtered
     webhook_ping = operation == "webhook-ping" and route == "repositories"

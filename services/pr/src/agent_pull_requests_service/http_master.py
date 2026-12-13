@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 from agent_procutil.daemon_instances import daemon_entrypoint
 
 from .local_client import PROTOCOL as REPOSITORY_PROTOCOL
-from .local_client import LocalClient
+from .local_client import LocalClient, LocalWebhookUnsupported
 from .webhook_verify import (
     MAX_WEBHOOK_BYTES,
     WEBHOOK_PROTOCOL,
@@ -548,6 +548,8 @@ class HttpMasterServer:
                             "result": result,
                         },
                     )
+                except LocalWebhookUnsupported:
+                    self._send_json(501, {"error": "webhook_ping_unsupported"})
                 except (OSError, ValueError, TypeError, KeyError, AttributeError):
                     self._send_json(503, {"error": "pr_master_read_unavailable"})
 
@@ -632,19 +634,29 @@ class HttpMasterServer:
                     if operation == "webhook-ping":
                         ping_fn = getattr(reader, "webhook_ping", None)
                         if not callable(ping_fn):
-                            self._send_json(503, {"error": "webhook_ping_unavailable"})
+                            self._send_json(501, {"error": "webhook_ping_unsupported"})
                             return
                         req_doc = body["request"]
-                        event_arg = req_doc.get("event")
-                        delivery_arg = req_doc.get("delivery_id")
-                        if (
-                            req_doc.keys() - {"event", "delivery_id"}
-                            or (event_arg is not None and not isinstance(event_arg, str))
-                            or (delivery_arg is not None and not isinstance(delivery_arg, str))
-                        ):
+                        if req_doc.keys() - {"event", "delivery_id"}:
                             self._send_json(400, {"error": "invalid_repository_request"})
                             return
-                        result = ping_fn(event=event_arg, delivery_id=delivery_arg)
+                        for field, limit in (("event", 64), ("delivery_id", 128)):
+                            if field in req_doc:
+                                raw_field = req_doc[field]
+                                if (
+                                    not isinstance(raw_field, str)
+                                    or not 1 <= len(raw_field) <= limit
+                                    or not raw_field.isprintable()
+                                ):
+                                    self._send_json(400, {"error": "invalid_repository_request"})
+                                    return
+                        event_arg = req_doc.get("event")
+                        delivery_arg = req_doc.get("delivery_id")
+                        try:
+                            result = ping_fn(event=event_arg, delivery_id=delivery_arg)
+                        except LocalWebhookUnsupported:
+                            self._send_json(501, {"error": "webhook_ping_unsupported"})
+                            return
                         self._send_json(
                             202,
                             {
