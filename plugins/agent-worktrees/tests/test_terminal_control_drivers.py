@@ -145,16 +145,21 @@ def test_tabby_driver_handles_cold_launch_existing_handoff_and_rejects_run_with_
     assert r2["ok"] is True and r2["launched"] is True
     assert spawned[1][0] == [str(tabby_bin), "open", str(tmp_path)]
 
-    # 3. Combined argv + cwd, unsupported selectors, and Tabby-intercepted flags are refused BEFORE spawning.
-    for bad_req in (
-        {"contract_version": 1, "op": "open", "cwd": str(tmp_path), "argv": ["echo", "hi"]},
-        {"contract_version": 1, "op": "open", "new_window": True, "cwd": str(tmp_path)},
-        {"contract_version": 1, "op": "open", "window_id": 2, "cwd": str(tmp_path)},
-        {"contract_version": 1, "op": "open", "argv": ["python", "--version"]},
-    ):
+    # 3. Combined argv + cwd, unsupported selectors, and Tabby-intercepted flags are refused BEFORE spawning,
+    # and keyed pre-launch refusals release their operation_key rather than sticking as outcome-unknown.
+    for idx, bad_req in enumerate((
+        {"contract_version": 1, "op": "open", "cwd": str(tmp_path), "argv": ["echo", "hi"], "operation_key": "tabby-rej-0"},
+        {"contract_version": 1, "op": "open", "new_window": True, "cwd": str(tmp_path), "operation_key": "tabby-rej-1"},
+        {"contract_version": 1, "op": "open", "window_id": 2, "cwd": str(tmp_path), "operation_key": "tabby-rej-2"},
+        {"contract_version": 1, "op": "open", "argv": ["python", "--version"], "operation_key": "tabby-rej-3"},
+    )):
         r_bad = rt.handle(bad_req)
         assert r_bad["ok"] is False
         assert r_bad["error"]["code"] == "unsupported-op"
+        # Retrying with the same key still reports unsupported-op (not outcome-unknown).
+        r_bad_retry = rt.handle(bad_req)
+        assert r_bad_retry["ok"] is False
+        assert r_bad_retry["error"]["code"] == "unsupported-op", f"keyed retry {idx} stuck"
     assert len(spawned) == 2
 
     listed = rt.handle({"contract_version": 1, "op": "list"})

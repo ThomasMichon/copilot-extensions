@@ -581,7 +581,7 @@ class TerminalControlRuntime:
         except TerminalControlError as exc:
             err = error_envelope(exc.code, str(exc))
             if claimed_key and scoped_key is not None:
-                if not attempted_spawn or exc.code == "backend-unavailable":
+                if not attempted_spawn or exc.code in {"backend-unavailable", "unsupported-op", "invalid-request"}:
                     self._release_unattempted_key(scoped_key, deadline=deadline)
                 else:
                     self._finalize_key(
