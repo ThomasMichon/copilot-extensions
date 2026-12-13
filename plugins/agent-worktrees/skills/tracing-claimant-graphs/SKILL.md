@@ -22,8 +22,7 @@ description: >
 
 # Tracing claimant graphs
 
-Every worktree created through the blessed paths (`<agent-worktrees catalog
-argv[0]> create`, or bridge dispatch) journals an **outbound claim on its
+Every worktree created through the blessed paths (`agent-worktrees create`, or bridge dispatch) journals an **outbound claim on its
 creator** at birth: the created worktree's own claim record carries an
 `owner_ref` of the form `machine/project/worktree_id[#session]` naming the
 worktree (in *any* coordinated project, not just the same repo) that spawned
@@ -60,7 +59,7 @@ Session binding and upstream ownership are separate facts (see
 1. **Worktree -> owner.** From the worktree that did the work (in its own
    project, not necessarily this one):
    ```
-   <agent-worktrees catalog argv[0]> claims show --worktree-id <worktree-id> --json
+   agent-worktrees claims show --worktree-id <worktree-id> --json
    ```
    Check the selected executable's `claims --help` for
    `explicit-worktree-selector-v1` first; an older runtime uses
@@ -73,7 +72,7 @@ Session binding and upstream ownership are separate facts (see
 2. **Owner -> liveness.** Take that `owner_ref` and check whether the session
    that created it is still around:
    ```
-   <agent-worktrees catalog argv[0]> claimant-liveness "<owner_ref>" --json
+   agent-worktrees claimant-liveness "<owner_ref>" --json
    ```
    `{"alive": true}` means the root session is still live -- the PR is still
    being actively driven; the right move is usually to let it be, or engage
@@ -90,14 +89,13 @@ Session binding and upstream ownership are separate facts (see
 worktree C in repo X was created from worktree B in repo Y, which was created
 from worktree A in repo Z). Repeat step 1 against the owner project's own
 worktree list until you reach a worktree with no further `owner_ref` -- that's
-the root. Resolve each project's local path first with `<agent-worktrees
-catalog argv[0]> repos find <project>` (never hardcode it); step 1's `claims`
+the root. Resolve each project's local path first with `agent-worktrees repos find <project>` (never hardcode it); step 1's `claims`
 command must be run against (or naming a worktree id inside) that project.
 
 ## Quick recipe
 
 ```bash
-aw='<agent-worktrees catalog argv[0]>'
+aw='agent-worktrees'
 wt_id='<worktree-id-that-opened-the-pr>'
 proj='<its-project-name>'
 
@@ -136,7 +134,7 @@ every registered project, which ones are behind a **currently open** PR in
 some other repo" -- has a dedicated command:
 
 ```
-<agent-worktrees catalog argv[0]> claims find pr [--repo <owner/repo>] \
+agent-worktrees claims find pr [--repo <owner/repo>] \
   [--state open|closed|merged|all] [--live] [--json]
 ```
 
@@ -220,7 +218,7 @@ Implemented for
   here) is possible.
 - **A root worktree already `finalized` locally is not the same as "dead".**
   `finalized` means the worktree's content landed and its checkout may be
-  pruned; check `<agent-worktrees catalog argv[0]> list --json` for that
+  pruned; check `agent-worktrees list --json` for that
   worktree's `status` in addition to `claimant-liveness`, since a finalized
   root that already merged its own PR is a normal, healthy outcome -- not an
   orphaned obligation.

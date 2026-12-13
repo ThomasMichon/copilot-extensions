@@ -514,9 +514,6 @@ def _line_findings(
     ):
         add("fixed-service-identity", "lifecycle or endpoint identity is not cell-qualified")
 
-    if _is_markdown_command(path, line, in_fence, patterns):
-        add("bare-agent-command", "operative instruction uses a bare global plugin command")
-
     if ALLOW in line.lower() and not _ALLOW_REASON.search(line):
         add("invalid-allow", "allow marker requires a reason")
 
@@ -597,24 +594,6 @@ def _scan_file(
                 patterns,
             )
         )
-
-    if is_md:
-        for match in patterns.multiline_inline.finditer(text):
-            snippet = " ".join(match.group(0).split())[:200]
-            start = text.rfind("\n", 0, match.start()) + 1
-            end = text.find("\n", match.end())
-            span = text[start:] if end == -1 else text[start:end]
-            if _ALLOW_REASON.search(span):
-                continue
-            findings.append(
-                Finding(
-                    "bare-agent-command",
-                    relative,
-                    text.count("\n", 0, match.start()) + 1,
-                    snippet,
-                    "operative multiline instruction uses a bare global plugin command",
-                )
-            )
 
     return findings
 

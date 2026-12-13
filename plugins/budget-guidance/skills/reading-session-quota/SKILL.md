@@ -27,11 +27,10 @@ description: |
    credential-free session status checks. A match is observed, not an atomic
    account/quota binding; never generalize it to a third-party provider account.
    When that surface is absent, report unsupported; do not invent a tool.
-3. Inspect a minimal, credential-free capture with the exact payload command
-   from the budget-guidance session command catalog:
+3. Inspect a minimal, credential-free capture with `budget-guidance`:
 
    ```text
-   <budget-guidance catalog argv[0]> quota --capture <capture.json> --session-id <requesting-id> --json
+   budget-guidance quota --capture <capture.json> --session-id <requesting-id> --json
    ```
 
 4. Report attribution, quantity kind, acquisition time, unknown provider

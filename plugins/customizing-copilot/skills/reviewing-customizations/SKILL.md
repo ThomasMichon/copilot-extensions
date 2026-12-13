@@ -244,10 +244,10 @@ python3 <skill-dir>/scripts/scan-customizations.py <repo-root> --from-settings
 ```
 
 > **`agent-worktrees-repo` marketplace sources.** If any `extraKnownMarketplaces`
-> entry declares `{"source": "agent-worktrees-repo", "repo": "<name>"}`, add
-> `--agent-worktrees-path "<agent-worktrees catalog argv[0]>"` to
-> `scan-customizations.py --from-settings` -- ambient `PATH` could otherwise
-> select a different marketplace/cell's install.
+> entry declares `{"source": "agent-worktrees-repo", "repo": "<name>"}`,
+> `scan-customizations.py --from-settings` resolves `agent-worktrees` from `PATH`
+> automatically (pass `--agent-worktrees-path <resolved-executable-path>` only
+> when overriding with an explicit executable path).
 
 - An **in-repo `directory` marketplace** plugin (e.g. `./.ai`) is *owned* — it
   gets the full frontmatter / name-folder / trigger checks, closing the gap

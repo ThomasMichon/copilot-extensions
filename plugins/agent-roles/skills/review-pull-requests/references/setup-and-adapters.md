@@ -31,8 +31,8 @@ install a service solely to satisfy this skill.
 For adopted Worktrees, its catalog command exposes:
 
 ```text
-<agent-worktrees catalog argv[0]> --project <registered-project> get pr-profile
-<agent-worktrees catalog argv[0]> --project <registered-project> get pr-provider
+agent-worktrees --project <registered-project> get pr-profile
+agent-worktrees --project <registered-project> get pr-provider
 ```
 
 These query the selected project's resolved configuration; they are not a
@@ -41,9 +41,9 @@ as well. Foreign PR observations use an explicit registered target from the
 responsible caller's managed worktree, not another author's checkout:
 
 ```text
-<agent-worktrees catalog argv[0]> pr-watch snapshot <owner/repo> <PR> --json
-<agent-worktrees catalog argv[0]> pr-watch cursor <owner/repo> <PR>
-<agent-worktrees catalog argv[0]> pr-watch wait <owner/repo> <PR> --since <returned-cursor> --until approved,commented,changes_requested --timeout 600 --json
+agent-worktrees pr-watch snapshot <owner/repo> <PR> --json
+agent-worktrees pr-watch cursor <owner/repo> <PR>
+agent-worktrees pr-watch wait <owner/repo> <PR> --since <returned-cursor> --until approved,commented,changes_requested --timeout 600 --json
 ```
 
 The wait is a bounded example, not a universal latency or retry default.
@@ -55,7 +55,7 @@ A single snapshot does not promise complete discussion/policy acquisition.
 For an already adopted Dispatch task adapter, inspect the existing recipe:
 
 ```text
-<agent-dispatch catalog argv[0]> recipes describe reviewer
+agent-dispatch recipes describe reviewer
 ```
 
 `land=author` leaves updates and landing with the author and suspends the
@@ -93,8 +93,8 @@ Use this bounded read-only resolution pass before filling the charter:
    harness context, use `agent-worktrees:resolving-state-home`:
 
    ```text
-   <agent-worktrees catalog argv[0]> state-root --json
-   <agent-worktrees catalog argv[0]> state-root --pair --json
+   agent-worktrees state-root --json
+   agent-worktrees state-root --pair --json
    ```
 
    Inspect the reported binding and knowledge sibling, not a guessed sibling
@@ -109,11 +109,11 @@ Use this bounded read-only resolution pass before filling the charter:
    repository declarations:
 
    ```text
-   <agent-dispatch catalog argv[0]> registrar list
-   <agent-dispatch catalog argv[0]> registrar doctor --json
-   <agent-dispatch catalog argv[0]> registrar discover-repo <resolved-declaration-repository-root>
-   <agent-dispatch catalog argv[0]> identities list --repo-root <defining-supplier-root>
-   <agent-dispatch catalog argv[0]> identities show <selected-name> --repo-root <defining-supplier-root>
+   agent-dispatch registrar list
+   agent-dispatch registrar doctor --json
+   agent-dispatch registrar discover-repo <resolved-declaration-repository-root>
+   agent-dispatch identities list --repo-root <defining-supplier-root>
+   agent-dispatch identities show <selected-name> --repo-root <defining-supplier-root>
    ```
 
    Use `doctor`'s attributed active declarations and findings to distinguish

@@ -28,8 +28,7 @@ effort, not a generic WIP archive.
 
 If recurring producers are growing the backlog, contain them through their
 owning subsystem **before** reaping their outputs, within the operator's
-authorization. For Dispatch, use `agent-dispatch:agent-dispatch` and its exact
-session command catalog. Inventory local registrations, inspect native
+authorization. For Dispatch, use `agent-dispatch:agent-dispatch` via `agent-dispatch` on `PATH`. Inventory local registrations, inspect native
 `supervise override list`, and disable the approved exact IDs through
 `supervise override disable`. Verify each applicable registration against its
 persistent local mask, including relevant logical/declaration aliases. A
@@ -44,7 +43,7 @@ These commands are **project-scoped, not machine-wide**: `handoffs-check`,
 `reap-sessions`, and the `claims` commands this procedure uses (`fleet-audit`,
 `sweep`, `reconcile-at-rest`) all resolve against the current project (from
 cwd, or `--project <name>`). A machine has one such project per adopted repo
-(`<agent-worktrees catalog argv[0]> repos list --json`) -- repeat those
+(`agent-worktrees repos list --json`) -- repeat those
 commands once per project you want covered; there is no single
 all-projects invocation for them. Two exceptions: `reclaim --all` targets
 **every bound Copilot on the machine** (per its own `--help`) -- run it once,
@@ -56,10 +55,10 @@ Before mutating anything, confirm the tooling itself is healthy and get an
 authoritative read on what's actually still running:
 
 ```
-<agent-worktrees catalog argv[0]> doctor --json
-<agent-worktrees catalog argv[0]> handoffs-check --all --json
-<agent-worktrees catalog argv[0]> reap-sessions --dry-run --json
-<agent-worktrees catalog argv[0]> reclaim --all --json
+agent-worktrees doctor --json
+agent-worktrees handoffs-check --all --json
+agent-worktrees reap-sessions --dry-run --json
+agent-worktrees reclaim --all --json
 ```
 
 `reclaim --all` in particular reports genuinely-live PIDs bound to a
@@ -99,11 +98,11 @@ eligibility both consult the **claims/obligation ledger** (see
 ledger cluttered with claims that are already safe to clear:
 
 ```
-<agent-worktrees catalog argv[0]> claims fleet-audit          # read-only inventory
-<agent-worktrees catalog argv[0]> claims sweep                # dry-run: any provably-gone-and-safe claim kind
-<agent-worktrees catalog argv[0]> claims sweep --apply
-<agent-worktrees catalog argv[0]> claims reconcile-at-rest           # dry-run: settled claims, excluding sessions
-<agent-worktrees catalog argv[0]> claims reconcile-at-rest --apply
+agent-worktrees claims fleet-audit          # read-only inventory
+agent-worktrees claims sweep                # dry-run: any provably-gone-and-safe claim kind
+agent-worktrees claims sweep --apply
+agent-worktrees claims reconcile-at-rest           # dry-run: settled claims, excluding sessions
+agent-worktrees claims reconcile-at-rest --apply
 ```
 
 Both are purpose-built as **never-wedge** operations: `sweep` is explicitly
@@ -162,12 +161,12 @@ unfinished thread (a diagnosis that was never acted on, a PR that got
 superseded and needs someone to notice, a handoff nobody picked up). Before
 concluding a stale-`active` worktree is safe to clean, or even safe to
 leave alone unremarked, read what its session actually did. First find its
-session id(s) -- `<agent-worktrees catalog argv[0]> list-sessions --worktree
+session id(s) -- `agent-worktrees list-sessions --worktree
 <full-worktree-id> --json` (see [reference.md](reference.md) § Cross-Machine
 Inspection) -- then:
 
 - **Small session (both bounded event volume and few turns):** read it
-  directly -- `<agent-worktrees catalog argv[0]>
+  directly -- `agent-worktrees
   session-transcript <session-id> --json`. (The `read-session-digest`
   command from the agent-logger catalog is *not* an alternative direct-read
   path here -- it only reads an already-collated digest and does not ingest
