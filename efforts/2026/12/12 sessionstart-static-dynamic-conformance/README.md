@@ -4,7 +4,7 @@
 - **Repo:** copilot-extensions (primary) + private-downstream-repo (consumer-side audit)
 - **Branch(es):** `worktree/atlas-core-win-20260906-234309-1aa0`
 - **Created:** 2026-09-08
-- **Status:** Active
+- **Status:** Superseded (retired paradigm — see `docs/COMPATIBILITY.md` and #16260)
 - **Vision:** vision-closing on the `session-scoped-dynamic-guidance` pattern
   (`docs/patterns/session-scoped-dynamic-guidance.md`) and the harness-guidance
   intent it codifies: hookless-safe, budget-bounded, provenance-locked ambient

@@ -4,7 +4,7 @@
 - **Repo:** copilot-extensions
 - **Branch(es):** independent per-slice worktrees
 - **Created:** 2026-10-06
-- **Status:** Draft
+- **Status:** Superseded (retired paradigm — see `docs/COMPATIBILITY.md` and #16260)
 - **Vision:** [Process Registry](../../../visions/process-registry/README.md)
 - **Umbrella issue:** #5559
 - **Sub-issues:** #5557 (mux-daemon stale-retirement bug, found while auditing

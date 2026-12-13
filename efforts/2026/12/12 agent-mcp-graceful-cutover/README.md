@@ -3,7 +3,7 @@
 - **Slug:** `agent-mcp-graceful-cutover`
 - **Repo:** copilot-extensions
 - **Created:** 2026-09-07
-- **Status:** Active <!-- Draft | Active | Blocked | Done -->
+- **Status:** Done (all 9 Plan items resolved)
 - **Vision:** closes [`visions/plugin-services`](../../../visions/plugin-services/README.md)
   §*zero-downtime-cutover* — **vision-closing**: the vision already states every
   running service must be zero-downtime-replaceable; `agent-mcp serve` did not
