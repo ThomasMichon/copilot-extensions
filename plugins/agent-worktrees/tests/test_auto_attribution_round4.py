@@ -9,6 +9,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from test_auto_attribution import _setup_agent_and_source_worktrees
+
 from agent_worktrees import (
     auto_attribution,
     identity_marker,
@@ -20,7 +22,6 @@ from agent_worktrees import (
 from agent_worktrees import config as cfg
 from agent_worktrees.providers import gitea_feedback, github_feedback, github_observation
 from agent_worktrees.providers.attribution_body import published_marker
-from test_auto_attribution import _setup_agent_and_source_worktrees
 
 
 def test_strict_encrypted_identity_rejects_untracked_and_unpublishable_codenames(
@@ -714,3 +715,81 @@ def test_round11_live_pr_branch_enterprise_hosts_delimiter_boolean_and_cache_gua
             pr_number=99,
             head_sha="b" * 40,
         )
+
+
+def test_native_operation_scope_matches_github_provider_authority_not_hosts_yml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Enterprise-only `hosts.yml` without `pr.api_base` or `GH_HOST` targets `github.com`."""
+    _agent_dir, source_dir = _setup_agent_and_source_worktrees(tmp_path, monkeypatch)
+    monkeypatch.chdir(source_dir)
+    durable = tmp_path / "durable-hosts-authority"
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DURABLE_HOME", str(durable))
+    gh_cfg_dir = tmp_path / "gh-ent-only"
+    gh_cfg_dir.mkdir()
+    (gh_cfg_dir / "hosts.yml").write_text(
+        "ghe.corp.example.com:\n    oauth_token: gho_fake\n    user: dev-user\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GH_CONFIG_DIR", str(gh_cfg_dir))
+    monkeypatch.delenv("GH_HOST", raising=False)
+
+    # Record a frozen private-enterprise PR (`source_attribution="true"`) on `ghe.corp.example.com`
+    # sharing the same slug (`example/target-repo`) and PR number (`42`).
+    for y in tmp_path.rglob("bright-sprocket-3c4d.yaml"):
+        rec = tracking.load_record(y)
+        rec.prs = [
+            tracking.PRRecord(
+                number=42,
+                repo="example/target-repo",
+                branch="pr/ent-42",
+                state="open",
+                url="https://ghe.corp.example.com/example/target-repo/pull/42",
+                provider="github",
+                attribution_mode="true",
+                attribution_explicit=True,
+            )
+        ]
+        tracking.save_record(rec, y)
+
+    native_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="target-repo",
+        repos={
+            "target-repo": cfg.RepoConfig(
+                anchor=str(tmp_path / "target-anchor"),
+                worktree_root=str(source_dir.parent),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="github",
+                    api_base="",
+                    repository="example/target-repo",
+                    source_attribution=True,
+                    source_attribution_configured=True,
+                ),
+            )
+        },
+    )
+    from agent_worktrees import operation_attribution
+
+    prov_name, host = operation_attribution.resolve_operation_endpoint_scope(
+        "example/target-repo", native_cfg
+    )
+    assert (prov_name, host) == ("github", "github.com")
+
+    stamped = auto_attribution.stamp_body_for_operation(
+        "Comment posted via GitHubProvider",
+        "example/target-repo",
+        kind="comment",
+        operation_id="op-ent-hosts-mismatch",
+        pr_number=42,
+        head_sha="c" * 40,
+        config=native_cfg,
+    )
+    assert "worktree=" not in stamped
+    assert "machine=" not in stamped
+    assert "session=" not in stamped
+    assert "codename=" in stamped
+

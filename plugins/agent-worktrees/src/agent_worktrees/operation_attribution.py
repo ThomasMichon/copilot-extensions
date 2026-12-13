@@ -271,14 +271,17 @@ def resolve_operation_endpoint_scope(
     raw_prov = (target_prcfg.provider if target_prcfg else "") or "github"
     provider_name = raw_prov.strip().casefold()
     api_base = ((target_prcfg.api_base if target_prcfg else "") or "").strip()
-    if api_base:
-        host = core._canonicalize_host(api_base, provider_name=provider_name)
-    elif provider_name == "github":
-        from .gh_pr_fill import resolve_gh_default_host
+    try:
+        from . import providers
 
-        host = resolve_gh_default_host(os.environ)
-    else:
-        host = ""
+        authority = providers.get_provider(provider_name).authority_endpoint(api_base)
+    except Exception:
+        authority = api_base
+    host = (
+        core._canonicalize_host(authority, provider_name=provider_name)
+        if authority
+        else ("github.com" if provider_name == "github" else "")
+    )
     return provider_name, host
 
 
