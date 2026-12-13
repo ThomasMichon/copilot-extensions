@@ -104,6 +104,7 @@ def _inspect_pane_state(
     *,
     env: Mapping[str, str],
     deadline: float,
+    win_job: _proc._WindowsProbeJob | None = None,
 ) -> tuple[bool | None, int | None, str | None]:
     """Query ``#{pane_dead} #{pane_dead_status}`` fail-closed."""
     budget = remaining_budget(deadline, cap=5.0, reserve=_CLEANUP_RESERVE_SECONDS)
@@ -113,6 +114,7 @@ def _inspect_pane_state(
         [mux, "-L", socket_name, "display-message", "-t", target, "-p", "#{pane_dead} #{pane_dead_status}"],
         env=env,
         timeout=budget,
+        win_job=win_job,
     )
     if err_msg is not None or rc != 0:
         return None, None, f"display-message failed: {err_msg or (err or out).strip()[:160]}"
@@ -133,12 +135,14 @@ def _cleanup_disposable_mux(
     session_name: str,
     *,
     env: Mapping[str, str],
+    win_job: _proc._WindowsProbeJob | None = None,
 ) -> tuple[bool, str | None]:
     """Terminate only the probe-owned disposable mux session and confirm cleanup."""
     rc, out, err, err_msg = run_cmd(
         [mux, "-L", socket_name, "kill-session", "-t", session_name],
         env=env,
         timeout=5.0,
+        win_job=win_job,
     )
     if err_msg is None and rc == 0:
         return True, None
@@ -157,10 +161,11 @@ def _apply_cleanup_status(
     socket_name: str,
     session_name: str,
     env: Mapping[str, str],
+    win_job: _proc._WindowsProbeJob | None = None,
 ) -> CheckResult:
     if not started:
         return result
-    ok, err = _cleanup_disposable_mux(mux, socket_name, session_name, env=env)
+    ok, err = _cleanup_disposable_mux(mux, socket_name, session_name, env=env, win_job=win_job)
     details = dict(result.details)
     details["cleanup_ok"] = ok
     details["cleanup_socket"] = socket_name
@@ -234,11 +239,14 @@ def check_picker_tui_probe(
     probe_env = dict(env)
 
     with contextlib.ExitStack() as stack:
+        probe_job: _proc._WindowsProbeJob | None = None
         if os.name == "nt":
             probe_env["PSMUX_DATA_DIR"] = stack.enter_context(
                 tempfile.TemporaryDirectory(prefix="ce-smoke-psmux-")
             )
             probe_env["COPILOT_DRIVER_PSMUX_NAMESPACE"] = socket_name
+            probe_job = _proc._WindowsProbeJob()
+            stack.callback(probe_job.close)
 
         result: CheckResult | None = None
         try:
@@ -246,10 +254,14 @@ def check_picker_tui_probe(
             if start_budget is None:
                 result = CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, "budget exceeded")
             else:
+                # Mark cleanup-eligible before invoking new-session so a client timeout after
+                # cold-starting a detached server still triggers scoped kill-session cleanup.
+                started = True
                 rc_k, _ok, err_k, err_msg_k = run_cmd(
                     [mux, "-L", socket_name, "new-session", "-d", "-s", keepalive_session, "-x", "140", "-y", "40", "sleep", "60"],
                     env=probe_env,
                     timeout=start_budget,
+                    win_job=probe_job,
                 )
                 if err_msg_k is not None or rc_k != 0:
                     result = CheckResult(
@@ -258,8 +270,6 @@ def check_picker_tui_probe(
                         time.monotonic() - t0,
                         f"failed to start disposable mux for Picker: {err_msg_k or err_k.strip()[:160]}",
                     )
-                else:
-                    started = True
 
             if result is None:
                 opt_budget = remaining_budget(deadline, cap=5.0, reserve=_CLEANUP_RESERVE_SECONDS)
@@ -270,6 +280,7 @@ def check_picker_tui_probe(
                         [mux, "-L", socket_name, "set-option", "-g", "remain-on-exit", "on"],
                         env=probe_env,
                         timeout=opt_budget,
+                        win_job=probe_job,
                     )
 
             if result is None:
@@ -281,6 +292,7 @@ def check_picker_tui_probe(
                         [mux, "-L", socket_name, "new-window", "-t", keepalive_session, "-n", picker_window, *launch_argv],
                         env=probe_env,
                         timeout=win_budget,
+                        win_job=probe_job,
                     )
                     if err_msg is not None or rc != 0:
                         result = CheckResult(
@@ -303,6 +315,7 @@ def check_picker_tui_probe(
                         [mux, "-L", socket_name, "capture-pane", "-t", picker_target, "-p"],
                         env=probe_env,
                         timeout=cap_budget,
+                        win_job=probe_job,
                     )
                     if err_c is None and rc_c == 0 and out_c.strip():
                         initial = out_c
@@ -317,7 +330,7 @@ def check_picker_tui_probe(
 
             if result is None:
                 dead, dead_rc, state_err = _inspect_pane_state(
-                    mux, socket_name, picker_target, env=probe_env, deadline=deadline,
+                    mux, socket_name, picker_target, env=probe_env, deadline=deadline, win_job=probe_job,
                 )
                 if state_err is not None:
                     result = CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, state_err)
@@ -341,6 +354,7 @@ def check_picker_tui_probe(
                         [mux, "-L", socket_name, "send-keys", "-t", picker_target, key],
                         env=probe_env,
                         timeout=send_budget,
+                        win_job=probe_job,
                     )
                     if err_msg_s is not None or rc_s != 0:
                         result = CheckResult(
@@ -358,7 +372,7 @@ def check_picker_tui_probe(
                         break
                     time.sleep(pause)
                     dead, dead_rc, state_err = _inspect_pane_state(
-                        mux, socket_name, picker_target, env=probe_env, deadline=deadline,
+                        mux, socket_name, picker_target, env=probe_env, deadline=deadline, win_job=probe_job,
                     )
                     if state_err is not None:
                         result = CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, state_err)
@@ -381,6 +395,7 @@ def check_picker_tui_probe(
                         [mux, "-L", socket_name, "capture-pane", "-t", picker_target, "-p"],
                         env=probe_env,
                         timeout=cap_budget,
+                        win_job=probe_job,
                     )
                     if err_c is not None or rc_c != 0 or not out_c.strip():
                         result = CheckResult(
@@ -399,6 +414,7 @@ def check_picker_tui_probe(
                         [mux, "-L", socket_name, "send-keys", "-t", picker_target, "q"],
                         env=probe_env,
                         timeout=quit_budget,
+                        win_job=probe_job,
                     )
                 status, summary, details = analyze_picker_captures(captures)
                 result = CheckResult("picker_tui_probe", status, time.monotonic() - t0, summary, details)
@@ -412,6 +428,7 @@ def check_picker_tui_probe(
                 socket_name=socket_name,
                 session_name=keepalive_session,
                 env=probe_env,
+                win_job=probe_job,
             )
         return result
 
@@ -537,11 +554,14 @@ def check_launch_and_resume_probe(
     started = False
 
     with contextlib.ExitStack() as stack:
+        probe_job: _proc._WindowsProbeJob | None = None
         if os.name == "nt":
             probe_env["PSMUX_DATA_DIR"] = stack.enter_context(
                 tempfile.TemporaryDirectory(prefix="ce-smoke-psmux-")
             )
             probe_env["COPILOT_DRIVER_PSMUX_NAMESPACE"] = socket_name
+            probe_job = _proc._WindowsProbeJob()
+            stack.callback(probe_job.close)
 
         result: CheckResult | None = None
         try:
@@ -549,10 +569,12 @@ def check_launch_and_resume_probe(
             if start_budget is None:
                 result = CheckResult("launch_and_resume_probe", "fail", time.monotonic() - t0, "budget exceeded", details)
             else:
+                started = True
                 rc_k, _ok, err_k, err_msg_k = run_cmd(
                     [mux, "-L", socket_name, "new-session", "-d", "-s", keepalive_session, "sleep", "60"],
                     env=probe_env,
                     timeout=start_budget,
+                    win_job=probe_job,
                 )
                 if err_msg_k is not None or rc_k != 0:
                     result = CheckResult(
@@ -562,8 +584,6 @@ def check_launch_and_resume_probe(
                         f"disposable resume mux server failed to start: {err_msg_k or err_k.strip()[:160]}",
                         details,
                     )
-                else:
-                    started = True
 
             if result is None:
                 opt_budget = remaining_budget(deadline, cap=5.0, reserve=_CLEANUP_RESERVE_SECONDS)
@@ -574,6 +594,7 @@ def check_launch_and_resume_probe(
                         [mux, "-L", socket_name, "set-option", "-g", "remain-on-exit", "on"],
                         env=probe_env,
                         timeout=opt_budget,
+                        win_job=probe_job,
                     )
 
             if result is None:
@@ -585,6 +606,7 @@ def check_launch_and_resume_probe(
                         [mux, "-L", socket_name, "new-window", "-t", keepalive_session, "-n", probe_window, "-c", str(probe_cwd), *probe_cmd],
                         env=probe_env,
                         timeout=win_budget,
+                        win_job=probe_job,
                     )
                     if err_msg_m is not None or rc_m != 0:
                         result = CheckResult(
@@ -604,7 +626,7 @@ def check_launch_and_resume_probe(
 
             if result is None:
                 pane_dead, pane_exit_code, state_err = _inspect_pane_state(
-                    mux, socket_name, probe_target, env=probe_env, deadline=deadline,
+                    mux, socket_name, probe_target, env=probe_env, deadline=deadline, win_job=probe_job,
                 )
                 details["resume_probe_ran"] = True
                 if state_err is not None or pane_dead is None:
@@ -624,6 +646,7 @@ def check_launch_and_resume_probe(
                             [mux, "-L", socket_name, "capture-pane", "-t", probe_target, "-p"],
                             env=probe_env,
                             timeout=cap_budget,
+                            win_job=probe_job,
                         )
                         if err_c is not None or rc_c != 0:
                             result = CheckResult(
@@ -682,6 +705,7 @@ def check_launch_and_resume_probe(
                 socket_name=socket_name,
                 session_name=keepalive_session,
                 env=probe_env,
+                win_job=probe_job,
             )
         return result
 

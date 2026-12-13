@@ -468,11 +468,54 @@ def test_resume_probe_refuses_pending_seed_and_preserves_staged_intent(
     assert json.loads(staged_seed.read_text(encoding="utf-8")) == {"prompt": "real queued work"}
 
 
+def _pid_is_alive(pid: int) -> bool:
+    if sys.platform != "win32":
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+    import ctypes
+    from ctypes import wintypes
+
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return False
+    kernel32: Any = win_dll("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    handle = int(kernel32.OpenProcess(0x1000, False, int(pid)) or 0)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    try:
+        exit_code = wintypes.DWORD(0)
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return False
+        return int(exit_code.value) == 259  # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _wait_pid_dead(pid: int, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _pid_is_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _pid_is_alive(pid)
+
+
 def test_run_cmd_timeout_terminates_child_process_tree(tmp_path: Path) -> None:
     pid_file = tmp_path / "grandchild.pid"
     wrapper_code = (
         "import pathlib, subprocess, sys, time\n"
-        f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
         f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
         "time.sleep(60)\n"
     )
@@ -481,17 +524,7 @@ def test_run_cmd_timeout_terminates_child_process_tree(tmp_path: Path) -> None:
     assert err_msg is not None and "timed out" in err_msg
     assert pid_file.is_file()
     grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
-    if os.name != "nt":
-        deadline = time.monotonic() + 3.0
-        alive = True
-        while time.monotonic() < deadline:
-            try:
-                os.kill(grandchild_pid, 0)
-            except ProcessLookupError:
-                alive = False
-                break
-            time.sleep(0.05)
-        assert not alive, f"grandchild pid {grandchild_pid} survived run_cmd timeout"
+    assert _wait_pid_dead(grandchild_pid), f"grandchild pid {grandchild_pid} survived run_cmd timeout"
 
 
 def test_doctor_report_validation_catches_blocking_failures_and_malformed_json(tmp_path: Path) -> None:
@@ -771,17 +804,7 @@ def test_run_cmd_exited_wrapper_live_child_cleaned_up(tmp_path: Path) -> None:
     assert elapsed < 6.0
     assert pid_file.is_file()
     child_pid = int(pid_file.read_text(encoding="utf-8").strip())
-    if os.name != "nt":
-        deadline = time.monotonic() + 3.0
-        alive = True
-        while time.monotonic() < deadline:
-            try:
-                os.kill(child_pid, 0)
-            except ProcessLookupError:
-                alive = False
-                break
-            time.sleep(0.05)
-        assert not alive, f"orphaned child pid {child_pid} survived after wrapper exit"
+    assert _wait_pid_dead(child_pid), f"orphaned child pid {child_pid} survived after wrapper exit"
 
 
 def test_home_dir_prefers_userprofile_on_windows_and_home_on_posix(monkeypatch: Any) -> None:
@@ -919,6 +942,79 @@ def test_seed_free_admission_only_resume_wrapper_runs_live_probe(
     assert res.details["resume_probe_ran"] is True
     assert res.details["cleanup_ok"] is True
     assert launched_cmds and "--admission-only" in launched_cmds[0]
+
+
+def test_shared_probe_job_retains_cold_start_child_across_calls_until_cleanup(tmp_path: Path) -> None:
+    pid_file = tmp_path / "cold-server.pid"
+    spawn_code = (
+        "import pathlib, subprocess, sys\n"
+        "p = subprocess.Popen("
+        "[sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+    )
+    probe_job = mod._proc._WindowsProbeJob()
+    server_pid: int | None = None
+    try:
+        rc1, _o1, _e1, err1 = mod.run_cmd([sys.executable, "-c", spawn_code], timeout=5.0, win_job=probe_job)
+        assert err1 is None and rc1 == 0
+        server_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        # Cold-started child must survive across the spawning CLI exit and follow-up CLI call.
+        assert _pid_is_alive(server_pid)
+        rc2, out2, _e2, err2 = mod.run_cmd(
+            [sys.executable, "-c", "print('followup-ok')"], timeout=5.0, win_job=probe_job,
+        )
+        assert err2 is None and rc2 == 0 and "followup-ok" in out2
+        assert _pid_is_alive(server_pid)
+    finally:
+        probe_job.close()
+        if server_pid is not None and sys.platform != "win32":
+            try:
+                os.kill(server_pid, 9)
+            except ProcessLookupError:
+                pass
+    if server_pid is not None:
+        assert _wait_pid_dead(server_pid), f"cold-started server pid {server_pid} survived probe teardown"
+
+
+def test_uncertain_new_session_timeout_still_runs_scoped_cleanup(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    _make_stub(bin_dir, "worktree-manager", "")
+    _make_stub(bin_dir, "agent-worktrees", "")
+    _make_stub(bin_dir, "copilot", "")
+    _make_stub(bin_dir, "psmux" if os.name == "nt" else "tmux", "")
+    (tmp_path / "src" / "demo").mkdir(parents=True)
+
+    kill_calls: list[list[str]] = []
+
+    def fake_run(argv: Any, **_kwargs: Any) -> tuple[int | None, str, str, str | None]:
+        parts = [str(p) for p in argv]
+        if "resolve" in parts:
+            return 0, json.dumps({"launch": {"cmd": ["copilot", "--version"], "work_dir": str(tmp_path)}}), "", None
+        if "new-session" in parts:
+            return None, "", "", "timed out after 10.0s"
+        if "kill-session" in parts:
+            kill_calls.append(parts)
+            return 0, "", "", None
+        return 0, "", "", None
+
+    monkeypatch.setattr(mod, "run_cmd", fake_run)
+    env = _test_env(tmp_path, bin_dir)
+
+    p_res = mod.check_picker_tui_probe(env=env, project="demo", deadline=time.monotonic() + 30.0)
+    assert p_res.status == "fail"
+    assert p_res.details["cleanup_ok"] is True
+
+    r_res = mod.check_launch_and_resume_probe(
+        env=env, project="demo", include_resume=True, resume_worktree=None, deadline=time.monotonic() + 30.0,
+    )
+    assert r_res.status == "fail"
+    assert r_res.details["cleanup_ok"] is True
+    assert len(kill_calls) == 2
+    assert all("-L" in call and "kill-session" in call for call in kill_calls)
+
 
 
 

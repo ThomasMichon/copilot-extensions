@@ -123,8 +123,53 @@ def remaining_budget(deadline: float, *, cap: float, reserve: float = 0.0) -> fl
     return min(cap, left)
 
 
+_CREATE_SUSPENDED = 0x00000004
+_PROCESS_SUSPEND_RESUME = 0x0800
+
+
+def _resume_suspended_windows_process(pid: int) -> str | None:
+    """Resume a Windows process created with ``CREATE_SUSPENDED`` via ``NtResumeProcess``."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return "WinDLL unavailable"
+    kernel32: Any = win_dll("kernel32", use_last_error=True)
+    ntdll: Any = win_dll("ntdll", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+    ntdll.NtResumeProcess.restype = ctypes.c_long
+
+    get_err = getattr(ctypes, "get_last_error", None)
+    handle = int(kernel32.OpenProcess(_PROCESS_SUSPEND_RESUME, False, int(pid)) or 0)
+    if not handle:
+        code = get_err() if callable(get_err) else None
+        return f"OpenProcess(PROCESS_SUSPEND_RESUME) failed (err={code})"
+    try:
+        status = int(ntdll.NtResumeProcess(handle))
+        if status != 0:
+            return f"NtResumeProcess failed (NTSTATUS={status:#x})"
+        return None
+    finally:
+        try:
+            kernel32.CloseHandle(handle)
+        except OSError:
+            pass
+
+
 class _WindowsProbeJob:
-    """Best-effort kill-on-close Win32 Job Object retaining descendant control past wrapper exit."""
+    """Kill-on-close Win32 Job Object retaining descendant control past wrapper exit.
+
+    Supports both single-command use and probe-scoped reuse (for example, keeping a
+    cold-started disposable PSMux server alive across ``new-session`` -> ``new-window``
+    -> ``kill-session`` before closing the Job at probe teardown).
+    """
 
     def __init__(self) -> None:
         self._kernel32: Any = None
@@ -132,9 +177,11 @@ class _WindowsProbeJob:
         self.attached: bool = False
         self.attach_error: str | None = None
 
-    def attach(self, proc: subprocess.Popen[str]) -> bool:
+    def _ensure_job(self) -> str | None:
         if sys.platform != "win32":
-            return False
+            return None
+        if self._handle:
+            return None
         import ctypes
         from ctypes import wintypes
 
@@ -174,7 +221,8 @@ class _WindowsProbeJob:
         win_dll = getattr(ctypes, "WinDLL", None)
         if win_dll is None:
             self.attach_error = "WinDLL unavailable"
-            return False
+            return self.attach_error
+        get_err = getattr(ctypes, "get_last_error", None)
         kernel32: Any = win_dll("kernel32", use_last_error=True)
         kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
         kernel32.CreateJobObjectW.restype = wintypes.HANDLE
@@ -194,29 +242,44 @@ class _WindowsProbeJob:
 
         job = int(kernel32.CreateJobObjectW(None, None) or 0)
         if not job:
-            self.attach_error = f"CreateJobObjectW failed (err={ctypes.get_last_error()})"
-            return False
+            code = get_err() if callable(get_err) else None
+            self.attach_error = f"CreateJobObjectW failed (err={code})"
+            return self.attach_error
         extended = _ExtendedLimit()
         extended.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(extended), ctypes.sizeof(extended)):
-            err = ctypes.get_last_error()
+            code = get_err() if callable(get_err) else None
             kernel32.CloseHandle(job)
-            self.attach_error = f"SetInformationJobObject failed (err={err})"
-            return False
-        proc_handle = getattr(proc, "_handle", None)
-        if not proc_handle:
-            kernel32.CloseHandle(job)
-            self.attach_error = "process handle unavailable"
-            return False
-        if not kernel32.AssignProcessToJobObject(job, int(proc_handle)):
-            err = ctypes.get_last_error()
-            kernel32.CloseHandle(job)
-            self.attach_error = f"AssignProcessToJobObject failed (err={err})"
-            return False
+            self.attach_error = f"SetInformationJobObject failed (err={code})"
+            return self.attach_error
         self._kernel32 = kernel32
         self._handle = job
+        return None
+
+    def assign_and_resume(self, proc: subprocess.Popen[str]) -> str | None:
+        """Assign a ``CREATE_SUSPENDED`` process to this Job, then resume it."""
+        if sys.platform != "win32":
+            return None
+        init_err = self._ensure_job()
+        if init_err is not None:
+            return init_err
+        import ctypes
+
+        get_err = getattr(ctypes, "get_last_error", None)
+        proc_handle = getattr(proc, "_handle", None)
+        if not proc_handle:
+            self.attach_error = "process handle unavailable"
+            return self.attach_error
+        if not self._kernel32.AssignProcessToJobObject(self._handle, int(proc_handle)):
+            code = get_err() if callable(get_err) else None
+            self.attach_error = f"AssignProcessToJobObject failed (err={code})"
+            return self.attach_error
         self.attached = True
-        return True
+        resume_err = _resume_suspended_windows_process(proc.pid)
+        if resume_err is not None:
+            self.attach_error = resume_err
+            return resume_err
+        return None
 
     def terminate(self) -> str | None:
         if not self._handle or self._kernel32 is None:
@@ -244,6 +307,7 @@ def _terminate_probe_tree(
     proc: subprocess.Popen[str],
     *,
     win_job: _WindowsProbeJob | None = None,
+    terminate_job: bool = True,
 ) -> str | None:
     """Terminate only the probe-owned process tree created by ``run_cmd``."""
     errors: list[str] = []
@@ -289,13 +353,13 @@ def _terminate_probe_tree(
                 errors.append(f"pid {proc.pid} did not exit after SIGKILL")
     else:
         job_terminated = False
-        if win_job is not None and win_job.attached:
+        if terminate_job and win_job is not None and win_job.attached:
             job_err = win_job.terminate()
             if job_err is None:
                 job_terminated = True
             else:
                 errors.append(job_err)
-        elif win_job is not None and win_job.attach_error:
+        elif terminate_job and win_job is not None and win_job.attach_error:
             errors.append(f"job containment unavailable ({win_job.attach_error})")
 
         if not job_terminated:
@@ -356,6 +420,7 @@ def run_cmd(
     env: Mapping[str, str] | None = None,
     timeout: float = 20.0,
     stdin_text: str | None = None,
+    win_job: _WindowsProbeJob | None = None,
 ) -> tuple[int | None, str, str, str | None]:
     """Run a command fail-closed with process-tree containment and bounded timeout cleanup."""
     effective_timeout = max(0.5, timeout)
@@ -377,29 +442,47 @@ def run_cmd(
         kwargs["creationflags"] = (
             getattr(subprocess, "CREATE_NO_WINDOW", 0)
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | _CREATE_SUSPENDED
         )
     try:
         proc = subprocess.Popen(list(argv), **kwargs)
     except OSError as exc:
         return None, "", "", f"launch failed: {exc}"
-    win_job: _WindowsProbeJob | None = None
+
+    owns_job = win_job is None
+    active_job: _WindowsProbeJob | None = None
     if sys.platform == "win32":
-        win_job = _WindowsProbeJob()
-        win_job.attach(proc)
+        active_job = _WindowsProbeJob() if win_job is None else win_job
+        assign_err = active_job.assign_and_resume(proc)
+        if assign_err is not None:
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if owns_job:
+                active_job.close()
+            return None, "", "", f"Windows Job containment failed before resume: {assign_err}"
     try:
         out, err = proc.communicate(input=stdin_text, timeout=effective_timeout)
         return proc.returncode, out or "", err or "", None
     except subprocess.TimeoutExpired:
-        cleanup_err = _terminate_probe_tree(proc, win_job=win_job)
+        cleanup_err = _terminate_probe_tree(proc, win_job=active_job, terminate_job=owns_job)
         if cleanup_err:
             return None, "", "", f"timed out after {timeout:.1f}s (cleanup incomplete: {cleanup_err})"
         return None, "", "", f"timed out after {timeout:.1f}s"
     except OSError as exc:
-        _terminate_probe_tree(proc, win_job=win_job)
+        _terminate_probe_tree(proc, win_job=active_job, terminate_job=owns_job)
         return None, "", "", f"execution failed: {exc}"
     finally:
-        if win_job is not None:
-            win_job.close()
+        if owns_job and active_job is not None:
+            active_job.close()
 
 
 def extract_json(text: str) -> Any:
