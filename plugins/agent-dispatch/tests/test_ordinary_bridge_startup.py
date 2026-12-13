@@ -717,11 +717,17 @@ def _refuse_create(monkeypatch: Any, before: Any = None) -> None:
     monkeypatch.setattr(ordinary_bridge.subprocess, "run", refuse)
 
 
-def test_hold_transport_failure_does_not_mask_terminal_create_refusal(startup: Any, monkeypatch: Any) -> None:
+@pytest.mark.parametrize("failure", [
+    httpx.ConnectError("fixture coordinator unreachable"),
+    json.JSONDecodeError("fixture malformed coordinator reply", "not-json", 0),
+])
+def test_hold_transport_failure_does_not_mask_terminal_create_refusal(
+    startup: Any, monkeypatch: Any, failure: Exception,
+) -> None:
     queue, task, client, _ = startup
 
     def unreachable(*a: Any, **kw: Any) -> Any:
-        raise httpx.ConnectError("fixture coordinator unreachable")
+        raise failure
 
     client.set_hold = unreachable
     _refuse_create(monkeypatch)

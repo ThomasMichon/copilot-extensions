@@ -704,7 +704,7 @@ def start(
                                 expected_generation=task.get("generation"),
                                 expected_reservation_key=reservation.get("key"), preserve_existing=True,
                             )
-                        except (DispatchError, TaskError, AttributeError, httpx.HTTPError, OSError):
+                        except (DispatchError, TaskError, AttributeError, ValueError, httpx.HTTPError, OSError):
                             logging.getLogger(__name__).exception("could not hold task %s after %s", task["id"], code)
                     raise CreatedAgentUnrecorded(detail)
                 info = _json_result(created)
