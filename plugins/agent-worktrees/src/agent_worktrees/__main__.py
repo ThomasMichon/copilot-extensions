@@ -6351,8 +6351,6 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
 
     from . import cli_relearn
 
-    args_list, _force_tty = cli_relearn.consume_force_tty(args_list)
-
     # ── Resolve the active project + assumed CWD (git-like) ──────────────
     # Context is discovered from the current directory, or an explicit
     # --project (which means "assume CWD is that project's anchor repo").
@@ -6386,6 +6384,7 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
             )
             return _route_to_sibling_plugin(_canon, _sib_project, args_list[1:])
 
+    args_list, _force_tty = cli_relearn.consume_force_tty(args_list)
     args_list = cli_relearn.apply_migration_map(args_list)
 
     # --project has no effect on a machine-global verb (repos/accounts/picker/
@@ -6411,7 +6410,11 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
     # headless/agent-session TUI hangs per #2670 and #16260).
     if not args_list:
         return cli_relearn.run_bare_front_door(
-            has_project, dispatch_bare_invocation, force_tty=_force_tty
+            has_project,
+            dispatch_bare_invocation,
+            force_tty=_force_tty,
+            is_noninteractive=_is_noninteractive_invocation,
+            is_headless=_is_headless_project,
         )
 
     if args_list[0] == "killswitch":

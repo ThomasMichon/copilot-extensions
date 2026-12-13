@@ -457,6 +457,9 @@ def _guidance_content(enriched: Payload, home: Path, decision_context: str) -> s
             current = block.search(catalog)
             if current is not None:
                 registration = block.sub(lambda _: current.group(0), registration, count=1)
+        pf = _load_sibling("path_first_guidance.py")
+        if pf is not None and hasattr(pf, "normalize_catalog_prose"):
+            registration = str(pf.normalize_catalog_prose(registration, home=home))
         contexts.append(registration)
     else:
         if not isinstance(catalog, str) or not catalog.startswith(_COMMAND_CATALOG_HEADING):

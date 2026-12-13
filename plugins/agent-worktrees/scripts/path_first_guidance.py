@@ -305,6 +305,19 @@ def rewrite_anti_path_prose(content: str) -> str:
     return updated.replace(_LEGACY_SINGLE_CMD_PROSE, _PATH_FIRST_SINGLE_PROSE)
 
 
+def normalize_catalog_prose(
+    content: str,
+    *,
+    home: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Normalize catalog instructions in ``content`` to match ``path_first_enabled``."""
+    if path_first_enabled(home=home, environ=environ):
+        return rewrite_anti_path_prose(content)
+    updated = content.replace(_PATH_FIRST_MULTI_PROSE, _LEGACY_MULTI_CMD_PROSE)
+    return updated.replace(_PATH_FIRST_SINGLE_PROSE, _LEGACY_SINGLE_CMD_PROSE)
+
+
 def worktrees_catalog_prose(*, home: Path | None = None) -> str:
     """Return the PATH-first or legacy instruction line for agent-worktrees session guidance."""
     if path_first_enabled(home=home):

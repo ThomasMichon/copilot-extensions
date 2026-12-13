@@ -91,6 +91,11 @@ def dispatch(argv: list[str]) -> int | None:
         return None
     if result is None:
         return None
+    from .cli_relearn import guard_agent_interactive_launch
+
+    guarded = guard_agent_interactive_launch(force_tty=False, prog=argv[1])
+    if guarded is not None:
+        return guarded
     environment = dict(os.environ)
     environment[BOOTSTRAP_ENV] = json.dumps(result, separators=(",", ":"))
     from . import manager_launch_cli

@@ -4,6 +4,10 @@
     {
       "plugin": "agent-worktrees",
       "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
     }
   ]
 }

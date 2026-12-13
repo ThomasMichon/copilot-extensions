@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import difflib
+import inspect
 import json
 import os
 import re
+import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -85,10 +87,47 @@ def default_registry_path() -> Path | None:
     return repo_candidate if repo_candidate.is_file() else None
 
 
+def accepts_kwarg(fn: object, name: str) -> bool:
+    """Return True if ``fn`` accepts keyword parameter ``name`` or ``**kwargs``."""
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def consume_force_tty(args: Sequence[str]) -> tuple[list[str], bool]:
-    """Strip ``--force-tty`` from ``args`` and return ``(remaining, present)``."""
-    remaining = [tok for tok in args if tok != "--force-tty"]
-    return remaining, len(remaining) != len(args)
+    """Strip top-level ``--force-tty`` before ``--`` or a child subcommand."""
+    remaining: list[str] = []
+    present = False
+    passthrough = False
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if passthrough:
+            remaining.append(tok)
+            i += 1
+            continue
+        if tok == "--":
+            passthrough = True
+            remaining.append(tok)
+            i += 1
+            continue
+        if tok == "--force-tty":
+            present = True
+            i += 1
+            continue
+        if tok in {"--project", "-p"} and i + 1 < len(args):
+            remaining.extend((tok, args[i + 1]))
+            i += 2
+            continue
+        if not tok.startswith("-") and tok not in {"worktrees", "worktree", "agent-worktrees"}:
+            passthrough = True
+        remaining.append(tok)
+        i += 1
+    return remaining, present
 
 
 def apply_migration_map(
@@ -118,25 +157,112 @@ def apply_migration_map(
 _HEADLESS_PASSTHROUGH_FLAGS = frozenset({"--acp", "--stdio"})
 
 
-def manager_supports_force_tty(prefix: Sequence[str]) -> bool:
-    """Return False only if an on-disk legacy Worktree Manager lacks ``killswitch_cli``."""
-    if not prefix:
-        return True
+def _find_worktree_manager_pkg_in_root(root: Path) -> Path | None:
     try:
-        cand = Path(prefix[0]).expanduser().resolve()
-        if not cand.is_file():
-            return True
-        for root in (cand.parent, *cand.parents[:3]):
-            for pkg_dir in (
-                root / "src" / "worktree_manager",
-                *root.glob("Lib/site-packages/worktree_manager"),
-                *root.glob("lib/python*/site-packages/worktree_manager"),
-            ):
-                if (pkg_dir / "__main__.py").is_file():
-                    return (pkg_dir / "killswitch_cli.py").is_file()
+        candidates = (
+            root / "src" / "worktree_manager",
+            root / "payload" / "src" / "worktree_manager",
+            *root.glob("Lib/site-packages/worktree_manager"),
+            *root.glob("lib/python*/site-packages/worktree_manager"),
+            *root.glob("venv/Lib/site-packages/worktree_manager"),
+            *root.glob("venv/lib/python*/site-packages/worktree_manager"),
+            *root.glob(".venv/Lib/site-packages/worktree_manager"),
+            *root.glob(".venv/lib/python*/site-packages/worktree_manager"),
+        )
+        for pkg_dir in candidates:
+            if (pkg_dir / "__main__.py").is_file():
+                return pkg_dir
     except OSError:
-        return True
-    return True
+        return None
+    return None
+
+
+def _resolve_wm_root_pkg(wm_root: Path) -> Path | None:
+    try:
+        marker = wm_root / "current-version"
+        if marker.is_file():
+            ver = marker.read_text(encoding="utf-8").strip()
+            if ver:
+                pkg = _find_worktree_manager_pkg_in_root(wm_root / "versions" / ver)
+                if pkg is not None:
+                    return pkg
+        return _find_worktree_manager_pkg_in_root(wm_root)
+    except (OSError, UnicodeError):
+        return None
+
+
+def manager_supports_force_tty(
+    command: Sequence[str],
+    *,
+    fallback_prefix: Sequence[str] = (),
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True only when the selected Worktree Manager runtime ships ``killswitch_cli``."""
+    env = os.environ if environ is None else environ
+    all_tokens = (*command, *fallback_prefix)
+    for tok in all_tokens:
+        if tok.endswith("runtime_launcher.py"):
+            try:
+                launcher = Path(tok).expanduser().resolve()
+                if launcher.is_file():
+                    pkg = _find_worktree_manager_pkg_in_root(launcher.parent.parent)
+                    if pkg is not None:
+                        return (pkg / "killswitch_cli.py").is_file()
+            except OSError:
+                pass
+
+    wm_root_env = env.get("WORKTREE_MANAGER_ROOT", "").strip()
+    if wm_root_env:
+        pkg = _resolve_wm_root_pkg(Path(wm_root_env).expanduser())
+        if pkg is not None:
+            return (pkg / "killswitch_cli.py").is_file()
+
+    prov_dir_env = env.get("AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR", "").strip()
+    if prov_dir_env:
+        try:
+            manifest_file = Path(prov_dir_env).expanduser() / "worktree-manager.json"
+            if manifest_file.is_file():
+                manifest_data = json.loads(manifest_file.read_text(encoding="utf-8"))
+                if isinstance(manifest_data, dict):
+                    prov_root = manifest_data.get("provider_root")
+                    if isinstance(prov_root, str) and prov_root.strip():
+                        pkg = _resolve_wm_root_pkg(Path(prov_root).expanduser())
+                        if pkg is not None:
+                            return (pkg / "killswitch_cli.py").is_file()
+        except (OSError, UnicodeError, ValueError):
+            pass
+
+    for seq in (command, fallback_prefix):
+        if not seq or not seq[0]:
+            continue
+        first_tok = seq[0]
+        if Path(first_tok).name == first_tok:
+            resolved_bin = shutil.which(first_tok, path=env.get("PATH"))
+            if not resolved_bin:
+                continue
+            raw_cand = Path(resolved_bin)
+        else:
+            raw_cand = Path(first_tok).expanduser()
+        try:
+            if not raw_cand.is_file():
+                continue
+            cand = raw_cand.resolve()
+        except OSError:
+            continue
+        roots_to_check: list[Path] = []
+        for p in (cand.parent, *cand.parents[:3], raw_cand.parent, *raw_cand.parents[:3]):
+            if p not in roots_to_check:
+                roots_to_check.append(p)
+        for root in roots_to_check:
+            pkg = _find_worktree_manager_pkg_in_root(root)
+            if pkg is not None:
+                return (pkg / "killswitch_cli.py").is_file()
+        for bin_parent in (raw_cand.parent, cand.parent):
+            if bin_parent.name == "bin" and bin_parent.parent.name == ".local":
+                pkg = _resolve_wm_root_pkg(bin_parent.parent.parent / ".worktree-manager")
+                if pkg is not None:
+                    return (pkg / "killswitch_cli.py").is_file()
+    return False
 
 
 def guard_agent_interactive_launch(
@@ -272,16 +398,29 @@ def cmd_killswitch_dispatch(rest: Sequence[str]) -> int:
 
 def run_bare_front_door(
     has_project: bool,
-    dispatcher: Callable[[bool], int],
+    dispatcher: Callable[..., int],
     *,
     force_tty: bool = False,
+    is_noninteractive: Callable[[], bool] | None = None,
+    is_headless: Callable[[], bool] | None = None,
 ) -> int:
+    if accepts_kwarg(dispatcher, "guard_agent_session"):
+        return dispatcher(has_project, force_tty=force_tty, guard_agent_session=True)
+    if is_noninteractive is not None and is_noninteractive():
+        return (
+            dispatcher(has_project, force_tty=force_tty)
+            if accepts_kwarg(dispatcher, "force_tty")
+            else dispatcher(has_project)
+        )
+    if has_project and is_headless is not None and is_headless():
+        return (
+            dispatcher(has_project, force_tty=force_tty)
+            if accepts_kwarg(dispatcher, "force_tty")
+            else dispatcher(has_project)
+        )
     guarded = guard_agent_interactive_launch(force_tty=force_tty)
     if guarded is not None:
         return guarded
-    if force_tty:
-        from . import manager_launch_cli as _mlc
-
-        if dispatcher is _mlc.dispatch_bare_invocation:
-            return _mlc.dispatch_bare_invocation(has_project, force_tty=True)
+    if accepts_kwarg(dispatcher, "force_tty"):
+        return dispatcher(has_project, force_tty=force_tty)
     return dispatcher(has_project)
