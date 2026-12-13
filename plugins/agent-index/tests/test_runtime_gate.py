@@ -2049,10 +2049,11 @@ def test_maintenance_lifecycle_admission_preserves_opt_in_gate_when_unadmitted(
 
 
 @pytest.mark.parametrize("shell", ["bash", "pwsh"])
+@pytest.mark.parametrize("machine_role", [None, "client", "host"])
 def test_maintenance_admitted_new_payload_works_with_older_runtime_stop_and_restart(
-    tmp_path: Path, shell: str
+    tmp_path: Path, shell: str, machine_role: str | None
 ) -> None:
-    """New-payload/old-runtime compatibility: stop resolves local active.json without cmd_stop fallback."""
+    """New-payload/old-runtime compatibility across unconfigured, client, and host roles."""
     if shell == "bash" and (os.name == "nt" or shutil.which("bash") is None):
         pytest.skip("POSIX runtime-gate test")
     fixture_root = tmp_path / "fixture"
@@ -2061,6 +2062,13 @@ def test_maintenance_admitted_new_payload_works_with_older_runtime_stop_and_rest
     root = tmp_path / "index-home"
     root.mkdir(parents=True)
     env["AGENT_INDEX_HOME"] = str(root)
+    if machine_role == "client":
+        (root / "config.yaml").write_text(
+            "role: client\nendpoint: http://remote-indexer.example:49999\n",
+            encoding="utf-8",
+        )
+    elif machine_role == "host":
+        (root / "config.yaml").write_text("role: host\n", encoding="utf-8")
     (root / "active.json").write_text(
         json.dumps({"active": {"bind": "127.0.0.1", "port": 41234, "pid": 4242}}) + "\n",
         encoding="utf-8",
@@ -2074,9 +2082,10 @@ def test_maintenance_admitted_new_payload_works_with_older_runtime_stop_and_rest
         capture_output=True,
         text=True,
     )
-    captured = tmp_path / f"old-runtime-{shell}.json"
+    captured = tmp_path / f"old-runtime-{shell}-{machine_role or 'none'}.json"
     # Simulates an older pre-fallback runtime whose cmd_stop relies solely on client_url()
-    # (which fails if cwd is inside an un-opted-in git repo or AGENT_INDEX_ROLE != 'host').
+    # (which stops a remote endpoint when role == 'client', or returns None when cwd is inside
+    # an un-opted-in git repo or role is unconfigured).
     old_runtime = (
         "import json, os, subprocess, sys\n"
         "from pathlib import Path\n"
@@ -2090,6 +2099,8 @@ def test_maintenance_admitted_new_payload_works_with_older_runtime_stop_and_rest
         "if cmd == 'stop' and not repo and not in_git and role == 'host' and active.is_file():\n"
         "    data = json.loads(active.read_text(encoding='utf-8'))['active']\n"
         "    stopped_url = f\"http://{data['bind']}:{data['port']}\"\n"
+        "elif cmd == 'stop' and role == 'client':\n"
+        "    stopped_url = 'http://remote-indexer.example:49999'\n"
         f"Path({str(captured)!r}).write_text(json.dumps({{\n"
         "    'cmd': cmd, 'role': role, 'repo': repo, 'in_git': in_git,\n"
         "    'stopped_url': stopped_url,\n"

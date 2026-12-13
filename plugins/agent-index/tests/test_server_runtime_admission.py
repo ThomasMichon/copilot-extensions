@@ -263,3 +263,30 @@ def test_cmd_deploy_spawn_passive_strips_maintenance_token(
     assert captured_env
     assert "COPILOT_EXTENSIONS_MAINTENANCE_TOKEN" not in captured_env
 
+
+def test_cmd_stop_during_maintenance_targets_local_active_json_not_remote_client_url(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """E28: maintenance stop on a role=client machine drains only its local daemon, never remote."""
+    routed = SimpleNamespace(base_url="http://127.0.0.1:45681", pid=5252)
+    alive = {"5252": True}
+    seen_urls: list[str] = []
+
+    class FakeClient:
+        def shutdown(self) -> None:
+            alive["5252"] = False
+
+    def fake_owned(url: str, **_kw: Any) -> tuple[dict[str, int], FakeClient]:
+        seen_urls.append(url)
+        return {"pid": 5252}, FakeClient()
+
+    monkeypatch.setenv("COPILOT_EXTENSIONS_MAINTENANCE_TOKEN", "e" * 32)
+    monkeypatch.setattr(cli, "client_url", lambda: "http://remote-indexer.example:49999")
+    monkeypatch.setattr(cli, "_routing_endpoint", lambda *, verify_listener=False: routed)
+    monkeypatch.setattr(cli, "_owned_service_client", fake_owned)
+    monkeypatch.setattr(cli, "_pid_exists", lambda pid: alive.get(str(pid), False))
+
+    assert cli.cmd_stop(argparse.Namespace()) == 0
+    assert seen_urls == ["http://127.0.0.1:45681"]
+    assert json.loads(capsys.readouterr().out) == {"stopped": True, "pid": 5252}
+

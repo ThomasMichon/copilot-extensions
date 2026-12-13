@@ -1090,11 +1090,15 @@ def _routing_endpoint(*, verify_listener: bool = False) -> Endpoint | None:
 
 def cmd_stop(_args: argparse.Namespace) -> int:
     routed = _routing_endpoint()
-    url = client_url()
-    if url is None and routed is not None:
-        live = _routing_endpoint(verify_listener=True)
-        if live is not None:
-            routed, url = live, live.base_url
+    if os.environ.get("COPILOT_EXTENSIONS_MAINTENANCE_TOKEN"):
+        live = _routing_endpoint(verify_listener=True) if routed is not None else None
+        routed, url = (live, live.base_url) if live is not None else (routed, None)
+    else:
+        url = client_url()
+        if url is None and routed is not None:
+            live = _routing_endpoint(verify_listener=True)
+            if live is not None:
+                routed, url = live, live.base_url
     if url:
         try:
             status, owned_client = _owned_service_client(url, timeout=5.0)

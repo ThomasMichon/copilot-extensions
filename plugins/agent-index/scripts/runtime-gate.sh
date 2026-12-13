@@ -850,11 +850,12 @@ case "$COMMAND" in
 esac
 
 if [ "$MAINTENANCE_LIFECYCLE_ADMITTED" = 1 ]; then
-    if [ "$COMMAND" = stop ] && [ -z "$ROLE" ]; then
-        # Let an already-selected older runtime resolve its own local active.json
-        # endpoint without requiring a machine-local role or leaving cwd in an
-        # un-opted-in git repository.
-        unset AGENT_INDEX_REPO
+    if [ "$COMMAND" = stop ]; then
+        # Normalize every maintenance-admitted stop to local host routing and
+        # the installation directory so both current and older runtimes drain
+        # only this installation's local daemon (never a remote client endpoint,
+        # and unaffected by an unrelated git repository in cwd).
+        unset AGENT_INDEX_REPO AGENT_INDEX_CONFIG_DATA_B64 AGENT_INDEX_EFFECTIVE_CONFIG AGENT_INDEX_ENDPOINT
         export AGENT_INDEX_ROLE=host
         [ -d "$ROOT" ] && cd "$ROOT"
     elif [ "$COMMAND" = restart ] && [ "$ACTUAL_MODE" != namespaced ]; then

@@ -1096,11 +1096,15 @@ switch ($Command) {
 }
 
 if ($MaintenanceLifecycleAdmitted) {
-    if ($Command -ceq 'stop' -and -not $Role) {
-        # Let an already-selected older runtime resolve its own local active.json
-        # endpoint without requiring a machine-local role or leaving cwd in an
-        # un-opted-in git repository.
+    if ($Command -ceq 'stop') {
+        # Normalize every maintenance-admitted stop to local host routing and
+        # the installation directory so both current and older runtimes drain
+        # only this installation's local daemon (never a remote client endpoint,
+        # and unaffected by an unrelated git repository in cwd).
         Remove-Item Env:AGENT_INDEX_REPO -ErrorAction SilentlyContinue
+        Remove-Item Env:AGENT_INDEX_CONFIG_DATA_B64 -ErrorAction SilentlyContinue
+        Remove-Item Env:AGENT_INDEX_EFFECTIVE_CONFIG -ErrorAction SilentlyContinue
+        Remove-Item Env:AGENT_INDEX_ENDPOINT -ErrorAction SilentlyContinue
         $env:AGENT_INDEX_ROLE = 'host'
         if (Test-Path -LiteralPath $Root -PathType Container) {
             Set-Location -LiteralPath $Root
