@@ -650,12 +650,16 @@ def read_warm_snapshot(
     """Read unified local + mirrored remote worktrees from resident ``status-monitor``."""
     safe_project = _validate_safe_token(project, _SAFE_PROJECT_RE, "project")
     caller = resident_caller if resident_caller is not None else _resident_call
-
+    resolved_home = _default_runtime_home() if (runtime_home is None and resident_caller is None) else runtime_home
+    if runtime_home is None and resident_caller is None and resolved_home is None:
+        return {
+            "ok": False, "contract_version": 1, "project": safe_project,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "local_available": False, "mirror_available": False, "peers": [], "entries": [],
+        }
     local_resp = caller(
-        "worktrees-read",
-        {"contract_version": 1, "project": safe_project},
-        runtime_home=runtime_home,
-        timeout=timeout,
+        "worktrees-read", {"contract_version": 1, "project": safe_project},
+        runtime_home=resolved_home, timeout=timeout,
     )
     local_available = bool(isinstance(local_resp, dict) and local_resp.get("ok") is True)
     entries: list[TerminalWorktreeEntry] = []
@@ -672,21 +676,16 @@ def read_warm_snapshot(
                 if not isinstance(raw, Mapping):
                     continue
                 entry = _entry_from_row(
-                    raw,
-                    project=safe_project,
-                    is_local=True,
-                    reporting_context=local_reporter,
-                    manager_command=manager_command,
+                    raw, project=safe_project, is_local=True,
+                    reporting_context=local_reporter, manager_command=manager_command,
                 )
                 if entry is not None:
                     seen_keys.add((entry.origin_env_id, entry.project, entry.worktree_id))
                     entries.append(entry)
 
     mirror_resp = caller(
-        "fleet-mirror-read",
-        {"contract_version": 1, "project": safe_project},
-        runtime_home=runtime_home,
-        timeout=timeout,
+        "fleet-mirror-read", {"contract_version": 1, "project": safe_project},
+        runtime_home=resolved_home, timeout=timeout,
     )
     mirror_available = bool(isinstance(mirror_resp, dict) and mirror_resp.get("ok") is True)
     peers: list[dict[str, Any]] = []
@@ -704,7 +703,7 @@ def read_warm_snapshot(
                             peer_reporters[origin_key] = parse_reporting_context(peer_obj)
                         except ValueError:
                             peer_reporters[origin_key] = None
-        roster_entries = _load_project_machine_roster(safe_project, runtime_home=runtime_home)
+        roster_entries = _load_project_machine_roster(safe_project, runtime_home=resolved_home)
         raw_mirror_rows = mirror_resp.get("worktrees")
         if isinstance(raw_mirror_rows, list):
             for wrapper in raw_mirror_rows:

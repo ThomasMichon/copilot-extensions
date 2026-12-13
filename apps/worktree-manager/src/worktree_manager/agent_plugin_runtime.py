@@ -29,6 +29,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -90,16 +91,18 @@ def _version_key(version: str) -> tuple[Any, ...]:
     return (0, tuple((1, int(t)) if t.isdigit() else (0, t) for t in tokens))
 
 
-def _runtime_candidates(root: Path) -> list[Path]:
-    """Every plausible immutable version slot under ``root``, marker-first.
+def _iter_runtime_candidates(root: Path) -> Iterator[Path]:
+    """Yield plausible immutable version slots under ``root``, marker-first.
 
-    Generic over ``root``: works identically for a legacy ``~/.<plugin>``
-    root and a namespaced cell-scoped plugin root, since both lay out
-    ``current-version`` / ``last-known-good`` markers and ``versions/<ver>/``
-    slots the same way.
+    Marker-selected slots (``current-version``, then ``last-known-good``) are
+    yielded lazily before scanning ``versions/`` so the common valid-marker
+    path never enumerates or resolves historical version directories.
     """
     versions = root / "versions"
-    candidates: list[Path] = []
+    try:
+        versions_root = versions.resolve()
+    except (OSError, ValueError):
+        return
 
     def contained_slot(version: str) -> Path | None:
         if (
@@ -110,7 +113,6 @@ def _runtime_candidates(root: Path) -> list[Path]:
         try:
             if Path(version).name != version:
                 return None
-            versions_root = versions.resolve()
             candidate = (versions / version).resolve()
         except (OSError, ValueError):
             return None
@@ -118,6 +120,7 @@ def _runtime_candidates(root: Path) -> list[Path]:
             return None
         return candidate
 
+    seen: set[str] = set()
     for marker_name in ("current-version", "last-known-good"):
         try:
             version = (root / marker_name).read_text(encoding="utf-8").strip()
@@ -125,7 +128,10 @@ def _runtime_candidates(root: Path) -> list[Path]:
             version = ""
         candidate = contained_slot(version)
         if candidate is not None:
-            candidates.append(candidate)
+            key = os.path.normcase(str(candidate))
+            if key not in seen:
+                seen.add(key)
+                yield candidate
     try:
         fallback = sorted(
             (path for path in versions.iterdir() if path.is_dir()),
@@ -133,20 +139,26 @@ def _runtime_candidates(root: Path) -> list[Path]:
             reverse=True,
         )
     except OSError:
-        fallback = []
-    candidates.extend(
-        candidate
-        for path in fallback
-        if (candidate := contained_slot(path.name)) is not None
-    )
-    out: list[Path] = []
-    seen: set[str] = set()
-    for candidate in candidates:
-        key = os.path.normcase(str(candidate.resolve()))
+        return
+    for path in fallback:
+        candidate = contained_slot(path.name)
+        if candidate is None:
+            continue
+        key = os.path.normcase(str(candidate))
         if key not in seen:
             seen.add(key)
-            out.append(candidate)
-    return out
+            yield candidate
+
+
+def _runtime_candidates(root: Path) -> list[Path]:
+    """Every plausible immutable version slot under ``root``, marker-first.
+
+    Generic over ``root``: works identically for a legacy ``~/.<plugin>``
+    root and a namespaced cell-scoped plugin root, since both lay out
+    ``current-version`` / ``last-known-good`` markers and ``versions/<ver>/``
+    slots the same way.
+    """
+    return list(_iter_runtime_candidates(root))
 
 
 class _MissingType:
@@ -435,7 +447,7 @@ def _select_complete_slot(root: Path) -> Path | None:
     """The first marker-selected slot under ``root`` that is both marked
     complete AND actually has its interpreter present, skipping a
     complete-but-damaged slot in favor of the next candidate."""
-    for slot in _runtime_candidates(root):
+    for slot in _iter_runtime_candidates(root):
         if not (slot / ".install-complete.json").is_file():
             continue
         if _slot_python(slot) is not None:

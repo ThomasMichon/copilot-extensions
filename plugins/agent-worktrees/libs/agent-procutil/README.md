@@ -1495,8 +1495,14 @@ stdout and stderr drain concurrently, before buffering or strict UTF-8 decoding.
 Arguments containing NUL characters refuse before spawning on both platforms.
 The result is `subprocess.CompletedProcess`-compatible, with the original
 command's return code and separate, newline-normalized text streams. With
-`capture=False`, both streams are discarded and returned as `None`. No successful
-partial result, silent truncation or automatic retry is supplied.
+`capture=False`, both captured pipes are discarded and returned as `None`.
+Passing an optional `stdout_fd` (an open writable descriptor `> 2`) redirects
+the child's stdout directly to that borrowed descriptor instead of a captured
+pipe: it bypasses `max_stdout_bytes`, writes directly even when `capture=False`,
+and returns `result.stdout is None` while `stderr` retains its live
+`max_stderr_bytes` `OutputLimitExceeded` bound. The caller retains ownership of
+`stdout_fd` and must keep it open until `run_caller_owned` returns. No
+successful partial result, silent truncation or automatic retry is supplied.
 
 Windows creates the suspended target atomically in its strict non-breakaway Job
 using `PROC_THREAD_ATTRIBUTE_JOB_LIST`; caller death before resume therefore

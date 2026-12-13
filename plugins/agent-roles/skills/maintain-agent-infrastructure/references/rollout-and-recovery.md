@@ -50,6 +50,16 @@ Preserve error text privately and route a minimal neutral finding to its owner.
 
 ## Host-ready and handback to the monitor
 
+- After an update or outage recovery, verify the installed runtime footprint
+  with the standalone, zero-install `tools/runtime_smoke_test.py` script from a
+  local `copilot-extensions` checkout (`python3 tools/runtime_smoke_test.py --json`,
+  locally or via `--ssh <alias>`, bounded <=5 min: binstub aliases across
+  contexts, service readiness and post-update version convergence past grace
+  while exempting drift-spanning session processes, read-only vault continuity,
+  dispatch/handoff health, bridge live-sessions vs local mux sessions,
+  disposable-Mux Picker TUI rendering/`MUX(?)` check, and launch-plan / opt-in
+  prompt-free resume readiness). Adopter repositories may layer a thin adapter
+  or additional local checks on top.
 - After a crash or outage, find and report its cause. Restore host runtime and
   services through their owners, then verify the host with bounded consumer
   checks.

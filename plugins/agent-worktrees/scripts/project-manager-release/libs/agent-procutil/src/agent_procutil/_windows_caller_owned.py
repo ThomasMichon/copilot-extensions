@@ -466,7 +466,8 @@ def spawn(
                     child = child_fds[1]
                     stream = None
                 elif kwargs[name] not in (subprocess.DEVNULL, None):
-                    child = os.dup(kwargs[name].fileno())
+                    raw_target = kwargs[name]
+                    child = os.dup(raw_target if isinstance(raw_target, int) else raw_target.fileno())
                     resources.callback(release, "descriptor", child, partial(_close_descriptor, child))
                     stream = None
                 else:

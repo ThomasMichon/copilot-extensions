@@ -58,6 +58,7 @@ class _Request(_RequiredRequest, total=False):
     binary: bool
     input_bytes: str
     budget: _BudgetFrame
+    stdout_fd: int
 
 
 class _NestedBudget(Protocol):
@@ -314,7 +315,7 @@ def _finish_posix_process(
 
 
 def _validate(request: object) -> _Request:
-    if not isinstance(request, dict) or set(request) - {"binary", "budget", "input_bytes"} != {
+    if not isinstance(request, dict) or set(request) - {"binary", "budget", "input_bytes", "stdout_fd"} != {
         "argv", "timeout", "input_text", "capture", "limits",
     }:
         raise ValueError("invalid caller-owned request")
@@ -347,6 +348,10 @@ def _validate(request: object) -> _Request:
         if not isinstance(value, dict) or set(value) != {"deadline", "cleanup_reserve"}:
             raise ValueError("invalid owned aggregate budget")
         OwnedExecutionBudget(**value)
+    if "stdout_fd" in request:
+        fd = request["stdout_fd"]
+        if type(fd) is not int or fd <= 2:
+            raise ValueError("native child stdout_fd must be an open descriptor > 2")
     limits = request["limits"]
     if not isinstance(limits, list) or len(limits) != 2 or any(
         type(limit) is not int or limit <= 0 for limit in limits
@@ -379,15 +384,18 @@ def _decode(
     if kind == "completed":
         code = reply.get("returncode")
         stdout, stderr = reply.get("stdout"), reply.get("stderr")
-        expected = str if request["capture"] else type(None)
-        if type(code) is not int or not isinstance(stdout, expected) or not isinstance(stderr, expected):
+        has_stdout_fd = "stdout_fd" in request
+        expected_stdout = type(None) if (not request["capture"] or has_stdout_fd) else str
+        expected_stderr = str if request["capture"] else type(None)
+        if type(code) is not int or not isinstance(stdout, expected_stdout) or not isinstance(stderr, expected_stderr):
             raise RuntimeError("caller-owned result is invalid")
         if request.get("binary", False) and request["capture"]:
-            if not isinstance(stdout, str) or not isinstance(stderr, str):
+            if not isinstance(stderr, str) or (not has_stdout_fd and not isinstance(stdout, str)):
                 raise RuntimeError("caller-owned binary result is invalid")
             try:
-                raw_stdout, raw_stderr = (base64.b64decode(stream, validate=True) for stream in (stdout, stderr))
-                if any(len(stream) > limit for stream, limit in zip((raw_stdout, raw_stderr), request["limits"])):
+                raw_stdout = None if has_stdout_fd else base64.b64decode(cast(str, stdout), validate=True)
+                raw_stderr = base64.b64decode(stderr, validate=True)
+                if (raw_stdout is not None and len(raw_stdout) > request["limits"][0]) or len(raw_stderr) > request["limits"][1]:
                     raise ValueError("binary completion exceeds capture limits")
             except ValueError:
                 raise RuntimeError("caller-owned binary result is invalid") from None
@@ -432,6 +440,7 @@ def run(
     binary: bool = False,
     budget: OwnedExecutionBudget | None = None,
     borrow_parent_scope: bool = False,
+    stdout_fd: int | None = None,
 ) -> subprocess.CompletedProcess[_Captured]:
     if on_settled is not None and not callable(on_settled):
         raise TypeError("settlement notification must be callable")
@@ -459,6 +468,7 @@ def run(
             **({"binary": binary} if binary is not False else {}),
             **({"budget": {"deadline": budget.deadline, "cleanup_reserve": budget.cleanup_reserve}}
                if budget is not None else {}),
+            **({"stdout_fd": stdout_fd} if stdout_fd is not None else {}),
         })
         if budget is not None and os.name != "nt" and not borrow_parent_scope:
             target_deadline = budget.execution_deadline
@@ -487,6 +497,7 @@ def run(
                 allow_daemon_breakaway=allow_daemon_breakaway,
                 binary=binary,
                 budget=execution_budget, cwd=cwd, env=env,
+                stdout_fd=stdout_fd,
             )
         except _PreparationTimeout as error:
             if on_settled is not None:
@@ -498,6 +509,7 @@ def run(
             capture_limits=(max_stdout_bytes, max_stderr_bytes),
             inherit_process_group=True, borrow_parent_scope=True, budget=budget,
             binary=binary, cwd=cwd, env=env,
+            stdout_fd=stdout_fd,
         )
     reader = writer = None
     launch_attempted = False
@@ -510,6 +522,8 @@ def run(
             _lifetime_writers.add(writer)
         os.set_inheritable(writer, False)
         launch_attempted = True
+        forwarded = (reader, stdout_fd) if stdout_fd is not None else (reader,)
+        frame_limit = 6 * (max_stderr_bytes if stdout_fd is not None else max_stdout_bytes + max_stderr_bytes) + 4096
         try:
             result = _run_owned(
                 [
@@ -519,8 +533,8 @@ def run(
                 ],
                 timeout=(timeout + (budget.cleanup_reserve / 2 if budget else 0)
                          if timeout is not None else None),
-                input_text=frame, capture=True, pass_fds=(reader,),
-                capture_limits=(6 * (max_stdout_bytes + max_stderr_bytes) + 4096, 65536),
+                input_text=frame, capture=True, pass_fds=forwarded,
+                capture_limits=(frame_limit, 65536),
                 confirm_posix_group=True,
                 on_settled=lambda: native_settled.append(True),
                 budget=execution_budget, cwd=cwd, env=env,
@@ -631,10 +645,16 @@ def _main() -> None:
                 capture_limits=(request["limits"][0], request["limits"][1]),
                 binary=request.get("binary", False),
                 budget=budget,
+                stdout_fd=request.get("stdout_fd"),
             )
             if request.get("binary", False) and request["capture"]:
-                result.stdout, result.stderr = (
-                    base64.b64encode(stream).decode("ascii") for stream in (result.stdout, result.stderr)
+                result.stdout = (
+                    base64.b64encode(result.stdout).decode("ascii")
+                    if result.stdout is not None else None
+                )
+                result.stderr = (
+                    base64.b64encode(result.stderr).decode("ascii")
+                    if result.stderr is not None else None
                 )
             response.update(
                 kind="completed", returncode=result.returncode,

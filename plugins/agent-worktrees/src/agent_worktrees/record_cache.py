@@ -74,7 +74,9 @@ def list_yaml_entries(tracking_path: Path) -> list[tuple[Path, os.stat_result | 
 
     On POSIX, ``DirEntry.stat(follow_symlinks=True)`` avoids a second ``stat`` inside
     :func:`cached_load` and bypasses ``pathlib.Path.glob``'s matching overhead. On Windows
-    NTFS, ``stat_result`` is left ``None`` so :func:`cached_load` issues direct ``os.stat``.
+    NTFS, ``DirEntry.stat(follow_symlinks=False)`` reads ``(st_mtime_ns, st_size)`` directly
+    from the ``WIN32_FIND_DATA`` populated by ``FindNextFileW`` with zero extra syscalls
+    for regular files (leaving symlinks ``None`` so :func:`cached_load` follows the target).
     """
     entries: list[tuple[str, Path, os.stat_result | None]] = []
     windows = _is_windows()
@@ -85,11 +87,14 @@ def list_yaml_entries(tracking_path: Path) -> list[tuple[Path, os.stat_result | 
                 if not (name.lower().endswith(".yaml") if windows else name.endswith(".yaml")):
                     continue
                 st: os.stat_result | None = None
-                if not windows:
-                    try:
+                try:
+                    if windows:
+                        if not item.is_symlink():
+                            st = item.stat(follow_symlinks=False)
+                    else:
                         st = item.stat(follow_symlinks=True)
-                    except OSError:
-                        st = None
+                except OSError:
+                    st = None
                 entries.append((name, Path(item.path), st))
     except OSError:
         return []
