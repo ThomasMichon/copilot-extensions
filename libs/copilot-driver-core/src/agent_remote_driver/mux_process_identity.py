@@ -8,13 +8,61 @@ from typing import Any
 _native: Any = ctypes
 
 
+_KERNEL: Any = None
+_NT_QUERY_PROCESS: Any = None
+_NT_QUERY_SYSTEM: Any = None
+_NT_SYSTEM_BUF_SIZE = 1 << 20
+
+
+class _UnicodeString(ctypes.Structure):
+    _fields_ = [("length", w.USHORT), ("maximum_length", w.USHORT), ("buffer", ctypes.c_void_p)]
+
+
+class _ProcessInformation(ctypes.Structure):
+    _fields_ = [
+        ("next", w.ULONG), ("threads", w.ULONG), ("private", ctypes.c_longlong),
+        ("faults", w.ULONG), ("watermark", w.ULONG), ("cycles", ctypes.c_ulonglong),
+        ("created", ctypes.c_longlong), ("user", ctypes.c_longlong),
+        ("kernel", ctypes.c_longlong), ("image", _UnicodeString),
+        ("priority", ctypes.c_long), ("pid", ctypes.c_void_p),
+    ]
+
+
 def _kernel() -> Any:
+    global _KERNEL
+    if _KERNEL is not None:
+        return _KERNEL
     kernel = _native.WinDLL("kernel32", use_last_error=True)
     kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
     kernel.OpenProcess.restype = w.HANDLE
     kernel.CloseHandle.argtypes = [w.HANDLE]
     kernel.CloseHandle.restype = w.BOOL
+    kernel.GetProcessTimes.argtypes = [w.HANDLE, *([ctypes.POINTER(w.FILETIME)] * 4)]
+    kernel.GetProcessTimes.restype = w.BOOL
+    kernel.GetExitCodeProcess.argtypes = [w.HANDLE, ctypes.POINTER(w.DWORD)]
+    kernel.GetExitCodeProcess.restype = w.BOOL
+    _KERNEL = kernel
     return kernel
+
+
+def _nt_query_process() -> Any:
+    global _NT_QUERY_PROCESS
+    if _NT_QUERY_PROCESS is None:
+        query = _native.WinDLL("ntdll", use_last_error=True).NtQueryInformationProcess
+        query.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.ULONG, ctypes.POINTER(w.ULONG)]
+        query.restype = ctypes.c_long
+        _NT_QUERY_PROCESS = query
+    return _NT_QUERY_PROCESS
+
+
+def _nt_query_system() -> Any:
+    global _NT_QUERY_SYSTEM
+    if _NT_QUERY_SYSTEM is None:
+        query = _native.WinDLL("ntdll", use_last_error=True).NtQuerySystemInformation
+        query.argtypes = [ctypes.c_int, ctypes.c_void_p, w.ULONG, ctypes.POINTER(w.ULONG)]
+        query.restype = ctypes.c_long
+        _NT_QUERY_SYSTEM = query
+    return _NT_QUERY_SYSTEM
 
 
 def process_start_time(pid: int) -> str | None:
@@ -24,8 +72,6 @@ def process_start_time(pid: int) -> str | None:
         return None
     try:
         fields = [w.FILETIME() for _ in range(4)]
-        kernel.GetProcessTimes.argtypes = [w.HANDLE, *([ctypes.POINTER(w.FILETIME)] * 4)]
-        kernel.GetProcessTimes.restype = w.BOOL
         if not kernel.GetProcessTimes(handle, *(ctypes.byref(value) for value in fields)):
             return None
         return str((fields[0].dwHighDateTime << 32) | fields[0].dwLowDateTime)
@@ -39,25 +85,19 @@ def command_line(pid: int) -> str | None:
     if not handle:
         return None
     try:
-        query = _native.WinDLL("ntdll", use_last_error=True).NtQueryInformationProcess
-        query.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.ULONG, ctypes.POINTER(w.ULONG)]
-        query.restype = ctypes.c_long
+        query = _nt_query_process()
         needed = w.ULONG()
         query(handle, 60, None, 0, ctypes.byref(needed))
-
-        class UnicodeString(ctypes.Structure):
-            _fields_ = [("length", w.USHORT), ("maximum_length", w.USHORT), ("buffer", ctypes.c_void_p)]
-
-        if not ctypes.sizeof(UnicodeString) <= needed.value <= 131072:
+        if not ctypes.sizeof(_UnicodeString) <= needed.value <= 131072:
             return None
         buffer = ctypes.create_string_buffer(needed.value)
         if query(handle, 60, buffer, len(buffer), ctypes.byref(needed)) != 0:
             return None
-        value = UnicodeString.from_buffer(buffer)
+        value = _UnicodeString.from_buffer(buffer)
         start, pointer = ctypes.addressof(buffer), value.buffer or 0
         if (
             value.length % 2 or value.length > value.maximum_length
-            or pointer < start + ctypes.sizeof(UnicodeString)
+            or pointer < start + ctypes.sizeof(_UnicodeString)
             or pointer + value.length > start + len(buffer)
         ):
             return None
@@ -86,8 +126,6 @@ def access(pid: int) -> tuple[str, int]:
             return "gone", error
         return ("denied" if error == ERROR_ACCESS_DENIED else "unknown"), error
     try:
-        kernel.GetExitCodeProcess.argtypes = [w.HANDLE, ctypes.POINTER(w.DWORD)]
-        kernel.GetExitCodeProcess.restype = w.BOOL
         code = w.DWORD()
         if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
             return "unknown", _native.get_last_error()
@@ -102,36 +140,25 @@ def system_start_times() -> dict[int, str]:
     Uses the same FILETIME token as :func:`process_start_time`, so processes
     whose DACL denies this token (for example elevated ones) remain identifiable.
     """
-
-    class UnicodeString(ctypes.Structure):
-        _fields_ = [("length", w.USHORT), ("maximum_length", w.USHORT), ("buffer", ctypes.c_void_p)]
-
-    class ProcessInformation(ctypes.Structure):
-        _fields_ = [
-            ("next", w.ULONG), ("threads", w.ULONG), ("private", ctypes.c_longlong),
-            ("faults", w.ULONG), ("watermark", w.ULONG), ("cycles", ctypes.c_ulonglong),
-            ("created", ctypes.c_longlong), ("user", ctypes.c_longlong),
-            ("kernel", ctypes.c_longlong), ("image", UnicodeString),
-            ("priority", ctypes.c_long), ("pid", ctypes.c_void_p),
-        ]
-
-    query = _native.WinDLL("ntdll", use_last_error=True).NtQuerySystemInformation
-    query.argtypes = [ctypes.c_int, ctypes.c_void_p, w.ULONG, ctypes.POINTER(w.ULONG)]
-    query.restype = ctypes.c_long
-    size = 1 << 20
+    global _NT_SYSTEM_BUF_SIZE
+    query = _nt_query_system()
+    size = _NT_SYSTEM_BUF_SIZE
     while True:
         buffer = ctypes.create_string_buffer(size)
         needed = w.ULONG()
         status = query(5, buffer, size, ctypes.byref(needed))
         if status == 0:
+            if size > _NT_SYSTEM_BUF_SIZE:
+                _NT_SYSTEM_BUF_SIZE = size
             break
         if status & 0xFFFFFFFF != 0xC0000004 or size >= 1 << 26:
             return {}
         size = max(size * 2, needed.value + 65536)
     result: dict[int, str] = {}
     offset = 0
-    while offset + ctypes.sizeof(ProcessInformation) <= size:
-        entry = ProcessInformation.from_buffer(buffer, offset)
+    info_size = ctypes.sizeof(_ProcessInformation)
+    while offset + info_size <= size:
+        entry = _ProcessInformation.from_buffer(buffer, offset)
         if entry.pid:
             result[int(entry.pid)] = str(entry.created)
         if not entry.next:

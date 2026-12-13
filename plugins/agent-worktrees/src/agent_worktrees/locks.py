@@ -109,12 +109,20 @@ def _start_time_darwin(pid: int) -> str | None:
     return birth_time(pid)
 
 
-def _start_time_windows(pid: int) -> str | None:
+_WIN_KERNEL32: object | None = None
+_WIN_NT_QUERY: object | None = None
+_WIN_NT_STRUCTS: tuple[type, int] | None = None
+_WIN_NT_BUF_SIZE = 1 << 20
+
+
+def _win_kernel32():
+    global _WIN_KERNEL32
+    if _WIN_KERNEL32 is not None:
+        return _WIN_KERNEL32
     import ctypes
     from ctypes import wintypes
 
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
     k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     k32.OpenProcess.restype = wintypes.HANDLE
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -127,7 +135,16 @@ def _start_time_windows(pid: int) -> str | None:
         ctypes.POINTER(wintypes.FILETIME),
     ]
     k32.GetProcessTimes.restype = wintypes.BOOL
+    _WIN_KERNEL32 = k32
+    return k32
 
+
+def _start_time_windows(pid: int) -> str | None:
+    import ctypes
+    from ctypes import wintypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    k32 = _win_kernel32()
     handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
         return None
@@ -148,6 +165,87 @@ def _start_time_windows(pid: int) -> str | None:
         return None
     finally:
         k32.CloseHandle(handle)
+
+
+def windows_process_table() -> dict[int, dict[str, object]] | None:
+    """Snapshot all Windows processes ``{pid: {ppid, name, start_time}}`` via one ``NtQuerySystemInformation`` call.
+
+    Returns ``None`` if the native NT query is unavailable so callers can fall
+    back to Toolhelp32 enumeration.
+    """
+    global _WIN_NT_QUERY, _WIN_NT_STRUCTS, _WIN_NT_BUF_SIZE
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        if _WIN_NT_QUERY is None or _WIN_NT_STRUCTS is None:
+            class _UnicodeString(ctypes.Structure):
+                _fields_ = [
+                    ("length", wintypes.USHORT),
+                    ("maximum_length", wintypes.USHORT),
+                    ("buffer", ctypes.c_void_p),
+                ]
+
+            class _SystemProcessInfo(ctypes.Structure):
+                _fields_ = [
+                    ("next", wintypes.ULONG),
+                    ("threads", wintypes.ULONG),
+                    ("private", ctypes.c_longlong),
+                    ("faults", wintypes.ULONG),
+                    ("watermark", wintypes.ULONG),
+                    ("cycles", ctypes.c_ulonglong),
+                    ("created", ctypes.c_longlong),
+                    ("user", ctypes.c_longlong),
+                    ("kernel", ctypes.c_longlong),
+                    ("image", _UnicodeString),
+                    ("priority", ctypes.c_long),
+                    ("pid", ctypes.c_void_p),
+                    ("ppid", ctypes.c_void_p),
+                ]
+
+            query = getattr(ctypes, "WinDLL")("ntdll", use_last_error=True).NtQuerySystemInformation
+            query.argtypes = [ctypes.c_int, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
+            query.restype = ctypes.c_long
+            _WIN_NT_QUERY = query
+            _WIN_NT_STRUCTS = (_SystemProcessInfo, ctypes.sizeof(_SystemProcessInfo))
+
+        query_fn: object = _WIN_NT_QUERY
+        info_cls, struct_size = _WIN_NT_STRUCTS
+        size = _WIN_NT_BUF_SIZE
+        while True:
+            buf = ctypes.create_string_buffer(size)
+            needed = wintypes.ULONG()
+            status = query_fn(5, buf, size, ctypes.byref(needed))  # type: ignore[operator]
+            if status == 0:
+                if size > _WIN_NT_BUF_SIZE:
+                    _WIN_NT_BUF_SIZE = size
+                break
+            if status & 0xFFFFFFFF != 0xC0000004 or size >= 1 << 26:
+                return None
+            size = max(size * 2, int(needed.value) + 65536)
+
+        table: dict[int, dict[str, object]] = {}
+        offset = 0
+        while offset + struct_size <= size:
+            entry = info_cls.from_buffer(buf, offset)
+            pid = int(entry.pid or 0)
+            ppid = int(entry.ppid or 0)
+            if entry.image.buffer and entry.image.length:
+                raw = ctypes.string_at(entry.image.buffer, entry.image.length).decode("utf-16-le", errors="ignore")
+                name = os.path.basename(raw).lower()
+            else:
+                name = ""
+            table[pid] = {
+                "ppid": ppid,
+                "name": name,
+                "start_time": str(entry.created) if entry.created else None,
+            }
+            if not entry.next:
+                break
+            offset += entry.next
+        return table
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def _start_time_posix(pid: int) -> str | None:

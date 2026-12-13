@@ -24,31 +24,44 @@ _ERROR_NO_MORE_FILES = 18
 _native: Any = ctypes
 
 
-def _processes() -> list[tuple[int, str]]:
-    class ProcessEntry(ctypes.Structure):
-        _fields_ = [
-            ("size", wintypes.DWORD), ("usage", wintypes.DWORD),
-            ("pid", wintypes.DWORD), ("heap", ctypes.c_void_p),
-            ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
-            ("parent", wintypes.DWORD), ("priority", wintypes.LONG),
-            ("flags", wintypes.DWORD), ("image", wintypes.WCHAR * 260),
-        ]
+class _ProcessEntry(ctypes.Structure):
+    _fields_ = [
+        ("size", wintypes.DWORD), ("usage", wintypes.DWORD),
+        ("pid", wintypes.DWORD), ("heap", ctypes.c_void_p),
+        ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+        ("parent", wintypes.DWORD), ("priority", wintypes.LONG),
+        ("flags", wintypes.DWORD), ("image", wintypes.WCHAR * 260),
+    ]
 
+
+_KERNEL32: Any = None
+
+
+def _kernel32() -> Any:
+    global _KERNEL32
+    if _KERNEL32 is not None:
+        return _KERNEL32
     kernel = _native.WinDLL("kernel32", use_last_error=True)
     kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
     kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
     for name in ("Process32FirstW", "Process32NextW"):
         function = getattr(kernel, name)
-        function.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry)]
+        function.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry)]
         function.restype = wintypes.BOOL
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
+    _KERNEL32 = kernel
+    return kernel
+
+
+def _processes() -> list[tuple[int, str]]:
+    kernel = _kernel32()
     handle = kernel.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
     if not handle or handle == ctypes.c_void_p(-1).value:
         raise MuxObservationUnavailable("Native mux process enumeration is unavailable")
     try:
-        entry = ProcessEntry()
-        entry.size = ctypes.sizeof(entry)
+        entry = _ProcessEntry()
+        entry.size = ctypes.sizeof(_ProcessEntry)
         if not kernel.Process32FirstW(handle, ctypes.byref(entry)):
             raise MuxObservationUnavailable("Native mux process enumeration is incomplete")
         result = []

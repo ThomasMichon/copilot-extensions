@@ -289,29 +289,18 @@ class ManagedMuxCache:
         except OSError:
             yield
 
-    def _persist_locked(self) -> None:
-        """Best-effort atomic snapshot write. Caller already holds
-        ``_lock`` **and** :meth:`_interprocess_lock`.
+    def _persist_locked(self, *, disk_entries: dict[tuple[str, str], dict] | None = None) -> None:
+        """Best-effort atomic snapshot write (caller holds ``_lock`` and ``_interprocess_lock``).
 
-        Merges this process's in-memory entries with whatever is currently
-        on disk (keeping the higher ``mapping_revision`` per key) rather
-        than blindly overwriting the file with only this process's own
-        view: the resident-monitor handoff can briefly run an old
-        (retiring) and a new monitor process concurrently, each with its
-        own in-memory ``ManagedMuxCache`` sharing this same
-        ``persist_path``. A blind overwrite from an old process's in-flight
-        handler could otherwise clobber a newer monitor's already-persisted
-        mapping for a key the old process never learned about, or hadn't
-        yet seen the latest revision for. Combined with
-        :meth:`_interprocess_lock` wrapping this call, the read-merge-write
-        sequence below is now also serialized against another process
-        doing the same.
+        Merges in-memory entries with persisted entries (keeping highest
+        ``mapping_revision`` per key) so overlapping blue/green monitors never
+        clobber a newer process's persisted revisions.
         """
         if self._persist_path is None:
             return
         try:
             self._persist_path.parent.mkdir(parents=True, exist_ok=True)
-            merged = dict(self._read_persisted_entries())
+            merged = dict(disk_entries if disk_entries is not None else self._read_persisted_entries())
             for key, entry in self._entries.items():
                 current = merged.get(key)
                 if current is None or entry["mapping_revision"] >= current["mapping_revision"]:
@@ -380,8 +369,10 @@ class ManagedMuxCache:
             if self._closed:
                 return {"applied": False, "reason": "closed"}
             current = self._entries.get(key)
+            disk_entries: dict[tuple[str, str], dict] | None = None
             if self._persist_path is not None:
-                disk_current = self._read_persisted_entries().get(key)
+                disk_entries = self._read_persisted_entries()
+                disk_current = disk_entries.get(key)
                 if disk_current is not None and (
                     current is None
                     or disk_current["mapping_revision"] > current["mapping_revision"]
@@ -395,7 +386,7 @@ class ManagedMuxCache:
                     "current_revision": current["mapping_revision"],
                 }
             self._entries[key] = entry
-            self._persist_locked()
+            self._persist_locked(disk_entries=disk_entries)
         return {"applied": True, "revision": revision}
 
     def get(self, project: str, worktree_id: str) -> dict | None:
