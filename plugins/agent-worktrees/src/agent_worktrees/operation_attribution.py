@@ -56,6 +56,59 @@ def preflight_strict_codename(
                 os.environ[identity_github.REQUIRE_ENCRYPTED_ENV] = prev
 
 
+def resolve_project_default_slug(
+    project: str | None, active_cfg: cfg.Config | None = None
+) -> str:
+    """Resolve the qualified ``owner/name`` slug configured for ``project``."""
+    if not project:
+        return ""
+    proj_cfg = core._load_project_cfg(project, active_cfg)
+    if proj_cfg is not None:
+        slug = (proj_cfg.default_repo.pr.repository or "").strip()
+        if slug:
+            return slug
+    try:
+        from . import repos
+
+        reg = repos.read_registry()
+        entry = reg.repos.get(project)
+        if entry is not None and entry.remote:
+            return core._remote_slug(entry.remote)
+    except Exception:
+        pass
+    return ""
+
+
+def pr_matches_target(
+    pr: object,
+    owner_project: str | None,
+    norm_slug: str,
+    target_host: str,
+    *,
+    project_slug: str = "",
+) -> bool:
+    """Match ``pr`` against ``norm_slug`` and ``target_host``, normalizing legacy bindings."""
+    from . import tracking
+
+    if not isinstance(pr, tracking.PRRecord):
+        return False
+    raw_repo = (pr.repo or "").strip()
+    eff_slug = raw_repo
+    if not raw_repo:
+        eff_slug = project_slug
+    elif (
+        "/" not in raw_repo
+        and owner_project
+        and raw_repo.casefold() == owner_project.strip().casefold()
+    ):
+        if not project_slug:
+            return False
+        eff_slug = project_slug
+    if eff_slug and eff_slug.casefold() != norm_slug:
+        return False
+    return core._pr_matches_host(pr, target_host, repo_slug_override=(eff_slug or norm_slug))
+
+
 def select_branch_pr_or_owner(
     records: list[object],
     norm_slug: str,
@@ -63,6 +116,8 @@ def select_branch_pr_or_owner(
     *,
     target_host: str,
     eff_include_branch_pr: bool,
+    target_project: str | None = None,
+    project_slug: str = "",
 ) -> tuple[object, object]:
     """Select ``(source_rec, matched_pr)`` for ``head_branch``, preferring active owners."""
     from . import tracking
@@ -75,11 +130,14 @@ def select_branch_pr_or_owner(
     for item in records:
         if not isinstance(item, tracking.WorktreeRecord):
             continue
+        rec_proj = item.repo or target_project
         for pr in item.prs:
-            if (
-                pr.branch == clean_head
-                and (not pr.repo or pr.repo.strip().casefold() == norm_slug)
-                and core._pr_matches_host(pr, target_host)
+            if pr.branch == clean_head and pr_matches_target(
+                pr,
+                rec_proj,
+                norm_slug,
+                target_host,
+                project_slug=project_slug,
             ):
                 is_terminal = (
                     bool(pr.closed_at)

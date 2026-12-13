@@ -387,15 +387,18 @@ def _resolve_remote_default_branch(
     try:
         proc = run_fn(cmd, **kwargs)
     except TypeError:
-        proc = run_fn(
-            cmd,
-            env=run_env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+        try:
+            proc = run_fn(
+                cmd,
+                env=run_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+        except Exception:
+            return None
+    except Exception:
         return None
     if proc.returncode != 0:
         return None
@@ -505,6 +508,26 @@ def resolve_pr_fill_body_and_base(
                         f"{gh_mb!r} is unavailable locally"
                     )
         if base_ref is None:
+            api_default = _resolve_remote_default_branch(
+                gh_executable, target_slug, target_host, env=env, runner=runner
+            )
+            if api_default:
+                for cand in (f"{base_remote}/{api_default}", api_default):
+                    if (
+                        _git_stdout(
+                            git_dir, "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}"
+                        )
+                        is not None
+                    ):
+                        base_ref = cand
+                        resolved_base = api_default
+                        break
+                if base_ref is None:
+                    raise ValueError(
+                        f"Cannot autofill PR description: repository default branch "
+                        f"{api_default!r} is unavailable locally"
+                    )
+        if base_ref is None:
             sym = _git_stdout(
                 git_dir, "symbolic-ref", "--quiet", f"refs/remotes/{base_remote}/HEAD"
             )
@@ -522,27 +545,10 @@ def resolve_pr_fill_body_and_base(
                         resolved_base = sym_branch
                         break
         if base_ref is None:
-            api_default = _resolve_remote_default_branch(
-                gh_executable, target_slug, target_host, env=env, runner=runner
+            raise ValueError(
+                "Cannot determine repository default branch for PR autofill; "
+                "set remote HEAD or pass --base explicitly"
             )
-            if not api_default:
-                raise ValueError(
-                    "Cannot determine repository default branch for PR autofill; "
-                    "set remote HEAD or pass --base explicitly"
-                )
-            for cand in (f"{base_remote}/{api_default}", api_default):
-                if (
-                    _git_stdout(git_dir, "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}")
-                    is not None
-                ):
-                    base_ref = cand
-                    resolved_base = api_default
-                    break
-            if base_ref is None:
-                raise ValueError(
-                    f"Cannot autofill PR description: repository default branch {api_default!r} "
-                    "is unavailable locally"
-                )
 
     raw_log = (
         _git_stdout(

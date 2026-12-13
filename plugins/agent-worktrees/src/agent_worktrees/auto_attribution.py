@@ -193,18 +193,21 @@ def _prcfg_host(prcfg: cfg.PRConfig) -> str:
     return ""
 
 
-def _pr_matches_host(pr: tracking.PRRecord, target_host: str) -> bool:
+def _pr_matches_host(
+    pr: tracking.PRRecord, target_host: str, *, repo_slug_override: str = ""
+) -> bool:
     want = _canonicalize_authority(target_host)
     if not want:
         return True
+    eff_repo_slug = repo_slug_override or (pr.repo or "")
     if pr.url:
-        u_host = _canonicalize_authority(pr.url, repo_slug=(pr.repo or ""))
+        u_host = _canonicalize_authority(pr.url, repo_slug=eff_repo_slug)
         if u_host:
             return u_host == want
     obs_base = getattr(pr, "head_observed_api_base", "") or ""
     if obs_base:
         obs_host = _canonicalize_authority(
-            obs_base, provider_name=(pr.provider or ""), repo_slug=(pr.repo or "")
+            obs_base, provider_name=(pr.provider or ""), repo_slug=eff_repo_slug
         )
         if obs_host:
             return obs_host == want
@@ -324,10 +327,12 @@ def _find_target_pr_and_owner(
     head_branch: str | None = None,
     target_host: str = "",
     include_branch_pr: bool = True,
+    active_cfg: cfg.Config | None = None,
 ) -> tuple[tracking.WorktreeRecord | None, tracking.PRRecord | None]:
     if not target_project:
         return None, None
     norm_slug = target_slug.strip().casefold()
+    proj_slug = operation_attribution.resolve_project_default_slug(target_project, active_cfg)
     try:
         records = tracking.list_records(
             cfg.tracking_dir(target_project), repo_filter=target_project, copy_records=False
@@ -336,11 +341,10 @@ def _find_target_pr_and_owner(
         return None, None
     if pr_number is not None:
         for rec in records:
+            rec_proj = rec.repo or target_project
             for pr in rec.prs:
-                if (
-                    pr.number == pr_number
-                    and (not pr.repo or pr.repo.strip().casefold() == norm_slug)
-                    and _pr_matches_host(pr, target_host)
+                if pr.number == pr_number and operation_attribution.pr_matches_target(
+                    pr, rec_proj, norm_slug, target_host, project_slug=proj_slug
                 ):
                     return rec, pr
     eff_include_branch_pr = include_branch_pr and (pr_number is None)
@@ -352,6 +356,8 @@ def _find_target_pr_and_owner(
             clean_head,
             target_host=target_host,
             eff_include_branch_pr=eff_include_branch_pr,
+            target_project=target_project,
+            project_slug=proj_slug,
         )
         return (
             rec_obj if isinstance(rec_obj, tracking.WorktreeRecord) else None,
@@ -422,6 +428,7 @@ def resolve_source_and_agent_records(
         head_branch=head_branch,
         target_host=target_host,
         include_branch_pr=include_branch_pr,
+        active_cfg=config,
     )
     if (
         pr_owner is not None
