@@ -9,7 +9,7 @@ import re
 from typing import Any
 
 from . import attention
-from .repository_activity import review_evidence
+from .repository_activity import commit_precedes_head, review_evidence
 from .repository_contract import RepositoryIdentity
 from .repository_subscriptions import RESPONSE_BYTES, _integer
 
@@ -83,9 +83,15 @@ def _activity(
         row = max(decisive or matching, key=lambda item: item[:2])[2]
         return attention.ReviewActivity(reviewer, "head-reviewed", row["id"]), row, None
     selected = max(reviews, key=lambda item: item[:2])
-    if any(item[3] not in activity["candidate_reviews"] for item in reviews):
+    all_in_candidates = all(item[3] in activity["candidate_reviews"] for item in reviews)
+    if not all_in_candidates and any(
+        item[3] not in activity["candidate_reviews"]
+        and not commit_precedes_head(facts, item[2]["commit_id"])
+        for item in reviews
+    ):
         return attention.ReviewActivity(reviewer, "order-unknown", selected[1]), None, None
-    return attention.ReviewActivity(reviewer, "updated", selected[1]), selected[2], None
+    basis = "observed-before-candidate" if all_in_candidates else "commit-precedes-head"
+    return attention.ReviewActivity(reviewer, "updated", selected[1]), selected[2], basis
 
 
 def projection(
@@ -110,6 +116,7 @@ def projection(
     projected: list[attention.Attention] = []
     rows: dict[int, dict[str, Any]] = {}
     reviews: dict[int, dict[str, Any] | None] = {}
+    review_bases: dict[int, str | None] = {}
     for pull in repository["pulls"] if repository is not None else ():
         number, facts, activity = pull["number"], pull["facts"], pull["activity"]
         if not pull["member"]:
@@ -153,6 +160,7 @@ def projection(
             result["unavailable"].append({"pr": number, "reason": item.reasons[0]})
         projected.append(item)
         rows[number], reviews[number] = pull, original
+        review_bases[number] = review_reason if review.status == "updated" else None
     ordered = attention.rank(projected, now=now, aging_seconds=300)
     actions = []
     for item in ordered:
@@ -169,7 +177,10 @@ def projection(
             "actor": pull["facts"]["author"] if rebase else reviewer,
             "actor_role": "author" if rebase else "reviewer", "reasons": list(item.reasons),
             "candidate": asdict(item.candidate), "cause": cause, "review": original,
-            "review_basis": "observed-before-candidate" if "follow-up" in item.reasons else None,
+            "review_basis": (
+                review_bases[item.key.number] or "observed-before-candidate"
+                if "follow-up" in item.reasons else None
+            ),
             "pending_since": item.pending_since, "observed_at": item.observed_at,
             "expires_at": item.expires_at, "priority": item.priority,
         }

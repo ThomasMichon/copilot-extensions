@@ -538,3 +538,59 @@ def test_query_page_cursor_and_actual_scope_are_not_persistent_effects(tmp_path:
         request(selected, after=1)
     with pytest.raises(ValueError):
         selected[-1].execute("foreign", "consumer", "next-actions", {"reviewer": "reviewer"}, expires_at=10000)
+
+
+def test_verified_commit_ancestry_resolves_sub_poll_review_and_revise_loop(tmp_path: Path) -> None:
+    """First-ever poll seeing commit B after review on A resolves when commit_shas proves A -> B."""
+    selected = setup(tmp_path)
+    observe(
+        selected,
+        reviews=[verdict(state="REQUEST_CHANGES", commit_id=OLD)],
+        commit_shas=[OLD, HEAD],
+    )
+    reviewer_result = request(selected)
+    assert not reviewer_result["unavailable"]
+    [action] = reviewer_result["next_actions"]
+    assert action["action"] == "new_verdict"
+    assert action["reasons"] == ["follow-up"]
+    assert action["review_basis"] == "commit-precedes-head"
+    assert action["review"]["commit_id"] == OLD
+
+    audit_result = request(selected, "audit", number=7, reviewer="reviewer")
+    author_view = audit_result["pull"]["perspectives"]["author"]
+    assert author_view["action"] == "re_request_review"
+    assert author_view["reason"] == "changes-requested-on-earlier-head"
+
+
+def test_unproven_or_mismatched_commit_shas_remain_fail_closed(tmp_path: Path) -> None:
+    """Commits not strictly preceding head_sha in commit_shas stay review-order-unavailable."""
+    other = "d" * 40
+    # Review on a commit not in commit_shas[:-1] (e.g. ahead of head or orphaned by rebase).
+    selected = setup(tmp_path / "orphan")
+    observe(
+        selected,
+        reviews=[verdict(commit_id=OLD), verdict(id=10, commit_id=other)],
+        commit_shas=[OLD, HEAD],
+    )
+    assert request(selected)["unavailable"] == [{"pr": 7, "reason": "review-order-unavailable"}]
+    assert request(selected, "audit", number=7)["pull"]["perspectives"]["author"]["reason"] == (
+        "review-order-unknown"
+    )
+
+    # commit_shas that does not end at head_sha cannot prove ordering.
+    stale = setup(tmp_path / "stale")
+    observe(stale, reviews=[verdict(commit_id=OLD)], commit_shas=[OLD, other])
+    assert request(stale)["unavailable"] == [{"pr": 7, "reason": "review-order-unavailable"}]
+
+    # Malformed or duplicate commit_shas are rejected at snapshot decode time.
+    for bad in ([], ["not-a-sha"], [OLD, OLD], [f"{i:040x}" for i in range(251)]):
+        with pytest.raises(ValueError, match="commit history"):
+            decode_snapshot({
+                "schema": "agent-worktrees.pr-snapshot", "version": 1,
+                "provider": "gitea", "api_base": "https://forge.example", "repo": "owner/repo",
+                "pr": 7, "pr_state": "open", "merged": False,
+                "head_sha": HEAD, "base_sha": BASE, "base_ref": "main",
+                "mergeable": True, "checks_state": "", "title": "Synthetic", "draft": False,
+                "author": "author", "reviews": [], "reviews_complete": True,
+                "updated_at": "1970-01-01T00:01:00Z", "commit_shas": bad,
+            }, "owner/repo", 7)

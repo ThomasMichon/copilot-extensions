@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .repository_activity import ReviewEvidence, review_evidence
+from .repository_activity import ReviewEvidence, commit_precedes_head, review_evidence
 
 _CHANGES = frozenset(("REQUEST_CHANGES", "CHANGES_REQUESTED"))
 _IGNORED = frozenset(("PENDING", "REQUEST_REVIEW"))
@@ -86,12 +86,16 @@ def next_action(pull: dict[str, Any], *, now: int, max_age_seconds: int) -> dict
     standing = list(latest.values())
     earlier = [item for item in standing if item[1]["commit_id"] != head]
     # A different commit alone does not prove the review predates the cached
-    # head; require the cache to have observed it before this candidate.
+    # head; require prior cache observation or verified PR commit ancestry.
     candidates = activity.get("candidate_reviews")
     if earlier:
         if not isinstance(candidates, (list, tuple, set, frozenset)):
             return _result("unknown", "review-order-unknown", actor=author)
-        if any(item[0].signature not in candidates for item in earlier):
+        if any(
+            item[0].signature not in candidates
+            and not commit_precedes_head(facts, item[1]["commit_id"])
+            for item in earlier
+        ):
             return _result("unknown", "review-order-unknown", actor=author)
     changes = [item for item in standing if item[1]["state"] in _CHANGES]
     current = [item for item in changes if item[1]["commit_id"] == head]

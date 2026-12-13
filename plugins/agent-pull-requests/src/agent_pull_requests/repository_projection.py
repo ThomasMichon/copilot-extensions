@@ -62,6 +62,8 @@ def normalized(
         facts.update(
             reviews_complete=native.get("reviews_complete"), updated_at=native.get("updated_at"),
         )
+        if native.get("commit_shas") is not None:
+            facts["commit_shas"] = copy.deepcopy(native["commit_shas"])
     from .repository_state import facts as validate_facts
     validate_facts(facts, activity=activity)
     return facts

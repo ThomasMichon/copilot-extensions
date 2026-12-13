@@ -48,6 +48,22 @@ def review_evidence(row: dict[str, Any], observed_at: int) -> ReviewEvidence | N
     return ReviewEvidence(timestamp, row["id"], signature)
 
 
+def commit_precedes_head(facts: dict[str, Any], commit_id: str) -> bool:
+    """True only when verified PR commit order proves ``commit_id`` strictly precedes ``head_sha``."""
+    head = facts.get("head_sha")
+    commits = facts.get("commit_shas")
+    if (
+        not isinstance(head, str) or not _OID.fullmatch(head)
+        or not isinstance(commit_id, str) or not _OID.fullmatch(commit_id)
+        or commit_id == head
+        or not isinstance(commits, list) or len(commits) < 2
+        or commits[-1] != head
+        or any(not isinstance(oid, str) or not _OID.fullmatch(oid) for oid in commits)
+    ):
+        return False
+    return commit_id in commits[:-1]
+
+
 def extend_facts(value: dict[str, Any]) -> None:
     """Preserve prior facts without inventing their missing activity coverage."""
     value.update(reviews_complete=None, updated_at=None)
