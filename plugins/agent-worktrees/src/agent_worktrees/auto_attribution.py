@@ -473,6 +473,48 @@ def resolve_publication_marker(
     return attr.build_codename_marker(source_cname, root=root_cname, identity=enc_token)
 
 
+def resolve_fallback_marker(
+    target_repo_slug: str,
+    *,
+    pr_number: int | None = None,
+    head_branch: str | None = None,
+    target_host: str = "",
+    cwd: Path | None = None,
+    config: cfg.Config | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    """Return ``None`` under explicit anonymous policy, marker str if resolved, else ``""``."""
+    if not auto_attribution_enabled(environ=environ):
+        return ""
+    if not target_repo_slug or not _SLUG_RE.fullmatch(target_repo_slug.strip()):
+        return ""
+    active_cfg = config
+    if active_cfg is None:
+        try:
+            active_cfg = cfg.load_config()
+        except Exception:
+            active_cfg = None
+    _, _, _, _, matched_pr = resolve_source_and_agent_records(
+        target_repo_slug,
+        pr_number=pr_number,
+        head_branch=head_branch,
+        cwd=cwd,
+        config=active_cfg,
+    )
+    effective_mode, _ = _resolve_target_policy(target_repo_slug, active_cfg, matched_pr)
+    if effective_mode is False:
+        return None
+    return resolve_publication_marker(
+        target_repo_slug,
+        pr_number=pr_number,
+        head_branch=head_branch,
+        target_host=target_host,
+        cwd=cwd,
+        config=active_cfg,
+        environ=environ,
+    )
+
+
 def _supplied_marker_allowed_for_destination(
     marker: str,
     target_repo_slug: str,

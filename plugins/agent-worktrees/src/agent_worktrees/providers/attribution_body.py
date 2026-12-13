@@ -230,7 +230,7 @@ def restore_or_preserve_description(
     current: str,
     requested: str,
     *,
-    fallback_marker: str | Callable[[], str] = "",
+    fallback_marker: str | None | Callable[[], str | None] = "",
 ) -> str:
     """Ensure rewritten descriptions retain or restore valid source attribution."""
     from .. import auto_attribution
@@ -245,6 +245,9 @@ def restore_or_preserve_description(
         effective = original
     else:
         resolved_fb = fallback_marker() if callable(fallback_marker) else fallback_marker
+        if resolved_fb is None:
+            cleaned_anon = strip_unquoted_source_comments(requested)
+            return cleaned_anon.rstrip(" \t\r\n") if cleaned_anon != requested else requested
         effective = resolved_fb.strip()
     if not effective:
         return preserve_description(current, requested)

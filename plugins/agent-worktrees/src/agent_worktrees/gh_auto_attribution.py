@@ -15,6 +15,7 @@ from agent_procutil import no_window_kwargs
 
 from . import auto_attribution as core
 from . import repos
+from .gh_pr_fill import adjust_fill_flags, compose_pr_fill_body
 from .providers.attribution_body import restore_or_preserve_description
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -360,158 +361,42 @@ def _extract_cli_body_arg(
     return out, body_spec, tuple(selectors), head_branch, base_branch, fill_mode
 
 
-def _git_stdout(git_dir: Path, *git_args: str) -> str | None:
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(git_dir), *git_args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
-            timeout=5.0,
-            **no_window_kwargs(),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return proc.stdout if proc.returncode == 0 else None
-
-
-def _compose_pr_fill_body(
-    fill_mode: str,
-    target_slug: str,
-    *,
-    cwd: Path | None,
-    base_branch: str | None,
-    head_branch: str | None,
-) -> str:
-    resolved_cwd = (cwd or Path.cwd()).resolve()
-    source_rec, _, _, _, _ = core.resolve_source_and_agent_records(
-        target_slug, head_branch=head_branch, cwd=resolved_cwd
-    )
-    candidates: list[Path] = []
-    if source_rec is not None and source_rec.worktree_path:
-        candidates.append(Path(source_rec.worktree_path))
-    candidates.append(resolved_cwd)
-    git_dir = next(
-        (
-            p
-            for p in candidates
-            if p.is_dir()
-            and (_git_stdout(p, "rev-parse", "--is-inside-work-tree") or "").strip() == "true"
-        ),
-        None,
-    )
-    if git_dir is None:
-        return ""
-
-    clean_head = head_branch.split(":", 1)[-1].strip() if head_branch else ""
-    head_cands = [clean_head, f"origin/{clean_head}", "HEAD"] if clean_head else ["HEAD"]
-    head_ref: str | None = None
-    head_sha: str | None = None
-    for cand in head_cands:
-        sha = _git_stdout(git_dir, "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}")
-        if sha is not None:
-            head_ref, head_sha = cand, sha.strip()
-            break
-    if head_ref is None:
-        return ""
-
-    base_ref: str | None = None
-    if base_branch:
-        for cand in (f"origin/{base_branch}", base_branch):
-            if (
-                _git_stdout(git_dir, "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}")
-                is not None
-            ):
-                base_ref = cand
-                break
-    else:
-        remote_cands: list[str] = []
-        sym = _git_stdout(git_dir, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
-        if sym and sym.strip().startswith("refs/remotes/"):
-            remote_cands.append(sym.strip().removeprefix("refs/remotes/"))
-        remote_cands.extend(("origin/main", "origin/master", "origin/dev"))
-        for cand in remote_cands:
-            if (
-                _git_stdout(git_dir, "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}")
-                is not None
-            ):
-                base_ref = cand
-                break
-        if base_ref is None:
-            for cand in ("main", "master", "dev"):
-                sha = _git_stdout(
-                    git_dir, "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}"
-                )
-                if sha is not None and sha.strip() != head_sha:
-                    base_ref = cand
-                    break
-
-    raw_log = (
-        _git_stdout(
-            git_dir, "log", "--reverse", "--format=%x1e%s%x1f%b", f"{base_ref}..{head_ref}"
-        )
-        if base_ref is not None
-        else _git_stdout(git_dir, "log", "-1", "--format=%x1e%s%x1f%b", head_ref)
-    )
-    commits: list[tuple[str, str]] = []
-    for rec in (raw_log or "").split("\x1e"):
-        if "\x1f" not in rec:
-            continue
-        subj, cbody = rec.split("\x1f", 1)
-        if subj.strip() or cbody.strip():
-            commits.append((subj.strip(), cbody.strip()))
-    if not commits:
-        return ""
-
-    def _indent(text: str) -> str:
-        return "\n".join(f"  {ln}" if ln.strip() else "" for ln in text.splitlines())
-
-    if len(commits) == 1:
-        subj, cbody = commits[0]
-        if fill_mode == "fill-verbose":
-            return f"- {subj}\n\n{_indent(cbody)}" if cbody else f"- {subj}"
-        return cbody
-    if fill_mode == "fill-first":
-        return commits[0][1]
-    if fill_mode == "fill":
-        return "\n".join(f"- {subj}" for subj, _ in commits)
-    return "\n\n".join(
-        f"- {subj}\n\n{_indent(cbody)}" if cbody else f"- {subj}" for subj, cbody in commits
-    )
-
-
-def _adjust_fill_flags(tokens: Sequence[str], *, has_title: bool) -> list[str]:
-    out: list[str] = []
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok == "--":
-            out.extend(tokens[i:])
-            break
-        if tok in _CLI_VALUED_FLAGS:
-            out.append(tok)
-            if i + 1 < len(tokens):
-                out.append(tokens[i + 1])
-                i += 2
-            else:
-                i += 1
-            continue
-        if tok in {"-f", "--fill", "--fill-first", "--fill-verbose"}:
-            if not has_title:
-                out.append("--fill" if tok == "--fill-verbose" else tok)
-            i += 1
-            continue
-        out.append(tok)
-        i += 1
-    return out
-
-
 def _read_body_spec(body_spec: tuple[str, str]) -> str:
     mode, value = body_spec
     if mode == "literal":
         return value
     return sys.stdin.read() if value == "-" else Path(value).read_bytes().decode("utf-8")
+
+
+def _parse_repo_spec_and_host(raw_spec: str, default_host: str) -> tuple[str, str] | None:
+    cand = raw_spec.strip()
+    if not cand:
+        return None
+    parts = [p for p in cand.split("/") if p]
+    if len(parts) == 3 and "." in parts[0]:
+        slug_cand = f"{parts[1]}/{parts[2]}"
+        if _SLUG_RE.fullmatch(slug_cand):
+            return slug_cand, parts[0]
+    if _SLUG_RE.fullmatch(cand):
+        return cand, default_host
+    return None
+
+
+def _split_global_gh_prefix(args: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Separate global ``gh`` options appearing before the subcommand."""
+    prefix: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--" or not tok.startswith("-"):
+            return prefix, list(args[i:])
+        if tok in _TOP_VALUED_FLAGS and i + 1 < len(args):
+            prefix.extend((tok, args[i + 1]))
+            i += 2
+            continue
+        prefix.append(tok)
+        i += 1
+    return prefix, []
 
 
 def _infer_slug_and_host(
@@ -534,16 +419,20 @@ def _infer_slug_and_host(
         elif tok.startswith("--repo="):
             cand_raw = tok.split("=", 1)[1].strip()
             idx += 1
+        elif len(tok) > 2 and tok.startswith("-R"):
+            cand_raw = tok[2:].lstrip("=").strip()
+            idx += 1
         else:
             idx += 1
         if cand_raw:
-            parts = [p for p in cand_raw.split("/") if p]
-            if len(parts) == 3 and "." in parts[0]:
-                slug_cand = f"{parts[1]}/{parts[2]}"
-                if _SLUG_RE.fullmatch(slug_cand):
-                    return slug_cand, parts[0]
-            if _SLUG_RE.fullmatch(cand_raw):
-                return cand_raw, default_host
+            parsed = _parse_repo_spec_and_host(cand_raw, default_host)
+            if parsed is not None:
+                return parsed
+    gh_repo = env.get("GH_REPO", "").strip()
+    if gh_repo:
+        parsed_env = _parse_repo_spec_and_host(gh_repo, default_host)
+        if parsed_env is not None:
+            return parsed_env
     if _SLUG_RE.fullmatch(target.strip()):
         return target.strip(), default_host
     try:
@@ -560,7 +449,7 @@ def _infer_slug_and_host(
 
 
 def _normalize_gh_api_tokens(gh_args: Sequence[str]) -> list[str]:
-    """Expand joined ``--raw-field=k=v`` / ``--field=k=v`` / ``-fk=v`` / ``-Fk=v`` tokens."""
+    """Expand joined ``-XPATCH`` / ``--raw-field=k=v`` / ``--field=k=v`` / ``-fk=v`` tokens."""
     norm: list[str] = []
     after_delim = False
     for tok in gh_args:
@@ -577,6 +466,8 @@ def _normalize_gh_api_tokens(gh_args: Sequence[str]) -> list[str]:
             norm.extend(("--field", tok.split("=", 1)[1]))
         elif len(tok) > 2 and tok[:2] in {"-f", "-F"} and "=" in tok[2:]:
             norm.extend((tok[:2], tok[2:]))
+        elif len(tok) > 2 and tok[:2] in {"-X", "-H", "-q", "-t"}:
+            norm.extend((tok[:2], tok[2:].lstrip("=")))
         else:
             norm.append(tok)
     return norm
@@ -753,14 +644,6 @@ def _prepare_gh_api_args(
         )
 
     updated = list(gh_args)
-    if body_field_idx is not None and body_spec is not None:
-        body_val = _read_body_spec(body_spec)
-        new_body = _transform_body(body_val, head_hint=head_field_val)
-        temp = _write_temp_body(new_body, cleanup)
-        updated[body_field_idx] = "-F"
-        updated[body_field_idx + 1] = f"body=@{temp}"
-        return updated
-
     if input_idx is not None and input_path is not None:
         raw_bytes = sys.stdin.buffer.read() if input_path == "-" else Path(input_path).read_bytes()
         try:
@@ -808,6 +691,14 @@ def _prepare_gh_api_args(
             return updated
         return raw_gh_args
 
+    if body_field_idx is not None and body_spec is not None:
+        body_val = _read_body_spec(body_spec)
+        new_body = _transform_body(body_val, head_hint=head_field_val)
+        temp = _write_temp_body(new_body, cleanup)
+        updated[body_field_idx] = "-F"
+        updated[body_field_idx + 1] = f"body=@{temp}"
+        return updated
+
     if is_item_create:
         synthesized = _transform_body("", head_hint=head_field_val)
         if synthesized:
@@ -829,32 +720,36 @@ def prepare_gh_invocation(
     args, saw_opt_out, seen_opts = _scan_gh_options(gh_args)
     if saw_opt_out:
         return args, []
-    if not core.auto_attribution_enabled() or len(args) < 2:
+    if not core.auto_attribution_enabled():
         return args, []
     if seen_opts & {"-h", "--help"}:
+        return args, []
+
+    global_prefix, sub_args = _split_global_gh_prefix(args)
+    if len(sub_args) < 2:
         return args, []
 
     run_fn = subprocess.run if runner is None else runner
     cleanup: list[Path] = []
 
     try:
-        if args[0] == "api":
-            return (
-                _prepare_gh_api_args(
-                    gh_executable, args, env=env, cwd=cwd, cleanup=cleanup, runner=run_fn
-                ),
-                cleanup,
+        if sub_args[0] == "api":
+            prepared_api = _prepare_gh_api_args(
+                gh_executable, sub_args, env=env, cwd=cwd, cleanup=cleanup, runner=run_fn
             )
+            return [*global_prefix, *prepared_api], cleanup
 
-        group, verb = args[0], args[1]
+        group, verb = sub_args[0], sub_args[1]
         if group not in {"pr", "issue"} or verb not in {"create", "edit", "comment", "review"}:
             return args, []
         if seen_opts & {"-w", "--web", "-e", "--editor"}:
             return args, []
 
-        default_slug, default_host = _infer_slug_and_host(target, args[2:], env)
+        default_slug, default_host = _infer_slug_and_host(
+            target, [*global_prefix, *sub_args[2:]], env
+        )
         stripped_tail, body_spec, selectors, head_branch, base_branch, fill_mode = (
-            _extract_cli_body_arg(args[2:], allow_fill=(group == "pr" and verb == "create"))
+            _extract_cli_body_arg(sub_args[2:], allow_fill=(group == "pr" and verb == "create"))
         )
         selector = selectors[0] if selectors else None
         eff_slug, eff_host, sel_num = _resolve_selector_target(
@@ -875,13 +770,13 @@ def prepare_gh_invocation(
                     tail = _insert_options_before_delimiter(
                         stripped_tail, ["--body-file", str(temp)]
                     )
-                    return [group, verb, *tail], cleanup
+                    return [*global_prefix, group, verb, *tail], cleanup
             if group == "pr" and verb == "create" and fill_mode is not None:
                 marker = core.resolve_publication_marker(
                     eff_slug, head_branch=head_branch, target_host=eff_dest_host, cwd=cwd
                 )
                 if marker:
-                    generated = _compose_pr_fill_body(
+                    generated = compose_pr_fill_body(
                         fill_mode,
                         eff_slug,
                         cwd=cwd,
@@ -892,9 +787,11 @@ def prepare_gh_invocation(
                         "", generated, fallback_marker=marker
                     )
                     temp = _write_temp_body(final_fill, cleanup)
-                    adjusted = _adjust_fill_flags(stripped_tail, has_title=has_title)
+                    adjusted = adjust_fill_flags(
+                        stripped_tail, _CLI_VALUED_FLAGS, has_title=has_title
+                    )
                     tail = _insert_options_before_delimiter(adjusted, ["--body-file", str(temp)])
-                    return [group, verb, *tail], cleanup
+                    return [*global_prefix, group, verb, *tail], cleanup
             return args, []
 
         if group == "issue" and verb == "edit" and len(selectors) > 1:
@@ -953,9 +850,11 @@ def prepare_gh_invocation(
 
         temp = _write_temp_body(final_body, cleanup)
         if group == "pr" and verb == "create" and fill_mode is not None:
-            stripped_tail = _adjust_fill_flags(stripped_tail, has_title=has_title)
+            stripped_tail = adjust_fill_flags(
+                stripped_tail, _CLI_VALUED_FLAGS, has_title=has_title
+            )
         tail = _insert_options_before_delimiter(stripped_tail, ["--body-file", str(temp)])
-        return [group, verb, *tail], cleanup
+        return [*global_prefix, group, verb, *tail], cleanup
     except Exception:
         for p in cleanup:
             p.unlink(missing_ok=True)

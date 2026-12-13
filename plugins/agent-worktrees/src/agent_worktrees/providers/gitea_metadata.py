@@ -43,7 +43,7 @@ def update(provider: Any, repo: str, number: int, *,
            title: str | None = None, description: str | None = None,
            reviewers: tuple[str, ...] = (), work_items: tuple[str | int, ...] = (),
            origin: Any = None, wip_title_prefixes: tuple[str, ...] = (),
-           fallback_marker: str | Callable[[], str] = "") -> dict[str, Any]:
+           fallback_marker: str | None | Callable[[], str | None] = "") -> dict[str, Any]:
     """Preserve source and draft state, confirming each selected action separately."""
     actions: dict[str, dict[str, Any]] = {
         key: {"status": "not_attempted"}

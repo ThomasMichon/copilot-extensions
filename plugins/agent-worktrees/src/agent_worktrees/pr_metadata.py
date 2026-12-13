@@ -62,8 +62,8 @@ def update_metadata(config: Config, repo: str, number: int, *, title: str | None
     from . import auto_attribution, pr_publication_labels as labels
 
     config = labels.activate(config, publication_origin, publication_labels)
-    fallback_marker: str | Callable[[], str] = (
-        (lambda: auto_attribution.resolve_publication_marker(repo, pr_number=number, config=config))
+    fallback_marker: str | None | Callable[[], str | None] = (
+        (lambda: auto_attribution.resolve_fallback_marker(repo, pr_number=number, config=config))
         if body is not None and auto_attribution.auto_attribution_enabled()
         else ""
     )
@@ -77,7 +77,7 @@ def update(config: Config, repo: str, number: int, *, title: str | None = None,
            description: str | None = None, reviewers: tuple[str, ...] = (),
            work_items: tuple[str | int, ...] = (),
            origin: PublicationOrigin | None = None,
-           fallback_marker: str | Callable[[], str] = "") -> dict[str, Any]:
+           fallback_marker: str | None | Callable[[], str | None] = "") -> dict[str, Any]:
     """Resolve target policy/auth and update metadata without pushing or creating.
 
     Reviewers are explicit ADO identity GUIDs; work items are organization-wide

@@ -39,7 +39,7 @@ def update(
     reviewers: tuple[str, ...] = (),
     work_items: tuple[str | int, ...] = (),
     origin: Any = None,
-    fallback_marker: str | Callable[[], str] = "",
+    fallback_marker: str | None | Callable[[], str | None] = "",
     run: Callable[..., subprocess.CompletedProcess[str]],
 ) -> dict[str, Any]:
     """Update selected existing fields, never replaying an uncertain dispatch."""

@@ -488,3 +488,119 @@ def test_round3_joined_fields_null_patch_multi_issue_backticks_and_registry(
         guids = {entry["guid"] for entry in reg_doc["guids"]}
         assert auto_attribution.AUTO_ATTRIBUTION_GUID in guids
 
+    # 7. Round 4: `-XPATCH`, `--input` priority over `-f` query params, global `-R` + `GH_REPO`,
+    #    and provider-level anonymous (`attribution_mode='false'`) description update!
+    from agent_worktrees import providers, tracking
+    from agent_worktrees.providers import github_metadata
+
+    pr_marker = (
+        "<!-- agent-worktrees:source codename=bright-sprocket-3c4d root=steady-relay-1a2b -->"
+    )
+
+    def pr_runner(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd, 0, json.dumps({"body": f"Orig\n\n{pr_marker}\n"}), ""
+        )
+
+    # 7a. `-XPATCH` joined method flag + `--input` prioritized over `-f body=query`!
+    in_patch = tmp_path / "in-patch.json"
+    in_patch.write_text(json.dumps({"body": "Updated via JSON input"}), encoding="utf-8")
+    xpatch_args, c_xp = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        [
+            "api",
+            "repos/example/target-repo/pulls/16286",
+            "-XPATCH",
+            "-f",
+            "body=query-param-untouched",
+            "--input",
+            str(in_patch),
+        ],
+        env={},
+        cwd=agent_dir,
+        runner=pr_runner,
+    )
+    try:
+        assert "-f" in xpatch_args and "body=query-param-untouched" in xpatch_args
+        xp_payload = json.loads(
+            Path(xpatch_args[xpatch_args.index("--input") + 1]).read_text("utf-8")
+        )
+        assert published_marker(xp_payload["body"]) == pr_marker
+    finally:
+        for p in c_xp:
+            p.unlink(missing_ok=True)
+
+    # 7b. Global `-R` before subcommand and `GH_REPO` override credential target!
+    glob_args, c_gl = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "internal/control-repo",
+        ["-R", "example/target-repo", "pr", "edit", "16286", "--body", "Via global -R"],
+        env={},
+        cwd=agent_dir,
+        runner=pr_runner,
+    )
+    try:
+        assert glob_args[:4] == ["-R", "example/target-repo", "pr", "edit"]
+        gl_text = Path(glob_args[glob_args.index("--body-file") + 1]).read_text("utf-8")
+        assert published_marker(gl_text) == pr_marker
+    finally:
+        for p in c_gl:
+            p.unlink(missing_ok=True)
+
+    gh_repo_args, c_gr = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "internal/control-repo",
+        ["pr", "comment", "16286", "--body", "Via GH_REPO"],
+        env={"GH_REPO": "example/target-repo"},
+        cwd=agent_dir,
+    )
+    try:
+        gr_text = Path(gh_repo_args[gh_repo_args.index("--body-file") + 1]).read_text("utf-8")
+        assert published_marker(gr_text) == pr_marker
+    finally:
+        for p in c_gr:
+            p.unlink(missing_ok=True)
+
+    # 7c. Provider-level anonymous PR (`attribution_mode='false'`) updates cleanly without marker!
+    src_yaml = tmp_path / "tracking" / "target-repo" / "bright-sprocket-3c4d.yaml"
+    rec = tracking.load_record(src_yaml)
+    tracking.stamp_frozen_attribution(rec.prs[0], attribution=False, explicit=True)
+    tracking.save_record(rec, src_yaml)
+    assert (
+        auto_attribution.resolve_fallback_marker("example/target-repo", pr_number=16286) is None
+    )
+    anon_pr: dict[str, object] = {
+        "number": 16286,
+        "base": {"repo": {"full_name": "example/target-repo"}},
+        "state": "open",
+        "merged": False,
+        "draft": False,
+        "title": "Anon PR",
+        "body": "Initial anonymous body",
+        "head": {"sha": "a" * 40},
+    }
+
+    def anon_gh_cli(args: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        if "PATCH" in args:
+            anon_pr.update(json.loads(str(kw["input_text"])))
+        return subprocess.CompletedProcess(
+            args, 0, "HTTP/2 200\r\n\r\n" + json.dumps(anon_pr), ""
+        )
+
+    anon_upd = github_metadata.update(
+        providers.get_provider("github"),
+        "example/target-repo",
+        16286,
+        token="tok",
+        description="Updated anonymous body",
+        fallback_marker=lambda: auto_attribution.resolve_fallback_marker(
+            "example/target-repo", pr_number=16286
+        ),
+        run=anon_gh_cli,
+    )
+    assert anon_upd["ok"] is True
+    assert anon_pr["body"] == "Updated anonymous body"
+    assert published_marker(str(anon_pr["body"])) is None
+
+
