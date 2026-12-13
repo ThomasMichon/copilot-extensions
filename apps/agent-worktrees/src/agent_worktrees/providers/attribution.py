@@ -45,12 +45,15 @@ _FIELD_RE = re.compile(r"(\w+)=(\S+)")
 def build_marker(
     worktree_id: str,
     *,
+    agent_worktree: str = "",
     machine: str = "",
     session: str = "",
     head: str = "",
 ) -> str:
     """Build the hidden source-attribution comment for a PR body."""
     parts = [f"worktree={worktree_id}"]
+    if agent_worktree and agent_worktree != worktree_id:
+        parts.append(f"agent_worktree={agent_worktree}")
     if machine:
         parts.append(f"machine={machine}")
     if session:

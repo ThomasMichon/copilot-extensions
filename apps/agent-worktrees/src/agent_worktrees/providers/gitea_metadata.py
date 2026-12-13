@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from collections.abc import Callable
 from typing import Any
 
 from ..pr_contract import _BUILTIN_WIP_PREFIXES, _SERVER_NATIVE_WIP_PREFIXES, title_is_wip
-from .attribution_body import preserve_description, published_marker
+from .attribution_body import marker_snapshot, restore_or_preserve_description
 from .base import ProviderError, reject_copilot_mention
 
 _FAILURES = (ValueError, OSError, ProviderError, subprocess.SubprocessError)
@@ -41,7 +42,10 @@ def update(provider: Any, repo: str, number: int, *,
            api_base: str = "", token: str | None = None,
            title: str | None = None, description: str | None = None,
            reviewers: tuple[str, ...] = (), work_items: tuple[str | int, ...] = (),
-           origin: Any = None, wip_title_prefixes: tuple[str, ...] = ()) -> dict[str, Any]:
+           origin: Any = None, wip_title_prefixes: tuple[str, ...] = (),
+           fallback_marker: str | Callable[[], str | None] | None = "",
+           attribution_override: bool | None = None,
+           policy_config: Any = None) -> dict[str, Any]:
     """Preserve source and draft state, confirming each selected action separately."""
     actions: dict[str, dict[str, Any]] = {
         key: {"status": "not_attempted"}
@@ -97,7 +101,7 @@ def update(provider: Any, repo: str, number: int, *,
             or not isinstance(full_name, str) or full_name.casefold() != repo.casefold()
             or data.get("state") != "open" or data.get("merged") is not False
             or not isinstance(data.get("title"), str)
-            or data.get("body") is not None and not isinstance(data["body"], str)
+            or (data.get("body") is not None and not isinstance(data["body"], str))
         ):
             raise ProviderError("Gitea metadata needs authoritative same-target active PR evidence")
         return data
@@ -111,7 +115,22 @@ def update(provider: Any, repo: str, number: int, *,
             _title_safe(initial["title"], title, initial["draft"], wip_title_prefixes)
             desired["title"] = title
         if description is not None:
-            desired["description"] = preserve_description(initial.get("body") or "", description)
+            from .. import auto_attribution
+
+            sanitized_cur, eff_fb = auto_attribution.prepare_native_metadata_current_and_fallback(
+                initial.get("body") or "",
+                description,
+                repo,
+                number,
+                provider_name="gitea",
+                raw_host=api_base,
+                fallback_marker=fallback_marker,
+                attribution_override=attribution_override,
+                config=policy_config,
+            )
+            desired["description"] = restore_or_preserve_description(
+                sanitized_cur, description, fallback_marker=eff_fb
+            )
     except _FAILURES as exc:
         result["error"] = str(exc)
         return result
@@ -125,7 +144,7 @@ def update(provider: Any, repo: str, number: int, *,
                 if type(before.get("draft")) is not bool or before["draft"] != initial["draft"]:
                     raise ProviderError("Native draft state changed; reconcile before updating title")
                 _title_safe(before["title"], value, before["draft"], wip_title_prefixes)
-            elif published_marker(before.get("body") or "") != published_marker(initial.get("body") or ""):
+            elif marker_snapshot(before.get("body") or "") != marker_snapshot(initial.get("body") or ""):
                 raise ProviderError("Original source attribution changed; reconcile before updating")
             if before.get(field) == value:
                 actions[key] = {"status": "confirmed", "changed": False}
