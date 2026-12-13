@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -457,3 +458,94 @@ def cmd_push(args: argparse.Namespace) -> int:
             return output._json_error(str(exc))
         output.err(str(exc))
         return 1
+
+
+def run_foreign_branch_create_pr(
+    args: argparse.Namespace,
+    *,
+    worktree_id: str,
+    config: cfg.Config,
+    target_repo_arg: str,
+    from_branch: str,
+    body: str | None,
+    use_json: bool,
+    refuse: Callable[[str, int], int],
+    warn_publication_labels: Callable[[dict[str, Any]], None],
+) -> int:
+    """Execute ``create-pr --from-branch`` against a registered foreign repo."""
+    if getattr(args, "dry_run", False) or getattr(args, "no_open", False):
+        msg = (
+            "create-pr: --from-branch opens a real PR immediately "
+            "(there is no local squash/push step to preview or "
+            "skip) -- --dry-run and --no-open are not meaningful "
+            "with it."
+        )
+        return output._json_error(msg) if use_json else refuse(msg, 2)
+    title = (args.title or "").strip()
+    if not title:
+        msg = (
+            "create-pr: --from-branch has no local commit history "
+            "to derive a title from (unlike the local path) -- "
+            "pass a non-blank --title explicitly."
+        )
+        return output._json_error(msg) if use_json else refuse(msg, 2)
+
+    from . import pr_foreign_create
+
+    result = pr_foreign_create.create_foreign_pr_from_branch(
+        worktree_id,
+        config,
+        target_repo=target_repo_arg,
+        from_branch=from_branch,
+        title=title,
+        body=body or "",
+        draft=getattr(args, "draft", False) or getattr(args, "hold", False),
+        attribution=(False if getattr(args, "no_attribution", False) else None),
+        new=getattr(args, "new", False),
+        publication_origin=getattr(args, "publication_origin", None),
+        publication_labels=tuple(getattr(args, "publication_label", ())),
+        source_workspace=getattr(args, "source_workspace", None),
+        expected_head=getattr(args, "expected_head", None),
+    )
+    if result.get("error"):
+        if use_json:
+            output._json_output(result)
+        else:
+            output.err(str(result["error"]))
+        return 2
+    if result.get("pr_opened") and (result.get("url") or result.get("number")):
+        from . import job_orchestration_cli
+
+        fb = str(result.get("repo") or target_repo_arg or "")
+        job_orchestration_cli.record_emergent_pr(result, fallback_repo=fb)
+    if result.get("reused"):
+        from . import auto_attribution as _aa
+
+        _aa.sync_reused_pr_metadata(
+            config,
+            result,
+            args=args,
+            repo=target_repo_arg,
+            title=title,
+            body=body,
+            warn=output.warn,
+        )
+    if use_json:
+        output._json_output(result)
+    else:
+        verb = "Reused existing" if result.get("reused") else "Opened"
+        warn_publication_labels(result)
+        output.ok(
+            f"{verb} PR #{result.get('number')} via foreign-repo "
+            f"create: {result.get('url', '')}"
+        )
+        print(f"  head/base: {result.get('head')} -> {result.get('base')}")
+        if result.get("pr_label_error"):
+            output.warn(
+                f"PR opened, but a label did not apply: "
+                f"{result['pr_label_error']}. Re-apply the label(s) "
+                f"via the provider."
+            )
+        if not result.get("claimed"):
+            output.warn(str(result.get("claim_warning", "PR not claimed.")))
+    return 0
