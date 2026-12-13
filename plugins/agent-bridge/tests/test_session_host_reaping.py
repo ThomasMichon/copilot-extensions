@@ -1116,6 +1116,33 @@ async def test_unflushable_mark_for_work_found_while_cancelling_keeps_the_host(
 
 
 @pytest.mark.asyncio
+async def test_cancelled_pre_detach_unreapable_write_restores_recovery_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A cancellation that withdraws the pre-detach mark leaves no stop behind either:
+    # the client and Host are kept and recovery is restored, so a restart keeps it.
+    mgr = _mgr(tmp_path)
+    s, client, reap = _busy_ready_session(mgr, monkeypatch)
+
+    async def settle(_session: Session) -> None:
+        _start_background_task(client)
+
+    monkeypatch.setattr(mgr, "_settle_stopped_turn", settle)
+    monkeypatch.setattr(
+        mgr, "_persist_unreapable", AsyncMock(side_effect=asyncio.CancelledError()),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await mgr.stop_session("s1", reap_host=True)
+
+    reap.assert_not_awaited()
+    client.session_host_client.detach.assert_not_awaited()
+    assert s.client is client and s.status == SessionStatus.IDLE
+    _assert_recovery_kept(mgr, s)
+    await _assert_successor_keeps_recoverable_host(mgr, tmp_path, monkeypatch)
+
+
+@pytest.mark.asyncio
 async def test_unflushable_mark_keeps_an_unsettled_adopted_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

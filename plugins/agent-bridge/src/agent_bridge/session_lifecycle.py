@@ -546,11 +546,12 @@ class _SessionLifecycleMixin:
                         preserve_host=allow_background_recovery and not reap_host,
                         preserve_if_busy=not force, launch_rec=rec,
                     )
-            except Exception as exc:
-                if exact:
+            except BaseException as exc:
+                if exact and isinstance(exc, Exception):
                     raise RuntimeError("native_stop_unconfirmed") from exc
-                if isinstance(exc, LaunchFencePendingError):  # unmarked: client kept, no stop
-                    session._stop_requested = False
+                if not exact and isinstance(
+                        exc, (LaunchFencePendingError, asyncio.CancelledError)):
+                    session._stop_requested = False  # unmarked or cancelled: no stop happened
                     if stop_token and self._db.clear_cold_recovery_stop(session_id, stop_token):
                         session.background_recovery_enabled = (
                             self._db.update_session_background_recovery(session_id, True))
