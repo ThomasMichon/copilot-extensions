@@ -6,9 +6,15 @@ import hashlib
 import json
 from collections.abc import Collection
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from typing_extensions import TypedDict
+if TYPE_CHECKING:
+    from typing_extensions import TypedDict
+else:
+    try:
+        from typing_extensions import TypedDict
+    except ImportError:
+        from typing import TypedDict
 
 from .local_launch_arguments import NATIVE_VALUE_OPTIONS
 
@@ -53,8 +59,8 @@ def creation_target_facts(target: dict[str, Any]) -> dict[str, Any]:
     between replays of one creation key, so only the caller's base arguments
     take part in the identity.
     """
-    data = json.loads(json.dumps(target))
-    preparation = ((data.get("venue") or {}).get(REQUEST_OVERRIDES_KEY) or {}).get("plugin_preparation")
+    data: dict[str, Any] = json.loads(json.dumps(target))
+    preparation: Any = ((data.get("venue") or {}).get(REQUEST_OVERRIDES_KEY) or {}).get("plugin_preparation")
     plugin_args = (preparation or {}).get("static_plugin_args")
     if plugin_args is not None:
         data["copilot_args"] = list(plugin_args["base"])

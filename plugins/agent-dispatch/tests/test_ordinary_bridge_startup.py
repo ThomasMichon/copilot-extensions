@@ -6,39 +6,42 @@ import json
 import subprocess
 from dataclasses import asdict
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
 from agent_dispatch import bridge, ordinary_bridge
-from agent_dispatch.queue import TaskError, TaskQueue
+from agent_dispatch.procutil import no_window_kwargs
+from agent_dispatch.queue import TaskQueue
+from agent_dispatch.queue_records import TaskError
 from tests._hosting_owner import admission_owner as admission_owner
 
 pytestmark = pytest.mark.contract("agent_dispatch.ordinary_bridge")
 
 
 @pytest.fixture
-def startup(tmp_path, monkeypatch, admission_owner):
-    queue = TaskQueue(tmp_path / "tasks.db")
+def startup(tmp_path: Any, monkeypatch: Any, admission_owner: Any) -> Any:
+    queue: Any = TaskQueue(tmp_path / "tasks.db")
     task = queue.create(title="Assigned work", repo="example")
     reservation, _ = queue.reserve_spawn(task.id, reserved_by="supervisor", driver="ordinary-bridge")
     snapshot = {**asdict(task), "spawn_reservation_key": reservation.key}
-    calls = []
+    calls: list[Any] = []
 
     class Client:
-        def get(self, task_id):
+        def get(self, task_id: Any) -> Any:
             return asdict(queue.get(task_id))
 
-        def get_reservation(self, key):
+        def get_reservation(self, key: Any) -> Any:
             return asdict(queue.get_reservation(key))
 
-        def record_spawn_allocation(self, key, project):
+        def record_spawn_allocation(self, key: Any, project: Any) -> Any:
             return asdict(queue.record_spawn_allocation(key, project))
 
-        def record_created_agent(self, key, **facts):
+        def record_created_agent(self, key: Any, **facts: Any) -> Any:
             calls.append(("store", facts))
             return asdict(ordinary_bridge.record_created_agent(queue, key, **facts))
 
-    def run(argv, **kwargs):
+    def run(argv: Any, **kwargs: Any) -> Any:
         assert argv[1] == "--json"
         command = argv[2]
         calls.append(("receipt" if "--receipt-only" in argv else command, argv, kwargs))
@@ -117,7 +120,7 @@ def startup(tmp_path, monkeypatch, admission_owner):
     return queue, snapshot, Client(), calls
 
 
-def test_create_store_send_order_and_readable_identity(startup):
+def test_create_store_send_order_and_readable_identity(startup: Any) -> None:
     queue, task, client, calls = startup
     result = ordinary_bridge.start(task, client=client, agent="local", project="example",
                                    charter="reviewer", prompt="assigned task")
@@ -130,11 +133,11 @@ def test_create_store_send_order_and_readable_identity(startup):
     assert queue.get(task["id"]).status == "queued"
 
 
-def test_lost_baseline_create_reply_cannot_gain_origin_on_retry(startup, monkeypatch):
+def test_lost_baseline_create_reply_cannot_gain_origin_on_retry(startup: Any, monkeypatch: Any) -> None:
     queue, task, client, calls = startup
     original = ordinary_bridge.subprocess.run
 
-    def lose_reply(argv, **kwargs):
+    def lose_reply(argv: Any, **kwargs: Any) -> Any:
         result = original(argv, **kwargs)
         if argv[2] == "create":
             assert queue.get_reservation(task["spawn_reservation_key"]).session_origin_transport == "baseline"
@@ -160,7 +163,7 @@ def test_lost_baseline_create_reply_cannot_gain_origin_on_retry(startup, monkeyp
 
 
 @pytest.mark.parametrize("mode", ["off", "on", "invalid", "sink-error"])
-def test_launch_debug_preserves_real_boundary_contract(startup, monkeypatch, tmp_path, mode):
+def test_launch_debug_preserves_real_boundary_contract(startup: Any, monkeypatch: Any, tmp_path: Any, mode: Any) -> None:
     queue, task, client, calls = startup
     root = tmp_path / "debug-install"
     root.mkdir()
@@ -182,7 +185,7 @@ def test_launch_debug_preserves_real_boundary_contract(startup, monkeypatch, tmp
             "input": None if call[0] == "create" else calls[-1][2]["input"],
             "capture_output": True, "text": True, "encoding": "utf-8",
             "check": False, "timeout": 360.0 if call[0] == "create" else 180,
-            **ordinary_bridge.no_window_kwargs(),
+            **no_window_kwargs(),
         }
     assert queue.get(task["id"]).status == "queued"
     traces = list((root / "logs" / "bridge-cli").glob("*.jsonl")) if mode != "sink-error" else []
@@ -193,7 +196,7 @@ def test_launch_debug_preserves_real_boundary_contract(startup, monkeypatch, tmp
         assert "assigned task" not in json.dumps(rows)
 
 
-def test_launch_debug_timeout_keeps_original_exception_and_no_replay(startup, monkeypatch, tmp_path):
+def test_launch_debug_timeout_keeps_original_exception_and_no_replay(startup: Any, monkeypatch: Any, tmp_path: Any) -> None:
     queue, task, client, calls = startup
     root = tmp_path / "trace-install"
     monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(root))
@@ -201,7 +204,7 @@ def test_launch_debug_timeout_keeps_original_exception_and_no_replay(startup, mo
     original = ordinary_bridge.subprocess.run
     interruption = subprocess.TimeoutExpired(["bridge"], 180, output=b"opaque", stderr=b"timed out")
 
-    def interrupted(argv, **kwargs):
+    def interrupted(argv: Any, **kwargs: Any) -> Any:
         if argv[2] == "send":
             calls.append(("interrupted-send", argv, kwargs))
             raise interruption
@@ -222,7 +225,7 @@ def test_launch_debug_timeout_keeps_original_exception_and_no_replay(startup, mo
     assert any(row.get("outcome") == "unknown_timeout" and row["returncode"] is None for row in rows)
 
 
-def test_assigned_scope_precedes_generic_worker_seed(startup):
+def test_assigned_scope_precedes_generic_worker_seed(startup: Any) -> None:
     _, task, client, calls = startup
     task["prompt"] = "Read the trusted named identity and rubric before claiming."
     ordinary_bridge.start(task, client=client, agent="local", project="example",
@@ -231,7 +234,7 @@ def test_assigned_scope_precedes_generic_worker_seed(startup):
     assert json.loads(calls[-1][2]["input"])["prompt"].startswith(task["prompt"] + "\n\nassigned task")
 
 
-def test_invalid_assigned_scope_never_creates(startup):
+def test_invalid_assigned_scope_never_creates(startup: Any) -> None:
     _, task, client, calls = startup
     task["prompt"] = {"unexpected": "object"}
     with pytest.raises(bridge.BridgeUnavailable, match="task prompt must be a string"):
@@ -240,10 +243,10 @@ def test_invalid_assigned_scope_never_creates(startup):
     assert not calls
 
 
-def test_failed_store_never_sends_or_discards_created_identity(startup):
+def test_failed_store_never_sends_or_discards_created_identity(startup: Any) -> None:
     _, task, client, calls = startup
 
-    def fail(*args, **kwargs):
+    def fail(*args: Any, **kwargs: Any) -> Any:
         raise TaskError("coordinator write refused")
 
     client.record_created_agent = fail
@@ -253,11 +256,11 @@ def test_failed_store_never_sends_or_discards_created_identity(startup):
     assert [call[0] for call in calls] == ["create"]
 
 
-def test_interrupted_send_retries_retained_handle_without_create(startup, monkeypatch):
+def test_interrupted_send_retries_retained_handle_without_create(startup: Any, monkeypatch: Any) -> None:
     queue, task, client, calls = startup
     original = ordinary_bridge.subprocess.run
 
-    def interrupted(argv, **kwargs):
+    def interrupted(argv: Any, **kwargs: Any) -> Any:
         if argv[2] == "send":
             raise subprocess.TimeoutExpired(argv, 1)
         return original(argv, **kwargs)
@@ -280,10 +283,10 @@ def test_interrupted_send_retries_retained_handle_without_create(startup, monkey
     {"ready": False}, {"status": "running"}, {"session_id": ""},
     {"connection": {"repo": "other", "worktree_id": "worktree-a"}},
 ])
-def test_unproven_creation_never_sends(startup, monkeypatch, change):
+def test_unproven_creation_never_sends(startup: Any, monkeypatch: Any, change: Any) -> None:
     _, task, client, calls = startup
 
-    def invalid(argv, **kwargs):
+    def invalid(argv: Any, **kwargs: Any) -> Any:
         calls.append(("create",))
         return subprocess.CompletedProcess(argv, 0, json.dumps({
             "session_id": "bridge-a", "ready": True, "status": "awaiting_first_prompt",
@@ -299,7 +302,7 @@ def test_unproven_creation_never_sends(startup, monkeypatch, change):
     assert [call[0] for call in calls] == ["create"]
 
 
-def test_old_acquisition_marker_requires_explicit_migration(startup):
+def test_old_acquisition_marker_requires_explicit_migration(startup: Any) -> None:
     queue, task, client, calls = startup
     from agent_dispatch.acquisition_receipts import ensure
     with queue._connect() as conn:
@@ -317,7 +320,7 @@ def test_old_acquisition_marker_requires_explicit_migration(startup):
     assert not calls
 
 
-def test_created_agent_storage_fences_changed_task_and_release(startup):
+def test_created_agent_storage_fences_changed_task_and_release(startup: Any) -> None:
     queue, task, client, calls = startup
     queue.set_hold(task["id"], reason="operator", actor="operator")
     with pytest.raises(ordinary_bridge.CreatedAgentUnrecorded):
@@ -326,7 +329,7 @@ def test_created_agent_storage_fences_changed_task_and_release(startup):
     assert [call[0] for call in calls] == ["create", "store"]
 
 
-def test_retry_reservation_carries_agent_without_exclusive_key(startup):
+def test_retry_reservation_carries_agent_without_exclusive_key(startup: Any) -> None:
     queue, task, client, calls = startup
     ordinary_bridge.start(task, client=client, agent="local", project="example",
                           charter="reviewer", prompt="assigned task")
@@ -339,13 +342,13 @@ def test_retry_reservation_carries_agent_without_exclusive_key(startup):
 
 @pytest.mark.parametrize("released_origin", [False, True])
 def test_lost_create_response_replays_key_after_restart_and_routing_change(
-    startup, monkeypatch, released_origin,
-):
+    startup: Any, monkeypatch: Any, released_origin: Any,
+) -> None:
     queue, task, client, calls = startup
     original = ordinary_bridge.subprocess.run
     lost = True
 
-    def run(argv, **kwargs):
+    def run(argv: Any, **kwargs: Any) -> Any:
         nonlocal lost
         result = original(argv, **kwargs)
         if argv[2] == "create" and lost:
@@ -401,7 +404,7 @@ def test_lost_create_response_replays_key_after_restart_and_routing_change(
     assert [call[0] for call in calls].count("send") == (1 if released_origin else 2)
 
 
-def test_unrecorded_keyed_creation_reconciles_without_liveness_guess(startup):
+def test_unrecorded_keyed_creation_reconciles_without_liveness_guess(startup: Any) -> None:
     queue, task, _, _ = startup
     import types
     key = task["spawn_reservation_key"]
@@ -418,7 +421,7 @@ def test_unrecorded_keyed_creation_reconciles_without_liveness_guess(startup):
     assert admitted and retry.creation_key == queue.get_reservation(key).creation_key
 
 
-def test_replacement_revision_never_recovers_disposed_ordinary_agent(startup):
+def test_replacement_revision_never_recovers_disposed_ordinary_agent(startup: Any) -> None:
     queue, task, client, _ = startup
     ordinary_bridge.start(task, client=client, agent="local", project="example",
                           charter="reviewer", prompt="assigned task")
@@ -436,7 +439,7 @@ def test_replacement_revision_never_recovers_disposed_ordinary_agent(startup):
 
 @pytest.mark.parametrize("driver", [None, "cli", "fleet"])
 def test_non_bridge_retry_does_not_inherit_ordinary_agent(
-    startup: tuple, driver: str | None,
+    startup: tuple[Any, ...], driver: str | None,
 ) -> None:
     queue, task, client, _ = startup
     ordinary_bridge.start(task, client=client, agent="local", project="example",
@@ -451,7 +454,7 @@ def test_non_bridge_retry_does_not_inherit_ordinary_agent(
     assert retry.worktree is None
 
 
-def test_ordinary_start_checks_native_identity_without_acquisition_receipt(startup):
+def test_ordinary_start_checks_native_identity_without_acquisition_receipt(startup: Any) -> None:
     queue, task, client, _ = startup
     ordinary_bridge.start(task, client=client, agent="local", project="example",
                           charter="reviewer", prompt="assigned task")
@@ -464,12 +467,12 @@ def test_ordinary_start_checks_native_identity_without_acquisition_receipt(start
 
 
 @pytest.mark.parametrize("charter", ["reviewer", "task-worker"])
-def test_reviewer_and_worker_use_identical_factory_path(startup, monkeypatch, charter):
+def test_reviewer_and_worker_use_identical_factory_path(startup: Any, monkeypatch: Any, charter: Any) -> None:
     _, task, client, calls = startup
     from agent_dispatch.spawn_factories import make_headless_spawn, make_label_routed_spawn
     task.update(_canonical_seed=True, _expected_charter=charter)
     selected = make_headless_spawn(agent="local", charter=charter)
-    routed = make_label_routed_spawn(lambda _: (False, {}), overrides={"review": selected})
+    routed: Any = make_label_routed_spawn(lambda _: (False, {}), overrides={"review": selected})
     snapshot = {**task, "_spawn_client": client, "labels": ["review"]}
     assert routed.ordinary_bridge_for(snapshot)
     ok, handle = routed(snapshot)
@@ -477,7 +480,7 @@ def test_reviewer_and_worker_use_identical_factory_path(startup, monkeypatch, ch
     assert [call[0] for call in calls] == ["create", "store", "store", "send"]
 
 
-def test_one_shot_uses_no_dispatch_allocation(startup, monkeypatch):
+def test_one_shot_uses_no_dispatch_allocation(startup: Any, monkeypatch: Any) -> None:
     _, task, client, calls = startup
     import argparse
     from agent_dispatch import create_cli, embody
@@ -485,7 +488,7 @@ def test_one_shot_uses_no_dispatch_allocation(startup, monkeypatch):
                         lambda *a, **kw: pytest.fail("Dispatch must not allocate ACP worktrees"))
     args = argparse.Namespace(spawn_backend="bridge", spawn_agent="local", spawn_charter="reviewer", run_async=True)
     task["_canonical_seed"] = True
-    result, _, handle = create_cli._do_spawn(args, {**task, "_spawn_client": client})
+    result, _, handle = cast(Any, create_cli._do_spawn(args, {**task, "_spawn_client": client}))
     assert result.returncode == 0 and handle["session"] == "local-body:bridge-a"
     assert [call[0] for call in calls] == ["create", "store", "store", "send"]
     wire = json.loads(next(call[2]["input"] for call in calls if call[0] == "send"))
@@ -496,8 +499,8 @@ def test_one_shot_uses_no_dispatch_allocation(startup, monkeypatch):
 
 @pytest.mark.parametrize("receipt_exists", [False, True])
 def test_actual_start_reads_g0_after_real_g1_claim_without_readiness_write(
-    startup, monkeypatch, receipt_exists,
-):
+    startup: Any, monkeypatch: Any, receipt_exists: Any,
+) -> None:
     queue, task, client, calls = startup
     first = ordinary_bridge.start(task, client=client, agent="local", project="example",
                                   charter="reviewer", prompt="assigned task")
@@ -507,13 +510,13 @@ def test_actual_start_reads_g0_after_real_g1_claim_without_readiness_write(
     before = asdict(queue.get_reservation(task["spawn_reservation_key"]))
     calls.clear()
 
-    def forbidden(*_a, **_kw):
+    def forbidden(*_a: Any, **_kw: Any) -> Any:
         pytest.fail("historical receipt read must not perform a readiness/allocation write")
 
     monkeypatch.setattr(client, "record_created_agent", forbidden)
     monkeypatch.setattr(client, "record_spawn_allocation", forbidden)
 
-    def receipt(argv, **kwargs):
+    def receipt(argv: Any, **kwargs: Any) -> Any:
         assert "--receipt-only" in argv
         calls.append(("receipt", argv, kwargs))
         invocation = json.loads(kwargs["input"])
@@ -539,7 +542,7 @@ def test_actual_start_reads_g0_after_real_g1_claim_without_readiness_write(
     assert queue.get(task["id"]).generation == 1
 
 
-def test_real_one_shot_then_supervisor_retry_has_identical_frozen_seed(startup, monkeypatch):
+def test_real_one_shot_then_supervisor_retry_has_identical_frozen_seed(startup: Any, monkeypatch: Any) -> None:
     import argparse
     from agent_dispatch import create_cli
     from agent_dispatch.spawn_factories import make_headless_spawn
@@ -547,7 +550,7 @@ def test_real_one_shot_then_supervisor_retry_has_identical_frozen_seed(startup, 
     task["_canonical_seed"] = True
     args = argparse.Namespace(spawn_backend="bridge", spawn_agent="local",
                               spawn_charter="reviewer", run_async=True)
-    result, _, first = create_cli._do_spawn(args, {**task, "_spawn_client": client})
+    result, _, first = cast(Any, create_cli._do_spawn(args, {**task, "_spawn_client": client}))
     assert result.returncode == 0
     first_wire = json.loads(next(call[2]["input"] for call in calls if call[0] == "send"))
     queue.defer_spawn(task["spawn_reservation_key"])
@@ -555,7 +558,7 @@ def test_real_one_shot_then_supervisor_retry_has_identical_frozen_seed(startup, 
     assert admitted and retry.key != task["spawn_reservation_key"]
     calls.clear()
 
-    def receipt(argv, **kwargs):
+    def receipt(argv: Any, **kwargs: Any) -> Any:
         assert "--receipt-only" in argv
         calls.append(("receipt", argv, kwargs))
         assert json.loads(kwargs["input"]) == first_wire
@@ -573,7 +576,7 @@ def test_real_one_shot_then_supervisor_retry_has_identical_frozen_seed(startup, 
 
 
 @pytest.mark.parametrize("change", [{"agent": "different"}, {"charter": "different"}])
-def test_changed_requested_selection_refuses_before_receipt_or_send(startup, change):
+def test_changed_requested_selection_refuses_before_receipt_or_send(startup: Any, change: Any) -> None:
     _, task, client, calls = startup
     ordinary_bridge.start(task, client=client, agent="local", project="example",
                           charter="reviewer", prompt="assigned task")
@@ -584,7 +587,7 @@ def test_changed_requested_selection_refuses_before_receipt_or_send(startup, cha
     assert calls == []
 
 
-def test_authenticated_storage_task_info_and_native_start(startup):
+def test_authenticated_storage_task_info_and_native_start(startup: Any) -> None:
     queue, task, client, _ = startup
     handle = ordinary_bridge.start(task, client=client, agent="local", project="example",
                                    charter="reviewer", prompt="assigned task")
@@ -614,7 +617,7 @@ def test_authenticated_storage_task_info_and_native_start(startup):
     assert queue.get(task["id"]).owner_session_id == "native-a"
 
 
-def test_supervisor_restart_retains_unprompted_agent_and_unrecorded_creation(startup):
+def test_supervisor_restart_retains_unprompted_agent_and_unrecorded_creation(startup: Any) -> None:
     queue, task, client, _ = startup
     import types
     supervisor = types.SimpleNamespace(
@@ -634,7 +637,7 @@ def test_supervisor_restart_retains_unprompted_agent_and_unrecorded_creation(sta
     assert retry.agent_info["connection"]["native_session_id"] == "native-a"
 
 
-def test_supervisor_preparation_does_not_allocate_and_label_route_keeps_client(startup, monkeypatch):
+def test_supervisor_preparation_does_not_allocate_and_label_route_keeps_client(startup: Any, monkeypatch: Any) -> None:
     _, task, client, _ = startup
     from agent_dispatch import embody
     from agent_dispatch.supervisor import Supervisor
@@ -653,10 +656,10 @@ def test_supervisor_preparation_does_not_allocate_and_label_route_keeps_client(s
 
 
 @pytest.mark.parametrize("failure", ["exit", "timeout", "malformed"])
-def test_create_failure_retains_reservation_without_prompt(startup, monkeypatch, failure):
+def test_create_failure_retains_reservation_without_prompt(startup: Any, monkeypatch: Any, failure: Any) -> None:
     queue, task, client, calls = startup
 
-    def fail(argv, **kwargs):
+    def fail(argv: Any, **kwargs: Any) -> Any:
         calls.append(("create",))
         if failure == "timeout":
             raise subprocess.TimeoutExpired(argv, 1)
@@ -671,11 +674,11 @@ def test_create_failure_retains_reservation_without_prompt(startup, monkeypatch,
 
 
 @pytest.mark.parametrize("code", ["creation_conflict", "creation_terminal"])
-def test_terminal_create_refusal_holds_task_and_stops_reconcile(startup, monkeypatch, code):
+def test_terminal_create_refusal_holds_task_and_stops_reconcile(startup: Any, monkeypatch: Any, code: Any) -> None:
     queue, task, client, _ = startup
     holds = []
 
-    def set_hold(task_id, **kwargs):
+    def set_hold(task_id: Any, **kwargs: Any) -> Any:
         holds.append(kwargs)
         return queue.set_hold(task_id, **kwargs)
 
@@ -702,7 +705,7 @@ def test_terminal_create_refusal_holds_task_and_stops_reconcile(startup, monkeyp
     assert ordinary_bridge.reconcile_created(supervisor, res, {**held, "hold_reason": None}) == 1
 
 
-def test_bare_409_create_replay_stays_retryable_without_hold(startup, monkeypatch):
+def test_bare_409_create_replay_stays_retryable_without_hold(startup: Any, monkeypatch: Any) -> None:
     queue, task, client, _ = startup
     client.set_hold = lambda *a, **kw: pytest.fail("pending keyed replay must stay retryable")
     stderr = "HTTP 409: bridge did not prove keyed embodiment; retain the original creation key"
@@ -715,7 +718,7 @@ def test_bare_409_create_replay_stays_retryable_without_hold(startup, monkeypatc
 
 
 @pytest.mark.parametrize(("create_timeout", "expected"), [(None, 360.0), (90.0, 90.0)])
-def test_bridge_create_uses_create_timeout_and_send_keeps_timeout(startup, create_timeout, expected):
+def test_bridge_create_uses_create_timeout_and_send_keeps_timeout(startup: Any, create_timeout: Any, expected: Any) -> None:
     _, task, client, calls = startup
     ordinary_bridge.start(task, client=client, agent="local", project="example", charter="reviewer",
                           prompt="assigned task", create_timeout=create_timeout)
@@ -723,7 +726,7 @@ def test_bridge_create_uses_create_timeout_and_send_keeps_timeout(startup, creat
     assert timeouts == {"create": expected, "send": 180}
 
 
-def test_supervisor_poll_reserves_creates_stores_sends_and_records(startup, monkeypatch):
+def test_supervisor_poll_reserves_creates_stores_sends_and_records(startup: Any, monkeypatch: Any) -> None:
     queue, task, _, calls = startup
     from agent_dispatch.supervisor import Supervisor
     from agent_dispatch.spawn_factories import make_headless_spawn
@@ -731,20 +734,21 @@ def test_supervisor_poll_reserves_creates_stores_sends_and_records(startup, monk
     queue.defer_spawn(task["spawn_reservation_key"], detail="test setup has not created an agent")
 
     class Client(QueueBackedClient):
-        def reserve_spawn(self, task_id, *, reserved_by=None, coordinator_launch=False, driver=None):
+        def reserve_spawn(self, task_id: Any, *, reserved_by: Any = None, coordinator_launch: Any = False, driver: Any = None,
+                          allow_suspended_reembodiment: Any = False, allocation_revision: Any = None) -> Any:
             res, ok = queue.reserve_spawn(task_id, reserved_by=reserved_by, driver=driver)
             assert res.driver == "ordinary-bridge"
             return {"reserved": ok, "reservation": asdict(res)}
 
-        def get_reservation(self, key):
+        def get_reservation(self, key: Any) -> Any:
             return asdict(queue.get_reservation(key))
 
-        def record_created_agent(self, key, **facts):
+        def record_created_agent(self, key: Any, **facts: Any) -> Any:
             calls.append(("store", facts))
             return asdict(ordinary_bridge.record_created_agent(queue, key, **facts))
 
-        def record_spawn(self, key, *, session_handle=None, worktree=None, session_info=None,
-                         startup_complete=None, startup_revision=None):
+        def record_spawn(self, key: Any, *, session_handle: Any = None, worktree: Any = None, session_info: Any = None,
+                         startup_complete: Any = None, startup_revision: Any = None, ordinary_redrive: Any = None) -> Any:
             assert session_info["session_id"] == "bridge-a"
             ordinary_bridge.record_session_info(queue, key, session_info)
             calls.append(("record",))
@@ -757,7 +761,7 @@ def test_supervisor_poll_reserves_creates_stores_sends_and_records(startup, monk
     original = ordinary_bridge.start
     monkeypatch.setattr(ordinary_bridge, "start", lambda snapshot, **kw:
                         original(snapshot, **{**kw, "prompt": "assigned task"}))
-    supervisor = Supervisor(Client(queue), spawn_fn=make_headless_spawn(agent="local", charter="reviewer"),
+    supervisor = Supervisor(cast(Any, Client(queue)), spawn_fn=make_headless_spawn(agent="local", charter="reviewer"),
                             repo="example", machine="host-a")
     assert supervisor.poll_once() == [task["id"]]
     assert [call[0] for call in calls] == ["create", "store", "store", "send", "record"]
@@ -766,14 +770,14 @@ def test_supervisor_poll_reserves_creates_stores_sends_and_records(startup, monk
     assert res.worktree_ownership == "created" and res.driver == "ordinary-bridge"
 
 
-def test_retained_idle_agent_sends_without_invalid_strict_resume(startup, monkeypatch) -> None:
+def test_retained_idle_agent_sends_without_invalid_strict_resume(startup: Any, monkeypatch: Any) -> None:
     queue, task, client, calls = startup
     ordinary_bridge.start(task, client=client, agent="local", project="example",
                           charter="reviewer", prompt="assigned task")
     calls.clear()
     original = ordinary_bridge.subprocess.run
 
-    def idle(argv, **kwargs):
+    def idle(argv: Any, **kwargs: Any) -> Any:
         if argv[2] == "resume":
             pytest.fail("strict resume only accepts stopped sessions")
         if argv[2] == "status":
@@ -789,14 +793,14 @@ def test_retained_idle_agent_sends_without_invalid_strict_resume(startup, monkey
 
 
 @pytest.mark.parametrize("change", ["hold", "owner", "generation", "release", "retirement"])
-def test_retained_admission_rechecks_changes_during_resume(startup, monkeypatch, change) -> None:
+def test_retained_admission_rechecks_changes_during_resume(startup: Any, monkeypatch: Any, change: Any) -> None:
     queue, task, client, calls = startup
     ordinary_bridge.start(task, client=client, agent="local", project="example",
                           charter="reviewer", prompt="assigned task")
     calls.clear()
     original = ordinary_bridge.subprocess.run
 
-    def changed(argv, **kwargs):
+    def changed(argv: Any, **kwargs: Any) -> Any:
         result = original(argv, **kwargs)
         if argv[2] == "resume":
             if change == "hold":
@@ -821,22 +825,23 @@ def test_retained_admission_rechecks_changes_during_resume(startup, monkeypatch,
 
 
 @pytest.mark.parametrize("failure", ["retained", "preparation"])
-def test_retained_failure_consumes_same_poll_capacity(startup, monkeypatch, failure) -> None:
+def test_retained_failure_consumes_same_poll_capacity(startup: Any, monkeypatch: Any, failure: Any) -> None:
     queue, task, _, _ = startup
-    from agent_dispatch.supervisor import Supervisor, SpawnPreparationRetained
+    from agent_dispatch.spawn_factories import SpawnPreparationRetained
+    from agent_dispatch.supervisor import Supervisor
     from tests.test_supervisor import QueueBackedClient
     queue.defer_spawn(task["spawn_reservation_key"], detail="no agent created")
     second = queue.create(title="Second work", repo="example")
     attempts = []
 
-    def spawn(snapshot):
+    def spawn(snapshot: Any) -> Any:
         attempts.append(snapshot["id"])
         return False, {"retained": True, "error": "ambiguous creation"}
 
-    supervisor = Supervisor(QueueBackedClient(queue), spawn_fn=spawn, repo="example",
+    supervisor = Supervisor(cast(Any, QueueBackedClient(queue)), spawn_fn=spawn, repo="example",
                             max_concurrent=1)
     if failure == "preparation":
-        def prepare(snapshot, reservation):
+        def prepare(snapshot: Any, reservation: Any) -> Any:
             attempts.append(snapshot["id"])
             raise SpawnPreparationRetained("created identity not recorded")
         monkeypatch.setattr(supervisor, "_prepare_spawn_task", prepare)
@@ -848,11 +853,11 @@ def test_retained_failure_consumes_same_poll_capacity(startup, monkeypatch, fail
 
 
 @pytest.mark.parametrize("exit_code", [0, 69])
-def test_send_diagnostics_preserve_literal_failure(startup, monkeypatch, exit_code) -> None:
+def test_send_diagnostics_preserve_literal_failure(startup: Any, monkeypatch: Any, exit_code: Any) -> None:
     queue, task, client, calls = startup
     original = ordinary_bridge.subprocess.run
 
-    def fail_send(argv, **kwargs):
+    def fail_send(argv: Any, **kwargs: Any) -> Any:
         if argv[2] == "send":
             return subprocess.CompletedProcess(argv, exit_code, "not-json", "fixture native admission refused")
         return original(argv, **kwargs)
@@ -864,13 +869,13 @@ def test_send_diagnostics_preserve_literal_failure(startup, monkeypatch, exit_co
     assert queue.get_reservation(task["spawn_reservation_key"]).agent_info["session_id"] == "bridge-a"
 
 
-def test_legacy_bound_is_read_only_after_queue_migration(startup, monkeypatch) -> None:
+def test_legacy_bound_is_read_only_after_queue_migration(startup: Any, monkeypatch: Any) -> None:
     from contextlib import contextmanager
     queue, task, _, _ = startup
     original = queue._connect
 
     @contextmanager
-    def read_only():
+    def read_only() -> Any:
         with original() as conn:
             conn.execute("PRAGMA query_only=ON")
             yield conn
@@ -881,7 +886,7 @@ def test_legacy_bound_is_read_only_after_queue_migration(startup, monkeypatch) -
 
 @pytest.mark.parametrize("failure", ["bookkeeping", "retained", "deferred", "unavailable"])
 def test_one_shot_spawn_failure_exits_nonzero_without_success_emission(
-    startup, monkeypatch, capsys, failure,
+    startup: Any, monkeypatch: Any, capsys: Any, failure: Any,
 ) -> None:
     import argparse
     from agent_dispatch import __main__ as core, create_cli
@@ -890,7 +895,7 @@ def test_one_shot_spawn_failure_exits_nonzero_without_success_emission(
     args = argparse.Namespace(run_async=True)
     reservation = {"key": task["spawn_reservation_key"]}
 
-    def fail_record(*a, **kw):
+    def fail_record(*a: Any, **kw: Any) -> Any:
         raise DispatchError(503, "fixture coordinator refused spawn publication")
 
     client.record_spawn = fail_record
@@ -919,14 +924,14 @@ def test_one_shot_spawn_failure_exits_nonzero_without_success_emission(
         assert retained.agent_info["session_id"] == "bridge-a"
 
 
-def test_one_shot_reservation_failure_is_nonzero_and_does_not_spawn(startup, monkeypatch) -> None:
+def test_one_shot_reservation_failure_is_nonzero_and_does_not_spawn(startup: Any, monkeypatch: Any) -> None:
     import argparse
     from contextlib import nullcontext
     from agent_dispatch import __main__ as core, create_cli
     from agent_dispatch.client import DispatchError
     queue, task, client, _ = startup
 
-    def fail_reserve(*a, **kw):
+    def fail_reserve(*a: Any, **kw: Any) -> Any:
         raise DispatchError(503, "fixture reservation unavailable")
 
     client.reserve_spawn = fail_reserve

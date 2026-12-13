@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import sqlite3
+from typing import Any
 
 import pytest
 
@@ -19,7 +20,7 @@ from test_runtime_custody import close, enrolled
 
 
 @pytest.fixture
-def native_creation(tmp_db):
+def native_creation(tmp_db: Any) -> Any:
     installation, producer, admission = enrolled(tmp_db)
     request = creation_request()
     journal = CreationJournal(tmp_db)
@@ -35,7 +36,7 @@ def native_creation(tmp_db):
     return tmp_db, installation, producer, admission, journal, request, handoff
 
 
-def test_pre_normalization_allocation_row_hands_off_its_retained_digest(tmp_db, monkeypatch):
+def test_pre_normalization_allocation_row_hands_off_its_retained_digest(tmp_db: Any, monkeypatch: Any) -> None:
     import hashlib
     import json
     from agent_bridge import creation_custody
@@ -70,7 +71,7 @@ def test_pre_normalization_allocation_row_hands_off_its_retained_digest(tmp_db, 
     assert journal.read_launch(request)["handoff"] == handoff
 
 
-def test_creation_launch_keeps_all_original_inputs_and_one_unknown(native_creation):
+def test_creation_launch_keeps_all_original_inputs_and_one_unknown(native_creation: Any) -> None:
     db, owner, producer, admission, journal, request, handoff = native_creation
     original = journal.read(request)
     assert original["creation_facts_json"] == request.facts_json
@@ -92,7 +93,7 @@ def test_creation_launch_keeps_all_original_inputs_and_one_unknown(native_creati
         passive.close()
 
 
-def test_creation_native_and_binding_replies_are_immutable_after_closure(native_creation):
+def test_creation_native_and_binding_replies_are_immutable_after_closure(native_creation: Any) -> None:
     db, owner, producer, admission, journal, request, handoff = native_creation
     assert journal.begin_launch(request, owner, admission, handoff["id"], now=10)
     journal.report_launch(request, handoff["id"], native_session_id="native-a", now=11)
@@ -110,7 +111,7 @@ def test_creation_native_and_binding_replies_are_immutable_after_closure(native_
     assert journal.read(request)["state"] == "bound"
 
 
-def test_creation_native_acceptance_can_be_observed_after_closed_reply(native_creation):
+def test_creation_native_acceptance_can_be_observed_after_closed_reply(native_creation: Any) -> None:
     db, owner, producer, admission, journal, request, handoff = native_creation
     assert journal.begin_launch(request, owner, admission, handoff["id"], now=10)
     close(db, owner, producer)
@@ -121,7 +122,7 @@ def test_creation_native_acceptance_can_be_observed_after_closed_reply(native_cr
     assert journal.read_launch(request) == report
 
 
-def test_creation_launch_prepare_replay_is_observation_not_new_owner(native_creation):
+def test_creation_launch_prepare_replay_is_observation_not_new_owner(native_creation: Any) -> None:
     db, owner, producer, admission, journal, request, handoff = native_creation
     close(db, owner, producer)
     before = db.runtime_epoch(owner)
@@ -142,7 +143,7 @@ def test_creation_launch_prepare_replay_is_observation_not_new_owner(native_crea
     "launch_handoff_json", "launch_started_at", "launch_result_json",
     "binding_started_at", "binding_accepted_at", "native_session_id", "worktree_json",
 ])
-def test_creation_native_observations_cannot_be_removed_or_replaced(native_creation, field):
+def test_creation_native_observations_cannot_be_removed_or_replaced(native_creation: Any, field: Any) -> None:
     db, owner, _producer, admission, journal, request, handoff = native_creation
     journal.begin_launch(request, owner, admission, handoff["id"], now=10)
     journal.report_launch(request, handoff["id"], native_session_id="native-a", now=11)
@@ -158,7 +159,7 @@ def test_creation_native_observations_cannot_be_removed_or_replaced(native_creat
     assert journal.read(request) == before
 
 
-def test_creation_native_effect_commit_is_full_on_adopted_connection(native_creation):
+def test_creation_native_effect_commit_is_full_on_adopted_connection(native_creation: Any) -> None:
     db, owner, _producer, admission, _journal, request, handoff = native_creation
     passive = Database(db.db_path, read_only=True)
     writable = open_existing_writable(passive)
@@ -177,10 +178,10 @@ def test_creation_native_effect_commit_is_full_on_adopted_connection(native_crea
         passive.close()
 
 
-def test_creation_launch_two_sqlite_owners_admit_only_original_once(native_creation):
+def test_creation_launch_two_sqlite_owners_admit_only_original_once(native_creation: Any) -> None:
     db, owner, _producer, admission, _journal, request, handoff = native_creation
 
-    def begin(_index):
+    def begin(_index: Any) -> Any:
         other = Database(db.db_path)
         try:
             return CreationJournal(other).begin_launch(request, owner, admission, handoff["id"], now=10)
@@ -191,7 +192,7 @@ def test_creation_launch_two_sqlite_owners_admit_only_original_once(native_creat
         assert sorted(pool.map(begin, range(2))) == [False, True]
 
 
-def test_creation_first_prompt_keeps_original_zero_index_and_unknown(native_creation):
+def test_creation_first_prompt_keeps_original_zero_index_and_unknown(native_creation: Any) -> None:
     db, owner, producer, admission, journal, request, handoff = native_creation
     with pytest.raises(RuntimeCustodyError, match="remains held"):
         journal.begin_delivery(request, owner, admission, handoff["id"], turn_index=0)
@@ -205,11 +206,11 @@ def test_creation_first_prompt_keeps_original_zero_index_and_unknown(native_crea
     journal.begin_delivery(request, owner, admission, handoff["id"], turn_index=0)
     with pytest.raises(RuntimeCustodyError, match="remains held"):
         journal.begin_delivery(request, owner, admission, handoff["id"], turn_index=0)
-    for index in (None, 1):
+    for stored in (None, 1):
         with pytest.raises(sqlite3.IntegrityError, match="retained"):
             db.execute_write(
                 "UPDATE workspace_embodiments SET turn_index=? WHERE key_digest=?",
-                (index, request.key_digest),
+                (stored, request.key_digest),
             )
     close(db, owner, producer)
     with pytest.raises(RuntimeCustodyError, match="prompt admission"):
@@ -220,7 +221,7 @@ def test_creation_first_prompt_keeps_original_zero_index_and_unknown(native_crea
 
 
 @pytest.mark.parametrize("mode", ["normal", "readonly", "adopted"])
-def test_creation_launch_damaged_current_schema_never_repairs(native_creation, mode):
+def test_creation_launch_damaged_current_schema_never_repairs(native_creation: Any, mode: Any) -> None:
     db, _owner, _producer, _admission, _journal, _request, _handoff = native_creation
     passive = Database(db.db_path, read_only=True) if mode == "adopted" else None
     name = next(iter(schema_triggers()))
@@ -237,7 +238,7 @@ def test_creation_launch_damaged_current_schema_never_repairs(native_creation, m
             passive.close()
 
 
-def test_creation_launch_strict_inventory_keeps_corrupt_terminal_row_visible(native_creation):
+def test_creation_launch_strict_inventory_keeps_corrupt_terminal_row_visible(native_creation: Any) -> None:
     db, owner, _producer, _admission, _journal, request, _handoff = native_creation
     db.execute_write(
         "UPDATE workspace_embodiments SET state='terminal' WHERE key_digest=?", (request.key_digest,),
@@ -247,7 +248,7 @@ def test_creation_launch_strict_inventory_keeps_corrupt_terminal_row_visible(nat
     assert set(COLUMNS) <= {row[1] for row in db.execute_read("PRAGMA table_info(workspace_embodiments)")}
 
 
-def test_creation_launch_migration_from_36_preserves_original_allocation(tmp_db):
+def test_creation_launch_migration_from_36_preserves_original_allocation(tmp_db: Any) -> None:
     owner, _producer, admission = enrolled(tmp_db)
     request = creation_request()
     journal = CreationJournal(tmp_db)

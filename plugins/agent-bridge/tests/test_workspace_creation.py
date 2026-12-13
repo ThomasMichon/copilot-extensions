@@ -480,10 +480,11 @@ async def test_exact_lost_response_replay_keeps_workspace_session_and_turn(creat
 
 
 def _drifting_target(rig: Any, base: list[str], automatic: list[str]) -> SpawnTarget:
-    return replace(
+    target: SpawnTarget = replace(
         rig.target, copilot_args=[*base, *automatic],
         static_plugin_args={"base": list(base), "automatic": list(automatic)},
     )
+    return target
 
 
 @pytest.mark.asyncio
@@ -522,7 +523,7 @@ async def test_keyed_v2_replay_ignores_automatic_plugin_drift(tmp_path: Path, le
     registry = SimpleNamespace(
         lookup_create_key=lambda _key: "sess-a", resolve_create_key=store.resolve_create_key, get=store.get,
     )
-    facade = SimpleNamespace(_registry=registry, get_session=lambda sid: SimpleNamespace(acp_session_id=None))
+    facade: Any = SimpleNamespace(_registry=registry, get_session=lambda sid: SimpleNamespace(acp_session_id=None))
 
     def target(base: list[str], automatic: list[str]) -> SpawnTarget:
         return SpawnTarget(

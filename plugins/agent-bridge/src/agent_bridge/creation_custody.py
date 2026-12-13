@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 import sqlite3
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 from pathlib import PurePosixPath, PureWindowsPath
 import uuid
 
@@ -56,7 +56,7 @@ class CreationRequest:
             raise RuntimeCustodyError("Malformed original creation facts") from exc
 
     @classmethod
-    def capture(cls, kind: CreationKind, key_digest: str, facts: dict) -> CreationRequest:
+    def capture(cls, kind: CreationKind, key_digest: str, facts: dict[str, Any]) -> CreationRequest:
         try:
             document = encode(facts)
         except (TypeError, ValueError) as exc:
@@ -69,7 +69,7 @@ class CreationRequest:
         return creation_facts_digest(decode(self.facts_json))
 
 
-def original_creation(row: sqlite3.Row | dict, kind: CreationKind) -> CreationRequest | None:
+def original_creation(row: sqlite3.Row | dict[str, Any], kind: CreationKind) -> CreationRequest | None:
     association, facts = row["runtime_custody_json"], row["creation_facts_json"]
     launch_observation(row, kind=kind)
     if association is None and facts is None:
@@ -86,7 +86,7 @@ def original_creation(row: sqlite3.Row | dict, kind: CreationKind) -> CreationRe
 
 def legacy_creation(
     db: Database, kind: CreationKind, digest: str, facts_digest: str,
-) -> dict:
+) -> dict[str, Any]:
     """Keep legacy replay observational; associated rows cannot downgrade."""
     table = creation_table(kind)
     rows = db.execute_read(f"SELECT * FROM {table} WHERE key_digest=?", (digest,))
@@ -118,7 +118,7 @@ class CreationJournal(_CreationLaunchCustodyMixin):
     @staticmethod
     def _original(
         row: sqlite3.Row | None, request: CreationRequest, admission: RuntimeAdmission | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         if row is None:
             raise RuntimeCustodyError("Creation requires its retained original attempt")
         original = original_creation(row, request.kind)
@@ -130,7 +130,7 @@ class CreationJournal(_CreationLaunchCustodyMixin):
 
     def claim(
         self, request: CreationRequest, installation: RuntimeInstallation, admission: RuntimeAdmission,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Retain original inputs before effects; replay does not grant effects."""
         if type(request) is not CreationRequest or type(admission) is not RuntimeAdmission:
             raise RuntimeCustodyError("Creation requires original request and admission observations")
@@ -156,7 +156,7 @@ class CreationJournal(_CreationLaunchCustodyMixin):
                 f"SELECT * FROM {table} WHERE key_digest=?", (request.key_digest,),
             ).fetchone(), request, admission)
 
-    def read(self, request: CreationRequest) -> dict:
+    def read(self, request: CreationRequest) -> dict[str, Any]:
         """Recover the same attempt after closure, lost replies or process exit."""
         if type(request) is not CreationRequest:
             raise RuntimeCustodyError("Creation requires its original request")
@@ -188,13 +188,13 @@ class CreationJournal(_CreationLaunchCustodyMixin):
                 (request.key_digest,),
             )
 
-    def report_allocation(self, request: CreationRequest, worktree: dict) -> dict:
+    def report_allocation(self, request: CreationRequest, worktree: dict[str, Any]) -> dict[str, Any]:
         """Retain the same result after closure; never grant another owner call."""
         if type(request) is not CreationRequest or request.kind != "workspace":
             raise RuntimeCustodyError("Allocation custody supports original workspaces only")
         target = decode(request.facts_json)["target"]
         for field in ("id", "repo", "path", "creation_nonce"):
-            nonblank(worktree.get(field))
+            nonblank(cast(str, worktree.get(field)))
         path = worktree["path"]
         if (
             worktree["repo"] != target.get("project")
