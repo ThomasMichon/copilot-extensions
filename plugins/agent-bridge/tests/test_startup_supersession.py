@@ -610,3 +610,111 @@ async def test_cancelled_lifespan_still_finishes_predecessor_handshake(
     allow_drain.set()
     await exit_task
     assert predecessor.shutdown_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_warm_supersession_with_pinned_predecessor_unfences_cold_recovery_on_exit(
+    tmp_path, monkeypatch,
+):
+    from agent_bridge import app as app_module
+    from zdd import process_exit
+
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
+    successor, previous = _publish_pair(tmp_path)
+    previous = replace(previous, process_start_time="birth-101")
+    exited = False
+
+    class Reference:
+        def wait(self, timeout):
+            assert timeout == 0
+            return exited
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(process_exit, "open_process", lambda *_a, **_kw: Reference())
+    monkeypatch.setattr(process_exit, "observe_original_exit", lambda *_a, **_kw: exited)
+    app = _app()
+    app.state.cold_recovery_ready = False
+    app.state.cold_predecessor = None
+    app.state.ready = True
+    app.state.session_manager = None
+
+    await _retire_previous_daemon(
+        app, previous, successor, make_client=lambda _ep: _Client(drain_result={"drained": True, "mode": "warm"}),
+    )
+    assert app.state.cold_predecessor == previous
+    assert app.state.cold_recovery_ready is False
+
+    # Predecessor exits shortly after shutdown; next heartbeat recovery unfences maintenance.
+    exited = True
+    await app_module._recover_owned_cold(app, successor, automatic=True)
+    assert app.state.cold_recovery_ready is True
+
+
+@pytest.mark.asyncio
+async def test_warm_supersession_without_birth_evidence_sets_cold_recovery_ready(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
+    successor, previous = _publish_pair(tmp_path)
+    previous = replace(previous, process_start_time=None)
+    app = _app()
+    app.state.cold_recovery_ready = False
+    app.state.cold_predecessor = None
+
+    await _retire_previous_daemon(
+        app, previous, successor, make_client=lambda _ep: _Client(drain_result={"drained": True, "mode": "warm"}),
+    )
+    assert app.state.cold_recovery_ready is True
+
+
+@pytest.mark.asyncio
+async def test_drain_failure_retains_cold_predecessor_and_restore_clears_it(
+    tmp_path, monkeypatch,
+):
+    from zdd import process_exit
+
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
+    successor, previous = _publish_pair(tmp_path)
+    previous = replace(previous, process_start_time="birth-101")
+
+    class Reference:
+        def wait(self, _timeout):
+            return False
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(process_exit, "open_process", lambda *_a, **_kw: Reference())
+    app = _app()
+    app.state.cold_recovery_ready = False
+    app.state.cold_predecessor = None
+
+    # Drain failure leaves predecessor to self-retire, retaining cold_predecessor for heartbeat unfence.
+    await _retire_previous_daemon(
+        app,
+        previous,
+        successor,
+        make_client=lambda _ep: _Client(
+            drain_error=BridgeConnectionError("unreachable"),
+            undrain_error=BridgeConnectionError("unreachable"),
+        ),
+    )
+    assert app.state.cold_predecessor == previous
+
+    # Restoring predecessor during drain clears cold_predecessor.
+    def restore_previous():
+        routing.publish_active(
+            tmp_path,
+            bind=previous.bind,
+            port=previous.port,
+            pid=previous.pid,
+            version=previous.version,
+            demote_existing=True,
+        )
+
+    await _retire_previous_daemon(
+        app, previous, successor, make_client=lambda _ep: _Client(on_drain=restore_previous),
+    )
+    assert app.state.cold_predecessor is None

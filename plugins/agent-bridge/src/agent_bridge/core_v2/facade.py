@@ -860,7 +860,17 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
         snap = await actor.stop(dedup_key=dedup_key)
         self._adopted_hosts.discard(sid)
         self._sync_record(snap, background_recovery_enabled=False)
-        return self._view_from_record(self._require_record(sid), snapshot=snap)
+        updated = self._require_record(sid)
+        self._deregister_acp_live_session(updated.acp_session_id or record.acp_session_id)
+        return self._view_from_record(updated, snapshot=snap)
+
+    def _deregister_acp_live_session(self, acp_session_id: str | None) -> None:
+        if not acp_session_id:
+            return
+        db = self._legacy_db()
+        if db is not None and callable(getattr(db, "deregister_live_session", None)):
+            with contextlib.suppress(Exception):
+                db.deregister_live_session(acp_session_id)
 
     def _retire_ended_session(self, sid: str, snap: SessionSnapshot) -> CoreV2SessionView:
         """Remove a confirmed-ended session from active registries and clean up state."""
@@ -881,6 +891,7 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
         self._pending_meta_patches.pop(sid, None)
         self._crossed_thresholds.pop(sid, None)
         self._adopted_hosts.discard(sid)
+        self._deregister_acp_live_session(final_view.acp_session_id)
         db = self._legacy_db()
         if db is not None and callable(getattr(db, "delete_session", None)):
             with contextlib.suppress(Exception):

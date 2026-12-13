@@ -575,6 +575,7 @@ async def _spawn_child(
     child_env.pop(_NONCE_ENV, None)
     child_env.pop(_STARTUP_ENV, None)
     child_env.pop("COPILOT_PLUGIN_ROOT", None)
+    child_env["AGENT_BRIDGE_ACP_SESSION"] = "1"
     stderr_log = take_child_options(child_env)
     if not pass_fds:
         from ..preference_attestation import DIGEST_ENV, FD_ENV, MODE_ENV, NONCE_ENV, TARGET_ENV

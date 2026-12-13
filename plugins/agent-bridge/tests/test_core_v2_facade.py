@@ -1182,3 +1182,108 @@ def test_session_manager_from_config_wires_core_v2_on_env_and_rollback(
         mgr_rb._engine._store.close()
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_facade_stop_reap_and_end_deregister_acp_live_session(
+    tmp_path: Path,
+) -> None:
+    import time
+    from agent_bridge.session_manager import SessionManager
+
+    db = Database(tmp_path / "sessions.db")
+    legacy = SessionManager(db, defer_rehydrate=True)
+    transport = _StubVenueTransport(venue_id="local:live-clean")
+    registry = SessionRegistryStore(tmp_path / "core_v2.db")
+    engine = SessionEngine(
+        tmp_path / "ops.db",
+        reconciler=RegistrationReconciler(attach_fn=_fake_attach),
+        driver_factory=lambda c: _StubDriver(
+            c,
+            on_acp_session_id=lambda acp_sid: registry.update_acp_session_id(
+                c.registration.session_id, acp_sid
+            ),
+        ),
+    )
+    facade = CoreV2SessionFacade(
+        legacy_manager=legacy,
+        engine=engine,
+        registry=registry,
+        transport_factory=lambda _sid, _m: transport,
+        enabled=True,
+    )
+    try:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        await facade.start_session(session_id="v2-stop", cwd=str(ws))
+        await facade.submit_prompt("v2-stop", "hi")
+        await facade.wait_turn("v2-stop")
+        rec = registry.get("v2-stop")
+        assert rec is not None and rec.acp_session_id == "acp-v2-stop"
+
+        # Simulate Copilot CLI ACP child self-registering into live_sessions.
+        db.register_live_session(
+            "acp-v2-stop",
+            machine="test-host",
+            cwd=str(ws),
+            worktree_id="wt-stop",
+            repo="repo",
+            branch="main",
+            pid=999999,
+            role=None,
+            now=time.time(),
+        )
+        assert db.get_live_session("acp-v2-stop") is not None
+
+        # Detach (reap_host=False) leaves the child running and does not deregister.
+        await facade.stop_session("v2-stop", reap_host=False)
+        assert db.get_live_session("acp-v2-stop") is not None
+
+        # Reaping the Host deregisters any leaked live_sessions row for acp_session_id.
+        await facade.stop_session("v2-stop", reap_host=True)
+        assert db.get_live_session("acp-v2-stop") is None
+
+        # end_session_if_idle also cleans up via _retire_ended_session without calling stop_session.
+        await facade.start_session(session_id="v2-idle", cwd=str(ws))
+        await facade.submit_prompt("v2-idle", "hi")
+        await facade.wait_turn("v2-idle")
+        db.register_live_session(
+            "acp-v2-idle",
+            machine="test-host",
+            cwd=str(ws),
+            worktree_id="wt-idle",
+            repo="repo",
+            branch="main",
+            pid=999998,
+            role=None,
+            now=time.time(),
+        )
+        assert db.get_live_session("acp-v2-idle") is not None
+        await facade.end_session_if_idle("v2-idle")
+        assert db.get_live_session("acp-v2-idle") is None
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_session_host_spawn_child_marks_acp_session_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from agent_remote_driver.session_host import launcher
+
+    captured_env: dict[str, str] = {}
+
+    async def fake_exec(*_args: Any, **kwargs: Any) -> Any:
+        captured_env.update(kwargs["env"])
+        return SimpleNamespace(pid=42, stdin=None, stdout=None, stderr=None)
+
+    monkeypatch.setattr(launcher, "_require_receiving_policy", lambda *_a, **_kw: None)
+    monkeypatch.setattr(launcher, "capture_stderr", lambda proc, _log: proc)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    await launcher._spawn_child(["copilot", "--acp", "--stdio"], str(tmp_path), {})
+    assert captured_env.get("AGENT_BRIDGE_ACP_SESSION") == "1"
+
