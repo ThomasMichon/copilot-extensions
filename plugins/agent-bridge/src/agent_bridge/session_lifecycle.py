@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, cast
 
 from . import pending_stop, queued_recovery
@@ -629,6 +629,7 @@ class _SessionLifecycleMixin:
         session_id: str,
         *,
         force: bool = False,
+        extra_busy_check: Callable[[], bool] | None = None,
     ) -> None:
         """End only if no turn can start between the idle check and teardown."""
         self = cast("SessionManager", self)
@@ -646,15 +647,20 @@ class _SessionLifecycleMixin:
                 raise ValueError(f"Session {session_id} is not idle")
             if self._db.count_pending_prompts(session_id) > 0:
                 raise ValueError(f"Session {session_id} has queued prompts")
+            if extra_busy_check is not None and extra_busy_check():
+                raise SessionBusyError(session_id, [])
             from .remote_relationships import owned, end as end_relationship
             if owned(session):
                 if not force and session.has_active_background_tasks:
                     raise SessionBusyError(session_id, session.active_background_tasks)
                 await end_relationship(self, session, turn_locked=True)
                 return
-            await self.end_session(session_id, force=force)
+            await self.end_session(session_id, force=force, _extra_busy_check=extra_busy_check)
 
-    async def end_session(self, session_id: str, *, force: bool = False) -> None:
+    async def end_session(
+        self, session_id: str, *, force: bool = False,
+        _extra_busy_check: Callable[[], bool] | None = None,
+    ) -> None:
         """Serialize deletion with native recovery and Codespace admission/release."""
         self = cast("SessionManager", self)
         session_id = self._resolve_ref(session_id) or session_id
@@ -678,6 +684,8 @@ class _SessionLifecycleMixin:
         async with teardown_fence(session, defer_send=True), end_lock_scope(session):
             if self._sessions.get(session_id) is not session:
                 return
+            if _extra_busy_check is not None and _extra_busy_check():
+                raise SessionBusyError(session_id, [])
             if (
                 session.target.type == "local" and session.target.worktree_id
                 and (session.target.venue or {}).get(JOURNAL_KEY)

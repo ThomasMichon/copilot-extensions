@@ -7,7 +7,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-bridge"
-version = "0.20.7-dev1"
+version = "0.20.8-dev1"
 description = "Persistent inter-agent communication service for Copilot CLI"
 readme = "README.md"
 license = "MIT"
@@ -53,6 +53,7 @@ dependencies = [
     "agent-machine-transport",
     "agent-worktree-identity",
     "agent-venue-copilot",
+    "agent-killswitch",
 ]
 
 [tool.uv.sources]
@@ -62,6 +63,8 @@ agent-repository-policy = { path = "libs/repository-policy" }
 agent-process-telemetry = { path = "libs/process-telemetry" }
 agent-worktree-identity = { path = "libs/worktree-identity" }
 agent-venue-copilot = { path = "libs/venue-copilot" }
+# GUID KillSwitch table (module ``agent_killswitch``) gating incremental behavior.
+agent-killswitch = { path = "libs/killswitch" }
 # Always resolve the vendored lib from the local path, never an index.
 # The distribution is named agent-ssh-manager (not the squatted PyPI name
 # "ssh-manager") to prevent dependency-confusion; the import module stays

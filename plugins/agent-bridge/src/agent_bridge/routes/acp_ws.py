@@ -103,6 +103,15 @@ class _DrainProtocol(asyncio.BaseProtocol):
         return
 
 
+def _daemon_stopping(app: Any, mgr: Any) -> bool:
+    """Whether the daemon is draining or shutting down (Hosts must survive)."""
+    state = app.state
+    return bool(
+        getattr(mgr, "is_draining", False) or getattr(state, "shutting_down", False)
+        or getattr(getattr(state, "uvicorn_server", None), "should_exit", False)
+    )
+
+
 def _extract_bearer(subprotocols: list[str]) -> str | None:
     """Return the token from a ``bearer.<token>`` subprotocol, if present."""
     for proto in subprotocols:
@@ -264,7 +273,7 @@ async def _run_bridge_ws(
         with contextlib.suppress(Exception):
             await conn.close()
         with contextlib.suppress(Exception):
-            await agent.cleanup()
+            await agent.cleanup(preserve_hosts=lambda: _daemon_stopping(ws.app, mgr))
         if ws.application_state == WebSocketState.CONNECTED:
             with contextlib.suppress(Exception):
                 await ws.close()

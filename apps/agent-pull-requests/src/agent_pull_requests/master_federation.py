@@ -747,6 +747,11 @@ class MasterClient:
             raise MasterUnavailableError(
                 "master_identity_mismatch", f"expected {repo!r}, target bound to {binding.repo!r}",
             )
+        if not binding.provider.strip() or not binding.endpoint.strip():
+            raise MasterUnavailableError(
+                "master_identity_mismatch",
+                "target binding is missing provider or endpoint",
+            )
         if not _provider_matches(
             {"provider": binding.provider, "endpoint": binding.endpoint}, expected_provider,
         ):
@@ -755,13 +760,30 @@ class MasterClient:
                 f"expected provider {expected_provider!r}, target bound to {binding.provider!r}",
             )
         response = self.query(target, {"number": number})
+        resp_identity = response.get("identity") if isinstance(response, dict) else None
+        resp_provider = (
+            resp_identity.get("provider") if isinstance(resp_identity, dict) else None
+        )
+        resp_endpoint = (
+            resp_identity.get("endpoint") if isinstance(resp_identity, dict) else None
+        )
+        if (
+            not isinstance(resp_provider, str) or not resp_provider.strip()
+            or not isinstance(resp_endpoint, str) or not resp_endpoint.strip()
+            or resp_provider.casefold() != binding.provider.casefold()
+            or resp_endpoint.rstrip("/") != binding.endpoint.rstrip("/")
+        ):
+            raise MasterUnavailableError(
+                "master_identity_mismatch",
+                f"query identity differs from target binding ({binding.provider} {binding.endpoint})",
+            )
         return _build_snapshot_and_status(
             repo=repo,
             number=number,
             response=response,
             max_age_seconds=self.config.max_age_seconds,
             clock=self._clock,
-            expected_provider=expected_provider,
+            expected_provider=expected_provider or binding.provider,
         )
 
 
@@ -769,7 +791,7 @@ def federated_fetch(
     client: MasterClient,
     fallback_fetch: Callable[[str, int], PRSnapshot],
     *,
-    expected_provider: str | None = "github",
+    expected_provider: str | None = None,
 ) -> Callable[[str, int], PRSnapshot]:
     """Route covered repos exclusively through the upstream master; never silently fall back."""
     def _fetch(repo: str, number: int) -> PRSnapshot:
