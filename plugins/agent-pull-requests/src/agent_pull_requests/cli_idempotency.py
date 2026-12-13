@@ -678,19 +678,22 @@ def _validate_and_fingerprint_native(
             "organization",
             "project",
             "target_id",
+            "owner_id",
+            "state_root",
         )
         if key in caps and caps[key] is not None
     }
-    cmd0 = Path(launch[0]) if launch else None
-    resolved_cmd0 = str(cmd0.resolve()) if cmd0 is not None and cmd0.exists() else ""
-    cmd0_sha256 = ""
-    if cmd0 is not None and cmd0.is_file() and cmd0.stat().st_size <= 1_048_576:
-        cmd0_sha256 = hashlib.sha256(cmd0.read_bytes()).hexdigest()
+    raw_state_home = (
+        os.environ.get("COPILOT_EXTENSIONS_DURABLE_HOME")
+        or os.environ.get("AGENT_HOME")
+        or os.environ.get("USERPROFILE" if os.name == "nt" else "HOME")
+        or str(Path.home())
+    )
+    owner_state_root = str(Path(raw_state_home).expanduser().resolve())
     owner_cwd = str(Path(str(run_kwargs.get("cwd") or Path.cwd())).resolve())
     owner_target_id = IdempotencyLedger.fingerprint(
         {
-            "launch": [resolved_cmd0, *launch[1:]] if resolved_cmd0 else list(launch),
-            "launch_sha256": cmd0_sha256,
+            "owner_state_root": owner_state_root,
             "owner_cwd": owner_cwd,
             "target": target_meta,
         }

@@ -987,4 +987,122 @@ def test_round4_persistent_locks_closed_reconcile_attempt_correlation_and_code_c
     assert replayed_50["replayed"] is True
     assert replayed_50["created"] is False
 
+    # 4. Worktrees runtime upgrade (new slot path + changed launcher bytes, same logical
+    #    owner + target metadata) preserves `--key` replay and conflict rejection:
+    slot_v1 = tmp_path / "slots" / "0.26.0" / "agent-worktrees"
+    slot_v2 = tmp_path / "slots" / "0.26.1" / "agent-worktrees"
+    slot_v1.parent.mkdir(parents=True)
+    slot_v2.parent.mkdir(parents=True)
+    slot_v1.write_text("#!/bin/sh\n# v0.26.0 launcher\n", encoding="utf-8")
+    slot_v2.write_text("#!/bin/sh\n# v0.26.1 upgraded launcher bytes\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        native_author,
+        "run_command",
+        lambda argv, **_k: subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout=json.dumps(
+                {
+                    "schema": "agent-worktrees.pr-author-capabilities",
+                    "version": 1,
+                    "repo": "owner/demo-repo",
+                    "provider": "github",
+                    "api_base": "https://api.github.example",
+                    "operations": {"qualified-create": True},
+                }
+            ),
+            stderr="",
+        ),
+    )
+    upgrade_dispatches = 0
+
+    def run_native_v(argv: list[str], **_k: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal upgrade_dispatches
+        upgrade_dispatches += 1
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout=json.dumps(
+                {
+                    "repo": "owner/demo-repo",
+                    "number": 303,
+                    "pr_opened": True,
+                    "url": "https://example.invalid/pull/303",
+                }
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(native_cli, "run_command", run_native_v)
+    assert (
+        cli.main(
+            [
+                "create",
+                "--repo",
+                "owner/demo-repo",
+                "--head",
+                "feat/upgrade",
+                "--title",
+                "Across Upgrade",
+                "--worktrees-command",
+                str(slot_v1),
+                "--key",
+                "k-slot-upgrade",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    first_303 = json.loads(capsys.readouterr().out)
+    assert first_303["number"] == 303
+    assert upgrade_dispatches == 1
+
+    # Retry via upgraded `slot_v2` with identical parameters replays cached #303:
+    assert (
+        cli.main(
+            [
+                "create",
+                "--repo",
+                "owner/demo-repo",
+                "--head",
+                "feat/upgrade",
+                "--title",
+                "Across Upgrade",
+                "--worktrees-command",
+                str(slot_v2),
+                "--key",
+                "k-slot-upgrade",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    rep_303 = json.loads(capsys.readouterr().out)
+    assert rep_303["number"] == 303
+    assert rep_303["replayed"] is True
+    assert rep_303["created"] is False
+    assert upgrade_dispatches == 1
+
+    # Retry via upgraded `slot_v2` with conflicting title is rejected:
+    rc_upg_conflict = cli.main(
+        [
+            "create",
+            "--repo",
+            "owner/demo-repo",
+            "--head",
+            "feat/upgrade",
+            "--title",
+            "DIFFERENT TITLE AFTER UPGRADE",
+            "--worktrees-command",
+            str(slot_v2),
+            "--key",
+            "k-slot-upgrade",
+            "--json",
+        ]
+    )
+    assert rc_upg_conflict == 1
+    assert "different parameters" in json.loads(capsys.readouterr().out)["error"]
+    assert upgrade_dispatches == 1
+
 
