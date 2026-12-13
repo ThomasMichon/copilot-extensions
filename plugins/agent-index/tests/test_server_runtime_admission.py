@@ -171,6 +171,95 @@ def test_stop_without_client_url_keeps_normal_not_running_result(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(cli, "client_url", lambda: None)
+    monkeypatch.setattr(cli, "_routing_endpoint", lambda **_kw: None)
     monkeypatch.setattr(cli, "discovered_endpoint", lambda: None)
     assert cli.cmd_stop(argparse.Namespace()) == 0
     assert json.loads(capsys.readouterr().out) == {"stopped": False, "reason": "not-running"}
+
+
+def test_cmd_stop_falls_back_to_live_routed_endpoint_when_role_is_unconfigured(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """E28: stop succeeds outside an opted-in repo when a local ZDD daemon is listening."""
+    routed = SimpleNamespace(base_url="http://127.0.0.1:45678", pid=4242)
+    shutdown_calls: list[str] = []
+    alive = {"4242": True}
+
+    class FakeClient:
+        def shutdown(self) -> None:
+            shutdown_calls.append("shutdown")
+            alive["4242"] = False
+
+    monkeypatch.setattr(cli, "client_url", lambda: None)
+    monkeypatch.setattr(cli, "_routing_endpoint", lambda *, verify_listener=False: routed)
+    monkeypatch.setattr(
+        cli, "_owned_service_client",
+        lambda url, **_kw: (
+            ({"pid": 4242}, FakeClient()) if url == routed.base_url else pytest.fail(url)
+        ),
+    )
+    monkeypatch.setattr(cli, "_pid_exists", lambda pid: alive.get(str(pid), False))
+
+    assert cli.cmd_stop(argparse.Namespace()) == 0
+    assert shutdown_calls == ["shutdown"]
+    assert json.loads(capsys.readouterr().out) == {"stopped": True, "pid": 4242}
+
+
+def test_cmd_stop_ignores_stale_routed_endpoint_when_listener_is_dead(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    stale = SimpleNamespace(base_url="http://127.0.0.1:45679", pid=4243)
+    monkeypatch.setattr(cli, "client_url", lambda: None)
+    monkeypatch.setattr(
+        cli, "_routing_endpoint",
+        lambda *, verify_listener=False: None if verify_listener else stale,
+    )
+    monkeypatch.setattr(cli, "discovered_endpoint", lambda: None)
+    assert cli.cmd_stop(argparse.Namespace()) == 0
+    assert json.loads(capsys.readouterr().out) == {"stopped": False, "reason": "not-running"}
+
+
+def test_cmd_deploy_spawn_passive_strips_maintenance_token(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """E28: detached daemon spawned on restart never inherits the maintenance token."""
+    from zdd import breadcrumb
+    from zdd import cutover as zdd_cutover
+
+    monkeypatch.setenv("COPILOT_EXTENSIONS_MAINTENANCE_TOKEN", "secret-token-" + "x" * 32)
+    monkeypatch.setattr(cli, "install_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli, "routing_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli, "host_runtime_python", lambda: Path(sys.executable))
+    monkeypatch.setattr(cli, "resolve_runtime_python", lambda p, **_kw: str(p))
+    monkeypatch.setattr(cli, "python_cache_args", lambda *_a, **_kw: ["-B"])
+    monkeypatch.setattr(cli, "_routing_endpoint", lambda **_kw: None)
+    monkeypatch.setattr(
+        breadcrumb, "recover_stale_cutover",
+        lambda *_a, **_kw: {"recovered": False, "action": "none", "detail": ""},
+    )
+    captured_env: dict[str, str] = {}
+
+    def fake_spawn_daemon(cmd: list[str], **kwargs: Any) -> Any:
+        captured_env.update(kwargs["env"])
+        return SimpleNamespace(pid=9999)
+
+    monkeypatch.setattr(cli, "spawn_daemon", fake_spawn_daemon)
+
+    class StubOrchestrator:
+        def __init__(self, *_a: Any, spawn_passive: Any, **_kw: Any) -> None:
+            self._spawn_passive = spawn_passive
+
+        def run(self, **_kw: Any) -> Any:
+            self._spawn_passive(45680)
+            return SimpleNamespace(
+                ok=False, rolled_back=False, error="stub-stop", steps=[], new_port=None,
+                to_dict=lambda: {"ok": False},
+            )
+
+    monkeypatch.setattr(zdd_cutover, "CutoverOrchestrator", StubOrchestrator)
+    cli.cmd_deploy(argparse.Namespace(
+        health_timeout=5.0, drain_timeout=5.0, force=False, recover=False, json=True,
+    ))
+    assert captured_env
+    assert "COPILOT_EXTENSIONS_MAINTENANCE_TOKEN" not in captured_env
+

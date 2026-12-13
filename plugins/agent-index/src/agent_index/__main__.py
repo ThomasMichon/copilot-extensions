@@ -15,12 +15,11 @@ import sys
 import time
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Callable, cast
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from agent_procutil.daemon_broker import WindowsDaemonProcess
     from zdd.routing import Endpoint
-    from .rendezvous import Endpoint as RendezvousEndpoint
 
 import agent_procutil
 from agent_procutil import no_window_kwargs, spawn_daemon, windowless_python, windowless_python_env
@@ -1080,11 +1079,11 @@ def cmd_engine(args: argparse.Namespace) -> int:
     return 2
 
 
-def _routing_endpoint() -> Endpoint | None:
+def _routing_endpoint(*, verify_listener: bool = False) -> Endpoint | None:
     try:
         from zdd.routing import read_active_endpoint
 
-        return read_active_endpoint(routing_dir(), verify_listener=False)
+        return read_active_endpoint(routing_dir(), verify_listener=verify_listener)
     except Exception:
         return None
 
@@ -1092,6 +1091,10 @@ def _routing_endpoint() -> Endpoint | None:
 def cmd_stop(_args: argparse.Namespace) -> int:
     routed = _routing_endpoint()
     url = client_url()
+    if url is None and routed is not None:
+        live = _routing_endpoint(verify_listener=True)
+        if live is not None:
+            routed, url = live, live.base_url
     if url:
         try:
             status, owned_client = _owned_service_client(url, timeout=5.0)
@@ -1113,24 +1116,14 @@ def cmd_stop(_args: argparse.Namespace) -> int:
             return _emit({"stopped": True})
         except ServiceOwnershipError as exc:
             return _emit(
-                {
-                    "stopped": False,
-                    "reason": "ownership-mismatch",
-                    "error": str(exc),
-                    "endpoint": url,
-                }
+                {"stopped": False, "reason": "ownership-mismatch", "error": str(exc), "endpoint": url}
             )
         except Exception as exc:
             return _emit(
-                {
-                    "stopped": False,
-                    "reason": "ownership-unverified",
-                    "error": str(exc),
-                    "endpoint": url,
-                }
+                {"stopped": False, "reason": "ownership-unverified", "error": str(exc), "endpoint": url}
             )
 
-    ep = cast("Callable[[], RendezvousEndpoint | None]", discovered_endpoint)()
+    ep = discovered_endpoint()
     if ep is None or not ep.pid:
         return _emit({"stopped": False, "reason": "not-running"})
     if ep.pid == os.getpid():
@@ -1407,7 +1400,8 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             start_command, "--host", cfg.host, "--port", str(port), "--passive",
         ]
         root.mkdir(parents=True, exist_ok=True)
-        env = {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "PYTHONHOME"}}
+        stripped = {"PYTHONPATH", "PYTHONHOME", "COPILOT_EXTENSIONS_MAINTENANCE_TOKEN"}
+        env = {k: v for k, v in os.environ.items() if k not in stripped}
         overrides = dict(windowless_python_env(python))
         # The generation's log is append-only: keep uvicorn's per-request lines
         # out of it unless the operator set a level.

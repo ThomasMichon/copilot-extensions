@@ -1879,3 +1879,171 @@ def test_legacy_host_setup_installs_only_base_from_current_payload(
     assert result_data["service"]["state"] == "self-supervised"
     assert not result_data["service"]["started_by_setup"]
     assert not result_data["service"]["provisioned_by_setup"]
+
+
+@pytest.mark.parametrize("shell", ["bash", "pwsh"])
+@pytest.mark.parametrize("command", ["stop", "restart"])
+def test_maintenance_admitted_lifecycle_verbs_run_outside_opted_in_repo(
+    tmp_path: Path, shell: str, command: str
+) -> None:
+    if shell == "bash" and (os.name == "nt" or shutil.which("bash") is None):
+        pytest.skip("POSIX runtime-gate test")
+    fixture_root = tmp_path / "fixture"
+    fixture_root.mkdir()
+    script, env = _fixture(fixture_root, shell)
+    outside = tmp_path / "outside-home"
+    outside.mkdir()
+    captured = tmp_path / f"captured-{shell}-{command}.json"
+    env["TEST_PYTHON"] = str(
+        _fake_runtime(
+            tmp_path,
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            f"Path({str(captured)!r}).write_text(json.dumps({{\n"
+            "  'argv': sys.argv[1:],\n"
+            "  'repo': os.environ.get('AGENT_INDEX_REPO'),\n"
+            f"}}), encoding='utf-8')\n",
+        )
+    )
+    env.pop("AGENT_INDEX_REPO", None)
+    env.pop("AGENT_INDEX_ROLE", None)
+    env["COPILOT_EXTENSIONS_MAINTENANCE_TOKEN"] = "a" * 32
+    env["TEST_INSTALLATION_STATUS"] = json.dumps(
+        {
+            "status": "ready",
+            "reason": "policy-default-false",
+            "actualMode": "legacy",
+            "desiredMode": "legacy",
+            "maintenance": {
+                "state": "active",
+                "scope": "user",
+                "marker": str(tmp_path / "maintenance"),
+                "sidecar": str(tmp_path / "maintenance.json"),
+            },
+            "policy": {"state": "missing", "enabled": False},
+        }
+    )
+
+    result = _run(shell, script, env, command, cwd=outside)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(captured.read_text(encoding="utf-8")) == {
+        "argv": [command],
+        "repo": None,
+    }
+
+    # Un-opted-in git repo cwd must also succeed and clear AGENT_INDEX_REPO.
+    unopted_repo = tmp_path / "unopted-repo"
+    subprocess.run(
+        ["git", "init", "--quiet", str(unopted_repo)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    captured.unlink()
+    result_repo = _run(shell, script, env, command, cwd=unopted_repo)
+    assert result_repo.returncode == 0, result_repo.stdout + result_repo.stderr
+    assert json.loads(captured.read_text(encoding="utf-8")) == {
+        "argv": [command],
+        "repo": None,
+    }
+
+
+@pytest.mark.parametrize("shell", ["bash", "pwsh"])
+def test_maintenance_lifecycle_admission_preserves_opt_in_gate_when_unadmitted(
+    tmp_path: Path, shell: str
+) -> None:
+    if shell == "bash" and (os.name == "nt" or shutil.which("bash") is None):
+        pytest.skip("POSIX runtime-gate test")
+    fixture_root = tmp_path / "fixture"
+    fixture_root.mkdir()
+    script, env = _fixture(fixture_root, shell)
+    outside = tmp_path / "outside-home"
+    outside.mkdir()
+    marker = tmp_path / "runtime-invoked"
+    env["TEST_PYTHON"] = str(
+        _fake_runtime(
+            tmp_path,
+            "from pathlib import Path\n"
+            f"Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n",
+        )
+    )
+    env.pop("AGENT_INDEX_REPO", None)
+    env.pop("AGENT_INDEX_ROLE", None)
+    env.pop("COPILOT_EXTENSIONS_MAINTENANCE_TOKEN", None)
+
+    # 1. Ordinary stop/restart outside an opted-in repo still exit 2 (inactive).
+    for verb in ("stop", "restart"):
+        res = _run(shell, script, env, verb, cwd=outside)
+        assert res.returncode == 2, res.stdout + res.stderr
+        assert json.loads(res.stdout)["state"] == "inactive"
+    assert not marker.exists()
+
+    # 2. Spoofed token when maintenance is inactive is rejected as inactive (exit 2).
+    inactive_maint = {"state": "inactive", "scope": "none", "marker": None, "sidecar": None}
+    active_maint = {"state": "active", "scope": "user", "marker": None, "sidecar": None}
+    spoof_env = {
+        **env,
+        "COPILOT_EXTENSIONS_MAINTENANCE_TOKEN": "b" * 32,
+        "TEST_INSTALLATION_STATUS": json.dumps(
+            {
+                "status": "ready",
+                "reason": "policy-default-false",
+                "actualMode": "legacy",
+                "desiredMode": "legacy",
+                "maintenance": inactive_maint,
+                "policy": {"state": "missing", "enabled": False},
+            }
+        ),
+    }
+    for verb in ("stop", "restart"):
+        res = _run(shell, script, spoof_env, verb, cwd=outside)
+        assert res.returncode == 2, res.stdout + res.stderr
+        assert json.loads(res.stdout)["state"] == "inactive"
+    assert not marker.exists()
+
+    # 3. Non-lifecycle commands remain opt-in gated even during admitted active maintenance.
+    admitted_env = {
+        **env,
+        "COPILOT_EXTENSIONS_MAINTENANCE_TOKEN": "c" * 32,
+        "TEST_INSTALLATION_STATUS": json.dumps(
+            {
+                "status": "ready",
+                "reason": "policy-default-false",
+                "actualMode": "legacy",
+                "desiredMode": "legacy",
+                "maintenance": active_maint,
+                "policy": {"state": "missing", "enabled": False},
+            }
+        ),
+    }
+    for verb in ("search", "start"):
+        res = _run(shell, script, admitted_env, verb, cwd=outside)
+        assert res.returncode == 2, res.stdout + res.stderr
+        assert json.loads(res.stdout)["state"] == "inactive"
+    assert not marker.exists()
+
+    # 4. Unmatched token / blocked maintenance stays blocked (exit 126).
+    blocked_env = {
+        **admitted_env,
+        "TEST_INSTALLATION_STATUS": json.dumps(
+            {
+                "status": "maintenance-blocked",
+                "reason": "maintenance-active",
+                "actualMode": "legacy",
+                "desiredMode": "legacy",
+                "maintenance": active_maint,
+                "policy": {"state": "missing", "enabled": False},
+            }
+        ),
+    }
+    res_blocked = _run(shell, script, blocked_env, "stop", cwd=outside)
+    assert res_blocked.returncode == 126
+    assert not marker.exists()
+
+    # 5. Admitted stop/restart without an installed runtime never self-provisions.
+    no_runtime_env = {**admitted_env, "TEST_PYTHON": ""}
+    res_no_rt = _run(shell, script, no_runtime_env, "restart", cwd=outside)
+    assert res_no_rt.returncode == 2
+    assert "cannot provision" in res_no_rt.stderr
+    assert not Path(env["AGENT_INDEX_HOME"]).exists()
+

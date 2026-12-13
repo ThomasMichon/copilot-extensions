@@ -23,6 +23,7 @@ from .footprint_migration_processes import ProcessInfo
 
 # The canonical resolver carries this line exactly when it admits the env token.
 ADMISSION_MARKER = b"# maintenance admission: token-env-v1"
+INDEX_LIFECYCLE_MARKER = b"# maintenance lifecycle admission: index-v1"
 _RESOLVERS = ("_installation_context_maintenance.py", "installation-context.sh")
 _GATE_DIRECTORIES = ("bin/installation-context", "scripts/installation-context")
 _ARGUMENT = re.compile(r'(?:[^\s"]+|"[^"]*")+')
@@ -50,27 +51,33 @@ def admitted_environment(environment: Mapping[str, str], token: str | None) -> d
     return child
 
 
-def _unmarked(files: Iterable[Path]) -> list[str]:
+def _unmarked(files: Iterable[Path], marker: bytes = ADMISSION_MARKER) -> list[str]:
     gaps = []
     for path in files:
         try:
-            if ADMISSION_MARKER not in path.read_bytes():
+            if marker not in path.read_bytes():
                 gaps.append(str(path))
         except OSError:
             gaps.append(str(path))
     return gaps
 
 
-def installed_gaps(home: Path, apps: Iterable[str]) -> dict[str, list[str]]:
+def installed_gaps(
+    home: Path, apps: Iterable[str], *, active_apps: Iterable[str] = (),
+) -> dict[str, list[str]]:
     """Installed gate resolvers that would refuse the migration's own verbs, per app.
 
     A legacy global launcher runs its gate from ``~/.<app>/bin`` or from the
     resolved active payload root (global launcher ``<PREFIX>_PAYLOAD_ROOT``,
     ``current-version`` snapshot, ``installed-plugins``, or ``payload-dir``
-    last); an app without such a gate is not gated.
+    last); an app without such a gate is not gated. When ``agent-index`` is in
+    ``active_apps`` (running or owed a restart), its legacy ``runtime-gate``
+    must also admit maintenance-scoped lifecycle verbs from outside an opted-in
+    repository.
     """
     from .footprint_migration_services import resolve_payload_root, side_launcher
 
+    active = set(active_apps)
     result: dict[str, list[str]] = {}
     for app in apps:
         payload = resolve_payload_root(home, app, "legacy")
@@ -86,6 +93,11 @@ def installed_gaps(home: Path, apps: Iterable[str]) -> dict[str, list[str]]:
             for name in _RESOLVERS if (root / directory / name).is_file()
         ]
         gaps = _unmarked(files)
+        if (
+            app == "agent-index" and app in active
+            and selected is not None and selected.name in ("runtime-gate.ps1", "runtime-gate.sh")
+        ):
+            gaps.extend(_unmarked([selected], marker=INDEX_LIFECYCLE_MARKER))
         if gaps:
             result[app] = gaps
     return result

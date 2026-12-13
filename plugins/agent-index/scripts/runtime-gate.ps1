@@ -175,15 +175,22 @@ if (-not $Effective.opted_in) {
         } | ConvertTo-Json -Compress
         exit 0
     }
-    Write-Inactive
-    Exit-IndexEntry $(if ($Command -in @('status', '__session-stamp')) { 0 } else { 2 })
+    if ($Command -in @('stop', 'restart') -and $env:COPILOT_EXTENSIONS_MAINTENANCE_TOKEN) {
+        # Defer the inactive refusal until installation-context verifies active maintenance admission.
+        Remove-Item Env:AGENT_INDEX_REPO -ErrorAction SilentlyContinue
+    } else {
+        Write-Inactive
+        Exit-IndexEntry $(if ($Command -in @('status', '__session-stamp')) { 0 } else { 2 })
+    }
 }
 # A reported base path is provenance, not an explicit merged-config override.
-if ($Effective.repo_root) {
-    $env:AGENT_INDEX_REPO = [string]$Effective.repo_root
-} elseif ($Effective.source -ceq 'forwarded') {
-    $env:AGENT_INDEX_FORWARDED = '1'
-    Remove-Item Env:AGENT_INDEX_REPO -ErrorAction SilentlyContinue
+if ($Effective.opted_in) {
+    if ($Effective.repo_root) {
+        $env:AGENT_INDEX_REPO = [string]$Effective.repo_root
+    } elseif ($Effective.source -ceq 'forwarded') {
+        $env:AGENT_INDEX_FORWARDED = '1'
+        Remove-Item Env:AGENT_INDEX_REPO -ErrorAction SilentlyContinue
+    }
 }
 
 try {
@@ -454,6 +461,24 @@ else {
         "status=$ResolutionStatus reason=$ResolutionReason."
     )
     Exit-IndexEntry 126
+}
+
+# maintenance lifecycle admission: index-v1
+$MaintenanceState = if (
+    $null -ne $resolution.PSObject.Properties['maintenance'] -and
+    $null -ne $resolution.maintenance -and
+    $null -ne $resolution.maintenance.PSObject.Properties['state']
+) {
+    [string]$resolution.maintenance.state
+} else { '' }
+$MaintenanceLifecycleAdmitted = (
+    $Command -in @('stop', 'restart') -and
+    [bool]$env:COPILOT_EXTENSIONS_MAINTENANCE_TOKEN -and
+    $MaintenanceState -ceq 'active'
+)
+if (-not $Effective.opted_in -and -not $MaintenanceLifecycleAdmitted) {
+    Write-Inactive
+    Exit-IndexEntry 2
 }
 
 if ($Command -ceq '__session-stamp') {
@@ -1063,7 +1088,7 @@ switch ($Command) {
         }
     }
     default {
-        if (-not $Role) {
+        if (-not $Role -and -not $MaintenanceLifecycleAdmitted) {
             Write-SetupRequired $RuntimeState
             Exit-IndexEntry 2
         }
