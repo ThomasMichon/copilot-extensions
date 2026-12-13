@@ -1523,3 +1523,121 @@ def test_e28_agent_index_quiesce_switch_rollback_resume_and_preflight_gate(
         assert lifecycle.INDEX_LIFECYCLE_MARKER in gate_file.read_bytes()
 
 
+def test_e31_normalized_backend_classifies_as_hosted_session_and_does_not_block_drain(
+    home: Path,
+) -> None:
+    """E31: agent_worktrees.normalized_backend follows the move as a hosted session."""
+    from worktree_manager import footprint_migration_processes as processes
+
+    aw_root = home / ".agent-worktrees"
+    win_py = str(aw_root / "versions" / "1.38.4-dev1" / "Scripts" / "python.exe")
+    posix_py = str(aw_root / "versions" / "1.38.4-dev1" / "bin" / "python")
+    bootstrap = aw_root / "versions" / "1.38.4-dev1" / ".runtime-bootstrap" / "runtime_launcher.py"
+    direct_script = (
+        aw_root / "versions" / "1.38.4-dev1" / "Lib" / "site-packages"
+        / "agent_worktrees" / "normalized_backend.py"
+    )
+    uv_exe = str(home / ".local" / "bin" / "uv.exe")
+    slot = home / ".copilot-extensions" / "apps" / "agent-worktrees" / "versions" / "1.38.4-dev1"
+
+    hosted_cases = [
+        ProcessInfo(
+            pid=21688, parent=1, exe=win_py,
+            cmdline=(
+                f'"{win_py}" -I -m agent_worktrees.normalized_backend -- '
+                r'C:\Users\example\bin\copilot.exe -C C:\worktree '
+                "--allow-all --resume=00000000-0000-0000-0000-000000000001"
+            ),
+        ),
+        ProcessInfo(
+            pid=21689, parent=1, exe=posix_py,
+            cmdline=(
+                f"{posix_py} -I -m agent_worktrees.normalized_backend -- "
+                "/usr/local/bin/copilot -C /worktree --resume=00000000-0000-0000-0000-000000000002"
+            ),
+            argv=(
+                posix_py, "-I", "-m", "agent_worktrees.normalized_backend", "--",
+                "/usr/local/bin/copilot", "-C", "/worktree",
+            ),
+        ),
+        ProcessInfo(
+            pid=21690, parent=1, exe=win_py,
+            cmdline=(
+                f'"{win_py}" -I -S -B "{bootstrap}" -m agent_worktrees.normalized_backend '
+                "-- copilot.exe"
+            ),
+        ),
+        ProcessInfo(
+            pid=21691, parent=1, exe=win_py,
+            cmdline=f'"{win_py}" -I "{direct_script}" -- copilot.exe',
+        ),
+        ProcessInfo(
+            pid=21692, parent=1, exe=uv_exe,
+            cmdline=(
+                f'"{uv_exe}" run --no-sync --project "{slot}" python -I '
+                "-m agent_worktrees.normalized_backend -- copilot.exe"
+            ),
+        ),
+    ]
+    for proc in hosted_cases:
+        assert services.hosted_session(proc) is True, proc.cmdline
+        record = services.classify(proc)
+        assert record["class"] == "hosted-session", record
+        assert record["advice"] == services.HOSTED_ADVICE
+
+    # Negative cases: state-writing agent_worktrees commands or wrappers naming normalized_backend
+    # only as an argument, inline -c code, unrelated scripts, or syncing uv run must NOT be hosted.
+    non_hosted_cases = [
+        ProcessInfo(
+            pid=22001, parent=1, exe=win_py,
+            cmdline=f'"{win_py}" -I -m agent_worktrees worktree-status-bundle --json',
+        ),
+        ProcessInfo(
+            pid=22002, parent=1, exe=win_py,
+            cmdline=(
+                f'"{win_py}" -I -m agent_worktrees run -- '
+                "python -m agent_worktrees.normalized_backend -- copilot.exe"
+            ),
+        ),
+        ProcessInfo(
+            pid=22003, parent=1, exe=win_py,
+            cmdline=f'"{win_py}" -c "import agent_worktrees.normalized_backend"',
+        ),
+        ProcessInfo(
+            pid=22004, parent=1, exe=win_py,
+            cmdline=f'"{win_py}" "{aw_root / "other" / "normalized_backend.py"}" -- copilot.exe',
+        ),
+        ProcessInfo(
+            pid=22005, parent=1, exe=uv_exe,
+            cmdline=(
+                f'"{uv_exe}" run --project "{slot}" python -I '
+                "-m agent_worktrees.normalized_backend -- copilot.exe"
+            ),
+        ),
+    ]
+    for proc in non_hosted_cases:
+        assert services.hosted_session(proc) is False, proc.cmdline
+        assert services.classify(proc)["class"] != "hosted-session", proc.cmdline
+
+    # Census & drain exclude all hosted_cases and hold all non_hosted_cases.
+    found = processes.census(
+        [aw_root, slot.parent.parent],
+        enumerator=lambda: [*hosted_cases, *non_hosted_cases],
+        self_pid=99999,
+        hosted=services.hosted_session,
+    )
+    excluded_reasons = {proc.pid: reason for reason, proc in found.excluded}
+    holder_pids = {proc.pid for proc in found.holders}
+    for proc in hosted_cases:
+        assert excluded_reasons[proc.pid] == "hosted-session"
+        assert proc.pid not in holder_pids
+    assert holder_pids == {proc.pid for proc in non_hosted_cases}
+
+    # End-to-end apply succeeds with a live normalized_backend session running (no drain block).
+    dispatch_profile(home)
+    world = World(home)
+    world.running["live-copilot-wrapper"] = hosted_cases[0]
+    footprints = FakeFootprints(home, DISPATCH)
+    applied = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+    assert applied["outcome"] == "applied", applied
+    assert "live-copilot-wrapper" in world.running
