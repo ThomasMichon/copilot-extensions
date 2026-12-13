@@ -653,12 +653,11 @@ class QueueSteeringMixin:
         return result if all_pending else result[0]
 
     def steer_log(self, task_id: str) -> list[dict[str, Any]]:
-        """The full steer inbox for a task (oldest first), excluding receipt-only rows."""
+        """The full steer inbox for a task (oldest first), for inspection."""
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT id, ts, fields, sender, taken, taken_at FROM task_steer "
-                "WHERE task_id = ? AND COALESCE(json_extract(acceptance, '$.receipt_only'), 0) = 0 "
-                "ORDER BY id ASC",
+                "WHERE task_id = ? ORDER BY id ASC",
                 (task_id,),
             ).fetchall()
         return [

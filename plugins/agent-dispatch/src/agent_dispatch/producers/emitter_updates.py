@@ -104,16 +104,22 @@ def maybe_apply_update_steer(
         return matched
     if not matches_emitter_scope(matched, fields):
         return matched
-    if _matches_exact_ref_and_prompt(matched, fields):
+    current_digest = matched.get("candidate_digest")
+    if current_digest is None and _matches_exact_ref_and_prompt(matched, fields):
         return matched
     if matched.get("candidate_digest_unavailable"):
         raise error_cls(
             "existing task's legacy payload blob is unavailable; refusing emitter update_steer"
         )
-    current_digest = matched.get("candidate_digest")
     if not isinstance(current_digest, str) or not current_digest:
         raise error_cls(
             "coordinator did not return candidate_digest on deduplicated task response; "
+            "refusing emitter update_steer against an unsupported coordinator"
+        )
+    current_revision = matched.get("candidate_revision")
+    if isinstance(current_revision, bool) or not isinstance(current_revision, int) or current_revision < 0:
+        raise error_cls(
+            "coordinator did not return candidate_revision on deduplicated task response; "
             "refusing emitter update_steer against an unsupported coordinator"
         )
     digest = logical_candidate_digest(
@@ -132,6 +138,7 @@ def maybe_apply_update_steer(
         fields=update_steer["fields"],
         idempotency_key=str(update_steer["idempotency_key"]).strip(),
         expected_candidate_digest=current_digest,
+        expected_candidate_revision=current_revision,
         expected_repo=str(fields["repo"]),
         expected_source=str(fields["source"]),
         expected_origin_ref=str(fields["origin_ref"]),

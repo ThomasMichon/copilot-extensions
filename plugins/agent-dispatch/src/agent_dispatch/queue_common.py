@@ -246,6 +246,7 @@ class Task:
     execution_mode: str = "legacy"
     execution_project: str | None = None
     candidate_digest: str | None = None
+    candidate_revision: int = 0
 
     @property
     def card_draft_revision(self) -> str:
@@ -358,6 +359,9 @@ class Task:
             suspended_at=(row["suspended_at"] if "suspended_at" in columns else None),
             candidate_digest=(
                 row["candidate_digest"] if "candidate_digest" in columns else None
+            ),
+            candidate_revision=(
+                int(row["candidate_revision"] or 0) if "candidate_revision" in columns else 0
             ),
         )
 
@@ -575,4 +579,5 @@ _COLUMNS: dict[str, str] = {
     "monitor_not_before": "REAL",
     "suspended_at": "REAL",
     "candidate_digest": "TEXT",
+    "candidate_revision": "INTEGER NOT NULL DEFAULT 0",
 }

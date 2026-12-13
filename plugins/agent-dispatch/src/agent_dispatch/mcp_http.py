@@ -106,6 +106,7 @@ def build_coordinator_mcp(
     bus: EventBus,
     *,
     control_token: ControlTokenLike = None,
+    drain_gate: Any = None,
 ) -> Any:
     """Build the MCPServer the coordinator mounts at ``/mcp``.
 
@@ -573,11 +574,13 @@ def build_coordinator_mcp(
                     _emit(outcome.event_type, result)
                 if not track_digest:
                     result.pop("candidate_digest", None)
+                    result.pop("candidate_revision", None)
                     return result
                 digest, unavailable = resolve_task_candidate_digest(queue, outcome.task)
                 extra: dict[str, Any] = {
                     "create_disposition": outcome.disposition,
                     "candidate_digest": digest,
+                    "candidate_revision": outcome.task.candidate_revision,
                 }
                 if unavailable:
                     extra["candidate_digest_unavailable"] = True
@@ -592,6 +595,7 @@ def build_coordinator_mcp(
                 fields: dict[str, Any],
                 idempotency_key: str,
                 expected_candidate_digest: str,
+                expected_candidate_revision: int,
                 expected_repo: str,
                 expected_source: str,
                 expected_origin_ref: str,
@@ -602,24 +606,30 @@ def build_coordinator_mcp(
                 payload_inline: str | None = None,
                 payload_ref: str | None = None,
             ) -> dict[str, Any]:
+                from contextlib import nullcontext
                 from .steering import steer_wake_message
 
                 normalized_msg = steer_wake_message(task_id, message)
-                outcome = queue.submit_emitter_steer_outcome(
-                    task_id,
-                    fields=fields,
-                    idempotency_key=idempotency_key,
-                    expected_candidate_digest=expected_candidate_digest,
-                    expected_repo=expected_repo,
-                    expected_source=expected_source,
-                    expected_origin_ref=expected_origin_ref,
-                    expected_dedup_key=expected_dedup_key,
-                    sender=sender,
-                    wake_message=normalized_msg,
-                    prompt=prompt,
-                    payload_inline=payload_inline,
-                    payload_ref=payload_ref,
-                )
+                ctx_mgr = drain_gate.track_claim() if drain_gate is not None else nullcontext()
+                with ctx_mgr:
+                    if drain_gate is not None and drain_gate.draining:
+                        raise TaskError("coordinator is draining; retry after cutover")
+                    outcome = queue.submit_emitter_steer_outcome(
+                        task_id,
+                        fields=fields,
+                        idempotency_key=idempotency_key,
+                        expected_candidate_digest=expected_candidate_digest,
+                        expected_candidate_revision=expected_candidate_revision,
+                        expected_repo=expected_repo,
+                        expected_source=expected_source,
+                        expected_origin_ref=expected_origin_ref,
+                        expected_dedup_key=expected_dedup_key,
+                        sender=sender,
+                        wake_message=normalized_msg,
+                        prompt=prompt,
+                        payload_inline=payload_inline,
+                        payload_ref=payload_ref,
+                    )
                 result = asdict(outcome.task)
                 if outcome.event_type is not None:
                     _emit(outcome.event_type, result)

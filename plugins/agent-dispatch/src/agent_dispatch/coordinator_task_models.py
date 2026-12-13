@@ -237,6 +237,7 @@ class EmitterSteerBody(BaseModel):
     fields: dict[str, Any]
     idempotency_key: str = Field(min_length=1, strict=True)
     expected_candidate_digest: str = Field(min_length=1, strict=True)
+    expected_candidate_revision: StrictInt = Field(ge=0)
     expected_repo: str = Field(min_length=1, strict=True)
     expected_source: str = Field(min_length=1, strict=True)
     expected_origin_ref: str = Field(min_length=1, strict=True)

@@ -14,7 +14,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from .queue_storage_types import ProducerFence, StorageOwner
@@ -23,6 +23,7 @@ else:
 
 from .identity import canonical_reviewer_target, canonicalize_remote
 from .payload import is_blob_ref
+from .queue_emitter_steer import pre_resolve_legacy_dedup, record_candidate_observation
 from .steering import logical_candidate_digest
 from .queue_common import (
     AttachmentRecord,
@@ -511,9 +512,8 @@ class QueueStorageMixin(StorageOwner):
             logical_candidate_digest(payload_inline=payload_inline, payload_ref=payload_ref, prompt=prompt)
             if track_candidate_digest else None
         )
-        spill_content = (
-            payload_inline if self._payload_needs_spill(payload_ref, payload_inline) else None
-        )
+        pre_legacy = pre_resolve_legacy_dedup(cast(Any, self), repo=canonical_repo, dedup_key=dedup_key) if (track_candidate_digest and candidate_observation_key and dedup_key) else None
+        spill_content = payload_inline if self._payload_needs_spill(payload_ref, payload_inline) else None
         accepted: Task | None = None
         request_already_recorded = False
         observation_recorded = False
@@ -937,13 +937,12 @@ class QueueStorageMixin(StorageOwner):
                         ),
                     )
                 if track_candidate_digest and candidate_observation_key and accepted is not None:
-                    from .queue_emitter_steer import record_candidate_observation
                     observation_recorded = record_candidate_observation(
                         conn, accepted, observation_key=candidate_observation_key,
                         candidate_digest=initial_digest, repo=canonical_repo, source=source,
                         origin_ref=origin_ref, dedup_key=dedup_key, prompt=prompt,
                         payload_inline=payload_inline, payload_ref=payload_ref, ts=ts,
-                        is_fresh_create=(accepted.id == task_id),
+                        is_fresh_create=(accepted.id == task_id), pre_legacy=pre_legacy,
                     )
                 conn.execute("COMMIT")
             except Exception:

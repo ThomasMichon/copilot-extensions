@@ -257,6 +257,7 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
         fields: dict[str, Any],
         idempotency_key: str,
         expected_candidate_digest: str,
+        expected_candidate_revision: int,
         expected_repo: str,
         expected_source: str,
         expected_origin_ref: str,
@@ -267,11 +268,12 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
         payload_inline: str | None = None,
         payload_ref: str | None = None,
     ) -> dict[str, Any]:
-        """Submit a guarded, CAS-checked emitter update via ``POST /tasks/{id}/steer/emitter``."""
+        """Submit a guarded, revision-CAS-checked emitter update via ``POST /tasks/{id}/steer/emitter``."""
         payload: dict[str, Any] = {
             "fields": fields,
             "idempotency_key": idempotency_key,
             "expected_candidate_digest": expected_candidate_digest,
+            "expected_candidate_revision": expected_candidate_revision,
             "expected_repo": expected_repo,
             "expected_source": expected_source,
             "expected_origin_ref": expected_origin_ref,

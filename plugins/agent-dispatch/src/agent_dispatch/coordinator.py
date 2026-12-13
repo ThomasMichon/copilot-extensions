@@ -228,6 +228,7 @@ def create_app(
         Path(queue.db_path).parent / "worktree-status-relay.sqlite3"
     )
 
+    drain_gate = DrainGate()
     coordinator_mcp = None
     mcp_app = None
     if enable_mcp:
@@ -235,7 +236,7 @@ def create_app(
             from .mcp_http import bearer_guard_middleware, build_coordinator_mcp
 
             coordinator_mcp = build_coordinator_mcp(
-                queue, bus, control_token=control_token
+                queue, bus, control_token=control_token, drain_gate=drain_gate
             )
             # mcp 2.0: transport options moved off the constructor onto the app
             # factory. streamable_http_path="/" so mounting at "/mcp" yields the
@@ -921,7 +922,7 @@ def create_app(
     app.state.satellites = directory
     app.state.worktree_status_relay = relay
     # Graceful-cutover drain gate (docs/patterns/graceful-daemon-cutover.md).
-    app.state.drain_gate = DrainGate()
+    app.state.drain_gate = drain_gate
     from .coordinator_pool_source import CoordinatorPoolSource
 
     cohort_source = (

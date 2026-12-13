@@ -70,6 +70,30 @@ def run_queue_schema_migrations(
         " WHEN NEW.status = 'suspended' AND OLD.status = 'suspended'"
         " BEGIN UPDATE tasks SET suspended_at = NEW.updated_at WHERE id = NEW.id; END"
     )
+    # Invalidate candidate_digest when a prior writer updates payload_inline without
+    # updating candidate_digest; storage-only blob compaction sets payload_inline=NULL
+    # so it preserves the stored digest.
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS tasks_invalidate_candidate_digest"
+        " AFTER UPDATE OF payload_inline ON tasks"
+        " WHEN NEW.payload_inline IS NOT NULL"
+        " AND OLD.payload_inline IS NOT NEW.payload_inline"
+        " AND NEW.candidate_digest IS OLD.candidate_digest"
+        " BEGIN UPDATE tasks SET candidate_digest = NULL,"
+        " candidate_revision = candidate_revision + 1 WHERE id = NEW.id; END"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS emitter_candidate_observations ("
+        "  task_id TEXT NOT NULL,"
+        "  request_id TEXT NOT NULL,"
+        "  candidate_digest TEXT NOT NULL,"
+        "  scope_hash TEXT NOT NULL,"
+        "  request_fingerprint TEXT,"
+        "  acceptance TEXT NOT NULL,"
+        "  created_at REAL NOT NULL,"
+        "  PRIMARY KEY (task_id, request_id)"
+        ")"
+    )
     # Canonicalize legacy lane spellings before the repo-scoped unique
     # dedup index is installed. The previous global dedup index already
     # prevented active duplicate keys, so normalization cannot expose an

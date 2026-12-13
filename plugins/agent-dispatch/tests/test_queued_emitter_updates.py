@@ -182,11 +182,13 @@ def test_emitter_update_steer_wakes_suspended_core_v2_task_idempotently(
             result = dataclasses.asdict(outcome.task)
             if not track_digest:
                 result.pop("candidate_digest", None)
+                result.pop("candidate_revision", None)
                 return result
             digest, unavailable = resolve_task_candidate_digest(queue, outcome.task)
             extra: dict[str, Any] = {
                 "create_disposition": outcome.disposition,
                 "candidate_digest": digest,
+                "candidate_revision": outcome.task.candidate_revision,
             }
             if unavailable:
                 extra["candidate_digest_unavailable"] = True
@@ -201,6 +203,7 @@ def test_emitter_update_steer_wakes_suspended_core_v2_task_idempotently(
             fields: dict[str, Any],
             idempotency_key: str,
             expected_candidate_digest: str,
+            expected_candidate_revision: int,
             expected_repo: str,
             expected_source: str,
             expected_origin_ref: str,
@@ -219,6 +222,7 @@ def test_emitter_update_steer_wakes_suspended_core_v2_task_idempotently(
                     "message": message,
                     "idempotency_key": idempotency_key,
                     "expected_candidate_digest": expected_candidate_digest,
+                    "expected_candidate_revision": expected_candidate_revision,
                 }
             )
             task = queue.submit_emitter_steer(
@@ -226,6 +230,7 @@ def test_emitter_update_steer_wakes_suspended_core_v2_task_idempotently(
                 fields=fields,
                 idempotency_key=idempotency_key,
                 expected_candidate_digest=expected_candidate_digest,
+                expected_candidate_revision=expected_candidate_revision,
                 expected_repo=expected_repo,
                 expected_source=expected_source,
                 expected_origin_ref=expected_origin_ref,
@@ -316,6 +321,7 @@ def test_emitter_update_steer_wakes_suspended_core_v2_task_idempotently(
             fields={"kind": "pr-review-candidate"},
             idempotency_key="too-early",
             expected_candidate_digest=str(queue.get(tid).candidate_digest),  # type: ignore[union-attr]
+            expected_candidate_revision=queue.get(tid).candidate_revision,  # type: ignore[union-attr]
             expected_repo=repo,
             expected_source="recipe",
             expected_origin_ref="review-source",
@@ -433,6 +439,7 @@ def test_emitter_update_steer_wakes_suspended_core_v2_task_idempotently(
             fields={"kind": "pr-review-candidate"},
             idempotency_key="pr-review-candidate:round-held",
             expected_candidate_digest=str(digest_before_hold),
+            expected_candidate_revision=queue.get(tid).candidate_revision,  # type: ignore[union-attr]
             expected_repo=repo,
             expected_source="recipe",
             expected_origin_ref="review-source",
@@ -462,6 +469,7 @@ def test_emitter_update_steer_wakes_suspended_core_v2_task_idempotently(
             fields={"kind": "pr-review-candidate"},
             idempotency_key="direct-card-race",
             expected_candidate_digest=str(queue.get(tid).candidate_digest),  # type: ignore[union-attr]
+            expected_candidate_revision=queue.get(tid).candidate_revision,  # type: ignore[union-attr]
             expected_repo=repo,
             expected_source="recipe",
             expected_origin_ref="review-source",
@@ -560,6 +568,7 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
     )
     assert r_plain.status_code == 200
     assert "candidate_digest" not in r_plain.json()
+    assert "candidate_revision" not in r_plain.json()
     assert "create_disposition" not in r_plain.json()
 
     wire_bodies: list[dict[str, Any]] = []
@@ -608,6 +617,7 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
             "fields": {"kind": "pr-review-candidate"},
             "idempotency_key": "bad-wake",
             "expected_candidate_digest": digest_r1,
+            "expected_candidate_revision": 0,
             "expected_repo": "forge.example/org/app",
             "expected_source": "recipe",
             "expected_origin_ref": "review-source",
@@ -628,11 +638,13 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
             result = dataclasses.asdict(outcome.task)
             if not track_digest:
                 result.pop("candidate_digest", None)
+                result.pop("candidate_revision", None)
                 return result
             digest, unavailable = resolve_task_candidate_digest(queue, outcome.task)
             extra: dict[str, Any] = {
                 "create_disposition": outcome.disposition,
                 "candidate_digest": digest,
+                "candidate_revision": outcome.task.candidate_revision,
             }
             if unavailable:
                 extra["candidate_digest_unavailable"] = True
@@ -647,6 +659,7 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
             fields: dict[str, Any],
             idempotency_key: str,
             expected_candidate_digest: str,
+            expected_candidate_revision: int,
             expected_repo: str,
             expected_source: str,
             expected_origin_ref: str,
@@ -662,6 +675,7 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
                 fields=fields,
                 idempotency_key=idempotency_key,
                 expected_candidate_digest=expected_candidate_digest,
+                expected_candidate_revision=expected_candidate_revision,
                 expected_repo=expected_repo,
                 expected_source=expected_source,
                 expected_origin_ref=expected_origin_ref,
@@ -705,6 +719,7 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
     )
     emitter._author_tasks(_HostedAdapter(), spec, row_r2)
     assert [ev for ev, _ in published] == ["task.steer"]
+    assert queue.get(tid).candidate_revision == 1  # type: ignore[union-attr]
 
     # Exact replay via hosted adapter publishes 0 new task.steer events!
     replay_outcome = queue.submit_emitter_steer_outcome(
@@ -712,6 +727,7 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
         fields={"kind": "pr-review-candidate", "head_sha": "2222"},
         idempotency_key="pr-review-candidate:r2",
         expected_candidate_digest=digest_r1,
+        expected_candidate_revision=0,
         expected_repo="forge.example/org/app",
         expected_source="recipe",
         expected_origin_ref="review-source",
@@ -734,6 +750,7 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
             "message": "",
             "idempotency_key": "  pr-review-candidate:r2  ",
             "expected_candidate_digest": digest_r1,
+            "expected_candidate_revision": 0,
             "expected_repo": "forge.example/org/app",
             "expected_source": "recipe",
             "expected_origin_ref": "review-source",
@@ -747,9 +764,9 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
     assert r_replay.json()["steer_receipt"] is not None
     assert len(queue.steer_log(tid)) == 1
 
-    # 3b. CAS checks + no-op acceptance key durability across reverts:
-    # A concurrent A->B update with a second key records a receipt-only no-op acceptance
-    # (excluded from steer_log recovery!), and retrying it after a later B->A revert never reapplies B!
+    # 3b. CAS checks + receipt-only isolation outside task_steer:
+    # A concurrent A->B update with a second key records ONLY in emitter_candidate_observations
+    # (never in task_steer, so rolled-back coordinators / reattach / Core V2 recovery never see it!).
     concurrent_req = {
         "fields": {"kind": "pr-review-candidate", "head_sha": "2222"},
         "sender": "emitter:review-source",
@@ -757,20 +774,28 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
         "message": "concurrent",
         "idempotency_key": "pr-review-candidate:r2-concurrent",
         "expected_candidate_digest": digest_r1,
+        "expected_candidate_revision": 0,
         "expected_repo": "forge.example/org/app",
         "expected_source": "recipe",
         "expected_origin_ref": "review-source",
         "expected_dedup_key": "review-dispatch:org/app:9",
         "payload_inline": payload_r2,
     }
-    steers_before_noop = len(queue.steer_log(tid))
+    with queue._connect() as conn:
+        raw_steers_before = conn.execute(
+            "SELECT COUNT(*) FROM task_steer WHERE task_id = ?", (tid,)
+        ).fetchone()[0]
     r_already = rest.post(f"/tasks/{tid}/steer/emitter", json=concurrent_req)
     assert r_already.status_code == 200
     assert r_already.json()["steer_wake_status"] == "already_applied"
     assert r_already.json()["steer_receipt"] is not None
-    assert len(queue.steer_log(tid)) == steers_before_noop  # receipt-only row excluded from steer_log!
+    with queue._connect() as conn:
+        raw_steers_after = conn.execute(
+            "SELECT COUNT(*) FROM task_steer WHERE task_id = ?", (tid,)
+        ).fetchone()[0]
+    assert raw_steers_after == raw_steers_before  # zero receipt-only rows in task_steer!
 
-    # Revert B -> A cleanly.
+    # Revert B -> A cleanly (revision 1 -> 2).
     r_revert = rest.post(
         f"/tasks/{tid}/steer/emitter",
         json={
@@ -780,6 +805,7 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
             "message": "revert to r1",
             "idempotency_key": "pr-review-candidate:r1-revert",
             "expected_candidate_digest": digest_r2,
+            "expected_candidate_revision": 1,
             "expected_repo": "forge.example/org/app",
             "expected_source": "recipe",
             "expected_origin_ref": "review-source",
@@ -789,6 +815,29 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
     )
     assert r_revert.status_code == 200
     assert queue.get(tid).candidate_digest == digest_r1  # type: ignore[union-attr]
+    assert queue.get(tid).candidate_revision == 2  # type: ignore[union-attr]
+
+    # A -> B -> A delayed A -> C with stale expected_candidate_revision=0 (even though digest==digest_r1!)
+    # MUST be rejected with 409!
+    r_aba_stale = rest.post(
+        f"/tasks/{tid}/steer/emitter",
+        json={
+            "fields": {"kind": "pr-review-candidate", "head_sha": "3333"},
+            "sender": "emitter:review-source",
+            "wake": True,
+            "message": "delayed C after A->B->A",
+            "idempotency_key": "pr-review-candidate:r3-aba-stale",
+            "expected_candidate_digest": digest_r1,
+            "expected_candidate_revision": 0,
+            "expected_repo": "forge.example/org/app",
+            "expected_source": "recipe",
+            "expected_origin_ref": "review-source",
+            "expected_dedup_key": "review-dispatch:org/app:9",
+            "payload_inline": json.dumps({"head_sha": "3333"}),
+        },
+    )
+    assert r_aba_stale.status_code == 409
+    assert queue.get(tid).candidate_digest == digest_r1  # type: ignore[union-attr]
 
     # Delayed retry of the second A->B key AFTER revert MUST NOT reapply B!
     r_delayed_retry = rest.post(f"/tasks/{tid}/steer/emitter", json=concurrent_req)
@@ -796,7 +845,8 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
     assert queue.get(tid).candidate_digest == digest_r1  # type: ignore[union-attr]
     assert json.loads(queue.read_payload(tid) or "{}")["head_sha"] == "1111"
 
-    # Unchanged observation key recorded on create/dedup cannot revert a newer side-loaded update!
+    # Unchanged observation key recorded in emitter_candidate_observations cannot revert a newer update,
+    # AND reusing that key for different content raises a conflict!
     row_r1_obs = json.dumps(
         [
             {
@@ -812,7 +862,24 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
             }
         ]
     )
-    emitter._author_tasks(_HostedAdapter(), spec, row_r1_obs)  # unchanged -> records observation key
+    emitter._author_tasks(_HostedAdapter(), spec, row_r1_obs)
+    row_r2_reuse_conflict = json.dumps(
+        [
+            {
+                "title": "Review org/app#9",
+                "repo": "forge.example/org/app",
+                "dedup_key": "review-dispatch:org/app:9",
+                "payload_inline": payload_r2,
+                "update_steer": {
+                    "fields": {"kind": "pr-review-candidate", "head_sha": "2222"},
+                    "idempotency_key": "pr-review-candidate:r1-observed",
+                    "wake": True,
+                },
+            }
+        ]
+    )
+    with pytest.raises(TaskError, match="conflicts"):
+        emitter._author_tasks(_HostedAdapter(), spec, row_r2_reuse_conflict)
     row_r2_side = json.dumps(
         [
             {
@@ -828,11 +895,11 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
             }
         ]
     )
-    emitter._author_tasks(_HostedAdapter(), spec, row_r2_side)  # advances task to r2
+    emitter._author_tasks(_HostedAdapter(), spec, row_r2_side)  # advances task to r2 (rev=3)
     assert queue.get(tid).candidate_digest == digest_r2  # type: ignore[union-attr]
     emitter._author_tasks(_HostedAdapter(), spec, row_r1_obs)  # delayed retry of r1-observed MUST NOT revert!
     assert queue.get(tid).candidate_digest == digest_r2  # type: ignore[union-attr]
-    # Revert back to r1 for downstream assertions.
+    # Revert back to r1 for downstream assertions (rev 3 -> 4).
     r_revert2 = rest.post(
         f"/tasks/{tid}/steer/emitter",
         json={
@@ -842,6 +909,7 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
             "message": "restore r1",
             "idempotency_key": "pr-review-candidate:r1-restore2",
             "expected_candidate_digest": digest_r2,
+            "expected_candidate_revision": 3,
             "expected_repo": "forge.example/org/app",
             "expected_source": "recipe",
             "expected_origin_ref": "review-source",
@@ -850,6 +918,7 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
         },
     )
     assert r_revert2.status_code == 200
+    cur_rev = queue.get(tid).candidate_revision  # type: ignore[union-attr]
 
     # matches_emitter_scope does not double-canonicalize a repo ending in .git.
     from agent_dispatch.producers.emitter_updates import matches_emitter_scope
@@ -858,7 +927,8 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
         {"repo": "https://forge.example/org/app.git.git", "source": "recipe", "origin_ref": "s", "dedup_key": "k"},
     )
 
-    # update_queued invalidates candidate_digest when payload changes before assignment.
+    # DB trigger invalidates candidate_digest when a rolled-back prior writer updates payload_inline
+    # directly, while storage-only blob compaction (payload_inline=NULL) preserves candidate_digest!
     pre_t = queue.create(
         "Queued tracked",
         repo="forge.example/org/app",
@@ -869,22 +939,22 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
         track_candidate_digest=True,
     )
     assert isinstance(pre_t, Task) and pre_t.candidate_digest is not None
-    obs = observe_queued(
-        queue, pre_t.id, repo="forge.example/org/app", key="queued-inv:1", source="recipe", origin="review-source"
-    )
-    assert update_queued(queue, obs, "B")
-    assert queue.get(pre_t.id).candidate_digest is None  # type: ignore[union-attr]
+    with queue._connect() as conn:
+        conn.execute("UPDATE tasks SET payload_inline = 'B' WHERE id = ?", (pre_t.id,))
+        conn.commit()
+    after_prior_writer = queue.get(pre_t.id)
+    assert after_prior_writer is not None and after_prior_writer.candidate_digest is None
+    assert after_prior_writer.candidate_revision == 1
 
-    # Stale expected_candidate_digest rejects with 409!
-    r_stale = rest.post(
+    # Drain gate inhibits REST emitter steers with 503 during graceful cutover!
+    app.state.drain_gate.set_draining(True)
+    r_draining = rest.post(
         f"/tasks/{tid}/steer/emitter",
         json={
             "fields": {"kind": "pr-review-candidate", "head_sha": "3333"},
-            "sender": "emitter:review-source",
-            "wake": True,
-            "message": "stale",
-            "idempotency_key": "pr-review-candidate:r3-stale",
-            "expected_candidate_digest": digest_r2,
+            "idempotency_key": "during-drain",
+            "expected_candidate_digest": digest_r1,
+            "expected_candidate_revision": cur_rev,
             "expected_repo": "forge.example/org/app",
             "expected_source": "recipe",
             "expected_origin_ref": "review-source",
@@ -892,7 +962,8 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
             "payload_inline": json.dumps({"head_sha": "3333"}),
         },
     )
-    assert r_stale.status_code == 409
+    assert r_draining.status_code == 503
+    app.state.drain_gate.set_draining(False)
 
     # 3c. Server-side scope mismatch, managed-task protection, and dead_letter status all reject with 409!
     r_wrong_scope = rest.post(
@@ -901,6 +972,7 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
             "fields": {"kind": "pr-review-candidate"},
             "idempotency_key": "wrong-scope",
             "expected_candidate_digest": digest_r1,
+            "expected_candidate_revision": cur_rev,
             "expected_repo": "forge.example/org/app",
             "expected_source": "recipe",
             "expected_origin_ref": "other-emitter",
@@ -933,6 +1005,7 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
             "fields": {"kind": "pr-review-candidate"},
             "idempotency_key": "managed-bypass",
             "expected_candidate_digest": str(managed_task.candidate_digest),
+            "expected_candidate_revision": 0,
             "expected_repo": "forge.example/org/managed",
             "expected_source": "recipe",
             "expected_origin_ref": "mgr",
@@ -963,6 +1036,7 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
             "fields": {"kind": "pr-review-candidate"},
             "idempotency_key": "dl-key",
             "expected_candidate_digest": str(dl_task.candidate_digest),
+            "expected_candidate_revision": 0,
             "expected_repo": "forge.example/org/app",
             "expected_source": "recipe",
             "expected_origin_ref": "review-source",
@@ -974,7 +1048,7 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
     assert queue.steer_log(dl_task.id) == []
 
     # 3d. Legacy missing blob: ordinary dedup succeeds (no 500!), opted-in dedup reports unavailable cleanly;
-    # and matching explicit blob ref + normalized prompt is treated as unchanged!
+    # and matching explicit blob ref + normalized prompt on untracked blob task is treated as unchanged!
     blob_ref = "blob:0000000000000000000000000000000000000000000000000000000000000000"
     blob_task = queue.create(
         "Legacy blob task",
@@ -1039,8 +1113,7 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
     )
     emitter._author_tasks(_BlobRefOnlyClient(), spec, row_same_blob)
 
-    # 3e. Older strict coordinator rejecting track_candidate_digest translates to DispatchUpgradeRequired
-    # and leaves an empty legacy queue empty!
+    # 3e. Older strict coordinator rejecting track_candidate_digest translates to DispatchUpgradeRequired!
     strict_old_client = DispatchClient("http://old-coordinator")
     strict_old_client._http = httpx.Client(
         transport=httpx.MockTransport(
@@ -1068,6 +1141,7 @@ def test_rest_emitter_steer_contract_and_guarded_fingerprint_parity(
             fields={"kind": "pr-review-candidate"},
             idempotency_key="r3",
             expected_candidate_digest=digest_r1,
+            expected_candidate_revision=cur_rev,
             expected_repo="forge.example/org/app",
             expected_source="recipe",
             expected_origin_ref="review-source",

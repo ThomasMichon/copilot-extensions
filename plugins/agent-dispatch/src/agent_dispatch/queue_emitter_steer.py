@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import sqlite3
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
-from fastapi import FastAPI, HTTPException
-
-from .coordinator_task_models import EmitterSteerBody
 from .identity import canonicalize_remote
 from .payload import is_blob_ref
 from .queue_common import CompletionOutcome, Task, WakeOperation
+from .queue_dedup import find_live_dedup_task
 from .queue_execution_handoff import require_execution_admission
 from .queue_producer_fences import ProducerFenceMixin
 from .queue_records import Status, TaskError
@@ -21,7 +19,6 @@ from .steering import (
     SteeringError,
     logical_candidate_digest,
     steer_request_fingerprint,
-    steer_wake_message,
 )
 
 if TYPE_CHECKING:
@@ -34,6 +31,17 @@ _ASSIGNED_STEERABLE_STATUSES = frozenset({
     Status.STARTED,
     Status.SUSPENDED,
 })
+
+
+def _emitter_scope_hash(
+    repo: str, source: str | None, origin_ref: str | None, dedup_key: str | None,
+) -> str:
+    payload = json.dumps(
+        {"repo": repo, "source": source, "origin_ref": origin_ref, "dedup_key": dedup_key},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def resolve_task_candidate_digest(queue: TaskQueue, task: Task) -> tuple[str | None, bool]:
@@ -59,6 +67,24 @@ def resolve_task_candidate_digest(queue: TaskQueue, task: Task) -> tuple[str | N
     )
 
 
+def pre_resolve_legacy_dedup(
+    queue: TaskQueue,
+    *,
+    repo: str,
+    dedup_key: str | None,
+) -> tuple[str, tuple[str | None, str | None, str], str | None] | None:
+    """Resolve a legacy untracked dedup task's digest OUTSIDE the SQLite writer lock."""
+    if not dedup_key:
+        return None
+    with queue._connect() as conn:
+        existing = find_live_dedup_task(conn, repo, dedup_key)
+    if existing is None or existing.candidate_digest is not None:
+        return None
+    basis = (existing.payload_inline, existing.payload_ref, existing.prompt)
+    digest, _unavailable = resolve_task_candidate_digest(queue, existing)
+    return (existing.id, basis, digest)
+
+
 def record_candidate_observation(
     conn: sqlite3.Connection,
     task: Task,
@@ -74,21 +100,45 @@ def record_candidate_observation(
     payload_ref: str | None,
     ts: float,
     is_fresh_create: bool,
+    pre_legacy: tuple[str, tuple[str | None, str | None, str], str | None] | None = None,
 ) -> bool:
-    """Record a receipt-only observation key for fresh creates and unchanged dedup hits.
+    """Record a receipt-only observation key in ``emitter_candidate_observations``.
 
-    Returns ``True`` when the key was already recorded (so a delayed retry cannot
-    re-apply a stale candidate after a newer update) or was just recorded as unchanged.
+    Never writes into ``task_steer`` so prior coordinators and recovery paths only
+    ever see genuine delivered steers. Rejects key reuse across different content,
+    different scope, or a non-emitter steer.
     """
     key = observation_key.strip() if isinstance(observation_key, str) else ""
     if not key or not candidate_digest:
         return False
-    existing = conn.execute(
-        "SELECT 1 FROM task_steer WHERE task_id = ? AND idempotency_key = ? LIMIT 1",
+    scope_hash = _emitter_scope_hash(repo, source, origin_ref, dedup_key)
+    obs = conn.execute(
+        "SELECT candidate_digest, scope_hash FROM emitter_candidate_observations"
+        " WHERE task_id = ? AND request_id = ? LIMIT 1",
         (task.id, key),
     ).fetchone()
-    if existing is not None:
+    if obs is not None:
+        if obs["candidate_digest"] != candidate_digest or obs["scope_hash"] != scope_hash:
+            raise TaskError(
+                "emitter observation key conflicts with a different candidate or scope"
+            )
         return True
+    prior_steer = conn.execute(
+        "SELECT acceptance FROM task_steer WHERE task_id = ? AND idempotency_key = ? LIMIT 1",
+        (task.id, key),
+    ).fetchone()
+    if prior_steer is not None:
+        raw_acc = prior_steer["acceptance"]
+        acc = json.loads(raw_acc) if isinstance(raw_acc, str) and raw_acc else {}
+        if (
+            isinstance(acc, dict)
+            and acc.get("candidate_digest") == candidate_digest
+            and acc.get("emitter_scope_hash") == scope_hash
+        ):
+            return True
+        raise TaskError(
+            "emitter observation key conflicts with a different or non-emitter steer"
+        )
     if not is_fresh_create:
         if (
             task.repo != repo
@@ -97,16 +147,27 @@ def record_candidate_observation(
             or task.dedup_key != dedup_key
         ):
             return False
-        same_digest = task.candidate_digest == candidate_digest
-        same_ref = bool(
-            payload_inline is None
-            and isinstance(payload_ref, str)
-            and payload_ref
-            and task.payload_inline is None
-            and task.payload_ref == payload_ref
-            and (task.prompt or "") == (prompt or "")
-        )
-        if not (same_digest or same_ref):
+        effective_digest = task.candidate_digest
+        if (
+            effective_digest is None
+            and pre_legacy is not None
+            and pre_legacy[0] == task.id
+            and pre_legacy[1] == (task.payload_inline, task.payload_ref, task.prompt)
+        ):
+            effective_digest = pre_legacy[2]
+        if effective_digest is not None:
+            same = effective_digest == candidate_digest
+        else:
+            # Verified legacy untracked fallback only when candidate_digest is NULL.
+            same = bool(
+                payload_inline is None
+                and isinstance(payload_ref, str)
+                and payload_ref
+                and task.payload_inline is None
+                and task.payload_ref == payload_ref
+                and (task.prompt or "") == (prompt or "")
+            )
+        if not same:
             return False
     acceptance: dict[str, Any] = {
         "request_id": key,
@@ -116,23 +177,43 @@ def record_candidate_observation(
         "wake_status": "already_applied",
         "wake_operation_id": None,
         "candidate_digest": candidate_digest,
-        "receipt_only": True,
+        "emitter_scope_hash": scope_hash,
     }
     conn.execute(
-        "INSERT INTO task_steer"
-        " (task_id, ts, fields, sender, taken, taken_at, idempotency_key, request_fingerprint, acceptance)"
-        " VALUES (?, ?, '{}', ?, 1, ?, ?, ?, ?)",
+        "INSERT INTO emitter_candidate_observations"
+        " (task_id, request_id, candidate_digest, scope_hash, request_fingerprint, acceptance, created_at)"
+        " VALUES (?, ?, ?, ?, NULL, ?, ?)",
         (
             task.id,
-            ts,
-            f"emitter:{origin_ref}" if origin_ref else None,
-            ts,
             key,
-            f"observation:{candidate_digest}",
+            candidate_digest,
+            scope_hash,
             json.dumps(acceptance, separators=(",", ":")),
+            ts,
         ),
     )
     return True
+
+
+def lookup_emitter_observation_receipt(
+    queue: TaskQueue, task_id: str, request_id: str,
+) -> dict[str, Any] | None:
+    """Return a receipt stored in ``emitter_candidate_observations``, if present."""
+    with queue._connect() as conn:
+        row = conn.execute(
+            "SELECT acceptance FROM emitter_candidate_observations"
+            " WHERE task_id = ? AND request_id = ? LIMIT 1",
+            (task_id, request_id),
+        ).fetchone()
+    if row is None:
+        return None
+    acc = json.loads(row["acceptance"])
+    return {
+        "acceptance": acc,
+        "consumed_at": acc.get("accepted_at"),
+        "wake": None,
+        "wake_status": acc.get("wake_status", "already_applied"),
+    }
 
 
 def _apply_candidate_task_update(
@@ -146,7 +227,7 @@ def _apply_candidate_task_update(
     digest: str,
     ts: float,
 ) -> None:
-    """Update task payload/digest while preserving a pending Core V2 launch prompt."""
+    """Update task payload/digest/revision while preserving a pending Core V2 launch prompt."""
     cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)")}
     has_recovery_prompt = "recovery_prompt" in cols
     preserve_creation_prompt = False
@@ -172,19 +253,22 @@ def _apply_candidate_task_update(
     if preserve_creation_prompt and has_recovery_prompt:
         conn.execute(
             "UPDATE tasks SET recovery_prompt = ?, payload_inline = ?, payload_ref = ?,"
-            " candidate_digest = ?, updated_at = ? WHERE id = ?",
+            " candidate_digest = ?, candidate_revision = candidate_revision + 1,"
+            " updated_at = ? WHERE id = ?",
             (normalized_prompt, payload_inline, payload_ref, digest, ts, task.id),
         )
     elif has_recovery_prompt:
         conn.execute(
             "UPDATE tasks SET prompt = ?, recovery_prompt = NULL, payload_inline = ?,"
-            " payload_ref = ?, candidate_digest = ?, updated_at = ? WHERE id = ?",
+            " payload_ref = ?, candidate_digest = ?,"
+            " candidate_revision = candidate_revision + 1, updated_at = ? WHERE id = ?",
             (normalized_prompt, payload_inline, payload_ref, digest, ts, task.id),
         )
     else:
         conn.execute(
             "UPDATE tasks SET prompt = ?, payload_inline = ?, payload_ref = ?,"
-            " candidate_digest = ?, updated_at = ? WHERE id = ?",
+            " candidate_digest = ?, candidate_revision = candidate_revision + 1,"
+            " updated_at = ? WHERE id = ?",
             (normalized_prompt, payload_inline, payload_ref, digest, ts, task.id),
         )
 
@@ -196,6 +280,7 @@ def submit_emitter_steer(
     fields: dict[str, Any],
     idempotency_key: str,
     expected_candidate_digest: str,
+    expected_candidate_revision: int,
     expected_repo: str,
     expected_source: str,
     expected_origin_ref: str,
@@ -207,7 +292,7 @@ def submit_emitter_steer(
     payload_ref: str | None = None,
     now: float | None = None,
 ) -> CompletionOutcome:
-    """Atomically apply a guarded, CAS-checked emitter update to an assigned task."""
+    """Atomically apply a guarded, revision-CAS-checked emitter update to an assigned task."""
     key = idempotency_key.strip() if isinstance(idempotency_key, str) else ""
     if not key:
         raise TaskError("emitter update-steer requires a non-empty idempotency_key")
@@ -216,11 +301,12 @@ def submit_emitter_steer(
     )
     if not expected_digest:
         raise TaskError("emitter update-steer requires a non-empty expected_candidate_digest")
+    if isinstance(expected_candidate_revision, bool) or expected_candidate_revision < 0:
+        raise TaskError("emitter update-steer requires a non-negative expected_candidate_revision")
     canon_repo = canonicalize_remote(expected_repo)
     if not (canon_repo and expected_source and expected_origin_ref and expected_dedup_key):
         raise TaskError("emitter update-steer requires complete expected emitter scope")
     normalized_prompt = "" if prompt is None else prompt
-    # Compute candidate digest and resolve any legacy baseline OUTSIDE the SQLite writer lock.
     digest = logical_candidate_digest(
         payload_inline=payload_inline,
         payload_ref=payload_ref,
@@ -237,6 +323,9 @@ def submit_emitter_steer(
         "origin_ref": expected_origin_ref,
         "dedup_key": expected_dedup_key,
     }
+    scope_hash = _emitter_scope_hash(
+        canon_repo, expected_source, expected_origin_ref, expected_dedup_key
+    )
     ts = queue._now(now)
     try:
         fingerprint = steer_request_fingerprint(
@@ -248,6 +337,7 @@ def submit_emitter_steer(
             expected_revision=None,
             candidate_digest=digest,
             expected_candidate_digest=expected_digest,
+            expected_candidate_revision=expected_candidate_revision,
             emitter_scope=emitter_scope,
             candidate_fields=candidate_fields,
         )
@@ -275,6 +365,27 @@ def submit_emitter_steer(
                 conn.execute("COMMIT")
                 raise TaskError(
                     "steering request key conflicts with a different or unverifiable legacy request"
+                )
+            existing = queue._fetch(conn, task_id)
+            conn.execute("COMMIT")
+            if existing is None:
+                raise TaskError(f"no such task {task_id!r}")
+            return CompletionOutcome(existing, None)
+        obs_dup = conn.execute(
+            "SELECT candidate_digest, scope_hash, request_fingerprint"
+            " FROM emitter_candidate_observations WHERE task_id = ? AND request_id = ?",
+            (task_id, key),
+        ).fetchone()
+        if obs_dup is not None:
+            fp_ok = obs_dup["request_fingerprint"] in (None, fingerprint)
+            if (
+                obs_dup["candidate_digest"] != digest
+                or obs_dup["scope_hash"] != scope_hash
+                or not fp_ok
+            ):
+                conn.execute("COMMIT")
+                raise TaskError(
+                    "emitter steer key conflicts with a different candidate or scope"
                 )
             existing = queue._fetch(conn, task_id)
             conn.execute("COMMIT")
@@ -348,17 +459,10 @@ def submit_emitter_steer(
         if current_digest is None:
             conn.execute("COMMIT")
             raise TaskError("task candidate baseline is unavailable; refresh and retry")
-        if current_digest == digest:
-            noop_inserted = conn.execute(
-                "INSERT INTO task_steer"
-                " (task_id, ts, fields, sender, taken, taken_at, idempotency_key, request_fingerprint)"
-                " VALUES (?, ?, ?, ?, 1, ?, ?, ?)",
-                (task_id, ts, payload_json, sender, ts, key, fingerprint),
-            )
+        if current_digest == digest and expected_candidate_revision <= task.candidate_revision:
             noop_acceptance: dict[str, Any] = {
                 "request_id": key,
                 "request_fingerprint": fingerprint,
-                "steer_id": noop_inserted.lastrowid,
                 "task_id": task_id,
                 "accepted_at": ts,
                 "status": task.status,
@@ -369,17 +473,31 @@ def submit_emitter_steer(
                 "wake_status": "already_applied",
                 "wake_operation_id": None,
                 "candidate_digest": digest,
-                "receipt_only": True,
+                "candidate_revision": task.candidate_revision,
+                "emitter_scope_hash": scope_hash,
             }
             conn.execute(
-                "UPDATE task_steer SET acceptance = ? WHERE id = ?",
-                (json.dumps(noop_acceptance, separators=(",", ":")), noop_inserted.lastrowid),
+                "INSERT INTO emitter_candidate_observations"
+                " (task_id, request_id, candidate_digest, scope_hash, request_fingerprint, acceptance, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    task_id,
+                    key,
+                    digest,
+                    scope_hash,
+                    fingerprint,
+                    json.dumps(noop_acceptance, separators=(",", ":")),
+                    ts,
+                ),
             )
             conn.execute("COMMIT")
             return CompletionOutcome(task, None)
-        if current_digest != expected_digest:
+        if (
+            task.candidate_revision != expected_candidate_revision
+            or current_digest != expected_digest
+        ):
             conn.execute("COMMIT")
-            raise TaskError("task candidate changed; refresh and retry")
+            raise TaskError("task candidate revision changed; refresh and retry")
 
         inserted = conn.execute(
             "INSERT INTO task_steer"
@@ -523,6 +641,8 @@ def submit_emitter_steer(
             "wake_status": wake_status,
             "wake_operation_id": wake.id if wake is not None else None,
             "candidate_digest": digest,
+            "candidate_revision": result.candidate_revision,
+            "emitter_scope_hash": scope_hash,
         }
         if core_v2_inbox_id is not None:
             acceptance["core_v2_inbox_id"] = core_v2_inbox_id
@@ -553,48 +673,3 @@ def submit_emitter_steer(
     if notify_owned_transition:
         queue._notify_owned_transition()
     return CompletionOutcome(result, "task.steer")
-
-
-def register_emitter_steer_route(
-    app: FastAPI,
-    queue: TaskQueue,
-    guard: Callable[[Callable[[], Task | CompletionOutcome], str | None], dict[str, Any]],
-) -> None:
-    """Mount the dedicated guarded emitter update-steer endpoint on ``app``."""
-
-    @app.post("/tasks/{task_id}/steer/emitter")
-    def emitter_steer(task_id: str, body: EmitterSteerBody) -> dict[str, Any]:
-        request_id = body.idempotency_key.strip()
-        message = steer_wake_message(task_id, body.message)
-        task = guard(
-            lambda: queue.submit_emitter_steer_outcome(
-                task_id,
-                fields=body.fields,
-                idempotency_key=request_id,
-                expected_candidate_digest=body.expected_candidate_digest,
-                expected_repo=body.expected_repo,
-                expected_source=body.expected_source,
-                expected_origin_ref=body.expected_origin_ref,
-                expected_dedup_key=body.expected_dedup_key,
-                sender=body.sender,
-                wake_message=message,
-                prompt=body.prompt,
-                payload_inline=body.payload_inline,
-                payload_ref=body.payload_ref,
-            ),
-            None,
-        )
-        try:
-            receipt = queue.steer_receipt(task_id, request_id)
-        except TaskError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        if receipt is None:
-            raise HTTPException(
-                status_code=409, detail="steering acceptance receipt is unavailable"
-            )
-        return {
-            **task,
-            "steer_receipt": receipt,
-            "steer_woken": None,
-            "steer_wake_status": receipt["wake_status"],
-        }

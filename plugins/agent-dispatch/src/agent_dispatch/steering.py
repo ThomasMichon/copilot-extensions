@@ -88,6 +88,7 @@ def steer_request_fingerprint(
     wake_message: str | None, expected_status: str | None, expected_revision: str | None,
     candidate_digest: str | None = None,
     expected_candidate_digest: str | None = None,
+    expected_candidate_revision: int | None = None,
     emitter_scope: dict[str, object] | None = None,
     candidate_fields: dict[str, object] | None = None,
 ) -> str:
@@ -100,6 +101,8 @@ def steer_request_fingerprint(
         request["candidate_digest"] = candidate_digest
     if expected_candidate_digest is not None:
         request["expected_candidate_digest"] = expected_candidate_digest
+    if expected_candidate_revision is not None:
+        request["expected_candidate_revision"] = expected_candidate_revision
     if emitter_scope is not None:
         request["emitter_scope"] = emitter_scope
     if candidate_fields is not None:

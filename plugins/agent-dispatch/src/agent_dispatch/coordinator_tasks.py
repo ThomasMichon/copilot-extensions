@@ -39,8 +39,9 @@ from .queue_records import TaskError, WorkerAdmissionInhibited
 from .task_authority import (
     mint_task_token, register_task_grant_route, resolve_task_authority, start_incarnation,
 )
+from .coordinator_emitter_steer import register_emitter_steer_route
 from .queue_dedup import DedupConflictError
-from .queue_emitter_steer import register_emitter_steer_route, resolve_task_candidate_digest
+from .queue_emitter_steer import resolve_task_candidate_digest
 from .steering import SteeringError, steer_request_fingerprint, steer_wake_message
 
 # Heartbeats and activity still wake subscribers but are not state transitions.
@@ -273,11 +274,13 @@ def register_task_routes(
             _emit(outcome.event_type, task)
         if not body.track_candidate_digest:
             task.pop("candidate_digest", None)
+            task.pop("candidate_revision", None)
             return task
         digest, unavailable = resolve_task_candidate_digest(queue, outcome.task)
         extra: dict[str, Any] = {
             "create_disposition": outcome.disposition,
             "candidate_digest": digest,
+            "candidate_revision": outcome.task.candidate_revision,
         }
         if unavailable:
             extra["candidate_digest_unavailable"] = True
