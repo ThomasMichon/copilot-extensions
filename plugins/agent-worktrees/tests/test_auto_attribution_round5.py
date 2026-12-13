@@ -283,3 +283,201 @@ def test_selectorless_pr_commands_and_unset_remote_head_default_branch(
         for p in fill_cleanup:
             p.unlink(missing_ok=True)
 
+    # 3. Stale `open` local PR (#10, opted-in) on reused branch `feat/current-branch` must NOT
+    #    redirect selector-less `pr comment`/`pr review` away from live PR #88 or override
+    #    current `source_attribution: false` on a new `gh pr create` / `POST /pulls`!
+    for y in tmp_path.rglob("bright-sprocket-3c4d.yaml"):
+        rec = tracking.load_record(y)
+        rec.prs = [
+            tracking.PRRecord(
+                number=10,
+                repo="example/target-repo",
+                branch="feat/current-branch",
+                state="open",
+                provider="github",
+                attribution_mode="codename",
+                attribution_explicit=True,
+            )
+        ]
+        tracking.save_record(rec, y)
+
+    anon_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="target-repo",
+        repos={
+            "target-repo": cfg.RepoConfig(
+                anchor=str(tmp_path / "target-anchor"),
+                worktree_root=str(source_dir.parent),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="github",
+                    repository="example/target-repo",
+                    source_attribution=False,
+                    source_attribution_configured=True,
+                ),
+            )
+        },
+    )
+    monkeypatch.setattr(cfg, "load_project_config", lambda _name: anon_cfg)
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: anon_cfg)
+
+    stale_comment_args, stale_comment_clean = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        ["pr", "comment", "--body", "Comment on #88, not stale #10"],
+        env={},
+        cwd=source_dir,
+        runner=_mock_gh_runner,
+    )
+    try:
+        # Must target live #88 (never stale #10!) and honor current `source_attribution: false`!
+        assert stale_comment_args[2] == "88"
+        stale_c_body = Path(
+            stale_comment_args[stale_comment_args.index("--body-file") + 1]
+        ).read_text("utf-8")
+        assert "agent-worktrees:source" not in stale_c_body
+    finally:
+        for p in stale_comment_clean:
+            p.unlink(missing_ok=True)
+
+    # New PR creation (`gh pr create` and `gh api POST repos/.../pulls`) on a branch that
+    # already has an open PR (#10, `attribution_mode='codename'`) must NOT inherit #10's frozen
+    # policy over current `source_attribution: false`!
+    create_second_args, create_second_clean = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        [
+            "pr",
+            "create",
+            "--head",
+            "feat/current-branch",
+            "--base",
+            "release",
+            "--title",
+            "Second PR",
+            "--body",
+            "Clean body",
+        ],
+        env={},
+        cwd=source_dir,
+        runner=_mock_gh_runner,
+    )
+    try:
+        c2_body = Path(
+            create_second_args[create_second_args.index("--body-file") + 1]
+        ).read_text("utf-8")
+        assert c2_body == "Clean body"
+        assert "agent-worktrees:source" not in c2_body
+    finally:
+        for p in create_second_clean:
+            p.unlink(missing_ok=True)
+
+    api_create_args, api_create_clean = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        [
+            "api",
+            "-X",
+            "POST",
+            "repos/example/target-repo/pulls",
+            "-f",
+            "head=feat/current-branch",
+            "-f",
+            "base=release",
+            "-f",
+            "title=API Second PR",
+            "-f",
+            "body=API Clean body",
+        ],
+        env={},
+        cwd=source_dir,
+        runner=_mock_gh_runner,
+    )
+    try:
+        api_f_idx = api_create_args.index("-F")
+        api_body_file = Path(api_create_args[api_f_idx + 1].removeprefix("body=@"))
+        assert api_body_file.read_text("utf-8") == "API Clean body"
+    finally:
+        for p in api_create_clean:
+            p.unlink(missing_ok=True)
+
+    # 4. Gitea subpath instances (`https://forge.example.com/old-app` vs `/new-app`) preserve
+    #    full authority in PR matching and operation-attribution cache scoping!
+    from agent_worktrees import operation_attribution
+
+    for y in tmp_path.rglob("bright-sprocket-3c4d.yaml"):
+        rec = tracking.load_record(y)
+        rec.prs = [
+            tracking.PRRecord(
+                number=7,
+                repo="example/target-repo",
+                branch="feat/gitea-sub",
+                url="https://forge.example.com/old-app/example/target-repo/pulls/7",
+                state="open",
+                provider="gitea",
+                attribution_mode="codename",
+                attribution_explicit=True,
+            )
+        ]
+        tracking.save_record(rec, y)
+
+    new_app_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="target-repo",
+        repos={
+            "target-repo": cfg.RepoConfig(
+                anchor=str(tmp_path / "target-anchor"),
+                worktree_root=str(source_dir.parent),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="gitea",
+                    api_base="https://forge.example.com/new-app",
+                    repository="example/target-repo",
+                    source_attribution=False,
+                    source_attribution_configured=True,
+                ),
+            )
+        },
+    )
+    old_app_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="target-repo",
+        repos={
+            "target-repo": cfg.RepoConfig(
+                anchor=str(tmp_path / "target-anchor"),
+                worktree_root=str(source_dir.parent),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="gitea",
+                    api_base="https://forge.example.com/old-app",
+                    repository="example/target-repo",
+                    source_attribution=False,
+                    source_attribution_configured=True,
+                ),
+            )
+        },
+    )
+    monkeypatch.setattr(cfg, "load_project_config", lambda _name: new_app_cfg)
+    _, _, _, _, mis_pr = auto_attribution.resolve_source_and_agent_records(
+        "example/target-repo",
+        pr_number=7,
+        target_host="https://forge.example.com/new-app",
+        config=new_app_cfg,
+    )
+    assert mis_pr is None
+    scope_old = operation_attribution.resolve_operation_endpoint_scope(
+        "example/target-repo", old_app_cfg
+    )
+    scope_new = operation_attribution.resolve_operation_endpoint_scope(
+        "example/target-repo", new_app_cfg
+    )
+    assert scope_old == ("gitea", "https://forge.example.com/old-app")
+    assert scope_new == ("gitea", "https://forge.example.com/new-app")
+
+

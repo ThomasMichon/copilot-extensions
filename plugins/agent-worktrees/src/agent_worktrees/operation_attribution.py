@@ -215,7 +215,7 @@ def prepare_native_metadata_current_and_fallback(
     """Sanitize ``raw_current`` against destination/PR policy for native metadata updates."""
     if not core.auto_attribution_enabled():
         return raw_current, fallback_marker
-    host = core._canonicalize_host(raw_host, provider_name=provider_name)
+    host = core._canonicalize_authority(raw_host, provider_name=provider_name)
     active_cfg = config
     if active_cfg is None:
         try:
@@ -291,7 +291,7 @@ def resolve_operation_endpoint_scope(
     except Exception:
         authority = api_base
     host = (
-        core._canonicalize_host(authority, provider_name=provider_name)
+        core._canonicalize_authority(authority, provider_name=provider_name)
         if authority
         else ("github.com" if provider_name == "github" else "")
     )

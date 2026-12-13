@@ -36,8 +36,10 @@ AUTO_ATTRIBUTION_GUID = "4e9a2c71-8b35-4d60-a1f4-9c2d7e5b8012"
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _GENERIC_REMOTE_SLUG_RE = re.compile(
-    r"(?:https?://[^/\s]+/|git@[^:\s]+:|ssh://[^/\s]+/)([^/\s]+/[^/\s]+?)(?:\.git)?/?$"
+    r"(?:https?://[^/\s]+/(?:[^/\s]+/)*?|git@[^:\s]+:(?:[^/\s]+/)*?|ssh://[^/\s]+/(?:[^/\s]+/)*?)"
+    r"([^/\s]+/[^/\s]+?)(?:\.git)?/?$"
 )
+_ITEM_TAIL_RE = re.compile(r"/(?:pull|pulls|issues)/[0-9]+(?:/.*)?$", re.IGNORECASE)
 
 
 def _remote_slug(remote: str) -> str:
@@ -88,7 +90,7 @@ def _safe_published_marker(body: str | None) -> str | None:
 
 
 def _canonicalize_host(raw_host: str, *, provider_name: str = "") -> str:
-    """Canonicalize API endpoints while preserving non-default ports (e.g. ``:8443``)."""
+    """Canonicalize API endpoints to ``hostname[:port]`` (preserving non-default ports)."""
     from urllib.parse import urlsplit
 
     cleaned = (raw_host or "").strip()
@@ -121,11 +123,69 @@ def _canonicalize_host(raw_host: str, *, provider_name: str = "") -> str:
     return host
 
 
+def _canonicalize_authority(
+    raw_host: str, *, provider_name: str = "", repo_slug: str = ""
+) -> str:
+    """Canonicalize full authority (scheme, host, port, and instance root path)."""
+    from urllib.parse import urlsplit
+
+    cleaned = (raw_host or "").strip()
+    if not cleaned:
+        return ""
+    prov = provider_name.strip().casefold()
+    if prov and not repo_slug:
+        try:
+            from . import providers
+
+            cleaned = providers.get_provider(prov).authority_endpoint(cleaned) or cleaned
+        except Exception:
+            pass
+    if cleaned.startswith("git@") and ":" in cleaned and "://" not in cleaned:
+        host = cleaned.split("@", 1)[1].split(":", 1)[0].strip().casefold()
+        scheme, root_path = "https", ""
+    else:
+        had_scheme = "://" in cleaned
+        parsed = urlsplit(cleaned if had_scheme else f"https://{cleaned}")
+        if not parsed.hostname:
+            return ""
+        raw_scheme = parsed.scheme.casefold() if had_scheme else "https"
+        scheme = "https" if raw_scheme in {"ssh", "git"} else raw_scheme
+        host = parsed.hostname.casefold()
+        try:
+            port = parsed.port
+        except ValueError:
+            return ""
+        default_ports = {"http": 80, "https": 443, "ssh": 22, "git": 9418}
+        if port is not None and port != default_ports.get(raw_scheme, 443):
+            host = f"{host}:{port}"
+        path = _ITEM_TAIL_RE.sub("", parsed.path.rstrip("/")).rstrip("/")
+        if path.lower().endswith(".git"):
+            path = path[:-4].rstrip("/")
+        eff_slug = (repo_slug or _remote_slug(cleaned) if had_scheme and repo_slug else repo_slug)
+        clean_slug = eff_slug.strip().strip("/").casefold()
+        if clean_slug and path.casefold().endswith("/" + clean_slug):
+            path = path[: -(len(clean_slug) + 1)].rstrip("/")
+        for api_sfx in ("/api/v3", "/api/v1"):
+            if path.casefold().endswith(api_sfx):
+                path = path[: -len(api_sfx)].rstrip("/")
+                break
+        root_path = "" if (prov == "github" or host == "github.com") else path
+    if (
+        host in {"api.github.com", "api.github.com:443"}
+        and prov in {"", "github"}
+        and not root_path
+    ):
+        return "github.com"
+    if scheme != "https" or root_path:
+        return f"{scheme}://{host}{root_path}"
+    return host
+
+
 def _prcfg_host(prcfg: cfg.PRConfig) -> str:
     prov = (prcfg.provider or "").strip().casefold()
     api_base = (prcfg.api_base or "").strip()
     if api_base:
-        return _canonicalize_host(api_base, provider_name=(prov or "github"))
+        return _canonicalize_authority(api_base, provider_name=(prov or "github"))
     if prov == "github":
         return _canonicalize_host(
             os.environ.get("GH_HOST", "").strip() or "github.com", provider_name="github"
@@ -134,13 +194,15 @@ def _prcfg_host(prcfg: cfg.PRConfig) -> str:
 
 
 def _pr_matches_host(pr: tracking.PRRecord, target_host: str) -> bool:
-    want = _canonicalize_host(target_host)
+    want = _canonicalize_authority(target_host)
     if not want:
         return True
     if pr.url:
-        u_host = _canonicalize_host(pr.url)
+        u_host = _canonicalize_authority(pr.url, repo_slug=(pr.repo or ""))
         if u_host:
             return u_host == want
+    if "://" in want or "/" in want:
+        return False
     prov = (pr.provider or "").strip().casefold()
     if want == "github.com":
         return prov in {"", "github"}
@@ -153,7 +215,7 @@ def _project_for_slug(
     slug: str, active_cfg: cfg.Config | None, *, target_host: str = ""
 ) -> str | None:
     norm = slug.strip().casefold()
-    want_host = _canonicalize_host(target_host)
+    want_host = _canonicalize_authority(target_host)
     if active_cfg is not None:
         active_slug = (active_cfg.default_repo.pr.repository or "").strip().casefold()
         if active_slug == norm and active_cfg.repo_name:
@@ -164,7 +226,7 @@ def _project_for_slug(
         reg = repos.read_registry()
         for name, entry in reg.repos.items():
             derived = _remote_slug(entry.remote or "")
-            entry_host = _canonicalize_host(entry.remote or "")
+            entry_host = _canonicalize_authority(entry.remote or "", repo_slug=derived)
             if want_host and entry_host != want_host:
                 continue
             if derived.casefold() == norm or name.casefold() == norm.split("/")[-1]:
@@ -258,6 +320,7 @@ def _find_target_pr_and_owner(
     pr_number: int | None = None,
     head_branch: str | None = None,
     target_host: str = "",
+    include_branch_pr: bool = True,
 ) -> tuple[tracking.WorktreeRecord | None, tracking.PRRecord | None]:
     if not target_project:
         return None, None
@@ -277,6 +340,7 @@ def _find_target_pr_and_owner(
                     and _pr_matches_host(pr, target_host)
                 ):
                     return rec, pr
+    eff_include_branch_pr = include_branch_pr and (pr_number is None)
     if head_branch:
         clean_head = head_branch.split(":", 1)[-1].strip()
         terminal_match: tuple[tracking.WorktreeRecord, tracking.PRRecord] | None = None
@@ -294,7 +358,7 @@ def _find_target_pr_and_owner(
                         or str(pr.state or "").strip().lower() in {"closed", "merged"}
                     )
                     if not is_terminal:
-                        return rec, pr
+                        return rec, (pr if eff_include_branch_pr else None)
                     terminal_match = (rec, pr)
             if rec.branch == clean_head and branch_only_match is None:
                 branch_only_match = rec
@@ -344,6 +408,7 @@ def resolve_source_and_agent_records(
     target_host: str = "",
     cwd: Path | None = None,
     config: cfg.Config | None = None,
+    include_branch_pr: bool = True,
 ) -> tuple[
     tracking.WorktreeRecord | None,
     str | None,
@@ -365,6 +430,7 @@ def resolve_source_and_agent_records(
         pr_number=pr_number,
         head_branch=head_branch,
         target_host=target_host,
+        include_branch_pr=include_branch_pr,
     )
     if pr_owner is not None:
         owner_rec, owner_proj = _load_owner_record(pr_owner, target_project, this_machine)
@@ -448,17 +514,18 @@ def _target_allows_raw_internal(
         return False
     if explicit_visibility == "internal":
         return True
-    expected_host = _canonicalize_host(target_host)
+    expected_host = _canonicalize_authority(target_host)
     if not expected_host and active_cfg is not None:
         expected_host = _prcfg_host(active_cfg.default_repo.pr)
     try:
         reg = repos.read_registry()
         norm = target_slug.strip().casefold()
         for entry in reg.repos.values():
-            derived = _remote_slug(entry.remote or "").casefold()
+            raw_derived = _remote_slug(entry.remote or "")
+            derived = raw_derived.casefold()
             if derived != norm:
                 continue
-            entry_host = _canonicalize_host(entry.remote or "")
+            entry_host = _canonicalize_authority(entry.remote or "", repo_slug=raw_derived)
             if expected_host and entry_host != expected_host:
                 continue
             if not expected_host and entry_host == "github.com":
@@ -483,7 +550,7 @@ def _resolve_target_policy(
     if matched_pr is not None and matched_pr.attribution_mode:
         frozen_mode = tracking.attribution_from_frozen_mode(matched_pr)
         return frozen_mode, bool(matched_pr.attribution_explicit)
-    want_host = _canonicalize_host(target_host)
+    want_host = _canonicalize_authority(target_host)
     norm_slug = target_repo_slug.strip().casefold()
     target_prcfg: cfg.PRConfig | None = None
     if active_cfg is not None:
@@ -572,6 +639,7 @@ def resolve_publication_marker(
     config: cfg.Config | None = None,
     visibility: str | None = None,
     environ: Mapping[str, str] | None = None,
+    include_branch_pr: bool = True,
 ) -> str:
     """Build the appropriate ``<!-- agent-worktrees:source ... -->`` marker, or ``""``."""
     if not auto_attribution_enabled(environ=environ):
@@ -593,6 +661,7 @@ def resolve_publication_marker(
         target_host=target_host,
         cwd=cwd,
         config=active_cfg,
+        include_branch_pr=include_branch_pr,
     )
     effective_mode, frozen_explicit = _resolve_target_policy(
         target_repo_slug,
@@ -718,13 +787,8 @@ def resolve_publication_marker(
 
 
 def resolve_fallback_marker(
-    target_repo_slug: str,
-    *,
-    pr_number: int | None = None,
-    head_branch: str | None = None,
-    target_host: str = "",
-    cwd: Path | None = None,
-    config: cfg.Config | None = None,
+    target_repo_slug: str, *, pr_number: int | None = None, head_branch: str | None = None,
+    target_host: str = "", cwd: Path | None = None, config: cfg.Config | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> str | None:
     """Return ``None`` under explicit anonymous policy, marker str if resolved, else ``""``."""
@@ -739,19 +803,11 @@ def resolve_fallback_marker(
         except Exception:
             active_cfg = None
     source_rec, source_proj, _, _, matched_pr = resolve_source_and_agent_records(
-        target_repo_slug,
-        pr_number=pr_number,
-        head_branch=head_branch,
-        target_host=target_host,
-        cwd=cwd,
-        config=active_cfg,
+        target_repo_slug, pr_number=pr_number, head_branch=head_branch,
+        target_host=target_host, cwd=cwd, config=active_cfg,
     )
     effective_mode, frozen_explicit = _resolve_target_policy(
-        target_repo_slug,
-        active_cfg,
-        matched_pr,
-        target_host=target_host,
-        source_rec=source_rec,
+        target_repo_slug, active_cfg, matched_pr, target_host=target_host, source_rec=source_rec,
     )
     if effective_mode is False:
         return None
@@ -786,54 +842,29 @@ def _inspect_source_comments(body: str) -> tuple[str | None, bool]:
 
 
 def sanitize_unattributed_body(
-    body: str,
-    target_repo_slug: str,
-    *,
-    pr_number: int | None = None,
-    head_branch: str | None = None,
-    target_host: str = "",
-    cwd: Path | None = None,
-    config: cfg.Config | None = None,
-    visibility: str | None = None,
+    body: str, target_repo_slug: str, *, pr_number: int | None = None,
+    head_branch: str | None = None, target_host: str = "", cwd: Path | None = None,
+    config: cfg.Config | None = None, visibility: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> str:
     """Sanitize disallowed or malformed raw source comments when no fallback marker applies."""
     return operation_attribution.sanitize_unattributed_body_impl(
-        body,
-        target_repo_slug,
-        pr_number=pr_number,
-        head_branch=head_branch,
-        target_host=target_host,
-        cwd=cwd,
-        config=config,
-        visibility=visibility,
-        environ=environ,
+        body, target_repo_slug, pr_number=pr_number, head_branch=head_branch,
+        target_host=target_host, cwd=cwd, config=config, visibility=visibility, environ=environ,
     )
 
 
 def prepare_native_metadata_current_and_fallback(
-    raw_current: str,
-    requested: str,
-    target_repo_slug: str,
-    pr_number: int,
-    *,
-    provider_name: str,
-    raw_host: str,
+    raw_current: str, requested: str, target_repo_slug: str, pr_number: int, *,
+    provider_name: str, raw_host: str,
     fallback_marker: str | Callable[[], str | None] | None = "",
-    attribution_override: bool | None = None,
-    config: cfg.Config | None = None,
+    attribution_override: bool | None = None, config: cfg.Config | None = None,
 ) -> tuple[str, str | Callable[[], str | None] | None]:
     """Delegate native metadata sanitization to ``operation_attribution``."""
     return operation_attribution.prepare_native_metadata_current_and_fallback(
-        raw_current,
-        requested,
-        target_repo_slug,
-        pr_number,
-        provider_name=provider_name,
-        raw_host=raw_host,
-        fallback_marker=fallback_marker,
-        attribution_override=attribution_override,
-        config=config,
+        raw_current, requested, target_repo_slug, pr_number, provider_name=provider_name,
+        raw_host=raw_host, fallback_marker=fallback_marker,
+        attribution_override=attribution_override, config=config,
     )
 
 
@@ -849,6 +880,7 @@ def stamp_body(
     config: cfg.Config | None = None,
     visibility: str | None = None,
     environ: Mapping[str, str] | None = None,
+    include_branch_pr: bool = True,
 ) -> str:
     """Ensure ``body`` carries a destination-compliant source-attribution marker."""
     if not auto_attribution_enabled(environ=environ):
@@ -866,6 +898,7 @@ def stamp_body(
         target_host=target_host,
         cwd=cwd,
         config=active_cfg,
+        include_branch_pr=include_branch_pr,
     )
     existing, has_nonliteral = _inspect_source_comments(body)
     if existing is not None:
@@ -895,15 +928,9 @@ def stamp_body(
     if effective_mode is False:
         return strip_unquoted_source_comments(body).rstrip(" \t\r\n") if has_nonliteral else body
     marker = resolve_publication_marker(
-        target_repo_slug,
-        pr_number=pr_number,
-        head_branch=head_branch,
-        head_sha=head_sha,
-        target_host=target_host,
-        cwd=cwd,
-        config=active_cfg,
-        visibility=visibility,
-        environ=environ,
+        target_repo_slug, pr_number=pr_number, head_branch=head_branch, head_sha=head_sha,
+        target_host=target_host, cwd=cwd, config=active_cfg, visibility=visibility,
+        environ=environ, include_branch_pr=include_branch_pr,
     )
     if not marker:
         return strip_unquoted_source_comments(body).rstrip(" \t\r\n") if has_nonliteral else body
@@ -911,39 +938,20 @@ def stamp_body(
 
 
 def stamp_body_for_operation(
-    body: str,
-    target_repo_slug: str,
-    *,
-    kind: str,
-    operation_id: str,
-    pr_number: int | None = None,
-    head_sha: str = "",
-    event: str = "",
-    config: cfg.Config | None = None,
-    state_dir: Path | None = None,
+    body: str, target_repo_slug: str, *, kind: str, operation_id: str,
+    pr_number: int | None = None, head_sha: str = "", event: str = "",
+    config: cfg.Config | None = None, state_dir: Path | None = None,
 ) -> str:
     """Stamp ``body`` idempotently per ``operation_id`` scoped to provider and endpoint."""
     return operation_attribution.stamp_body_for_operation(
-        body,
-        target_repo_slug,
-        kind=kind,
-        operation_id=operation_id,
-        pr_number=pr_number,
-        head_sha=head_sha,
-        event=event,
-        config=config,
-        state_dir=state_dir,
+        body, target_repo_slug, kind=kind, operation_id=operation_id, pr_number=pr_number,
+        head_sha=head_sha, event=event, config=config, state_dir=state_dir,
     )
 
 
 def prepare_gh_invocation(
-    gh_executable: str,
-    target: str,
-    gh_args: Sequence[str],
-    *,
-    env: Mapping[str, str],
-    cwd: Path | None = None,
-    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    gh_executable: str, target: str, gh_args: Sequence[str], *, env: Mapping[str, str],
+    cwd: Path | None = None, runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> tuple[list[str], list[Path]]:
     """Transparently stamp/restore source+agent-worktree attribution on ``repos gh`` writes."""
     from . import gh_auto_attribution
@@ -954,13 +962,8 @@ def prepare_gh_invocation(
 
 
 def sync_reused_pr_metadata(
-    config: cfg.Config,
-    result: dict[str, object],
-    *,
-    args: object = None,
-    repo: str | None = None,
-    title: str | None = None,
-    body: str | None = None,
+    config: cfg.Config, result: dict[str, object], *, args: object = None,
+    repo: str | None = None, title: str | None = None, body: str | None = None,
     warn: Callable[[str], None] | None = None,
 ) -> None:
     """Update title/description (and restore attribution) when ``create-pr`` reuses an open PR."""

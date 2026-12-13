@@ -453,6 +453,7 @@ def prepare_gh_api_args(
             target_host=eff_api_host,
             cwd=cwd,
             environ=env,
+            include_branch_pr=(not is_item_create),
         )
 
     updated = list(gh_args)
