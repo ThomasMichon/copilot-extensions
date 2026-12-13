@@ -24,6 +24,7 @@ from _runtime_smoke_test_proc import (
     VERSION,
     CheckResult,
     _NO_MUX_SERVER_MARKERS,
+    _is_windows,
     discover_default_project,
     discover_expected_suite_commands,
     extract_json,
@@ -100,6 +101,8 @@ _VERSION_TOKEN_RE = re.compile(
 )
 _OVERRIDE_FILE = "promoted-footprint-override.json"
 _OVERRIDE_ENV = "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT"
+# Documented idle-on-demand systemd user units that legitimately exit 0 when idle.
+_IDLE_ON_DEMAND_UNITS: frozenset[str] = frozenset({"agent-codespaces-owner.service"})
 
 
 def validate_doctor_report(doc_json: Any) -> list[str]:
@@ -548,7 +551,7 @@ def check_services_and_convergence(
     inactive_enabled: list[str] = []
     idle_exited_units: list[str] = []
     zdd_superseded_units: list[str] = []
-    if os.name != "nt" and shutil.which("systemctl", path=env.get("PATH")):
+    if not _is_windows() and shutil.which("systemctl", path=env.get("PATH")):
         list_budget = remaining_budget(deadline, cap=10.0)
         if list_budget is None:
             return CheckResult("services_and_convergence", "fail", time.monotonic() - t0, "budget exceeded")
@@ -574,16 +577,25 @@ def check_services_and_convergence(
                 unit_state = out_a.strip()
                 if err_a is None and rc_a == 0 and unit_state == "active":
                     continue
-                if err_a is None and unit_state == "inactive":
+                if err_a is None and unit_state == "inactive" and unit in _IDLE_ON_DEMAND_UNITS:
                     show_budget = remaining_budget(deadline, cap=5.0)
                     if show_budget is not None:
                         rc_sh, out_sh, _err_sh, err_sh = run_cmd(
-                            ["systemctl", "--user", "show", "-p", "Result", "-p", "ExecMainStatus", "--value", unit],
+                            ["systemctl", "--user", "show", "-p", "Result", "-p", "ExecMainStatus", unit],
                             env=env,
                             timeout=show_budget,
                         )
-                        props = [p.strip() for p in out_sh.splitlines() if p.strip()]
-                        if err_sh is None and rc_sh == 0 and len(props) >= 2 and props[0] == "success" and props[1] == "0":
+                        props: dict[str, str] = {}
+                        for prop_line in out_sh.splitlines():
+                            if "=" in prop_line:
+                                key, val = prop_line.split("=", 1)
+                                props[key.strip()] = val.strip()
+                        if (
+                            err_sh is None
+                            and rc_sh == 0
+                            and props.get("Result") == "success"
+                            and props.get("ExecMainStatus") == "0"
+                        ):
                             idle_exited_units.append(unit)
                             continue
                 unit_cmd = unit[:-8] if unit.endswith(".service") else unit

@@ -1026,40 +1026,73 @@ def test_systemd_idle_exited_and_zdd_ready_units_classified_accurately(
     env["PATH"] = str(bin_dir)
 
     real_run = mod._probes.run_cmd
+    prop_orders = [
+        "Result=success\nExecMainStatus=0\n",
+        "ExecMainStatus=0\nResult=success\n",
+    ]
+    for show_output in prop_orders:
+        def fake_run(
+            argv: Any,
+            *,
+            _show_output: str = show_output,
+            **kwargs: Any,
+        ) -> tuple[int | None, str, str, str | None]:
+            parts = [str(p) for p in argv]
+            if parts[0] == "systemctl":
+                if "list-unit-files" in parts:
+                    return 0, "agent-codespaces-owner.service enabled\nagent-dispatch.service enabled\n", "", None
+                if "is-active" in parts:
+                    unit = parts[-1]
+                    if unit == "agent-codespaces-owner.service":
+                        return 3, "inactive\n", "", None
+                    if unit == "agent-dispatch.service":
+                        return 3, "failed\n", "", None
+                if "show" in parts:
+                    unit = parts[-1]
+                    if unit == "agent-codespaces-owner.service":
+                        return 0, _show_output, "", None
+                    return 0, "Result=exit-code\nExecMainStatus=2\n", "", None
+            res: tuple[int | None, str, str, str | None] = real_run(argv, **kwargs)
+            return res
 
-    def fake_run(argv: Any, **kwargs: Any) -> tuple[int | None, str, str, str | None]:
+        monkeypatch.setattr(mod._probes, "run_cmd", fake_run)
+        monkeypatch.setattr(mod._probes, "_list_processes", lambda _env, **_kw: ([], None))
+        monkeypatch.setattr(mod._probes, "_is_windows", lambda: False)
+
+        res = mod.check_services_and_convergence(
+            env=env,
+            drift_grace_seconds=900.0,
+            deadline=time.monotonic() + 30.0,
+            expected_commands=["agent-dispatch"],
+        )
+        assert res.status == "warn", res
+        assert res.details["idle_exited_units"] == ["agent-codespaces-owner.service"]
+        assert res.details["zdd_superseded_units"] == ["agent-dispatch.service(failed)"]
+        assert res.details["inactive_enabled_units"] == []
+
+    # A cleanly stopped non-on-demand service (e.g. agent-dispatch-supervisor.service) MUST fail!
+    def fake_stopped_supervisor(argv: Any, **kwargs: Any) -> tuple[int | None, str, str, str | None]:
         parts = [str(p) for p in argv]
         if parts[0] == "systemctl":
             if "list-unit-files" in parts:
-                return 0, "agent-codespaces-owner.service enabled\nagent-dispatch.service enabled\n", "", None
+                return 0, "agent-dispatch-supervisor.service enabled\n", "", None
             if "is-active" in parts:
-                unit = parts[-1]
-                if unit == "agent-codespaces-owner.service":
-                    return 3, "inactive\n", "", None
-                if unit == "agent-dispatch.service":
-                    return 3, "failed\n", "", None
+                return 3, "inactive\n", "", None
             if "show" in parts:
-                unit = parts[-1]
-                if unit == "agent-codespaces-owner.service":
-                    return 0, "success\n0\n", "", None
-                return 0, "exit-code\n2\n", "", None
+                return 0, "Result=success\nExecMainStatus=0\n", "", None
         res: tuple[int | None, str, str, str | None] = real_run(argv, **kwargs)
         return res
 
-    monkeypatch.setattr(mod._probes, "run_cmd", fake_run)
-    monkeypatch.setattr(mod._probes, "_list_processes", lambda _env, **_kw: ([], None))
-    monkeypatch.setattr(mod._probes.os, "name", "posix")
-
-    res = mod.check_services_and_convergence(
+    monkeypatch.setattr(mod._probes, "run_cmd", fake_stopped_supervisor)
+    res_sup = mod.check_services_and_convergence(
         env=env,
         drift_grace_seconds=900.0,
         deadline=time.monotonic() + 30.0,
         expected_commands=["agent-dispatch"],
     )
-    assert res.status == "warn", res
-    assert res.details["idle_exited_units"] == ["agent-codespaces-owner.service"]
-    assert res.details["zdd_superseded_units"] == ["agent-dispatch.service(failed)"]
-    assert res.details["inactive_enabled_units"] == []
+    assert res_sup.status == "fail"
+    assert res_sup.details["inactive_enabled_units"] == ["agent-dispatch-supervisor.service(inactive)"]
+    assert res_sup.details["idle_exited_units"] == []
 
 
 
