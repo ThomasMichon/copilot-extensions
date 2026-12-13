@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -200,16 +201,34 @@ def measure_round(
 
     work = NativeWork()
     batches = LanceEmptyQueryBuilder.to_batches
+    arrow = LanceEmptyQueryBuilder.to_arrow
+    active = threading.local()
+    lock = threading.Lock()
+
+    def _measure(fn: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
+        depth = getattr(active, "depth", 0)
+        active.depth = depth + 1
+        try:
+            if depth == 0:
+                # Diagnostic replay conservatively contributes to measured process I/O.
+                plan = query.analyze_plan()
+                with lock:
+                    work.queries += 1
+                    work.plans.append(plan)
+            return fn(query, *args, **kwargs)
+        finally:
+            active.depth = depth
 
     def measured_batches(query: Any, *args: Any, **kwargs: Any) -> Any:
-        work.queries += 1
-        # Diagnostic replay conservatively contributes to measured process I/O.
-        work.plans.append(query.analyze_plan())
-        return batches(query, *args, **kwargs)
+        return _measure(batches, query, *args, **kwargs)
+
+    def measured_arrow(query: Any, *args: Any, **kwargs: Any) -> Any:
+        return _measure(arrow, query, *args, **kwargs)
 
     before_io = io_counts()
     with monkeypatch.context() as patch:
         patch.setattr(LanceEmptyQueryBuilder, "to_batches", measured_batches)
+        patch.setattr(LanceEmptyQueryBuilder, "to_arrow", measured_arrow)
         result = run()
     after_io = io_counts()
     counts = result["work_counts"]
@@ -218,6 +237,45 @@ def measure_round(
         "counts": counts, "native": work.summary(),
         "io": {key: after_io[key] - before_io[key] for key in before_io},
     }
+
+
+def test_measure_round_counts_to_arrow_and_to_batches_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Count LanceDB >=0.42 direct to_arrow() without double-counting legacy delegation."""
+    from lancedb.query import LanceEmptyQueryBuilder
+
+    class FakeQuery:
+        def __init__(self, plan: str) -> None:
+            self._plan = plan
+
+        def analyze_plan(self) -> str:
+            return self._plan
+
+    monkeypatch.setattr(sys.modules[__name__], "io_counts", lambda: {"rchar": 0})
+    monkeypatch.setattr(
+        LanceEmptyQueryBuilder,
+        "to_batches",
+        lambda self: ["batch"],
+    )
+    monkeypatch.setattr(
+        LanceEmptyQueryBuilder,
+        "to_arrow",
+        lambda self, *, delegate=False: (
+            LanceEmptyQueryBuilder.to_batches(self) if delegate else ["arrow"]
+        ),
+    )
+
+    def run() -> dict[str, Any]:
+        to_batches: Any = LanceEmptyQueryBuilder.to_batches
+        to_arrow: Any = LanceEmptyQueryBuilder.to_arrow
+        to_batches(FakeQuery("rows_scanned=2, iops=3"))
+        to_arrow(FakeQuery("rows_scanned=4, iops=5"))
+        to_arrow(FakeQuery("rows_scanned=6, iops=7"), delegate=True)
+        return {"work_counts": {"source_mutations": 0}}
+
+    observed = measure_round(run, monkeypatch)
+    assert observed["native"] == {"queries": 3, "rows_scanned": 12, "read_iops": 15}
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="process I/O counter qualification is Linux-only")
