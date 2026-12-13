@@ -5643,6 +5643,7 @@ _ALL_KNOWN_VERBS: frozenset[str] = frozenset(_LAZY_DISPATCH_TABLE.keys()) | froz
     "activity", "activity-log", "activity-prune-worker", "register-launch", "stage-update",
     "reconcile-marketplaces",
     "execution-leg", "copilot", "resolve", "handoff-trace", "identifiers",
+    "killswitch", "job", "space",
 })
 
 
@@ -6417,8 +6418,8 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
             is_headless=_is_headless_project,
         )
 
-    if args_list[0] == "killswitch":
-        return cli_relearn.cmd_killswitch_dispatch(args_list[1:])
+    if (_orch_rc := cli_relearn.dispatch_orchestration_verb(args_list)) is not None:
+        return _orch_rc
 
     # A project-requiring subcommand without any project context → balk
     # helpfully instead of raising a bare RuntimeError deep in load_config.

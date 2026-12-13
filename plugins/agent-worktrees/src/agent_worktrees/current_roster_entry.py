@@ -105,11 +105,34 @@ def _run_current_feed(argv: tuple[str, ...]) -> int:
         return 130
 
 
+def select_job_or_space(argv: list[str]) -> Callable[[], int] | None:
+    if not argv:
+        return None
+    head = argv[0]
+    tail = tuple(argv[1:])
+    if head == "job":
+        def _run_job() -> int:
+            from .job_orchestration_cli import cmd_job_dispatch
+
+            return cmd_job_dispatch(tail)
+
+        return _run_job
+    if head == "space":
+        def _run_space() -> int:
+            from .space_pipeline_cli import cmd_space_dispatch
+
+            return cmd_space_dispatch(tail)
+
+        return _run_space
+    return None
+
+
 def run_module_if_selected() -> None:
     import sys
 
     selected = (
-        select_identity_read(sys.argv[1:])
+        select_job_or_space(sys.argv[1:])
+        or select_identity_read(sys.argv[1:])
         or select_configuration_read(sys.argv[1:])
         or select_current_feed(sys.argv[1:]) or select_read(sys.argv[1:])
     )
@@ -141,7 +164,8 @@ def console_entry() -> None:
     import sys
 
     selected = (
-        select_identity_read(sys.argv[1:])
+        select_job_or_space(sys.argv[1:])
+        or select_identity_read(sys.argv[1:])
         or select_configuration_read(sys.argv[1:])
         or select_current_feed(sys.argv[1:]) or select_read(sys.argv[1:])
     )

@@ -75,10 +75,6 @@ def _infer_worktree_id_from_cwd(*args: Any, **kwargs: Any) -> str | None:
     return cast(str | None, _core()._infer_worktree_id_from_cwd(*args, **kwargs))
 
 
-
-
-
-
 def _remove_managed_worktree(*args: Any, **kwargs: Any) -> Any:
     return reap_cli._remove_managed_worktree(*args, **kwargs)
 
@@ -516,6 +512,10 @@ def cmd_create(args: argparse.Namespace) -> int:
             output.err(str(e))
             return 1
 
+    if isinstance(result.get("worktree"), dict):
+        from . import job_orchestration_cli
+
+        job_orchestration_cli.record_emergent_worktree(result["worktree"])
     if args.json:
         output._json_output(result)
         return 0
