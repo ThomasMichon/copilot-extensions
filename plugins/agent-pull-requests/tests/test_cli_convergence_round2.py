@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import sqlite3
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +15,7 @@ import pytest
 
 from agent_pull_requests import __main__ as cli
 from agent_pull_requests import cli_convergence, native_author, native_cli, native_feedback
+from agent_pull_requests.cli_idempotency import IdempotencyLedger, _release_token_lock
 from agent_pull_requests.watch_contract import PRSnapshot
 
 
@@ -162,7 +166,7 @@ def test_concurrent_key_locking_body_file_sanitization_checks_pagination_and_nat
 
     # 1. Concurrent `IdempotencyLedger.acquire_or_wait` serializes callers so only ONE
     #    dispatches to the provider and the second replays the completed receipt:
-    ledger = cli_convergence.IdempotencyLedger(db_path=tmp_path / "idem.sqlite3")
+    ledger = IdempotencyLedger(db_path=tmp_path / "idem.sqlite3")
     entered = threading.Event()
     proceed = threading.Event()
     provider_calls = 0
@@ -228,6 +232,28 @@ def test_concurrent_key_locking_body_file_sanitization_checks_pagination_and_nat
             stderr="",
         )
 
+    monkeypatch.setattr(
+        native_author,
+        "run_command",
+        lambda argv, **_k: subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout=json.dumps(
+                {
+                    "schema": "agent-worktrees.pr-author-capabilities",
+                    "version": 1,
+                    "repo": "owner/demo-repo",
+                    "provider": "github",
+                    "api_base": "https://api.github.example",
+                    "operations": {
+                        "qualified-create": True,
+                        "worker-policy-config": True,
+                    },
+                }
+            ),
+            stderr="",
+        ),
+    )
     monkeypatch.setattr(native_author, "create_options", lambda *_a, **_k: [])
     monkeypatch.setattr(native_cli, "run_command", fake_native_run)
     for _attempt in range(2):
@@ -413,3 +439,345 @@ def test_concurrent_key_locking_body_file_sanitization_checks_pagination_and_nat
     raw_native_jsonl = capsys.readouterr().out.strip().splitlines()
     assert len(raw_native_jsonl) == 1
     assert json.loads(raw_native_jsonl[0])["votes"] == ["approved"]
+
+
+def test_round3_live_locks_uncertain_retention_owner_binding_and_markdown_spans(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home = tmp_path / "home3"
+    home.mkdir()
+    monkeypatch.setenv("AGENT_HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+
+    # 1. Markdown-aware inline code spans: backslash-escaped backticks (`\`@alice\``) do NOT
+    #    mask `@alice`, while valid multiline code spans (`code\nwith @bob`) stay intact:
+    md_sample = (
+        "Escaped ticks \\`@alice\\` must wrap, whereas `multiline code\n"
+        "mentioning @bob and @org/team` stays literal, and plain @carol wraps.\n"
+    )
+    sanitized = cli_convergence.sanitize_outbound_mentions(md_sample)
+    assert "\\``@alice`\\`" in sanitized
+    assert "`multiline code\nmentioning @bob and @org/team`" in sanitized
+    assert "`@carol`" in sanitized
+
+    # 2. Unchanged `--body-file` (no bare mentions) forwards the exact original file path:
+    clean_file = tmp_path / "no-mentions.md"
+    clean_file.write_text("Plain prose without any mentions.\n", encoding="utf-8")
+    ns_in = cli.build_parser().parse_args(
+        [
+            "create",
+            "--repo",
+            "owner/demo-repo",
+            "--head",
+            "h",
+            "--title",
+            "T",
+            "--body-file",
+            str(clean_file),
+        ]
+    )
+    ns_out, cleanup = cli_convergence.prepare_sanitized_namespace(ns_in)
+    assert cleanup == []
+    assert ns_out.body_file == str(clean_file)
+
+    # 3. Live caller reservation aged well past 120s is NEVER stolen while caller holds lock,
+    #    and original caller can still record completion:
+    db_path = tmp_path / "r3.sqlite3"
+    ledger = IdempotencyLedger(db_path=db_path)
+    tok1, rep1 = ledger.acquire_or_wait("create:github:owner/demo", "k-long", "fp-1")
+    assert tok1 and rep1 is None
+    ledger.mark_dispatched("create:github:owner/demo", "k-long", tok1)
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        conn.execute(
+            "UPDATE mutation_receipts SET recorded_at = ? WHERE idem_key = 'k-long'",
+            (time.time() - 600.0,),
+        )
+        conn.commit()
+    with pytest.raises(RuntimeError, match="still in progress"):
+        ledger.acquire_or_wait(
+            "create:github:owner/demo", "k-long", "fp-1", wait_timeout=0.12
+        )
+    ledger.complete(
+        "create:github:owner/demo",
+        "k-long",
+        tok1,
+        {"repo": "owner/demo", "number": 88, "url": "https://example.invalid/88", "created": True},
+    )
+    _, rep_after = ledger.acquire_or_wait("create:github:owner/demo", "k-long", "fp-1")
+    assert rep_after is not None and rep_after["number"] == 88 and rep_after["replayed"] is True
+
+    # 4. Crashed/abandoned `'dispatched'` reservation invokes `reconcile_fn` before redispatch:
+    tok_crash, _ = ledger.acquire_or_wait("merge:github:owner/demo:9", "k-crash", "fp-c")
+    ledger.mark_dispatched("merge:github:owner/demo:9", "k-crash", tok_crash)
+    _release_token_lock(tok_crash, remove_file=False)  # simulate process exit releasing OS lock
+    reconcile_calls = 0
+
+    def _reconcile_applied() -> tuple[str, dict[str, Any]]:
+        nonlocal reconcile_calls
+        reconcile_calls += 1
+        return ("applied", {"repo": "owner/demo", "number": 9, "merged": True, "message": "ok"})
+
+    _, rep_rec = ledger.acquire_or_wait(
+        "merge:github:owner/demo:9",
+        "k-crash",
+        "fp-c",
+        reconcile_fn=_reconcile_applied,  # type: ignore[arg-type]
+    )
+    assert reconcile_calls == 1
+    assert rep_rec is not None and rep_rec["merged"] is True and rep_rec["replayed"] is True
+
+    # 5. Uncertain native failure ("may have applied") retains `uncertain` reservation
+    #    instead of deleting it:
+    aw_a = tmp_path / "aw-owner-a"
+    aw_a.write_text("#!/bin/sh\n# owner-a\n", encoding="utf-8")
+    aw_b = tmp_path / "aw-owner-b"
+    aw_b.write_text("#!/bin/sh\n# owner-b\n", encoding="utf-8")
+
+    caps_calls: list[str] = []
+
+    def fake_caps(argv: list[str], **_k: Any) -> subprocess.CompletedProcess[str]:
+        caps_calls.append(argv[0])
+        is_b = "aw-owner-b" in argv[0]
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout=json.dumps(
+                {
+                    "schema": "agent-worktrees.pr-author-capabilities",
+                    "version": 1,
+                    "repo": "owner/demo-repo",
+                    "provider": "gitea" if is_b else "github",
+                    "api_base": "https://gitea.example/api" if is_b else "https://gh.example",
+                    "operations": {
+                        "qualified-create": True,
+                        "worker-policy-config": True,
+                    },
+                }
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(native_author, "run_command", fake_caps)
+
+    def fail_timeout(_argv: list[str], **_k: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd=["pr-create"], timeout=90.0)
+
+    monkeypatch.setattr(native_cli, "run_command", fail_timeout)
+    rc_unc = cli.main(
+        [
+            "create",
+            "--repo",
+            "owner/demo-repo",
+            "--head",
+            "feat/u",
+            "--title",
+            "Uncertain",
+            "--worktrees-command",
+            str(aw_a),
+            "--key",
+            "k-uncertain",
+            "--json",
+        ]
+    )
+    assert rc_unc == 1
+    assert "may have applied" in json.loads(capsys.readouterr().out)["error"]
+    # Second call with SAME key is refused because `uncertain` reservation was retained:
+    mut_dispatches = 0
+
+    def ok_native(argv: list[str], **_k: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal mut_dispatches
+        mut_dispatches += 1
+        num = 202 if "aw-owner-b" in argv[0] else 101
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout=json.dumps(
+                {
+                    "repo": "owner/demo-repo",
+                    "number": num,
+                    "pr_opened": True,
+                    "url": f"https://example.invalid/pull/{num}",
+                }
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(native_cli, "run_command", ok_native)
+    rc_retry_unc = cli.main(
+        [
+            "create",
+            "--repo",
+            "owner/demo-repo",
+            "--head",
+            "feat/u",
+            "--title",
+            "Uncertain",
+            "--worktrees-command",
+            str(aw_a),
+            "--key",
+            "k-uncertain",
+            "--json",
+        ]
+    )
+    assert rc_retry_unc == 1
+    retry_err = json.loads(capsys.readouterr().out)["error"]
+    assert "Reconcile" in retry_err or "unconfirmed" in retry_err
+    assert mut_dispatches == 0
+
+    # 6. Native receipts bind to Worktrees owner/target identity AND reject unsupported flags
+    #    or changed `--config` contents on replay:
+    cfg1 = tmp_path / "policy.json"
+    cfg1.write_text('{"policy": 1}\n', encoding="utf-8")
+    assert (
+        cli.main(
+            [
+                "create",
+                "--repo",
+                "owner/demo-repo",
+                "--head",
+                "feat/bound",
+                "--title",
+                "Bound",
+                "--config",
+                str(cfg1),
+                "--worktrees-command",
+                str(aw_a),
+                "--key",
+                "k-bound",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    out_a = json.loads(capsys.readouterr().out)
+    assert out_a["number"] == 101
+    assert mut_dispatches == 1
+
+    # Different `--worktrees-command` (`aw_b`) with SAME `--repo` and SAME `--key` contacts
+    # `aw_b` and creates on `aw_b` instead of replaying `aw_a`'s receipt:
+    assert (
+        cli.main(
+            [
+                "create",
+                "--repo",
+                "owner/demo-repo",
+                "--head",
+                "feat/bound",
+                "--title",
+                "Bound",
+                "--config",
+                str(cfg1),
+                "--worktrees-command",
+                str(aw_b),
+                "--key",
+                "k-bound",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    out_b = json.loads(capsys.readouterr().out)
+    assert out_b["number"] == 202
+    assert mut_dispatches == 2
+
+    # Unsupported `--base` on native replay fails instead of returning cached success:
+    rc_bad_base = cli.main(
+        [
+            "create",
+            "--repo",
+            "owner/demo-repo",
+            "--head",
+            "feat/bound",
+            "--base",
+            "main",
+            "--title",
+            "Bound",
+            "--config",
+            str(cfg1),
+            "--worktrees-command",
+            str(aw_a),
+            "--key",
+            "k-bound",
+            "--json",
+        ]
+    )
+    assert rc_bad_base == 1
+    assert "--base is not supported" in json.loads(capsys.readouterr().out)["error"]
+
+    # Mutating `--config` file contents on the SAME owner/target is rejected as conflicting
+    # policy parameters rather than returning cached success:
+    cfg1.write_text('{"policy": 2}\n', encoding="utf-8")
+    rc_changed_cfg = cli.main(
+        [
+            "create",
+            "--repo",
+            "owner/demo-repo",
+            "--head",
+            "feat/bound",
+            "--title",
+            "Bound",
+            "--config",
+            str(cfg1),
+            "--worktrees-command",
+            str(aw_a),
+            "--key",
+            "k-bound",
+            "--json",
+        ]
+    )
+    assert rc_changed_cfg == 1
+    assert "different parameters" in json.loads(capsys.readouterr().out)["error"]
+    assert mut_dispatches == 2
+
+    # Also test native `merge --key` rejecting `--squash` / `--auto` / `--delete-branch` on replay:
+    monkeypatch.setattr(
+        native_cli,
+        "run_command",
+        lambda argv, **_k: subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout=json.dumps({"repo": "owner/demo-repo", "pr": 101, "merged": True}),
+            stderr="",
+        ),
+    )
+    assert (
+        cli.main(
+            [
+                "merge",
+                "--repo",
+                "owner/demo-repo",
+                "--number",
+                "101",
+                "--worktrees-command",
+                str(aw_a),
+                "--key",
+                "k-merge-bound",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    for bad_flag in ("--squash", "--auto", "--delete-branch"):
+        rc_bad_m = cli.main(
+            [
+                "merge",
+                "--repo",
+                "owner/demo-repo",
+                "--number",
+                "101",
+                bad_flag,
+                "--worktrees-command",
+                str(aw_a),
+                "--key",
+                "k-merge-bound",
+                "--json",
+            ]
+        )
+        assert rc_bad_m == 1
+        assert "not supported" in json.loads(capsys.readouterr().out)["error"]
+

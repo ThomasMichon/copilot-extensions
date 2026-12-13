@@ -231,7 +231,11 @@ def run(
         return int(cancel_code)
     sanitized_cleanup: list[Any] = []
     try:
-        launch = prefix_factory() if prefix_factory is not None else [command_path(args.worktrees_command)]
+        launch = (
+            prefix_factory()
+            if prefix_factory is not None
+            else [command_path(args.worktrees_command)]
+        )
         if (
             getattr(args, "dry_run", False)
             and args.command in (

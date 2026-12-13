@@ -11,10 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import re
 import sys
-import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -29,7 +26,18 @@ from agent_cli_core import (
 )
 from agent_killswitch import tripped
 
-from .cli_idempotency import IdempotencyLedger
+from .cli_idempotency import (
+    IdempotencyLedger,
+    ReconcileResult,
+    reconcile_github_create,
+    reconcile_github_merge,
+)
+from .cli_mentions import (
+    prepare_sanitized_namespace as prepare_sanitized_namespace,
+)
+from .cli_mentions import (
+    sanitize_outbound_mentions as sanitize_outbound_mentions,
+)
 from .github_contract import parse_repo_slug, validate_repo_slug
 from .github_peer import graphql_pr_args
 
@@ -86,14 +94,6 @@ CHECKS_QUERY = (
     "} } }"
 )
 
-_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
-_INLINE_PROTECTED_RE = re.compile(
-    r"(<!--[\s\S]*?-->|(`+)(?!`)[^\n]*?(?<!`)\2(?!`)|https?://[^\s<>\"\)\]]+)"
-)
-_BARE_MENTION_RE = re.compile(
-    r"(?<![\w`/.-])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:/[A-Za-z0-9_.-]+)?)"
-)
-
 
 def convergence_enabled() -> bool:
     """Return True unless the ``agent-pull-requests`` subsystem or Wave 4C GUID is tripped."""
@@ -135,90 +135,6 @@ def _rewrite_tokens(tokens: list[str]) -> list[str]:
     updated = list(tokens)
     updated[idx] = canonical
     return updated
-
-
-def _sanitize_unfenced_chunk(chunk: str) -> str:
-    if not chunk or "@" not in chunk:
-        return chunk
-    out: list[str] = []
-    pos = 0
-    for match in _INLINE_PROTECTED_RE.finditer(chunk):
-        start, end = match.span(1)
-        if start > pos:
-            out.append(_BARE_MENTION_RE.sub(r"`@\1`", chunk[pos:start]))
-        out.append(match.group(1))
-        pos = end
-    if pos < len(chunk):
-        out.append(_BARE_MENTION_RE.sub(r"`@\1`", chunk[pos:]))
-    return "".join(out)
-
-
-def sanitize_outbound_mentions(text: str) -> str:
-    """Wrap bare ``@user`` / ``@org/team`` mentions in inline code outside code/URLs/emails."""
-    if not text or "@" not in text or not convergence_enabled():
-        return text
-    lines = text.splitlines(keepends=True)
-    result: list[str] = []
-    unfenced: list[str] = []
-    fence_char = ""
-    fence_len = 0
-    for line in lines:
-        stripped_nl = line.rstrip("\r\n")
-        if fence_char:
-            result.append(line)
-            close_re = re.compile(
-                rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$"
-            )
-            if close_re.match(stripped_nl):
-                fence_char = ""
-                fence_len = 0
-            continue
-        open_m = _FENCE_OPEN_RE.match(stripped_nl)
-        if open_m is not None:
-            marker, info = open_m.group(1), open_m.group(2)
-            if marker[0] == "~" or "`" not in info:
-                if unfenced:
-                    result.append(_sanitize_unfenced_chunk("".join(unfenced)))
-                    unfenced.clear()
-                fence_char = marker[0]
-                fence_len = len(marker)
-                result.append(line)
-                continue
-        unfenced.append(line)
-    if unfenced:
-        result.append(_sanitize_unfenced_chunk("".join(unfenced)))
-    return "".join(result)
-
-
-def prepare_sanitized_namespace(
-    args: argparse.Namespace,
-) -> tuple[argparse.Namespace, list[Path]]:
-    """Sanitize outbound text and file-backed body/comment inputs unless opted out."""
-    copied = argparse.Namespace(**vars(args))
-    if not convergence_enabled() or bool(getattr(args, "allow_mentions", False)):
-        return copied, []
-    cleanup: list[Path] = []
-    for attr_name in ("title", "body", "comment"):
-        raw_val = getattr(copied, attr_name, None)
-        if isinstance(raw_val, str) and raw_val:
-            setattr(copied, attr_name, sanitize_outbound_mentions(raw_val))
-    has_claimant_dir = getattr(copied, "claimant_dir", None) is not None
-    from .native_author import anchor_caller_path
-
-    for file_attr in ("body_file", "comment_file"):
-        raw_path = getattr(copied, file_attr, None)
-        if not isinstance(raw_path, str) or not raw_path:
-            continue
-        anchored = Path(anchor_caller_path(raw_path, has_claimant_dir=has_claimant_dir))
-        original_text = anchored.read_text(encoding="utf-8")
-        sanitized_text = sanitize_outbound_mentions(original_text)
-        fd, tmp_name = tempfile.mkstemp(prefix="apr-sanitized-", suffix=".md")
-        tmp_path = Path(tmp_name)
-        cleanup.append(tmp_path)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-            handle.write(sanitized_text)
-        setattr(copied, file_attr, str(tmp_path))
-    return copied, cleanup
 
 
 def select_output_format(
@@ -639,8 +555,21 @@ def run_converged_create(
 
     token = ""
     if ledger is not None:
+        def _reconcile_gh_create() -> ReconcileResult:
+            return reconcile_github_create(
+                args.repo,
+                args.head,
+                args.base,
+                worktree_id=worktree_id,
+                claimant_dir=claimant_dir,
+                journal_claim=journal_claim,
+                raw_key=raw_key,
+            )
+
         try:
-            token, cached = ledger.acquire_or_wait(scope, raw_key, fp)
+            token, cached = ledger.acquire_or_wait(
+                scope, raw_key, fp, reconcile_fn=_reconcile_gh_create
+            )
         except (ValueError, RuntimeError) as exc:
             _emit_error(str(exc), repo=args.repo, json_mode=bool(args.json))
             return 2
@@ -652,12 +581,14 @@ def run_converged_create(
             return 0
 
     try:
+        if ledger is not None:
+            ledger.mark_dispatched(scope, raw_key, token)
         result = github_create(
             args.repo, args.head, args.base, eff_title, eff_body, bool(args.draft)
         )
     except Exception as exc:
         if ledger is not None:
-            ledger.release_failed(scope, raw_key, token)
+            ledger.mark_uncertain(scope, raw_key, token, str(exc))
         if isinstance(exc, RuntimeError):
             _emit_error(str(exc), repo=args.repo, json_mode=bool(args.json))
             return 1
@@ -747,8 +678,15 @@ def run_converged_merge(
     ledger = IdempotencyLedger() if raw_key else None
     token = ""
     if ledger is not None:
+        def _reconcile_gh_merge() -> ReconcileResult:
+            return reconcile_github_merge(
+                args.repo, args.number, args.method, bool(args.auto), raw_key=raw_key
+            )
+
         try:
-            token, cached = ledger.acquire_or_wait(scope, raw_key, fp)
+            token, cached = ledger.acquire_or_wait(
+                scope, raw_key, fp, reconcile_fn=_reconcile_gh_merge
+            )
         except (ValueError, RuntimeError) as exc:
             _emit_error(str(exc), repo=args.repo, json_mode=bool(args.json), number=args.number)
             return 2
@@ -760,12 +698,14 @@ def run_converged_merge(
             return 0
 
     try:
+        if ledger is not None:
+            ledger.mark_dispatched(scope, raw_key, token)
         result = github_merge(
             args.repo, args.number, args.method, bool(args.auto), bool(args.delete_branch)
         )
     except Exception as exc:
         if ledger is not None:
-            ledger.release_failed(scope, raw_key, token)
+            ledger.mark_uncertain(scope, raw_key, token, str(exc))
         if isinstance(exc, RuntimeError):
             _emit_error(str(exc), repo=args.repo, json_mode=bool(args.json), number=args.number)
             return 1
