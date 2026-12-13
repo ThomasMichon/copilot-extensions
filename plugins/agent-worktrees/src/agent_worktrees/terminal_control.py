@@ -23,6 +23,7 @@ from .terminal_control_attachments import (
     TerminalAttachment as TerminalAttachment, TerminalAttachmentStore as TerminalAttachmentStore,
     capture_terminal_anchor as capture_terminal_anchor, dispatch_attach_op as dispatch_attach_op,
     enrich_panes_with_attachments as enrich_panes_with_attachments,
+    reap_and_clear_attachments as reap_and_clear_attachments,
 )
 from .terminal_control_drivers import (
     DRIVER_NAMES as DRIVER_NAMES, ENV_TERMINAL_DRIVER as ENV_TERMINAL_DRIVER,
@@ -298,12 +299,12 @@ class TerminalControlRuntime:
     def _list_panes_snapshot(
         self, backend: TerminalBackend, *, timeout_s: float | None = None,
     ) -> tuple[list[TerminalPane], str | None]:
+        live_atts = reap_and_clear_attachments(self._attachments, backend)
         with_inc = getattr(backend, "list_panes_with_incarnation", None)
-        if callable(with_inc):
-            panes, serving_inc = with_inc(timeout_s=timeout_s)
-        else:
-            panes, serving_inc = backend.list_panes(timeout_s=timeout_s), backend.incarnation()
-        live_atts, _ = self._attachments.list_live()
+        panes, serving_inc = (
+            with_inc(timeout_s=timeout_s) if callable(with_inc)
+            else (backend.list_panes(timeout_s=timeout_s), backend.incarnation())
+        )
         return enrich_panes_with_attachments(
             panes, live_atts, backend_name=backend.name, serving_incarnation=serving_inc,
         ), serving_inc

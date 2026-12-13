@@ -262,6 +262,17 @@ def run_terminal_control(argv: list[str]) -> int:
         output.err("--timeout must be a positive finite number.")
         return 2
 
+    if args.direct and str(args.subcommand) in {"attach-register", "attach-release", "attach-list"}:
+        err = terminal_control.error_envelope(
+            "invalid-request",
+            f"{args.subcommand} requires the resident status-monitor and cannot be used with --direct",
+        )
+        if args.json:
+            output._json_output(err)
+        else:
+            _print_human(str(args.subcommand), err)
+        return 2
+
     payload = _build_payload(args)
     if args.direct:
         if payload.get("op") in {"open", "close"} and payload.get("operation_key") is not None:

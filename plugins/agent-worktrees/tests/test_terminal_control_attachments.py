@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -221,3 +223,256 @@ def test_capture_terminal_anchor_and_cli_attach_payloads(
     assert seen[0]["anchor_driver"] == "wt"
     assert seen[0]["anchor_session"] == "guid-9999"
     assert seen[0]["wrapper_pid"] == 4242
+
+
+def test_list_clears_reaped_attachment_title_before_listing_panes(tmp_path: Path) -> None:
+    events: list[str] = []
+    alive_pids = {2001}
+
+    class _OrderedBackend(_FakeDriverBackend):
+        def list_panes(self, *, timeout_s: float | None = None) -> list[TerminalPane]:
+            events.append("list_panes")
+            return super().list_panes(timeout_s=timeout_s)
+
+        def set_tab_title(
+            self, pane_id: int, title: str, *, expected_incarnation: str | None = None,
+        ) -> None:
+            events.append(f"set_tab_title:{pane_id}:{title}")
+            super().set_tab_title(pane_id, title, expected_incarnation=expected_incarnation)
+
+    backend = _OrderedBackend()
+    store = terminal_control.TerminalAttachmentStore(
+        tmp_path / "reap-order.sqlite3",
+        pid_alive=lambda pid: pid in alive_pids,
+    )
+    rt = terminal_control.TerminalControlRuntime(backend=backend)
+    rt._attachments = store
+    rt.activate()
+
+    reg = rt.handle({
+        "contract_version": 1,
+        "op": "attach_register",
+        "worktree_id": "stale-pane-1234",
+        "origin_env_id": "host-a:wsl",
+        "tab_title": "[host-a/WSL] stale-pane-1234",
+        "wrapper_pid": 2001,
+        "anchor_driver": "wezterm",
+        "anchor_incarnation": backend.incarnation(),
+        "anchor_pane_id": 8,
+    })
+    assert reg["ok"] is True
+    events.clear()
+
+    # Wrapper dies; ordinary `terminal list` must reap + clear title BEFORE querying backend panes.
+    alive_pids.clear()
+    listed = rt.handle({"contract_version": 1, "op": "list"})
+    assert listed["ok"] is True
+    assert listed["panes"][0]["worktree_id"] is None
+    assert events == ["set_tab_title:8:", "list_panes"]
+
+
+def test_per_anchor_serialization_prevents_old_release_from_wiping_new_title(tmp_path: Path) -> None:
+    old_entered_clear = threading.Event()
+    allow_old_finish = threading.Event()
+
+    class _BlockingBackend(_FakeDriverBackend):
+        def set_tab_title(
+            self, pane_id: int, title: str, *, expected_incarnation: str | None = None,
+        ) -> None:
+            if title == "":
+                old_entered_clear.set()
+                allow_old_finish.wait(timeout=2.0)
+            super().set_tab_title(pane_id, title, expected_incarnation=expected_incarnation)
+
+    backend = _BlockingBackend()
+    store = terminal_control.TerminalAttachmentStore(
+        tmp_path / "anchor-race.sqlite3",
+        pid_alive=lambda _pid: True,
+    )
+    rt = terminal_control.TerminalControlRuntime(backend=backend)
+    rt._attachments = store
+    rt.activate()
+
+    reg1 = rt.handle({
+        "contract_version": 1,
+        "op": "attach_register",
+        "attachment_id": "att-old",
+        "worktree_id": "first-wt-1111",
+        "tab_title": "[host-a/WSL] first-wt-1111",
+        "wrapper_pid": 3001,
+        "anchor_driver": "wezterm",
+        "anchor_incarnation": backend.incarnation(),
+        "anchor_pane_id": 8,
+    })
+    assert reg1["ok"] is True
+    att1 = store.release("att-old")
+    assert att1 is not None
+
+    # Register a newer attachment on the exact same anchor before att-old clears its title.
+    reg2 = rt.handle({
+        "contract_version": 1,
+        "op": "attach_register",
+        "attachment_id": "att-new",
+        "worktree_id": "second-wt-2222",
+        "tab_title": "[host-b/lin] second-wt-2222",
+        "wrapper_pid": 3002,
+        "anchor_driver": "wezterm",
+        "anchor_incarnation": backend.incarnation(),
+        "anchor_pane_id": 8,
+    })
+    assert reg2["ok"] is True and reg2["title_applied"] is True
+
+    # Stale clear for att-old must observe att-new owns the anchor and refuse to wipe its title.
+    cleared = terminal_control_attachments.clear_attachment_title(store, backend, att1)
+    assert cleared is False
+    assert backend.titles[-1] == (8, "[host-b/lin] second-wt-2222", backend.incarnation())
+
+    # Concurrently: while att-new is mid-clear, att-third registers on the same anchor;
+    # per-anchor locking guarantees att-third's title lands AFTER the clear finishes.
+    rel_result: dict[str, Any] = {}
+    t_rel = threading.Thread(
+        target=lambda: rel_result.update(
+            rt.handle({"contract_version": 1, "op": "attach_release", "attachment_id": "att-new"}),
+        ),
+    )
+    t_rel.start()
+    assert old_entered_clear.wait(timeout=2.0)
+
+    reg3_result: dict[str, Any] = {}
+    t_reg3 = threading.Thread(
+        target=lambda: reg3_result.update(
+            rt.handle({
+                "contract_version": 1,
+                "op": "attach_register",
+                "attachment_id": "att-third",
+                "worktree_id": "third-wt-3333",
+                "tab_title": "[host-c/win] third-wt-3333",
+                "wrapper_pid": 3003,
+                "anchor_driver": "wezterm",
+                "anchor_incarnation": backend.incarnation(),
+                "anchor_pane_id": 8,
+            }),
+        ),
+    )
+    t_reg3.start()
+    allow_old_finish.set()
+    t_rel.join(timeout=2.0)
+    t_reg3.join(timeout=2.0)
+    assert rel_result["ok"] is True
+    assert reg3_result["ok"] is True and reg3_result["title_applied"] is True
+    assert backend.titles[-1] == (8, "[host-c/win] third-wt-3333", backend.incarnation())
+
+
+def test_attachment_store_sqlite_errors_return_unavailable_and_list_degrades(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _FakeDriverBackend()
+    store = terminal_control.TerminalAttachmentStore(tmp_path / "broken.sqlite3")
+    rt = terminal_control.TerminalControlRuntime(backend=backend)
+    rt._attachments = store
+    rt.activate()
+
+    def _boom() -> sqlite3.Connection:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "_connect", _boom)
+
+    reg = rt.handle({
+        "contract_version": 1,
+        "op": "attach_register",
+        "worktree_id": "calm-otter-1a2b",
+        "wrapper_pid": os.getpid(),
+    })
+    assert reg["ok"] is False and reg["error"]["code"] == "unavailable"
+
+    rel = rt.handle({"contract_version": 1, "op": "attach_release", "attachment_id": "att-missing"})
+    assert rel["ok"] is False and rel["error"]["code"] == "unavailable"
+
+    alist = rt.handle({"contract_version": 1, "op": "attach_list"})
+    assert alist["ok"] is False and alist["error"]["code"] == "unavailable"
+
+    # Ordinary terminal list degrades gracefully instead of failing when the attachment DB is down.
+    listed = rt.handle({"contract_version": 1, "op": "list"})
+    assert listed["ok"] is True
+    assert len(listed["panes"]) == 1
+    assert listed["panes"][0]["pane_id"] == 8
+
+
+def test_enrich_panes_prefers_attachment_machine_over_stale_pane_machine() -> None:
+    stale_pane = TerminalPane(
+        pane_id=8, tab_id=3, window_id=0, title="ssh.exe", tab_title="[old-host/win] old-wt-0000",
+        cwd="", is_active=True, workspace="default",
+        worktree_id="old-wt-0000", machine="old-host/win",
+    )
+    att = terminal_control_attachments.TerminalAttachment(
+        attachment_id="att-1",
+        origin_env_id="new-host:wsl",
+        worktree_id="new-wt-9999",
+        machine="new-host",
+        env="wsl",
+        tab_title="[new-host/WSL] new-wt-9999",
+        wrapper_pid=os.getpid(),
+        anchor_driver="wezterm",
+        anchor_incarnation="inc-1",
+        anchor_pane_id=8,
+    )
+    enriched = terminal_control_attachments.enrich_panes_with_attachments(
+        [stale_pane], [att], backend_name="wezterm", serving_incarnation="inc-1",
+    )
+    assert enriched[0].worktree_id == "new-wt-9999"
+    assert enriched[0].machine == "new-host/WSL"
+    assert enriched[0].origin_env_id == "new-host:wsl"
+
+    # When attachment omits machine, keep pane.machine as fallback.
+    att_no_machine = terminal_control_attachments.TerminalAttachment(
+        attachment_id="att-2",
+        origin_env_id="",
+        worktree_id="new-wt-8888",
+        machine="",
+        env="",
+        tab_title="",
+        wrapper_pid=os.getpid(),
+        anchor_driver="wezterm",
+        anchor_incarnation="inc-1",
+        anchor_pane_id=8,
+    )
+    fallback = terminal_control_attachments.enrich_panes_with_attachments(
+        [stale_pane], [att_no_machine], backend_name="wezterm", serving_incarnation="inc-1",
+    )
+    assert fallback[0].worktree_id == "new-wt-8888"
+    assert fallback[0].machine == "old-host/win"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--direct", "attach-register", "--worktree-id", "calm-otter-1a2b", "--wrapper-pid", "4242", "--json"],
+        ["--direct", "attach-release", "--attachment-id", "att-abc", "--json"],
+        ["--direct", "attach-list", "--json"],
+    ],
+)
+def test_cli_rejects_direct_for_attachment_ops(
+    argv: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    called: list[str] = []
+
+    def _record_direct(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        called.append("direct")
+        return {}
+
+    def _record_rpc(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        called.append("rpc")
+        return {}
+
+    monkeypatch.setattr(terminal_control_cli, "_dispatch_direct", _record_direct)
+    monkeypatch.setattr(terminal_control, "call_terminal_control", _record_rpc)
+    capfd.readouterr()
+    rc = terminal_control_cli.run_terminal_control(argv)
+    assert rc == 2
+    out = json.loads(capfd.readouterr().out)
+    assert out["ok"] is False
+    assert out["error"]["code"] == "invalid-request"
+    assert called == []
