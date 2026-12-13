@@ -87,13 +87,7 @@ def published_marker(body: str) -> str | None:
     return markers[0] if markers else None
 
 
-_SOURCE_COMMENT_HEAD_RE = re.compile(r"^<!--\s*agent-worktrees:source\b")
-_LIST_PREFIX_RE = re.compile(r"^[ \t]*(?:(?:[-+*]|[0-9]+[.)])[ \t]+)+")
-_ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t\r\n]|$)")
-_THEMATIC_BREAK_RE = re.compile(
-    r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})[ \t\r\n]*$"
-)
-_HTML_COMMENT_BLOCK_START_RE = re.compile(r"^ {0,3}<!--")
+_SOURCE_COMMENT_HEAD_RE = re.compile(r"<!--\s*agent-worktrees:source\b")
 
 
 def marker_snapshot(body: str) -> tuple[str, str]:
@@ -104,182 +98,133 @@ def marker_snapshot(body: str) -> tuple[str, str]:
         return ("malformed", body)
 
 
-def _strip_comments_outside_inline_code(chunk: str) -> str:
-    """Strip ``agent-worktrees:source`` HTML comments outside inline backtick spans."""
-    if "agent-worktrees:source" not in chunk:
-        return chunk
-    parts: list[str] = []
-    pos = 0
-    n = len(chunk)
-    while pos < n:
-        next_tick = chunk.find("`", pos)
-        next_comment = chunk.find("<!--", pos)
-        if next_tick == -1 and next_comment == -1:
-            parts.append(chunk[pos:])
-            break
-        if next_tick != -1 and (next_comment == -1 or next_tick < next_comment):
-            parts.append(chunk[pos:next_tick])
-            end = next_tick
-            while end < n and chunk[end] == "`":
-                end += 1
-            width = end - next_tick
-            close = -1
-            search_pos = end
-            while search_pos < n:
-                cand = chunk.find("`", search_pos)
-                if cand == -1:
-                    break
-                cand_end = cand
-                while cand_end < n and chunk[cand_end] == "`":
-                    cand_end += 1
-                if cand_end - cand == width:
-                    close = cand
-                    break
-                search_pos = cand_end
-            if close == -1:
-                parts.append(chunk[next_tick:end])
-                pos = end
-            else:
-                after = close + width
-                parts.append(chunk[next_tick:after])
-                pos = after
-            continue
-        close_c = chunk.find("-->", next_comment + 4)
-        if close_c == -1:
-            if _SOURCE_COMMENT_HEAD_RE.match(chunk[next_comment:]):
-                raise ValueError("Source attribution comment is unterminated")
-            parts.append(chunk[pos:])
-            break
-        c_end = close_c + 3
-        if not _SOURCE_COMMENT_HEAD_RE.match(chunk[next_comment:c_end]):
-            parts.append(chunk[pos:c_end])
-            pos = c_end
-            continue
-        line_start = chunk.rfind("\n", pos, next_comment)
-        prefix_start = pos if line_start == -1 else line_start + 1
-        leading = chunk[prefix_start:next_comment]
-        trailing_pos = c_end
-        while trailing_pos < n and chunk[trailing_pos] in (" ", "\t"):
-            trailing_pos += 1
-        at_line_start = (line_start != -1 or pos == 0) and leading.strip(" \t") == ""
-        at_line_end = trailing_pos == n or chunk[trailing_pos] in ("\r", "\n")
-        if at_line_start and at_line_end:
-            parts.append(chunk[pos:prefix_start])
-            if trailing_pos < n and chunk[trailing_pos] == "\r":
-                trailing_pos += 1
-            if trailing_pos < n and chunk[trailing_pos] == "\n":
-                trailing_pos += 1
-            pos = trailing_pos
+def _norm_to_raw_offsets(body: str) -> list[int]:
+    """Map ``marko``'s newline-normalized character indices back to ``body`` offsets."""
+    offsets: list[int] = []
+    i = 0
+    n = len(body)
+    while i < n:
+        offsets.append(i)
+        if body[i] == "\r" and i + 1 < n and body[i + 1] == "\n":
+            i += 2
         else:
-            parts.append(chunk[pos:next_comment])
-            pos = c_end
-    return "".join(parts)
-
-
-def _has_unclosed_html_comment(prose_buf: list[str]) -> bool:
-    if not prose_buf:
-        return False
-    joined = "".join(prose_buf)
-    last_open = joined.rfind("<!--")
-    return last_open != -1 and last_open > joined.rfind("-->")
+            i += 1
+    offsets.append(n)
+    return offsets
 
 
 def strip_unquoted_source_comments(body: str) -> str:
-    """Remove non-literal source HTML comments using ``marko``'s literal boundary rules."""
+    """Remove non-literal source HTML comments using ``marko``'s CommonMark AST."""
     if _SOURCE not in body or "<!--" not in body:
         return body
 
-    lines = body.splitlines(keepends=True)
-    out: list[str] = []
-    prose_buf: list[str] = []
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
-    in_indented_code = False
-    prev_blank = True
+    from marko.block import CodeBlock, FencedCode, HTMLBlock, Quote
+    from marko.element import Element
+    from marko.inline import CodeSpan, InlineHTML, RawText
+    from marko.parser import Parser
 
-    def flush_prose() -> None:
-        if prose_buf:
-            out.append(_strip_comments_outside_inline_code("".join(prose_buf)))
-            prose_buf.clear()
-
-    for line in lines:
-        if not in_fence and _has_unclosed_html_comment(prose_buf):
-            prose_buf.append(line)
-            if not _has_unclosed_html_comment(prose_buf):
-                flush_prose()
-            prev_blank = False
+    offsets = _norm_to_raw_offsets(body)
+    document = Parser().parse(body)
+    removals: list[tuple[int, int]] = []
+    pending: list[Element] = [
+        child for child in reversed(document.children) if isinstance(child, Element)
+    ]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (Quote, CodeBlock, FencedCode, CodeSpan)):
             continue
-        after_list = _LIST_PREFIX_RE.sub("", line)
-        stripped_leading = after_list.lstrip(" ")
-        if not in_fence and stripped_leading.startswith(("```", "~~~")):
-            flush_prose()
-            in_indented_code = False
-            prev_blank = False
-            ch = stripped_leading[0]
-            run = len(stripped_leading) - len(stripped_leading.lstrip(ch))
-            in_fence = True
-            fence_char = ch
-            fence_len = run
-            out.append(line)
-            continue
-        if in_fence:
-            close_cand = line.lstrip(" \t")
-            if close_cand.startswith(fence_char * fence_len) and not close_cand.lstrip(
-                fence_char
-            ).strip():
-                in_fence = False
-                prev_blank = True
-            out.append(line)
-            continue
-        if not line.strip():
-            if not in_indented_code:
-                flush_prose()
-            out.append(line)
-            prev_blank = True
-            continue
-        if line.startswith(("\t", "    ")):
-            if in_indented_code or (not prose_buf and prev_blank):
-                in_indented_code = True
-                out.append(line)
-                prev_blank = False
+        if isinstance(node, HTMLBlock):
+            if _SOURCE not in node.body:
                 continue
-        else:
-            in_indented_code = False
-        if (
-            line.lstrip(" \t").startswith(">")
-            or stripped_leading.startswith(">")
-            or _THEMATIC_BREAK_RE.match(line) is not None
-        ):
-            flush_prose()
-            out.append(line)
-            prev_blank = True
+            sp = getattr(node, "source_span", None)
+            if not (
+                isinstance(sp, tuple)
+                and len(sp) == 2
+                and isinstance(sp[0], int)
+                and isinstance(sp[1], int)
+            ):
+                continue
+            rs, re_ = offsets[sp[0]], offsets[sp[1]]
+            chunk = body[rs:re_]
+            pos = 0
+            while True:
+                idx = chunk.find("<!--", pos)
+                if idx == -1:
+                    break
+                end_idx = chunk.find("-->", idx + 4)
+                if end_idx == -1:
+                    if _SOURCE_COMMENT_HEAD_RE.match(chunk[idx:]):
+                        raise ValueError("Source attribution comment is unterminated")
+                    break
+                c_end = end_idx + 3
+                if _SOURCE_COMMENT_HEAD_RE.match(chunk[idx:c_end]):
+                    removals.append((rs + idx, rs + c_end))
+                pos = c_end
             continue
-        if _ATX_HEADING_RE.match(after_list) is not None:
-            flush_prose()
-            prose_buf.append(line)
-            flush_prose()
-            prev_blank = True
+        if isinstance(node, InlineHTML):
+            lit = node.children
+            if isinstance(lit, str) and _SOURCE_COMMENT_HEAD_RE.match(lit.strip()):
+                sp = getattr(node, "source_span", None)
+                if (
+                    isinstance(sp, tuple)
+                    and len(sp) == 2
+                    and isinstance(sp[0], int)
+                    and isinstance(sp[1], int)
+                ):
+                    removals.append((offsets[sp[0]], offsets[sp[1]]))
             continue
-        if _LIST_PREFIX_RE.match(line) is not None:
-            flush_prose()
-            prose_buf.append(line)
-            prev_blank = False
+        if isinstance(node, RawText):
+            txt = node.children
+            if isinstance(txt, str) and _SOURCE_COMMENT_HEAD_RE.search(txt):
+                raise ValueError("Source attribution comment is unterminated")
             continue
-        if _HTML_COMMENT_BLOCK_START_RE.match(line) is not None:
-            flush_prose()
-            prose_buf.append(line)
-            if not _has_unclosed_html_comment(prose_buf):
-                flush_prose()
-                prev_blank = True
-            else:
-                prev_blank = False
-            continue
-        prose_buf.append(line)
-        prev_blank = False
+        children: object = getattr(node, "children", ())
+        if isinstance(children, (list, tuple)):
+            pending.extend(
+                child for child in reversed(children) if isinstance(child, Element)
+            )
 
-    flush_prose()
-    return "".join(out)
+    if not removals:
+        return body
+
+    removals.sort()
+    coalesced: list[tuple[int, int]] = []
+    for s, e in removals:
+        if coalesced and body[coalesced[-1][1] : s].strip(" \t") == "":
+            prev_s, _ = coalesced[-1]
+            if "\n" not in body[coalesced[-1][1] : s] and "\r" not in body[coalesced[-1][1] : s]:
+                coalesced[-1] = (prev_s, e)
+                continue
+        coalesced.append((s, e))
+
+    expanded: list[tuple[int, int]] = []
+    n = len(body)
+    for s, e in coalesced:
+        ls = body.rfind("\n", 0, s)
+        line_start = 0 if ls == -1 else ls + 1
+        te = e
+        while te < n and body[te] in (" ", "\t"):
+            te += 1
+        at_line_start = body[line_start:s].strip(" \t") == ""
+        at_line_end = te == n or body[te] in ("\r", "\n")
+        if at_line_start and at_line_end:
+            if te < n and body[te] == "\r":
+                te += 1
+            if te < n and body[te] == "\n":
+                te += 1
+            expanded.append((line_start, te))
+        else:
+            expanded.append((s, e))
+
+    parts: list[str] = []
+    cur = 0
+    for s, e in expanded:
+        if s > cur:
+            parts.append(body[cur:s])
+        cur = max(cur, e)
+    if cur < n:
+        parts.append(body[cur:])
+    return "".join(parts)
 
 
 def restore_or_preserve_description(

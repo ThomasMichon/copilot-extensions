@@ -79,21 +79,46 @@ def _safe_published_marker(body: str | None) -> str | None:
         return None
 
 
+def _canonicalize_host(raw_host: str, *, provider_name: str = "") -> str:
+    """Canonicalize API endpoints (e.g. ``https://api.github.com`` -> ``github.com``)."""
+    cleaned = (raw_host or "").strip()
+    if not cleaned:
+        return ""
+    prov = provider_name.strip().casefold()
+    if prov:
+        try:
+            from . import providers
+
+            cleaned = providers.get_provider(prov).authority_endpoint(cleaned) or cleaned
+        except Exception:
+            pass
+    derived = repos.derive_https_host(
+        cleaned if "://" in cleaned else f"https://{cleaned}"
+    )
+    host = str(derived or cleaned).strip().casefold()
+    if host in {"api.github.com", "api.github.com:443"} and prov in {"", "github"}:
+        return "github.com"
+    return host
+
+
 def _prcfg_host(prcfg: cfg.PRConfig) -> str:
+    prov = (prcfg.provider or "").strip().casefold()
     api_base = (prcfg.api_base or "").strip()
     if api_base:
-        return str(repos.derive_https_host(api_base) or api_base).strip().casefold()
-    if (prcfg.provider or "").strip().casefold() == "github":
-        return "github.com"
+        return _canonicalize_host(api_base, provider_name=(prov or "github"))
+    if prov == "github":
+        return _canonicalize_host(
+            os.environ.get("GH_HOST", "").strip() or "github.com", provider_name="github"
+        )
     return ""
 
 
 def _pr_matches_host(pr: tracking.PRRecord, target_host: str) -> bool:
-    want = target_host.strip().casefold()
+    want = _canonicalize_host(target_host)
     if not want:
         return True
     if pr.url:
-        u_host = str(repos.derive_https_host(pr.url) or "").strip().casefold()
+        u_host = _canonicalize_host(pr.url)
         if u_host:
             return u_host == want
     prov = (pr.provider or "").strip().casefold()
@@ -108,7 +133,7 @@ def _project_for_slug(
     slug: str, active_cfg: cfg.Config | None, *, target_host: str = ""
 ) -> str | None:
     norm = slug.strip().casefold()
-    want_host = target_host.strip().casefold()
+    want_host = _canonicalize_host(target_host)
     if active_cfg is not None:
         active_slug = (active_cfg.default_repo.pr.repository or "").strip().casefold()
         if active_slug == norm and active_cfg.repo_name:
@@ -376,14 +401,9 @@ def _target_allows_raw_internal(
         return False
     if explicit_visibility == "internal":
         return True
-    expected_host = target_host.strip().casefold()
+    expected_host = _canonicalize_host(target_host)
     if not expected_host and active_cfg is not None:
-        prcfg = active_cfg.default_repo.pr
-        api_base = (prcfg.api_base or "").strip()
-        if api_base:
-            expected_host = str(repos.derive_https_host(api_base) or "").casefold()
-        elif (prcfg.provider or "").strip().casefold() == "github":
-            expected_host = "github.com"
+        expected_host = _prcfg_host(active_cfg.default_repo.pr)
     try:
         reg = repos.read_registry()
         norm = target_slug.strip().casefold()
@@ -416,7 +436,7 @@ def _resolve_target_policy(
     if matched_pr is not None and matched_pr.attribution_mode:
         frozen_mode = tracking.attribution_from_frozen_mode(matched_pr)
         return frozen_mode, bool(matched_pr.attribution_explicit)
-    want_host = target_host.strip().casefold()
+    want_host = _canonicalize_host(target_host)
     norm_slug = target_repo_slug.strip().casefold()
     target_prcfg: cfg.PRConfig | None = None
     if active_cfg is not None:

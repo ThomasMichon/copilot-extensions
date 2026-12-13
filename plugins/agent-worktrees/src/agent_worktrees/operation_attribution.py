@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import auto_attribution as core
 from . import config as cfg
-from . import pr_config, repos
+from . import pr_config
 
 
 def resolve_operation_endpoint_scope(
@@ -37,9 +37,11 @@ def resolve_operation_endpoint_scope(
     provider_name = raw_prov.strip().casefold()
     api_base = ((target_prcfg.api_base if target_prcfg else "") or "").strip()
     if api_base:
-        host = str(repos.derive_https_host(api_base) or api_base).strip().casefold()
+        host = core._canonicalize_host(api_base, provider_name=provider_name)
     elif provider_name == "github":
-        host = (os.environ.get("GH_HOST", "").strip() or "github.com").casefold()
+        host = core._canonicalize_host(
+            os.environ.get("GH_HOST", "").strip() or "github.com", provider_name="github"
+        )
     else:
         host = ""
     return provider_name, host

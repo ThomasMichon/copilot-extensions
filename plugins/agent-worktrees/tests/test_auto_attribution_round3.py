@@ -434,3 +434,202 @@ def test_round10_repo_urls_issues_pr_patch_branch_comments_backtick_width_and_he
         assert forbidden not in cleaned_tricky, f"Leaked {forbidden!r} in: {cleaned_tricky!r}"
     assert "indented-code-keep" in cleaned_tricky
 
+
+def test_round11_marko_ast_api_github_host_comment_patch_and_review_comments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_worktrees import operation_attribution
+
+    _, source_dir = _setup_agent_and_source_worktrees(tmp_path, monkeypatch)
+    untracked_dir = tmp_path / "untracked-r11"
+    untracked_dir.mkdir()
+
+    # 1. `marko` AST handles escaped `\` backticks (strips unquoted marker!) AND CommonMark
+    #    5-space list-relative indented fences (preserves literal marker inside fence!).
+    escaped_bt = (
+        "Escaped \\` backtick before <!-- agent-worktrees:source worktree=leak-escaped --> "
+        "and \\` after.\n\n"
+        "1. list item\n"
+        "     ```\n"
+        "   <!-- agent-worktrees:source worktree=keep-list-fence -->\n"
+        "     ```\n"
+    )
+    cleaned = auto_attribution.sanitize_unattributed_body(
+        escaped_bt, "other/public-repo", cwd=untracked_dir
+    )
+    assert "leak-escaped" not in cleaned
+    assert "keep-list-fence" in cleaned
+
+    # 2. `api_base: https://api.github.com` canonicalizes to `github.com` in both
+    #    `resolve_operation_endpoint_scope` and `_prcfg_host`!
+    api_gh_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="target-repo",
+        repos={
+            "target-repo": cfg.RepoConfig(
+                anchor="/a",
+                worktree_root="/w",
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="github",
+                    repository="example/target-repo",
+                    api_base="https://api.github.com",
+                ),
+            )
+        },
+    )
+    assert operation_attribution.resolve_operation_endpoint_scope(
+        "example/target-repo", api_gh_cfg
+    ) == ("github", "github.com")
+
+    # 3. `PATCH repos/.../pulls/comments/<id>` resolves parent PR #999 (`attribution_mode=false`)
+    #    via bounded GET; if parent GET fails, it sanitizes instead of stamping unverified policy!
+    src_yaml = tmp_path / "tracking" / "target-repo" / "bright-sprocket-3c4d.yaml"
+    rec = tracking.load_record(src_yaml)
+    rec.prs.append(
+        tracking.PRRecord(
+            number=999,
+            state="open",
+            branch="pr/anon-999",
+            url="https://github.com/example/target-repo/pull/999",
+            provider="github",
+            repo="example/target-repo",
+            attribution_mode="false",
+            attribution_explicit=True,
+        )
+    )
+    tracking.save_record(rec, src_yaml)
+
+    def comment_parent_ok(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps(
+                {
+                    "pull_request_url": "https://api.github.com/repos/example/target-repo/pulls/999"
+                }
+            ),
+            "",
+        )
+
+    patch_ok, c_pok = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        [
+            "api",
+            "-X",
+            "PATCH",
+            "repos/example/target-repo/pulls/comments/54321",
+            "-f",
+            "body=Updated inline note <!-- agent-worktrees:source worktree=raw-leak -->",
+        ],
+        env={},
+        cwd=source_dir,
+        runner=comment_parent_ok,
+    )
+    try:
+        pok_txt = Path(patch_ok[patch_ok.index("-F") + 1].removeprefix("body=@")).read_text(
+            "utf-8"
+        )
+        assert pok_txt == "Updated inline note"
+        assert "agent-worktrees:source" not in pok_txt
+    finally:
+        for p in c_pok:
+            p.unlink(missing_ok=True)
+
+    def comment_parent_fail(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 1, "", "404 Not Found")
+
+    patch_fail, c_pfail = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        [
+            "api",
+            "-X",
+            "PATCH",
+            "repos/example/target-repo/issues/comments/98765",
+            "-f",
+            "body=Edited comment <!-- agent-worktrees:source worktree=raw-leak-2 -->",
+        ],
+        env={},
+        cwd=source_dir,
+        runner=comment_parent_fail,
+    )
+    try:
+        pfail_txt = Path(
+            patch_fail[patch_fail.index("-F") + 1].removeprefix("body=@")
+        ).read_text("utf-8")
+        assert pfail_txt == "Edited comment"
+        assert "agent-worktrees:source" not in pfail_txt
+    finally:
+        for p in c_pfail:
+            p.unlink(missing_ok=True)
+
+    # 4. Rewriting a public PR whose `current_body` had a leaked raw `worktree=...` marker
+    #    sanitizes `current_body` and replaces it with the safe public codename marker!
+    def polluted_current_runner(
+        cmd: list[str], **kw: object
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps(
+                {
+                    "number": 55,
+                    "body": "Old body\n\n<!-- agent-worktrees:source worktree=secret-wt -->\n",
+                }
+            ),
+            "",
+        )
+
+    edit_args, c_ed = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        ["pr", "edit", "55", "--body", "Fresh public summary"],
+        env={},
+        cwd=source_dir,
+        runner=polluted_current_runner,
+    )
+    try:
+        ed_txt = Path(edit_args[edit_args.index("--body-file") + 1]).read_text("utf-8")
+        assert "secret-wt" not in ed_txt
+        assert "codename=bright-sprocket-3c4d" in ed_txt
+    finally:
+        for p in c_ed:
+            p.unlink(missing_ok=True)
+
+    # 5. `POST repos/.../pulls/<N>/reviews --input` stamps inline `comments[*].body` even
+    #    when top-level `body` is omitted!
+    review_in = tmp_path / "review-payload.json"
+    review_in.write_text(
+        json.dumps(
+            {
+                "event": "COMMENT",
+                "comments": [
+                    {"path": "a.py", "line": 3, "body": "First inline comment"},
+                    {"path": "b.py", "line": 9, "body": "   "},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rev_args, c_rev = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        ["api", "repos/example/target-repo/pulls/55/reviews", "--input", str(review_in)],
+        env={},
+        cwd=source_dir,
+    )
+    try:
+        out_payload = json.loads(
+            Path(rev_args[rev_args.index("--input") + 1]).read_text("utf-8")
+        )
+        assert "body" not in out_payload
+        assert "codename=bright-sprocket-3c4d" in out_payload["comments"][0]["body"]
+        assert out_payload["comments"][1]["body"] == "   "
+    finally:
+        for p in c_rev:
+            p.unlink(missing_ok=True)
+

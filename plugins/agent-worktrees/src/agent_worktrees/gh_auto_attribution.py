@@ -241,6 +241,40 @@ def _run_bounded_gh_read(
         raise ValueError("Timed out reading current description before rewrite") from exc
 
 
+def _resolve_comment_parent_number(
+    gh_executable: str,
+    endpoint: str,
+    *,
+    hostname: str = "",
+    env: Mapping[str, str],
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> tuple[bool, int | None]:
+    """Resolve parent PR/issue number from a ``{pulls,issues}/comments/<id>`` endpoint."""
+    cmd = [gh_executable, "api"]
+    if hostname:
+        cmd.extend(["--hostname", hostname])
+    cmd.append(endpoint.lstrip("/"))
+    try:
+        proc = _run_bounded_gh_read(cmd, env=env, runner=runner)
+    except ValueError:
+        return False, None
+    if proc.returncode != 0:
+        return False, None
+    try:
+        data = json.loads(proc.stdout or "")
+    except ValueError:
+        return False, None
+    if not isinstance(data, dict):
+        return False, None
+    for key in ("pull_request_url", "issue_url", "html_url"):
+        raw_url = data.get(key)
+        if isinstance(raw_url, str) and raw_url:
+            m_num = _PR_OR_ISSUE_URL_RE.search(raw_url)
+            if m_num is not None:
+                return True, int(m_num.group(1))
+    return False, None
+
+
 def _fetch_gh_item_body(
     gh_executable: str,
     slug: str,
@@ -572,6 +606,8 @@ def _prepare_gh_api_args(
     is_description_rewrite = False
     is_item_create = False
     is_pr_create = False
+    is_pull_review_create = False
+    comment_parent_unresolved = False
     fetch_kind = "pr"
 
     if m := _API_PULL_ITEM_RE.match(endpoint):
@@ -596,14 +632,25 @@ def _prepare_gh_api_args(
     elif m := _API_PULL_COMMENT_RE.match(endpoint):
         slug = m.group(1)
         pr_num = int(m.group(2)) if m.group(2) else None
+        is_pull_review_create = eff_method == "POST" and endpoint.endswith("/reviews")
+        if pr_num is None and eff_method == "PATCH":
+            resolved_ok, pr_num = _resolve_comment_parent_number(
+                gh_executable, endpoint, hostname=hostname, env=env, runner=runner
+            )
+            comment_parent_unresolved = not resolved_ok
     elif m := _API_ISSUE_COMMENT_RE.match(endpoint):
         slug = m.group(1)
         pr_num = int(m.group(2)) if m.group(2) else None
+        if pr_num is None and eff_method == "PATCH":
+            resolved_ok, pr_num = _resolve_comment_parent_number(
+                gh_executable, endpoint, hostname=hostname, env=env, runner=runner
+            )
+            comment_parent_unresolved = not resolved_ok
     else:
         return gh_args
 
     def _transform_body(raw_body: str, *, head_hint: str | None = None) -> str:
-        eff_api_host = hostname or "github.com"
+        eff_api_host = core._canonicalize_host(hostname or "github.com", provider_name="github")
         if is_description_rewrite and pr_num is not None:
             _, _, current_body = _fetch_gh_item_body(
                 gh_executable,
@@ -614,8 +661,15 @@ def _prepare_gh_api_args(
                 env=env,
                 runner=runner,
             )
-            if core._safe_published_marker(current_body) is not None:
-                return restore_or_preserve_description(current_body, raw_body)
+            sanitized_current = core.sanitize_unattributed_body(
+                current_body,
+                slug,
+                pr_number=pr_num,
+                target_host=eff_api_host,
+                cwd=cwd,
+            )
+            if core._safe_published_marker(sanitized_current) is not None:
+                return restore_or_preserve_description(sanitized_current, raw_body)
             fallback = core.resolve_fallback_marker(
                 slug,
                 pr_number=pr_num,
@@ -624,7 +678,7 @@ def _prepare_gh_api_args(
             )
             if fallback is None:
                 return restore_or_preserve_description(
-                    current_body, raw_body, fallback_marker=None
+                    sanitized_current, raw_body, fallback_marker=None
                 )
             if not fallback:
                 return core.sanitize_unattributed_body(
@@ -635,7 +689,14 @@ def _prepare_gh_api_args(
                     cwd=cwd,
                 )
             return restore_or_preserve_description(
-                current_body, raw_body, fallback_marker=fallback
+                sanitized_current, raw_body, fallback_marker=fallback
+            )
+        if comment_parent_unresolved:
+            return core.sanitize_unattributed_body(
+                raw_body,
+                slug,
+                target_host=eff_api_host,
+                cwd=cwd,
             )
         if not raw_body.strip() and endpoint.endswith("/reviews"):
             return raw_body
@@ -667,26 +728,39 @@ def _prepare_gh_api_args(
             eff_head = json_head if isinstance(json_head, str) else head_field_val
             has_body_key = "body" in payload
             raw_p_body = payload.get("body")
+            mutated = False
+            if is_pull_review_create and isinstance(payload.get("comments"), list):
+                eff_api_host = core._canonicalize_host(
+                    hostname or "github.com", provider_name="github"
+                )
+                for item in payload["comments"]:
+                    if isinstance(item, dict) and isinstance(item.get("body"), str):
+                        if item["body"].strip():
+                            item["body"] = core.stamp_body(
+                                item["body"],
+                                slug,
+                                pr_number=pr_num,
+                                target_host=eff_api_host,
+                                cwd=cwd,
+                            )
+                            mutated = True
             if isinstance(raw_p_body, str) or (
                 is_description_rewrite and has_body_key and raw_p_body is None
             ):
                 payload["body"] = _transform_body(raw_p_body or "", head_hint=eff_head)
+                mutated = True
+            elif is_item_create and raw_p_body is None:
+                synthesized = _transform_body("", head_hint=eff_head)
+                if synthesized:
+                    payload["body"] = synthesized
+                    mutated = True
+            if mutated:
                 temp_json = _write_temp_body(json.dumps(payload, ensure_ascii=False), cleanup)
                 if updated[input_idx].startswith("--input="):
                     updated[input_idx] = f"--input={temp_json}"
                 else:
                     updated[input_idx] = str(temp_json)
                 return updated
-            if is_item_create and raw_p_body is None:
-                synthesized = _transform_body("", head_hint=eff_head)
-                if synthesized:
-                    payload["body"] = synthesized
-                    temp_json = _write_temp_body(json.dumps(payload, ensure_ascii=False), cleanup)
-                    if updated[input_idx].startswith("--input="):
-                        updated[input_idx] = f"--input={temp_json}"
-                    else:
-                        updated[input_idx] = str(temp_json)
-                    return updated
         if input_path == "-":
             replay = _write_temp_bytes(raw_bytes, cleanup)
             if updated[input_idx].startswith("--input="):
@@ -763,7 +837,7 @@ def prepare_gh_invocation(
         )
         if not eff_slug:
             return args, []
-        eff_dest_host = eff_host or "github.com"
+        eff_dest_host = core._canonicalize_host(eff_host or "github.com", provider_name="github")
 
         has_title = bool(seen_opts & {"-t", "--title"})
         if body_spec is None:
@@ -808,8 +882,16 @@ def prepare_gh_invocation(
                 env=env,
                 runner=run_fn,
             )
-            if core._safe_published_marker(current_body) is not None:
-                final_body = restore_or_preserve_description(current_body, body_text)
+            sanitized_current = core.sanitize_unattributed_body(
+                current_body,
+                eff_slug,
+                pr_number=item_num,
+                head_branch=head_branch,
+                target_host=eff_dest_host,
+                cwd=eff_cwd,
+            )
+            if core._safe_published_marker(sanitized_current) is not None:
+                final_body = restore_or_preserve_description(sanitized_current, body_text)
             else:
                 fallback = core.resolve_fallback_marker(
                     eff_slug,
@@ -820,11 +902,11 @@ def prepare_gh_invocation(
                 )
                 if fallback is None:
                     final_body = restore_or_preserve_description(
-                        current_body, body_text, fallback_marker=None
+                        sanitized_current, body_text, fallback_marker=None
                     )
                 elif fallback:
                     final_body = restore_or_preserve_description(
-                        current_body, body_text, fallback_marker=fallback
+                        sanitized_current, body_text, fallback_marker=fallback
                     )
                 else:
                     final_body = core.sanitize_unattributed_body(
