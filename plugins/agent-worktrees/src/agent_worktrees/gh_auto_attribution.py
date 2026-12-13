@@ -17,9 +17,9 @@ from . import auto_attribution as core
 from .gh_pr_fill import (
     CLI_SHORT_VALUED,
     adjust_fill_flags,
-    compose_pr_fill_body,
     infer_slug_and_host,
     resolve_gh_default_host,
+    resolve_pr_fill_body_and_base,
     split_global_gh_prefix,
     split_short_cluster,
 )
@@ -294,11 +294,51 @@ def _resolve_selector_target(
     return default_slug, default_host, None
 
 
+def _git_current_branch(cwd: Path | None) -> str | None:
+    if cwd is None or not cwd.is_dir():
+        return None
+    try:
+        sym = subprocess.run(
+            ["git", "-C", str(cwd), "symbolic-ref", "--quiet", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=3.0,
+            **no_window_kwargs(),
+        )
+        if sym.returncode == 0 and isinstance(sym.stdout, str) and sym.stdout.strip():
+            return sym.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _verify_selectorless_pr_repo(
+    data: dict[str, object], eff_slug: str, eff_host: str
+) -> None:
+    raw_url = data.get("url")
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return
+    u_slug, u_host, _ = _resolve_selector_target("", "", raw_url.strip())
+    want_h = core._canonicalize_host(
+        eff_host or "github.com", provider_name="github"
+    ).casefold()
+    got_h = core._canonicalize_host(
+        u_host or "github.com", provider_name="github"
+    ).casefold()
+    if not u_slug or u_slug.casefold() != eff_slug.casefold() or got_h != want_h:
+        raise ValueError(
+            f"Current-branch PR ({raw_url}) does not belong to target repository {eff_slug}"
+        )
+
+
 def _run_bounded_gh_read(
     cmd: list[str],
     *,
     env: Mapping[str, str],
     runner: Callable[..., subprocess.CompletedProcess[str]],
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     kwargs: dict[str, object] = {
         "env": dict(env),
@@ -309,6 +349,8 @@ def _run_bounded_gh_read(
         "timeout": _GH_READ_TIMEOUT_S,
         **no_window_kwargs(),
     }
+    if cwd is not None and cwd.is_dir():
+        kwargs["cwd"] = str(cwd)
     try:
         return runner(cmd, **kwargs)
     except TypeError:
@@ -333,6 +375,7 @@ def _fetch_gh_item_body(
     hostname: str = "",
     env: Mapping[str, str],
     runner: Callable[..., subprocess.CompletedProcess[str]],
+    cwd: Path | None = None,
 ) -> tuple[str, int | None, str]:
     eff_slug, eff_host, num = _resolve_selector_target(slug, hostname, selector)
     if num is not None:
@@ -341,7 +384,7 @@ def _fetch_gh_item_body(
         if eff_host:
             cmd.extend(["--hostname", eff_host])
         cmd.append(endpoint)
-        proc = _run_bounded_gh_read(cmd, env=env, runner=runner)
+        proc = _run_bounded_gh_read(cmd, env=env, runner=runner, cwd=cwd)
         if proc.returncode != 0:
             raise ValueError(
                 f"Could not read current {kind} #{num} description before rewrite; refusing write"
@@ -361,21 +404,43 @@ def _fetch_gh_item_body(
 
     if kind == "pr":
         repo_spec = f"{eff_host}/{eff_slug}" if eff_host else eff_slug
-        cmd = [gh_executable, "pr", "view"]
-        if selector:
-            cmd.append(selector)
-        cmd.extend(["--repo", repo_spec, "--json", "number,body"])
-        proc = _run_bounded_gh_read(cmd, env=env, runner=runner)
-        if proc.returncode != 0:
+        cur_branch = _git_current_branch(cwd) if not selector else None
+        eff_sel = selector or cur_branch
+        proc_view: subprocess.CompletedProcess[str] | None = None
+        used_selectorless = False
+        if eff_sel:
+            cmd = [
+                gh_executable,
+                "pr",
+                "view",
+                eff_sel,
+                "--repo",
+                repo_spec,
+                "--json",
+                "number,body",
+            ]
+            proc_view = _run_bounded_gh_read(cmd, env=env, runner=runner, cwd=cwd)
+        if not selector and (proc_view is None or proc_view.returncode != 0):
+            fb_env = {**env, **({"GH_HOST": eff_host} if eff_host else {})}
+            proc_view = _run_bounded_gh_read(
+                [gh_executable, "pr", "view", "--json", "number,body,url"],
+                env=fb_env,
+                runner=runner,
+                cwd=cwd,
+            )
+            used_selectorless = True
+        if proc_view is None or proc_view.returncode != 0:
             raise ValueError(
                 "Could not read current PR description before rewrite; refusing write"
             )
         try:
-            data = json.loads(proc.stdout or "")
+            data = json.loads(proc_view.stdout or "")
         except ValueError as exc:
             raise ValueError("Malformed PR view response before rewrite; refusing write") from exc
         if not isinstance(data, dict) or not isinstance(data.get("number"), int):
             raise ValueError("Unavailable PR identity before description rewrite; refusing write")
+        if used_selectorless:
+            _verify_selectorless_pr_repo(data, eff_slug, eff_host)
         raw_body = data.get("body")
         if raw_body is not None and not isinstance(raw_body, str):
             raise ValueError("Unsupported PR body representation before rewrite")
@@ -637,13 +702,16 @@ def prepare_gh_invocation(
                     environ=env,
                 )
                 if marker:
-                    generated = compose_pr_fill_body(
+                    generated, resolved_base = resolve_pr_fill_body_and_base(
                         fill_mode,
                         eff_slug,
                         cwd=eff_cwd,
                         base_branch=base_branch,
                         head_branch=head_branch,
                         target_host=eff_dest_host,
+                        gh_executable=gh_executable,
+                        env=env,
+                        runner=run_fn,
                     )
                     final_fill = restore_or_preserve_description(
                         "", generated, fallback_marker=marker
@@ -652,9 +720,14 @@ def prepare_gh_invocation(
                     adjusted = adjust_fill_flags(
                         stripped_tail, _CLI_VALUED_FLAGS, has_title=has_title
                     )
+                    pinned_base_opts = (
+                        ["--base", resolved_base]
+                        if (resolved_base and not base_branch)
+                        else []
+                    )
                     tail = _insert_options_before_delimiter(
                         adjusted,
-                        [*pinned_repo_opts, "--body-file", str(temp)],
+                        [*pinned_repo_opts, *pinned_base_opts, "--body-file", str(temp)],
                         valued_flags=sub_valued,
                         short_valued=sub_short,
                     )
@@ -677,7 +750,10 @@ def prepare_gh_invocation(
                 hostname=eff_dest_host,
                 env=env,
                 runner=run_fn,
+                cwd=eff_cwd,
             )
+            if group == "pr" and selector is None and item_num is not None:
+                stripped_tail = [str(item_num), *stripped_tail]
             sanitized_current = core.sanitize_unattributed_body(
                 current_body,
                 eff_slug,
@@ -728,29 +804,8 @@ def prepare_gh_invocation(
             if group == "pr" and verb in {"comment", "review"} and pr_num is None:
                 if selector and "://" not in selector:
                     eff_head = selector.split(":", 1)[-1].strip() or eff_head
-                elif not selector and not eff_head and eff_cwd.is_dir():
-                    try:
-                        sym = subprocess.run(
-                            [
-                                "git",
-                                "-C",
-                                str(eff_cwd),
-                                "symbolic-ref",
-                                "--quiet",
-                                "--short",
-                                "HEAD",
-                            ],
-                            capture_output=True,
-                            text=True,
-                            encoding="utf-8",
-                            check=False,
-                            timeout=3.0,
-                            **no_window_kwargs(),
-                        )
-                        if sym.returncode == 0 and sym.stdout.strip():
-                            eff_head = sym.stdout.strip()
-                    except (OSError, subprocess.SubprocessError):
-                        pass
+                elif not selector and not eff_head:
+                    eff_head = _git_current_branch(eff_cwd)
                 _, _, _, _, local_pr = core.resolve_source_and_agent_records(
                     eff_slug,
                     head_branch=eff_head,
@@ -761,22 +816,65 @@ def prepare_gh_invocation(
                     local_pr is not None
                     and isinstance(local_pr.number, int)
                     and local_pr.number > 0
+                    and (local_pr.state or "").strip().casefold() == "open"
                 ):
                     pr_num = local_pr.number
                 else:
                     repo_spec = f"{eff_host}/{eff_slug}" if eff_host else eff_slug
-                    view_cmd = [gh_executable, "pr", "view"]
-                    if selector:
-                        view_cmd.append(selector)
-                    view_cmd.extend(["--repo", repo_spec, "--json", "number"])
-                    try:
-                        v_proc = _run_bounded_gh_read(view_cmd, env=env, runner=run_fn)
-                        if v_proc.returncode == 0:
-                            v_obj = json.loads(v_proc.stdout or "")
-                            if isinstance(v_obj, dict) and isinstance(v_obj.get("number"), int):
-                                pr_num = int(v_obj["number"])
-                    except (ValueError, OSError, subprocess.SubprocessError):
-                        pass
+                    view_sel = selector or eff_head
+                    if view_sel:
+                        view_cmd = [
+                            gh_executable,
+                            "pr",
+                            "view",
+                            view_sel,
+                            "--repo",
+                            repo_spec,
+                            "--json",
+                            "number",
+                        ]
+                        try:
+                            v_proc = _run_bounded_gh_read(
+                                view_cmd, env=env, runner=run_fn, cwd=eff_cwd
+                            )
+                            if v_proc.returncode == 0:
+                                v_obj = json.loads(v_proc.stdout or "")
+                                if isinstance(v_obj, dict) and isinstance(
+                                    v_obj.get("number"), int
+                                ):
+                                    pr_num = int(v_obj["number"])
+                        except (ValueError, OSError, subprocess.SubprocessError):
+                            pass
+                    if pr_num is None and not selector:
+                        fb_env = {
+                            **env,
+                            **({"GH_HOST": eff_dest_host} if eff_dest_host else {}),
+                        }
+                        try:
+                            v_proc = _run_bounded_gh_read(
+                                [gh_executable, "pr", "view", "--json", "number,url"],
+                                env=fb_env,
+                                runner=run_fn,
+                                cwd=eff_cwd,
+                            )
+                            if v_proc.returncode == 0:
+                                v_obj = json.loads(v_proc.stdout or "")
+                                if isinstance(v_obj, dict) and isinstance(
+                                    v_obj.get("number"), int
+                                ):
+                                    _verify_selectorless_pr_repo(
+                                        v_obj, eff_slug, eff_dest_host
+                                    )
+                                    pr_num = int(v_obj["number"])
+                        except (ValueError, OSError, subprocess.SubprocessError):
+                            pass
+                if selector is None and needs_repo_pin:
+                    if pr_num is not None:
+                        stripped_tail = [str(pr_num), *stripped_tail]
+                    else:
+                        pinned_repo_opts = []
+            elif group == "issue" and verb == "comment" and selector is None:
+                pinned_repo_opts = []
             final_body = core.stamp_body(
                 body_text,
                 eff_slug,

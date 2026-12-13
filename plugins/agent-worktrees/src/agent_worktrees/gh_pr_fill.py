@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from agent_procutil import no_window_kwargs
@@ -357,7 +359,57 @@ def _resolve_base_remote(git_dir: Path, target_slug: str, target_host: str) -> s
     return matched[0] if matched else "origin"
 
 
-def compose_pr_fill_body(
+def _resolve_remote_default_branch(
+    gh_executable: str,
+    target_slug: str,
+    target_host: str,
+    *,
+    env: Mapping[str, str] | None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None,
+) -> str | None:
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] = (
+        subprocess.run if runner is None else runner
+    )
+    cmd = [gh_executable, "api"]
+    if target_host:
+        cmd.extend(["--hostname", target_host])
+    cmd.append(f"repos/{target_slug}")
+    run_env = dict(os.environ if env is None else env)
+    kwargs: dict[str, object] = {
+        "env": run_env,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "check": False,
+        "timeout": 10.0,
+        **no_window_kwargs(),
+    }
+    try:
+        proc = run_fn(cmd, **kwargs)
+    except TypeError:
+        proc = run_fn(
+            cmd,
+            env=run_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout or "")
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_default = data.get("default_branch")
+    return raw_default.strip() if isinstance(raw_default, str) and raw_default.strip() else None
+
+
+def resolve_pr_fill_body_and_base(
     fill_mode: str,
     target_slug: str,
     *,
@@ -365,8 +417,11 @@ def compose_pr_fill_body(
     base_branch: str | None,
     head_branch: str | None,
     target_host: str = "",
-) -> str:
-    """Compose the commit-derived description matching ``gh pr create --fill*``."""
+    gh_executable: str = "gh",
+    env: Mapping[str, str] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> tuple[str, str | None]:
+    """Compose ``gh pr create --fill*`` text and return ``(body, resolved_base_branch)``."""
     resolved_cwd = (cwd or Path.cwd()).resolve()
     source_rec, _, _, _, _ = core.resolve_source_and_agent_records(
         target_slug, head_branch=head_branch, target_host=target_host, cwd=resolved_cwd
@@ -389,7 +444,7 @@ def compose_pr_fill_body(
             raise ValueError(
                 "Cannot autofill PR description: explicit --head branch cannot be resolved locally"
             )
-        return ""
+        return "", None
 
     clean_head = head_branch.split(":", 1)[-1].strip() if head_branch else ""
     head_cands = [clean_head, f"origin/{clean_head}"] if clean_head else ["HEAD"]
@@ -406,18 +461,26 @@ def compose_pr_fill_body(
                 f"Cannot autofill PR description: explicit --head {clean_head!r} "
                 "is unavailable locally"
             )
-        return ""
+        return "", None
 
     base_remote = _resolve_base_remote(git_dir, target_slug, target_host)
     base_ref: str | None = None
+    resolved_base: str | None = None
     if base_branch:
-        for cand in (f"{base_remote}/{base_branch}", base_branch):
+        clean_base = base_branch.strip()
+        for cand in (f"{base_remote}/{clean_base}", clean_base):
             if (
                 _git_stdout(git_dir, "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}")
                 is not None
             ):
                 base_ref = cand
+                resolved_base = clean_base
                 break
+        if base_ref is None:
+            raise ValueError(
+                f"Cannot autofill PR description: explicit --base {clean_base!r} "
+                "is unavailable locally"
+            )
     else:
         eff_branch = (
             clean_head
@@ -435,32 +498,47 @@ def compose_pr_fill_body(
                     )
                     if mb_sha is not None and mb_sha.strip() != head_sha:
                         base_ref = mb_cand
+                        resolved_base = gh_mb
                         break
-        remote_cands: list[str] = []
         if base_ref is None:
             sym = _git_stdout(
                 git_dir, "symbolic-ref", "--quiet", f"refs/remotes/{base_remote}/HEAD"
             )
-            if sym and sym.strip().startswith("refs/remotes/"):
-                remote_cands.append(sym.strip().removeprefix("refs/remotes/"))
-            remote_cands.extend(
-                (f"{base_remote}/main", f"{base_remote}/master", f"{base_remote}/dev")
+            prefix = f"refs/remotes/{base_remote}/"
+            if sym and sym.strip().startswith(prefix):
+                sym_branch = sym.strip().removeprefix(prefix)
+                for cand in (f"{base_remote}/{sym_branch}", sym_branch):
+                    if (
+                        _git_stdout(
+                            git_dir, "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}"
+                        )
+                        is not None
+                    ):
+                        base_ref = cand
+                        resolved_base = sym_branch
+                        break
+        if base_ref is None:
+            api_default = _resolve_remote_default_branch(
+                gh_executable, target_slug, target_host, env=env, runner=runner
             )
-            for cand in remote_cands:
+            if not api_default:
+                raise ValueError(
+                    "Cannot determine repository default branch for PR autofill; "
+                    "set remote HEAD or pass --base explicitly"
+                )
+            for cand in (f"{base_remote}/{api_default}", api_default):
                 if (
                     _git_stdout(git_dir, "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}")
                     is not None
                 ):
                     base_ref = cand
+                    resolved_base = api_default
                     break
-        if base_ref is None:
-            for cand in ("main", "master", "dev"):
-                sha = _git_stdout(
-                    git_dir, "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}"
+            if base_ref is None:
+                raise ValueError(
+                    f"Cannot autofill PR description: repository default branch {api_default!r} "
+                    "is unavailable locally"
                 )
-                if sha is not None and sha.strip() != head_sha:
-                    base_ref = cand
-                    break
 
     raw_log = (
         _git_stdout(
@@ -477,7 +555,7 @@ def compose_pr_fill_body(
         if subj.strip() or cbody.strip():
             commits.append((subj.strip(), cbody.strip()))
     if not commits:
-        return ""
+        return "", resolved_base
 
     def _indent(text: str) -> str:
         return "\n".join(f"  {ln}" if ln.strip() else "" for ln in text.splitlines())
@@ -485,15 +563,44 @@ def compose_pr_fill_body(
     if len(commits) == 1:
         subj, cbody = commits[0]
         if fill_mode == "fill-verbose":
-            return f"- {subj}\n\n{_indent(cbody)}" if cbody else f"- {subj}"
-        return cbody
+            body = f"- {subj}\n\n{_indent(cbody)}" if cbody else f"- {subj}"
+            return body, resolved_base
+        return cbody, resolved_base
     if fill_mode == "fill-first":
-        return commits[0][1]
+        return commits[0][1], resolved_base
     if fill_mode == "fill":
-        return "\n".join(f"- {subj}" for subj, _ in commits)
-    return "\n\n".join(
+        return "\n".join(f"- {subj}" for subj, _ in commits), resolved_base
+    body = "\n\n".join(
         f"- {subj}\n\n{_indent(cbody)}" if cbody else f"- {subj}" for subj, cbody in commits
     )
+    return body, resolved_base
+
+
+def compose_pr_fill_body(
+    fill_mode: str,
+    target_slug: str,
+    *,
+    cwd: Path | None,
+    base_branch: str | None,
+    head_branch: str | None,
+    target_host: str = "",
+    gh_executable: str = "gh",
+    env: Mapping[str, str] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> str:
+    """Compose the commit-derived description matching ``gh pr create --fill*``."""
+    body, _ = resolve_pr_fill_body_and_base(
+        fill_mode,
+        target_slug,
+        cwd=cwd,
+        base_branch=base_branch,
+        head_branch=head_branch,
+        target_host=target_host,
+        gh_executable=gh_executable,
+        env=env,
+        runner=runner,
+    )
+    return body
 
 
 def adjust_fill_flags(
