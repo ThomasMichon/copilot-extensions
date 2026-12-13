@@ -18,7 +18,7 @@ import asyncio
 import dataclasses
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -36,7 +36,7 @@ from agent_bridge.core_v2.facade import CoreV2SessionFacade
 from agent_bridge.db import Database
 from agent_bridge.models import ServiceConfig
 from agent_bridge.routes.acp_ws import _daemon_stopping
-from agent_bridge.session_host.host_index import HostRecord
+from agent_bridge.session_host.host_index import HostIndex, HostRecord
 from agent_bridge.session_host.host_record import is_unreapable
 from agent_bridge.session_host_launch_fence import LaunchFencePendingError
 from agent_bridge.session_manager import Session, SessionBusyError, SessionManager
@@ -1051,11 +1051,12 @@ async def test_reaping_stops_recheck_background_work_under_the_lifecycle_lock(
 
 
 @pytest.mark.asyncio
-async def test_unflushable_unreapable_mark_never_commits_a_dormant_stop(
+async def test_unflushable_mark_keeps_the_client_and_the_host(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The mark commits with STOPPED in one index write: when it cannot be
-    # flushed the stop raises, and the session never reads as dormant STOPPED.
+    # Work appears while the reaping stop settles, and its launch cannot be marked:
+    # the stop raises before the client (which identifies the work) is detached or
+    # dropped, withdraws its own stop intent, and no later sweep or restart reaps it.
     mgr = _mgr(tmp_path)
     s, client, reap = _busy_ready_session(mgr, monkeypatch)
 
@@ -1063,18 +1064,138 @@ async def test_unflushable_unreapable_mark_never_commits_a_dormant_stop(
         _start_background_task(client)
 
     monkeypatch.setattr(mgr, "_settle_stopped_turn", settle)
-    index = mgr._host_index
-    assert index is not None
-    monkeypatch.setattr(index, "_commit", Mock(side_effect=OSError("disk full")))
+    index, restore_storage = _break_index_storage(mgr, monkeypatch)
 
     with pytest.raises(LaunchFencePendingError):
         await mgr.stop_session("s1", reap_host=True)
 
     reap.assert_not_awaited()
-    assert s.status != SessionStatus.STOPPED
-    row = mgr.db.get_session("s1")
-    assert row is not None and row["status"] != SessionStatus.STOPPED.value
-    assert not is_unreapable(index.get("s1"))
+    client.session_host_client.detach.assert_not_awaited()
+    assert s.client is client and s.status == SessionStatus.IDLE
+    _assert_recovery_kept(mgr, s)
+
+    restore_storage()
+    monkeypatch.setattr(mgr, "_rec_host_alive", lambda _rec: True)
+    s.updated_at = time.time() - 120  # past the TTL
+    assert await mgr.sweep_idle_sessions() == 0
+    with pytest.raises(SessionBusyError):
+        await mgr.stop_session("s1", reap_host=True)
+    assert s.client is client and index.get("s1") is not None
+    reap.assert_not_awaited()
+    await _assert_successor_keeps_recoverable_host(mgr, tmp_path, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_unflushable_mark_for_work_found_while_cancelling_keeps_the_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Work that appears while the local turn task is cancelled is also marked before
+    # any DETACH: unmarkable, the stop raises with the client and Host untouched.
+    mgr = _mgr(tmp_path)
+    s, client, reap = _busy_ready_session(mgr, monkeypatch)
+    monkeypatch.setattr(mgr, "_settle_stopped_turn", AsyncMock())
+
+    async def turn() -> None:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            _start_background_task(client)
+            raise
+
+    s._prompt_task = asyncio.create_task(turn())
+    await asyncio.sleep(0)  # the turn is running
+    _break_index_storage(mgr, monkeypatch)
+
+    with pytest.raises(LaunchFencePendingError):
+        await mgr.stop_session("s1", reap_host=True)
+
+    reap.assert_not_awaited()
+    client.session_host_client.detach.assert_not_awaited()
+    assert s.client is client and s.has_active_background_tasks
+    _assert_recovery_kept(mgr, s)
+
+
+@pytest.mark.asyncio
+async def test_unflushable_mark_keeps_an_unsettled_adopted_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A plain stop of an adopted turn that never confirmed it settled must mark its
+    # launch first; unflushable, the stop raises with the adopted client still kept.
+    mgr = _mgr(tmp_path)
+    s, client, _reap = _busy_ready_session(mgr, monkeypatch)
+    client.adopted_hosted_turn = True
+    client.session_host_client = None  # the Host cannot confirm the turn settled
+    index, restore_storage = _break_index_storage(mgr, monkeypatch)
+
+    with pytest.raises(LaunchFencePendingError):
+        await mgr.stop_session("s1", reap_host=False)
+
+    assert s.client is client and client.adopted_hosted_turn is True
+    assert s.status == SessionStatus.IDLE
+    _assert_recovery_kept(mgr, s)
+
+    restore_storage()
+    monkeypatch.setattr(mgr, "_rec_host_alive", lambda _rec: True)
+    s.updated_at = time.time() - 120  # past the TTL
+    assert await mgr.sweep_idle_sessions() == 0
+    await _assert_successor_keeps_recoverable_host(mgr, tmp_path, monkeypatch)
+
+    await mgr.stop_session("s1", reap_host=False)  # the retry marks the launch
+    assert s.client is None and s.status == SessionStatus.STOPPED
+    assert is_unreapable(index.get("s1"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("marked", "reaped"), [(True, 0), (False, 1)])
+async def test_idle_reaper_skips_a_marked_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marked: bool, reaped: int,
+) -> None:
+    # Even with no client left (a stop that marked the launch then failed to commit),
+    # the idle reaper of a session with turns never frees a marked launch.
+    mgr = _mgr(tmp_path)
+    _session(mgr, turns=1)
+    _host(mgr, extra={"unreapable": True} if marked else None)
+    stop = AsyncMock()
+    monkeypatch.setattr(mgr, "stop_session", stop)
+
+    assert await mgr.sweep_idle_sessions() == reaped
+    assert stop.await_count == reaped
+
+
+def _break_index_storage(
+    mgr: SessionManager, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[HostIndex, Callable[[], None]]:
+    """Make every Host index write fail as if its storage were unavailable."""
+    index = mgr._host_index
+    assert index is not None
+    commit = index._commit
+    monkeypatch.setattr(index, "_commit", Mock(side_effect=OSError("disk full")))
+
+    def restore() -> None:
+        monkeypatch.setattr(index, "_commit", commit)
+
+    return index, restore
+
+
+async def _assert_successor_keeps_recoverable_host(
+    mgr: SessionManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a restart the session is recoverable, not dormant, and its Host is kept."""
+    successor = SessionManager(
+        mgr.db, session_host_state_dir=str(tmp_path / "hosts"), idle_reap_ttl_seconds=60,
+    )
+    index = successor._host_index
+    assert index is not None and index.get("s1") is not None
+    s = successor.get_session("s1")
+    assert s is not None and s.background_recovery_enabled is True
+    s.updated_at = time.time() - 120  # past the TTL
+    monkeypatch.setattr(successor, "_rec_host_alive", lambda _rec: True)
+    reap = Mock()
+    monkeypatch.setattr(successor, "_reap_host_record", reap)
+
+    assert await successor.sweep_idle_sessions() == 0
+    reap.assert_not_called()
+    assert index.get("s1") is not None
 
 
 @pytest.mark.asyncio

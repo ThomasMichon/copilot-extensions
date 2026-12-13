@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import time
 from typing import TYPE_CHECKING, Any, cast
 
@@ -29,6 +30,24 @@ def session_host_reaping_tripped() -> bool:
 
 class _SessionMonitoringMixin:
     """Session monitoring, heartbeat, and reap sweeps."""
+
+    async def _persist_unreapable(self, session_id: str, rec: Any) -> Any:
+        """Mark ``rec``'s launch unreapable on the Host index; the marked record.
+
+        Raises (:class:`LaunchFencePendingError`) when the mark cannot be committed,
+        so a caller keeps the client that identifies the launch's surviving work.
+        """
+        self = cast("SessionManager", self)
+        if rec is None or is_unreapable(rec):
+            return rec
+        marked = dataclasses.replace(rec, extra={**rec.extra, "unreapable": True})
+        await self._fence_launch_off_loop(session_id, rec, replacement=marked)
+        return marked
+
+    def _host_marked_unreapable(self, session_id: str) -> bool:
+        """Whether the session's indexed launch is marked never to be reaped."""
+        self = cast("SessionManager", self)
+        return self._host_index is not None and is_unreapable(self._host_index.get(session_id))
 
     async def recover_disconnected_hosts(self) -> int:
         """In-session liveness-driven reattach for host-backed sessions (P1).
@@ -486,7 +505,7 @@ class _SessionMonitoringMixin:
             idle_for = now - s.updated_at
             if idle_for < ttl:
                 continue
-            if not self._host_reapable(s):
+            if not self._host_reapable(s) or self._host_marked_unreapable(sid):
                 continue
             if s.turn_count <= 0:
                 # Nothing a fresh child could load_session: stopping would leave an
@@ -519,6 +538,7 @@ class _SessionMonitoringMixin:
                         self._sessions.get(sid) is not s or s.subscriber_count > 0
                         or s._lifecycle_lock.locked()
                         or now - s.updated_at < ttl or not self._host_reapable(s)
+                        or self._host_marked_unreapable(sid)
                     ):
                         continue
                     await self.stop_session(sid, reap_host=True, _automatic_reap=True)
