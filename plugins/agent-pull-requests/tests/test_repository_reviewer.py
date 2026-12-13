@@ -616,3 +616,27 @@ def test_unproven_or_mismatched_commit_shas_remain_fail_closed(tmp_path: Path) -
                 "author": "author", "reviews": [], "reviews_complete": True,
                 "updated_at": "1970-01-01T00:01:00Z", "commit_shas": bad,
             }, "owner/repo", 7)
+
+
+@pytest.mark.parametrize("submitted_at", [
+    "1970-01-01T00:18:20Z",  # t=1100, submitted after head B was cached at t=1000
+    "1970-01-01T00:01:00Z",  # older reported timestamp arriving on unchanged-head refresh
+])
+def test_unchanged_head_late_draft_review_against_ancestor_stays_unavailable(
+    tmp_path: Path, submitted_at: str,
+) -> None:
+    """An unchanged-head refresh never promotes a newly appearing ancestor review."""
+    selected = setup(tmp_path)
+    observe(selected, reviews=[], commit_shas=[OLD, HEAD])
+    assert request(selected)["next_actions"][0]["action"] == "initial_verdict"
+
+    selected[0][0] = 1100.0
+    observe(
+        selected,
+        reviews=[verdict(state="REQUEST_CHANGES", commit_id=OLD, submitted_at=submitted_at)],
+        commit_shas=[OLD, HEAD],
+    )
+    assert request(selected)["unavailable"] == [{"pr": 7, "reason": "review-order-unavailable"}]
+    assert request(selected, "audit", number=7)["pull"]["perspectives"]["author"]["reason"] == (
+        "review-order-unknown"
+    )

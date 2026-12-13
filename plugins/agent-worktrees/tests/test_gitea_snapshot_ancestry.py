@@ -129,3 +129,137 @@ def test_gitea_snapshot_walks_parent_ancestry_only_for_earlier_commit_reviews(
         "example/repo", 7, api_base="https://forge.example.test", token="synthetic",
     )
     assert snap_fail.commit_shas == () and snap_fail.head_sha == HEAD
+
+
+def test_gitea_snapshot_propagates_observation_credential_error_from_commits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees.providers.observation_credentials import ObservationCredentialError
+
+    pr: dict[str, Any] = {
+        "state": "open",
+        "head": {"sha": HEAD},
+        "base": {"sha": BASE, "ref": "main"},
+    }
+    selected = gitea.GiteaProvider()
+
+    def request(method: str, url: str, token: Any) -> tuple[int, str]:
+        if "/commits" in url:
+            raise ObservationCredentialError("credential exhausted")
+        return 200, json.dumps(pr)
+
+    monkeypatch.setattr(selected, "_curl", request)
+    monkeypatch.setattr(selected, "_combined_status_state", lambda *_a, **_kw: "")
+    monkeypatch.setattr(
+        selected, "_all_review_objs",
+        lambda *_a, **_kw: (Review(1, "REQUEST_CHANGES", "reviewer", "2026-01-01T00:00:00Z", OLD),),
+    )
+    with pytest.raises(ObservationCredentialError, match="credential exhausted"):
+        selected.get_snapshot(
+            "example/repo", 7, api_base="https://forge.example.test", token="synthetic",
+        )
+
+
+@pytest.mark.parametrize(("reviews", "expect_commits_call"), [
+    # Fractional seconds: .500Z on HEAD is newer than 00Z on OLD -> 0 /commits calls.
+    (
+        (
+            Review(1, "REQUEST_CHANGES", "reviewer", "2026-01-01T00:00:00Z", OLD),
+            Review(2, "APPROVED", "reviewer", "2026-01-01T00:00:00.500Z", HEAD),
+        ),
+        False,
+    ),
+    # Reversed fractional seconds: .500Z on OLD is newer than 00Z on HEAD -> 1 /commits call.
+    (
+        (
+            Review(1, "APPROVED", "reviewer", "2026-01-01T00:00:00Z", HEAD),
+            Review(2, "REQUEST_CHANGES", "reviewer", "2026-01-01T00:00:00.500Z", OLD),
+        ),
+        True,
+    ),
+    # Timezone offset: +02:00 (= 00:00:00Z) on OLD is older than 00:00:01Z on HEAD -> 0 calls.
+    (
+        (
+            Review(1, "REQUEST_CHANGES", "reviewer", "2026-01-01T02:00:00+02:00", OLD),
+            Review(2, "APPROVED", "reviewer", "2026-01-01T00:00:01Z", HEAD),
+        ),
+        False,
+    ),
+    # Unqualified timestamp on decisive review -> conservatively fetches /commits.
+    (
+        (
+            Review(1, "REQUEST_CHANGES", "reviewer", "", OLD),
+            Review(2, "APPROVED", "reviewer", "2026-01-01T00:00:01Z", HEAD),
+        ),
+        True,
+    ),
+])
+def test_gitea_snapshot_uses_normalized_review_time_for_fractional_offset_and_unqualified(
+    monkeypatch: pytest.MonkeyPatch, reviews: tuple[Review, ...], expect_commits_call: bool,
+) -> None:
+    pr: dict[str, Any] = {
+        "state": "open",
+        "head": {"sha": HEAD},
+        "base": {"sha": BASE, "ref": "main"},
+    }
+    commits = [
+        {"sha": HEAD, "parents": [{"sha": OLD}]},
+        {"sha": OLD, "parents": []},
+    ]
+    selected = gitea.GiteaProvider()
+    urls: list[str] = []
+
+    def request(method: str, url: str, token: Any) -> tuple[int, str]:
+        urls.append(url)
+        if "/commits" in url:
+            return 200, json.dumps(commits)
+        return 200, json.dumps(pr)
+
+    monkeypatch.setattr(selected, "_curl", request)
+    monkeypatch.setattr(selected, "_combined_status_state", lambda *_a, **_kw: "")
+    monkeypatch.setattr(selected, "_all_review_objs", lambda *_a, **_kw: reviews)
+    snap = selected.get_snapshot(
+        "example/repo", 7, api_base="https://forge.example.test", token="synthetic",
+    )
+    assert any("/commits" in u for u in urls) is expect_commits_call
+    assert snap.commit_shas == ((OLD, HEAD) if expect_commits_call else ())
+
+
+def test_gitea_snapshot_paginates_server_clamped_commit_pages_and_retains_base_parent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mid = "d" * 40
+    pr: dict[str, Any] = {
+        "state": "open",
+        "head": {"sha": HEAD},
+        "base": {"sha": BASE, "ref": "main"},
+    }
+    # Server clamps to 1 commit per page; OLD is already on base (no PR-commit row of its own).
+    pages = {
+        "page=1": [{"sha": HEAD, "parents": [{"sha": mid}]}],
+        "page=2": [{"sha": mid, "parents": [{"sha": OLD}]}],
+        "page=3": [],
+    }
+    selected = gitea.GiteaProvider()
+    commit_urls: list[str] = []
+
+    def request(method: str, url: str, token: Any) -> tuple[int, str]:
+        if "/commits" in url:
+            commit_urls.append(url)
+            for key, payload in pages.items():
+                if key in url:
+                    return 200, json.dumps(payload)
+            return 200, "[]"
+        return 200, json.dumps(pr)
+
+    monkeypatch.setattr(selected, "_curl", request)
+    monkeypatch.setattr(selected, "_combined_status_state", lambda *_a, **_kw: "")
+    monkeypatch.setattr(
+        selected, "_all_review_objs",
+        lambda *_a, **_kw: (Review(1, "REQUEST_CHANGES", "reviewer", "2026-01-01T00:00:00Z", OLD),),
+    )
+    snap = selected.get_snapshot(
+        "example/repo", 7, api_base="https://forge.example.test", token="synthetic",
+    )
+    assert snap.commit_shas == (OLD, mid, HEAD)
+    assert len(commit_urls) == 2 and "page=1" in commit_urls[0] and "page=2" in commit_urls[1]

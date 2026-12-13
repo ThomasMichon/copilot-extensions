@@ -158,6 +158,7 @@ def advance(
     candidate_changed = previous is None or any(
         previous[name] != facts[name] for name in ("head_sha", "base_sha")
     )
+    is_transition = activity is None or candidate_changed
     observed_reviews = set(activity["observed_reviews"]) if activity is not None else set()
     if activity is None or candidate_changed:
         if event_id is None:
@@ -171,10 +172,13 @@ def advance(
         qualified = [(row, evidence) for row in facts["reviews"]
                      if (evidence := review_evidence(row, observed_at)) is not None]
         observed_reviews = {evidence.signature for _row, evidence in qualified}
+        candidate_since = activity["candidate"]["since"]
         proven_earlier = {
             evidence.signature
             for row, evidence in qualified
-            if commit_shas is not None
+            if is_transition
+            and commit_shas is not None
+            and evidence.submitted_at <= candidate_since
             and commit_precedes_head(facts["head_sha"], commit_shas, row["commit_id"])
         }
         activity["observed_reviews"] = sorted(observed_reviews)
