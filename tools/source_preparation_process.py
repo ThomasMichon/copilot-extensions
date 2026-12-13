@@ -6,7 +6,6 @@ import io
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
 from types import ModuleType
 from typing import Any, BinaryIO, Iterator
@@ -98,45 +97,32 @@ def run(
     if remaining <= 0:
         raise subprocess.TimeoutExpired(argv, 0)
     out_fd: int | None = None
-    if stdout is not None and not isinstance(input, bytes):
+    if stdout is not None:
         try:
             stdout.flush()
-            out_fd = stdout.fileno()
+            candidate_fd = stdout.fileno()
+            if type(candidate_fd) is int and candidate_fd > 2:
+                out_fd = candidate_fd
         except (AttributeError, OSError, io.UnsupportedOperation):
             out_fd = None
-    if stdout is not None and out_fd is not None:
-        # Stream child stdout directly to the caller's open file descriptor via
-        # run_owned(output_fds=...) so large archives (e.g. git archive) never
-        # buffer hundreds of megabytes as base64+JSON in RAM.
-        with tempfile.TemporaryFile() as stderr_file:
-            result: subprocess.CompletedProcess[Any] = owner.run_owned(
-                list(argv), cwd=cwd, env=env, timeout=remaining,
-                input_text=input if isinstance(input, str) else None,
-                capture=False,
-                output_fds={"stdout": out_fd, "stderr": stderr_file.fileno()},
-                budget=budgets.OwnedExecutionBudget(end, min(5, remaining / 5)),
-            )
-            stderr_file.seek(0)
-            raw_stderr = stderr_file.read(16 << 20)
+    result: subprocess.CompletedProcess[Any] = owner.run_caller_owned(
+        list(argv), cwd=cwd, env=env, timeout=remaining, binary=True,
+        input_bytes=input.encode(encoding) if isinstance(input, str) else input,
+        max_stdout_bytes=1 if out_fd is not None else (1 << 30),
+        max_stderr_bytes=16 << 20,
+        budget=budgets.OwnedExecutionBudget(end, min(5, remaining / 5)),
+        stdout_fd=out_fd,
+    )
+    if stdout is not None and out_fd is None:
+        view = memoryview(result.stdout)
+        for offset in range(0, len(view), 1 << 20):
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(argv, remaining)
+            stdout.write(view[offset:offset + (1 << 20)])
         result.stdout = None
-        result.stderr = raw_stderr.decode(encoding, errors) if text else raw_stderr
-    else:
-        result = owner.run_caller_owned(
-            list(argv), cwd=cwd, env=env, timeout=remaining, binary=True,
-            input_bytes=input.encode(encoding) if isinstance(input, str) else input,
-            max_stdout_bytes=1 << 30, max_stderr_bytes=16 << 20,
-            budget=budgets.OwnedExecutionBudget(end, min(5, remaining / 5)),
-        )
-        if stdout is not None:
-            view = memoryview(result.stdout)
-            for offset in range(0, len(view), 1 << 20):
-                if time.monotonic() >= deadline:
-                    raise subprocess.TimeoutExpired(argv, remaining)
-                stdout.write(view[offset:offset + (1 << 20)])
-            result.stdout = None
-        if text:
-            result.stdout = result.stdout.decode(encoding, errors) if result.stdout is not None else None
-            result.stderr = result.stderr.decode(encoding, errors) if result.stderr is not None else None
+    if text:
+        result.stdout = result.stdout.decode(encoding, errors) if result.stdout is not None else None
+        result.stderr = result.stderr.decode(encoding, errors) if result.stderr is not None else None
     if check:
         result.check_returncode()
     if time.monotonic() >= deadline:

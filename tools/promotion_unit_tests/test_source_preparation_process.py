@@ -1,9 +1,9 @@
-"""Tests for streaming stdout file-descriptor execution in source_preparation_process."""
+"""Pure unit tests for file-backed stdout_fd routing in source_preparation_process."""
 from __future__ import annotations
 
 import io
 from pathlib import Path
-import sys
+import subprocess
 import time
 from typing import Any
 
@@ -12,65 +12,58 @@ import pytest
 import source_preparation_process as spp
 
 
-def test_run_streams_stdout_fd_via_run_owned_without_buffering(
+def test_run_routes_file_backed_stdout_via_stdout_fd_to_run_caller_owned(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """File-backed stdout must stream via run_owned(output_fds=...) instead of run_caller_owned."""
+    """File-backed stdout must pass stdout_fd directly to run_caller_owned without buffering."""
     owner = spp.procutil_module("owned_process")
-    called_caller_owned = False
+    seen: list[dict[str, Any]] = []
 
-    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
-        nonlocal called_caller_owned
-        called_caller_owned = True
-        raise AssertionError("file-backed stdout must not buffer through run_caller_owned")
+    def fake_run_caller_owned(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        seen.append({"argv": argv, **kwargs})
+        return subprocess.CompletedProcess(argv, 0, None, b"stream-stderr-ok\n")
 
-    monkeypatch.setattr(owner, "run_caller_owned", forbidden)
+    monkeypatch.setattr(owner, "run_caller_owned", fake_run_caller_owned)
     target = tmp_path / "archive.bin"
-    script = (
-        "import sys; "
-        "sys.stdout.buffer.write(b'\\x00\\x01\\x02\\x03' * (512 * 1024)); "
-        "sys.stderr.write('stream-stderr-ok\\n')"
-    )
     with target.open("wb") as output:
+        expected_fd = output.fileno()
         result = spp.run(
-            [sys.executable, "-c", script],
+            ["git", "archive", "--format=tar", "HEAD"],
             deadline=time.monotonic() + 30.0,
             stdout=output,
             text=True,
             errors="replace",
         )
-    assert not called_caller_owned
+    assert len(seen) == 1
+    assert seen[0]["stdout_fd"] == expected_fd
+    assert seen[0]["max_stdout_bytes"] == 1
+    assert seen[0]["max_stderr_bytes"] == 16 << 20
     assert result.returncode == 0
     assert result.stdout is None
     assert result.stderr == "stream-stderr-ok\n"
-    data = target.read_bytes()
-    assert len(data) == 2 * 1024 * 1024
-    assert data == b"\x00\x01\x02\x03" * (512 * 1024)
 
 
-def test_run_streams_stdout_fd_preserves_nonzero_stderr_and_fallback_for_bytesio(
-    tmp_path: Path,
+def test_run_preserves_bytesio_fallback_when_stdout_has_no_fileno(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Non-zero exit preserves stderr in streaming mode; non-fd BytesIO still works via fallback."""
-    target = tmp_path / "failed.bin"
-    with target.open("wb") as output:
-        failed = spp.run(
-            [sys.executable, "-c", "import sys; sys.stderr.write('boom\\n'); sys.exit(3)"],
-            deadline=time.monotonic() + 30.0,
-            stdout=output,
-            text=True,
-            errors="replace",
-        )
-    assert failed.returncode == 3
-    assert failed.stdout is None
-    assert failed.stderr == "boom\n"
+    """Non-fd binary sinks (e.g. BytesIO) keep the buffered fallback with stdout_fd=None."""
+    owner = spp.procutil_module("owned_process")
+    seen: list[dict[str, Any]] = []
 
+    def fake_run_caller_owned(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        seen.append({"argv": argv, **kwargs})
+        return subprocess.CompletedProcess(argv, 0, b"hello-bytesio", b"")
+
+    monkeypatch.setattr(owner, "run_caller_owned", fake_run_caller_owned)
     buf = io.BytesIO()
-    fallback = spp.run(
-        [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'hello-bytesio')"],
+    result = spp.run(
+        ["git", "archive", "--format=tar", "HEAD"],
         deadline=time.monotonic() + 30.0,
         stdout=buf,
     )
-    assert fallback.returncode == 0
-    assert fallback.stdout is None
+    assert len(seen) == 1
+    assert seen[0]["stdout_fd"] is None
+    assert seen[0]["max_stdout_bytes"] == 1 << 30
+    assert result.returncode == 0
+    assert result.stdout is None
     assert buf.getvalue() == b"hello-bytesio"

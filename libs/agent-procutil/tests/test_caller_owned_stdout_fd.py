@@ -1,0 +1,114 @@
+"""Native integration tests for stdout_fd streaming under run_caller_owned."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+import pytest
+
+from agent_procutil.owned_budget import OwnedExecutionBudget
+from agent_procutil.owned_process import OutputLimitExceeded, run_caller_owned
+
+
+def test_run_caller_owned_stdout_fd_streams_binary_with_stdin_and_stderr(
+    tmp_path: Path,
+) -> None:
+    """stdout_fd writes directly to the file descriptor while preserving stdin and stderr."""
+    target = tmp_path / "stream.bin"
+    script = (
+        "import sys; "
+        "prefix = sys.stdin.buffer.read(); "
+        "sys.stdout.buffer.write(prefix + b'\\x01\\x02\\x03\\x04' * (512 * 1024)); "
+        "sys.stderr.buffer.write(b'diag-ok\\n')"
+    )
+    with target.open("wb") as output:
+        result = run_caller_owned(
+            [sys.executable, "-c", script],
+            timeout=30.0,
+            max_stdout_bytes=1,
+            max_stderr_bytes=65536,
+            binary=True,
+            input_bytes=b"HDR:",
+            budget=OwnedExecutionBudget(time.monotonic() + 30.0, 5.0),
+            stdout_fd=output.fileno(),
+        )
+    assert result.returncode == 0
+    assert result.stdout is None
+    assert result.stderr == b"diag-ok\n"
+    data = target.read_bytes()
+    assert data == b"HDR:" + b"\x01\x02\x03\x04" * (512 * 1024)
+
+
+def test_run_caller_owned_stdout_fd_enforces_stderr_output_limit(
+    tmp_path: Path,
+) -> None:
+    """Streaming stdout_fd still raises OutputLimitExceeded when stderr exceeds max_stderr_bytes."""
+    target = tmp_path / "stderr-limit.bin"
+    script = "import sys; sys.stdout.buffer.write(b'ok'); sys.stderr.buffer.write(b'E' * 4096)"
+    with target.open("wb") as output, pytest.raises(OutputLimitExceeded) as exc_info:
+        run_caller_owned(
+            [sys.executable, "-c", script],
+            timeout=30.0,
+            max_stdout_bytes=1,
+            max_stderr_bytes=256,
+            binary=True,
+            budget=OwnedExecutionBudget(time.monotonic() + 30.0, 5.0),
+            stdout_fd=output.fileno(),
+        )
+    assert exc_info.value.stream == "stderr"
+    assert exc_info.value.limit == 256
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX caller-death supervision test")
+def test_run_caller_owned_stdout_fd_retires_descendant_on_caller_death(
+    tmp_path: Path,
+) -> None:
+    """Killing the caller retires the child writing to stdout_fd via POSIX lifetime pipe."""
+    pid_file = tmp_path / "child.pid"
+    out_file = tmp_path / "child.out"
+    src_root = str(Path(__file__).resolve().parents[1] / "src")
+    caller_code = (
+        f"import os, sys, time; sys.path.insert(0, {src_root!r}); "
+        "from agent_procutil.owned_process import run_caller_owned; "
+        f"child_code = \"import os, pathlib, sys, time; "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
+        "sys.stdout.buffer.write(b'alive'); sys.stdout.buffer.flush(); time.sleep(60)\"; "
+        f"f = open({str(out_file)!r}, 'wb'); "
+        "run_caller_owned([sys.executable, '-c', child_code], timeout=60.0, "
+        "max_stdout_bytes=1, max_stderr_bytes=4096, binary=True, stdout_fd=f.fileno())"
+    )
+    caller = subprocess.Popen(
+        [sys.executable, "-c", caller_code],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not pid_file.exists() or not pid_file.read_text().strip():
+            if caller.poll() is not None:
+                err_bytes = caller.stderr.read() if caller.stderr else b""
+                pytest.fail(f"caller exited early: {err_bytes!r}")
+            assert time.monotonic() < deadline, "timed out waiting for child pid"
+            time.sleep(0.05)
+        child_pid = int(pid_file.read_text().strip())
+        sigkill: int = getattr(signal, "SIGKILL")
+        caller.send_signal(sigkill)
+        caller.wait(timeout=5.0)
+        retire_deadline = time.monotonic() + 5.0
+        while time.monotonic() < retire_deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(child_pid, sigkill)
+            pytest.fail(f"child {child_pid} survived caller SIGKILL")
+    finally:
+        if caller.poll() is None:
+            caller.kill()
+            caller.wait(timeout=5.0)
