@@ -487,7 +487,7 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
 
     @source_read
     def get_by_ids(
-        self, chunk_ids: list[str], *, bounded: bool = False,
+        self, chunk_ids: list[str], *, bounded: bool = False, strict: bool = False,
     ) -> dict[str, ChunkRecord]:
         """Hydrate IDs; bounded mode requires a prepared participating source store."""
         if not chunk_ids:
@@ -507,7 +507,7 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
                     .to_list()
                 )
             except Exception:
-                if self._source_domain is not None:
+                if strict or self._source_domain is not None:
                     raise
                 return {}
 
@@ -649,17 +649,21 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
             raw = getattr(index, "index_type", None) or getattr(index, "type", None)
         return str(raw or "").upper()
 
-    def _durable_fts_index_exists(self, table: Any) -> bool:
-        """Best-effort check of LanceDB metadata for an existing content FTS index."""
+    def _durable_fts_index_exists(self, table: Any, *, strict: bool = False) -> bool:
+        """Check LanceDB metadata for an existing content FTS index."""
         try:
             list_indices = table.list_indices
         except AttributeError:
+            if strict:
+                raise
             logger.debug("LanceDB table does not expose list_indices()")
             return False
 
         try:
             indices = list_indices()
         except Exception:
+            if strict:
+                raise
             logger.debug("Failed to check for a durable FTS index", exc_info=True)
             return False
 
@@ -867,6 +871,12 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
     def fts_available(self) -> bool:
         return self._fts_available
 
+    def probe_existing_fts(self) -> bool:
+        """Check legacy durable metadata without creating or rebuilding an index."""
+        if self._table_name not in self._db.list_tables().tables:
+            return False
+        return self._durable_fts_index_exists(self._db.open_table(self._table_name), strict=True)
+
     @source_fts_read
     def fts_search(
         self,
@@ -877,9 +887,10 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
         language: str | None = None,
         file_path_glob: str | None = None,
         repo: str | None = None,
+        strict: bool = False,
     ) -> list[tuple[str, float]]:
         """BM25 full-text search. Returns (chunk_id, bm25_score) pairs."""
-        if not self.fts_available:
+        if not self.fts_available and not (strict and self.probe_existing_fts()):
             return []
 
         sanitized = sanitize_fts_query(query)
@@ -908,6 +919,8 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
 
             results = fts_query.to_list()
         except Exception:
+            if strict:
+                raise
             logger.debug("FTS search failed", exc_info=True)
             return []
 

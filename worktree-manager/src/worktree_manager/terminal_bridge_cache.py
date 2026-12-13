@@ -145,11 +145,14 @@ def open_tab_coordinated(
         if result.get("ok") is True and type(pane_id) is int and tab_title and tab_title != creation_title:
             title_res = terminal_caller({"op": "set_title", "pane_id": pane_id, "title": tab_title})
             if title_res.get("ok") is not True:
+                err = title_res.get("error")
+                if isinstance(err, Mapping) and err.get("code") == "unsupported-op":
+                    return {**result, "title_applied": False, "unsupported_ops": ["set_title"]}
                 return {
                     **result,
                     "ok": False,
                     "title_applied": False,
-                    "error": title_res.get("error") or {
+                    "error": err or {
                         "code": "title-update-failed",
                         "message": f"opened pane {pane_id}, but updating tab title failed",
                     },

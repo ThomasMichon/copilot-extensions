@@ -294,6 +294,7 @@ def collect_reviewer_batch(
     oldest_inventory: int | None = None
     earliest_expiry: int | None = None
     unavailable_count = 0
+    blocking_unavailable = 0
 
     for _ in range(MAX_PAGES):
         req: dict[str, Any] = {
@@ -344,6 +345,11 @@ def collect_reviewer_batch(
         if not isinstance(actions, list) or not isinstance(missing, list):
             raise MasterUnavailableError("invalid_feed_page")
         unavailable_count = len(missing)
+        blocking_unavailable = sum(
+            1
+            for item in missing
+            if not (isinstance(item, dict) and item.get("reason") == "reviewed-base-unknown")
+        )
 
         for action in actions:
             if not isinstance(action, dict):
@@ -374,7 +380,7 @@ def collect_reviewer_batch(
             batch.assert_fresh(clock=clock)
             if selected_pr is not None and not tasks:
                 raise MasterUnavailableError("selected_reviewer_action_unavailable")
-            if unavailable_count and not tasks:
+            if blocking_unavailable and not tasks:
                 raise MasterUnavailableError("reviewer_actions_unavailable")
             encoded = json.dumps(tasks, allow_nan=False).encode("utf-8")
             if len(encoded) > MAX_RESPONSE_BYTES:
