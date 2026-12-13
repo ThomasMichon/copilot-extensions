@@ -56,7 +56,8 @@ def update_metadata(config: Config, repo: str, number: int, *, title: str | None
                     body: str | None = None, reviewers: tuple[str, ...] = (),
                     work_items: tuple[str | int, ...] = (),
                     publication_origin: str | None = None,
-                    publication_labels: tuple[str, ...] = ()) -> dict[str, Any]:
+                    publication_labels: tuple[str, ...] = (),
+                    attribution: bool | None = None) -> dict[str, Any]:
     """Apply explicitly selected origin policy and update an existing PR.
 
     ``publication_origin`` is the same origin ID accepted by the existing
@@ -67,6 +68,7 @@ def update_metadata(config: Config, repo: str, number: int, *, title: str | None
     from . import pr_publication_labels as labels
 
     config = labels.activate(config, publication_origin, publication_labels)
+    opted_out = attribution is False
     return update(
         config,
         repo,
@@ -76,7 +78,13 @@ def update_metadata(config: Config, repo: str, number: int, *, title: str | None
         reviewers=reviewers,
         work_items=work_items,
         origin=labels.selected_for_config(config),
-        auto_fallback=(body is not None and auto_attribution.auto_attribution_enabled()),
+        fallback_marker=None if opted_out else "",
+        auto_fallback=(
+            not opted_out
+            and body is not None
+            and auto_attribution.auto_attribution_enabled()
+        ),
+        attribution_override=attribution,
     )
 
 
@@ -90,8 +98,9 @@ def update(
     reviewers: tuple[str, ...] = (),
     work_items: tuple[str | int, ...] = (),
     origin: PublicationOrigin | None = None,
-    fallback_marker: str | None | Callable[[], str | None] = "",
+    fallback_marker: str | Callable[[], str | None] | None = "",
     auto_fallback: bool = False,
+    attribution_override: bool | None = None,
 ) -> dict[str, Any]:
     """Resolve target policy/auth and update metadata without pushing or creating.
 
@@ -139,7 +148,9 @@ def update(
             reviewers=reviewers, work_items=work_items, origin=origin,
             api_base=prcfg.api_base, token=token,
             wip_title_prefixes=prcfg.wip_title_prefixes,
-            fallback_marker=fallback_marker, policy_config=config,
+            fallback_marker=fallback_marker,
+            attribution_override=attribution_override,
+            policy_config=config,
         )
     if prcfg.provider == "github" and operation is None:
         from .providers import github_metadata
@@ -148,7 +159,9 @@ def update(
             provider, repo, number, title=title, description=description,
             reviewers=reviewers, work_items=work_items, origin=origin,
             api_base=prcfg.api_base, token=token,
-            fallback_marker=fallback_marker, policy_config=config,
+            fallback_marker=fallback_marker,
+            attribution_override=attribution_override,
+            policy_config=config,
             run=providers.run_cli,
         )
     if operation is None:

@@ -793,3 +793,139 @@ def test_native_operation_scope_matches_github_provider_authority_not_hosts_yml(
     assert "session=" not in stamped
     assert "codename=" in stamped
 
+
+def test_false_boolean_flags_do_not_bypass_sanitization_and_reused_foreign_opt_out_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`--web=false`/`-w=false` still sanitize; reused foreign `--no-attribution` stays clean."""
+    agent_dir, source_dir = _setup_agent_and_source_worktrees(tmp_path, monkeypatch)
+    raw_leak = (
+        "Comment text\n\n"
+        "<!-- agent-worktrees:source worktree=secret-wt machine=secret-box session=s1 -->"
+    )
+    for flag_seq in (
+        ["--web=false"],
+        ["-w=false"],
+        ["--editor=false"],
+        ["--help=false"],
+        ["-dw=false"],
+        ["-w", "--web=false"],
+    ):
+        prep_args, prep_clean = auto_attribution.prepare_gh_invocation(
+            "gh",
+            "public-org/public-repo",
+            ["pr", "comment", "42", "--body", raw_leak, *flag_seq],
+            env={},
+            cwd=source_dir,
+        )
+        try:
+            assert "--body-file" in prep_args, f"Expected sanitization for {flag_seq}"
+            sanitized_txt = Path(prep_args[prep_args.index("--body-file") + 1]).read_text("utf-8")
+            assert "worktree=" not in sanitized_txt
+            assert "machine=" not in sanitized_txt
+        finally:
+            for p in prep_clean:
+                p.unlink(missing_ok=True)
+
+    # Conversely, `--web=false -w` (effective web=True) still bypasses interactive web open:
+    byp_args, byp_clean = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "public-org/public-repo",
+        ["pr", "comment", "42", "--body", "Plain", "--web=false", "-w"],
+        env={},
+        cwd=source_dir,
+    )
+    assert "--body-file" not in byp_args and byp_clean == []
+
+    # Reused anonymous foreign PR with `create-pr --no-attribution --body ...` updates title/body
+    # WITHOUT adding a source marker!
+    monkeypatch.chdir(agent_dir)
+    foreign_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="agent-repo",
+        repos={
+            "agent-repo": cfg.RepoConfig(
+                anchor=str(tmp_path / "agent-anchor"),
+                worktree_root=str(agent_dir.parent),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="github",
+                    repository="example/agent-repo",
+                ),
+            ),
+            "foreign-repo": cfg.RepoConfig(
+                anchor=str(tmp_path / "foreign-anchor"),
+                worktree_root=str(tmp_path / "foreign-wts"),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="github",
+                    repository="public-org/foreign-repo",
+                    source_attribution="codename",
+                    source_attribution_configured=True,
+                ),
+            ),
+        },
+    )
+    remote_state = {"title": "Initial title", "body": "Anonymous foreign body"}
+
+    def gh_meta_runner(
+        cmd: list[str], *, input_text: str | None = None, **_kw: object
+    ) -> subprocess.CompletedProcess[str]:
+        method = cmd[cmd.index("-X") + 1] if "-X" in cmd else "GET"
+        if method == "GET":
+            payload = {
+                "number": 88,
+                "state": "open",
+                "merged": False,
+                "draft": False,
+                "title": remote_state["title"],
+                "body": remote_state["body"],
+                "base": {"repo": {"full_name": "public-org/foreign-repo"}},
+            }
+            return subprocess.CompletedProcess(
+                cmd, 0, f"HTTP/2.0 200 OK\r\n\r\n{json.dumps(payload)}", ""
+            )
+        assert method == "PATCH" and input_text is not None
+        patch_data = json.loads(input_text)
+        remote_state.update(patch_data)
+        payload = {
+            "number": 88,
+            "state": "open",
+            "merged": False,
+            "draft": False,
+            "title": remote_state["title"],
+            "body": remote_state["body"],
+            "base": {"repo": {"full_name": "public-org/foreign-repo"}},
+        }
+        return subprocess.CompletedProcess(
+            cmd, 0, f"HTTP/2.0 200 OK\r\n\r\n{json.dumps(payload)}", ""
+        )
+
+    from types import SimpleNamespace
+
+    from agent_worktrees import providers as prov_mod
+
+    monkeypatch.setattr(prov_mod, "account_token_for_slug", lambda *_a, **_k: "tok")
+    monkeypatch.setattr(prov_mod, "run_cli", gh_meta_runner)
+
+    reused_res: dict[str, object] = {
+        "reused": True,
+        "number": 88,
+        "repo": "public-org/foreign-repo",
+    }
+    fake_cli_args = SimpleNamespace(dry_run=False, no_open=False, no_attribution=True, json=True)
+    auto_attribution.sync_reused_pr_metadata(
+        foreign_cfg,
+        reused_res,
+        args=fake_cli_args,
+        repo="public-org/foreign-repo",
+        title="Updated title",
+        body="Updated anonymous body",
+    )
+    assert remote_state["title"] == "Updated title"
+    assert remote_state["body"] == "Updated anonymous body"
+    assert "agent-worktrees:source" not in remote_state["body"]
+
+

@@ -124,11 +124,33 @@ def _subcmd_flag_sets(
     return _CLI_VALUED_FLAGS, CLI_SHORT_VALUED
 
 
-def _scan_gh_options(args: Sequence[str]) -> tuple[list[str], bool, set[str]]:
-    """Strip ``--no-attribution`` and collect seen flags strictly in option positions."""
+_BOOL_BYPASS_ALIASES: dict[str, str] = {
+    "-h": "help",
+    "--help": "help",
+    "-w": "web",
+    "--web": "web",
+    "-e": "editor",
+    "--editor": "editor",
+}
+
+
+def _parse_pflag_bool(raw_val: str) -> bool:
+    norm = raw_val.strip().lower()
+    if norm in {"1", "t", "true"}:
+        return True
+    if norm in {"0", "f", "false"}:
+        return False
+    return False
+
+
+def _scan_gh_options(
+    args: Sequence[str],
+) -> tuple[list[str], bool, set[str], dict[str, bool]]:
+    """Strip ``--no-attribution`` and collect seen flags + effective boolean bypass state."""
     cleaned: list[str] = []
     saw_opt_out = False
     seen_opts: set[str] = set()
+    active_bools: dict[str, bool] = {}
     subcmd: str | None = None
     subverb: str | None = None
     active_valued = _TOP_VALUED_FLAGS
@@ -152,12 +174,48 @@ def _scan_gh_options(args: Sequence[str]) -> tuple[list[str], bool, set[str]]:
             else:
                 i += 1
             continue
+        if subcmd is None and tok.startswith("-") and not tok.startswith("--"):
+            if len(tok) > 2 and tok.startswith("-R"):
+                seen_opts.add("-R")
+                cleaned.append(tok)
+                i += 1
+                continue
+            top_short = split_short_cluster(tok, frozenset({"R"}))
+            if top_short is not None and top_short[1] is None:
+                t_bools = top_short[0]
+                eq_part = tok.split("=", 1)[1] if "=" in tok else None
+                for idx_b, ch in enumerate(t_bools):
+                    opt = f"-{ch}"
+                    val = (
+                        _parse_pflag_bool(eq_part)
+                        if (eq_part is not None and idx_b == len(t_bools) - 1)
+                        else True
+                    )
+                    if val:
+                        seen_opts.add(opt)
+                    alias_key = _BOOL_BYPASS_ALIASES.get(opt)
+                    if alias_key is not None:
+                        active_bools[alias_key] = val
+                cleaned.append(tok)
+                i += 1
+                continue
         if subcmd in {"pr", "issue"} and tok.startswith("-") and not tok.startswith("--"):
             short = split_short_cluster(tok, active_short_valued)
             if short is not None:
                 bools, v_short, inline_val = short
-                for ch in bools:
-                    seen_opts.add(f"-{ch}")
+                eq_part = tok.split("=", 1)[1] if (v_short is None and "=" in tok) else None
+                for idx_b, ch in enumerate(bools):
+                    opt = f"-{ch}"
+                    val = (
+                        _parse_pflag_bool(eq_part)
+                        if (eq_part is not None and idx_b == len(bools) - 1)
+                        else True
+                    )
+                    if val:
+                        seen_opts.add(opt)
+                    alias_key = _BOOL_BYPASS_ALIASES.get(opt)
+                    if alias_key is not None:
+                        active_bools[alias_key] = val
                 if v_short is not None:
                     seen_opts.add(f"-{v_short}")
                     cleaned.append(tok)
@@ -167,13 +225,19 @@ def _scan_gh_options(args: Sequence[str]) -> tuple[list[str], bool, set[str]]:
                     else:
                         i += 1
                     continue
-        elif subcmd is None and len(tok) > 2 and tok.startswith("-R"):
-            seen_opts.add("-R")
-            cleaned.append(tok)
-            i += 1
-            continue
+                cleaned.append(tok)
+                i += 1
+                continue
         if tok.startswith("-"):
-            seen_opts.add(tok.split("=", 1)[0])
+            opt_name, has_eq, eq_val = tok.partition("=")
+            alias_key = _BOOL_BYPASS_ALIASES.get(opt_name)
+            if alias_key is not None:
+                val = _parse_pflag_bool(eq_val) if has_eq else True
+                active_bools[alias_key] = val
+                if val:
+                    seen_opts.add(opt_name)
+            else:
+                seen_opts.add(opt_name)
             cleaned.append(tok)
             i += 1
             continue
@@ -188,7 +252,7 @@ def _scan_gh_options(args: Sequence[str]) -> tuple[list[str], bool, set[str]]:
             active_valued, active_short_valued = _subcmd_flag_sets(subcmd, subverb)
         cleaned.append(tok)
         i += 1
-    return cleaned, saw_opt_out, seen_opts
+    return cleaned, saw_opt_out, seen_opts, active_bools
 
 
 def _write_temp_body(content: str, cleanup: list[Path]) -> Path:
@@ -486,12 +550,12 @@ def prepare_gh_invocation(
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> tuple[list[str], list[Path]]:
     """Transparently stamp/restore source+agent-worktree attribution on ``repos gh`` writes."""
-    args, saw_opt_out, seen_opts = _scan_gh_options(gh_args)
+    args, saw_opt_out, seen_opts, active_bools = _scan_gh_options(gh_args)
     if saw_opt_out:
         return args, []
     if not core.auto_attribution_enabled(environ=env):
         return args, []
-    if seen_opts & {"-h", "--help"}:
+    if active_bools.get("help") is True:
         return args, []
 
     global_prefix, sub_args = split_global_gh_prefix(args, _TOP_VALUED_FLAGS)
@@ -524,7 +588,7 @@ def prepare_gh_invocation(
         group, verb = sub_args[0], sub_args[1]
         if group not in {"pr", "issue"} or verb not in {"create", "edit", "comment", "review"}:
             return args, []
-        if seen_opts & {"-w", "--web", "-e", "--editor"}:
+        if active_bools.get("web") is True or active_bools.get("editor") is True:
             return args, []
 
         sub_valued, sub_short = _subcmd_flag_sets(group, verb)

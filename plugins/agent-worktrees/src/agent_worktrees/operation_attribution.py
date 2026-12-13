@@ -175,10 +175,19 @@ def sync_reused_pr_metadata_impl(
     slug = str(repo or result.get("repo") or config.default_repo.pr.repository or "").strip()
     if not slug:
         return
+    attr_override = (
+        False if (args is not None and getattr(args, "no_attribution", False)) else None
+    )
     from . import pr_metadata
 
     try:
-        meta_res = pr_metadata.update_metadata(config, slug, num, title=clean_title, body=body)
+        meta_res = (
+            pr_metadata.update_metadata(
+                config, slug, num, title=clean_title, body=body, attribution=attr_override
+            )
+            if attr_override is not None
+            else pr_metadata.update_metadata(config, slug, num, title=clean_title, body=body)
+        )
     except Exception as exc:
         meta_res = {"ok": False, "error": str(exc) or type(exc).__name__}
     result["metadata_update"] = meta_res
@@ -200,6 +209,7 @@ def prepare_native_metadata_current_and_fallback(
     provider_name: str,
     raw_host: str,
     fallback_marker: str | Callable[[], str | None] | None = "",
+    attribution_override: bool | None = None,
     config: cfg.Config | None = None,
 ) -> tuple[str, str | Callable[[], str | None] | None]:
     """Sanitize ``raw_current`` against destination/PR policy for native metadata updates."""
@@ -219,6 +229,7 @@ def prepare_native_metadata_current_and_fallback(
     has_policy_binding = (
         config is not None
         or fallback_marker != ""
+        or attribution_override is not None
         or matched_pr is not None
         or core._project_for_slug(target_repo_slug, active_cfg, target_host=host) is not None
         or provider_name.strip().casefold() == "github"
@@ -233,6 +244,8 @@ def prepare_native_metadata_current_and_fallback(
         target_host=host,
         config=active_cfg,
     )
+    if attribution_override is False:
+        return sanitized, None
     eff_mode, frozen_explicit = core._resolve_target_policy(
         target_repo_slug,
         active_cfg,

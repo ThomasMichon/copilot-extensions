@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from .attribution_body import marker_snapshot, restore_or_preserve_description
 from .base import ProviderError, reject_copilot_mention
@@ -39,7 +40,8 @@ def update(
     reviewers: tuple[str, ...] = (),
     work_items: tuple[str | int, ...] = (),
     origin: Any = None,
-    fallback_marker: str | None | Callable[[], str | None] = "",
+    fallback_marker: str | Callable[[], str | None] | None = "",
+    attribution_override: bool | None = None,
     policy_config: Any = None,
     run: Callable[..., subprocess.CompletedProcess[str]],
 ) -> dict[str, Any]:
@@ -116,8 +118,8 @@ def update(
             or data.get("merged") is not False
             or type(data.get("draft")) is not bool
             or not isinstance(data.get("title"), str)
-            or data.get("body") is not None
-            and not isinstance(data["body"], str)
+            or (data.get("body") is not None
+            and not isinstance(data["body"], str))
         ):
             raise ProviderError(
                 "GitHub metadata needs authoritative same-target active PR evidence"
@@ -140,6 +142,7 @@ def update(
                 provider_name="github",
                 raw_host=host,
                 fallback_marker=fallback_marker,
+                attribution_override=attribution_override,
                 config=policy_config,
             )
             desired["description"] = restore_or_preserve_description(

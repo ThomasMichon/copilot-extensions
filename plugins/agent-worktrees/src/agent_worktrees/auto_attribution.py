@@ -814,6 +814,7 @@ def prepare_native_metadata_current_and_fallback(
     provider_name: str,
     raw_host: str,
     fallback_marker: str | Callable[[], str | None] | None = "",
+    attribution_override: bool | None = None,
     config: cfg.Config | None = None,
 ) -> tuple[str, str | Callable[[], str | None] | None]:
     """Delegate native metadata sanitization to ``operation_attribution``."""
@@ -825,6 +826,7 @@ def prepare_native_metadata_current_and_fallback(
         provider_name=provider_name,
         raw_host=raw_host,
         fallback_marker=fallback_marker,
+        attribution_override=attribution_override,
         config=config,
     )
 
