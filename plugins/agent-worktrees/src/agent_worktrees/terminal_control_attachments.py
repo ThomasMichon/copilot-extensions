@@ -409,25 +409,26 @@ class TerminalAttachmentStore:
                                 f"attachment_id {rec.attachment_id!r} is already bound to a different tab",
                                 code="invalid-request",
                             )
-                # Supersede any older attachment bound to the exact same terminal pane anchor:
-                # mark titled predecessors non-live pending-cleanup (wrapper_pid=0) until cleared/replaced.
-                if rec.anchor_driver and rec.anchor_incarnation and rec.anchor_pane_id is not None:
-                    for k, v in list(self._memory.items()):
-                        if (
-                            k != rec.attachment_id
-                            and v.anchor_driver == rec.anchor_driver
-                            and v.anchor_incarnation == rec.anchor_incarnation
-                            and v.anchor_pane_id == rec.anchor_pane_id
-                        ):
-                            if v.tab_title:
-                                self._memory[k] = replace(v, wrapper_pid=0)
-                            else:
-                                self._memory.pop(k, None)
-                if rec.attachment_id not in self._memory and len(self._memory) >= _MAX_ATTACHMENTS:
+                # Check capacity BEFORE mutating any existing entries in self._memory.
+                same_pane_keys = [
+                    k for k, v in self._memory.items()
+                    if rec.anchor_driver and rec.anchor_incarnation and rec.anchor_pane_id is not None
+                    and k != rec.attachment_id
+                    and v.anchor_driver == rec.anchor_driver
+                    and v.anchor_incarnation == rec.anchor_incarnation
+                    and v.anchor_pane_id == rec.anchor_pane_id
+                ]
+                removable_untitled = [k for k in same_pane_keys if not self._memory[k].tab_title]
+                if rec.attachment_id not in self._memory and (len(self._memory) - len(removable_untitled)) >= _MAX_ATTACHMENTS:
                     raise TerminalControlError(
                         "terminal attachment store is full; release or reap stale leases first",
                         code="unavailable",
                     )
+                for k in same_pane_keys:
+                    if self._memory[k].tab_title:
+                        self._memory[k] = replace(self._memory[k], wrapper_pid=0)
+                    else:
+                        self._memory.pop(k, None)
                 self._memory[rec.attachment_id] = rec
                 self._revision += 1
             return rec

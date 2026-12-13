@@ -302,9 +302,12 @@ def list_panes_snapshot(
         if rem < 0.05:
             raise TerminalControlError("operation budget exhausted before listing terminal panes", code="timeout")
         list_timeout = rem
+    prior_titled = [a for a in (*live_atts, *pending_atts) if a.tab_title]
     panes, serving_inc = _list_panes_raw(backend, timeout_s=list_timeout)
     if store.revision() != rev_before:
         live_atts, pending_atts = store.list_live(deadline=deadline, delete_dead=False)
+        live_ids = {a.attachment_id for a in live_atts}
+        pending_atts = [*pending_atts, *(a for a in prior_titled if a.attachment_id not in live_ids)]
     return enrich_panes_with_attachments(
         panes,
         live_atts,

@@ -1399,3 +1399,42 @@ def test_preserves_tab_id_on_retry_rejects_full_store_and_out_of_range_pid(
     assert exc_info.value.code == "unavailable"
     live, _ = store.list_live(delete_dead=False)
     assert {a.attachment_id for a in live} == {"att-tab", "att-second"}
+
+    # 4. Capacity rejection on a same-pane replacement must NOT mutate the existing live titled lease.
+    with pytest.raises(terminal_control.TerminalControlError) as same_pane_exc:
+        store.register(terminal_control.TerminalAttachment(
+            attachment_id="att-same-pane-full", origin_env_id="h:lin", worktree_id="tab-wt-4",
+            machine="h", env="lin", tab_title="[h/lin] tab-wt-4", wrapper_pid=9804,
+            anchor_driver="wezterm", anchor_incarnation="inc-1", anchor_pane_id=8, anchor_tab_id=3,
+        ))
+    assert same_pane_exc.value.code == "unavailable"
+    live_after, pending_after = store.list_live(delete_dead=False)
+    assert {a.attachment_id for a in live_after} == {"att-tab", "att-second"}
+    assert pending_after == []
+
+    # 5. Completed release (row fully deleted) during list_panes still suppresses its pre-release tab title.
+    class _CompleteReleaseDuringListBackend(_FakeDriverBackend):
+        def list_panes(self, *, timeout_s: float | None = None) -> list[TerminalPane]:
+            store.release("att-comp")
+            return [
+                TerminalPane(
+                    pane_id=8, tab_id=3, window_id=0, title="pwsh",
+                    tab_title="[h/lin] comp-wt-1", cwd="", is_active=True, workspace="default",
+                    worktree_id="comp-wt-1", machine="h/lin",
+                    worktree_from_tab_title=True, machine_from_tab_title=True,
+                ),
+            ]
+
+    monkeypatch.setattr(terminal_control_attachments, "_MAX_ATTACHMENTS", 10)
+    c_backend = _CompleteReleaseDuringListBackend()
+    c_rt = terminal_control.TerminalControlRuntime(backend=c_backend)
+    c_rt._attachments = store
+    c_rt.activate()
+    assert c_rt.handle({
+        "contract_version": 1, "op": "attach_register", "attachment_id": "att-comp",
+        "worktree_id": "comp-wt-1", "tab_title": "[h/lin] comp-wt-1",
+        "wrapper_pid": 9805, "anchor_driver": "wezterm",
+        "anchor_incarnation": c_backend.incarnation(), "anchor_pane_id": 8, "anchor_tab_id": 3,
+    })["ok"] is True
+    c_focus = c_rt.handle({"contract_version": 1, "op": "focus", "worktree_id": "comp-wt-1"})
+    assert c_focus["ok"] is False and c_focus["error"]["code"] == "not-found"
