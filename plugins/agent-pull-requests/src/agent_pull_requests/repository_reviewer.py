@@ -67,7 +67,8 @@ def _activity(
         return attention.ReviewActivity(reviewer, "initial"), None, None
     matching = [item for item in reviews if item[2]["commit_id"] == facts["head_sha"]]
     if matching:
-        row = max(matching, key=lambda item: item[:2])[2]
+        decisive = [item for item in matching if item[2]["state"] not in ("COMMENT", "COMMENTED")]
+        row = max(decisive or matching, key=lambda item: item[:2])[2]
         if row["state"] in ("REQUEST_CHANGES", "CHANGES_REQUESTED"):
             return attention.ReviewActivity(reviewer, "changes-requested", row["id"]), row, None
         return attention.ReviewActivity(reviewer, "head-reviewed", row["id"]), row, None
