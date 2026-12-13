@@ -1193,14 +1193,19 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
     from agent_bridge.core_v2 import facade_native_compat
     from agent_bridge.session_manager import SessionManager
 
-    pid_births: dict[int, float] = {10101: 1_700_000_100.0, 20202: 1_700_000_200.0, 30303: 1_700_000_300.0}
+    pid_births: dict[int, float] = {
+        10101: 1_700_000_100.0,
+        20202: 1_700_000_200.0,
+        30303: 1_700_000_300.0,
+        40404: 1_700_000_400.0,
+    }
     monkeypatch.setattr(
         facade_native_compat,
         "_local_process_started_at",
         lambda pid: pid_births.get(pid),
     )
 
-    next_pids = iter([10101, 20202, 30303])
+    next_pids = iter([10101, 20202, 30303, 40404])
 
     def make_driver(c: Any) -> _StubDriver:
         c.attachment.hello.child_pid = next(next_pids)
@@ -1214,9 +1219,11 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
     db = Database(tmp_path / "sessions.db")
     legacy = SessionManager(db, defer_rehydrate=True)
     transport = _StubVenueTransport(venue_id="local:live-clean")
-    registry = SessionRegistryStore(tmp_path / "core_v2.db")
+    reg_db = tmp_path / "core_v2.db"
+    ops_db = tmp_path / "ops.db"
+    registry = SessionRegistryStore(reg_db)
     engine = SessionEngine(
-        tmp_path / "ops.db",
+        ops_db,
         reconciler=RegistrationReconciler(attach_fn=_fake_attach),
         driver_factory=make_driver,
     )
@@ -1227,6 +1234,7 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
         transport_factory=lambda _sid, _m: transport,
         enabled=True,
     )
+    facade2: CoreV2SessionFacade | None = None
     try:
         ws = tmp_path / "ws"
         ws.mkdir()
@@ -1236,7 +1244,8 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
         rec = registry.get("v2-stop")
         assert rec is not None and rec.acp_session_id == "acp-v2-stop"
 
-        # Simulate Copilot CLI ACP child (pid=10101) self-registering into live_sessions.
+        # Simulate extension's `Date.now()/1000 - process.uptime()` drifting 0.35s from OS birth
+        # (well outside deregister_live_session's 1us tolerance).
         db.register_live_session(
             "acp-v2-stop",
             machine="test-host",
@@ -1247,7 +1256,7 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
             pid=10101,
             role=None,
             now=time.time(),
-            process_started_at=pid_births[10101],
+            process_started_at=pid_births[10101] + 0.35,
         )
         assert db.get_live_session("acp-v2-stop") is not None
 
@@ -1255,7 +1264,7 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
         await facade.stop_session("v2-stop", reap_host=False)
         assert db.get_live_session("acp-v2-stop") is not None
 
-        # Reaping the Host with a dedup_key deregisters the stopped child's matching row.
+        # Reaping the Host with a dedup_key deregisters the stopped child's matching row despite 0.35s skew.
         await facade.stop_session("v2-stop", reap_host=True, dedup_key="stop-v2-stop-1")
         assert db.get_live_session("acp-v2-stop") is None
 
@@ -1271,7 +1280,7 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
             pid=20202,
             role=None,
             now=time.time(),
-            process_started_at=pid_births[20202],
+            process_started_at=pid_births[20202] + 0.15,
         )
         db.enqueue_live_message(
             "acp-v2-stop",
@@ -1286,9 +1295,11 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
         assert db.get_live_session("acp-v2-stop") is not None
         assert len(db.list_pending_live_messages("acp-v2-stop")) == 1
 
-        # An interactive replacement process (pid=99999) resuming the same acp_session_id
-        # must survive stopping and ending the old Bridge record (pid=20202).
-        db.deregister_live_session("acp-v2-stop", pid=20202, process_started_at=pid_births[20202])
+        # An interactive replacement process (even with a recycled PID 20202 started 60s later)
+        # resuming the same acp_session_id must survive stopping and ending the old Bridge record.
+        db.deregister_live_session(
+            "acp-v2-stop", pid=20202, process_started_at=pid_births[20202] + 0.15
+        )
         db.register_live_session(
             "acp-v2-stop",
             machine="test-host",
@@ -1296,10 +1307,10 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
             worktree_id="wt-stop",
             repo="repo",
             branch="main",
-            pid=99999,
+            pid=20202,
             role=None,
             now=time.time(),
-            process_started_at=1_700_009_999.0,
+            process_started_at=pid_births[20202] + 60.0,
         )
         db.enqueue_live_message(
             "acp-v2-stop",
@@ -1310,7 +1321,7 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
         )
         await facade.end_session("v2-stop")
         surviving = db.get_live_session("acp-v2-stop")
-        assert surviving is not None and surviving["pid"] == 99999
+        assert surviving is not None and surviving["pid"] == 20202
         assert len(db.list_pending_live_messages("acp-v2-stop")) == 1
 
         # end_session_if_idle cleans up when the live row matches the stopped ACP child (pid=30303).
@@ -1327,13 +1338,53 @@ async def test_facade_stop_reap_and_end_deregister_acp_live_session(
             pid=30303,
             role=None,
             now=time.time(),
-            process_started_at=pid_births[30303],
+            process_started_at=pid_births[30303] + 0.2,
         )
         assert db.get_live_session("acp-v2-idle") is not None
         await facade.end_session_if_idle("v2-idle")
         assert db.get_live_session("acp-v2-idle") is None
-    finally:
+
+        # Detach -> daemon restart (empty in-memory cache, STOPPED record skipped at startup) -> end_session
+        # must still recover persisted child identity and deregister the live_sessions row.
+        await facade.start_session(session_id="v2-restart", cwd=str(ws))
+        await facade.submit_prompt("v2-restart", "hi")
+        await facade.wait_turn("v2-restart")
+        db.register_live_session(
+            "acp-v2-restart",
+            machine="test-host",
+            cwd=str(ws),
+            worktree_id="wt-restart",
+            repo="repo",
+            branch="main",
+            pid=40404,
+            role=None,
+            now=time.time(),
+            process_started_at=pid_births[40404] + 0.4,
+        )
+        await facade.stop_session("v2-restart", reap_host=False)
         await facade.shutdown_core_v2()
+
+        registry2 = SessionRegistryStore(reg_db)
+        engine2 = SessionEngine(
+            ops_db,
+            reconciler=RegistrationReconciler(attach_fn=_fake_attach),
+            driver_factory=make_driver,
+        )
+        facade2 = CoreV2SessionFacade(
+            legacy_manager=legacy,
+            engine=engine2,
+            registry=registry2,
+            transport_factory=lambda _sid, _m: transport,
+            enabled=True,
+        )
+        assert db.get_live_session("acp-v2-restart") is not None
+        await facade2.end_session("v2-restart")
+        assert db.get_live_session("acp-v2-restart") is None
+    finally:
+        if facade2 is not None:
+            await facade2.shutdown_core_v2()
+        else:
+            await facade.shutdown_core_v2()
         db.close()
 
 
@@ -1351,10 +1402,14 @@ async def test_session_host_spawn_child_marks_acp_session_env(
         captured_env.update(kwargs["env"])
         return SimpleNamespace(pid=42, stdin=None, stdout=None, stderr=None)
 
+    monkeypatch.setenv("AGENT_BRIDGE_REMOTE_DRIVER_ROOT", "/tmp/interactive-driver")
+    monkeypatch.setenv("COPILOT_DRIVER_HEADED_CLIENT", "1")
     monkeypatch.setattr(launcher, "_require_receiving_policy", lambda *_a, **_kw: None)
     monkeypatch.setattr(launcher, "capture_stderr", lambda proc, _log: proc)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
 
     await launcher._spawn_child(["copilot", "--acp", "--stdio"], str(tmp_path), {})
     assert captured_env.get("AGENT_BRIDGE_ACP_SESSION") == "1"
+    assert "AGENT_BRIDGE_REMOTE_DRIVER_ROOT" not in captured_env
+    assert "COPILOT_DRIVER_HEADED_CLIENT" not in captured_env
 

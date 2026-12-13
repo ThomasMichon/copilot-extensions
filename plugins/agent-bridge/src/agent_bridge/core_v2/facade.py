@@ -866,7 +866,11 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
         return self._finish_reaped_stop(sid, record, snap, child_identity)
 
     def _retire_ended_session(
-        self, sid: str, snap: SessionSnapshot, *, child_identity: tuple[int, float] | None = None
+        self,
+        sid: str,
+        snap: SessionSnapshot,
+        *,
+        child_identity: tuple[int, float, float | None] | None = None,
     ) -> CoreV2SessionView:
         """Remove a confirmed-ended session from active registries and clean up state."""
         from agent_bridge.session_status import SessionStatus
