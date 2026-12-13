@@ -273,7 +273,7 @@ async def _run_bridge_ws(
         with contextlib.suppress(Exception):
             await conn.close()
         with contextlib.suppress(Exception):
-            await agent.cleanup(preserve_hosts=_daemon_stopping(ws.app, mgr))
+            await agent.cleanup(preserve_hosts=lambda: _daemon_stopping(ws.app, mgr))
         if ws.application_state == WebSocketState.CONNECTED:
             with contextlib.suppress(Exception):
                 await ws.close()

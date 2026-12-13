@@ -230,6 +230,9 @@ class BridgeAgent(Agent):
         self._conn: AgentSideConnection | None = None
         self._owned_sessions: set[str] = set()
         self._adopted_sessions: set[str] = set()
+        # Sessions this connection observes, counted as live subscribers so the
+        # idle reaper never frees a session an ACP client is still connected to.
+        self._subscribed_sessions: set[str] = set()
         # Per session, the cancels this connection sent: a prompt whose
         # admission one of them refused reports ``cancelled``.
         self._cancels: dict[str, int] = {}
@@ -449,6 +452,7 @@ class BridgeAgent(Agent):
         await self._sm.end_session(session_id)
         self._owned_sessions.discard(session_id)
         self._adopted_sessions.discard(session_id)
+        self._unsubscribe_session(session_id)
         return CloseSessionResponse()
 
     # -- Unsupported methods -------------------------------------------------
@@ -491,6 +495,23 @@ class BridgeAgent(Agent):
             self._adopted_sessions.add(session_id)
         else:
             self._owned_sessions.add(session_id)
+        self._subscribe_session(session_id)
+
+    def _subscribe_session(self, session_id: str) -> None:
+        """Count this connection once as a live subscriber of ``session_id``."""
+        add = getattr(self._sm, "add_subscriber", None)
+        if session_id not in self._subscribed_sessions and callable(add):
+            add(session_id)
+            self._subscribed_sessions.add(session_id)
+
+    def _unsubscribe_session(self, session_id: str) -> None:
+        """Drop this connection's subscription to ``session_id``, if any."""
+        if session_id not in self._subscribed_sessions:
+            return
+        self._subscribed_sessions.discard(session_id)
+        remove = getattr(self._sm, "remove_subscriber", None)
+        if callable(remove):
+            remove(session_id)
 
     def _session_response(self, session_id: str, *, role: str) -> NewSessionResponse:
         """Build a session/new response with the bridge's owner/guest hint."""
@@ -530,6 +551,7 @@ class BridgeAgent(Agent):
             )
 
         self._owned_sessions.add(session.session_id)
+        self._subscribe_session(session.session_id)
         log.info(
             "Upstream new_session -> bridge session %s (agent=%s)",
             session.session_id, agent_name,
@@ -585,6 +607,7 @@ class BridgeAgent(Agent):
                 allow_recreate=True,
             )
         self._adopted_sessions.add(session_id)
+        self._subscribe_session(session_id)
         log.info(
             "Upstream new_session -> adopted existing bridge session %s",
             session_id,
@@ -676,39 +699,58 @@ class BridgeAgent(Agent):
         Nothing reattaches a disconnected caller's stopped session, so a local
         Host left behind would hold its process tree forever; the session stays
         resumable from its persisted conversation. A remote Host keeps the plain
-        stop, and so does a protected 0-turn session that resumes by reattaching.
+        stop, and so does a protected 0-turn session that resumes by reattaching,
+        and a ``core_v2`` session that is unattached or reattached after a restart
+        (its background sub-agents from before the restart are unknown).
         """
         if getattr(session, "turn_count", 0) <= 0:
             is_protected = getattr(self._sm, "_is_protected_zero_turn", None)
             if callable(is_protected) and is_protected(session) is True:
                 return False
+        raw_sid = getattr(session, "session_id", None)
+        canonical_id = raw_sid if isinstance(raw_sid, str) and raw_sid else session_id
         venue_id = getattr(session, "venue_id", None)
         if isinstance(venue_id, str):
-            return venue_id.startswith("local")
+            if not venue_id.startswith("local"):
+                return False
+            client = getattr(session, "client", None)
+            if client is None or getattr(client, "adopted_hosted_turn", False) is True:
+                return False
+            adopted = getattr(self._sm, "_adopted_hosts", None)
+            if isinstance(adopted, set) and canonical_id in adopted:
+                return False
+            get_actor = getattr(getattr(self._sm, "_engine", None), "get_actor", None)
+            actor = get_actor(canonical_id) if callable(get_actor) else None
+            return actor is not None and getattr(actor, "reattached_host", False) is not True
         host_index = getattr(self._sm, "_host_index", None)
-        rec = host_index.get(session_id) if host_index is not None else None
+        rec = host_index.get(canonical_id) if host_index is not None else None
         return rec is not None and getattr(rec, "boundary", "local") == "local"
 
-    async def cleanup(self, *, preserve_hosts: bool = False) -> None:
+    async def cleanup(self, *, preserve_hosts: bool | Callable[[], bool] = False) -> None:
         """Stop all owned sessions on disconnect, reaping their local Session Hosts.
 
-        A daemon stop or drain (``preserve_hosts`` or a draining manager) instead
-        detaches like the shutdown path: Hosts and turns survive for the
-        successor frontend to reattach.
+        A daemon stop or drain (``preserve_hosts``, re-read before each stop, or
+        a draining manager) instead detaches like the shutdown path: Hosts and
+        turns survive for the successor frontend to reattach.
         A session still hosting active background sub-agents is deliberately
         left running (SessionBusyError): the owning caller disconnecting must
         not kill a PR daemon or another agent session that work is waiting on.
         It stays adopted by the bridge and can be reattached later.
+        Every subscription this connection held is released at the end.
         """
         from .session_manager import SessionBusyError
 
-        preserve = preserve_hosts or bool(getattr(self._sm, "is_draining", False))
-        cancel_turn = bool(getattr(self._sm, "cancel_turns_on_redeploy", False))
-        for sid in list(self._owned_sessions):
-            session = self._sm.get_session(sid)
-            if session and session.status in (
-                SessionStatus.RUNNING, SessionStatus.IDLE, SessionStatus.STARTING,
-            ):
+        try:
+            for sid in list(self._owned_sessions):
+                session = self._sm.get_session(sid)
+                if not session or session.status not in (
+                    SessionStatus.RUNNING, SessionStatus.IDLE, SessionStatus.STARTING,
+                ):
+                    continue
+                preserve = bool(
+                    preserve_hosts() if callable(preserve_hosts) else preserve_hosts
+                ) or bool(getattr(self._sm, "is_draining", False))
+                cancel_turn = bool(getattr(self._sm, "cancel_turns_on_redeploy", False))
                 try:
                     if preserve:
                         await self._sm.stop_session(
@@ -725,7 +767,9 @@ class BridgeAgent(Agent):
                         "Owned session %s has active background tasks -- left "
                         "running on cleanup", sid,
                     )
-                    continue
                 except Exception:
                     log.warning("Failed to stop session %s on cleanup", sid, exc_info=True)
-        self._owned_sessions.clear()
+        finally:
+            self._owned_sessions.clear()
+            for sid in list(self._subscribed_sessions):
+                self._unsubscribe_session(sid)

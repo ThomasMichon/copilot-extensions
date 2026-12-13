@@ -321,7 +321,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 try:
                     await facade.end_session_if_idle(
                         sid,
-                        extra_busy_check=lambda _sid=sid: not _can_reap_v2(_sid, zero_turn=True),
+                        extra_busy_check=lambda: not _can_reap_v2(sid, zero_turn=True),
                     )
                 except (SessionBusyError, ValueError):
                     continue

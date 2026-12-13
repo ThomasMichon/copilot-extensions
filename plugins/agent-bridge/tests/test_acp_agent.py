@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, TypeAlias, cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
@@ -872,28 +873,40 @@ class TestBridgeAgentCleanup:
         stop.assert_awaited_once_with("s1", reap_host=False)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(("venue_id", "reap"), [
-        (None, True), ("local", True), ("ssh:box", False),
+    @pytest.mark.parametrize(("case", "reap"), [
+        ("legacy", True), ("attached", True), ("remote", False), ("unattached", False),
+        ("adopted-turn", False), ("adopted-host", False), ("reattached", False),
     ])
     async def test_cleanup_reap_decision_through_core_v2_facade(
-        self, tmp_path: Path, venue_id: str | None, reap: bool,
+        self, tmp_path: Path, case: str, reap: bool,
     ) -> None:
-        """Legacy sessions reach the Host index through the facade; a v2 view
-        decides by its venue."""
+        """Legacy sessions reach the Host index through the facade; a v2 view frees
+        its Host only when local and attached in this generation (no adopted or
+        reattached Host whose earlier background work is unknown)."""
         mgr = self._host_manager(tmp_path)
+        engine = MagicMock()
+        engine.get_actor.return_value = SimpleNamespace(reattached_host=case == "reattached")
         facade = CoreV2SessionFacade(
-            legacy_manager=mgr, engine=MagicMock(), registry=MagicMock(),
+            legacy_manager=mgr, engine=engine, registry=MagicMock(),
             transport_factory=MagicMock(),
         )
         agent = BridgeAgent(cast(Any, facade), default_agent="test-agent")
-        session: Any = self._owned(mgr, agent, boundary="local" if venue_id is None else None)
-        if venue_id is not None:
+        session: Any = self._owned(mgr, agent, boundary="local" if case == "legacy" else None)
+        if case != "legacy":
+            client = (
+                None if case == "unattached"
+                else SimpleNamespace(adopted_hosted_turn=case == "adopted-turn")
+            )
             session = CoreV2SessionView(
                 session_id="s1", name="test", target=session.target,
-                status=SessionStatus.IDLE, state=SessionState.IDLE, venue_id=venue_id,
+                status=SessionStatus.IDLE, state=SessionState.IDLE,
+                venue_id="ssh:box" if case == "remote" else "local",
                 launch_id=None, acp_session_id=None, cwd="/tmp", last_acked=0,
                 queued_prompts=0, last_error=None, created_at=0.0, updated_at=0.0,
+                client=client,
             )
+        if case == "adopted-host":
+            facade._adopted_hosts.add("s1")
         stop = AsyncMock()
         with (
             patch.object(facade, "get_session", MagicMock(return_value=session)),
