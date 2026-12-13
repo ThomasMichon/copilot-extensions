@@ -183,7 +183,13 @@ def _load_project_cfg(
         try:
             return cfg.load_project_config(project)
         except Exception:
-            pass
+            if (
+                fallback is not None
+                and fallback.repo_name == project
+                and project in fallback.repos
+            ):
+                return fallback
+            return None
     if fallback is not None:
         return fallback
     try:

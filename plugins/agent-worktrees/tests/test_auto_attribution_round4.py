@@ -928,4 +928,44 @@ def test_false_boolean_flags_do_not_bypass_sanitization_and_reused_foreign_opt_o
     assert remote_state["body"] == "Updated anonymous body"
     assert "agent-worktrees:source" not in remote_state["body"]
 
+    # Named source project whose config fails to load must NOT borrow controlling project's
+    # codename opt-in to publish a custom source codename!
+    for y in tmp_path.rglob("bright-sprocket-3c4d.yaml"):
+        rec = tracking.load_record(y)
+        rec.codename = "private-custom-alias"
+        rec.codename_source = "custom"
+        tracking.save_record(rec, y)
+    monkeypatch.setattr(
+        cfg,
+        "load_project_config",
+        lambda name: (_ for _ in ()).throw(RuntimeError(f"broken config for {name}")),
+    )
+    controlling_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="agent-repo",
+        repos={
+            "agent-repo": cfg.RepoConfig(
+                anchor=str(tmp_path / "agent-anchor"),
+                worktree_root=str(agent_dir.parent),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="github",
+                    repository="example/agent-repo",
+                    source_attribution="codename",
+                    source_attribution_configured=True,
+                ),
+            )
+        },
+    )
+    stamped_cross = auto_attribution.stamp_body(
+        "Cross-project note",
+        "public-org/unconfigured-target",
+        cwd=source_dir,
+        config=controlling_cfg,
+    )
+    assert "private-custom-alias" not in stamped_cross
+
+
 
