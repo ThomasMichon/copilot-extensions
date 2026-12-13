@@ -61,7 +61,11 @@ _MUX_NAMES = ("psmux", "tmux")
 # ---------------------------------------------------------------------------
 
 def _process_table_windows() -> dict[int, dict[str, Any]]:
-    """Snapshot every process via CreateToolhelp32Snapshot (pure ctypes)."""
+    """Snapshot every process via single-syscall NtQuerySystemInformation, falling back to Toolhelp32."""
+    nt_table = locks.windows_process_table()
+    if nt_table is not None:
+        return nt_table
+
     import ctypes
     from ctypes import wintypes
 

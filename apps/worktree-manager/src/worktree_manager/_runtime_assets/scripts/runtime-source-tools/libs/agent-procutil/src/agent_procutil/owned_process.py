@@ -606,9 +606,14 @@ def _run_owned(
     errors: str = "strict",
     output_fds: Mapping[str, int] | None = None,
     completion_supervisor: bool = False,
+    stdout_fd: int | None = None,
 ) -> subprocess.CompletedProcess[Any]:
     windows = os.name == "nt"
     codecs.lookup_error(errors)
+    if stdout_fd is not None and (
+        type(stdout_fd) is not int or stdout_fd <= 2 or output_fds is not None
+    ):
+        raise ValueError("stdout_fd requires an open descriptor > 2 and no output_fds")
     streaming = (
         inactivity_timeout is not None or output_fds is not None
         or soft_timeout is not None and not windows
@@ -686,7 +691,7 @@ def _run_owned(
         process, job = spawn(
             argv, require_job=True, allow_breakaway=allow_daemon_breakaway,
             stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE if capture or streaming else subprocess.DEVNULL,
+            stdout=stdout_fd if stdout_fd is not None else (subprocess.PIPE if capture or streaming else subprocess.DEVNULL),
             stderr=subprocess.PIPE if capture or streaming else subprocess.DEVNULL,
             **cast(dict[str, Any], {"text": False, "bufsize": 0} if bounded_windows or streaming or soft_timeout is not None else {
                 "text": True, "encoding": "utf-8", "errors": errors,
@@ -944,6 +949,7 @@ def run_caller_owned(
     binary: bool = False,
     budget: OwnedExecutionBudget | None = None,
     borrow_parent_scope: bool = False,
+    stdout_fd: int | None = None,
 ) -> subprocess.CompletedProcess[Any]:
     """Execute with caller lifetime/stream bounds and an optional execution deadline."""
     from agent_procutil._caller_owned import run
@@ -953,6 +959,7 @@ def run_caller_owned(
         max_stderr_bytes=max_stderr_bytes, input_text=input_text, capture=capture,
         on_settled=on_settled, input_bytes=input_bytes, cwd=cwd, env=env,
         binary=binary, budget=budget, borrow_parent_scope=borrow_parent_scope,
+        stdout_fd=stdout_fd,
     )
 
 
