@@ -364,9 +364,25 @@ def _cache_dir(home_dir: Path) -> Path | None:
     return _safe_subdir(base_parent, "dynamic-guidance-cache")
 
 
-def _cache_key(plugin_name: str, plugin_dir: Path, cwd: str) -> str:
+def _path_first_mode(home_dir: Path) -> tuple[bool, Callable[[str], str]]:
+    pf_path = Path(__file__).resolve().with_name("path_first_guidance.py")
+    if pf_path.is_file():
+        try:
+            ns: dict[str, Any] = {"__file__": str(pf_path)}
+            exec(compile(pf_path.read_text(encoding="utf-8"), str(pf_path), "exec"), ns)
+            enabled_fn = ns.get("path_first_enabled")
+            rewrite_fn = ns.get("rewrite_anti_path_prose")
+            if callable(enabled_fn) and callable(rewrite_fn):
+                return bool(enabled_fn(home=home_dir)), rewrite_fn
+        except Exception:
+            pass
+    return True, lambda text: text
+
+
+def _cache_key(plugin_name: str, plugin_dir: Path, cwd: str, *, path_first: bool = True) -> str:
     parts = [
         str(_CACHE_SCHEMA_VERSION),
+        "pf1" if path_first else "pf0",
         plugin_name,
         _plugin_version(plugin_dir),
         str(plugin_dir.resolve()),
@@ -630,6 +646,7 @@ def materialize_dynamic_session_guidance(
     marketplace = root.name if root.name != "plugins" else _MARKETPLACE_NAME
     states = _activation_states(home_dir, marketplace, cwd=cwd_path)
     cache_root = _cache_dir(home_dir)
+    path_first_active, rewrite_prose = _path_first_mode(home_dir)
     now = time.time()
     bounded_budget = max(1.0, overall_deadline_s)
     mono_deadline = time.monotonic() + bounded_budget
@@ -663,7 +680,12 @@ def materialize_dynamic_session_guidance(
             ttl_s = _effective_ttl(spec)
             force_refresh = _is_force_refresh()
             cache_file = (
-                (cache_root / _cache_key(spec.name, plugin_dir, cwd_str))
+                (
+                    cache_root
+                    / _cache_key(
+                        spec.name, plugin_dir, cwd_str, path_first=path_first_active
+                    )
+                )
                 if (cache_root is not None and ttl_s > 0.0)
                 else None
             )
@@ -724,6 +746,8 @@ def materialize_dynamic_session_guidance(
                         staged_content: str | None = None
                         try:
                             staged_content = fut.result()
+                            if staged_content is not None and path_first_active:
+                                staged_content = rewrite_prose(staged_content)
                         except Exception:
                             staged_content = None
                         with lock_factory():

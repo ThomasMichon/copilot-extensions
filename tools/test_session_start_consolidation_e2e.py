@@ -666,9 +666,20 @@ res = mod.materialize_session_launchers_and_catalogs(
 )
 assert res is not None
 cmd_ids = sorted(c.command_id for c in res.commands)
-written = sorted(res.written_guidance)
+assert res.written_guidance == ()
 index = home / ".copilot" / "session-state" / "e2e-session-01" / "instructions" / "copilot-extensions" / "command-catalog.instructions.md"
 assert index.is_file()
+assert '"invocation": "path-first"' in index.read_text(encoding="utf-8")
+
+os.environ["CE_KILLSWITCH"] = "9c4e7a21-3f8b-4d19-a6e2-5b8d0f1e3c47"
+res_legacy = mod.materialize_session_launchers_and_catalogs(
+    "e2e-session-01",
+    home=home,
+    plugins_root=plugins_root,
+    windows=(os.name == "nt"),
+)
+assert res_legacy is not None
+written = sorted(res_legacy.written_guidance)
 print(json.dumps({"ok": True, "commands": cmd_ids, "written": written, "bin_dir": str(res.bin_dir)}))
 """
         with tempfile.TemporaryDirectory(prefix="ce-p3-e2e-") as raw_tmp:

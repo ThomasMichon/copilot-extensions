@@ -428,12 +428,9 @@ def _command_catalog_context() -> str:
         return ""
     finally:
         sys.dont_write_bytecode = previous_bytecode
-    return (
-        _COMMAND_CATALOG_HEADING + "\n\n"
-        "Invoke the exact `argv` below. Do not search `PATH` or substitute a "
-        "same-named command from another payload.\n\n"
-        "```json\n" + json.dumps(catalog, sort_keys=True) + "\n```"
-    )
+    pf = _load_sibling("path_first_guidance.py")
+    prose = str(pf.worktrees_catalog_prose()) if pf and hasattr(pf, "worktrees_catalog_prose") else "Invoke `agent-worktrees` directly on `PATH`.\n\n"
+    return _COMMAND_CATALOG_HEADING + "\n\n" + prose + "```json\n" + json.dumps(catalog, sort_keys=True) + "\n```"
 
 
 def _guidance_degraded_reason(error: BaseException | None = None) -> str:
@@ -460,6 +457,9 @@ def _guidance_content(enriched: Payload, home: Path, decision_context: str) -> s
             current = block.search(catalog)
             if current is not None:
                 registration = block.sub(lambda _: current.group(0), registration, count=1)
+        pf = _load_sibling("path_first_guidance.py")
+        if pf is not None and hasattr(pf, "normalize_catalog_prose"):
+            registration = str(pf.normalize_catalog_prose(registration, home=home))
         contexts.append(registration)
     else:
         if not isinstance(catalog, str) or not catalog.startswith(_COMMAND_CATALOG_HEADING):

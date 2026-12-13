@@ -158,6 +158,24 @@ def test_reset_yaml_retires_or_masks_fallback_json_without_resurrection(
     assert ks.tripped("hooks.pre_tool", environ=env) is False
 
 
+def test_resident_picker_refuses_agent_session_unless_force_tty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from worktree_manager import resident_picker
+
+    monkeypatch.setenv("CE_KILLSWITCH_TABLE_FILE", str(tmp_path / "ks.json"))
+    monkeypatch.setenv("COPILOT_AGENT_SESSION_ID", "session-resident-wm")
+    monkeypatch.setattr(
+        resident_picker,
+        "consume",
+        lambda args: (args[1], {"version": 1, "project": args[1], "headless": False}),
+    )
+
+    assert resident_picker.main(["--project", "demo"]) == 2
+    assert "Refusing interactive Picker" in capsys.readouterr().err
+
+
+
 def test_stdlib_yaml_preserves_unquoted_booleans_and_env_prefix_hierarchy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -56,8 +56,9 @@ caller exit never kills a newly started daemon.
 Updated services adopt or reconstruct durable state (`start-fresh-then-recover`
 from Git, Copilot session state, and SQLite-WAL stores) and pass readiness checks
 before retiring the predecessor generation—falling back to bounded, identity-scoped
-cold replacement when an exclusive lock prevents warm handoff (`docs/install-contract.md`),
-while never disturbing session hosts or connectivity.
+cold replacement when warm handoff is unavailable, incompatible, unsettled, or
+blocked by an exclusive lock (`docs/install-contract.md`), while never disturbing
+session hosts or connectivity.
 
 ### uv-managed Python
 
