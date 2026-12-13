@@ -742,6 +742,127 @@ def test_selectorless_pr_commands_and_unset_remote_head_default_branch(
         for p in reused_create_clean:
             p.unlink(missing_ok=True)
 
+    # 7. `gh api -F head=@head.txt` / `-F head=@-` resolves the child branch hint for PR
+    #    creation from a controlling worktree (preserving stdin replay for `head=@-`), and
+    #    `-F 'body=From {owner}/{repo}'` expands from `GH_REPO` context rather than endpoint!
+    import io
+
+    monkeypatch.setattr(
+        cfg,
+        "load_project_config",
+        lambda name=None: target_cfg if name == "target-repo" else cfg.load_config(),
+    )
+    control_for_api = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="control-repo",
+        repos={
+            "control-repo": cfg.RepoConfig(
+                anchor=str(tmp_path / "control-anchor"),
+                worktree_root=str(_agent_dir.parent),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="gitea",
+                    repository="internal/control-repo",
+                    source_attribution="codename",
+                    source_attribution_configured=True,
+                ),
+            )
+        },
+    )
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: control_for_api)
+    monkeypatch.setattr(
+        cfg,
+        "load_project_config",
+        lambda name=None: target_cfg if name == "target-repo" else control_for_api,
+    )
+    head_file = tmp_path / "head.txt"
+    head_file.write_text("feat/reused-across-wts\n", encoding="utf-8")
+    fh_args, fh_clean = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        [
+            "api",
+            "repos/example/target-repo/pulls",
+            "-F",
+            f"head=@{head_file}",
+            "-f",
+            "base=dev",
+            "-f",
+            "title=File head PR",
+            "-f",
+            "body=File head body",
+        ],
+        env={},
+        cwd=_agent_dir,
+        runner=_mock_gh_runner,
+    )
+    try:
+        fh_body_arg = next(t for t in fh_args if t.startswith("body=@"))
+        fh_body = Path(fh_body_arg.removeprefix("body=@")).read_text("utf-8")
+        assert "codename=bright-sprocket-3c4d" in fh_body
+        assert "root=steady-relay-1a2b" in fh_body
+    finally:
+        for p in fh_clean:
+            p.unlink(missing_ok=True)
+
+    raw_stdin_bytes = b"feat/reused-across-wts\n"
+    fake_stdin = io.TextIOWrapper(io.BytesIO(raw_stdin_bytes), encoding="utf-8")
+    monkeypatch.setattr("sys.stdin", fake_stdin)
+    stdin_h_args, stdin_h_clean = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        [
+            "api",
+            "repos/example/target-repo/pulls",
+            "-F",
+            "head=@-",
+            "-f",
+            "base=dev",
+            "-f",
+            "title=Stdin head PR",
+        ],
+        env={},
+        cwd=_agent_dir,
+        runner=_mock_gh_runner,
+    )
+    try:
+        head_replay_arg = next(t for t in stdin_h_args if t.startswith("head=@"))
+        assert head_replay_arg != "head=@-"
+        assert Path(head_replay_arg.removeprefix("head=@")).read_bytes() == raw_stdin_bytes
+        sh_body_arg = next(t for t in stdin_h_args if t.startswith("body=@"))
+        sh_body = Path(sh_body_arg.removeprefix("body=@")).read_text("utf-8")
+        assert "codename=bright-sprocket-3c4d" in sh_body
+        assert "root=steady-relay-1a2b" in sh_body
+    finally:
+        for p in stdin_h_clean:
+            p.unlink(missing_ok=True)
+
+    cross_ph_args, cross_ph_clean = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        [
+            "api",
+            "repos/example/target-repo/issues",
+            "-f",
+            "title=Cross-repo placeholder",
+            "-F",
+            "body=From {owner}/{repo}",
+        ],
+        env={"GH_REPO": "control/source"},
+        cwd=_agent_dir,
+        runner=_mock_gh_runner,
+    )
+    try:
+        cph_body_arg = next(t for t in cross_ph_args if t.startswith("body=@"))
+        cph_body = Path(cph_body_arg.removeprefix("body=@")).read_text("utf-8")
+        assert cph_body.startswith("From control/source\n")
+        assert "From example/target-repo" not in cph_body
+    finally:
+        for p in cross_ph_clean:
+            p.unlink(missing_ok=True)
+
     # URL-less Gitea PR #50 (`old-forge`) and #51 (no endpoint) do NOT match `new-app`:
     monkeypatch.setattr(cfg, "load_project_config", lambda _name: new_app_cfg)
     for num_unmatched in (50, 51):

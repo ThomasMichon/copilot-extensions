@@ -189,6 +189,9 @@ def prepare_gh_api_args(
     body_spec: tuple[str, str] | None = None
     body_is_typed_literal = False
     saw_field_review_comments = False
+    head_field_idx: int | None = None
+    head_spec: tuple[str, str] | None = None
+    head_is_typed_literal = False
     head_field_val: str | None = None
 
     valued = {
@@ -267,10 +270,19 @@ def prepare_gh_api_args(
                 field_key == "comments" or field_key.startswith(("comments[", "comments."))
             ):
                 saw_field_review_comments = True
-            elif spec.startswith("head="):
-                raw_h = spec.split("=", 1)[1]
-                if not (tok in {"-F", "--field"} and raw_h.startswith("@")):
-                    head_field_val = raw_h
+            elif sep and field_key == "head":
+                head_field_idx = i
+                head_is_typed_literal = False
+                if tok in {"-F", "--field"} and raw_v.startswith("@"):
+                    head_spec = ("file", raw_v[1:])
+                    head_field_val = None
+                elif tok in {"-F", "--field"} and raw_v == "null":
+                    head_spec = None
+                    head_field_val = None
+                else:
+                    head_spec = ("literal", raw_v)
+                    head_field_val = raw_v
+                    head_is_typed_literal = tok in {"-F", "--field"}
             i += 2
             continue
         if tok in valued and i + 1 < len(gh_args):
@@ -305,14 +317,25 @@ def prepare_gh_api_args(
         or "/:owner/" in f"/{ep_before_q.lstrip('/')}/"
         or "/:repo/" in f"/{ep_before_q.lstrip('/')}/"
     )
-    placeholder_slug = (
+    resolved_ph_slug: str | None = (
         resolve_placeholder_slug(eff_api_host)
         if (needs_ph and resolve_placeholder_slug is not None)
-        else ""
+        else None
     )
+
+    def _get_placeholder_slug() -> str:
+        nonlocal resolved_ph_slug
+        if resolved_ph_slug is None:
+            resolved_ph_slug = (
+                resolve_placeholder_slug(eff_api_host)
+                if resolve_placeholder_slug is not None
+                else ""
+            )
+        return resolved_ph_slug
+
     endpoint = (
         _expand_gh_placeholders(
-            ep_before_q, placeholder_slug, cwd=cwd, expand_colon_segments=True
+            ep_before_q, resolved_ph_slug or "", cwd=cwd, expand_colon_segments=True
         )
         if needs_ph
         else ep_before_q
@@ -456,7 +479,42 @@ def prepare_gh_api_args(
             include_branch_pr=(not is_item_create),
         )
 
+    replayed_head_stdin = False
+    replayed_head_path: Path | None = None
+    if is_pr_create and head_spec is not None:
+        h_mode, h_val = head_spec
+        if h_mode == "file":
+            if h_val == "-":
+                if input_path != "-" and body_spec != ("file", "-"):
+                    raw_h_buf = getattr(sys.stdin, "buffer", None)
+                    h_bytes = (
+                        raw_h_buf.read()
+                        if raw_h_buf is not None
+                        else sys.stdin.read().encode("utf-8")
+                    )
+                    replayed_head_path = write_temp_bytes(h_bytes, cleanup)
+                    replayed_head_stdin = True
+                    head_field_val = h_bytes.decode("utf-8", errors="replace").strip()
+            else:
+                h_path = Path(h_val)
+                if not h_path.is_absolute() and cwd is not None:
+                    cand_h = Path(cwd) / h_path
+                    if cand_h.exists():
+                        h_path = cand_h
+                head_field_val = h_path.read_bytes().decode("utf-8").strip()
+        elif (
+            head_is_typed_literal
+            and head_field_val
+            and _PLACEHOLDER_TOKEN_RE.search(head_field_val) is not None
+        ):
+            head_field_val = _expand_gh_placeholders(
+                head_field_val, _get_placeholder_slug(), cwd=cwd
+            )
+
     updated = list(gh_args)
+    if replayed_head_stdin and head_field_idx is not None and replayed_head_path is not None:
+        updated[head_field_idx] = "-F"
+        updated[head_field_idx + 1] = f"head=@{replayed_head_path}"
     if not was_abs_url and endpoint != ep_before_q:
         updated[endpoint_idx] = f"{endpoint}{q_sep}{ep_query}" if q_sep else endpoint
     if not was_abs_url and not saw_explicit_hostname:
@@ -529,8 +587,10 @@ def prepare_gh_api_args(
 
     if body_field_idx is not None and body_spec is not None:
         body_val = read_body_spec(body_spec)
-        if body_is_typed_literal:
-            body_val = _expand_gh_placeholders(body_val, slug, cwd=cwd)
+        if body_is_typed_literal and _PLACEHOLDER_TOKEN_RE.search(body_val) is not None:
+            body_val = _expand_gh_placeholders(
+                body_val, _get_placeholder_slug(), cwd=cwd
+            )
         new_body = _transform_body(body_val, head_hint=head_field_val)
         temp = write_temp_body(new_body, cleanup)
         updated[body_field_idx] = "-F"
@@ -547,4 +607,4 @@ def prepare_gh_api_args(
                 valued_flags=_API_LONG_VALUED_FLAGS,
                 short_valued=_API_SHORT_VALUED,
             )
-    return raw_gh_args
+    return updated if replayed_head_stdin else raw_gh_args
