@@ -45,7 +45,7 @@ def status_from_master(
     explicit: str | Path | None = None,
     state_root: Path | None = None,
     client: MasterClient | None = None,
-    expected_provider: str | None = "github",
+    expected_provider: str | None = None,
 ) -> dict[str, Any] | None:
     """Return master-backed status if configured and covering repo; raise on master failure."""
     active = client if client is not None else resolve_client(
@@ -78,7 +78,7 @@ def status_from_args(
     if active is None:
         return None
     return status_from_master(
-        args.repo, args.number, client=active, expected_provider="github",
+        args.repo, args.number, client=active, expected_provider=getattr(args, "provider", None),
     )
 
 

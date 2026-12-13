@@ -474,6 +474,74 @@ def receive(request: dict[str, Any], payload: bytes) -> dict[str, Any]:
         return {**record, "ok": True, "reused": False}
 
 
+def _format_source_status_label(request: dict[str, Any]) -> str:
+    """Format a safe single-line tmux status label describing the agent's source/venue."""
+    scope = re.sub(r"[\x00-\x1f\x7f]+", " ", str(request.get("scope_id") or "")).strip()
+    driven = re.sub(r"[\x00-\x1f\x7f]+", " ", str(request.get("driven_by") or "")).strip()
+    label = f"[{scope}]" if scope else "[remote-agent]"
+    if driven:
+        label = f"{label} ({driven})"
+    return label[:96].replace("#", "##")
+
+
+def _apply_source_status_bar(attempt: Path, request: dict[str, Any]) -> None:
+    """Best-effort source-attribution status bar for unmanaged portable remote tmux sessions."""
+    if getattr(os, "name", "") == "nt":
+        return
+    tmux_bin = shutil.which("tmux")
+    if not tmux_bin:
+        return
+    socket = attempt / "tmux.sock"
+    lstat = getattr(socket, "lstat", None)
+    if not callable(lstat):
+        return
+    try:
+        info = lstat()
+        if not stat.S_ISSOCK(info.st_mode):
+            return
+    except OSError:
+        return
+    target = "=wt-bridge-" + request["attempt"]
+    receipt_path = attempt / "receipt.json"
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        native = receipt.get("native") if isinstance(receipt, dict) else None
+        inc = native.get("incarnation") if isinstance(native, dict) else None
+        if isinstance(inc, str) and ":" in inc:
+            session_id = inc.split(":", 1)[0]
+            if re.fullmatch(r"\$[0-9]+", session_id):
+                target = session_id
+    except (OSError, ValueError):
+        pass
+    ctx_label = _format_source_status_label(request)
+    options = (
+        ("status", "on"),
+        ("status-left-length", "100"),
+        ("@aw_ctx", ctx_label),
+        ("status-left", "#{@aw_ctx} "),
+        ("status-right-length", "80"),
+        ("status-right", " %H:%M "),
+    )
+    argv: list[str] = [tmux_bin, "-S", str(socket)]
+    for idx, (key, val) in enumerate(options):
+        if idx > 0:
+            argv.append(";")
+        argv.extend(["set-option", "-t", target, key, val])
+    try:
+        subprocess.run(
+            argv,
+            cwd=request["cwd"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            creationflags=0,  # headless-guard: allow standalone stdlib receiver
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
+
+
 def child(attempt: Path) -> None:
     """Recheck actual policy inside the selected pane before native execution."""
     _directory(attempt)
@@ -511,6 +579,7 @@ def child(attempt: Path) -> None:
         env["AGENT_BRIDGE_CONFIG_DIR"] = str(attempt / "bridge")
     if request.get("driven_by") is not None:
         env["AGENT_BRIDGE_DRIVEN_BY"] = request["driven_by"]
+    _apply_source_status_bar(attempt, request)
     argv = [
         "bash", str(support / "mux" / "pane-wrapper.sh"),
         "--aw-manager-root", str(support / "mux"),
