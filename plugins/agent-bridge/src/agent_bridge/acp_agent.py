@@ -67,6 +67,7 @@ from .events import SseEvent
 from .session_status import SessionStatus
 from .session_manager import Session, SessionManager
 from .session_monitoring import session_host_reaping_tripped
+from .session_host.host_record import is_unreapable
 from .transport import SpawnTarget
 from .privileged_plugins import PrivilegedContext
 
@@ -752,7 +753,9 @@ class BridgeAgent(Agent):
             return actor is not None and getattr(actor, "reattached_host", False) is not True
         host_index = getattr(self._sm, "_host_index", None)
         rec = host_index.get(canonical_id) if host_index is not None else None
-        return rec is not None and getattr(rec, "boundary", "local") == "local"
+        if rec is None or is_unreapable(rec):
+            return False  # no launch, or one that may still run unknown work
+        return getattr(rec, "boundary", "local") == "local"
 
     async def cleanup(self, *, preserve_hosts: bool | Callable[[], bool] = False) -> None:
         """Stop all owned sessions on disconnect, reaping their local Session Hosts.
@@ -769,7 +772,13 @@ class BridgeAgent(Agent):
         from .session_manager import SessionBusyError
 
         try:
-            for sid in list(self._owned_sessions):
+            seen: set[str] = set()
+            for owned_id in list(self._owned_sessions):
+                # A native ACP id may have rotated since: stop by the bridge id.
+                sid = self._subscribed_aliases.get(owned_id, owned_id)
+                if sid in seen:
+                    continue
+                seen.add(sid)
                 session = self._sm.get_session(sid)
                 if not session or session.status not in (
                     SessionStatus.RUNNING, SessionStatus.IDLE, SessionStatus.STARTING,

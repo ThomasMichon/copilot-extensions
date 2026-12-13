@@ -28,7 +28,7 @@ import agent_killswitch as ks
 import pytest
 from fastapi.testclient import TestClient
 
-from agent_bridge import acquisition_launch_owner, owned_workspace
+from agent_bridge import acquisition_launch_owner, interleave_points, owned_workspace
 from agent_bridge.acp_agent import BridgeAgent
 from agent_bridge.app import create_app
 from agent_bridge.core_v2.actor_types import SessionState
@@ -37,6 +37,8 @@ from agent_bridge.db import Database
 from agent_bridge.models import ServiceConfig
 from agent_bridge.routes.acp_ws import _daemon_stopping
 from agent_bridge.session_host.host_index import HostRecord
+from agent_bridge.session_host.host_record import is_unreapable
+from agent_bridge.session_host_launch_fence import LaunchFencePendingError
 from agent_bridge.session_manager import Session, SessionBusyError, SessionManager
 from agent_bridge.session_monitoring import SESSION_HOST_REAPING_KILLSWITCH_GUID
 from agent_bridge.session_resume import _NATIVE_OWNER_CALLER_PREFIX
@@ -564,7 +566,7 @@ async def test_cleanup_decides_v2_reap_by_canonical_id_for_native_load(
     await agent.load_session(cwd="/tmp", session_id="native-v1")
     await agent.cleanup()
 
-    stop_session.assert_awaited_once_with("native-v1", reap_host=reap)
+    stop_session.assert_awaited_once_with("v1", reap_host=reap)
     if reap:
         actor.stop.assert_awaited_once()
     else:
@@ -659,9 +661,10 @@ async def test_subscription_survives_native_id_rotation(
     # rotates that id. Releasing the old id must still drop the subscription, or
     # the session reads as watched forever and is never reclaimed.
     mgr = _mgr(tmp_path)
-    s = _session(mgr)
+    s = _session(mgr, turns=1)
     s.acp_session_id = "native-old"
-    monkeypatch.setattr(mgr, "stop_session", AsyncMock())
+    stop = AsyncMock()
+    monkeypatch.setattr(mgr, "stop_session", stop)
     if role == "guest":
         agent = BridgeAgent(mgr, adopt_session_id="native-old")
         await agent.new_session(cwd="/tmp")
@@ -693,8 +696,13 @@ async def test_subscription_survives_native_id_rotation(
         assert agent._subscribed_sessions == set()
         assert agent._subscribed_aliases == {}
     else:
+        _host(mgr)
         await agent.cleanup()
         assert s.subscriber_count == 0
+        if role == "owner":  # the owned session is stopped by its bridge id
+            stop.assert_awaited_once_with("s1", reap_host=True)
+        else:
+            stop.assert_not_awaited()
 
 
 # -- lifecycle lock handoff --------------------------------------------------
@@ -856,3 +864,236 @@ async def test_v2_facade_forwards_extra_busy_check_to_legacy_end(tmp_path: Path)
 
     await facade.end_session_if_idle("s1", extra_busy_check=lambda: False)
     assert mgr.get_session("s1") is None
+
+
+# -- reattached launches and work found during a reaping stop ----------------
+
+
+@pytest.mark.asyncio
+async def test_reattached_launch_stays_unreapable_after_its_turn_settles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A Host adopted across a restart may still run background sub-agents from
+    # before it, even once its adopted turn settled: disconnect only detaches.
+    mgr = _mgr(tmp_path)
+    s = _session(mgr, turns=1)
+    _host(mgr, extra={"unreapable": True})  # as a successful reattach records it
+    s.client = cast(Any, SimpleNamespace(adopted_hosted_turn=False))  # the turn settled
+    stop = AsyncMock()
+    monkeypatch.setattr(mgr, "stop_session", stop)
+    agent = BridgeAgent(mgr, default_agent="test-agent")
+    agent._owned_sessions.add("s1")
+
+    await agent.cleanup()
+
+    stop.assert_awaited_once_with("s1", reap_host=False)
+
+
+@pytest.mark.asyncio
+async def test_dormant_reaper_keeps_reattached_launch_but_reaps_a_later_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Stopping clears the client (and with it the adopted mark), so the launch
+    # itself carries the protection past the TTL; a new launch does not.
+    mgr = _mgr(tmp_path)
+    _s, reap, _stop = _dormant(mgr, monkeypatch, extra={"unreapable": True})
+    index = mgr._host_index
+    assert index is not None
+
+    assert await mgr.sweep_idle_sessions() == 0
+    reap.assert_not_called()
+    assert index.get("s1") is not None
+
+    index.remove("s1")
+    index.register(HostRecord(session_id="s1", port=2, host_pid=2, child_pid=2))
+    assert await mgr.sweep_idle_sessions() == 1
+    reap.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_plain_stop_of_unsettled_adopted_turn_keeps_host_past_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The stop cannot confirm the adopted turn settled (no Host inspection), then
+    # clears the client: the launch itself must keep the dormant reaper away.
+    mgr = _mgr(tmp_path)
+    s = _session(mgr, turns=1)
+    _host(mgr)
+    index = mgr._host_index
+    assert index is not None
+    rec = index.get("s1")
+    assert rec is not None
+    client = AsyncMock()
+    client.is_running = True
+    client.adopted_hosted_turn = True
+    client.session_host_client = None
+    client.has_active_background_tasks = False
+    client.active_background_tasks = []
+    s.client = client
+    monkeypatch.setattr(mgr, "_rec_host_alive", lambda _rec: True)
+    remove = index.remove
+    reap = Mock(side_effect=lambda r, _reason: remove(r.session_id))
+    monkeypatch.setattr(mgr, "_reap_host_record", reap)
+
+    await mgr.stop_session("s1", reap_host=False)
+    assert s.client is None and s.status == SessionStatus.STOPPED
+    assert is_unreapable(index.get("s1"))  # committed with the stop
+    s.updated_at = time.time() - 120  # past the TTL
+
+    assert await mgr.sweep_idle_sessions() == 0
+    reap.assert_not_called()
+    assert index.get("s1") is not None
+    await _assert_successor_keeps_marked_launch(mgr, tmp_path, monkeypatch)
+
+
+def _assert_recovery_kept(mgr: SessionManager, s: Session) -> None:
+    """The stop kept the session recoverable, durably and with no stop intent left."""
+    row = mgr.db.get_session(s.session_id)
+    assert row is not None
+    assert s.background_recovery_enabled is True
+    assert row["background_recovery_enabled"] == 1 and row["cold_recovery_stop_token"] is None
+
+
+async def _assert_successor_keeps_marked_launch(
+    mgr: SessionManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A restarted bridge (no in-memory marks) still keeps a marked launch's Host.
+
+    The explicit stop left the session dormant; only the mark persisted on the
+    indexed launch protects it. A fresh launch of the session is reapable.
+    """
+    successor = SessionManager(
+        mgr.db, session_host_state_dir=str(tmp_path / "hosts"), idle_reap_ttl_seconds=60,
+    )
+    index = successor._host_index
+    assert index is not None
+    rec = index.get("s1")
+    assert rec is not None and rec.extra.get("unreapable") is True
+    s = successor.get_session("s1")
+    assert s is not None and s.background_recovery_enabled is False
+    s.updated_at = time.time() - 120  # past the TTL
+    monkeypatch.setattr(successor, "_rec_host_alive", lambda _rec: True)
+    remove = index.remove
+    reap = Mock(side_effect=lambda r, _reason: remove(r.session_id))
+    monkeypatch.setattr(successor, "_reap_host_record", reap)
+
+    assert await successor.sweep_idle_sessions() == 0
+    reap.assert_not_called()
+    assert index.get("s1") is not None
+
+    index.remove("s1")  # a fresh launch of the session starts unmarked
+    index.register(HostRecord(session_id="s1", port=3, host_pid=3, child_pid=3))
+    assert await successor.sweep_idle_sessions() == 1
+    reap.assert_called_once()
+
+
+def _busy_ready_session(
+    mgr: SessionManager, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Session, AsyncMock, AsyncMock]:
+    """An idle local session with a live client and Host; the Host reap is spied."""
+    s = _session(mgr, turns=1)
+    _host(mgr)
+    client = AsyncMock()
+    client.is_running = True
+    client.adopted_hosted_turn = False
+    client.has_active_background_tasks = False
+    client.active_background_tasks = []
+    s.client = client
+    reap = AsyncMock()
+    monkeypatch.setattr(mgr, "_reap_launch", reap)
+    return s, client, reap
+
+
+def _start_background_task(client: AsyncMock) -> None:
+    client.has_active_background_tasks = True
+    client.active_background_tasks = ["bg-1"]
+
+
+@pytest.mark.asyncio
+async def test_reaping_stops_recheck_background_work_under_the_lifecycle_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Two disconnect cleanups queue behind the lifecycle lock; work starts while
+    # both wait. Both refuse before writing any stop intent.
+    mgr = _mgr(tmp_path)
+    s, client, reap = _busy_ready_session(mgr, monkeypatch)
+    request_stop = Mock(wraps=mgr.db.request_cold_recovery_stop)
+    monkeypatch.setattr(mgr.db, "request_cold_recovery_stop", request_stop)
+    fenced = asyncio.Event()
+    arrivals: list[str] = []
+
+    async def hook(name: str, _context: dict[str, Any]) -> None:
+        if name == "stop.fenced":
+            arrivals.append(name)
+            if len(arrivals) == 2:
+                fenced.set()
+
+    agents = [BridgeAgent(mgr, default_agent="test-agent") for _ in range(2)]
+    for agent in agents:
+        agent._owned_sessions.add("s1")
+    await s._lifecycle_lock.acquire()
+    uninstall = interleave_points.install(hook)
+    try:
+        cleanups = [asyncio.create_task(agent.cleanup()) for agent in agents]
+        try:
+            await asyncio.wait_for(fenced.wait(), 5)  # both passed their first check
+            _start_background_task(client)
+        finally:
+            s._lifecycle_lock.release()
+        await asyncio.wait_for(asyncio.gather(*cleanups), 5)  # both refusals caught
+    finally:
+        uninstall()
+
+    reap.assert_not_awaited()
+    request_stop.assert_not_called()
+    assert s.client is client and s.status == SessionStatus.IDLE
+    _assert_recovery_kept(mgr, s)
+
+
+@pytest.mark.asyncio
+async def test_unflushable_unreapable_mark_never_commits_a_dormant_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The mark commits with STOPPED in one index write: when it cannot be
+    # flushed the stop raises, and the session never reads as dormant STOPPED.
+    mgr = _mgr(tmp_path)
+    s, client, reap = _busy_ready_session(mgr, monkeypatch)
+
+    async def settle(_session: Session) -> None:
+        _start_background_task(client)
+
+    monkeypatch.setattr(mgr, "_settle_stopped_turn", settle)
+    index = mgr._host_index
+    assert index is not None
+    monkeypatch.setattr(index, "_commit", Mock(side_effect=OSError("disk full")))
+
+    with pytest.raises(LaunchFencePendingError):
+        await mgr.stop_session("s1", reap_host=True)
+
+    reap.assert_not_awaited()
+    assert s.status != SessionStatus.STOPPED
+    row = mgr.db.get_session("s1")
+    assert row is not None and row["status"] != SessionStatus.STOPPED.value
+    assert not is_unreapable(index.get("s1"))
+
+
+@pytest.mark.asyncio
+async def test_reaping_stop_keeps_host_with_work_found_while_settling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Work appearing after the stop committed cannot refuse it: the Host is
+    # detached as not reapable and its launch marked, which outlives a restart.
+    mgr = _mgr(tmp_path)
+    s, client, reap = _busy_ready_session(mgr, monkeypatch)
+
+    async def settle(_session: Session) -> None:
+        _start_background_task(client)
+
+    monkeypatch.setattr(mgr, "_settle_stopped_turn", settle)
+
+    await mgr.stop_session("s1", reap_host=True)
+
+    reap.assert_not_awaited()
+    client.session_host_client.detach.assert_awaited_once_with(False)
+    assert s.client is None and s.status == SessionStatus.STOPPED
+    await _assert_successor_keeps_marked_launch(mgr, tmp_path, monkeypatch)

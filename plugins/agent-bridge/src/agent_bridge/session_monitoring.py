@@ -9,6 +9,7 @@ from agent_killswitch import tripped
 
 from .pending_stop import is_pending, retry_pending_stops
 from .session_host.host_index import is_retiring, launch_identity
+from .session_host.host_record import is_unreapable
 from .session_host_launch_fence import LaunchFencePendingError
 from .session_manager import SessionBusyError, log
 from .session_status import SessionStatus
@@ -411,7 +412,7 @@ class _SessionMonitoringMixin:
                 and now - s.updated_at >= ttl
                 and not s._turn_start_lock.locked()
                 and s._native_turn_transport is None
-                and not is_retiring(rec) and not is_pending(rec)
+                and not is_retiring(rec) and not is_pending(rec) and not is_unreapable(rec)
                 and not self._db.retained_recovery_held(s.session_id)
                 and session_association(self, s) is None
             )
@@ -437,6 +438,7 @@ class _SessionMonitoringMixin:
                 and not s.has_active_background_tasks
                 and now - s.updated_at >= ttl
                 and local and sid not in remote_host_sids
+                and not is_unreapable(rec)
                 and self._host_reapable(s)
                 and not self._is_protected_zero_turn(s)
                 and not self._db.retained_recovery_held(sid)
