@@ -175,18 +175,22 @@ def test_konsole_driver_multi_window_atomic_incarnation_deadline_and_detached_la
     konsole_bin = _touch_bin(tmp_path, "konsole")
     qdbus_bin = _touch_bin(tmp_path, "qdbus")
     calls: list[list[str]] = []
-    active_service = {"name": "org.kde.konsole-4242"}
+    # Single-instance Konsole keeps well-known name 'org.kde.konsole' across restarts,
+    # while its unique D-Bus owner changes (:1.42 -> :1.99).
+    active_owner = {"name": ":1.42"}
 
     def runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append(list(argv))
-        svc = active_service["name"]
+        owner = active_owner["name"]
         if argv == [str(qdbus_bin)]:
-            return subprocess.CompletedProcess(argv, 0, f"{svc}\norg.freedesktop.DBus\n", "")
-        if argv == [str(qdbus_bin), svc]:
+            return subprocess.CompletedProcess(argv, 0, "org.kde.konsole\norg.freedesktop.DBus\n", "")
+        if argv == [str(qdbus_bin), "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus.GetNameOwner", "org.kde.konsole"]:
+            return subprocess.CompletedProcess(argv, 0, f"{owner}\n", "")
+        if argv == [str(qdbus_bin), owner]:
             return subprocess.CompletedProcess(argv, 0, "/Windows/2\n/Windows/5\n/Sessions/3\n/Sessions/7\n", "")
-        if argv == [str(qdbus_bin), svc, "/Windows/2", "org.kde.konsole.Window.sessionList"]:
+        if argv == [str(qdbus_bin), owner, "/Windows/2", "org.kde.konsole.Window.sessionList"]:
             return subprocess.CompletedProcess(argv, 0, "3\n", "")
-        if argv == [str(qdbus_bin), svc, "/Windows/5", "org.kde.konsole.Window.sessionList"]:
+        if argv == [str(qdbus_bin), owner, "/Windows/5", "org.kde.konsole.Window.sessionList"]:
             return subprocess.CompletedProcess(argv, 0, "7\n", "")
         if argv[-3:] == ["/Sessions/3", "org.kde.konsole.Session.title", "1"]:
             return subprocess.CompletedProcess(argv, 0, "[node-b/lin] calm-otter-1a2b ✚\n", "")
@@ -228,17 +232,18 @@ def test_konsole_driver_multi_window_atomic_incarnation_deadline_and_detached_la
     assert pane["worktree_id"] == "brisk-fern-22cc"
     assert pane["machine"] == "node-b/lin"
 
-    # Focus resolves and targets owning /Windows/5 (never hardcoded /Windows/1).
+    # Focus resolves and targets owning /Windows/5 via unique owner :1.42 (never hardcoded /Windows/1).
     calls.clear()
     focused = rt.handle({"contract_version": 1, "op": "focus", "worktree_id": "brisk-fern-22cc"})
     assert focused["ok"] is True and focused["pane_id"] == 7
-    assert [str(qdbus_bin), "org.kde.konsole-4242", "/Windows/5", "org.kde.konsole.Window.setCurrentSession", "7"] in calls
+    assert [str(qdbus_bin), ":1.42", "/Windows/5", "org.kde.konsole.Window.setCurrentSession", "7"] in calls
 
-    # Atomic incarnation binding: if service changes after list_panes_with_incarnation, mutation refuses.
+    # Same-name / new-owner regression: Konsole restarts keeping 'org.kde.konsole',
+    # unique D-Bus owner switches :1.42 -> :1.99, and stale mutation is rejected.
     panes_snap, snap_inc = backend.list_panes_with_incarnation()
-    assert snap_inc == "konsole:dbus:org.kde.konsole-4242"
+    assert snap_inc == "konsole:dbus::1.42"
     assert len(panes_snap) == 2
-    active_service["name"] = "org.kde.konsole-9999"
+    active_owner["name"] = ":1.99"
     with pytest.raises(terminal_control.TerminalControlError) as exc_info:
         backend.set_tab_title(7, "renamed", expected_incarnation=snap_inc)
     assert exc_info.value.code == "unavailable"
@@ -381,11 +386,13 @@ def test_persistent_gui_launch_uses_breakaway_and_refuses_restricted_windows_job
     assert seen_kwargs[0]["creationflags"] == 0x01000208
 
     # Inside a restricted no-breakaway Windows Job (winerror=5), refuse rather than silently inheriting the Job.
+    # Stub discover_tabby_binary before patching os.name so binary discovery does not depend on POSIX vs NT paths.
     def restricted_job_spawner(_argv: list[str], **_kwargs: Any) -> Any:
         err = PermissionError("Access is denied")
         setattr(err, "winerror", 5)
         raise err
 
+    monkeypatch.setattr(terminal_control_drivers, "discover_tabby_binary", lambda *_a, **_kw: str(tabby_bin))
     monkeypatch.setattr(os, "name", "nt")
     restricted_backend = terminal_control.TabbyBackend(executable=str(tabby_bin), spawner=restricted_job_spawner)
     rt_restricted = terminal_control.TerminalControlRuntime(backend=restricted_backend)

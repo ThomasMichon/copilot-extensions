@@ -49,6 +49,7 @@ CAPABILITIES_ONLY_OPS = frozenset({"capabilities"})
 _KONSOLE_SESSION_RE = re.compile(r"^/Sessions/(\d+)$")
 _KONSOLE_WINDOW_RE = re.compile(r"^/Windows/(\d+)$")
 _KONSOLE_SERVICE_RE = re.compile(r"^(org\.kde\.konsole(?:-[0-9]+)?)$")
+_DBUS_UNIQUE_NAME_RE = re.compile(r"^:[A-Za-z0-9_.-]+$")
 
 
 def _launch_persistent_gui(
@@ -566,13 +567,29 @@ class KonsoleBackend:
                 code="backend-unavailable",
             ) from exc
 
+    def _resolve_unique_owner(self, qdbus: str, service: str, *, deadline: float) -> str | None:
+        """Resolve a Konsole bus name to its unique D-Bus connection owner (e.g. ``:1.42``)."""
+        if _DBUS_UNIQUE_NAME_RE.fullmatch(service):
+            return service
+        try:
+            proc = self._run_cmd(
+                [qdbus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus.GetNameOwner", service],
+                deadline=deadline,
+            )
+        except TerminalControlError:
+            return None
+        if proc.returncode != 0:
+            return None
+        owner = (proc.stdout or "").strip()
+        return owner if _DBUS_UNIQUE_NAME_RE.fullmatch(owner) else None
+
     def _select_service(self, *, deadline: float) -> str | None:
         qdbus = self._qdbus_path()
         if not qdbus:
             return None
         env_service = os.environ.get("KONSOLE_DBUS_SERVICE", "").strip()
         if env_service and _KONSOLE_SERVICE_RE.fullmatch(env_service):
-            return env_service
+            return self._resolve_unique_owner(qdbus, env_service, deadline=deadline)
         try:
             proc = self._run_cmd([qdbus], deadline=deadline)
         except TerminalControlError:
@@ -584,12 +601,14 @@ class KonsoleBackend:
             for line in (proc.stdout or "").splitlines()
             if _KONSOLE_SERVICE_RE.fullmatch(line.strip())
         )
-        return services[0] if len(services) == 1 else None
+        if len(services) != 1:
+            return None
+        return self._resolve_unique_owner(qdbus, services[0], deadline=deadline)
 
     def incarnation(self) -> str | None:
         deadline = time.monotonic() + self._timeout_s
-        service = self._select_service(deadline=deadline)
-        return f"konsole:dbus:{service}" if service else None
+        owner = self._select_service(deadline=deadline)
+        return f"konsole:dbus:{owner}" if owner else None
 
     def _require_dbus_service(
         self,
@@ -600,16 +619,24 @@ class KonsoleBackend:
         qdbus = self._qdbus_path()
         if not qdbus:
             raise TerminalControlError("qdbus is not available for Konsole D-Bus control", code="unsupported-op")
-        service = self._select_service(deadline=deadline)
-        if not service:
+        if expected_incarnation is not None:
+            prefix = "konsole:dbus:"
+            if not expected_incarnation.startswith(prefix):
+                raise TerminalControlError("invalid Konsole incarnation", code="unavailable")
+            expected_owner = expected_incarnation[len(prefix):]
+            if not _DBUS_UNIQUE_NAME_RE.fullmatch(expected_owner):
+                raise TerminalControlError("Konsole incarnation is not bound to a unique D-Bus owner", code="unavailable")
+            current_owner = self._select_service(deadline=deadline)
+            if current_owner != expected_owner:
+                raise TerminalControlError(
+                    "Konsole D-Bus service owner changed after target lookup; inspect terminal.list and retry",
+                    code="unavailable",
+                )
+            return qdbus, expected_owner
+        owner = self._select_service(deadline=deadline)
+        if not owner:
             raise TerminalControlError("no unambiguous running Konsole D-Bus service found", code="unavailable")
-        inc = f"konsole:dbus:{service}"
-        if expected_incarnation is not None and inc != expected_incarnation:
-            raise TerminalControlError(
-                "Konsole D-Bus service changed after target lookup; inspect terminal.list and retry",
-                code="unavailable",
-            )
-        return qdbus, service
+        return qdbus, owner
 
     def _discover_window_sessions(
         self,
