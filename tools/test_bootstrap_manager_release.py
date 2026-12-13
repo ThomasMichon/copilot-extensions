@@ -314,6 +314,42 @@ def test_release_discovery_and_attestation_share_scoped_client(
     assert seen == [tmp_path / "subject"]
 
 
+def test_prepare_snapshot_atomically_claims_output_after_preparing_parents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "nested" / "snapshot-out"
+    owner = source.preparation_process.procutil_module("_daemon_instance_owner")
+    real_prepare_parent = source.preparation._private_output_directory
+    real_mkdir_private = owner.mkdir_private
+    events: list[tuple[str, Path]] = []
+
+    def intercept_parent(path: Path) -> None:
+        events.append(("parent", path))
+        real_prepare_parent(path)
+        # Simulate a concurrent preparation winning the output directory before claim.
+        output.mkdir()
+        (output / "concurrent.txt").write_text("other-attempt", encoding="utf-8")
+
+    def intercept_claim(path: Path, *, exist_ok: bool = False) -> None:
+        events.append(("claim", path))
+        real_mkdir_private(path, exist_ok=exist_ok)
+
+    monkeypatch.setattr(source.preparation, "_private_output_directory", intercept_parent)
+    monkeypatch.setattr(owner, "mkdir_private", intercept_claim)
+    monkeypatch.setattr(
+        discovery, "discover_promoted_source",
+        lambda *_args, **_kwargs: pytest.fail("concurrent existing output must fail before discovery"),
+    )
+    with pytest.raises(FileExistsError):
+        release.prepare_snapshot(
+            tmp_path, "a" * 40, "example/repository", output,
+            tmp_path / "uv", time.monotonic() + 60, component="worktree-manager",
+        )
+    assert events == [("parent", output.parent), ("claim", output.parent), ("claim", output)]
+    assert (output / "concurrent.txt").read_text(encoding="utf-8") == "other-attempt"
+    assert not (output / "release").exists()
+
+
 def test_copied_snapshot_entry_recognizes_source_before_wheel_channel(tmp_path: Path) -> None:
     from materialize_launch_wrapper_assets import materialize_into
 

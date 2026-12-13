@@ -28,7 +28,7 @@ _WORKTREES_PATH_RE = re.compile(
     r"([a-z0-9][a-z0-9._-]{2,63})(?:[\\/]|$)",
     re.IGNORECASE,
 )
-_MACHINE_TAG_RE = re.compile(r"^\s*\[([A-Za-z0-9._-]{1,32})\]")
+_MACHINE_TAG_RE = re.compile(r"^\s*\[([A-Za-z0-9._/-]{1,32})\]")
 
 SubprocessRunner = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -263,6 +263,26 @@ class WezTermCliBackend:
     def is_available(self) -> bool:
         return self.executable_path() is not None
 
+    def supported_ops(self) -> frozenset[str]:
+        return frozenset({"capabilities", "list", "open", "focus", "close", "set_title"})
+
+    @staticmethod
+    def _is_candidate_socket(path: Path) -> bool:
+        name = path.name
+        if name.endswith((".txt", ".log")):
+            return False
+        if not name.startswith(("gui-sock-", "wezterm-mux-")):
+            return False
+        try:
+            st = path.stat()
+        except OSError:
+            return False
+        import stat as _stat
+
+        if os.name != "nt":
+            return _stat.S_ISSOCK(st.st_mode)
+        return not _stat.S_ISDIR(st.st_mode)
+
     def _discover_candidate_sockets(self) -> list[Path]:
         candidate_dirs: list[Path] = []
         xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
@@ -270,12 +290,12 @@ class WezTermCliBackend:
             candidate_dirs.append(Path(xdg) / "wezterm")
         candidate_dirs.append(Path.home() / ".local" / "share" / "wezterm")
         for directory in candidate_dirs:
-            if not directory.is_dir():
-                continue
             try:
+                if not directory.is_dir():
+                    continue
                 socks = sorted(
                     p for p in directory.iterdir()
-                    if p.name.startswith(("gui-sock-", "wezterm-mux-"))
+                    if self._is_candidate_socket(p)
                 )
             except OSError:
                 continue

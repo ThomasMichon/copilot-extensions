@@ -32,7 +32,7 @@ from .watch_replay_store import (
 )
 
 _TARGET = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-_PATH = re.compile(r"/(v[12])/watch/([a-z0-9][a-z0-9-]{0,63})/([a-z]+)")
+_PATH = re.compile(r"/(v[12])/watch/([a-z0-9][a-z0-9-]{0,63})/([a-z]+(?:-[a-z]+)*)")
 _LOG = logging.getLogger(__name__)
 _FIELDS = {
     "register": (
@@ -44,6 +44,7 @@ _FIELDS = {
     "acknowledge": ({"request_id", "issued_at", "registration_id", "event_id"}, set()),
     "pending": (set(), {"limit"}),
     "capabilities": (set(), set()),
+    "webhook-ping": (set(), {"event", "delivery_id"}),
 }
 
 
@@ -86,6 +87,12 @@ def _payload(operation: str, value: dict[str, Any]) -> dict[str, Any]:
         or not 1 <= value.get("limit", MAX_BATCH) <= MAX_BATCH
     ):
         raise ValueError("invalid watch batch limit")
+    if operation == "webhook-ping":
+        for field, limit in (("event", 64), ("delivery_id", 128)):
+            if field in value:
+                raw = value[field]
+                if not isinstance(raw, str) or not 1 <= len(raw) <= limit or not raw.isprintable():
+                    raise ValueError("invalid webhook ping field")
     return value
 
 
@@ -106,10 +113,12 @@ class WatchGateway:
         reports: Any = None,
         local: bool = False,
         repositories: Any = None,
+        on_wake: Callable[[str], dict[str, Any]] | None = None,
     ) -> None:
         if type(local) is not bool:
             raise ValueError("explicit local profile selection required")
         self.local, self.repositories = local, repositories
+        self.on_wake = on_wake
         if repositories is not None and repositories.store is not store:
             raise ValueError("repository projection must use the existing storage owner")
         if local:
@@ -244,6 +253,14 @@ class WatchGateway:
             return _response(503, {"error": "watch_service_draining"})
         if len(self._tasks) >= 8:
             return _response(503, {"error": "watch_service_busy"})
+        if operation == "webhook-ping":
+            if self.on_wake is None:
+                return _response(503, {"error": "webhook_ping_unavailable"})
+            try:
+                result = self.on_wake(target)
+            except RequestDisconnected:
+                return _response(503, {"status": "uncertain", "reason": "watch_request_disconnected"})
+            return _response(202, result)
         task = asyncio.create_task(self._execute(
             scope, operation, payload, request, target=target, expected=expected,
         ))
@@ -363,7 +380,21 @@ class WatchGateway:
 
         try:
             from .workspace_terminal_read import serve
+            from . import workspace_bulk
             attention = request.target.startswith("/v1/attention/")
+            bulk = (
+                not attention and dict(request.headers).get("accept") == workspace_bulk.MEDIA_TYPE
+                and workspace_bulk.available(request.response_limit)
+            )
+            if bulk and operation == "chunk":
+                data = await asyncio.to_thread(
+                    workspace_bulk.grouped_response, workspace, payload,
+                    binding=expected.document(), selection=selection,
+                    expires_at=request.context.expires_at, checkpoint=checkpoint,
+                    response_limit=request.response_limit,
+                )
+                checkpoint()
+                return workspace_bulk.response(data)
             execute = cast(Callable[..., dict[str, Any]], workspace.execute if attention else serve)
             value = await asyncio.to_thread(
                 execute,
@@ -373,6 +404,8 @@ class WatchGateway:
                 **({"selection_validator": validate_selection} if operation == "allocate" else {}),
             )
             checkpoint()
+            if bulk and operation == "capabilities":
+                value[workspace_bulk.FIELD] = workspace_bulk.contract(request.response_limit)
             from .workspace_retained_review import FIELD, RESPONSE_BYTES, SELECTION
             if not attention and operation == "capabilities" and request.response_limit < RESPONSE_BYTES:
                 value.pop(FIELD, None)
@@ -451,6 +484,8 @@ class WatchGateway:
             media_type = content_type(
                 self.store.registration_admission if operation == "capabilities" else None,
             )
+            if operation == "capabilities" and self.on_wake is not None:
+                media_type = f'{media_type}; webhook-ping="v1"'
         except ReplayBindingMismatch:
             return _response(409, {"error": "watch_binding_mismatch"})
         except RequestDisconnected:

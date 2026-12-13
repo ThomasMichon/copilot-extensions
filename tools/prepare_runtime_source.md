@@ -42,17 +42,16 @@ and fail its runtime custody checks. Automatic text conversion uses LF while
 explicit repository EOL attributes remain authoritative. Windows preparation
 uses native filesystem paths; the returned payload may use extended-length
 spelling. No checkout configuration is changed.
-Git writes archive bytes directly to the exclusively created artifact file;
-the process owner captures diagnostics, not the complete archive in memory.
+Git streams archive bytes to the exclusively created file descriptor rather
+than reopening the output path by name, preventing path-substitution attacks
+under owner-configured directory modes.
 Relative artifact paths are bound to the caller's directory before Git's
-source-directory selection. The existing native permission owner checks the
-artifact directory and its ancestors against foreign modification before Git
-can reopen that path. Local composition and standalone preparation share
+source-directory selection. Symlink, reparse-point, and non-directory parent
+chains are refused. Local composition and standalone preparation share
 creation of missing output directories
-with private permissions at creation, independent of umask; it never repairs
-an existing shared directory. The archive itself uses the same native private
-file owner, preventing group-writable file contents even in a readable,
-non-writable parent. Existing deadlines and cleanup ownership remain.
+with private permissions at creation, independent of umask.
+The archive itself uses the same native private file owner, preventing
+group-writable file contents. Existing deadlines and cleanup ownership remain.
 Configured source acquisition and preparation explicitly disable Git's ambient
 automatic line-ending conversion, so their clean-checkout checks observe the
 same literal source bytes on Windows and POSIX. Repository-owned attributes

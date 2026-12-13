@@ -1,0 +1,9 @@
+{
+  "comment": "Add native HTTP master server (services/pr serve-master) and repo-agnostic master emit-reviewer CLI for agent-dispatch",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "minor"
+    }
+  ]
+}

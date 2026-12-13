@@ -41,6 +41,10 @@ class LocalDeadlineExpired(LocalClientError):
     """The original finite polling window ended without advancing delivery."""
 
 
+class LocalWebhookUnsupported(LocalClientError):
+    """The selected local service does not advertise webhook-ping wake support."""
+
+
 class _DeadlineSocket(socket.socket):
     deadline: float
 
@@ -102,6 +106,7 @@ class LocalClient:
         self.audit = False
         self.worklists = False
         self.streaming = False
+        self.webhook_ping_supported = False
 
     def _http(self, method: str, operation: str, value: dict[str, Any] | None = None) -> dict[str, Any]:
         if self.deadline is not None and time.monotonic() >= self.deadline:
@@ -121,7 +126,7 @@ class LocalClient:
             value = json.loads(raw, object_pairs_hook=_unique, parse_constant=_invalid_constant)
             if not isinstance(value, dict):
                 raise LocalClientError("invalid local response")
-            if response.status != 200:
+            if response.status not in (200, 202):
                 raise LocalClientError(str(value.get("error", "local request unavailable")))
             if value.get("protocol") != self.protocol or value.get("namespace") != self.namespace:
                 raise LocalClientError("local namespace/contract differs")
@@ -137,6 +142,36 @@ class LocalClient:
         if self.binding is None:
             self._accept_selection(self._http("GET", "capabilities"))
 
+    def list_repositories(self) -> dict[str, Any]:
+        """Read the authoritative repository listing and member counts from the local service."""
+        return self._http("GET", "list")
+
+    def capabilities(self) -> dict[str, Any]:
+        """Fetch and bind the target's capabilities from the local service."""
+        selected = self._http("GET", "capabilities")
+        self._accept_selection(selected)
+        return selected
+
+    def webhook_ping(
+        self, *, event: str | None = None, delivery_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Send an authenticated refresh ping for this target over the local Unix socket."""
+        self._select()
+        if not self.webhook_ping_supported:
+            raise LocalWebhookUnsupported(
+                "selected local service does not advertise webhook-ping support"
+            )
+        assert self.binding is not None
+        req: dict[str, Any] = {}
+        if event is not None:
+            req["event"] = event
+        if delivery_id is not None:
+            req["delivery_id"] = delivery_id
+        reply = self._http("POST", "webhook-ping", {**self.binding, "request": req})
+        if not isinstance(reply.get("result"), dict):
+            raise LocalClientError("invalid local webhook-ping response")
+        return dict(reply["result"])
+
     def _accept_selection(self, selected: dict[str, Any]) -> None:
         if selected.get("continuing") is not True or selected.get("storage") != self.storage or (
             selected.get("forge_writes") is not False or selected.get("task_emissions") is not False
@@ -145,6 +180,12 @@ class LocalClient:
         self.binding = {
             name: selected[name] for name in ("protocol", "namespace", "repository_key")
         }
+        wh = selected.get("webhook_ping")
+        self.webhook_ping_supported = (
+            isinstance(wh, dict)
+            and wh.get("protocol") == "agent-pull-requests.webhook-ping/v1"
+            and wh.get("supported") is True
+        )
         feature = selected.get("reviewer_actions")
         self.reviewer_actions = isinstance(feature, dict) and (
             feature.get("protocol") == "agent-pull-requests.reviewer-actions/v1"

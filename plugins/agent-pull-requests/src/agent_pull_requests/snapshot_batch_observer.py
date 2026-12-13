@@ -32,12 +32,22 @@ def allowed(
     checkpoint: Checkpoint | None,
 ) -> bool:
     identity = binding.repository_identity
-    return bool(
-        not owner.store.github_snapshot_batches or identity is None or identity.provider != "github"
-        or BatchAdmission(owner.store).allowed(
-            scope(identity), query=False, expires_at=expires_at, checkpoint=checkpoint,
-        )
+    if not owner.store.github_snapshot_batches or identity is None or identity.provider != "github":
+        return True
+    key = scope(identity)
+    is_allowed, stale_eligible = BatchAdmission(owner.store).allowed_with_stale_check(
+        key, query=False, expires_at=expires_at, checkpoint=checkpoint,
     )
+    if stale_eligible:
+        cooldown = owner.store.stale_pending_cooldown_seconds
+        assert cooldown is not None
+        from .snapshot_batch_recovery import recover_stale_pending
+        recover_stale_pending(
+            owner.store, key, cooldown_seconds=cooldown,
+            expires_at=expires_at, checkpoint=checkpoint,
+        )
+        return False
+    return is_allowed
 
 
 def _read_outcome(

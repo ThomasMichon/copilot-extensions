@@ -390,6 +390,14 @@
       "level": "strict"
     },
     {
+      "name": "lib-killswitch",
+      "include": [
+        "libs/killswitch"
+      ],
+      "exclude": [],
+      "level": "strict"
+    },
+    {
       "name": "lib-worktree-identity",
       "include": [
         "libs/worktree-identity/src"
@@ -516,7 +524,8 @@
       "name": "agent-pull-requests",
       "import_roots": [
         "plugins/ai-attribution/scripts",
-        "fleet-manager/tests"
+        "fleet-manager/tests",
+        "tools"
       ],
       "include": [
         "plugins/agent-pull-requests"
@@ -608,6 +617,7 @@
         "plugins/agent-worktrees/tests",
         "plugins/agent-worktrees/tests/native",
         "worktree-manager/tests",
+        "libs/killswitch/src",
         "tools"
       ]
     },
@@ -1022,6 +1032,7 @@
       "import_roots": [
         "tools",
         "libs/installer-engine",
+        "libs/killswitch/src",
         "libs/versioned-runtime",
         "worktree-manager/tests",
         "worktree-manager/tests/production_picker",

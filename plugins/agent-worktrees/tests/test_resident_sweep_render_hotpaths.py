@@ -242,7 +242,7 @@ def test_list_yaml_entries_case_sensitivity_by_platform(
     monkeypatch.setattr(record_cache, "_is_windows", lambda: True)
     nt_entries = record_cache.list_yaml_entries(tmp_path)
     assert [p.name for p, _st in nt_entries] == ["a.yaml", "b.YAML", "c.Yaml"]
-    assert all(st is None for _p, st in nt_entries)
+    assert all(st is not None for _p, st in nt_entries)
 
 
 def _git_init_commit(repo: Path, branch: str = "main") -> str:

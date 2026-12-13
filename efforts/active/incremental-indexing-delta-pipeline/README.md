@@ -129,10 +129,12 @@ After the reviewed proposal, the operator admitted execution:
   with bounded batch lookups and resumable coverage/backfill.
 - [x] Delay expensive model readiness until a nonempty embedding plan exists.
   Keep search availability independent of indexing-engine lifecycle.
-- [ ] Preserve store-before-checkpoint ordering, partial-write recovery,
-  source isolation and compatibility with #4222/#4220. The bounded native
-  canonical-alias revert qualification is tracked in #14684; broader ownership
-  acceptance remains with the existing receiving effort.
+- [x] Preserve store-before-checkpoint ordering, partial-write recovery,
+  source isolation and compatibility with #4222/#4220 (#4222 and #14684 closed;
+  verified on `03d7ffa781` in
+  [2026-12-12 correctness reconciliation](journal/2026/12.12%20correctness-and-freshness-reconciliation.md);
+  remaining #4220 operational cutover ownership remains transferred to #5768
+  section I4220).
 
 ### Phase 3 - Delta-bounded discovery and reconciliation
 
@@ -309,8 +311,12 @@ separately budgeted reconciliation; this proposal authorizes no live operation.
 - [x] Scope cluster invalidation by affected model/bucket where safe. Keep
   inherently global repair/compaction explicit and amortized rather than
   claiming every maintenance algorithm can be strictly local.
-- [ ] Coordinate store-reader freshness with #8733 and missing-vector repair
-  with #5302; do not invent parallel authorities.
+- [x] Coordinate store-reader freshness with #8733 and missing-vector repair
+  with #5302; do not invent parallel authorities (#8733 closed and verified on
+  `03d7ffa781`; resumable `embedding_backfill` verified with no parallel
+  authority; remaining #5302 historical-store data repair stays owned by #5768
+  section I5302 — see
+  [2026-12-12 correctness reconciliation](journal/2026/12.12%20correctness-and-freshness-reconciliation.md)).
 - [x] Connect explicitly budgeted point/file-index preparation and bounded
   upkeep/consolidation to ordinary ingestion. Equal API counts and a prepared
   fixture do not qualify an unprepared store or an ever-growing unindexed tail.
@@ -325,9 +331,11 @@ separately budgeted reconciliation; this proposal authorizes no live operation.
 - [x] Publish a consumer migration recipe and staged compatibility tests.
   Consumers re-sync the shared engine and remove duplicated orchestration;
   adapter-only patches are not a substitute for shared fixes.
-- [ ] Qualify the [hosted query selector and optional metadata contract](hosted-query-selectors.md)
+- [x] Qualify the [hosted query selector and optional metadata contract](hosted-query-selectors.md)
   under #15091 before richer Python-client calls; preserve existing query,
-  source-domain and standalone-service owners and baseline GET behavior.
+  source-domain and standalone-service owners and baseline GET behavior
+  (published on `main` `5b33451b75dd` as `agent-index` `0.12.14-dev1` with v1
+  and v2 receiving qualification; ordinary CLI/MCP/Gateway callers unchanged).
 - [x] Qualify release, actual consumed source and a separately authorized
   rollout. Keep merged, released, consumed and serving evidence distinct.
 
@@ -355,10 +363,16 @@ separately budgeted reconciliation; this proposal authorizes no live operation.
   correctness-owner and consumer/rollout gate; this bounded retrieval check
   neither substitutes for them nor waits for whole-engine completion.
 
-- [ ] Pass the [count-based matrix](validation.md) at 100, 10,000 and 100,000
-  unchanged synthetic items without ordinary work growing with corpus size.
-- [ ] Preserve metadata freshness, tombstones/renames, model backfill, complete
-  checkpoint advancement, interrupted-run recovery and source/account isolation.
+- [x] Pass the [count-based matrix](validation.md) at 100, 10,000 and 100,000
+  unchanged synthetic items without ordinary work growing with corpus size
+  ([2026-12-12 LanceDB 0.42.1 native matrix verification](journal/2026/12.12%20native-matrix-lancedb-042.md):
+  all eight opt-in native 100 / 10,000 / 100,000 matrix files passed with
+  `measure_round()` hooking both `to_arrow()` and `to_batches()`).
+- [x] Preserve metadata freshness, tombstones/renames, model backfill, complete
+  checkpoint advancement, interrupted-run recovery and source/account isolation
+  (verified on `03d7ffa781` across all eight 100 / 10,000 / 100,000 native
+  matrices and 340 supervised contract/recovery/ownership/snapshot cases in
+  [2026-12-12 correctness reconciliation](journal/2026/12.12%20correctness-and-freshness-reconciliation.md)).
 - [x] Demonstrate duplicate and active-round event bursts are losslessly
   coalesced with bounded unique-item fetches.
 - [x] Prove no-op rounds produce zero embedding requests, content/vector writes
@@ -390,6 +404,30 @@ Implementation should use dependency-ordered, reviewable PRs, with explicit
 source-owner coordination rather than one large rewrite.
 
 ## Journal
+
+### 2026-12-12 - Correctness, freshness, and recovery reconciliation
+
+[Correctness and freshness reconciliation](journal/2026/12.12%20correctness-and-freshness-reconciliation.md)
+records 340 passing supervised contract, reader-freshness, native source-writer
+exclusion, resumable backfill, and budgeted snapshot controls on `03d7ffa781`,
+closing the Phase 2 checkpoint/isolation item, Phase 4 #8733/#5302 coordination
+item (preserving #5768 I4220/I5302 transfer ownership), and the Validation Plan
+correctness/isolation item. Four parent items remain open.
+
+### 2026-12-12 - Native 100 / 10,000 / 100,000 scale matrix on LanceDB 0.42.1
+
+[Native scale-matrix verification](journal/2026/12.12%20native-matrix-lancedb-042.md)
+fixes `measure_round()` to count direct `to_arrow()` / `to_list()` queries on
+LanceDB 0.42.1+ without double-counting legacy delegation and records passing
+runs across all eight opt-in 100 / 10,000 / 100,000 native matrix suites.
+
+### 2026-12-12 - Hosted query v2 and published receiver qualification
+
+[Published release and receiving qualification](journal/2026/12.12%20hosted-query-v2-release.md)
+records `SearchEngine.search_detailed()` (#15745), hosted query v2 (#16265),
+promotion to `main` (#16268, `agent-index` `0.12.14-dev1`), and downstream
+consumer receiving qualification across legacy and source-aware stores.
+Remaining parent Plan and Validation Plan items stay open.
 
 ### 2026-11-30 - Hosted query transport source qualification
 

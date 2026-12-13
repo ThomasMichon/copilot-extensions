@@ -34,6 +34,7 @@ def _activity(
         return unknown, None, None
     reviews = []
     dismissed: set[int] = set()
+    dismissed_on_head = False
     for row in facts["reviews"]:
         state = row["state"]
         if state in ("PENDING", "REQUEST_REVIEW"):
@@ -51,6 +52,8 @@ def _activity(
             if review_evidence(metadata, observed_at) is None:
                 return unknown, None, None
             dismissed.add(row["id"])
+            if row["commit_id"] == facts["head_sha"]:
+                dismissed_on_head = True
             continue
         evidence = review_evidence(row, observed_at)
         if evidence is None:
@@ -59,12 +62,25 @@ def _activity(
     if any(item[1] in dismissed for item in reviews):
         return unknown, None, None
     if not reviews:
-        if dismissed:
+        if dismissed and dismissed_on_head:
             return unknown, None, "review-dismissed"
         return attention.ReviewActivity(reviewer, "initial"), None, None
+    all_decisive = [item for item in reviews if item[2]["state"] not in ("COMMENT", "COMMENTED")]
+    latest_decisive = max(all_decisive, key=lambda item: item[:2])[2] if all_decisive else None
     matching = [item for item in reviews if item[2]["commit_id"] == facts["head_sha"]]
     if matching:
-        row = max(matching, key=lambda item: item[:2])[2]
+        if (
+            latest_decisive is not None
+            and latest_decisive["commit_id"] == facts["head_sha"]
+            and latest_decisive["state"] in ("REQUEST_CHANGES", "CHANGES_REQUESTED")
+        ):
+            return (
+                attention.ReviewActivity(reviewer, "changes-requested", latest_decisive["id"]),
+                latest_decisive,
+                None,
+            )
+        decisive = [item for item in matching if item[2]["state"] not in ("COMMENT", "COMMENTED")]
+        row = max(decisive or matching, key=lambda item: item[:2])[2]
         return attention.ReviewActivity(reviewer, "head-reviewed", row["id"]), row, None
     selected = max(reviews, key=lambda item: item[:2])
     if any(item[3] not in activity["candidate_reviews"] for item in reviews):

@@ -1245,6 +1245,304 @@ def test_resident_call_accepts_large_snapshot_over_256kib_and_caps_control_frame
     assert health is None
 
 
+def test_jump_and_reconcile_degrade_cleanly_on_open_only_drivers(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sample_entry = {
+        "origin_env_id": "node-a:windows",
+        "worktree_id": "calm-otter-1a2b",
+        "machine": "node-a",
+        "env": "windows",
+        "is_local": True,
+        "status": "active",
+        "state": "clean",
+        "mux_live": True,
+        "recovery_candidate": False,
+        "startup_policy": "manual",
+        "tab_title": "[node-a/win] gizmo-dead calm-otter-1a2b ✓",
+        "attach_argv": ["psmux", "attach-session", "-t", "wt-calm-otter-1a2b"],
+        "parked_resume_argv": None,
+    }
+    monkeypatch.setattr(
+        terminal_bridge,
+        "read_warm_snapshot",
+        lambda _p, **kw: {"ok": True, "entries": [sample_entry]},
+    )
+
+    seen_ops: list[str] = []
+    seen_open_keys: list[str] = []
+
+    def open_only_caller(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        op = str(payload.get("op") or "")
+        seen_ops.append(op)
+        if op == "list":
+            return {"ok": False, "error": {"code": "unsupported-op", "message": "wt is open-only"}}
+        if op == "open":
+            assert payload.get("tab_title") == "[node-a/win] calm-otter-1a2b"
+            key = str(payload.get("operation_key") or "")
+            replayed = key in seen_open_keys
+            seen_open_keys.append(key)
+            return {"ok": True, "backend": "wt", "pane_id": None, "launched": True, "replayed": replayed}
+        return {"ok": False, "error": {"code": "unsupported-op", "message": "unsupported"}}
+
+    monkeypatch.setattr(terminal_bridge, "call_resident_terminal_control", open_only_caller)
+
+    # Two explicit jumps on an open-only driver mint distinct operation_keys so a second
+    # jump after closing the first tab actually opens a fresh tab instead of replaying.
+    rc_jump1 = terminal_bridge_cli.main([
+        "--json", "jump", "--project", "demo-proj", "--worktree-id", "calm-otter-1a2b",
+    ])
+    assert rc_jump1 == 0
+    jump1_res = json.loads(capsys.readouterr().out)
+    assert jump1_res["ok"] is True
+    assert jump1_res["action"] == "opened"
+    assert jump1_res["result"]["replayed"] is False
+
+    rc_jump2 = terminal_bridge_cli.main([
+        "--json", "jump", "--project", "demo-proj", "--worktree-id", "calm-otter-1a2b",
+    ])
+    assert rc_jump2 == 0
+    jump2_res = json.loads(capsys.readouterr().out)
+    assert jump2_res["ok"] is True
+    assert jump2_res["action"] == "opened"
+    assert jump2_res["result"]["replayed"] is False
+    assert len(seen_open_keys) == 2 and seen_open_keys[0] != seen_open_keys[1]
+    assert seen_ops == ["list", "open", "list", "open"]
+
+    # reconcile --apply and --dry-run both return an empty actionable plan when list is unsupported.
+    seen_ops.clear()
+    rc_apply = terminal_bridge_cli.main(["--json", "reconcile", "--project", "demo-proj", "--apply"])
+    assert rc_apply == 0
+    apply_res = json.loads(capsys.readouterr().out)
+    assert apply_res["ok"] is True
+    assert apply_res["skipped"] is True
+    assert apply_res["list_supported"] is False
+    assert apply_res["unsupported_ops"] == ["list"]
+    assert apply_res["plan"] == {"open_background_mux": [], "open_parked_recovery": [], "update_titles": []}
+    assert apply_res["reason"] == "unsupported-op"
+    assert apply_res["applied"] == []
+    assert seen_ops == ["list"]
+
+    rc_dry = terminal_bridge_cli.main(["--json", "reconcile", "--project", "demo-proj", "--dry-run"])
+    assert rc_dry == 0
+    dry_res = json.loads(capsys.readouterr().out)
+    assert dry_res["ok"] is True
+    assert dry_res["skipped"] is True
+    assert dry_res["list_supported"] is False
+    assert dry_res["unsupported_ops"] == ["list"]
+    assert dry_res["plan"] == {"open_background_mux": [], "open_parked_recovery": [], "update_titles": []}
+
+
+def test_reconcile_apply_treats_unsupported_set_title_as_skipped_while_preserving_errors(
+    tmp_path: Path,
+) -> None:
+    plan = terminal_bridge.TabReconcilePlan(
+        open_background_mux=(),
+        open_parked_recovery=(),
+        update_titles=(
+            {"op": "set_title", "pane_id": 7, "worktree_id": "calm-otter-1a2b", "title": "[node-a/lin] calm-otter-1a2b ✓"},
+        ),
+    )
+    res_unsupported = terminal_bridge.apply_tab_reconcile(
+        plan,
+        project="demo-proj",
+        dry_run=False,
+        terminal_caller=lambda _p: {"ok": False, "error": {"code": "unsupported-op", "message": "no set_title"}},
+    )
+    assert res_unsupported["ok"] is True
+    assert res_unsupported["errors"] == []
+    assert res_unsupported["unsupported_ops"] == ["set_title"]
+
+    # Opening a missing tab whose driver rejects post-open set_title as unsupported-op
+    # still succeeds and bubbles set_title into reconcile unsupported_ops.
+    open_plan = terminal_bridge.TabReconcilePlan(
+        open_background_mux=(
+            {
+                "op": "open",
+                "worktree_id": "calm-otter-1a2b",
+                "origin_env_id": "node-a:linux",
+                "machine": "node-a",
+                "env": "linux",
+                "is_local": True,
+                "tab_title": "[node-a/lin] calm-otter-1a2b ✓",
+                "argv": ["tmux", "attach-session", "-t", "wt-calm-otter-1a2b"],
+                "reason": "background-mux",
+            },
+        ),
+        open_parked_recovery=(),
+        update_titles=(),
+    )
+
+    def _open_ok_title_unsupported(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["op"] == "open":
+            return {"ok": True, "pane_id": 42}
+        return {"ok": False, "error": {"code": "unsupported-op", "message": "no set_title"}}
+
+    res_open_unsupported = terminal_bridge.apply_tab_reconcile(
+        open_plan, project="demo-proj", dry_run=False, terminal_caller=_open_ok_title_unsupported,
+    )
+    assert res_open_unsupported["ok"] is True
+    assert res_open_unsupported["errors"] == []
+    assert res_open_unsupported["unsupported_ops"] == ["set_title"]
+
+    res_failed = terminal_bridge.apply_tab_reconcile(
+        plan,
+        project="demo-proj",
+        dry_run=False,
+        terminal_caller=lambda _p: {"ok": False, "error": {"code": "command-failed", "message": "boom"}},
+    )
+    assert res_failed["ok"] is False
+    assert len(res_failed["errors"]) == 1
+    assert "unsupported_ops" not in res_failed
+
+
+def test_read_warm_snapshot_and_watch_cache_reuse_default_runtime_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Default runtime-home lookup resolves once per snapshot and is reused across healthy feed ticks."""
+    from worktree_manager import terminal_bridge_cache
+
+    resolve_calls = 0
+    fake_home = tmp_path / "rt-home"
+    fake_home.mkdir()
+
+    def _fake_default_home() -> Path:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return fake_home
+
+    monkeypatch.setattr(terminal_bridge, "_default_runtime_home", _fake_default_home)
+    seen_homes: list[Path | None] = []
+
+    def _fake_resident_call(action: str, payload: dict[str, Any], *, runtime_home: Path | None = None, **kw: Any) -> dict[str, Any]:
+        seen_homes.append(runtime_home)
+        if action == "worktrees-read":
+            return {"ok": True, "worktrees": []}
+        return {"ok": True, "peers": [], "worktrees": []}
+
+    monkeypatch.setattr(terminal_bridge, "_resident_call", _fake_resident_call)
+    snap = terminal_bridge.read_warm_snapshot("demo-proj")
+    assert snap["ok"] is True
+    assert resolve_calls == 1
+    assert seen_homes == [fake_home, fake_home]
+
+    # Across healthy watch_title_cache iterations, default runtime_home resolves once; disconnect resets it.
+    resolve_calls = 0
+    outcomes = iter(["interval", "disconnected", "interval"])
+    connected_homes: list[Path | None] = []
+
+    class _FakeFeed:
+        def __init__(self, project: str, *, runtime_home: Path | None) -> None:
+            self._runtime_home = runtime_home
+            self._sock: object | None = None
+
+        def connect(self, *, timeout_s: float, stop_event: Any) -> bool:
+            connected_homes.append(self._runtime_home)
+            self._sock = object()
+            return True
+
+        def wait_for_commit_or_interval(self, *, interval_s: float, stop_event: Any) -> str:
+            out = next(outcomes, "interval")
+            if out == "disconnected":
+                self._sock = None
+            return out
+
+        def close(self) -> None:
+            self._sock = None
+
+    monkeypatch.setattr(terminal_bridge_cache, "_PersistentFeedClient", _FakeFeed)
+    res = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "titles.json",
+        interval_s=0.1,
+        max_iterations=4,
+        sleep_fn=lambda _s, _e: None,
+    )
+    assert res["ok"] is True
+    assert res["iterations"] == 4
+    assert resolve_calls == 2  # once initially, once after disconnected reset
+    assert connected_homes == [fake_home, fake_home]
+
+
+def test_select_complete_slot_skips_versions_iterdir_when_current_marker_valid(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Valid ``current-version`` resolves without enumerating historical ``versions/*``."""
+    from collections.abc import Iterator
+    import os as _os
+    from worktree_manager import agent_plugin_runtime as apr
+
+    root = tmp_path / ".agent-worktrees"
+    versions = root / "versions"
+    active = versions / "1.42.5-dev1"
+    for slot in (active, versions / "1.40.0-dev1"):
+        py = slot / ("Scripts/python.exe" if _os.name == "nt" else "bin/python")
+        py.parent.mkdir(parents=True, exist_ok=True)
+        py.write_text("", encoding="utf-8")
+        (slot / ".install-complete.json").write_text("{}", encoding="utf-8")
+    (root / "current-version").write_text("1.42.5-dev1\n", encoding="utf-8")
+
+    real_iterdir = Path.iterdir
+    iterdir_calls: list[Path] = []
+
+    def _spy_iterdir(self: Path) -> Iterator[Path]:
+        if self == versions:
+            iterdir_calls.append(self)
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", _spy_iterdir)
+    assert apr._select_complete_slot(root) == active.resolve()
+    assert iterdir_calls == []
+
+    # Removing the active marker falls back to enumerating versions/.
+    (root / "current-version").unlink()
+    assert apr._select_complete_slot(root) == active.resolve()
+    assert len(iterdir_calls) == 1
+
+
+def test_missing_default_runtime_home_does_not_repeat_discovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """When _default_runtime_home() returns None, snapshot and watch_title_cache skip redundant scans."""
+    from worktree_manager import terminal_bridge_cache
+
+    resolve_calls = 0
+    resident_calls = 0
+
+    def _none_home() -> Path | None:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return None
+
+    def _fail_resident(*_a: Any, **_kw: Any) -> dict[str, Any] | None:
+        nonlocal resident_calls
+        resident_calls += 1
+        return None
+
+    monkeypatch.setattr(terminal_bridge, "_default_runtime_home", _none_home)
+    monkeypatch.setattr(terminal_bridge, "_resident_call", _fail_resident)
+
+    snap = terminal_bridge.read_warm_snapshot("demo-proj")
+    assert snap["ok"] is False
+    assert resolve_calls == 1
+    assert resident_calls == 0
+
+    resolve_calls = 0
+    sleeps: list[float] = []
+    res = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "missing.json",
+        interval_s=0.1,
+        max_iterations=2,
+        sleep_fn=lambda sec, _ev: sleeps.append(sec),
+    )
+    assert res["ok"] is False
+    assert resolve_calls == 2
+    assert resident_calls == 0
+    assert len(sleeps) == 1
+
+
 
 
 

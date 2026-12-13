@@ -145,11 +145,14 @@ def open_tab_coordinated(
         if result.get("ok") is True and type(pane_id) is int and tab_title and tab_title != creation_title:
             title_res = terminal_caller({"op": "set_title", "pane_id": pane_id, "title": tab_title})
             if title_res.get("ok") is not True:
+                err = title_res.get("error")
+                if isinstance(err, Mapping) and err.get("code") == "unsupported-op":
+                    return {**result, "title_applied": False, "unsupported_ops": ["set_title"]}
                 return {
                     **result,
                     "ok": False,
                     "title_applied": False,
-                    "error": title_res.get("error") or {
+                    "error": err or {
                         "code": "title-update-failed",
                         "message": f"opened pane {pane_id}, but updating tab title failed",
                     },
@@ -486,6 +489,8 @@ def watch_title_cache(
     write_failed = False
     periodic_interval = max(0.05, float(interval_s))
     reconnect_backoff = min(periodic_interval, 1.0)
+    cache_default_home = runtime_home is None and snapshot_reader is None
+    cached_home: Path | None = None
     feed = _PersistentFeedClient(project, runtime_home=runtime_home)
 
     try:
@@ -493,7 +498,18 @@ def watch_title_cache(
             if stop_event is not None and stop_event.is_set():
                 break
             iterations += 1
-            snap = reader(project, runtime_home=runtime_home)
+            if cache_default_home:
+                if cached_home is None:
+                    cached_home = terminal_bridge._default_runtime_home()
+                effective_home = cached_home
+                feed._runtime_home = effective_home
+                snap = (
+                    reader(project, runtime_home=effective_home)
+                    if effective_home is not None
+                    else {"ok": False, "entries": []}
+                )
+            else:
+                snap = reader(project, runtime_home=runtime_home)
             read_ok = bool(snap.get("ok"))
             write_failed = False
             if read_ok:
@@ -512,18 +528,21 @@ def watch_title_cache(
 
             if not read_ok:
                 feed.close()
+                cached_home = None
                 sleeper(reconnect_backoff, stop_event)
                 reconnect_backoff = min(300.0, reconnect_backoff * 2.0)
                 continue
 
             if feed._sock is None:
                 if not feed.connect(timeout_s=periodic_interval, stop_event=stop_event):
+                    cached_home = None
                     sleeper(reconnect_backoff, stop_event)
                     reconnect_backoff = min(300.0, reconnect_backoff * 2.0)
                     continue
 
             outcome = feed.wait_for_commit_or_interval(interval_s=periodic_interval, stop_event=stop_event)
             if outcome == "disconnected":
+                cached_home = None
                 sleeper(reconnect_backoff, stop_event)
                 reconnect_backoff = min(300.0, reconnect_backoff * 2.0)
             else:

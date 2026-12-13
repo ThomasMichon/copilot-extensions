@@ -18,19 +18,22 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .handoff_prompt_receipt_control import unique_object
+from .json_contract import unique_object
+from .terminal_control_drivers import (
+    DRIVER_NAMES as DRIVER_NAMES, ENV_TERMINAL_DRIVER as ENV_TERMINAL_DRIVER,
+    KonsoleBackend as KonsoleBackend, NullTerminalBackend as NullTerminalBackend,
+    TabbyBackend as TabbyBackend, WindowsTerminalBackend as WindowsTerminalBackend,
+    backend_supported_ops as backend_supported_ops,
+    discover_available_drivers as discover_available_drivers,
+    resolve_terminal_backend as resolve_terminal_backend,
+)
 from .terminal_control_state import ReceiptStoreUnavailable, TerminalControlStateStore
 from .terminal_control_wezterm import (
-    DEFAULT_COMMAND_TIMEOUT_S as DEFAULT_COMMAND_TIMEOUT_S,
-    ENV_WEZTERM_BIN as ENV_WEZTERM_BIN,
-    SubprocessRunner as SubprocessRunner,
-    TerminalBackend as TerminalBackend,
-    TerminalControlError as TerminalControlError,
-    TerminalPane as TerminalPane,
-    WezTermCliBackend as WezTermCliBackend,
-    discover_wezterm_binary as discover_wezterm_binary,
-    infer_machine_tag as infer_machine_tag,
-    infer_worktree_id as infer_worktree_id,
+    DEFAULT_COMMAND_TIMEOUT_S as DEFAULT_COMMAND_TIMEOUT_S, ENV_WEZTERM_BIN as ENV_WEZTERM_BIN,
+    SubprocessRunner as SubprocessRunner, TerminalBackend as TerminalBackend,
+    TerminalControlError as TerminalControlError, TerminalPane as TerminalPane,
+    WezTermCliBackend as WezTermCliBackend, discover_wezterm_binary as discover_wezterm_binary,
+    infer_machine_tag as infer_machine_tag, infer_worktree_id as infer_worktree_id,
     normalize_pane_cwd as normalize_pane_cwd,
 )
 
@@ -51,17 +54,8 @@ SUPPORTED_OPS = frozenset({"capabilities", "list", "open", "focus", "close", "se
 _LIST_FIELDS = frozenset({"contract_version", "op", "worktree_id", "workspace", "window_id"})
 _CAPABILITIES_FIELDS = frozenset({"contract_version", "op"})
 _OPEN_FIELDS = frozenset({
-    "contract_version",
-    "op",
-    "argv",
-    "cwd",
-    "window_id",
-    "new_window",
-    "workspace",
-    "tab_title",
-    "worktree_id",
-    "operation_key",
-    "timeout_s",
+    "contract_version", "op", "argv", "cwd", "window_id", "new_window",
+    "workspace", "tab_title", "worktree_id", "operation_key", "timeout_s",
 })
 _RECEIPT_TTL_S = 300.0
 _MAX_RECEIPTS = 256
@@ -174,7 +168,15 @@ class TerminalControlRuntime:
         state_path: Path | None = None,
     ) -> None:
         self._lock = threading.Lock()
-        self._backend: TerminalBackend = backend if backend is not None else WezTermCliBackend()
+        self._config_error: str | None = None
+        if backend is not None:
+            self._backend: TerminalBackend = backend
+        else:
+            try:
+                self._backend = resolve_terminal_backend()
+            except TerminalControlError as exc:
+                self._backend = NullTerminalBackend()
+                self._config_error = str(exc)
         self._admitted = admitted
         self._closed: str | None = "unready"
         self._state_store = TerminalControlStateStore(
@@ -188,6 +190,7 @@ class TerminalControlRuntime:
     def set_backend(self, backend: TerminalBackend) -> None:
         with self._lock:
             self._backend = backend
+            self._config_error = None
 
     def activate(self) -> None:
         with self._lock:
@@ -466,29 +469,28 @@ class TerminalControlRuntime:
                     ):
                         cached_res = existing_rec["result"]
                         stored_inc = existing_rec.get("incarnation")
-                        current_inc = backend.incarnation()
                         cached_pid = cached_res.get("pane_id")
-                        # Validate replay strictly by stable mux incarnation + live pane_id
-                        # (never mutable tab titles) so renames or partial title failures still replay,
-                        # while mux restarts or unobservable mux identity fail closed.
-                        stale = (
-                            not isinstance(stored_inc, str)
-                            or not stored_inc
-                            or not isinstance(current_inc, str)
-                            or not current_inc
-                            or stored_inc != current_inc
-                            or type(cached_pid) is not int
-                        )
-                        if not stale:
-                            try:
-                                live_panes, list_inc = self._list_panes_snapshot(
-                                    backend, timeout_s=max(0.1, deadline - time.monotonic()),
-                                )
-                            except TerminalControlError:
-                                stale = True
-                            else:
-                                if list_inc != stored_inc or not any(p.pane_id == cached_pid for p in live_panes):
+                        # Replay launch-only acks directly without contacting the terminal;
+                        # retain live-pane + incarnation validation whenever pane_id is tracked.
+                        if cached_res.get("launched") is True and cached_pid is None and stored_inc is None:
+                            stale = False
+                        else:
+                            current_inc = backend.incarnation()
+                            stale = (
+                                not isinstance(stored_inc, str) or not stored_inc
+                                or not isinstance(current_inc, str) or not current_inc
+                                or stored_inc != current_inc or type(cached_pid) is not int
+                            )
+                            if not stale:
+                                try:
+                                    live_panes, list_inc = self._list_panes_snapshot(
+                                        backend, timeout_s=max(0.1, deadline - time.monotonic()),
+                                    )
+                                except TerminalControlError:
                                     stale = True
+                                else:
+                                    if list_inc != stored_inc or not any(p.pane_id == cached_pid for p in live_panes):
+                                        stale = True
                         if stale:
                             stale_err = error_envelope(
                                 "stale-receipt",
@@ -588,7 +590,7 @@ class TerminalControlRuntime:
         except TerminalControlError as exc:
             err = error_envelope(exc.code, str(exc))
             if claimed_key and scoped_key is not None:
-                if not attempted_spawn or exc.code == "backend-unavailable":
+                if not attempted_spawn or exc.code in {"backend-unavailable", "unsupported-op", "invalid-request"}:
                     self._release_unattempted_key(scoped_key, deadline=deadline)
                 else:
                     self._finalize_key(
@@ -811,18 +813,27 @@ class TerminalControlRuntime:
             if not isinstance(op, str) or op not in SUPPORTED_OPS:
                 raise TerminalControlError(f"unsupported terminal-control op: {op!r}")
 
+            backend_ops = backend_supported_ops(backend)
             if op == "capabilities":
                 if set(payload) - _CAPABILITIES_FIELDS:
                     raise TerminalControlError("unexpected fields for capabilities")
-                return {
-                    "ok": True,
-                    "contract_version": CONTRACT_VERSION,
-                    "capability": CAPABILITY,
-                    "backend": backend.name,
-                    "available": backend.is_available(),
-                    "executable": backend.executable_path(),
-                    "ops": sorted(SUPPORTED_OPS),
+                cap_res: dict[str, Any] = {
+                    "ok": True, "contract_version": CONTRACT_VERSION, "capability": CAPABILITY,
+                    "backend": backend.name, "available": backend.is_available(),
+                    "executable": backend.executable_path(), "ops": sorted(backend_ops),
+                    "available_drivers": discover_available_drivers(),
                 }
+                if self._config_error is not None:
+                    cap_res["config_error"] = self._config_error
+                return cap_res
+
+            if self._config_error is not None:
+                raise TerminalControlError(self._config_error, code="invalid-request")
+            if op not in backend_ops:
+                raise TerminalControlError(
+                    f"terminal backend {backend.name!r} does not support {op!r}",
+                    code="unsupported-op",
+                )
 
             if op == "list":
                 if set(payload) - _LIST_FIELDS:

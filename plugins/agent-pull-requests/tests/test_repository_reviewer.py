@@ -226,7 +226,31 @@ def test_refresh_restart_candidate_and_conflict_keep_their_actual_cause_ages(tmp
     ({"reviews_complete": False}, None, "review-activity-unavailable"),
     ({"reviews_complete": None}, None, "review-activity-unavailable"),
     ({"reviews": [verdict(commit_id=HEAD)]}, None, "reviewed-base-unknown"),
-    ({"reviews": [verdict(dismissed=True)]}, None, "review-dismissed"),
+    ({"reviews": [verdict(commit_id=HEAD, state="REQUEST_CHANGES")]}, None, None),
+    ({"reviews": [verdict(commit_id=HEAD, state="CHANGES_REQUESTED")]}, None, None),
+    (
+        {
+            "reviews": [
+                verdict(id=9, commit_id=HEAD, state="REQUEST_CHANGES", submitted_at="1970-01-01T00:00:01Z"),
+                verdict(id=10, commit_id=HEAD, state="COMMENTED", submitted_at="1970-01-01T00:00:02Z"),
+            ]
+        },
+        None,
+        None,
+    ),
+    (
+        {
+            "reviews": [
+                verdict(id=9, commit_id=HEAD, state="REQUEST_CHANGES", submitted_at="1970-01-01T00:00:01Z"),
+                verdict(id=10, commit_id=OLD, state="APPROVED", submitted_at="1970-01-01T00:00:02Z"),
+            ]
+        },
+        None,
+        "reviewed-base-unknown",
+    ),
+    ({"reviews": [verdict(dismissed=True, commit_id=HEAD)]}, None, "review-dismissed"),
+    ({"reviews": [verdict(dismissed=True, commit_id=OLD)]}, "initial_verdict", None),
+    ({"reviews": [verdict(dismissed=True, state="DISMISSED", commit_id=OLD)]}, "initial_verdict", None),
     ({"reviews": [verdict(submitted_at="unknown")]}, None, "review-activity-unavailable"),
     ({"reviews": [verdict(state="unknown")]}, None, "review-activity-unavailable"),
     ({"reviews": [verdict(commit_id="")]}, None, "review-activity-unavailable"),

@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import os
+import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -142,6 +143,13 @@ def _find_entry(
     return None, None
 
 
+def _is_unsupported_op(resp: Any) -> bool:
+    if not isinstance(resp, dict) or resp.get("ok") is True:
+        return False
+    err = resp.get("error")
+    return isinstance(err, dict) and err.get("code") == "unsupported-op"
+
+
 def _run_jump(
     project: str,
     worktree_id: str,
@@ -161,7 +169,8 @@ def _run_jump(
     panes_resp = terminal_bridge.call_resident_terminal_control(
         {"op": "list", "worktree_id": worktree_id}, timeout=max(timeout, 5.0),
     )
-    if panes_resp.get("ok") is not True:
+    list_unsupported = _is_unsupported_op(panes_resp)
+    if panes_resp.get("ok") is not True and not list_unsupported:
         return {"ok": False, "action": "focus-failed", "worktree_id": worktree_id, "error": panes_resp.get("error")}
 
     raw_entries = snap.get("entries")
@@ -169,7 +178,7 @@ def _run_jump(
     duplicate_wt_ids, duplicate_tags = terminal_bridge._origin_collision_sets(
         [e for e in all_entries if isinstance(e, dict)]
     )
-    raw_panes_val = panes_resp.get("panes")
+    raw_panes_val = panes_resp.get("panes") if not list_unsupported else []
     raw_panes: list[Any] = raw_panes_val if isinstance(raw_panes_val, list) else []
     matching_panes = [
         p for p in raw_panes
@@ -189,7 +198,8 @@ def _run_jump(
         )
         if focused.get("ok") is True:
             return {"ok": True, "action": "focused", "worktree_id": worktree_id, "result": focused}
-        return {"ok": False, "action": "focus-failed", "worktree_id": worktree_id, "error": focused.get("error")}
+        if not _is_unsupported_op(focused):
+            return {"ok": False, "action": "focus-failed", "worktree_id": worktree_id, "error": focused.get("error")}
 
     # Never fall back to automatic resume for parked recovery/reopen-tab entries.
     is_parked_target = not entry.get("mux_live") and (
@@ -214,20 +224,41 @@ def _run_jump(
             "ok": False,
             "error": {"code": "unavailable", "message": f"no usable attach command for {worktree_id!r}"},
         }
-    opened = terminal_bridge.open_tab_idempotent(
-        project=project,
-        origin_env_id=str(entry.get("origin_env_id") or ""),
-        worktree_id=worktree_id,
-        argv=argv,
-        tab_title=str(entry.get("tab_title") or worktree_id),
-        terminal_caller=lambda payload: terminal_bridge.call_resident_terminal_control(
-            payload, timeout=max(timeout, 5.0),
-        ),
-        entry=entry,
-        duplicate_wt_ids=duplicate_wt_ids,
-        duplicate_tags_for_wt=duplicate_tags,
-        explicit_origin=origin_env_id is not None,
-    )
+    if list_unsupported:
+        # Open-only drivers replay launch-only acks for matching operation_keys without
+        # knowing whether a prior tab was closed; mint a fresh key per explicit jump
+        # and use the stable creation title (omitting extra codenames before worktree_id).
+        jump_key = f"wt-jump:{secrets.token_hex(8)}"
+        creation_title = terminal_bridge_cache._stable_creation_title(
+            str(entry.get("tab_title") or worktree_id),
+            worktree_id,
+            str(entry.get("origin_env_id") or ""),
+        )
+        opened = terminal_bridge.call_resident_terminal_control(
+            {
+                "op": "open",
+                "argv": list(argv),
+                "tab_title": creation_title,
+                "worktree_id": worktree_id,
+                "operation_key": jump_key,
+            },
+            timeout=max(timeout, 5.0),
+        )
+    else:
+        opened = terminal_bridge.open_tab_idempotent(
+            project=project,
+            origin_env_id=str(entry.get("origin_env_id") or ""),
+            worktree_id=worktree_id,
+            argv=argv,
+            tab_title=str(entry.get("tab_title") or worktree_id),
+            terminal_caller=lambda payload: terminal_bridge.call_resident_terminal_control(
+                payload, timeout=max(timeout, 5.0),
+            ),
+            entry=entry,
+            duplicate_wt_ids=duplicate_wt_ids,
+            duplicate_tags_for_wt=duplicate_tags,
+            explicit_origin=origin_env_id is not None,
+        )
     if opened.get("ok") is True:
         return {"ok": True, "action": "opened", "worktree_id": worktree_id, "result": opened}
     out_err: dict[str, Any] = {"ok": False, "action": "open-failed", "worktree_id": worktree_id, "error": opened.get("error")}
@@ -407,14 +438,38 @@ def main(argv: list[str]) -> int:
         )
         return 1
     panes_resp = terminal_bridge.call_resident_terminal_control({"op": "list"}, timeout=max(args.timeout, 5.0))
+    list_unsupported = _is_unsupported_op(panes_resp)
     if panes_resp.get("ok") is True and isinstance(panes_resp.get("panes"), list):
         panes = panes_resp["panes"]
+    elif list_unsupported:
+        panes = []
     elif not dry_run:
         _emit(panes_resp, as_json=as_json)
         return 1
     else:
         panes = []
 
+    if list_unsupported:
+        empty_plan = terminal_bridge.TabReconcilePlan((), (), ())
+        _emit(
+            {
+                "ok": True,
+                "dry_run": dry_run,
+                "skipped": True,
+                "list_supported": False,
+                "unsupported_ops": ["list"],
+                "reason": "unsupported-op",
+                "message": (
+                    "active terminal driver does not support live pane listing; "
+                    "skipping tab reconciliation to avoid opening duplicate tabs"
+                ),
+                "plan": empty_plan.to_dict(),
+                "applied": [],
+                "errors": [],
+            },
+            as_json=as_json,
+        )
+        return 0
     plan = terminal_bridge.plan_tab_reconcile(
         snap.get("entries") or [],
         panes,

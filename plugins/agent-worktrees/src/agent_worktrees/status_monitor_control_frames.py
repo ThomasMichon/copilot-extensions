@@ -7,7 +7,6 @@ import secrets
 import select
 import socketserver
 import sys
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
@@ -15,6 +14,7 @@ if TYPE_CHECKING:
 
 from . import fleet_mirror as fleet_mirror_mod
 from . import fleet_mirror_transport as fleet_mirror_tx
+from .json_contract import unique_object
 from . import owner_observation_transport as observations
 from . import owner_observation_contract as observation_contract
 from . import status_monitor_recovery_contract as guarded_recovery
@@ -23,8 +23,7 @@ from . import terminal_control as terminal_ctrl
 
 def handle_control_request(
     handler: socketserver.StreamRequestHandler, *,
-    read_timeout_s: float, receipt_action: str, frame_bytes: int,
-    unique_object: Callable[[list[tuple[str, Any]]], dict[str, Any]],
+    read_timeout_s: float,
 ) -> None:
     """Handle one authenticated request using the server owner's dispatchers."""
     current_read = None
@@ -106,17 +105,6 @@ def handle_control_request(
                 }
                 handler.wfile.write(agenda_contract.encode(reply).encode("utf-8") + b"\n")
                 return
-        if action == receipt_action and (
-            len(raw) > frame_bytes or not raw.endswith(b"\n")
-            or set(request) != {"version", "token", "action", "payload"}
-            or type(request.get("version")) is not int or request["version"] != 1
-        ):
-            handler.wfile.write(b'{"version":1,"result":{"contractVersion":1,'
-                                b'"status":"unavailable","reason":"invalid-frame",'
-                                b'"replayed":false,"subject":null,"owner":null}}\n')
-            return
-        if action == receipt_action:
-            request = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
         if action == guarded_recovery.ACTION:
             request = guarded_recovery.decode_request(raw)
         payload = request.get("payload")
@@ -175,10 +163,6 @@ def handle_control_request(
         encoded = json.dumps(
             {"version": 1, "result": result}, separators=(",", ":"), ensure_ascii=False,
         ).encode("utf-8") + b"\n"
-        if action == receipt_action and len(encoded) > frame_bytes:
-            encoded = (b'{"version":1,"result":{"contractVersion":1,'
-                       b'"status":"unknown","reason":"response-too-large",'
-                       b'"replayed":false,"subject":null,"owner":null}}\n')
         handler.wfile.write(encoded)
     except guarded_recovery.RecoveryUnavailable as exc:
         handler.wfile.write(guarded_recovery.encode_result(guarded_recovery.refused(str(exc))))

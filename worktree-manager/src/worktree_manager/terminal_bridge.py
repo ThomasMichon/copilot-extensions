@@ -650,12 +650,16 @@ def read_warm_snapshot(
     """Read unified local + mirrored remote worktrees from resident ``status-monitor``."""
     safe_project = _validate_safe_token(project, _SAFE_PROJECT_RE, "project")
     caller = resident_caller if resident_caller is not None else _resident_call
-
+    resolved_home = _default_runtime_home() if (runtime_home is None and resident_caller is None) else runtime_home
+    if runtime_home is None and resident_caller is None and resolved_home is None:
+        return {
+            "ok": False, "contract_version": 1, "project": safe_project,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "local_available": False, "mirror_available": False, "peers": [], "entries": [],
+        }
     local_resp = caller(
-        "worktrees-read",
-        {"contract_version": 1, "project": safe_project},
-        runtime_home=runtime_home,
-        timeout=timeout,
+        "worktrees-read", {"contract_version": 1, "project": safe_project},
+        runtime_home=resolved_home, timeout=timeout,
     )
     local_available = bool(isinstance(local_resp, dict) and local_resp.get("ok") is True)
     entries: list[TerminalWorktreeEntry] = []
@@ -672,21 +676,16 @@ def read_warm_snapshot(
                 if not isinstance(raw, Mapping):
                     continue
                 entry = _entry_from_row(
-                    raw,
-                    project=safe_project,
-                    is_local=True,
-                    reporting_context=local_reporter,
-                    manager_command=manager_command,
+                    raw, project=safe_project, is_local=True,
+                    reporting_context=local_reporter, manager_command=manager_command,
                 )
                 if entry is not None:
                     seen_keys.add((entry.origin_env_id, entry.project, entry.worktree_id))
                     entries.append(entry)
 
     mirror_resp = caller(
-        "fleet-mirror-read",
-        {"contract_version": 1, "project": safe_project},
-        runtime_home=runtime_home,
-        timeout=timeout,
+        "fleet-mirror-read", {"contract_version": 1, "project": safe_project},
+        runtime_home=resolved_home, timeout=timeout,
     )
     mirror_available = bool(isinstance(mirror_resp, dict) and mirror_resp.get("ok") is True)
     peers: list[dict[str, Any]] = []
@@ -704,7 +703,7 @@ def read_warm_snapshot(
                             peer_reporters[origin_key] = parse_reporting_context(peer_obj)
                         except ValueError:
                             peer_reporters[origin_key] = None
-        roster_entries = _load_project_machine_roster(safe_project, runtime_home=runtime_home)
+        roster_entries = _load_project_machine_roster(safe_project, runtime_home=resolved_home)
         raw_mirror_rows = mirror_resp.get("worktrees")
         if isinstance(raw_mirror_rows, list):
             for wrapper in raw_mirror_rows:
@@ -967,6 +966,7 @@ def apply_tab_reconcile(
     dup_tags = {k: set(v) for k, v in plan.duplicate_tags_for_wt}
     applied: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
+    unsupported_ops: set[str] = set()
     for item in (*plan.open_background_mux, *plan.open_parked_recovery):
         res = open_tab_idempotent(
             project=project or "default", origin_env_id=str(item.get("origin_env_id") or ""),
@@ -976,6 +976,7 @@ def apply_tab_reconcile(
         )
         if res.get("ok") is True:
             applied.append({"action": item["reason"], "worktree_id": item["worktree_id"], "result": res})
+            unsupported_ops.update(op for op in (res.get("unsupported_ops") or ()) if isinstance(op, str) and op)
         else:
             err_rec: dict[str, Any] = {"action": item["reason"], "worktree_id": item["worktree_id"], "error": res.get("error")}
             if type(res.get("pane_id")) is int:
@@ -986,5 +987,12 @@ def apply_tab_reconcile(
         if res.get("ok") is True:
             applied.append({"action": "set_title", "pane_id": item["pane_id"], "title": item["title"]})
         else:
-            errors.append({"action": "set_title", "pane_id": item["pane_id"], "error": res.get("error")})
-    return {"ok": len(errors) == 0, "dry_run": False, "plan": plan.to_dict(), "applied": applied, "errors": errors}
+            err = res.get("error")
+            if isinstance(err, Mapping) and err.get("code") == "unsupported-op":
+                unsupported_ops.add("set_title")
+            else:
+                errors.append({"action": "set_title", "pane_id": item["pane_id"], "error": err})
+    outcome: dict[str, Any] = {"ok": len(errors) == 0, "dry_run": False, "plan": plan.to_dict(), "applied": applied, "errors": errors}
+    if unsupported_ops:
+        outcome["unsupported_ops"] = sorted(unsupported_ops)
+    return outcome

@@ -1667,6 +1667,13 @@ def test_bare_noninteractive_project_lists_not_launches(monkeypatch: pytest.Monk
     assert rc == 0
     assert dispatched["v"] == ["list"]
 
+    # Active agent session (`COPILOT_AGENT_SESSION_ID` set) still permits safe
+    # noninteractive listing without returning 2.
+    dispatched["v"] = None
+    monkeypatch.setenv("COPILOT_AGENT_SESSION_ID", "session-safe-listing")
+    assert m.main([]) == 0
+    assert dispatched["v"] == ["list"]
+
 
 def test_bare_noninteractive_no_project_shows_help(monkeypatch: pytest.MonkeyPatch) -> None:
     """A bare invocation with no attached terminal and no resolvable project

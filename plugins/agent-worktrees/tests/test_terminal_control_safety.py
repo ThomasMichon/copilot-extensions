@@ -3,12 +3,31 @@
 from __future__ import annotations
 
 import json
+import os
+import socket
 import sqlite3
 import subprocess
 import threading
 import time
 from pathlib import Path
 from typing import Any
+
+
+def _make_mock_sock(path: Path) -> None:
+    if os.path.lexists(path):
+        path.unlink()
+    if os.name == "nt":
+        path.write_text("", encoding="utf-8")
+        return
+    af_unix = int(getattr(socket, "AF_UNIX"))
+    srv = socket.socket(af_unix, socket.SOCK_STREAM)
+    prev = os.getcwd()
+    try:
+        os.chdir(path.parent)
+        srv.bind(path.name)
+    finally:
+        os.chdir(prev)
+        srv.close()
 
 import pytest
 
@@ -146,8 +165,8 @@ def test_wezterm_refreshes_stale_unix_socket_across_restarts(
     wez_dir.mkdir(parents=True)
     old_sock = wez_dir / "gui-sock-1001"
     new_sock = wez_dir / "gui-sock-2002"
-    old_sock.write_text("", encoding="utf-8")
-    new_sock.write_text("", encoding="utf-8")
+    _make_mock_sock(old_sock)
+    _make_mock_sock(new_sock)
     fake_bin = tmp_path / "wezterm"
     fake_bin.write_text("stub", encoding="utf-8")
 
@@ -343,8 +362,8 @@ def test_two_mux_pane_not_found_never_blacklists_or_replays_kill_on_other_mux(
     wez_dir.mkdir(parents=True)
     mux1 = wez_dir / "gui-sock-1111"
     mux2 = wez_dir / "gui-sock-2222"
-    mux1.write_text("", encoding="utf-8")
-    mux2.write_text("", encoding="utf-8")
+    _make_mock_sock(mux1)
+    _make_mock_sock(mux2)
     fake_bin = tmp_path / "wezterm"
     fake_bin.write_text("stub", encoding="utf-8")
 
@@ -431,8 +450,8 @@ def test_open_replay_rejects_mux_switch_during_list_and_pins_post_spawn_and_retr
     wez_dir.mkdir(parents=True)
     mux_a = wez_dir / "gui-sock-a"
     mux_b = wez_dir / "gui-sock-b"
-    mux_a.write_text("", encoding="utf-8")
-    mux_b.write_text("", encoding="utf-8")
+    _make_mock_sock(mux_a)
+    _make_mock_sock(mux_b)
     fake_bin = tmp_path / "wezterm"
     fake_bin.write_text("stub", encoding="utf-8")
 
@@ -520,8 +539,8 @@ def test_pane_mutations_fail_closed_if_lookup_mux_disappears(
     wez_dir.mkdir(parents=True)
     mux_a = wez_dir / "gui-sock-a"
     mux_b = wez_dir / "gui-sock-b"
-    mux_a.write_text("", encoding="utf-8")
-    mux_b.write_text("", encoding="utf-8")
+    _make_mock_sock(mux_a)
+    _make_mock_sock(mux_b)
     fake_bin = tmp_path / "wezterm"
     fake_bin.write_text("stub", encoding="utf-8")
 
@@ -559,7 +578,7 @@ def test_pane_mutations_fail_closed_if_lookup_mux_disappears(
     assert exc3.value.code == "unavailable"
     # End-to-end through TerminalControlRuntime.handle(): mux A disappears during/after list_panes(),
     # so close/focus/set_title refuse instead of killing/focusing/renaming pane 42 on mux B!
-    mux_a.write_text("", encoding="utf-8")
+    _make_mock_sock(mux_a)
     rt = terminal_control.TerminalControlRuntime(backend=backend)
     rt.activate()
     for req in (
@@ -567,14 +586,14 @@ def test_pane_mutations_fail_closed_if_lookup_mux_disappears(
         {"contract_version": 1, "op": "focus", "worktree_id": "calm-otter-1a2b"},
         {"contract_version": 1, "op": "set_title", "worktree_id": "calm-otter-1a2b", "title": "new"},
     ):
-        mux_a.write_text("", encoding="utf-8")
+        _make_mock_sock(mux_a)
         res = rt.handle(req)
         assert res["ok"] is False
         assert res["error"]["code"] == "unavailable"
     assert mutated == []
 
     # With multiple sockets and no WEZTERM_UNIX_SOCKET, open_pane skips unpinned post-spawn follow-ups
-    mux_a.write_text("", encoding="utf-8")
+    _make_mock_sock(mux_a)
     monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
     follow_calls: list[list[str]] = []
 
@@ -607,7 +626,7 @@ def test_pane_mutations_fail_closed_if_lookup_mux_disappears(
     assert replay_after_unpinned["error"]["code"] == "stale-receipt"
 
     # With multiple sockets and no WEZTERM_UNIX_SOCKET, worktree_id mutations fail closed (unbound lookup_inc=None)
-    mux_a.write_text("", encoding="utf-8")
+    _make_mock_sock(mux_a)
     monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
     multi_mutated: list[list[str]] = []
 

@@ -80,7 +80,6 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
     from . import runtime_monitor_preparation as preparation
     from .runtime_monitor_identity import publish_lock
     from . import repository_map, tracking_write
-    from . import handoff_prompt_receipt_control as receipt_control
     from .owner_observation_transport import (
         HISTORY_ACTION as OBSERVATION_HISTORY_ACTION,
         READ_ACTION as OBSERVATION_READ_ACTION,
@@ -267,11 +266,6 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
     hook_policy = resident_hook_policy_type(hook_client)
     if hook_policy.ready():
         hook_policy.plugin_related_anchors()
-    receipts = receipt_control.for_runtime(
-        status_monitor_runtime._aw_runtime_home(), cast(str, PROCESS_GENERATION),
-        lambda: published_lock and not admission_closed and not shutdown_requested.is_set(),
-        port=lambda: control_server.port,
-    )
 
     def _classify_compute(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
         if os.environ.get("PYTEST_CURRENT_TEST"):
@@ -449,7 +443,6 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
         published_lock = False
         if core.git_ops._windows_observation():
             segment_cache.close_observation_admission()
-        receipts.close_admission()
         worktrees_runtime.close_admission("draining")
         repositories_runtime.close_admission("draining")
         allocation_linker.close_admission()
@@ -534,8 +527,6 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             reasons.append("configuration-owner-read")
         if repositories_runtime.health()["repositories"]["refreshing"]:
             reasons.append("repos-map-producer")
-        if receipts.active_count():
-            reasons.append("prompt-receipt")
         reasons.extend(segment_cache.custody_busy_reasons(worktree_status_runtime))
         return reasons
 
@@ -547,7 +538,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             writers=([tracking_write_server] if tracking_write_server is not None else []) + retired_tracking_write_servers,
             tracking_write=tracking_write, allocation_linker=allocation_linker,
             worktrees_runtime=worktrees_runtime, control_server=control_server,
-            repositories_runtime=repositories_runtime, receipts=receipts, lifecycle_count=lifecycle_count,
+            repositories_runtime=repositories_runtime, lifecycle_count=lifecycle_count,
             segment_cache=segment_cache, worktree_status_runtime=worktree_status_runtime,
         )
 
@@ -575,7 +566,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 return _handle_control("shutdown", {})
         if action == "health":
             health = guarded_recovery.monitor_health(
-                worktrees_runtime, receipts, repositories_runtime, allocations=allocation_linker,
+                worktrees_runtime, repositories_runtime, allocations=allocation_linker,
                 shutdown=shutdown_requested.is_set(), draining=admission_closed,
                 published=published_lock and discovery_published,
             )
@@ -599,8 +590,6 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
         if action == HANDOFF_ACTION:
             with state_lock:
                 return cast(dict[str, Any], handover.accept(status_monitor_cutover.routing_dir(), os.getpid(), payload))
-        if action == receipt_control.ACTION:
-            return cast(dict[str, Any], receipts.handle(payload))
         if action in {"agenda-read", "agenda-publish", "fleet-mirror-read", "fleet-mirror-apply", "terminal-control"}:
             return worktrees_runtime.agenda_handle(action, payload)
         if action in {OBSERVATION_READ_ACTION, OBSERVATION_HISTORY_ACTION}:
@@ -645,7 +634,6 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                         trace.emit("promotion-refused", "fail")
                         wake_event.set()
                         return {"adopted": False, "error": "current-roster authority unavailable"}
-                    receipts.open_admission()
                     if core.git_ops._windows_observation():
                         segment_cache.open_observation_admission()
                     with trace.stage("publish-lock"):
@@ -700,7 +688,6 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                         trace.emit("undrain-refused", "fail")
                         wake_event.set()
                         return {"draining": True, "error": "current-roster authority unavailable"}
-                    receipts.open_admission()
                     if core.git_ops._windows_observation():
                         segment_cache.open_observation_admission()
                     with trace.stage("publish-lock"):
@@ -985,7 +972,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             retire_monitor(
                 close_admission=_close_monitor_admission, repositories_runtime=repositories_runtime,
                 worktrees_runtime=worktrees_runtime, close_request_surfaces=_close_request_surfaces,
-                control_server=control_server, receipts=receipts,
+                control_server=control_server,
                 worktree_status_runtime=worktree_status_runtime, managed_mux_runtime=managed_mux_runtime,
                 lock=lock, original_error=sys.exc_info()[1],
                 allocation_linker=allocation_linker,

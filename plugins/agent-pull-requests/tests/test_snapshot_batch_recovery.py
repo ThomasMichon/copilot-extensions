@@ -254,3 +254,215 @@ def test_staged_recovery_cannot_replace_after_its_authority_changes(
             store, original, lifecycle_checkpoint=lifecycle, expires_at=EXPIRES,
         )
     assert staged and store.path.read_bytes() == before
+
+
+def test_recover_stale_pending_enforces_cooldown_backoff_audit_and_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1000.]
+    store = ReplayStore(
+        tmp_path, "test", clock=lambda: clock[0], repository_cache=True,
+        repository_continuing=True, github_snapshot_batches=True,
+        stale_pending_cooldown_seconds=300,
+    )
+    store.provision()
+    admission = BatchAdmission(store)
+    # Seed an existing primary hold (1600) that recovery must never shorten.
+    first = admission.begin(KEY, expires_at=5000)
+    assert first is not None
+    admission.finish(KEY, first, {
+        "resource": "graphql-primary", "not_before": 1600., "reason": "primary-limit",
+    }, expires_at=5000)
+    clock[0] = 1600.
+    pending = admission.begin(KEY, expires_at=5000)
+    assert pending is not None
+    before_bytes = store.path.read_bytes()
+
+    # Backwards clock and pre-cooldown checks must leave state byte-identical.
+    clock[0] = 1599.
+    assert recovery.recover_stale_pending(
+        store, KEY, cooldown_seconds=300, backoff_seconds=60, expires_at=5000,
+    ) is None
+    clock[0] = 1899.
+    assert recovery.recover_stale_pending(
+        store, KEY, cooldown_seconds=300, backoff_seconds=60, expires_at=5000,
+    ) is None
+    assert store.path.read_bytes() == before_bytes
+    assert not admission.allowed(KEY, query=False, expires_at=5000)
+
+    # At cooldown boundary (1600 + 300 = 1900): transitions to v2 with outcome-unknown
+    # and enforces secondary_until >= 1960 without shortening primary_until.
+    clock[0] = 1900.
+    record = recovery.recover_stale_pending(
+        store, KEY, cooldown_seconds=300, backoff_seconds=60, expires_at=5000,
+    )
+    assert record is not None
+    assert record["key"] == KEY and record["pending"] == pending
+    assert record["observed_at"] == 1600. and record["recorded_at"] == 1900.
+    assert record["primary_until"] == 1600. and record["secondary_until"] == 0
+    assert record["disposition"] == "outcome-unknown"
+    readback = recovery.read_recovery(
+        store, recovery.RecoverySelection(KEY, pending, record["recovery_id"], "retain-unknown"),
+        expires_at=5000,
+    )
+    assert readback == record
+
+    # Still withheld during the explicit post-recovery backoff window (1900..1959).
+    clock[0] = 1959.
+    assert not admission.allowed(KEY, query=False, expires_at=5000)
+    assert admission.begin(KEY, expires_at=5000) is None
+
+    # Re-probe admitted once backoff window elapses (1960).
+    clock[0] = 1960.
+    assert admission.allowed(KEY, query=True, expires_at=5000)
+    second = admission.begin(KEY, expires_at=5000)
+    assert second is not None and second != pending
+
+    # Capacity exhaustion fails closed without pruning prior uncertainty.
+    monkeypatch.setattr(recovery, "MAX_RECOVERIES", 1)
+    clock[0] = 3000.
+    at_capacity = store.path.read_bytes()
+    assert recovery.recover_stale_pending(
+        store, KEY, cooldown_seconds=300, backoff_seconds=60, expires_at=5000,
+    ) is None
+    assert store.path.read_bytes() == at_capacity
+    assert not admission.allowed(KEY, query=False, expires_at=5000)
+
+
+@pytest.mark.parametrize("bad", [True, False, 0, 59, 86_401, 60.0, "300"])
+def test_replay_store_stale_pending_cooldown_validation(tmp_path: Path, bad: Any) -> None:
+    with pytest.raises(ValueError, match="stale_pending_cooldown_seconds"):
+        ReplayStore(
+            tmp_path, "test", repository_cache=True, repository_continuing=True,
+            github_snapshot_batches=True, stale_pending_cooldown_seconds=bad,
+        )
+    with pytest.raises(ValueError, match="selected snapshot batch persistence"):
+        ReplayStore(
+            tmp_path, "test", repository_cache=True, repository_continuing=True,
+            github_snapshot_batches=False, stale_pending_cooldown_seconds=300,
+        )
+
+
+def test_stale_pending_recovery_adds_zero_extra_transactions_on_healthy_and_fenced_polls(
+    tmp_path: Path,
+) -> None:
+    """Work-count guard: healthy, backoff, and pre-cooldown paths match disabled parity."""
+    def run_workload(root: Path, *, cooldown: int | None) -> dict[str, int]:
+        clock = [1000.]
+        store = ReplayStore(
+            root, "test", clock=lambda: clock[0], repository_cache=True,
+            repository_continuing=True, github_snapshot_batches=True,
+            stale_pending_cooldown_seconds=cooldown,
+        )
+        store.provision()
+        tx_count = 0
+        original_tx = store._review_transaction
+
+        def counted_tx(*args: Any, **kwargs: Any) -> Any:
+            nonlocal tx_count
+            tx_count += 1
+            return original_tx(*args, **kwargs)
+
+        store._review_transaction = counted_tx  # type: ignore[method-assign]
+        admission = BatchAdmission(store)
+        counts: dict[str, int] = {}
+
+        # Healthy poll: allowed + begin + finish.
+        tx_count = 0
+        assert admission.allowed_with_stale_check(KEY, query=False, expires_at=5000) == (True, False)
+        op = admission.begin(KEY, expires_at=5000)
+        assert op is not None
+        admission.finish(KEY, op, None, expires_at=5000)
+        counts["healthy"] = tx_count
+
+        # Active secondary backoff poll.
+        op = admission.begin(KEY, expires_at=5000)
+        assert op is not None
+        admission.finish(KEY, op, {
+            "resource": "shared-secondary", "not_before": 1100., "reason": "secondary",
+        }, expires_at=5000)
+        tx_count = 0
+        assert admission.allowed_with_stale_check(KEY, query=False, expires_at=5000) == (False, False)
+        assert admission.begin(KEY, expires_at=5000) is None
+        counts["backoff"] = tx_count
+
+        # Pre-cooldown pending fence poll.
+        clock[0] = 1100.
+        pending = admission.begin(KEY, expires_at=5000)
+        assert pending is not None
+        clock[0] = 1399.
+        tx_count = 0
+        assert admission.allowed_with_stale_check(KEY, query=False, expires_at=5000) == (False, False)
+        assert admission.begin(KEY, expires_at=5000) is None
+        counts["pre_cooldown"] = tx_count
+
+        # Past-cooldown in-place recovery inside begin(): single transaction!
+        clock[0] = 1400.
+        tx_count = 0
+        assert admission.begin(KEY, expires_at=5000) is None
+        counts["begin_past_cooldown"] = tx_count
+        if cooldown is not None:
+            doc = json.loads(store.path.read_bytes())
+            assert doc[VERSION_FIELD] == 2
+            assert len(doc[STATE_FIELD]["recoveries"]) == 1
+            assert doc[STATE_FIELD]["scopes"][0]["pending"] is None
+            assert doc[STATE_FIELD]["scopes"][0]["secondary_until"] == 1460.
+        return counts
+
+    disabled = run_workload(tmp_path / "disabled", cooldown=None)
+    enabled = run_workload(tmp_path / "enabled", cooldown=300)
+    assert enabled == disabled == {
+        "healthy": 3, "backoff": 2, "pre_cooldown": 2, "begin_past_cooldown": 1,
+    }
+
+
+@pytest.mark.parametrize("failure", ["withdrawn", "expired", "backwards", "lock"])
+def test_staged_begin_stale_recovery_cannot_replace_after_authority_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    from single_instance_lease import OperationOwnershipError
+
+    clock = [1000.]
+    store = ReplayStore(
+        tmp_path, "test", clock=lambda: clock[0], repository_cache=True,
+        repository_continuing=True, github_snapshot_batches=True,
+        stale_pending_cooldown_seconds=300,
+    )
+    store.provision()
+    admission = BatchAdmission(store)
+    pending = admission.begin(KEY, expires_at=EXPIRES)
+    assert pending is not None
+    clock[0] = 1300.
+    before = store.path.read_bytes()
+    fsync = os.fsync
+    staged = withdrawn = False
+
+    def interrupt_staging(descriptor: int) -> None:
+        nonlocal staged, withdrawn
+        fsync(descriptor)
+        if staged:
+            return
+        staged = True
+        if failure == "withdrawn":
+            withdrawn = True
+        elif failure == "expired":
+            clock[0] = EXPIRES
+        elif failure == "backwards":
+            clock[0] = 1299.
+        else:
+            replacement = tmp_path / "replacement.lock"
+            replacement.write_bytes(b"")
+            replacement.replace(tmp_path / "watch-replay.lock")
+
+    def checkpoint() -> None:
+        if withdrawn:
+            raise PermissionError("fixture caller withdrawn during staging")
+
+    expected = {
+        "withdrawn": PermissionError, "expired": ReplayCallerExpired,
+        "backwards": ValueError, "lock": OperationOwnershipError,
+    }
+    monkeypatch.setattr(os, "fsync", interrupt_staging)
+    with pytest.raises(expected[failure]):
+        admission.begin(KEY, expires_at=EXPIRES, checkpoint=checkpoint)
+    assert staged and store.path.read_bytes() == before

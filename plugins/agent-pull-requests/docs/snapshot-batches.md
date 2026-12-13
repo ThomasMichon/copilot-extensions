@@ -160,12 +160,35 @@ unknown transport/provider outcome does too: a last earlier quota sample or
 the absence of a backoff field cannot establish the latest send's outcome.
 Completed independent members may still publish their already-valid facts.
 An unresolved operation blocks further provider acquisition for
-that account/API. It is not a timed lease: elapsed time is not proof of the
-provider's unknown throttle result or native settlement. There is no automatic
-pending-marker recovery or clearing command. Preserve
+that account/API. By default it is not a timed lease: elapsed time is not proof
+of the provider's unknown throttle result or native settlement, and there is no
+automatic clearing command. Preserve
 the original state and custody for explicit owner-led reconciliation; do not
 strip the marker, select a different label/root, or retry scalar reads to
 bypass it. Other accounts/providers remain independent.
+
+### Optional bounded cooldown recovery of stale pending fences
+
+Owners that want a single transient read blip (timeout, network reset, or
+truncated transport response) to recover without manual intervention may opt in
+by setting `stale_pending_cooldown_seconds` (an integer from `60` to `86400`)
+on `ReplayStore` or in the standalone local profile alongside
+`github_snapshot_batches: true`. Omission preserves strict manual-only fencing.
+
+When selected, `BatchAdmission` reuses its existing admission transactions
+(`allowed_with_stale_check()` and `begin()`) to check stale-pending eligibility
+with zero extra replay-owner transactions on healthy, backoff, pre-cooldown, or
+capacity-exhausted polls. Once a scope's `pending` marker has aged at least
+`stale_pending_cooldown_seconds` past `observed_at` (never under a backward
+clock), the atomic transition:
+- records the unresolved fence in `recoveries` with `disposition: "outcome-unknown"`
+  (selecting metadata version 2, never evicting past `MAX_RECOVERIES` (64), and
+  failing closed once recovery capacity is exhausted),
+- never shortens existing `primary_until`/`secondary_until` holds or refunds
+  external request allowances, and
+- sets an explicit conservative `secondary_until` backoff window (60 seconds by
+  default) before re-probing, so the recovery cycle itself remains withheld until
+  that backoff elapses.
 
 ## Explicit owner recovery API
 
