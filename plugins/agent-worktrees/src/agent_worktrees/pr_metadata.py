@@ -58,18 +58,25 @@ def update_metadata(config: Config, repo: str, number: int, *, title: str | None
     publication-label operation. Work items accept ``project/id`` strings or
     positive organization-wide integer IDs; reviewers are identity GUIDs.
     """
-    from . import pr_publication_labels as labels
+    from . import auto_attribution, pr_publication_labels as labels
 
     config = labels.activate(config, publication_origin, publication_labels)
+    fallback_marker = (
+        auto_attribution.resolve_publication_marker(repo, pr_number=number, config=config)
+        if body is not None
+        else ""
+    )
     return update(config, repo, number, title=title, description=body,
                   reviewers=reviewers, work_items=work_items,
-                  origin=labels.selected_for_config(config))
+                  origin=labels.selected_for_config(config),
+                  fallback_marker=fallback_marker)
 
 
 def update(config: Config, repo: str, number: int, *, title: str | None = None,
            description: str | None = None, reviewers: tuple[str, ...] = (),
            work_items: tuple[str | int, ...] = (),
-           origin: PublicationOrigin | None = None) -> dict[str, Any]:
+           origin: PublicationOrigin | None = None,
+           fallback_marker: str = "") -> dict[str, Any]:
     """Resolve target policy/auth and update metadata without pushing or creating.
 
     Reviewers are explicit ADO identity GUIDs; work items are organization-wide
@@ -99,6 +106,7 @@ def update(config: Config, repo: str, number: int, *, title: str | None = None,
             reviewers=reviewers, work_items=work_items, origin=origin,
             api_base=prcfg.api_base, token=token,
             wip_title_prefixes=prcfg.wip_title_prefixes,
+            fallback_marker=fallback_marker,
         )
     if prcfg.provider == "github" and operation is None:
         from .providers import github_metadata
@@ -106,7 +114,8 @@ def update(config: Config, repo: str, number: int, *, title: str | None = None,
         return github_metadata.update(
             provider, repo, number, title=title, description=description,
             reviewers=reviewers, work_items=work_items, origin=origin,
-            api_base=prcfg.api_base, token=token, run=providers.run_cli,
+            api_base=prcfg.api_base, token=token,
+            fallback_marker=fallback_marker, run=providers.run_cli,
         )
     if operation is None:
         raise ProviderError(f"{prcfg.provider} does not support author metadata updates")

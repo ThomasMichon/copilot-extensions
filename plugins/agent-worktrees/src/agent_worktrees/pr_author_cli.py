@@ -262,7 +262,7 @@ def _read_feedback_body(args: argparse.Namespace) -> str:
 
 def cmd_comment(args: argparse.Namespace) -> int:
     """Post one explicit candidate-fenced PR comment without silent fallback."""
-    from . import pr_author_feedback, pr_cli
+    from . import auto_attribution, pr_author_feedback, pr_cli
 
     try:
         _, error = pr_cli.require_claimant_worktree("pr-author-comment")
@@ -270,6 +270,10 @@ def cmd_comment(args: argparse.Namespace) -> int:
             raise ValueError(error)
         config = load_author_config(args.config, args.repo, claimant=True)
         body = _read_feedback_body(args)
+        if body.strip():
+            body = auto_attribution.stamp_body(
+                body, args.repo, pr_number=args.number, head_sha=args.expected_head, config=config
+            )
         result = pr_author_feedback.post_comment(
             config, args.repo, args.number,
             expected_head=args.expected_head, operation_id=args.operation_id, body=body,
@@ -285,7 +289,7 @@ def cmd_comment(args: argparse.Namespace) -> int:
 
 def cmd_review(args: argparse.Namespace) -> int:
     """Submit one explicit candidate-fenced PR review without silent fallback."""
-    from . import pr_author_feedback, pr_cli
+    from . import auto_attribution, pr_author_feedback, pr_cli
 
     try:
         _, error = pr_cli.require_claimant_worktree("pr-author-review")
@@ -293,6 +297,10 @@ def cmd_review(args: argparse.Namespace) -> int:
             raise ValueError(error)
         config = load_author_config(args.config, args.repo, claimant=True)
         body = _read_feedback_body(args)
+        if body.strip():
+            body = auto_attribution.stamp_body(
+                body, args.repo, pr_number=args.number, head_sha=args.expected_head, config=config
+            )
         result = pr_author_feedback.submit_review(
             config, args.repo, args.number,
             expected_head=args.expected_head, operation_id=args.operation_id,
@@ -319,7 +327,7 @@ def _read_close_comment(args: argparse.Namespace) -> str | None:
 
 def cmd_close(args: argparse.Namespace) -> int:
     """Close one explicit open PR with --confirm, candidate fence, and receipt readback."""
-    from . import pr_author_close, pr_cli
+    from . import auto_attribution, pr_author_close, pr_cli
 
     has_comment = getattr(args, "comment", None) is not None or getattr(args, "comment_file", None) is not None
     try:
@@ -328,6 +336,10 @@ def cmd_close(args: argparse.Namespace) -> int:
             raise ValueError(error)
         config = load_author_config(args.config, args.repo, claimant=True)
         comment = _read_close_comment(args)
+        if comment is not None and comment.strip():
+            comment = auto_attribution.stamp_body(
+                comment, args.repo, pr_number=args.number, head_sha=args.expected_head, config=config
+            )
         result = pr_author_close.close_pull_request(
             config, args.repo, args.number,
             expected_head=args.expected_head, operation_id=args.operation_id,

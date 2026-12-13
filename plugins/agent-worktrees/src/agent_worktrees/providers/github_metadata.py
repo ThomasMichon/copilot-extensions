@@ -7,7 +7,7 @@ import re
 import subprocess
 from typing import Any, Callable
 
-from .attribution_body import preserve_description, published_marker
+from .attribution_body import published_marker, restore_or_preserve_description
 from .base import ProviderError, reject_copilot_mention
 
 SCHEMA = "agent-worktrees.pr-metadata"
@@ -39,6 +39,7 @@ def update(
     reviewers: tuple[str, ...] = (),
     work_items: tuple[str | int, ...] = (),
     origin: Any = None,
+    fallback_marker: str = "",
     run: Callable[..., subprocess.CompletedProcess[str]],
 ) -> dict[str, Any]:
     """Update selected existing fields, never replaying an uncertain dispatch."""
@@ -128,7 +129,9 @@ def update(
         if title is not None:
             desired["title"] = title
         if description is not None:
-            desired["description"] = preserve_description(initial.get("body") or "", description)
+            desired["description"] = restore_or_preserve_description(
+                initial.get("body") or "", description, fallback_marker=fallback_marker
+            )
     except _FAILURES as exc:
         result["error"] = str(exc)
         return result

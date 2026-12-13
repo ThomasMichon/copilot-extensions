@@ -78,7 +78,7 @@ def published_marker(body: str) -> str | None:
                 ):
                     raise ValueError("Source attribution envelope is malformed")
         elif "worktree" in fields:
-            if set(fields) - {"worktree", "machine", "session", "head"}:
+            if set(fields) - {"worktree", "agent_worktree", "machine", "session", "head"}:
                 raise ValueError("Source attribution has unsupported internal fields")
         else:
             raise ValueError("Source attribution provenance is unsupported")
@@ -86,6 +86,126 @@ def published_marker(body: str) -> str | None:
     if len(markers) > 1:
         raise ValueError("Source attribution is ambiguous; retain one original marker")
     return markers[0] if markers else None
+
+
+_UNQUOTED_SOURCE_COMMENT_RE = re.compile(
+    r"<!--\s*agent-worktrees:source\b[\s\S]*?-->",
+)
+_STANDALONE_LINE_COMMENT_RE = re.compile(
+    r"^[ \t]*<!--\s*agent-worktrees:source\b[\s\S]*?-->[ \t]*(?:\r?\n|$)",
+    re.MULTILINE,
+)
+
+
+def _strip_comments_outside_inline_code(chunk: str) -> str:
+    """Strip ``agent-worktrees:source`` HTML comments outside inline backtick spans."""
+    if "agent-worktrees:source" not in chunk:
+        return chunk
+    parts: list[str] = []
+    pos = 0
+    n = len(chunk)
+    while pos < n:
+        tick = chunk.find("`", pos)
+        if tick == -1:
+            prose = _STANDALONE_LINE_COMMENT_RE.sub("", chunk[pos:])
+            parts.append(_UNQUOTED_SOURCE_COMMENT_RE.sub("", prose))
+            break
+        prose = _STANDALONE_LINE_COMMENT_RE.sub("", chunk[pos:tick])
+        parts.append(_UNQUOTED_SOURCE_COMMENT_RE.sub("", prose))
+        end = tick
+        while end < n and chunk[end] == "`":
+            end += 1
+        width = end - tick
+        close = chunk.find("`" * width, end)
+        if close == -1:
+            parts.append(chunk[tick:end])
+            pos = end
+        else:
+            after = close + width
+            parts.append(chunk[tick:after])
+            pos = after
+    return "".join(parts)
+
+
+def _strip_unquoted_source_comments(body: str) -> str:
+    """Remove top-level source markers while keeping code and quote examples."""
+    if "agent-worktrees:source" not in body:
+        return body
+    lines = body.splitlines(keepends=True)
+    out: list[str] = []
+    prose_buf: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    def flush_prose() -> None:
+        if prose_buf:
+            out.append(_strip_comments_outside_inline_code("".join(prose_buf)))
+            prose_buf.clear()
+
+    for line in lines:
+        stripped_leading = line.lstrip(" ")
+        leading_spaces = len(line) - len(stripped_leading)
+        if not in_fence and leading_spaces <= 3 and stripped_leading.startswith(("```", "~~~")):
+            flush_prose()
+            ch = stripped_leading[0]
+            run = len(stripped_leading) - len(stripped_leading.lstrip(ch))
+            in_fence = True
+            fence_char = ch
+            fence_len = run
+            out.append(line)
+            continue
+        if in_fence:
+            if (
+                leading_spaces <= 3
+                and stripped_leading.startswith(fence_char * fence_len)
+                and not stripped_leading.lstrip(fence_char).strip()
+            ):
+                in_fence = False
+            out.append(line)
+            continue
+        if stripped_leading.startswith(">") or leading_spaces >= 4:
+            flush_prose()
+            out.append(line)
+            continue
+        prose_buf.append(line)
+
+    flush_prose()
+    return "".join(out)
+
+
+def restore_or_preserve_description(
+    current: str,
+    requested: str,
+    *,
+    fallback_marker: str = "",
+) -> str:
+    """Ensure rewritten descriptions retain or restore valid source attribution."""
+    try:
+        original = published_marker(current)
+    except ValueError:
+        original = None
+    effective = original or fallback_marker.strip()
+    if not effective:
+        return preserve_description(current, requested)
+    if published_marker(effective) != effective:
+        raise ValueError("Fallback source attribution marker is malformed")
+    try:
+        supplied = published_marker(requested)
+    except ValueError:
+        supplied = None
+    if supplied == effective:
+        return requested
+    if supplied is not None and original is not None and supplied != original:
+        raise ValueError("Requested description conflicts with the original source attribution")
+    cleaned = _strip_unquoted_source_comments(requested).rstrip(" \t\r\n")
+    newline = "\r\n" if requested.endswith("\r\n") else "\n"
+    composed = (cleaned + newline * 2 + effective + newline) if cleaned else (effective + newline)
+    if published_marker(composed) != effective:
+        raise ValueError(
+            "Description has an open literal boundary; source attribution cannot be retained"
+        )
+    return composed
 
 
 def preserve_description(current: str, requested: str) -> str:

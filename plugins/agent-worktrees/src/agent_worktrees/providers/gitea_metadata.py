@@ -8,7 +8,7 @@ import subprocess
 from typing import Any
 
 from ..pr_contract import _BUILTIN_WIP_PREFIXES, _SERVER_NATIVE_WIP_PREFIXES, title_is_wip
-from .attribution_body import preserve_description, published_marker
+from .attribution_body import published_marker, restore_or_preserve_description
 from .base import ProviderError, reject_copilot_mention
 
 _FAILURES = (ValueError, OSError, ProviderError, subprocess.SubprocessError)
@@ -41,7 +41,8 @@ def update(provider: Any, repo: str, number: int, *,
            api_base: str = "", token: str | None = None,
            title: str | None = None, description: str | None = None,
            reviewers: tuple[str, ...] = (), work_items: tuple[str | int, ...] = (),
-           origin: Any = None, wip_title_prefixes: tuple[str, ...] = ()) -> dict[str, Any]:
+           origin: Any = None, wip_title_prefixes: tuple[str, ...] = (),
+           fallback_marker: str = "") -> dict[str, Any]:
     """Preserve source and draft state, confirming each selected action separately."""
     actions: dict[str, dict[str, Any]] = {
         key: {"status": "not_attempted"}
@@ -111,7 +112,9 @@ def update(provider: Any, repo: str, number: int, *,
             _title_safe(initial["title"], title, initial["draft"], wip_title_prefixes)
             desired["title"] = title
         if description is not None:
-            desired["description"] = preserve_description(initial.get("body") or "", description)
+            desired["description"] = restore_or_preserve_description(
+                initial.get("body") or "", description, fallback_marker=fallback_marker
+            )
     except _FAILURES as exc:
         result["error"] = str(exc)
         return result
