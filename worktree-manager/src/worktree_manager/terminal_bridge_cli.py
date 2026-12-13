@@ -95,8 +95,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_parked.add_argument("--worktree-id", required=True, help="Worktree ID")
     p_parked.add_argument("--machine", default="", help="Machine label")
     p_parked.add_argument("--origin-env-id", default="", help="Origin environment ID")
+    p_parked.add_argument("--remote-env", default="", help="Destination environment (windows/wsl/linux/venue) for remote parked recovery")
     p_parked.add_argument("--ssh-alias", default=None, help="Remote SSH alias for parked remote recovery")
     p_parked.add_argument("--ssh-shell", default=None, help="Remote SSH shell for parked remote recovery")
+    p_parked.add_argument(
+        "--transport-arg",
+        dest="transport_argv",
+        action="append",
+        default=[],
+        help="Repeatable remote SSH/venue transport argv token (e.g. agent-codespaces, copilot, <name>)",
+    )
     p_parked.add_argument("--title", default="", help="Worktree title/codename")
 
     return parser
@@ -293,20 +301,35 @@ def _run_parked_prompt(args: argparse.Namespace) -> int:
         shell_cmd = os.environ.get("SHELL") or ("pwsh" if os.name == "nt" else "/bin/sh")
         return subprocess.call([shell_cmd])
     if choice in {"", "r", "resume"}:
-        is_remote = bool(args.ssh_alias and args.ssh_shell)
+        from . import relocated_launch
+
+        transport_argv = [str(tok) for tok in (getattr(args, "transport_argv", None) or ()) if str(tok)]
+        is_remote = bool(transport_argv or (args.ssh_alias and args.ssh_shell))
+        wrap_script = relocated_launch._relocated_launch_script() if is_remote else None
+        target_env = (
+            str(getattr(args, "remote_env", "") or "").strip()
+            or ("windows" if (not is_remote and os.name == "nt") else "linux")
+        )
         argv = terminal_bridge.build_direct_attach_argv(
             project=args.project,
             worktree_id=args.worktree_id,
             is_local=not is_remote,
-            env="windows" if os.name == "nt" else "linux",
+            env=target_env,
             mux_session=None,
             mux_live=False,
             ssh_alias=args.ssh_alias if is_remote else None,
             ssh_shell=args.ssh_shell if is_remote else None,
+            transport_argv=transport_argv or None,
+            wrap_remote_script=wrap_script,
+            origin_env_id=str(getattr(args, "origin_env_id", "") or ""),
+            machine=str(getattr(args, "machine", "") or ""),
+            tab_title=str(getattr(args, "title", "") or ""),
         )
         if not argv:
             print("error: no usable resume command for parked worktree", file=sys.stderr)
             return 1
+        if is_remote and os.name != "nt":
+            os.execvp(argv[0], argv)
         return subprocess.call(argv)
     return 0
 

@@ -15,7 +15,6 @@ import os
 import re
 import select
 import socket
-import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -25,7 +24,16 @@ from typing import Any
 
 from machine_transport import resolve_machine_selection, resolve_ssh_target
 
-from . import agent_plugin_runtime, harness_state, machine_roster, remote_terminal_launch
+from . import agent_plugin_runtime, harness_state, machine_roster
+from .terminal_bridge_attach import (
+    _SAFE_MUX_SESSION_RE as _SAFE_MUX_SESSION_RE,
+    _SAFE_PROJECT_RE as _SAFE_PROJECT_RE,
+    _SAFE_WORKTREE_ID_RE as _SAFE_WORKTREE_ID_RE,
+    build_direct_attach_argv as build_direct_attach_argv,
+    build_parked_resume_argv as build_parked_resume_argv,
+    validate_safe_token as _validate_safe_token,
+    wrap_remote_attach_argv as wrap_remote_attach_argv,
+)
 from .worktree_reporting_contract import parse_reporting_context
 
 _MAX_FRAME_BYTES = 256 * 1024
@@ -35,9 +43,6 @@ _DEFAULT_TIMEOUT_S = 2.0
 _MAX_TAB_TITLE_LEN = 96
 _PULSE_FRESH_SECS = 90.0
 
-_SAFE_MUX_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_SAFE_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
-_SAFE_WORKTREE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _BADGE_PREFIX_RE = re.compile(r"^\s*\[([^\]]{1,48})\]")
 
 _TERMINAL_STATES = frozenset({"completed", "finalized", "archived", "removed", "merged", "closed"})
@@ -278,98 +283,6 @@ class TerminalWorktreeEntry:
         return data
 
 
-def _validate_safe_token(value: str, pattern: re.Pattern[str], label: str) -> str:
-    text = (value or "").strip()
-    if not pattern.fullmatch(text):
-        raise ValueError(f"invalid {label}: {value!r}")
-    return text
-
-
-def build_direct_attach_argv(
-    *,
-    project: str,
-    worktree_id: str,
-    is_local: bool,
-    env: str,
-    mux_session: str | None,
-    mux_live: bool,
-    ssh_alias: str | None = None,
-    ssh_shell: str | None = None,
-    local_mux_bin: str | None = None,
-    project_command: str | None = None,
-) -> list[str]:
-    """Build a direct zero-Picker attach command for a local or remote worktree."""
-    safe_project = _validate_safe_token(project, _SAFE_PROJECT_RE, "project")
-    safe_wt = _validate_safe_token(worktree_id, _SAFE_WORKTREE_ID_RE, "worktree_id")
-    norm_env = (env or "").strip().lower()
-    is_windows = norm_env in {"win", "windows"} or (not norm_env and os.name == "nt")
-
-    if mux_live and mux_session:
-        safe_session = _validate_safe_token(mux_session, _SAFE_MUX_SESSION_RE, "mux_session")
-        if is_local:
-            mux_bin = local_mux_bin or ("psmux" if is_windows else "tmux")
-            # psmux rejects tmux's '=' exact-match prefix; use bare targets for psmux.
-            is_psmux = Path(mux_bin).stem.lower() == "psmux"
-            target = safe_session if is_psmux else f"={safe_session}"
-            return [mux_bin, "attach-session", "-t", target]
-        alias = (ssh_alias or "").strip()
-        if alias and not alias.startswith("-") and not any(ch.isspace() for ch in alias):
-            shell = (ssh_shell or ("pwsh" if is_windows else "bash")).strip().lower()
-            if shell in {"pwsh", "powershell", "pwsh.exe", "powershell.exe"}:
-                remote_cmd = remote_terminal_launch.shell_command(
-                    shell, ["psmux", "attach-session", "-t", safe_session],
-                )
-            else:
-                remote_cmd = remote_terminal_launch.shell_command(
-                    shell, ["tmux", "attach-session", "-t", f"={safe_session}"],
-                )
-            return ["ssh", "-t", alias, remote_cmd]
-        return []
-
-    if is_local:
-        cmd = (project_command or safe_project).strip()
-        return [cmd, "--worktree-id", safe_wt]
-
-    alias = (ssh_alias or "").strip()
-    if alias and not alias.startswith("-") and not any(ch.isspace() for ch in alias):
-        shell = (ssh_shell or ("pwsh" if is_windows else "bash")).strip().lower()
-        remote_cmd = remote_terminal_launch.shell_command(
-            shell, [safe_project, "--worktree-id", safe_wt],
-        )
-        return ["ssh", "-t", alias, remote_cmd]
-
-    # Remote destination without a usable SSH profile must not silently launch locally.
-    return []
-
-
-def build_parked_resume_argv(
-    *,
-    project: str,
-    worktree_id: str,
-    machine: str = "",
-    title: str = "",
-    origin_env_id: str = "",
-    ssh_alias: str | None = None,
-    ssh_shell: str | None = None,
-    manager_command: Sequence[str] | None = None,
-) -> list[str]:
-    """Build a safe parked-tab prompt command that waits for explicit one-key Resume."""
-    safe_project = _validate_safe_token(project, _SAFE_PROJECT_RE, "project")
-    safe_wt = _validate_safe_token(worktree_id, _SAFE_WORKTREE_ID_RE, "worktree_id")
-    base = list(manager_command) if manager_command else [sys.executable, "-m", "worktree_manager"]
-    argv = [*base, "terminal", "parked-prompt", "--project", safe_project, "--worktree-id", safe_wt]
-    if machine.strip():
-        argv.extend(["--machine", machine.strip()])
-    if origin_env_id.strip():
-        argv.extend(["--origin-env-id", origin_env_id.strip()])
-    if ssh_alias and ssh_shell:
-        argv.extend(["--ssh-alias", ssh_alias.strip(), "--ssh-shell", ssh_shell.strip()])
-    clean_title = re.sub(r"[\r\n\t\x00]+", " ", title or "").strip()
-    if clean_title:
-        argv.extend(["--title", clean_title[:120]])
-    return argv
-
-
 def _normalize_env_label(env: str) -> str:
     norm = (env or "").strip().lower()
     if norm in {"win", "windows", "win32"}:
@@ -423,6 +336,8 @@ def _entry_from_row(
     fallback_env: str = "",
     ssh_alias: str | None = None,
     ssh_shell: str | None = None,
+    transport_argv: Sequence[str] | None = None,
+    wrap_remote_script: Path | None = None,
     manager_command: Sequence[str] | None = None,
     now_utc: datetime | None = None,
 ) -> TerminalWorktreeEntry | None:
@@ -488,6 +403,12 @@ def _entry_from_row(
         recovery_candidate=recovery_candidate,
         mux_live=mux_live,
     )
+    row_transport = transport_argv
+    if row_transport is None:
+        raw_t = row.get("transport_argv")
+        if isinstance(raw_t, (list, tuple)) and all(isinstance(item, str) for item in raw_t):
+            row_transport = list(raw_t)
+    wrap_script = None if is_local else wrap_remote_script
     attach_argv = tuple(
         build_direct_attach_argv(
             project=project,
@@ -498,6 +419,11 @@ def _entry_from_row(
             mux_live=mux_live,
             ssh_alias=ssh_alias,
             ssh_shell=ssh_shell,
+            transport_argv=row_transport,
+            wrap_remote_script=wrap_script,
+            origin_env_id=resolved_origin,
+            machine=machine,
+            tab_title=tab_title,
         )
     )
     is_terminal = lifecycle_status in _TERMINAL_STATES or disposition_state in _TERMINAL_STATES
@@ -515,8 +441,10 @@ def _entry_from_row(
                 machine=machine,
                 title=title or codename,
                 origin_env_id=resolved_origin,
+                remote_env="" if is_local else norm_env,
                 ssh_alias=None if is_local else ssh_alias,
                 ssh_shell=None if is_local else ssh_shell,
+                transport_argv=None if is_local else row_transport,
                 manager_command=manager_command,
             )
         )
@@ -703,6 +631,9 @@ def read_warm_snapshot(
                             peer_reporters[origin_key] = parse_reporting_context(peer_obj)
                         except ValueError:
                             peer_reporters[origin_key] = None
+        from . import relocated_launch
+
+        wrap_script = relocated_launch._relocated_launch_script()
         roster_entries = _load_project_machine_roster(safe_project, runtime_home=resolved_home)
         raw_mirror_rows = mirror_resp.get("worktrees")
         if isinstance(raw_mirror_rows, list):
@@ -715,6 +646,12 @@ def read_warm_snapshot(
                 origin_machine, _, origin_env = origin.partition(":")
                 peer_reporter = peer_reporters.get(origin)
                 alias, shell = _resolve_peer_ssh(roster_entries, origin_machine, origin_env)
+                raw_transport = wt_row.get("transport_argv") or wrapper.get("transport_argv")
+                transport = (
+                    list(raw_transport)
+                    if isinstance(raw_transport, (list, tuple)) and all(isinstance(x, str) for x in raw_transport)
+                    else None
+                )
                 entry = _entry_from_row(
                     wt_row,
                     project=safe_project,
@@ -725,6 +662,8 @@ def read_warm_snapshot(
                     fallback_env=origin_env,
                     ssh_alias=alias,
                     ssh_shell=shell,
+                    transport_argv=transport,
+                    wrap_remote_script=wrap_script,
                     manager_command=manager_command,
                 )
                 if entry is None:
