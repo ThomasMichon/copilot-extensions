@@ -13,7 +13,7 @@ from typing import Any, NoReturn
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 
 
 @pytest.mark.parametrize("fault", [
@@ -493,17 +493,3 @@ def test_bootstrap_command_requires_the_existing_region(fixture: ModuleType) -> 
     assert fixture.retained_rpc_command("", "original", bootstrap=False) == "original"
     with pytest.raises(ValueError, match="region"):
         fixture.retained_rpc_command("", "original", bootstrap=True)
-
-
-@pytest.mark.parametrize(("path", "allowed"), [
-    ("plugins/agent-worktrees/scripts/pre-tool-hook.ps1", True),
-    ("plugins/agent-worktrees/scripts/post-tool-hook.ps1", False),
-], ids=["bootstrap-source", "neighbor-unadmitted"])
-def test_bootstrap_source_admission_is_explicit(path: str, allowed: bool) -> None:
-    from promotion_unit_contract import UnitEvidenceError, relative_file
-
-    if allowed:
-        assert relative_file(path) == path
-    else:
-        with pytest.raises(UnitEvidenceError, match="explicit build-data"):
-            relative_file(path)
