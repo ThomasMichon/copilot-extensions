@@ -1,0 +1,71 @@
+# Architecture, Vision, and CLI-Surface Simplification
+
+## Goal
+
+Realign `copilot-extensions` around crisp, non-contradictory visions and standing invariants; restore `PATH`-first execution with Two-Tier Subsystem + GUID KillSwitch revertibility; triage accreted efforts/issues; and simplify the >1,050 flat CLI subcommands and multi-daemon locks into clean `[DATA]` / `[PROC]` / `[TTY]` noun-verb hierarchies with `--dry-run`, NDJSON streaming, and scriptable outer-loop orchestration—while preserving `~/.copilot-extensions/` start-fresh-then-recover footprints and never stranding live agents.
+
+- **Slug:** `architecture-and-cli-simplification`
+- **Repo:** copilot-extensions
+- **Branch(es):** serial, independently revertible PRs targeting `dev`
+- **Created:** 2026-12-12
+- **Status:** Active
+- **Vision:** `visions/README.md`, `visions/agent-fabric/README.md`, `visions/plugin-services/README.md`, `visions/installer/README.md`
+- **Umbrella issue:** [#16260](https://github.com/ThomasMichon/copilot-extensions/issues/16260)
+
+## Guiding Intent
+
+Pay down conservative patch-on-patch accretion across visions, skills, hooks, and CLIs without breaking active users or ongoing `~/.copilot-extensions/` footprint work (`#7028`). Every behavioral step ships behind a revertible KillSwitch GUID (`~/.copilot-extensions/killswitches.yaml`) with explicit transitional shims (`docs/COMPATIBILITY.md`) so the toolkit can always return to a known-good state in `<1s`.
+
+## Participants
+
+| Participant | Role in this effort | Reached via |
+|-------------|---------------------|-------------|
+| Architecture driver | Meta-skills, invariants, KillSwitches, `PATH`-first flip, corpus triage, and `cli-core` rollout | Managed `copilot-extensions` worktrees against `dev` |
+
+## Coordination
+
+- **Topology:** Independent, review-gated PRs targeting `dev`.
+- **Host (owns PRs):** Architecture driver (`#16260`).
+- **Known-Good Baseline:** `origin/dev` `af4d09d3bc09669b7c3cf8cadefa7bbfef082c26`, `origin/main` `fc204f0a34a081cc83e700562601765b3df50c2e`.
+
+## Context
+
+A full repository census measured 71 components (1.27M non-test LOC), 459 guard/fence/receipt modules (191k LOC), 67 vision READMEs (25.3k lines), >1,050 CLI subcommands (`<3%` `--dry-run`), and 168 active efforts. Standing boundaries live in `docs/INVARIANTS.md`; active transitional bridges vs. retired paradigms (`installation-cells`, plugin self-provisioning, `live-sessions`, `effort-agendas` DB, `mention-guard.mjs`) live in `docs/COMPATIBILITY.md`. Aligns with `source-managed-runtime-installs` (`#7028`) and `reconstructible-runtime-state` (`#7947`).
+
+## Request
+
+1. Audit visions and exposed CLI/hook/extension/daemon surfaces; separate core invariants (`docs/INVARIANTS.md`) and transitional compatibility (`docs/COMPATIBILITY.md`) from pure should-be visions.
+2. Reform `visions`, `efforts`, and `REVIEW.md` so visions replace superseded modes in place (`<=200 lines`), efforts stay lean goal-pinned maps (`<=150 lines`, retiring `effort-agendas`), and *Backport -> Prune -> Blind Re-Derive* replaces patch-on-patch accretion.
+3. Ship unified Subsystem + GUID-table KillSwitches (`~/.copilot-extensions/killswitches.yaml`) and Break-Glass survivability (sacred `copilot`/`session-host`/`sshd` processes, anchor `copilot`, GCM, static SSH).
+4. Restore `PATH`-first agent guidance + real-time `MIGRATION_MAP` CLI re-learning so live agents keep working across local updates without losing tools/services.
+5. Triage open efforts and issues against the non-stale visions.
+6. Deliver shared `libs/cli-core` (`[DATA]`/`[PROC]`/`[TTY]` planes, consequentiality tiers, `--dry-run`, `--format jsonl`, `--stdin` batching, `[TTY]` agent guard, `wt job` artifact tracking) and converge component CLIs/daemons, validated by scripted orchestration drills.
+
+## Plan
+
+### Phase 1 — Invariants, Compatibility, Meta-Skills & Vision Reset (Request 1, 2)
+- [ ] Publish `docs/INVARIANTS.md` and `docs/COMPATIBILITY.md`; supersede retired leaf visions (`installation-cells`, `process-telemetry`, `process-registry`, `status-monitor-singleton`).
+- [ ] Update `envisioning`, `backporting-visions`, `planning-efforts`, `completion-gate.mdc`, and `REVIEW.md` to enforce replace-in-place visions, lean goal-bound efforts, and CLI/guard discipline.
+- [ ] Rewrite oversized core visions (`plugin-services`, `installer`, `agent-fabric`, `agent-worktrees`, `agent-bridge`, `agent-dispatch`, `agent-pull-requests`, `agent-vault`, `agent-machines`, `agent-mcp`, `agent-logger`, `agent-index`, `agent-ssh`, `agent-containers`, `agent-codespaces`, `agent-chat`) to `<=200 lines` each.
+
+### Phase 2 — Unified KillSwitches & `PATH`-First Continuity (Request 3, 4)
+- [ ] Land `libs/killswitch` (`~/.copilot-extensions/killswitches.yaml`, `CE_KILLSWITCH`, `CE_BREAKGLASS`, GUID table + registry, and `killswitch` CLI).
+- [ ] Flip skills, rules, and `sessionStart` guidance back to `PATH`-first (retiring the 13 per-plugin `session-command-catalog` files while retaining active slots for finite PIDs) and wire `MIGRATION_MAP` Re-Learn envelopes.
+
+### Phase 3 — Open Effort & Issue Corpus Triage (Request 5)
+- [ ] Classify and batch-archive superseded and already-landed efforts in `efforts/active/`, preserving `#7028`/`#7947` and consolidating fragmented symptom efforts into per-component v2 tracks.
+
+### Phase 4 — `libs/cli-core`, `wt job` & Component Convergence (Request 6)
+- [ ] Land `libs/cli-core` (`[DATA]`/`[PROC]`/`[TTY]` planes, `[READ]`/`[SAFE]`/`[MUTATE]`/`[DESTRUCTIVE]` tiers, `--dry-run`, `--stdin` NDJSON, `[TTY]` agent refusal) and `wt job` (`$CE_PARENT_CLAIM_REF` artifact capture).
+- [ ] Converge component CLIs and SQLite-WAL local IPC in GUID-gated waves (`agent-remote-driver` + `agent-worktrees` -> `agent-pull-requests` -> `agent-bridge` + `agent-chat` + `agent-dispatch` -> remaining plugins & managers), qualified against the 5 orchestration drills in [`scenarios.md`](scenarios.md).
+
+## Validation Plan
+
+- [ ] `tools/check-skills.py`, `tools/check-plugin-rules.py`, `tools/check-effort-vision-structure.py`, `tools/check-docs-consistency.py`, and `tools/check-promotion-release-scope.py` pass with zero errors.
+- [ ] `tools/run-tests efforts` passes cleanly after meta-skill updates.
+- [ ] Every subsequent runtime phase proves `<1s` GUID KillSwitch revert to prior behavior and passes the 5 scripted orchestration drills defined in [`scenarios.md`](scenarios.md) without stranding live sessions.
+
+## Journal
+
+### 2026-12-12 — Kickoff & Phase 1A Foundation
+- Audited all 67 visions, 71 components, and >1,050 CLI subcommands; opened umbrella `#16260` and authored Phase 1A foundation (`docs/INVARIANTS.md`, `docs/COMPATIBILITY.md`, meta-skills, `REVIEW.md`, and initial leaf supersessions).

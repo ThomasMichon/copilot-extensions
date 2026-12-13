@@ -56,7 +56,7 @@ efforts/
 ```
 
 - **Slug:** kebab-case, descriptive.
-- **Keep the README a lean map (budget ~40 KB).** Agents re-enter the
+- **Keep the README a lean map (hard target `<= 150 lines`).** Agents re-enter the
   `README.md` after every new context window, resumption and merge, so its size
   is paid again each time. Keep each Plan item to one line (state, summary, link
   to detail) and journal PR-by-PR history rather than growing a checkbox. When a
@@ -65,7 +65,7 @@ efforts/
   (`<effort-folder>/<phase>.md`) read only when working that phase. Link out
   *and* back; no orphan sub-docs.
 - **Journal in dated files early.** The Journal is append-only, so it is the
-  one section that grows without bound. Once the inline Journal passes ~100
+  one section that grows without bound. Once the inline Journal passes ~30
   lines, move entries to dated files `<effort-folder>/journal/<YYYY>/MM.DD
   <title>.md`, one per day (or per notable entry), mirroring the archive's date
   scheme. Leave the README Journal section (or `journal.md`) as a **thin

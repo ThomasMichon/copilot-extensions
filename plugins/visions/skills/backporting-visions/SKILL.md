@@ -1,24 +1,19 @@
 ---
 name: backporting-visions
 description: >
-  Derive a north-star vision from a subject that already EXISTS: reverse-engineer
-  the intent its current reality embodies and write it as a deliberate SUPERSET of
-  that reality, so every vision-vs-reality delta is additive (build-out) rather
-  than subtractive (scale-back). Also audits the repo's design/service invariants
-  -- do they guide the new (leaf) vision, and does the subject conform (each
-  nonconformance becomes an additive build-out delta). Use to seed a vision for a
-  built-but-un-envisioned component, repair a vision that lags what was built, or
-  onboard a plugin/service into the visions system. Composes the envisioning skill
-  and planning-efforts; it does not replace them.
+  Derive or reset a north-star vision from an existing component in two modes:
+  (A) Onboarding Superset for a healthy un-envisioned component, or (B)
+  Architecture Reset (Backport -> Prune against adopter invariants -> Blind
+  Re-Derive with transitional shims) to simplify accreted spaghetti and command
+  bloat. Also audits design/service invariant conformance. Composes envisioning
+  and planning-efforts.
   Trigger phrases include:
   - 'backport a vision'
   - 'backport visions from reality'
   - 'reverse-engineer a vision'
   - 'derive a vision from what exists'
-  - 'make the vision a superset of reality'
-  - 'the vision lags reality'
+  - 'prune and redesign from vision'
   - 'audit design/service invariants'
-  - 'do the plugins conform to the invariants'
 ---
 
 # Backporting Visions
@@ -39,14 +34,15 @@ asymmetry — lives in `envisioning` and its
 `visions/README.md` addendum first (organization + linkage), exactly as
 `envisioning` requires.
 
-## The governing property: the vision is a SUPERSET of reality
+## Two backport modes: Onboarding Superset vs. Architecture Reset (Prune & Redesign)
 
-The point of a backport is a specific, load-bearing shape:
+Choose the mode that matches the subject's health before writing:
 
-> The derived vision **covers everything the subject really is** (its embodied,
-> intended capabilities) **and states the north-star intent beyond it** — so the
-> vision→reality delta is **entirely additive**. Driving the delta to closure
-> **builds the subject out**; it never scales it back.
+### Mode A — Onboarding Backport (healthy component lacking a vision: SUPERSET)
+
+> For a healthy, un-envisioned component, the derived vision **covers everything
+> the subject really is** (its embodied, intended capabilities) **and states the
+> north-star intent beyond it** — so the vision→reality delta is **additive**.
 
 This follows directly from the positive/negative-intent asymmetry (`envisioning`
 § *Adding, changing, and removing*):
@@ -56,13 +52,31 @@ This follows directly from the positive/negative-intent asymmetry (`envisioning`
 - **Merely not mentioning** a real capability is **not** a removal order; absence
   is latitude, so an omitted capability is never torn out.
 
-Therefore a vision is a superset **by construction** when you (a) **fold back
-every genuine embodied intent** as a positive Feature/Behavior, and (b) **state a
-negative ONLY when you deliberately want that thing removed**. A backport that
-accidentally omits a real, intended capability merely *stops requiring* it (safe,
-but verify it was intentional); a backport that carelessly writes a Non-Goal the
-subject already violates has smuggled in a **scale-back** — the one outcome this
-flow exists to prevent.
+Therefore an onboarding vision is a superset **by construction** when you
+(a) **fold back every genuine embodied intent** as a positive Feature/Behavior,
+and (b) **state a negative ONLY when you deliberately want that thing removed**.
+
+### Mode B — Simplification / Architecture Reset (*Backport -> Prune -> Blind Re-Derive*)
+
+When an existing component has accumulated patch-on-patch spaghetti, defensive
+guards, or bloated command surfaces, forcing a strict superset preserves the
+disease. Instead, run the three-step reset loop with the operator:
+
+1. **Backport candidly** what the current code and CLI surface actually embody
+   (exposing accidental modes, redundant guards, and scope creep).
+2. **Prune & rewrite the vision (`<= 200 lines`)** to state only the clean target
+   intent, explicitly placing retired cruft into **Non-Goals** (creating
+   deliberate subtractive deltas), checking the result against the adopting
+   repo's standing **Invariants** (resolved via its addendum, e.g.
+   `docs/INVARIANTS.md` when present), and recording any temporary 1–2-release
+   migration shims in its **Compatibility Ledger** (e.g. `docs/COMPATIBILITY.md`
+   when present) rather than inside the vision.
+3. **Blind re-derive** the simplified module or CLI hierarchy from the pruned
+   vision + the adopter's standing invariants + any active transitional
+   obligations from its compatibility ledger + public contract tests (gated by a
+   KillSwitch GUID where live continuity requires an instant revert path),
+   replacing accreted spaghetti cleanly without dropping required migration
+   aliases.
 
 ## The backport procedure
 
@@ -167,12 +181,14 @@ is a review artifact + issues/effort, exactly like any other derived delta.
 
 ## Anti-patterns
 
-- ❌ **Writing a Non-Goal reality already violates, unintentionally.** The signature
-  scale-back bug. Every negative in a backport is a deliberate teardown order —
-  run the superset check.
-- ❌ **Blank-rewrite / regenerate-from-scratch.** A backport describes and extends
-  the *real thing*; it never justifies tearing it down to rebuild (`envisioning`
-  § *Extend before you regenerate* — the stability bias).
+- ❌ **Unintended scale-back during Mode A onboarding.** Every negative in a
+  backport is a deliberate teardown order — confirm subtractive Non-Goals with
+  the operator before committing.
+- ❌ **Patching accreted spaghetti instead of running Mode B.** When a module has
+  accumulated contradictory modes or bloated CLI/guard surfaces, do not enshrine
+  the cruft as a superset; prune the vision against the adopter's standing
+  invariants, record temporary aliases in its compatibility ledger (if used),
+  and re-derive cleanly.
 - ❌ **Weakening an invariant (or the leaf) to match a nonconforming plugin.** A
   conformance gap is a build-out delta, not a vision defect. Only a change in
   *intent* edits an invariant.
