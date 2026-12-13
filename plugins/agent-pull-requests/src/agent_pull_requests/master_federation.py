@@ -747,6 +747,11 @@ class MasterClient:
             raise MasterUnavailableError(
                 "master_identity_mismatch", f"expected {repo!r}, target bound to {binding.repo!r}",
             )
+        if not binding.provider.strip() or not binding.endpoint.strip():
+            raise MasterUnavailableError(
+                "master_identity_mismatch",
+                "target binding is missing provider or endpoint",
+            )
         if not _provider_matches(
             {"provider": binding.provider, "endpoint": binding.endpoint}, expected_provider,
         ):
@@ -756,10 +761,17 @@ class MasterClient:
             )
         response = self.query(target, {"number": number})
         resp_identity = response.get("identity") if isinstance(response, dict) else None
-        if not isinstance(resp_identity, dict) or (
-            str(resp_identity.get("provider") or "").casefold() != binding.provider.casefold()
-            or str(resp_identity.get("endpoint") or "").rstrip("/").casefold()
-            != binding.endpoint.rstrip("/").casefold()
+        resp_provider = (
+            resp_identity.get("provider") if isinstance(resp_identity, dict) else None
+        )
+        resp_endpoint = (
+            resp_identity.get("endpoint") if isinstance(resp_identity, dict) else None
+        )
+        if (
+            not isinstance(resp_provider, str) or not resp_provider.strip()
+            or not isinstance(resp_endpoint, str) or not resp_endpoint.strip()
+            or resp_provider.casefold() != binding.provider.casefold()
+            or resp_endpoint.rstrip("/") != binding.endpoint.rstrip("/")
         ):
             raise MasterUnavailableError(
                 "master_identity_mismatch",

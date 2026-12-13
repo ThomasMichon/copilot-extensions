@@ -1007,6 +1007,35 @@ def test_federated_status_and_watch_support_gitea_and_verify_binding(
         with pytest.raises(MasterUnavailableError) as exc:
             client.fetch_pr("owner/sample", 42)
         assert exc.value.code == "master_identity_mismatch"
+
+        # Path-case mismatch on canonical endpoint must also fail closed.
+        server.identity_endpoint = "https://forge.example/Forge"
+        server.query_identity_override = {
+            "namespace": server.namespace,
+            "provider": "gitea",
+            "endpoint": "https://forge.example/forge",
+            "account": "reviewer-a",
+            "repo": server.identity_repo,
+        }
+        path_client = MasterClient(
+            MasterConfig(url=server.url, auto_discover=True),
+            clock=lambda: float(server.now),
+        )
+        with pytest.raises(MasterUnavailableError) as exc:
+            path_client.fetch_pr("owner/sample", 42)
+        assert exc.value.code == "master_identity_mismatch"
+
+        # Empty provider/endpoint in both capabilities and query must fail closed.
+        server.identity_provider = ""
+        server.identity_endpoint = ""
+        server.query_identity_override = None
+        empty_client = MasterClient(
+            MasterConfig(url=server.url, auto_discover=True),
+            clock=lambda: float(server.now),
+        )
+        with pytest.raises(MasterUnavailableError) as exc:
+            empty_client.fetch_pr("owner/sample", 42)
+        assert exc.value.code == "master_identity_mismatch"
     finally:
         server.close()
 
