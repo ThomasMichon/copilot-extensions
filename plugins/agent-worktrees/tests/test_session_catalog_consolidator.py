@@ -54,13 +54,10 @@ def _make_sibling_plugin(
             "schema": "copilot-extensions.payload-invocation",
             "version": 1,
             "commands": [
-                {"id": c, "relativePath": f"bin/{c}", "purpose": f"Run {c}"}
-                for c in cmd_list
+                {"id": c, "relativePath": f"bin/{c}", "purpose": f"Run {c}"} for c in cmd_list
             ],
         }
-    (plugin_dir / "payload-invocation.json").write_text(
-        json.dumps(pi_payload), encoding="utf-8"
-    )
+    (plugin_dir / "payload-invocation.json").write_text(json.dumps(pi_payload), encoding="utf-8")
     for cmd in cmd_list:
         ps1 = plugin_dir / "bin" / f"{cmd}.ps1"
         ps1.write_text("Write-Output 'ok'\n", encoding="utf-8")
@@ -71,7 +68,13 @@ def _make_sibling_plugin(
         if os.name != "nt":
             posix.chmod(0o755)
     hooks_entries = (
-        [{"type": "command", "bash": "bash scripts/write-session-guidance.sh", "powershell": "& scripts\\write-session-guidance.ps1"}]
+        [
+            {
+                "type": "command",
+                "bash": "bash scripts/write-session-guidance.sh",
+                "powershell": "& scripts\\write-session-guidance.ps1",
+            }
+        ]
         if has_own_guidance_hook
         else []
     )
@@ -91,13 +94,7 @@ def _make_sibling_plugin(
 def _enable_plugins(copilot_home: Path, *names: str) -> None:
     copilot_home.mkdir(parents=True, exist_ok=True)
     (copilot_home / "settings.json").write_text(
-        json.dumps(
-            {
-                "enabledPlugins": {
-                    f"{name}@copilot-extensions": True for name in names
-                }
-            }
-        ),
+        json.dumps({"enabledPlugins": {f"{name}@copilot-extensions": True for name in names}}),
         encoding="utf-8",
     )
 
@@ -128,6 +125,8 @@ def test_consolidator_materializes_launchers_and_static_catalogs_in_one_pass(
     # Cached sibling with NO activation entry must remain inactive (never shimmed or rendered).
     _make_sibling_plugin(plugins_root, "agent-unactivated", has_own_guidance_hook=False)
 
+    # Default mode is PATH-first: `.local/bin` forwarders are materialized, while
+    # static per-plugin session-guidance files are omitted.
     result = consolidator.materialize_session_launchers_and_catalogs(
         "session-abc-123",
         home=home,
@@ -141,8 +140,7 @@ def test_consolidator_materializes_launchers_and_static_catalogs_in_one_pass(
         "agent-ssh",
         "session-sync",
     ]
-    # Static-catalog plugins get consolidated session guidance; dynamic hook owners are skipped.
-    assert sorted(result.written_guidance) == ["agent-bridge", "agent-logger"]
+    assert result.written_guidance == ()
 
     bin_dir = home / ".copilot" / "session-state" / "session-abc-123" / ".local" / "bin"
     assert result.bin_dir == bin_dir.resolve()
@@ -164,6 +162,29 @@ def test_consolidator_materializes_launchers_and_static_catalogs_in_one_pass(
         / "agent-bridge"
         / "session-guidance.instructions.md"
     )
+    index_file = (
+        home
+        / ".copilot"
+        / "session-state"
+        / "session-abc-123"
+        / "instructions"
+        / "copilot-extensions"
+        / "command-catalog.instructions.md"
+    )
+    assert not bridge_guidance.exists()
+    assert index_file.is_file()
+    assert '"invocation": "path-first"' in index_file.read_text(encoding="utf-8")
+
+    # Tripping PATH_FIRST_GUIDANCE_GUID reverts immediately to legacy static catalog emission.
+    monkeypatch.setenv("CE_KILLSWITCH", "9c4e7a21-3f8b-4d19-a6e2-5b8d0f1e3c47")
+    legacy_res = consolidator.materialize_session_launchers_and_catalogs(
+        "session-abc-123",
+        home=home,
+        plugins_root=plugins_root,
+        windows=(os.name == "nt"),
+    )
+    assert legacy_res is not None
+    assert sorted(legacy_res.written_guidance) == ["agent-bridge", "agent-logger"]
     assert bridge_guidance.is_file()
     text = bridge_guidance.read_text(encoding="utf-8")
     assert "## agent-bridge session command catalog" in text
@@ -179,20 +200,19 @@ def test_consolidator_materializes_launchers_and_static_catalogs_in_one_pass(
         / "session-guidance.instructions.md"
     )
     assert not ssh_guidance.exists()
+    assert '"invocation": "session-launcher"' in index_file.read_text(encoding="utf-8")
 
-    index_file = (
-        home
-        / ".copilot"
-        / "session-state"
-        / "session-abc-123"
-        / "instructions"
-        / "copilot-extensions"
-        / "command-catalog.instructions.md"
+    # Clearing CE_KILLSWITCH prunes the previously owned static catalog file again.
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    resumed_pf = consolidator.materialize_session_launchers_and_catalogs(
+        "session-abc-123",
+        home=home,
+        plugins_root=plugins_root,
+        windows=(os.name == "nt"),
     )
-    assert index_file.is_file()
-    assert "copilot-extensions.consolidated-command-catalog" in index_file.read_text(
-        encoding="utf-8"
-    )
+    assert resumed_pf is not None
+    assert resumed_pf.written_guidance == ()
+    assert not bridge_guidance.exists()
 
 
 @pytest.mark.parametrize("bad_id", ("", "../escape", "a/b", "x" * 129))
@@ -217,6 +237,7 @@ def test_consolidator_isolates_broken_sibling_plugin(
     home.mkdir()
     _enable_plugins(home / ".copilot", "agent-vault", "agent-broken")
     monkeypatch.setenv("COPILOT_HOME", str(home / ".copilot"))
+    monkeypatch.setenv("CE_KILLSWITCH", "9c4e7a21-3f8b-4d19-a6e2-5b8d0f1e3c47")
     plugins_root = tmp_path / "plugins"
     plugins_root.mkdir()
 
@@ -250,6 +271,7 @@ def test_consolidator_skips_disabled_plugins_and_reconciles_stale_artifacts(
     (repo_cwd / ".claude").mkdir(parents=True)
     (repo_cwd / ".github" / "copilot").mkdir(parents=True)
     monkeypatch.setenv("COPILOT_HOME", str(copilot))
+    monkeypatch.setenv("CE_KILLSWITCH", "9c4e7a21-3f8b-4d19-a6e2-5b8d0f1e3c47")
     plugins_root = tmp_path / "copilot-extensions"
     plugins_root.mkdir()
     _make_sibling_plugin(plugins_root, "agent-vault", has_own_guidance_hook=False)
@@ -379,8 +401,8 @@ def test_consolidator_skips_disabled_plugins_and_reconciles_stale_artifacts(
 def test_output_dir_pipeline_forwarding_and_locked_overlap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from contextlib import contextmanager
     from collections.abc import Iterator
+    from contextlib import contextmanager
 
     consolidator = _load_consolidator()
     home = tmp_path / "home"
@@ -450,7 +472,9 @@ def test_output_dir_pipeline_forwarding_and_locked_overlap(
         windows=True,
     )
     assert res is not None
-    assert res.session_dir == (home / ".copilot" / "session-state" / "session-output-dir").resolve()
+    assert (
+        res.session_dir == (home / ".copilot" / "session-state" / "session-output-dir").resolve()
+    )
     assert not (custom_copilot / "session-state").exists()
     by_id = {c.command_id: c for c in res.commands}
     assert by_id["agent-custom"].target_path == ps1.resolve()
@@ -484,7 +508,9 @@ def test_output_dir_pipeline_forwarding_and_locked_overlap(
     )
     assert preempted is None
     assert lock_entries >= 2
-    assert by_id["agent-custom"].launcher_path.read_text(encoding="utf-8") == "# newer launch shim\n"
+    assert (
+        by_id["agent-custom"].launcher_path.read_text(encoding="utf-8") == "# newer launch shim\n"
+    )
 
     # 3. Mid-pass preemption after publishing one shim still records ownership incrementally,
     #    so a later launch with that plugin disabled removes the already-published shim.
@@ -510,7 +536,13 @@ def test_output_dir_pipeline_forwarding_and_locked_overlap(
     )
     assert partial is None
     first_shim = (
-        home / ".copilot" / "session-state" / "session-mid-preempt" / ".local" / "bin" / "agent-cmd.cmd"
+        home
+        / ".copilot"
+        / "session-state"
+        / "session-mid-preempt"
+        / ".local"
+        / "bin"
+        / "agent-cmd.cmd"
     )
     assert first_shim.is_file()
     # Now disable both plugins -> newer launch reconciles and removes the incrementally recorded shim.
@@ -543,15 +575,15 @@ def test_hook_client_production_loader_deployed_root_preemption_and_failure_stat
     assert loaded is not None
     assert callable(loaded.materialize_session_launchers_and_catalogs)
 
-    # 2. Installer helper copy lists all include session_catalog_consolidator.py.
+    # 2. Installer helper copy lists all include session_catalog_consolidator.py and path_first_guidance.py.
     for rel in (
         "src/agent_worktrees/installer.py",
         "scripts/install.ps1",
         "scripts/install.sh",
     ):
-        assert "session_catalog_consolidator.py" in (_PLUGIN / rel).read_text(
-            encoding="utf-8"
-        ), rel
+        text_rel = (_PLUGIN / rel).read_text(encoding="utf-8")
+        assert "session_catalog_consolidator.py" in text_rel, rel
+        assert "path_first_guidance.py" in text_rel, rel
 
     # 3. Deployed copy under ~/.agent-worktrees/bin resolves installed-plugins/copilot-extensions,
     #    never scanning Path.home() or _direct.
@@ -565,7 +597,12 @@ def test_hook_client_production_loader_deployed_root_preemption_and_failure_stat
     deployed_bin.mkdir(parents=True)
     deployed_copy = deployed_bin / "session_catalog_consolidator.py"
     deployed_copy.write_text(_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+    (deployed_bin / "path_first_guidance.py").write_text(
+        (_PLUGIN / "scripts" / "path_first_guidance.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
     monkeypatch.setenv("COPILOT_HOME", str(copilot))
+    monkeypatch.setenv("CE_KILLSWITCH", "9c4e7a21-3f8b-4d19-a6e2-5b8d0f1e3c47")
     dep_spec = importlib.util.spec_from_file_location("_test_deployed_consolidator", deployed_copy)
     assert dep_spec is not None and dep_spec.loader is not None
     dep_mod = importlib.util.module_from_spec(dep_spec)
@@ -611,5 +648,3 @@ def test_hook_client_production_loader_deployed_root_preemption_and_failure_stat
     )
     assert preempted is None
     assert vault_guidance.read_text(encoding="utf-8") == "# newer launch wins\n"
-
-
