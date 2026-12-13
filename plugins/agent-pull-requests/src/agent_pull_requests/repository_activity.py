@@ -159,7 +159,8 @@ def advance(
         previous[name] != facts[name] for name in ("head_sha", "base_sha")
     )
     is_transition = activity is None or candidate_changed
-    observed_reviews = set(activity["observed_reviews"]) if activity is not None else set()
+    prior_observed = set(activity["observed_reviews"]) if activity is not None else set()
+    observed_reviews = set(prior_observed)
     if activity is None or candidate_changed:
         if event_id is None:
             raise ValueError("candidate cause requires its atomic publication event")
@@ -176,9 +177,9 @@ def advance(
         proven_earlier = {
             evidence.signature
             for row, evidence in qualified
-            if is_transition
-            and commit_shas is not None
+            if commit_shas is not None
             and evidence.submitted_at <= candidate_since
+            and (is_transition or evidence.signature in prior_observed)
             and commit_precedes_head(facts["head_sha"], commit_shas, row["commit_id"])
         }
         activity["observed_reviews"] = sorted(observed_reviews)

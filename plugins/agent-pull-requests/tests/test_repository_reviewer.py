@@ -640,3 +640,24 @@ def test_unchanged_head_late_draft_review_against_ancestor_stays_unavailable(
     assert request(selected, "audit", number=7)["pull"]["perspectives"]["author"]["reason"] == (
         "review-order-unknown"
     )
+
+
+def test_failed_ancestry_recovers_on_unchanged_head_refresh(tmp_path: Path) -> None:
+    """An already-observed pre-candidate review resolves once delayed commit_shas arrives."""
+    selected = setup(tmp_path)
+    review = verdict(state="REQUEST_CHANGES", commit_id=OLD, submitted_at="1970-01-01T00:01:00Z")
+    # Poll 1 at t=1000: /commits failed so commit_shas is absent; PR is stranded unavailable.
+    observe(selected, reviews=[review])
+    assert request(selected)["unavailable"] == [{"pr": 7, "reason": "review-order-unavailable"}]
+    assert request(selected, "audit", number=7)["pull"]["perspectives"]["author"]["reason"] == (
+        "review-order-unknown"
+    )
+
+    # Poll 2 at t=1100: unchanged head B, /commits succeeds -> recovers cleanly.
+    selected[0][0] = 1100.0
+    observe(selected, reviews=[review], commit_shas=[OLD, HEAD])
+    [action] = request(selected)["next_actions"]
+    assert action["action"] == "new_verdict" and action["reasons"] == ["follow-up"]
+    author_view = request(selected, "audit", number=7)["pull"]["perspectives"]["author"]
+    assert author_view["action"] == "re_request_review"
+    assert author_view["reason"] == "changes-requested-on-earlier-head"
