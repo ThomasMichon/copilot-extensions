@@ -100,6 +100,38 @@ def hit_to_dict(hit: Any, *, include_metadata: bool = False) -> dict[str, Any]:
     return result
 
 
+def execution_to_dict(execution: Any) -> dict[str, Any]:
+    """Convert a SearchExecution-like object or mapping to the public execution shape."""
+    from .hosted_query_contract import VALID_EXECUTION_MODES, VALID_SCORE_TYPES
+
+    mode = _field(execution, "mode", None)
+    score_type = _field(execution, "score_type", None)
+    degraded = _field(execution, "degraded", None)
+    degradation_reason = _field(execution, "degradation_reason", None)
+    used_engines = _field(execution, "used_engines", None)
+    unavailable_engines = _field(execution, "unavailable_engines", None)
+    if (
+        mode not in VALID_EXECUTION_MODES
+        or score_type not in VALID_SCORE_TYPES
+        or type(degraded) is not bool
+        or (degraded and (not isinstance(degradation_reason, str) or not degradation_reason))
+        or (not degraded and degradation_reason is not None)
+        or not isinstance(used_engines, list)
+        or not isinstance(unavailable_engines, list)
+        or any(not isinstance(name, str) or not name for name in used_engines)
+        or any(not isinstance(name, str) or not name for name in unavailable_engines)
+    ):
+        raise TypeError("Search execution metadata has an invalid shape")
+    return {
+        "mode": mode,
+        "score_type": score_type,
+        "degraded": degraded,
+        "degradation_reason": degradation_reason,
+        "used_engines": list(used_engines),
+        "unavailable_engines": list(unavailable_engines),
+    }
+
+
 def _field(hit: Any, name: str, default: Any) -> Any:
     if isinstance(hit, dict):
         return hit.get(name, default)
