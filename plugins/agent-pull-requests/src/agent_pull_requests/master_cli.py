@@ -324,7 +324,7 @@ def add_parser(subparsers: Any) -> None:
     emit_rev.add_argument("--task-label", required=True, help="dispatch worker task label")
     emit_rev.add_argument(
         "--dispatch-repo", required=True,
-        help="trusted agent-dispatch lane repo (PR repo goes in target_repo)",
+        help="canonical agent-dispatch lane remote (host/owner/repo; PR repo goes in target_repo)",
     )
     emit_rev.add_argument("--max-age-seconds", type=int, default=1800)
     emit_rev.add_argument(

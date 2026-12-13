@@ -76,6 +76,24 @@ def _extract_last_candidate(
     return None
 
 
+def _last_steer_id(
+    existing_task: dict[str, Any],
+    prior_steers: list[dict[str, Any]] | None,
+) -> int | str | None:
+    steers = prior_steers if prior_steers is not None else existing_task.get("steers")
+    if not isinstance(steers, list) or not steers:
+        return None
+    for entry in reversed(steers):
+        if not isinstance(entry, dict):
+            continue
+        sid = entry.get("id")
+        if (isinstance(sid, int) and not isinstance(sid, bool)) or (
+            isinstance(sid, str) and bool(sid.strip())
+        ):
+            return sid
+    return len(steers)
+
+
 def build_retained_steer_request(
     task_spec: dict[str, Any],
     existing_task: dict[str, Any],
@@ -94,6 +112,7 @@ def build_retained_steer_request(
         return None
     if new_cand == _extract_last_candidate(existing_task, prior_steers):
         return None
+    after_steer_id = _last_steer_id(existing_task, prior_steers)
     cause = new_payload.get("cause") if isinstance(new_payload.get("cause"), dict) else {}
     identity = (
         new_payload.get("identity") if isinstance(new_payload.get("identity"), dict) else {}
@@ -116,6 +135,7 @@ def build_retained_steer_request(
             {
                 "task_id": existing_task["id"],
                 "expected_revision": revision,
+                "after_steer_id": after_steer_id,
                 "fields": fields,
             }
         ),

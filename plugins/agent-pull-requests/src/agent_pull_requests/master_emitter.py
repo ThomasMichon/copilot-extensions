@@ -33,6 +33,9 @@ from .repository_contract import RepositoryIdentity
 REVIEWER_ACTIONS_PROTOCOL = "agent-pull-requests.reviewer-actions/v1"
 MAX_PAGES = 50
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_CANONICAL_LANE_RE = re.compile(
+    r"^[A-Za-z0-9.-]+\.[A-Za-z0-9-]+(?::\d+)?(?:/[A-Za-z0-9_.-]+){2,}$"
+)
 _SHA_RE = re.compile(r"^[a-f0-9]{40,64}$")
 
 
@@ -101,6 +104,12 @@ class ReviewerEmitterConfig:
             for val in (self.target, self.reviewer, self.task_label, self.dispatch_repo)
         ):
             raise MasterUnavailableError("invalid_emitter_scope")
+        if (
+            not _CANONICAL_LANE_RE.fullmatch(self.dispatch_repo)
+            or self.dispatch_repo.endswith(".git")
+            or any(part in (".", "..") for part in self.dispatch_repo.split("/"))
+        ):
+            raise MasterUnavailableError("invalid_dispatch_repo_lane")
         if type(self.max_age_seconds) is not int or not 1 <= self.max_age_seconds <= 86400:
             raise MasterUnavailableError("invalid_emitter_scope")
         if self.expected_provider is not None and self.expected_provider not in {

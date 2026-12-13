@@ -148,12 +148,12 @@ def test_http_master_end_to_end_authenticated_bearer_and_single_reader_reuse() -
             target="project",
             reviewer="reviewer",
             task_label="review-worker",
-            dispatch_repo="harness-lane",
+            dispatch_repo="forge.example/owner/harness-lane",
             max_age_seconds=600,
         )
         tasks, unavailable = collect_reviewer_tasks(client, emitter_cfg)
         assert len(tasks) == 1 and unavailable == 0
-        assert tasks[0]["repo"] == "harness-lane"
+        assert tasks[0]["repo"] == "forge.example/owner/harness-lane"
         assert json.loads(tasks[0]["payload_inline"])["pr_number"] == 7
     finally:
         server.close()

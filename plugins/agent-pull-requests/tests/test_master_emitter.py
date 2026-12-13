@@ -79,9 +79,16 @@ def test_collect_reviewer_tasks_pages_base_path_and_steer_helper() -> None:
         target="project",
         reviewer="reviewer",
         task_label="review-worker",
-        dispatch_repo="harness-lane",
+        dispatch_repo="forge.example/owner/harness-lane",
         max_age_seconds=300,
     )
+    with pytest.raises(MasterUnavailableError, match="invalid_dispatch_repo_lane"):
+        ReviewerEmitterConfig(
+            target="project",
+            reviewer="reviewer",
+            task_label="review-worker",
+            dispatch_repo="harness-lane",
+        )
     subpath_id = _identity("https://forge.example/gitea")
     first = _page([_action(1)], identity=subpath_id, more=True, next_after=1)
     second = _page([_action(2)], identity=subpath_id)
@@ -91,7 +98,7 @@ def test_collect_reviewer_tasks_pages_base_path_and_steer_helper() -> None:
     assert unavailable == 0
     assert source.calls[1][1]["cursor"] == first["cursor"]
     assert source.calls[1][1]["after"] == 1
-    assert tasks[0]["repo"] == "harness-lane"
+    assert tasks[0]["repo"] == "forge.example/owner/harness-lane"
     assert tasks[0]["target_repo"] == "forge.example/gitea/owner/project"
     assert "evaluator_ref" not in tasks[0]
     assert tasks[0]["labels"] == ["review-worker", "pr-review"]
@@ -108,7 +115,7 @@ def test_collect_reviewer_tasks_pages_base_path_and_steer_helper() -> None:
         target="project",
         reviewer="REVIEWER",
         task_label="review-worker",
-        dispatch_repo="harness-lane",
+        dispatch_repo="forge.example/owner/harness-lane",
         max_age_seconds=300,
     )
     upper_task = build_task_spec(subpath_id, upper_cfg, _action(1))
@@ -147,12 +154,21 @@ def test_collect_reviewer_tasks_pages_base_path_and_steer_helper() -> None:
     assert build_retained_steer_request(tasks[0], retained) is None
     assert build_retained_steer_request(newer, {**retained, "hold_reason": "paused"}) is None
 
-    # A->B->A steering compares against the last accepted steer (B), not creation payload (A).
-    steered_b = [{"fields": {"candidate_head": "d" * 40, "candidate_base": "b" * 40}}]
+    # A->B->A steering compares against the last accepted steer (B) and binds idempotency_key
+    # to the last accepted steer ID so returning to A never replays an earlier A receipt.
+    steered_b = [{"id": 11, "fields": {"candidate_head": "d" * 40, "candidate_base": "b" * 40}}]
     assert build_retained_steer_request(newer, retained, prior_steers=steered_b) is None
     revert_a = build_retained_steer_request(tasks[0], retained, prior_steers=steered_b)
     assert revert_a is not None
     assert revert_a["candidate"]["head"] == "a" * 40
+    # Unchanged-history retry retains exact same idempotency_key; later steer ID produces new key.
+    revert_a_retry = build_retained_steer_request(tasks[0], retained, prior_steers=steered_b)
+    assert revert_a_retry is not None
+    assert revert_a_retry["idempotency_key"] == revert_a["idempotency_key"]
+    steered_b2 = [{"id": 15, "fields": {"candidate_head": "d" * 40, "candidate_base": "b" * 40}}]
+    revert_a_later = build_retained_steer_request(tasks[0], retained, prior_steers=steered_b2)
+    assert revert_a_later is not None
+    assert revert_a_later["idempotency_key"] != revert_a["idempotency_key"]
 
     # Deterministic retry: repeated observation with new observed_at produces identical steer.
     updated_later = {**updated, "observed_at": 180, "expires_at": 480}
@@ -366,7 +382,7 @@ def test_author_rebase_excluded_and_all_unavailable_fails_closed() -> None:
         target="project",
         reviewer="reviewer",
         task_label="review-worker",
-        dispatch_repo="harness-lane",
+        dispatch_repo="forge.example/owner/harness-lane",
         max_age_seconds=300,
     )
     rebase = {
@@ -395,7 +411,7 @@ def test_fail_closed_on_damaged_pages(defect: str) -> None:
         target="project",
         reviewer="reviewer",
         task_label="review-worker",
-        dispatch_repo="harness-lane",
+        dispatch_repo="forge.example/owner/harness-lane",
         max_age_seconds=300,
         expected_repo="owner/project",
     )
@@ -494,7 +510,7 @@ def test_master_cli_emit_reviewer_end_to_end_and_fail_closed(
                 "--task-label",
                 "review-worker",
                 "--dispatch-repo",
-                "harness-lane",
+                "forge.example/owner/harness-lane",
                 "--master-config",
                 str(cfg_path),
             ]
@@ -503,7 +519,7 @@ def test_master_cli_emit_reviewer_end_to_end_and_fail_closed(
         out = capsys.readouterr()
         tasks = json.loads(out.out)
         assert len(tasks) == 1
-        assert tasks[0]["repo"] == "harness-lane"
+        assert tasks[0]["repo"] == "forge.example/owner/harness-lane"
         assert tasks[0]["target_repo"] == "forge.example/owner/project"
         assert "evaluator_ref" not in tasks[0]
         assert tasks[0]["require_verification"] is True
