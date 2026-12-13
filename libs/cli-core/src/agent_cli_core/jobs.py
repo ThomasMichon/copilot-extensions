@@ -7,19 +7,35 @@ import ctypes
 import json
 import os
 import secrets
+import select
 import signal
 import sqlite3
 import subprocess
 import sys
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO
 
-CE_PARENT_CLAIM_REF = "CE_PARENT_CLAIM_REF"
-CE_JOB_ID = "CE_JOB_ID"
+from ._job_models import (
+    CE_JOB_ID as CE_JOB_ID,
+)
+from ._job_models import (
+    CE_PARENT_CLAIM_REF as CE_PARENT_CLAIM_REF,
+)
+from ._job_models import (
+    JobArtifact as JobArtifact,
+)
+from ._job_models import (
+    JobRecord as JobRecord,
+)
+from ._job_models import (
+    _utc_now_iso,
+)
+from ._job_models import (
+    default_jobs_db_path as default_jobs_db_path,
+)
 
 _CREATE_NO_WINDOW = 0x08000000
 _CREATE_SUSPENDED = 0x00000004
@@ -265,8 +281,86 @@ def _open_private_wb(path: Path) -> BinaryIO:
     return open(path, "wb")
 
 
+def _drain_sentinel_pipe(sentinel_r: int | None, *, max_wait: float = 2.0) -> None:
+    if sentinel_r is None:
+        return
+    deadline = time.monotonic() + max_wait
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        try:
+            ready, _, _ = select.select([sentinel_r], [], [], min(0.1, rem))
+        except (OSError, ValueError):
+            break
+        if not ready:
+            continue
+        try:
+            chunk = os.read(sentinel_r, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+
+
+def _wait_and_settle_posix_scope(
+    proc: subprocess.Popen[bytes],
+    sentinel_r: int | None,
+    *,
+    timeout: float | None,
+    command: Sequence[str],
+) -> int:
+    """Wait for root exit without reaping, retire remaining group members, then reap root."""
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    waitid_fn = getattr(os, "waitid", None)
+    p_pid = getattr(os, "P_PID", None)
+    wexited = getattr(os, "WEXITED", None)
+    wnowait = getattr(os, "WNOWAIT", None)
+    wnohang = int(getattr(os, "WNOHANG", 1))
+    sleep_s = 0.005
+
+    while proc.returncode is None:
+        if (
+            callable(waitid_fn)
+            and p_pid is not None
+            and wexited is not None
+            and wnowait is not None
+        ):
+            try:
+                info = waitid_fn(p_pid, proc.pid, int(wexited) | int(wnowait) | wnohang)
+                if info is not None:
+                    break
+            except ChildProcessError:
+                break
+            except OSError:
+                if not pid_is_alive(proc.pid):
+                    break
+        elif not pid_is_alive(proc.pid):
+            break
+
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            raise subprocess.TimeoutExpired(list(command), timeout or 0.0)
+        wait_step = (
+            min(sleep_s, max(0.0, deadline - now)) if deadline is not None else sleep_s
+        )
+        time.sleep(wait_step)
+        sleep_s = min(0.05, sleep_s * 1.5)
+
+    # While `proc.returncode is None`, the exited leader remains an unreaped zombie in our
+    # process table, so numeric PGID `proc.pid` cannot be reused while we retire descendants.
+    if sys.platform != "win32" and proc.returncode is None:
+        kill_sig = int(getattr(signal, "SIGKILL", signal.SIGTERM))
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(proc.pid, kill_sig)
+    _drain_sentinel_pipe(sentinel_r, max_wait=2.0)
+    return proc.wait(timeout=5)
+
+
 def _terminate_process_scope(
-    proc: subprocess.Popen[bytes] | None, win_job: _WindowsJobScope
+    proc: subprocess.Popen[bytes] | None,
+    win_job: _WindowsJobScope,
+    sentinel_r: int | None = None,
 ) -> None:
     if sys.platform == "win32":
         win_job.terminate_and_close()
@@ -283,89 +377,9 @@ def _terminate_process_scope(
         except (ProcessLookupError, PermissionError, OSError):
             with contextlib.suppress(OSError):
                 proc.kill()
+        _drain_sentinel_pipe(sentinel_r, max_wait=2.0)
         with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             proc.wait(timeout=5)
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def default_jobs_db_path(*, environ: Mapping[str, str] | None = None) -> Path:
-    """Resolve the shared SQLite-WAL job ledger path under durable home."""
-    env = os.environ if environ is None else environ
-    override = env.get("CE_JOBS_DB_FILE", "").strip()
-    if override:
-        return Path(override).expanduser()
-    durable = env.get("COPILOT_EXTENSIONS_DURABLE_HOME", "").strip()
-    if durable:
-        base = Path(durable).expanduser()
-    else:
-        agent_home = env.get("AGENT_HOME", "").strip()
-        home = Path(agent_home).expanduser() if agent_home else Path.home()
-        base = home / ".copilot-extensions"
-    return base / "state" / "jobs.sqlite3"
-
-
-@dataclass(frozen=True)
-class JobArtifact:
-    """One emergent artifact produced inside an outer ``job run`` execution."""
-
-    artifact_id: int
-    job_id: str
-    parent_claim_ref: str
-    kind: str
-    ref: str
-    metadata: dict[str, object]
-    created_at: str
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "artifact_id": self.artifact_id,
-            "job_id": self.job_id,
-            "parent_claim_ref": self.parent_claim_ref,
-            "kind": self.kind,
-            "ref": self.ref,
-            "metadata": dict(self.metadata),
-            "created_at": self.created_at,
-        }
-
-
-@dataclass(frozen=True)
-class JobRecord:
-    """Durable record of one outer-script job execution."""
-
-    job_id: str
-    name: str
-    command: tuple[str, ...]
-    cwd: str
-    parent_claim_ref: str
-    status: str
-    pid: int | None
-    returncode: int | None
-    stdout_path: str
-    stderr_path: str
-    started_at: str
-    ended_at: str | None
-    idempotency_key: str | None = None
-    owner_pid: int | None = None
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "job_id": self.job_id,
-            "name": self.name,
-            "command": list(self.command),
-            "cwd": self.cwd,
-            "parent_claim_ref": self.parent_claim_ref,
-            "idempotency_key": self.idempotency_key,
-            "status": self.status,
-            "pid": self.pid,
-            "returncode": self.returncode,
-            "stdout_path": self.stdout_path,
-            "stderr_path": self.stderr_path,
-            "started_at": self.started_at,
-            "ended_at": self.ended_at,
-        }
 
 
 class JobLedger:
@@ -829,6 +843,8 @@ class JobLedger:
         status = "failed"
         rc: int | None = None
         proc: subprocess.Popen[bytes] | None = None
+        sentinel_r: int | None = None
+        sentinel_w: int | None = None
         win_job = _WindowsJobScope(0)
         try:
             win_job = _WindowsJobScope.open()
@@ -849,26 +865,43 @@ class JobLedger:
                     win_job.assign(proc)
                     self._update_pid(job_id, proc.pid)
                     win_job.resume(proc)
+                    try:
+                        rc = proc.wait(timeout=timeout)
+                        win_job.terminate_and_close()
+                        status = "succeeded" if rc == 0 else "failed"
+                    except subprocess.TimeoutExpired:
+                        _terminate_process_scope(proc, win_job)
+                        rc = 124
+                        status = "timed_out"
                 else:
-                    proc = subprocess.Popen(
-                        list(command),
-                        cwd=work_dir,
-                        env=child_env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=out_fh,
-                        stderr=err_fh,
-                        start_new_session=True,
-                    )
+                    sentinel_r, sentinel_w = os.pipe()
+                    os.set_inheritable(sentinel_w, True)
+                    try:
+                        proc = subprocess.Popen(
+                            list(command),
+                            cwd=work_dir,
+                            env=child_env,
+                            stdin=subprocess.DEVNULL,
+                            stdout=out_fh,
+                            stderr=err_fh,
+                            start_new_session=True,
+                            pass_fds=(sentinel_w,),
+                        )
+                    finally:
+                        os.close(sentinel_w)
+                        sentinel_w = None
                     self._update_pid(job_id, proc.pid)
-                try:
-                    rc = proc.wait(timeout=timeout)
-                    status = "succeeded" if rc == 0 else "failed"
-                except subprocess.TimeoutExpired:
-                    _terminate_process_scope(proc, win_job)
-                    rc = 124
-                    status = "timed_out"
+                    try:
+                        rc = _wait_and_settle_posix_scope(
+                            proc, sentinel_r, timeout=timeout, command=command
+                        )
+                        status = "succeeded" if rc == 0 else "failed"
+                    except subprocess.TimeoutExpired:
+                        _terminate_process_scope(proc, win_job, sentinel_r=sentinel_r)
+                        rc = 124
+                        status = "timed_out"
         except BaseException:
-            _terminate_process_scope(proc, win_job)
+            _terminate_process_scope(proc, win_job, sentinel_r=sentinel_r)
             with contextlib.suppress(Exception):
                 with self._connect() as conn:
                     conn.execute(
@@ -878,6 +911,12 @@ class JobLedger:
                     )
             raise
         finally:
+            if sentinel_w is not None:
+                with contextlib.suppress(OSError):
+                    os.close(sentinel_w)
+            if sentinel_r is not None:
+                with contextlib.suppress(OSError):
+                    os.close(sentinel_r)
             win_job.close()
 
         ended_ts = _utc_now_iso()

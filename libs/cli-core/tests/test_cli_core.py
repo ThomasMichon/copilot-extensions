@@ -794,5 +794,33 @@ def test_sqlite_init_failure_reaped_pgid_guard_and_private_permissions(
     else:
         assert all(p != caller_parent.resolve() for p, _ in chmod_calls)
 
+    # 4. A root command that spawns a background child and exits 0 settles all descendants
+    #    before reporting completion (no post-completion writes or surviving background PIDs)!
+    import time
+
+    bg_pid_file = tmp_path / "early-exit-bg.pid"
+    late_write_file = tmp_path / "post-return-effect.txt"
+    bg_code = (
+        "import time, pathlib; time.sleep(0.25); "
+        f"pathlib.Path({str(late_write_file)!r}).write_text('escaped'); "
+        "print('late-log')"
+    )
+    early_root_code = (
+        "import subprocess, sys, pathlib; "
+        f"p = subprocess.Popen([sys.executable, '-c', {bg_code!r}]); "
+        f"pathlib.Path({str(bg_pid_file)!r}).write_text(str(p.pid)); "
+        "print('root-done')"
+    )
+    settled_job, _ = priv_ledger.run_command([sys.executable, "-c", early_root_code])
+    assert settled_job.status == "succeeded" and settled_job.returncode == 0
+    stdout_snapshot = Path(settled_job.stdout_path).read_bytes()
+    time.sleep(0.35)
+    assert not late_write_file.exists(), "Background descendant wrote after run_command returned!"
+    assert Path(settled_job.stdout_path).read_bytes() == stdout_snapshot
+    if bg_pid_file.is_file():
+        bg_pid = int(bg_pid_file.read_text(encoding="utf-8").strip())
+        assert jobs_mod.pid_is_alive(bg_pid) is False
+
+
 
 
