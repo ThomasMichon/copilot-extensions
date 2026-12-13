@@ -5,8 +5,9 @@
   across every lifecycle transition, with bounded zero-coverage windows,
   and exactly one serving instance at healthy steady state while service is demanded.
 - **Scope:** leaf
-- **Status:** Active
-- **Last revised:** 2026-10-12
+- **Status:** Superseded
+- **Last revised:** 2026-12-12
+- **Supersedes / superseded by:** Superseded by [`visions/plugins/agent-worktrees/README.md`](../README.md) and [`docs/patterns/process-slot-ownership.md`](../../../docs/patterns/process-slot-ownership.md) (OS-mutex singleton mechanics belong to the patterns/architecture layer rather than a standalone vision).
 - **Reality docs:** `plugins/agent-worktrees/docs/architecture.md`,
   `plugins/agent-worktrees/src/agent_worktrees/status_monitor_cli.py`,
   `plugins/agent-worktrees/src/agent_worktrees/status_monitor_runtime.py`

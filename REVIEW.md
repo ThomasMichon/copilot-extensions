@@ -143,6 +143,22 @@ specifically when reviewing a pull request, not a replacement for them.
   Distinguish a normative guidance or vision amendment from runtime adoption,
   and evaluate follow-up simplification PRs against the updated vision rather
   than re-enforcing retired positive-proof custody mechanisms.
+- **CLI surface discipline, retired paradigms, and KillSwitch GUID revertibility.**
+  Apply [`docs/INVARIANTS.md`](docs/INVARIANTS.md) and
+  [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md):
+  - **No unapproved flat CLI or daemon sprawl:** flag PRs that expose internal
+    daemon/IPC/UI helpers as new top-level `agent-*` subcommands, mix
+    interactive `[TTY]` flows into headless `[DATA]`/`[PROC]` commands without
+    refusing when `COPILOT_AGENT_SESSION_ID` is set, omit `--dry-run` on new
+    consequential mutating verbs, or introduce stdin-blocking shell guards.
+  - **Do not re-enforce retired paradigms:** never ask a contributor to add
+    `installation-cells` provenance hashing, plugin runtime self-provisioning,
+    `live-sessions` registrations, `effort-agendas` cursors, CLI `--expected-*-nonce`
+    flags, or mechanical 1,000-line `_core()` reverse-import module splits.
+  - **Honor GUID-gated incremental revertibility:** when a runtime behavior
+    change wraps new logic in `if not killswitch.tripped("<guid>"): ... else: <old>`,
+    verify the `else:` branch preserves the prior behavior cleanly and the GUID
+    is registered for post-bake cleanup.
 - **Lead with the highest-signal miss: the changefile requirement.** For any
   changed plugin *payload* in a PR targeting `dev`, verify a pending
   changefile names it (`python tools/changefile.py add --plugin <name>

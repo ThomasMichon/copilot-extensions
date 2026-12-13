@@ -115,16 +115,22 @@ that context; do not copy pattern rules into the vision.
 Visions change **in place** — this is the core difference from efforts:
 
 - Edit the README directly; **replace** superseded ideas rather than annotating
-  them as "old." Git holds the history.
+  them as "old" or stacking new modes alongside retired ones ("support all of
+  these modes at once"). Git holds the history.
+- **Throwing legacy reality out of alignment is allowed and expected.** Rewriting
+  a vision to retire an over-engineered paradigm deliberately creates a gap
+  between the new vision and legacy code; efforts close that gap, while
+  cross-cutting compatibility guarantees stay in `docs/INVARIANTS.md` and
+  temporary migration shims live in `docs/COMPATIBILITY.md` (never inside the
+  vision body).
+- **Hard altitude & length ceiling (`<= 200 lines` for leaf visions, `<= 120`
+  for branch maps):** Keep visions pure should-be and intent-level — zero REST
+  paths, CLI flag tables, class names, or PR/issue postmortems (`## Provenance`,
+  if present, stays `<= 15 lines`).
 - Bump the header **Last revised** date.
-- Keep it pure should-be and intent-level — resist smuggling in gap call-outs or
-  spec-level mechanics.
-- A revision may *widen* the delta against reality (new expectations create new
-  code debt). That is expected and healthy — the debt is closed by efforts, not
-  by softening the vision.
-- **Supersede** (rare): if a vision's subject is retired or wholly re-conceived,
-  set Status `Superseded` (and point at the replacement). Superseding is not
-  archiving — the file stays; Git carries the prior life.
+- **Supersede**: if a vision's subject is retired or consolidated into a parent/
+  sibling, set Status `Superseded` and point at the replacement. Superseding is
+  not archiving — the file stays; Git carries the prior life.
 
 ## Cross-repo visions — where the vision lives
 

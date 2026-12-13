@@ -31,6 +31,9 @@ venue or another platform works.
 
 - [Contributing](../CONTRIBUTING.md): boundary, documentation-impact review,
   PR/review/merge discipline.
+- [Suite invariants](INVARIANTS.md) and [transitional compatibility](COMPATIBILITY.md):
+  standing non-negotiable boundaries across re-derivations and temporary
+  migration shims vs. retired paradigms.
 - [Testing](../TESTING.md) and [pipelines](pipelines.md): validation and
   release mechanics.
 - [Patterns](patterns/README.md): how contributors build reusable components.
