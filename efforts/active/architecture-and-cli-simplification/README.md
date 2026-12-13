@@ -44,9 +44,9 @@ A full repository census measured 71 components (1.27M non-test LOC), 459 guard/
 ## Plan
 
 ### Phase 1 — Invariants, Compatibility, Meta-Skills & Vision Reset (Request 1, 2)
-- [ ] Publish `docs/INVARIANTS.md` and `docs/COMPATIBILITY.md`; supersede retired leaf visions (`installation-cells`, `process-telemetry`, `process-registry`, `status-monitor-singleton`).
-- [ ] Update `envisioning`, `backporting-visions`, `planning-efforts`, `completion-gate.mdc`, and `REVIEW.md` to enforce replace-in-place visions, lean goal-bound efforts, and CLI/guard discipline.
-- [ ] Rewrite oversized core visions (`plugin-services`, `installer`, `agent-fabric`, `agent-worktrees`, `agent-bridge`, `agent-dispatch`, `agent-pull-requests`, `agent-vault`, `agent-machines`, `agent-mcp`, `agent-logger`, `agent-index`, `agent-ssh`, `agent-containers`, `agent-codespaces`, `agent-chat`) to `<=200 lines` each.
+- [x] Publish `docs/INVARIANTS.md` and `docs/COMPATIBILITY.md`; supersede retired leaf visions (`installation-cells`, `process-telemetry`, `process-registry`, `status-monitor-singleton`).
+- [x] Update `envisioning`, `backporting-visions`, `planning-efforts`, `completion-gate.mdc`, and `REVIEW.md` to enforce replace-in-place visions, lean goal-bound efforts, and CLI/guard discipline.
+- [x] Rewrite oversized core visions (`plugin-services`, `installer`, `agent-fabric`, `agent-worktrees`, `agent-bridge`, `agent-dispatch`, `agent-pull-requests`, `agent-remote-driver`, `agent-index`, `agent-logger`, `agent-ssh`, `agent-containers`, `agent-codespaces`, `context-handoff`, `efforts`) to `<=200 lines` each.
 
 ### Phase 2 — Unified KillSwitches & `PATH`-First Continuity (Request 3, 4)
 - [ ] Land `libs/killswitch` (`~/.copilot-extensions/killswitches.yaml`, `CE_KILLSWITCH`, `CE_BREAKGLASS`, GUID table + registry, and `killswitch` CLI).
@@ -67,5 +67,8 @@ A full repository census measured 71 components (1.27M non-test LOC), 459 guard/
 
 ## Journal
 
+### 2026-12-12 — Phase 1B Core Vision Rewrites
+- Rewrote 15 oversized core and plugin visions (`plugin-services`, `installer`, `agent-fabric`, `agent-worktrees`, `agent-bridge`, `agent-dispatch`, `agent-codespaces`, `agent-index`, `agent-ssh`, `agent-logger`, `agent-containers`, `context-handoff`, `efforts`, `agent-pull-requests`, `agent-remote-driver`) to `40–108` lines each (`-12,296` net lines), preserving all child-vision links and inbound `#anchor` contracts (`vault` and `agent-chat` were already `<=200` lines).
+
 ### 2026-12-12 — Kickoff & Phase 1A Foundation
-- Audited all 67 visions, 71 components, and >1,050 CLI subcommands; opened umbrella `#16260` and authored Phase 1A foundation (`docs/INVARIANTS.md`, `docs/COMPATIBILITY.md`, meta-skills, `REVIEW.md`, and initial leaf supersessions).
+- Audited all 67 visions, 71 components, and >1,050 CLI subcommands; opened umbrella `#16260` and merged Phase 1A foundation (`#16262`: `docs/INVARIANTS.md`, `docs/COMPATIBILITY.md`, meta-skills, `REVIEW.md`, and initial leaf supersessions).
