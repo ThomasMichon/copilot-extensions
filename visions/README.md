@@ -121,11 +121,16 @@ A **branch** README (a folder with children) is a lean map that links its
 children; a **leaf** README is concrete. Decompose liberally — push a component
 that is its own subject down into a child vision rather than inlining it.
 
-### Schema
+### Schema & repository authorities
 
 Use the core section set (Purpose & Intent · Concepts & Components · Features ·
 Behaviors · Non-Goals / Boundaries · See Also, plus the optional non-authoritative
 Provenance). No repo-specific renames or additions.
+
+This repository's standing cross-cutting invariants live in
+[`docs/INVARIANTS.md`](../docs/INVARIANTS.md), and its active transitional
+migration bridges vs. retired paradigms live in
+[`docs/COMPATIBILITY.md`](../docs/COMPATIBILITY.md).
 
 ### Issue & effort linkage
 

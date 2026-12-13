@@ -3,9 +3,10 @@ name: backporting-visions
 description: >
   Derive or reset a north-star vision from an existing component in two modes:
   (A) Onboarding Superset for a healthy un-envisioned component, or (B)
-  Architecture Reset (Backport -> Prune against docs/INVARIANTS.md -> Blind
-  Re-Derive) to simplify accreted spaghetti and command bloat. Also audits
-  design/service invariant conformance. Composes envisioning and planning-efforts.
+  Architecture Reset (Backport -> Prune against adopter invariants -> Blind
+  Re-Derive with transitional shims) to simplify accreted spaghetti and command
+  bloat. Also audits design/service invariant conformance. Composes envisioning
+  and planning-efforts.
   Trigger phrases include:
   - 'backport a vision'
   - 'backport visions from reality'
@@ -65,13 +66,17 @@ disease. Instead, run the three-step reset loop with the operator:
    (exposing accidental modes, redundant guards, and scope creep).
 2. **Prune & rewrite the vision (`<= 200 lines`)** to state only the clean target
    intent, explicitly placing retired cruft into **Non-Goals** (creating
-   deliberate subtractive deltas), checking the result against the repo's
-   standing **Invariants** (`docs/INVARIANTS.md`), and recording temporary
-   migration shims separately in `docs/COMPATIBILITY.md`.
-3. **Blind re-derive** the simplified module or CLI hierarchy from *only* the
-   pruned vision + `docs/INVARIANTS.md` + public contract tests (gated by a
+   deliberate subtractive deltas), checking the result against the adopting
+   repo's standing **Invariants** (resolved via its addendum, e.g.
+   `docs/INVARIANTS.md` when present), and recording any temporary 1–2-release
+   migration shims in its **Compatibility Ledger** (e.g. `docs/COMPATIBILITY.md`
+   when present) rather than inside the vision.
+3. **Blind re-derive** the simplified module or CLI hierarchy from the pruned
+   vision + the adopter's standing invariants + any active transitional
+   obligations from its compatibility ledger + public contract tests (gated by a
    KillSwitch GUID where live continuity requires an instant revert path),
-   replacing accreted spaghetti cleanly rather than patching it incrementally.
+   replacing accreted spaghetti cleanly without dropping required migration
+   aliases.
 
 ## The backport procedure
 
@@ -181,8 +186,9 @@ is a review artifact + issues/effort, exactly like any other derived delta.
   the operator before committing.
 - ❌ **Patching accreted spaghetti instead of running Mode B.** When a module has
   accumulated contradictory modes or bloated CLI/guard surfaces, do not enshrine
-  the cruft as a superset; prune the vision against `docs/INVARIANTS.md` and
-  re-derive cleanly.
+  the cruft as a superset; prune the vision against the adopter's standing
+  invariants, record temporary aliases in its compatibility ledger (if used),
+  and re-derive cleanly.
 - ❌ **Weakening an invariant (or the leaf) to match a nonconforming plugin.** A
   conformance gap is a build-out delta, not a vision defect. Only a change in
   *intent* edits an invariant.

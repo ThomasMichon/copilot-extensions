@@ -119,10 +119,12 @@ Visions change **in place** — this is the core difference from efforts:
   these modes at once"). Git holds the history.
 - **Throwing legacy reality out of alignment is allowed and expected.** Rewriting
   a vision to retire an over-engineered paradigm deliberately creates a gap
-  between the new vision and legacy code; efforts close that gap, while
-  cross-cutting compatibility guarantees stay in `docs/INVARIANTS.md` and
-  temporary migration shims live in `docs/COMPATIBILITY.md` (never inside the
-  vision body).
+  between the new vision and legacy code; efforts close that gap. When the
+  adopting repo's addendum declares a standing invariants doc or transitional
+  compatibility ledger (for example `docs/INVARIANTS.md` and
+  `docs/COMPATIBILITY.md`), keep cross-cutting guarantees and temporary
+  migration shims there rather than inside the vision body (optional when an
+  adopter has neither).
 - **Hard altitude & length ceiling (`<= 200 lines` for leaf visions, `<= 120`
   for branch maps):** Keep visions pure should-be and intent-level — zero REST
   paths, CLI flag tables, class names, or PR/issue postmortems (`## Provenance`,

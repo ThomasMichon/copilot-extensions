@@ -222,13 +222,23 @@ correlation also require explicit privacy assessment. Keyed identifiers alone
 are not an anonymity guarantee; shared deployment requires a reviewed
 identity-separation boundary without weakening authentication or access control.
 
-### preserve-existing-integrations
+### layered-observability-and-process-provenance
 
-Common hooks extend or compose the existing fail-open telemetry seams and
-legacy integrations. Configured consumers retain their meaning and behavior
-through explicit compatibility paths; this vision does not order their removal
-or silently reroute their data. Process-provenance signals remain the narrower
-subject of [Process Telemetry](../process-telemetry/README.md).
+Observability composes four distinct layers rather than separate competing
+telemetry and process-broker systems:
+- **Layer 0 (Local Diagnostics):** Bounded component ring-buffer logs usable
+  offline without a sink.
+- **Layer 1 (Process & Operation Provenance):** Cheap, fail-open process-spawn
+  and IPC provenance events (`plugin`, `command`, parent lineage, duration)
+  replacing the superseded standalone Process Telemetry spool vision, while
+  authoritative live service exclusivity stays with component daemon leases
+  rather than a separate local Process Registry broker.
+- **Layer 2 (Session & Outcome Archival):** Durable session, worktree, and
+  usage/token archival owned by [Agent Logger](../plugins/agent-logger/README.md).
+- **Layer 3 (Optional Shared Export & Heartbeats):** Opt-in OTel/command/HTTP
+  sink export and [machine health heartbeats](machine-heartbeats/README.md).
+Configured legacy consumers retain compatibility paths recorded in
+[`docs/COMPATIBILITY.md`](../../docs/COMPATIBILITY.md).
 
 ## Non-Goals / Boundaries
 
@@ -256,9 +266,8 @@ subject of [Process Telemetry](../process-telemetry/README.md).
 - [User-state carriers](../user-state-carriers/README.md) — separate health,
   encrypted Vault and portable-preference responsibilities
 - [Agent fabric — externally observable](../agent-fabric/README.md#externally-observable)
-- [Process telemetry](../process-telemetry/README.md) — narrower spawn provenance
-  and resource attribution
-- [Process registry](../process-registry/README.md) — independent operational state
+- Superseded leaves: [Process telemetry](../process-telemetry/README.md) and
+  [Process registry](../process-registry/README.md)
 - [Agent logger](../plugins/agent-logger/README.md) and
   [Agent index](../plugins/agent-index/README.md) — related configurable capabilities
 - [Local endpoint discovery](../../docs/patterns/local-endpoint-discovery.md) and

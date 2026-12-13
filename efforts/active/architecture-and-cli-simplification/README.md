@@ -57,13 +57,13 @@ A full repository census measured 71 components (1.27M non-test LOC), 459 guard/
 
 ### Phase 4 — `libs/cli-core`, `wt job` & Component Convergence (Request 6)
 - [ ] Land `libs/cli-core` (`[DATA]`/`[PROC]`/`[TTY]` planes, `[READ]`/`[SAFE]`/`[MUTATE]`/`[DESTRUCTIVE]` tiers, `--dry-run`, `--stdin` NDJSON, `[TTY]` agent refusal) and `wt job` (`$CE_PARENT_CLAIM_REF` artifact capture).
-- [ ] Converge component CLIs and SQLite-WAL local IPC in GUID-gated waves (`agent-remote-driver` + `agent-worktrees` -> `agent-pull-requests` -> `agent-bridge` + `agent-chat` + `agent-dispatch` -> remaining plugins & managers), qualified against the 5 orchestration drills.
+- [ ] Converge component CLIs and SQLite-WAL local IPC in GUID-gated waves (`agent-remote-driver` + `agent-worktrees` -> `agent-pull-requests` -> `agent-bridge` + `agent-chat` + `agent-dispatch` -> remaining plugins & managers), qualified against the 5 orchestration drills in [`scenarios.md`](scenarios.md).
 
 ## Validation Plan
 
 - [ ] `tools/check-skills.py`, `tools/check-plugin-rules.py`, `tools/check-effort-vision-structure.py`, `tools/check-docs-consistency.py`, and `tools/check-promotion-release-scope.py` pass with zero errors.
 - [ ] `tools/run-tests efforts` passes cleanly after meta-skill updates.
-- [ ] Every subsequent runtime phase proves `<1s` GUID KillSwitch revert to prior behavior and passes the 5 scripted orchestration drills without stranding live sessions.
+- [ ] Every subsequent runtime phase proves `<1s` GUID KillSwitch revert to prior behavior and passes the 5 scripted orchestration drills defined in [`scenarios.md`](scenarios.md) without stranding live sessions.
 
 ## Journal
 
