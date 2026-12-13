@@ -1344,3 +1344,58 @@ def test_refresh_failure_after_mid_list_mutation_propagates_and_decouples_title_
     assert by_id[8].worktree_id == "own-wt-8888" and by_id[8].machine is None
     assert by_id[10].worktree_id is None and by_id[10].machine is None
     assert by_id[9].worktree_id == "lease-wt-1111"
+
+
+@pytest.mark.parametrize("use_sqlite", [False, True])
+def test_preserves_tab_id_on_retry_rejects_full_store_and_out_of_range_pid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_sqlite: bool,
+) -> None:
+    store = terminal_control.TerminalAttachmentStore(
+        (tmp_path / "bounds.sqlite3") if use_sqlite else None,
+        pid_alive=lambda _pid: True,
+    )
+    backend = _FakeDriverBackend()
+    rt = terminal_control.TerminalControlRuntime(backend=backend)
+    rt._attachments = store
+    rt.activate()
+
+    # 1. Out-of-range PID (> 2^31 - 1) is rejected before persisting.
+    bad_pid = rt.handle({
+        "contract_version": 1, "op": "attach_register", "worktree_id": "bad-pid-1",
+        "wrapper_pid": 4294967296,
+    })
+    assert bad_pid["ok"] is False and bad_pid["error"]["code"] == "invalid-request"
+    assert terminal_control_attachments.is_pid_alive(4294967296) is False
+
+    # 2. Same-ID retry with unresolved anchor_tab_id=None preserves the previously recorded tab ID.
+    first = store.register(terminal_control.TerminalAttachment(
+        attachment_id="att-tab", origin_env_id="h:lin", worktree_id="tab-wt-1",
+        machine="h", env="lin", tab_title="[h/lin] tab-wt-1", wrapper_pid=9801,
+        anchor_driver="wezterm", anchor_incarnation="inc-1", anchor_pane_id=8, anchor_tab_id=3,
+    ))
+    assert first.anchor_tab_id == 3
+    retried = store.register(terminal_control.TerminalAttachment(
+        attachment_id="att-tab", origin_env_id="h:lin", worktree_id="tab-wt-1",
+        machine="h", env="lin", tab_title="[h/lin] tab-wt-1 v2", wrapper_pid=9801,
+        anchor_driver="wezterm", anchor_incarnation="inc-1", anchor_pane_id=8, anchor_tab_id=None,
+    ))
+    assert retried.anchor_tab_id == 3
+
+    # 3. Store rejects new registrations atomically when at capacity instead of evicting existing leases.
+    monkeypatch.setattr(terminal_control_attachments, "_MAX_ATTACHMENTS", 2)
+    store.register(terminal_control.TerminalAttachment(
+        attachment_id="att-second", origin_env_id="h:lin", worktree_id="tab-wt-2",
+        machine="h", env="lin", tab_title="[h/lin] tab-wt-2", wrapper_pid=9802,
+        anchor_driver="wezterm", anchor_incarnation="inc-1", anchor_pane_id=9, anchor_tab_id=4,
+    ))
+    with pytest.raises(terminal_control.TerminalControlError) as exc_info:
+        store.register(terminal_control.TerminalAttachment(
+            attachment_id="att-third", origin_env_id="h:lin", worktree_id="tab-wt-3",
+            machine="h", env="lin", tab_title="[h/lin] tab-wt-3", wrapper_pid=9803,
+            anchor_driver="wezterm", anchor_incarnation="inc-1", anchor_pane_id=10, anchor_tab_id=5,
+        ))
+    assert exc_info.value.code == "unavailable"
+    live, _ = store.list_live(delete_dead=False)
+    assert {a.attachment_id for a in live} == {"att-tab", "att-second"}

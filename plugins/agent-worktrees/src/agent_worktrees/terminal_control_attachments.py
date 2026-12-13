@@ -39,13 +39,14 @@ from .terminal_control_wezterm import TerminalBackend, TerminalControlError, Wez
 
 _KONSOLE_SESSION_PATH_RE = re.compile(r"^/Sessions/(\d+)$")
 _MAX_ATTACHMENTS = 512
+_MAX_PID = 2_147_483_647
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _STILL_ACTIVE = 259
 
 
 def is_pid_alive(pid: int) -> bool:
     """Return ``True`` when OS process *pid* is alive, ``False`` when confirmed gone."""
-    if type(pid) is not int or pid <= 0:
+    if type(pid) is not int or pid <= 0 or pid > _MAX_PID:
         return False
     if sys.platform == "win32":
         from ctypes import wintypes
@@ -76,7 +77,7 @@ def is_pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    except OSError:
+    except (OSError, OverflowError):
         return False
 
 
@@ -389,14 +390,25 @@ class TerminalAttachmentStore:
             created_at=attachment.created_at or now,
             updated_at=now,
         )
+        if type(rec.wrapper_pid) is not int or rec.wrapper_pid <= 0 or rec.wrapper_pid > _MAX_PID:
+            raise TerminalControlError(f"wrapper_pid must be in 1..{_MAX_PID}", code="invalid-request")
         if self.path is None:
             with self._lock:
                 existing = self._memory.get(rec.attachment_id)
-                if existing is not None and not _same_owner_and_anchor(existing, rec):
-                    raise TerminalControlError(
-                        f"attachment_id {rec.attachment_id!r} is already bound to a different owner or terminal anchor",
-                        code="invalid-request",
-                    )
+                if existing is not None:
+                    if not _same_owner_and_anchor(existing, rec):
+                        raise TerminalControlError(
+                            f"attachment_id {rec.attachment_id!r} is already bound to a different owner or terminal anchor",
+                            code="invalid-request",
+                        )
+                    if existing.anchor_tab_id is not None:
+                        if rec.anchor_tab_id is None:
+                            rec = replace(rec, anchor_tab_id=existing.anchor_tab_id)
+                        elif rec.anchor_tab_id != existing.anchor_tab_id:
+                            raise TerminalControlError(
+                                f"attachment_id {rec.attachment_id!r} is already bound to a different tab",
+                                code="invalid-request",
+                            )
                 # Supersede any older attachment bound to the exact same terminal pane anchor:
                 # mark titled predecessors non-live pending-cleanup (wrapper_pid=0) until cleared/replaced.
                 if rec.anchor_driver and rec.anchor_incarnation and rec.anchor_pane_id is not None:
@@ -411,11 +423,12 @@ class TerminalAttachmentStore:
                                 self._memory[k] = replace(v, wrapper_pid=0)
                             else:
                                 self._memory.pop(k, None)
+                if rec.attachment_id not in self._memory and len(self._memory) >= _MAX_ATTACHMENTS:
+                    raise TerminalControlError(
+                        "terminal attachment store is full; release or reap stale leases first",
+                        code="unavailable",
+                    )
                 self._memory[rec.attachment_id] = rec
-                if len(self._memory) > _MAX_ATTACHMENTS:
-                    oldest = sorted(self._memory.values(), key=lambda x: x.updated_at)[: len(self._memory) - _MAX_ATTACHMENTS]
-                    for item in oldest:
-                        self._memory.pop(item.attachment_id, None)
                 self._revision += 1
             return rec
 
@@ -433,6 +446,14 @@ class TerminalAttachmentStore:
                             f"attachment_id {rec.attachment_id!r} is already bound to a different owner or terminal anchor",
                             code="invalid-request",
                         )
+                    if existing_att.anchor_tab_id is not None:
+                        if rec.anchor_tab_id is None:
+                            rec = replace(rec, anchor_tab_id=existing_att.anchor_tab_id)
+                        elif rec.anchor_tab_id != existing_att.anchor_tab_id:
+                            raise TerminalControlError(
+                                f"attachment_id {rec.attachment_id!r} is already bound to a different tab",
+                                code="invalid-request",
+                            )
                 if rec.anchor_driver and rec.anchor_incarnation and rec.anchor_pane_id is not None:
                     conn.execute(
                         "UPDATE terminal_attachments SET wrapper_pid = 0 "
@@ -446,6 +467,13 @@ class TerminalAttachmentStore:
                         "AND attachment_id != ? AND tab_title = ''",
                         (rec.anchor_driver, rec.anchor_incarnation, rec.anchor_pane_id, rec.attachment_id),
                     )
+                if existing_row is None:
+                    count_row = conn.execute("SELECT COUNT(*) FROM terminal_attachments").fetchone()
+                    if count_row is not None and int(count_row[0]) >= _MAX_ATTACHMENTS:
+                        raise TerminalControlError(
+                            "terminal attachment store is full; release or reap stale leases first",
+                            code="unavailable",
+                        )
                 conn.execute(
                     f"INSERT OR REPLACE INTO terminal_attachments({_SELECT_COLS}) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -455,11 +483,6 @@ class TerminalAttachmentStore:
                         rec.anchor_incarnation, rec.anchor_pane_id, rec.anchor_tab_id,
                         rec.anchor_session, rec.created_at, rec.updated_at,
                     ),
-                )
-                conn.execute(
-                    "DELETE FROM terminal_attachments WHERE attachment_id IN ("
-                    "SELECT attachment_id FROM terminal_attachments ORDER BY updated_at DESC LIMIT -1 OFFSET ?)",
-                    (_MAX_ATTACHMENTS,),
                 )
         self._bump_revision()
         return rec
@@ -641,8 +664,8 @@ def dispatch_attach_op(
         if not wt_id:
             raise TerminalControlError("attach_register requires worktree_id")
         raw_pid = payload.get("wrapper_pid")
-        if type(raw_pid) is not int or raw_pid <= 0:
-            raise TerminalControlError("attach_register requires positive integer wrapper_pid")
+        if type(raw_pid) is not int or raw_pid <= 0 or raw_pid > _MAX_PID:
+            raise TerminalControlError(f"attach_register requires wrapper_pid in 1..{_MAX_PID}")
         raw_pane = payload.get("anchor_pane_id")
         if raw_pane is not None and (type(raw_pane) is not int or raw_pane < 0):
             raise TerminalControlError("invalid anchor_pane_id: expected non-negative integer")
