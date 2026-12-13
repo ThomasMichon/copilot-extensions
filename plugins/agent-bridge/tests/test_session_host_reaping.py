@@ -583,7 +583,9 @@ async def test_connected_acp_client_keeps_zero_turn_session(
     assert s.subscriber_count == 0
     s.updated_at = time.time() - 120  # the TTL runs out after the disconnect
     assert await mgr.sweep_idle_sessions() == 1
-    end.assert_awaited_once_with("s1")
+    end.assert_awaited_once()
+    assert end.await_args is not None and end.await_args.args == ("s1",)
+    assert callable(end.await_args.kwargs.get("extra_busy_check"))
 
 
 @pytest.mark.asyncio
@@ -627,3 +629,90 @@ async def test_connected_acp_client_keeps_zero_turn_v2_session(
     assert state is not None and state.subscriber_count == 0
     assert await facade.sweep_idle_sessions(now=time.time() + 120) == 1
     end.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("role", "release"), [
+    ("owner", "cleanup"), ("owner", "close"), ("guest", "cleanup"),
+])
+async def test_subscription_survives_native_id_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str, release: str,
+) -> None:
+    # A client names the session by its native ACP id; a cold recreation then
+    # rotates that id. Releasing the old id must still drop the subscription, or
+    # the session reads as watched forever and is never reclaimed.
+    mgr = _mgr(tmp_path)
+    s = _session(mgr)
+    s.acp_session_id = "native-old"
+    monkeypatch.setattr(mgr, "stop_session", AsyncMock())
+    if role == "guest":
+        agent = BridgeAgent(mgr, adopt_session_id="native-old")
+        await agent.new_session(cwd="/tmp")
+    else:
+        agent = BridgeAgent(mgr, default_agent="test-agent")
+        await agent.load_session(cwd="/tmp", session_id="native-old")
+    assert s.subscriber_count == 1
+
+    s.acp_session_id = "native-new"
+    assert mgr._resolve_ref("native-old") is None
+    if release == "close":
+        client = AsyncMock()
+        client.is_running = True
+        client.has_active_background_tasks = True
+        client.active_background_tasks = ["bg-1"]
+        s.client = client
+        # A refused end keeps the subscription and its alias, so the idle sweep
+        # still sees the session as watched and the close can be retried.
+        with pytest.raises(SessionBusyError):
+            await agent.close_session("native-old")
+        assert s.subscriber_count == 1
+        assert mgr.get_session("s1") is s
+        assert "s1" in agent._subscribed_sessions
+
+        client.has_active_background_tasks = False
+        client.active_background_tasks = []
+        await agent.close_session("native-old")  # the real end, by the canonical id
+        assert mgr.get_session("s1") is None
+        assert agent._subscribed_sessions == set()
+        assert agent._subscribed_aliases == {}
+    else:
+        await agent.cleanup()
+        assert s.subscriber_count == 0
+
+
+# -- lifecycle lock handoff --------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_reaper_rechecks_zero_turn_orphan_after_lifecycle_lock_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # While the lifecycle lock is handed to a queued waiter, locked() reads False,
+    # so the sweep starts an end that queues behind it. An observer attaching in
+    # the meantime must stop the end once the lock is finally acquired.
+    mgr = _mgr(tmp_path)
+    s = _session(mgr)
+    _host(mgr)
+    reap = Mock()
+    monkeypatch.setattr(mgr, "_reap_host_record", reap)
+    lock = s._lifecycle_lock
+    await lock.acquire()
+
+    async def queued_owner() -> None:
+        async with lock:
+            mgr.add_subscriber("s1")
+            await asyncio.sleep(0)
+
+    waiter = asyncio.create_task(queued_owner())
+    await asyncio.sleep(0)  # the waiter is queued on the lock
+    lock.release()
+    assert not lock.locked()  # handed off, but the waiter has not run yet
+
+    reaped = await mgr.sweep_idle_sessions()
+    await waiter
+
+    assert reaped == 0
+    assert mgr.get_session("s1") is s
+    reap.assert_not_called()
+    index = mgr._host_index
+    assert index is not None and index.get("s1") is not None

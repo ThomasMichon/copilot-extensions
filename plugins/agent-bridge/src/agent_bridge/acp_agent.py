@@ -114,6 +114,12 @@ def _normalize_stop_reason(reason: str | None) -> _StopReason:
     return "end_turn"
 
 
+def _canonical_session_id(session_id: str, session: Any) -> str:
+    """The bridge id of ``session``, which a caller may have named by its native ACP id."""
+    raw = getattr(session, "session_id", None)
+    return raw if isinstance(raw, str) and raw else session_id
+
+
 def _extract_text(prompt: Sequence[_ContentBlock]) -> str:
     """Concatenate text content blocks from an ACP prompt."""
     parts = []
@@ -233,6 +239,8 @@ class BridgeAgent(Agent):
         # Sessions this connection observes, counted as live subscribers so the
         # idle reaper never frees a session an ACP client is still connected to.
         self._subscribed_sessions: set[str] = set()
+        # Each id a caller named a subscribed session by -> its canonical bridge id.
+        self._subscribed_aliases: dict[str, str] = {}
         # Per session, the cancels this connection sent: a prompt whose
         # admission one of them refused reports ``cancelled``.
         self._cancels: dict[str, int] = {}
@@ -399,6 +407,7 @@ class BridgeAgent(Agent):
         session = self._sm.get_session(session_id)
         if not session:
             raise RequestError.invalid_params({"reason": f"Session '{session_id}' not found"})
+        canonical_id = _canonical_session_id(session_id, session)  # before a resume rotates ids
         if context is not None:
             require_bound_session(session, context)
             if session.status != SessionStatus.STOPPED:
@@ -414,7 +423,7 @@ class BridgeAgent(Agent):
                 session_id, permission_callback=permission_cb,
                 allow_recreate=context is None,
             )
-        self._track_session(session_id)
+        self._track_session(session_id, canonical_id=canonical_id)
         if context is not None:
             return LoadSessionResponse(
                 field_meta=receipt(session, context),
@@ -437,6 +446,7 @@ class BridgeAgent(Agent):
         session = self._sm.get_session(session_id)
         if not session:
             raise RequestError.invalid_params({"reason": f"Session '{session_id}' not found"})
+        canonical_id = _canonical_session_id(session_id, session)
         if session.status == SessionStatus.STOPPED:
             permission_cb = self._make_permission_callback()
             # See load_session: cold-recreate rather than 500 a resumable
@@ -445,13 +455,17 @@ class BridgeAgent(Agent):
                 session_id, permission_callback=permission_cb,
                 allow_recreate=True,
             )
-        self._track_session(session_id)
+        self._track_session(session_id, canonical_id=canonical_id)
         return ResumeSessionResponse()
 
     async def close_session(self, session_id: str, **kwargs: Any) -> CloseSessionResponse | None:
-        await self._sm.end_session(session_id)
-        self._owned_sessions.discard(session_id)
-        self._adopted_sessions.discard(session_id)
+        # A native ACP id may have rotated since it was subscribed: end by the
+        # canonical id. A refused end keeps this connection's state for a retry.
+        target_id = self._subscribed_aliases.get(session_id, session_id)
+        await self._sm.end_session(target_id)
+        for sid in (session_id, target_id):
+            self._owned_sessions.discard(sid)
+            self._adopted_sessions.discard(sid)
         self._unsubscribe_session(session_id)
         return CloseSessionResponse()
 
@@ -484,7 +498,7 @@ class BridgeAgent(Agent):
 
     # -- Internal helpers ----------------------------------------------------
 
-    def _track_session(self, session_id: str) -> None:
+    def _track_session(self, session_id: str, *, canonical_id: str | None = None) -> None:
         """Record a session this connection observes.
 
         In adopt mode the session is pre-existing and must never be stopped on
@@ -495,23 +509,32 @@ class BridgeAgent(Agent):
             self._adopted_sessions.add(session_id)
         else:
             self._owned_sessions.add(session_id)
-        self._subscribe_session(session_id)
+        self._subscribe_session(session_id, canonical_id=canonical_id)
 
-    def _subscribe_session(self, session_id: str) -> None:
-        """Count this connection once as a live subscriber of ``session_id``."""
+    def _subscribe_session(self, session_id: str, *, canonical_id: str | None = None) -> None:
+        """Count this connection once as a live subscriber of the session.
+
+        The subscription is held on the canonical bridge id, so a native ACP id
+        that a cold recreation rotates can never leak it.
+        """
+        cid = canonical_id or _canonical_session_id(session_id, self._sm.get_session(session_id))
+        self._subscribed_aliases[session_id] = cid
         add = getattr(self._sm, "add_subscriber", None)
-        if session_id not in self._subscribed_sessions and callable(add):
-            add(session_id)
-            self._subscribed_sessions.add(session_id)
+        if cid not in self._subscribed_sessions and callable(add):
+            add(cid)
+            self._subscribed_sessions.add(cid)
 
     def _unsubscribe_session(self, session_id: str) -> None:
-        """Drop this connection's subscription to ``session_id``, if any."""
-        if session_id not in self._subscribed_sessions:
+        """Drop this connection's subscription named by ``session_id``, if any."""
+        cid = self._subscribed_aliases.pop(session_id, session_id)
+        for alias in [a for a, c in self._subscribed_aliases.items() if c == cid]:
+            del self._subscribed_aliases[alias]
+        if cid not in self._subscribed_sessions:
             return
-        self._subscribed_sessions.discard(session_id)
+        self._subscribed_sessions.discard(cid)
         remove = getattr(self._sm, "remove_subscriber", None)
         if callable(remove):
-            remove(session_id)
+            remove(cid)
 
     def _session_response(self, session_id: str, *, role: str) -> NewSessionResponse:
         """Build a session/new response with the bridge's owner/guest hint."""
@@ -551,7 +574,7 @@ class BridgeAgent(Agent):
             )
 
         self._owned_sessions.add(session.session_id)
-        self._subscribe_session(session.session_id)
+        self._subscribe_session(session.session_id, canonical_id=session.session_id)
         log.info(
             "Upstream new_session -> bridge session %s (agent=%s)",
             session.session_id, agent_name,
@@ -599,6 +622,7 @@ class BridgeAgent(Agent):
             raise RequestError.invalid_params(
                 {"reason": f"Session '{session_id}' not found"},
             )
+        canonical_id = _canonical_session_id(session_id, session)
         if session.status == SessionStatus.STOPPED:
             # See load_session: cold-recreate rather than 500 a resumable
             # session on adopt (dotfiles#1610).
@@ -607,7 +631,7 @@ class BridgeAgent(Agent):
                 allow_recreate=True,
             )
         self._adopted_sessions.add(session_id)
-        self._subscribe_session(session_id)
+        self._subscribe_session(session_id, canonical_id=canonical_id)
         log.info(
             "Upstream new_session -> adopted existing bridge session %s",
             session_id,
@@ -707,8 +731,7 @@ class BridgeAgent(Agent):
             is_protected = getattr(self._sm, "_is_protected_zero_turn", None)
             if callable(is_protected) and is_protected(session) is True:
                 return False
-        raw_sid = getattr(session, "session_id", None)
-        canonical_id = raw_sid if isinstance(raw_sid, str) and raw_sid else session_id
+        canonical_id = _canonical_session_id(session_id, session)
         venue_id = getattr(session, "venue_id", None)
         if isinstance(venue_id, str):
             if not venue_id.startswith("local"):

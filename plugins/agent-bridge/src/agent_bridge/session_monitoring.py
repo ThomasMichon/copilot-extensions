@@ -404,6 +404,31 @@ class _SessionMonitoringMixin:
                 and session_association(self, s) is None
             )
 
+        def zero_turn_orphan(s: Session) -> bool:
+            # An idle, unwatched, unprotected local 0-turn session: nothing a fresh
+            # child could load_session, so it is ended rather than stopped.
+            sid = s.session_id
+            rec = cast(Any, self._host_index).get(sid) if self._host_index is not None else None
+            local = (
+                getattr(rec, "boundary", "local") == "local" if rec is not None
+                else s.target.type == "local" and not s.target.codespace
+                and not s.target.container
+            )
+            return (
+                self._sessions.get(sid) is s
+                and s.target.type != "remote-acp"
+                and s.status == SessionStatus.IDLE
+                and s.turn_count <= 0
+                and s.subscriber_count == 0
+                and not s.has_active_background_tasks
+                and now - s.updated_at >= ttl
+                and local and sid not in remote_host_sids
+                and self._host_reapable(s)
+                and not self._is_protected_zero_turn(s)
+                and not self._db.retained_recovery_held(sid)
+                and self._db.count_pending_prompts(sid) == 0
+            )
+
         reaped = 0
         for sid, s in list(self._sessions.items()):
             if s.status == SessionStatus.STOPPED:
@@ -449,22 +474,17 @@ class _SessionMonitoringMixin:
                 continue
             if s.turn_count <= 0:
                 # Nothing a fresh child could load_session: stopping would leave an
-                # unresumable row, so end the orphan. end_session_if_idle takes the
-                # turn lock itself and re-checks idleness and queued prompts. Only
-                # a local session is ended (never a process-owned remote one).
-                local = sid in live_local_hosts or (
-                    s.target.type == "local" and not s.target.codespace
-                    and not s.target.container
-                )
+                # unresumable row, so end the orphan. end_session_if_idle and
+                # end_session re-check it under the turn and lifecycle locks.
                 if (
-                    not local
-                    or self._is_protected_zero_turn(s) or self._db.retained_recovery_held(sid)
-                    or self._db.count_pending_prompts(sid) > 0
+                    not zero_turn_orphan(s)
                     or s._lifecycle_lock.locked() or s._turn_start_lock.locked()
                 ):
                     continue
                 try:
-                    await self.end_session_if_idle(sid)
+                    await self.end_session_if_idle(
+                        sid, extra_busy_check=lambda: not zero_turn_orphan(s),
+                    )
                 except (SessionBusyError, ValueError, KeyError, RuntimeCustodyError):
                     continue
                 except Exception:
