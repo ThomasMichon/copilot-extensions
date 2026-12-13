@@ -1596,9 +1596,9 @@ def _finish_auto_open(
             head_sha, prcfg=prcfg, draft=draft, attribution=want_attribution,  # type: ignore[arg-type]
         )
         return None
-    # The PR is already open on the provider -- report it so the caller trusts
-    # create-pr's result and does not open a second PR for the same branch.
+    # Report an already-open PR so callers reuse rather than duplicate it.
     result["pr_opened"] = True
+    result["pr_existing"] = True
     result["number"] = target_pr.number
     if target_pr.url:
         result["url"] = target_pr.url
