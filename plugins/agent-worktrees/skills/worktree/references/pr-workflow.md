@@ -899,7 +899,7 @@ and re-run validation. There is no blanket rewrite flag.
 > uncommitted work out of its way -- surfacing hours later as what looked
 > like a mysterious, unexplained loss of already-committed work. One worktree
 > checkout, one active git actor, always: give a delegated sub-agent doing
-> PR/git work its own freshly created worktree (`<catalog argv[0]> create
+> PR/git work its own freshly created worktree (`agent-worktrees create
 > --json`), never the path you're concurrently editing in the same session.
 > If you suspect this already happened, `git reflog`/`git fsck --unreachable`
 > recovers a dropped commit; check `git stash list` for displaced work before

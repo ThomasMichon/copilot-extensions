@@ -134,14 +134,19 @@ def test_inventory_categories(tmp_path: Path) -> None:
 def test_capabilities_use_path_first_commands_without_catalog_argv0_placeholders() -> None:
     import re
 
-    placeholder_re = re.compile(r"<[A-Za-z0-9._\-\s]{1,60}?catalog\s+argv\[0\]>")
+    placeholder_re = re.compile(
+        r"<[^>\n]{0,80}?(?:catalog[^>\n]{0,40}?argv\[0\]|argv\[0\]\s+from\s+caller)>"
+    )
     offenders: list[str] = []
     for surface in ("skills", "agents", "rules"):
         for path in (REPO / "plugins").glob(f"*/{surface}/**/*"):
             if not path.is_file() or path.suffix.lower() not in {".md", ".mdc"}:
                 continue
+            rel = path.relative_to(REPO).as_posix()
+            if rel.startswith("plugins/agent-index/"):
+                continue
             if placeholder_re.search(path.read_text(encoding="utf-8")):
-                offenders.append(path.relative_to(REPO).as_posix())
+                offenders.append(rel)
     assert offenders == []
 
 

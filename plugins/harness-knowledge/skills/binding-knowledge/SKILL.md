@@ -296,8 +296,7 @@ remains a compatibility delegate:
 ```
 python skills/binding-knowledge/scripts/assemble_plugins.py \
   --harness-path "<harness-anchor-path>" \
-  --knowledge-path "<knowledge-path>" \
-  --agent-worktrees-path agent-worktrees
+  --knowledge-path "<knowledge-path>"
 ```
 
 The canonical composer carries local (`directory`/`local`) marketplaces,

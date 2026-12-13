@@ -56,11 +56,11 @@ Read [closeout versus reclamation](references/closeout-and-reclamation.md) when
 artifact retention or finalized-but-retained children affect the task; it
 distinguishes the contract from installed finalization/removal coupling.
 
-> **Always use the payload command.** Replace `agent-worktrees`
-> below with the exact `argv[0]` supplied by the session catalog. Quote it at
-> each shell call site. See [references/reference.md](references/reference.md)
-> § Payload Command Resolution for the enumeration fallback and quoting detail
-> when session-start hooks didn't publish the catalog.
+> **Readiness (`PATH`-first).** Invoke `agent-worktrees` directly on `PATH`
+> (`~/.local/bin`, with `.local/bin/agent-worktrees` in the session folder
+> retained as a fallback when `PATH` was not inherited). See
+> [references/reference.md](references/reference.md) § Payload Command
+> Resolution when command lookup fails.
 
 This system uses **git worktrees** to isolate concurrent Copilot CLI
 sessions. Each session creates or resumes a worktree — a lightweight copy

@@ -10,7 +10,7 @@ description: >-
 
 # Containers Fleet
 
-> **Readiness (`PATH`-first).** Invoke `agent-bridge` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder retained as a compatibility forwarder when `PATH` was not inherited).
+> **Readiness (`PATH`-first).** Invoke `agent-containers` directly on `PATH` (and `agent-bridge` when dispatching to containers) (`~/.local/bin`, with `.local/bin/` in the session folder retained as a compatibility forwarder when `PATH` was not inherited).
 > First use may self-provision the runtime (~30-120s; watch for `::agent-provisioning::` on stderr). Let it finish and surface any exact provisioning failure rather than improvising a toolchain install.
 
 The agent-containers runtime manages a persistent fleet of local Docker dev containers
@@ -30,8 +30,8 @@ still works; only bridge dispatch is absent.
 Define the fleet in `containers.yaml`, then:
 
 ```bash
-<catalog argv[0]> up myrepo --count 3      # create/top-up to 3 warm containers
-<catalog argv[0]> fleet                   # list members + lease status
+agent-containers up myrepo --count 3      # create/top-up to 3 warm containers
+agent-containers fleet                   # list members + lease status
 ```
 
 Containers are kept warm (stopped, not destroyed). Set an optional
@@ -50,7 +50,7 @@ and the current harness is bound to external state) a knowledge-overlay
 `containers.yaml`. Fleets shipped by active plugins (a `containersConfig`
 fragment path in their `plugin.json`) merge **beneath** all of that configuration at lowest
 precedence: override only the keys you need (e.g. `size`, or a nested
-`environment` entry) per fleet, and run `<catalog argv[0]> config-sources` to
+`environment` entry) per fleet, and run `agent-containers config-sources` to
 see which source supplied each fleet and key. An empty entry (`example:`,
 `example: null` or `example: {}`) removes a plugin-shipped fleet entirely.
 Fragments may define `fleets:`
@@ -170,9 +170,9 @@ contains them; machine-readable output reports names only.
 ## Borrow / release (effort owns a container)
 
 ```bash
-<catalog argv[0]> borrow my-effort    # prints the leased container name
+agent-containers borrow my-effort    # prints the leased container name
 # ... dispatch work to container:<printed-name> ...
-<catalog argv[0]> release my-effort   # free it when done
+agent-containers release my-effort   # free it when done
 ```
 
 Leases are **advisory** and persist across processes until `release` or TTL
@@ -188,7 +188,7 @@ first growth borrow to take as long as creating a member. `--no-grow` opts out;
 `--container` never grows. Grown members stay warm after `release`, are handled
 by `down`/`rm` like any member and are not trimmed automatically. `fleet`
 shows each fleet's `size`/`max_size`.
-Use `<catalog argv[0]> leases` to inspect active leases. Release by either effort
+Use `agent-containers leases` to inspect active leases. Release by either effort
 name or container name; a missing target returns non-zero so callers can notice
 cleanup drift.
 
@@ -220,9 +220,9 @@ For an observable, steerable Copilot CLI session that survives the launcher
 without taking over the caller's terminal, use a trusted container:
 
 ```bash
-<catalog argv[0]> copilot <container-name> --detach --seed-file task.md
+agent-containers copilot <container-name> --detach --seed-file task.md
 # -> JSON with session_id, scope_id, venue, and status/observe/nudge/attach/stop commands
-<catalog argv[0]> copilot <container-name> --stop
+agent-containers copilot <container-name> --stop
 ```
 
 `--detach` refuses restricted fleets, provisions the container's bridge
@@ -266,7 +266,7 @@ the host, and trusted direct-token forwarding is not a fallback.
 For a named restricted OpenSSH target:
 
 ```bash
-<catalog argv[0]> ssh-profile restricted-worker-1 --alias sandbox
+agent-containers ssh-profile restricted-worker-1 --alias sandbox
 ssh sandbox "command"
 ```
 
@@ -282,7 +282,7 @@ uses the fleet-owned `exec_user`, never the SSH username. Use
 To expose the target as a project-scoped, read-only Worktree Picker source:
 
 ```bash
-<catalog argv[0]> ssh-profile restricted-worker-1 \
+agent-containers ssh-profile restricted-worker-1 \
   --alias sandbox \
   --project <project> \
   --label "Restricted target"
@@ -304,7 +304,7 @@ contract explicitly enables them.
 Remove a retired registration without resolving or starting the target:
 
 ```bash
-<catalog argv[0]> source-remove restricted-worker-1 --project <project>
+agent-containers source-remove restricted-worker-1 --project <project>
 ```
 The adapter is single-channel and intended for shell/exec use, not SFTP or VS
 Code Remote-SSH. PTY and targeted disconnect cleanup require compatible
@@ -312,16 +312,16 @@ util-linux `script` and `setsid` helpers in the restricted image.
 
 ## Troubleshooting
 
-- `<catalog argv[0]> version` — payload/runtime health.
-- `<catalog argv[0]> fleet --json` — Docker reachability + fleet discovery.
-- `<catalog argv[0]> leases` / `<catalog argv[0]> release <target>` — stale lease
+- `agent-containers version` — payload/runtime health.
+- `agent-containers fleet --json` — Docker reachability + fleet discovery.
+- `agent-containers leases` / `agent-containers release <target>` — stale lease
   inspection and cleanup. Leases are advisory and TTL-reclaimed.
-- `<catalog argv[0]> namespace-list` — bridge-facing provider CLI health. If
+- `agent-containers namespace-list` — bridge-facing provider CLI health. If
   bridge dispatch cannot see containers, check that the provider manifest exists
   under `~/.agent-bridge/providers.d/` and points at the absolute binstub. <!-- marketplace-isolation: allow deployed-runtime-diagnostics -->
-- `<catalog argv[0]> config-sources [--json]` — show the composed layers,
+- `agent-containers config-sources [--json]` — show the composed layers,
   plugin-shipped fleet fragments, and the owning layer of each configured value.
-- `<catalog argv[0]> config-migrate` — migrate/stamp only the machine-local
+- `agent-containers config-migrate` — migrate/stamp only the machine-local
   `~/.agent-containers/containers.yaml`; repo/cwd configs are never rewritten. <!-- marketplace-isolation: allow deployed-runtime-diagnostics -->
 
 There is no `doctor` action today.

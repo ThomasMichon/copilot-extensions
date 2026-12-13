@@ -85,17 +85,13 @@ The caller passes a **manifest file path** in its prompt. Read it with the
 
 ## Tool policy
 
-- **Require caller-supplied payload commands.** The invocation prompt must
-  include `collate_argv0` and `digest_argv0` paths resolved from the caller's
-  session catalog for agent-logger. Refuse to run
-  if either is absent. Never search `PATH`, substitute another payload's
-  command, or invoke a legacy venv interpreter.
+- **Resolve logger commands `PATH`-first.** Use `collate-session` and `read-session-digest` from `PATH` (or explicit `collate_argv0` / `digest_argv0` paths when supplied by the caller); never invoke a legacy venv interpreter.
 - **Collate from the manifest's `session_path`.** Example:
   ```
-  <collate-session argv[0] from caller> <session_path> --nas --segment-size 80000
+  collate-session <session_path> --nas --segment-size 80000
   ```
 - **Read collated data with**
-  `<read-session-digest argv[0] from caller> <session-id> ...`.
+  `read-session-digest <session-id> ...`.
 - **Remain read-only.** Custom sub-agents may be governed by a higher-priority
   no-file-output policy. Render complete artifacts and return them to the caller;
   do not attempt `create`, `edit`, `apply_patch`, or shell-based file writes.
@@ -110,7 +106,7 @@ Do NOT use the task tool to spawn another `session-log-writer` agent.
 
 For each session, run:
 ```
-<collate-session argv[0] from caller> <session_path> --nas --segment-size 80000
+collate-session <session_path> --nas --segment-size 80000
 ```
 If collation fails (missing events, corrupt data), skip the session and note
 the failure.
@@ -137,7 +133,7 @@ include a short failure entry rather than inventing details.
 
 ### 3. Read session data
 
-- `<read-session-digest argv[0] from caller> <session-id> context`
+- `read-session-digest <session-id> context`
   -- metadata, checkpoints,
   stats, segment inventory.
 - **Always** summarize a session's segments through an **explore** sub-agent

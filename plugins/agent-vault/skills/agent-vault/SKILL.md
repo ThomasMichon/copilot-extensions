@@ -188,8 +188,8 @@ never treating a cache miss or read failure as permission to create one.
 When setup is delegated through a contained adapter, pass `--require-running`.
 Provision and explicitly start the selected owning vault outside that adapter
 first; the delegated call must refuse a stopped service, not spawn a resident
-that the adapter's kill-on-close lifetime would retire. Use the catalog's
-owning payload for both independent start and delegated setup.
+that the adapter's kill-on-close lifetime would retire. Use the same installed
+`agent-vault` command for both independent start and delegated setup.
 For a genuinely new owner, obtain separate user confirmation before passing
 both `--initialize-owner --confirm-first-owner`. Initialize once on the
 designated authoritative copy and confirm synchronization before ordinary
@@ -210,9 +210,10 @@ agent-vault unseal spark --in token.sealed
 agent-vault kek-list
 ```
 
-On Windows the catalog names the payload `.cmd` so stdin reaches `seal`.
-Quote ordinary arguments and avoid metacharacter-bearing inline values; use
-files or stdin for structured content.
+On Windows PowerShell, invoke `agent-vault.cmd seal ...` from `PATH` when piping
+stdin, because PowerShell's `.ps1` wrapper does not forward pipeline input to
+Python. Quote ordinary arguments and avoid metacharacter-bearing inline values;
+use files or stdin for structured content.
 
 Requires `pycryptodomex` (the `kek` extra or native `ssh` profile); otherwise the
 command returns a clear error. Existing KEKs and sealed tokens remain compatible.

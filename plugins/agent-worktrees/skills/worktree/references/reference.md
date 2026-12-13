@@ -8,13 +8,12 @@ actually needed.
 
 Invoke `agent-worktrees` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
-The payload command provisions its runtime on first use and works without
-the interactive launcher. If session-start hooks did not publish the
-catalog, enumerate installed agent-worktrees payloads and fail unless
-exactly one exists. Invoke that payload's `bin/payload/agent-worktrees` on
-POSIX or `bin\payload\agent-worktrees.cmd` on Windows directly; never choose
-the first match from multiple marketplaces or stamp a global wrapper just
-to recover an in-session command.
+The command provisions its runtime on first use and works without the
+interactive launcher. Only if `agent-worktrees` cannot be resolved on `PATH`
+or in the session folder's `.local/bin/`, enumerate installed agent-worktrees
+payloads and fail unless exactly one exists; invoke that payload's
+`bin/payload/agent-worktrees` on POSIX or `bin\payload\agent-worktrees.cmd` on
+Windows directly rather than guessing among multiple marketplaces.
 
 ## Cross-Machine Inspection
 

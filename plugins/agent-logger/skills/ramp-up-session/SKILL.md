@@ -119,8 +119,8 @@ focus) in the prompt, e.g.:
 Ramp into the dormant session for worktree <SUFFIX> [on machine <NAME>].
 [Optionally: session <UUID>.]
 Focus: <what to resume, if the operator said>.
-ramp_argv0: <agent-logger catalog "ramp-up-session" argv[0]>
-digest_argv0: <agent-logger catalog "read-session-digest" argv[0]>
+ramp_argv0: ramp-up-session
+digest_argv0: read-session-digest
 [effort_argv0: agent-worktrees, for a local worktree when available]
 Return the bounded Ramp-Up Briefing.
 ```
@@ -188,8 +188,8 @@ If the operator hasn't said which worktree, ask.
 ### 2. List candidates (optional but recommended)
 
 ```
-<agent-logger catalog "ramp-up-session" argv[0]> <suffix> --list
-<agent-logger catalog "ramp-up-session" argv[0]> <suffix> --machine <name> --list
+ramp-up-session <suffix> --list
+ramp-up-session <suffix> --machine <name> --list
 ```
 
 A bare suffix is hunted down in the local session store by matching worktree
@@ -207,10 +207,10 @@ Ramp up the most recent session (omit `--list`), or a specific one with
 `--session <id>`:
 
 ```
-<agent-logger catalog "ramp-up-session" argv[0]> <suffix>
-<agent-logger catalog "ramp-up-session" argv[0]> <suffix> --machine <name>
-<agent-logger catalog "ramp-up-session" argv[0]> <suffix> --session <id>
-<agent-logger catalog "ramp-up-session" argv[0]> <suffix> --tail-turns 10
+ramp-up-session <suffix>
+ramp-up-session <suffix> --machine <name>
+ramp-up-session <suffix> --session <id>
+ramp-up-session <suffix> --tail-turns 10
 ```
 
 The brief contains:
@@ -239,10 +239,10 @@ The full transcript was collated ephemerally. Read more with the existing
 digest reader (no deployment-specific paths, temp-store aware):
 
 ```
-<agent-logger catalog "read-session-digest" argv[0]> <id> context
-<agent-logger catalog "read-session-digest" argv[0]> <id> list
-<agent-logger catalog "read-session-digest" argv[0]> <id> segment <N>
-<agent-logger catalog "read-session-digest" argv[0]> <id> grep --pattern <regex>
+read-session-digest <id> context
+read-session-digest <id> list
+read-session-digest <id> segment <N>
+read-session-digest <id> grep --pattern <regex>
 ```
 
 Use `grep` to find the last decision, an error, a file path, or the task the

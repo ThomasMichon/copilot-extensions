@@ -28,7 +28,7 @@ Run the prep tool to detect machine, generate a cutoff, render the output
 path, layer any repo-local organization config, and create the log directory:
 
 ```
-<agent-logger catalog "prepare-session-log" argv[0]> --json --title "<Title>" --session "<Session ID>"
+prepare-session-log --json --title "<Title>" --session "<Session ID>"
 ```
 
 Pass the session ID from the session context (omit `--session` to
@@ -131,8 +131,8 @@ catalog and include their exact `argv[0]` values with the manifest path:
 
 ```text
 Manifest: <manifest-path>
-collate_argv0: <agent-logger catalog "collate-session" argv[0]>
-digest_argv0: <agent-logger catalog "read-session-digest" argv[0]>
+collate_argv0: collate-session
+digest_argv0: read-session-digest
 ```
 
 The writer must forward the exact digest-reader path into every explore

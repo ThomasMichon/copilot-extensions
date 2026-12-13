@@ -39,9 +39,7 @@ The caller passes, in its prompt:
   taking over or mutating the target's repository, claims, head, or lifecycle.
   `progress-audit` instead reads an assigned chronological range without takeover;
   follow its separate procedure below, not the takeover/cleanup procedure.
-- **effort_argv0** — the optional exact agent-worktrees session-catalog
-  `argv[0]` for a local worktree. Never search `PATH` for it. Do not use a local
-  path for a remote worktree.
+- **effort_argv0** — optional explicit `agent-worktrees` executable override for a local worktree (defaults to `agent-worktrees` on `PATH`; do not use a local path for a remote worktree).
 
 ## Progress-audit mode
 
@@ -49,8 +47,7 @@ Use this branch only when the caller explicitly assigns `mode: progress-audit`.
 The session may be active or dormant; observation does not transfer ownership.
 Require the exact session, root objective and acceptance criteria, charter and
 original limits/holds, observation cutoff, assigned chronological range, and
-read/output budget. Require the exact `digest_argv0` from the caller's
-agent-logger session catalog; never search PATH, install a reader, or substitute
+read/output budget. Use `read-session-digest` from `PATH` (or an explicit `digest_argv0` when supplied); never install a reader or substitute
 an implementation database. Set `AGENT_LOGGER_NO_SELFPROVISION=1` in the process
 environment for every digest and ramp invocation, including on the remote host.
 The catalog shims can otherwise provision a missing runtime. A refusal or missing
@@ -128,13 +125,10 @@ only; the caller owns approval and mutation.
 
 ### 1. Produce the base brief
 
-The invocation prompt must include exact `ramp_argv0` and `digest_argv0` paths
-resolved from the caller's agent-logger
-session catalog. Refuse to run if either is absent. Never search `PATH` or
-invoke a legacy venv module.
+Invoke `ramp-up-session` and `read-session-digest` from `PATH` (or explicit `ramp_argv0` / `digest_argv0` overrides when supplied by the caller); never invoke a legacy venv module.
 
 ```
-<ramp-up-session argv[0] from caller> <suffix> [--machine <name>] [--session <id>] --tail-turns 10
+ramp-up-session <suffix> [--machine <name>] [--session <id>] --tail-turns 10
 ```
 
 This prints the session **metadata** (including the resolved worktree path), the
@@ -180,9 +174,9 @@ binding is absent, stale, closed, or unavailable.
 Use the existing digest reader against the session id. Be surgical:
 
 ```
-<read-session-digest argv[0] from caller> <id> list
-<read-session-digest argv[0] from caller> <id> grep --pattern <regex>
-<read-session-digest argv[0] from caller> <id> segment <N>
+read-session-digest <id> list
+read-session-digest <id> grep --pattern <regex>
+read-session-digest <id> segment <N>
 ```
 
 Good greps: the task/goal, `error|fail|blocked`, an effort/issue/PR reference, a

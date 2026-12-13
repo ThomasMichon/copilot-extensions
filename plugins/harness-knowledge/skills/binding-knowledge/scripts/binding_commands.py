@@ -14,15 +14,26 @@ from typing import Any, NoReturn, cast
 
 
 def command(agent_worktrees_path: str, args: list[str]) -> list[str]:
-    if os.name == "nt" and Path(agent_worktrees_path).suffix.casefold() == ".ps1":
+    target = agent_worktrees_path
+    if (
+        os.name == "nt"
+        and target
+        and not Path(target).is_absolute()
+        and "/" not in target
+        and "\\" not in target
+    ):
+        resolved = shutil.which(target)
+        if resolved:
+            target = resolved
+    if os.name == "nt" and Path(target).suffix.casefold() == ".ps1":
         host = shutil.which("pwsh.exe") or shutil.which("powershell.exe")
         if not host:
             return []
         return [
             host, "-NoProfile", "-NoLogo", "-ExecutionPolicy", "Bypass",
-            "-File", agent_worktrees_path, *args,
+            "-File", target, *args,
         ]
-    return [agent_worktrees_path, *args]
+    return [target, *args]
 
 
 def run(
