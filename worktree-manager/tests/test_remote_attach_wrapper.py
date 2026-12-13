@@ -321,3 +321,5 @@ def test_native_remote_attach_wrapper_registers_runs_and_releases_preserving_exi
     reg_id = events[0][events[0].index("--attachment-id") + 1]
     rel_id = events[2][events[2].index("--attachment-id") + 1]
     assert reg_id == rel_id
+    ps1_text = (_BIN / "launch-session.ps1").read_text(encoding="utf-8")
+    assert "= Invoke-RemoteAttachWithLease" not in ps1_text

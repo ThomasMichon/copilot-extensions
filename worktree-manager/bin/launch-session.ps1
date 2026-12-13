@@ -1099,14 +1099,14 @@ if ($plan.action -eq 'remote') {
     $remoteCmd = $plan.remote_command
     Write-SetupLog "Handing off to remote machine: $($plan.display_name) via $sshAlias"
     Write-Host "Connecting to $($plan.display_name)..." -ForegroundColor Cyan
-    $rc = Invoke-RemoteAttachWithLease `
+    Invoke-RemoteAttachWithLease `
         -WorktreeId ([string]($plan.worktree_id)) `
         -OriginEnvId ([string]($plan.origin_env_id)) `
         -Machine ([string]($plan.target_machine)) `
         -EnvLabel ([string]($plan.target_env)) `
         -TabTitle ([string]($plan.tab_title)) `
         -CommandArgv @('ssh', '-t', $sshAlias, $remoteCmd)
-    exit $rc
+    exit $script:RemoteAttachExitCode
 }
 
 # ── Picker refresh: apply the staged update, then relaunch (#1430) ───────
