@@ -7,7 +7,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "copilot-extensions-worktree-manager"
-version = "0.15.0-dev1"
+version = "0.16.0-dev1"
 description = "Standalone, out-of-plugin control plane (installer, configurator & worktree launcher) for the copilot-extensions harness."
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -50,7 +50,7 @@ dev = ["pytest>=8", "setuptools>=83.0.0", "pydantic>=2", "wheel>=0.45", "packagi
 where = ["src"]
 
 [tool.setuptools.package-data]
-"worktree_manager" = ["data/*.toml"]
+"worktree_manager" = ["data/*.toml", "data/*.json"]
 "agent_remote_driver.headed" = ["*.mjs"]
 "agent_remote_driver.bridge_extension" = ["*.mjs"]
 "agent_remote_driver" = ["LICENSE"]
@@ -71,6 +71,7 @@ where = ["src"]
 "update_driver" = ["LICENSE", "directory.ps1", "foundation-source.sh", "foundation.ps1", "foundation.sh", "json-query.awk", "participant.ps1"]
 "worktree_identity" = ["LICENSE"]
 "single_instance_lease" = ["LICENSE", "operation.ps1", "operation.sh"]
+"agent_killswitch" = ["LICENSE"]
 
 [tool.ruff]
 target-version = "py310"

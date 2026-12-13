@@ -572,9 +572,10 @@ async def _spawn_child(
         child_env.update(env)
     # Host-only payload and attach context must be re-established by the
     # Copilot child's own plugin hooks, never inherited from this launcher.
-    child_env.pop(_NONCE_ENV, None)
-    child_env.pop(_STARTUP_ENV, None)
-    child_env.pop("COPILOT_PLUGIN_ROOT", None)
+    for key in (_NONCE_ENV, _STARTUP_ENV, "COPILOT_PLUGIN_ROOT",
+                "AGENT_BRIDGE_REMOTE_DRIVER_ROOT", "COPILOT_DRIVER_HEADED_CLIENT"):
+        child_env.pop(key, None)
+    child_env["AGENT_BRIDGE_ACP_SESSION"] = "1"
     stderr_log = take_child_options(child_env)
     if not pass_fds:
         from ..preference_attestation import DIGEST_ENV, FD_ENV, MODE_ENV, NONCE_ENV, TARGET_ENV
