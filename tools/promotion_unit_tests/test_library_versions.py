@@ -1,13 +1,30 @@
 """Changefiles share promotion's shipped-version allocation owner."""
 
 import json
+import importlib.util
+import shutil
+import sys
+import time
 from pathlib import Path
+from typing import Any
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 
 import accumulate_bumps as acc
 import promote_release as promotion
+import promotion_versions as versions
+from plugin_test_source_versions import preparation_ready, stage_ready, bind_preparation_owner
+from plugin_test_owned_scratch import (
+    preparation_scope, UnsettledPreparationError, UnsettledPreparationInputsError,
+    run_preparation_install,
+)
+from plugin_test_containment import TestSandbox as Sandbox, Limits
+import plugin_test_owned_scratch as preparation_owner
+from source_preparation_process import procutil_module
+import plugin_test_preparation_worker as preparation_worker
 
 
 @pytest.fixture
@@ -47,9 +64,11 @@ def test_library_identifiers_do_not_alias_other_projects(library: Path, name: st
     assert acc.compute({name: ["dev"]}) == {}
 
 
-def test_library_seed_preserves_shipped_version_without_reapplying_old_change(library: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_library_seed_preserves_shipped_version_without_reapplying_old_change(
+    library: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(
-        promotion, "_main_version_inputs",
+        versions, "main_version_inputs",
         lambda *args: {"libs/agent-procutil/pyproject.toml": '[project]\nversion="0.1.0-dev8"\n'},
     )
     promotion._seed_versions_from_main(library, "shipped", acc=acc, repo=library)
@@ -58,6 +77,178 @@ def test_library_seed_preserves_shipped_version_without_reapplying_old_change(li
     assert acc.compute({"libs/agent-procutil": ["dev"]}) == {
         "libs/agent-procutil": ("0.1.0-dev8", "0.1.0-dev9"),
     }
+
+
+def test_source_metadata_only_keeps_source_fallbacks_and_all_copies(library: Path) -> None:
+    source = library / "libs/agent-procutil/src/agent_procutil/__init__.py"
+    source.parent.mkdir(parents=True)
+    source.write_text('__version__ = "0.1.0-dev7"\n', encoding="utf-8")
+    computed = acc.compute({"libs/agent-procutil": ["dev"]})
+    assert acc.apply(computed, metadata_only=True) == ["libs/agent-procutil"]
+    assert source.read_text() == '__version__ = "0.1.0-dev7"\n'
+    assert all(
+        acc.read_pyproject_project_version(root) == "0.1.0-dev8"
+        for root in acc.library_roots("libs/agent-procutil")
+    )
+    with pytest.raises(acc.VersionError, match="libraries only"):
+        acc.apply({"unrelated": ("0.1.0-dev1", "0.1.0-dev2")}, metadata_only=True)
+
+
+def test_shared_preparation_keeps_consumed_boundary_and_selected_scope(
+    library: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(versions, "main_version_inputs", lambda *args: {
+        "libs/agent-procutil/pyproject.toml": '[project]\nversion="0.1.57-dev1"\n',
+    })
+    monkeypatch.setattr(
+        versions, "changefile_existed_at", lambda boundary, name, **options: name == "consumed.json",
+    )
+    computed, applied, pending = versions.prepare_versions(
+        library, "pinned-main", acc=acc, repo=library, last_dev_head="pinned-boundary",
+        consumers=frozenset({"libs/agent-procutil"}),
+        entries=[
+            (library / "consumed.json", {"changes": [
+                {"plugin": "libs/agent-procutil", "type": "patch"},
+            ]}),
+            (library / "pending.json", {"changes": [
+                {"plugin": "libs/agent-procutil", "type": "dev"},
+                {"plugin": "unrelated", "type": "major"},
+            ]}),
+        ],
+    )
+    assert computed == {"libs/agent-procutil": ("0.1.57-dev1", "0.1.57-dev2")}
+    assert applied == ["libs/agent-procutil"]
+    assert [path.name for path, _ in pending] == ["pending.json"]
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
+def test_failed_preparation_invalidates_ready_but_preserves_physical_inputs(
+    tmp_path: Path, failure: type[BaseException],
+) -> None:
+    retained = tmp_path / "retained"
+    (retained / ".source-inputs").mkdir(parents=True)
+    stamp = retained / ".dep-fingerprint"
+    stamp.write_text("ready")
+    with pytest.raises(failure, match="cleanup"):
+        with preparation_ready(retained):
+            raise failure("cleanup not confirmed")
+    assert not stamp.exists()
+    assert (retained / ".source-inputs").is_dir()
+
+
+def test_owned_worker_forwards_original_absolute_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    runner = SimpleNamespace(_prepare_venv=lambda *args, **kwargs: calls.append((args, kwargs)))
+    loader = SimpleNamespace(exec_module=lambda module: None)
+    monkeypatch.setattr(importlib.util, "spec_from_file_location", lambda *args: SimpleNamespace(loader=loader))
+    monkeypatch.setattr(importlib.util, "module_from_spec", lambda spec: runner)
+    monkeypatch.setattr(time, "monotonic", lambda: 1000.0)
+    deadline = 1010.0
+    monkeypatch.setattr(sys, "argv", ["worker", "example", "uv", str(tmp_path), "reuse", str(deadline)])
+    preparation_worker.main()
+    assert runner.VENV_ROOT == tmp_path
+    assert calls[0][0] == ("example", "uv")
+    assert calls[0][1]["deadline"] == deadline
+    assert not calls[0][1]["reinstall"]
+
+
+def test_source_ready_record_is_committed_only_after_scope_cleanup(tmp_path: Path) -> None:
+    retained = tmp_path / "retained"
+    (retained / ".source-inputs").mkdir(parents=True)
+    stamp = retained / ".dep-fingerprint"
+    pending = retained / ".dep-fingerprint.pending"
+    with preparation_scope(None, tmp_path, Sandbox, retained, deadline=None, dir=tmp_path):
+        stage_ready(retained, "complete candidate record")
+        assert not stamp.exists()
+    assert stamp.read_text() == "complete candidate record"
+    assert not pending.exists()
+    with pytest.raises(RuntimeError, match="cleanup"):
+        with preparation_ready(retained):
+            bind_preparation_owner(retained, str(tmp_path / "diagnostic-private"))
+            stage_ready(retained, "not committed")
+            raise RuntimeError("cleanup not confirmed")
+    assert not stamp.exists()
+    assert pending.exists()
+    with pytest.raises(ValueError, match="existing owner"):
+        with preparation_ready(retained):
+            pytest.fail("unsettled physical custody cannot be silently retried")
+
+
+def test_early_native_cleanup_failure_retains_original_scope_and_blocks_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    native: Any = procutil_module("owned_process")
+    callbacks: list[str] = []
+    job = object()
+    error = native.OwnedCleanupError(
+        None, job, cleanup_resources=(("fixture-resource", object()),),
+        cleanup_retry=lambda deadline: callbacks.append("native-settled"),
+        on_settled=lambda: callbacks.append("callback-delivered"),
+    )
+    retained = tmp_path / "retained"
+    private = ""
+    input_failure = False
+    @contextmanager
+    def inputs(*args: Any, **kwargs: Any) -> Iterator[SimpleNamespace]:
+        directory = Path(private) / "uv-inputs"
+        directory.mkdir()
+        (directory / "source.py").write_text("RETAIN = True\n")
+        try:
+            yield SimpleNamespace(argv=("fixture-uv",), environment={}, cwd=tmp_path)
+        finally:
+            if input_failure:
+                raise installer_dependency_policy.RetainedInputCleanupError("fixture retained inputs")
+            shutil.rmtree(directory)
+            callbacks.append("inputs-retired")
+    def execute(*args: Any, **kwargs: Any) -> None:
+        raise error
+    import installer_dependency_policy
+    monkeypatch.setattr(installer_dependency_policy, "retain_uv_install", inputs)
+    monkeypatch.setattr(preparation_owner, "run_preparation_command", execute)
+    with pytest.raises(UnsettledPreparationError) as caught:
+        with preparation_scope(None, tmp_path, Sandbox, retained, deadline=None, dir=tmp_path) as private:
+            assert json.loads((retained / ".dep-fingerprint.pending").read_text())["owner"]["private_state"] == private
+            run_preparation_install(
+                "fixture-uv", [], deadline=time.monotonic() + 10,
+                limits=Limits(), sandbox=Path(private),
+            )
+    assert Path(private).is_dir()
+    assert (Path(private) / "uv-inputs/source.py").is_file()
+    assert callbacks == []
+    assert not (retained / ".source-inputs").exists()
+    assert caught.value.native_cleanup is error
+    assert caught.value.job is job
+    assert caught.value.native_cleanup.cleanup_resources is error.cleanup_resources
+    with pytest.raises(ValueError, match="existing owner"):
+        with preparation_scope(None, tmp_path, Sandbox, retained, deadline=None, dir=tmp_path):
+            pytest.fail("the old physical owner must be reconciled first")
+    monkeypatch.setattr(time, "monotonic", lambda: 1000.0)
+    caught.value.retry_cleanup(deadline=1001.0)
+    assert callbacks == ["native-settled", "callback-delivered", "inputs-retired"]
+    assert not (Path(private) / "uv-inputs").exists()
+    shutil.rmtree(private)
+    input_failure = True
+    import subprocess
+    monkeypatch.setattr(
+        preparation_owner, "run_preparation_command",
+        lambda *args, **kwargs: subprocess.CompletedProcess([], 0, b"", b""),
+    )
+    second = tmp_path / "retained-input-error"
+    with pytest.raises(UnsettledPreparationInputsError) as input_error:
+        with preparation_scope(None, tmp_path, Sandbox, second, deadline=None, dir=tmp_path) as private:
+            run_preparation_install(
+                "fixture-uv", [], deadline=time.monotonic() + 10,
+                limits=Limits(), sandbox=Path(private),
+            )
+    assert isinstance(
+        input_error.value.retention_error, installer_dependency_policy.RetainedInputCleanupError,
+    )
+    assert (Path(private) / "uv-inputs/source.py").is_file()
+    assert (second / ".dep-fingerprint.pending").is_file()
+    assert not (second / ".dep-fingerprint").exists()
+    shutil.rmtree(private)
 
 
 def _packaged_projects(root: Path) -> None:
@@ -124,7 +315,9 @@ def test_packaged_manifest_bumps_close_cycles_and_reach_standalone(library: Path
 
 
 @pytest.mark.parametrize("kind", ["root", "version", "assets"])
-def test_indirect_packaged_version_receiver_refuses(library: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+def test_indirect_packaged_version_receiver_refuses(
+    library: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
     _packaged_projects(library)
     receiver = library / "plugins/receiver"
     assets = receiver / "packaged-assets.json"
@@ -148,7 +341,7 @@ def test_library_apply_failure_is_not_accepted(library: Path) -> None:
 
 
 def test_shipped_version_seed_failure_refuses(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(promotion, "_main_version_inputs", lambda *args: {})
+    monkeypatch.setattr(versions, "main_version_inputs", lambda *args: {})
     fake = SimpleNamespace(
         iter_standalone_consumer_names=lambda: [],
         iter_library_consumer_names=lambda: ["libs/agent-procutil"],
@@ -165,7 +358,9 @@ def test_shipped_version_seed_failure_refuses(monkeypatch: pytest.MonkeyPatch, t
     "src/package/__init__.py", "src/package/_build_info.py",
     "marketplace.json",
 ])
-def test_all_version_write_targets_are_admitted_before_any_change(library: Path, monkeypatch: pytest.MonkeyPatch, target: str) -> None:
+def test_all_version_write_targets_are_admitted_before_any_change(
+    library: Path, monkeypatch: pytest.MonkeyPatch, target: str,
+) -> None:
     _packaged_projects(library)
     marketplace = library / ".github/plugin/marketplace.json"
     marketplace.parent.mkdir(parents=True)

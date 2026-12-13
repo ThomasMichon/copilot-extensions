@@ -124,7 +124,12 @@ The optional [owner recovery API](../../plugins/agent-pull-requests/docs/snapsho
 lets an embedding supervisor retain an unresolved query as unknown while
 admitting future observations after actual graceful drain. It is not a CLI,
 HTTP operation or automatic service-start action; the supervisor retains
-current-owner proof and effect authority.
+current-owner proof and effect authority. Owners that opt into bounded
+cooldown-gated recovery of stale `pending` fences may additionally set
+top-level `stale_pending_cooldown_seconds` (`60`..`86400`, requiring
+`github_snapshot_batches: true`), which records `outcome-unknown` provenance in
+`recoveries`, enforces `MAX_RECOVERIES`, and applies an explicit `secondary_until`
+backoff window before re-probing.
 
 ## Provision and foreground lifetime
 

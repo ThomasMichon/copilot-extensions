@@ -2,4 +2,4 @@
 
 from __future__ import annotations
 
-__version__ = "0.3.12-dev1"
+__version__ = "0.3.13-dev1"

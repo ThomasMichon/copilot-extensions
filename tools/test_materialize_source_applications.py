@@ -1634,7 +1634,8 @@ def _promote(candidate: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str
         "promote_materialize_main": materializer,
     }
     monkeypatch.setattr(promotion, "_load_module", lambda _path, name: modules[name])
-    monkeypatch.setattr(promotion, "_seed_versions_from_main", lambda *_args, **_kwargs: None)
+    import promotion_versions
+    monkeypatch.setattr(promotion_versions, "seed_versions", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(promotion_control, "preserve_control", lambda *_args, **_kwargs: None)
     calls: list[list[str]] = []
 

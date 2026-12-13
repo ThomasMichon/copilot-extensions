@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal, TypedDict
+import uuid
 
 from .snapshot_batch_state import SCOPE_FIELDS, STATE_FIELD, VERSION_FIELD, Document, _identity, _instant
 
@@ -13,8 +14,25 @@ if TYPE_CHECKING:
 
 RECOVERY_PROTOCOL = "agent-pull-requests.snapshot-query-recovery/v1"
 MAX_RECOVERIES = 64
+MIN_STALE_PENDING_COOLDOWN_SECONDS: Final = 60
+MAX_STALE_PENDING_COOLDOWN_SECONDS: Final = 86_400
+DEFAULT_STALE_PENDING_BACKOFF_SECONDS: Final = 60
 _POLICY: Final = "retain-unknown"
 _DISPOSITION: Final = "outcome-unknown"
+
+
+def validate_stale_pending_cooldown(value: object) -> int | None:
+    """Validate optional bounded cooldown seconds for stale pending fence recovery."""
+    if value is None:
+        return None
+    if type(value) is not int or not (
+        MIN_STALE_PENDING_COOLDOWN_SECONDS <= value <= MAX_STALE_PENDING_COOLDOWN_SECONDS
+    ):
+        raise ValueError(
+            "stale_pending_cooldown_seconds must be an integer from "
+            f"{MIN_STALE_PENDING_COOLDOWN_SECONDS} to {MAX_STALE_PENDING_COOLDOWN_SECONDS}"
+        )
+    return value
 
 
 @dataclass(frozen=True)
@@ -162,4 +180,129 @@ def read_recovery(
 
     return store._review_transaction(
         read, expires_at=expires_at, checkpoint=checkpoint, persist=False,
+    )
+
+
+def stale_pending_eligible(
+    document: Document, key: str, now: float, *, cooldown_seconds: int,
+) -> str | None:
+    """Return the pending token if ``key`` is past cooldown and within recovery capacity."""
+    state = document[STATE_FIELD]
+    row = next((r for r in state["scopes"] if r["key"] == key), None)
+    if row is None or row["pending"] is None:
+        return None
+    if not _instant(now) or now < row["observed_at"] or now < row["observed_at"] + cooldown_seconds:
+        return None
+    if len(state.get("recoveries", [])) >= MAX_RECOVERIES:
+        return None
+    return str(row["pending"])
+
+
+def apply_stale_pending_recovery(
+    document: Document,
+    key: str,
+    expected_pending: str,
+    now: float,
+    *,
+    backoff_seconds: int = DEFAULT_STALE_PENDING_BACKOFF_SECONDS,
+) -> RecoveryRecord | None:
+    """Apply an in-place v2 ``outcome-unknown`` stale-pending transition on a locked document."""
+    state = document[STATE_FIELD]
+    history: list[RecoveryRecord] = state.get("recoveries", [])
+    row = next((r for r in state["scopes"] if r["key"] == key), None)
+    if row is None or row["pending"] != expected_pending:
+        return None
+    if not _instant(now) or now < row["observed_at"] or len(history) >= MAX_RECOVERIES:
+        return None
+    backoff_until = now + backoff_seconds
+    if not _instant(backoff_until):
+        raise ValueError("invalid snapshot batch recovery backoff instant")
+    existing_ids = {r["recovery_id"] for r in history}
+    recovery_id = uuid.uuid4().hex
+    while recovery_id in existing_ids:
+        recovery_id = uuid.uuid4().hex
+    result: RecoveryRecord = {
+        "key": key,
+        "pending": expected_pending,
+        "recovery_id": recovery_id,
+        "observed_at": row["observed_at"],
+        "primary_until": row["primary_until"],
+        "secondary_until": row["secondary_until"],
+        "recorded_at": now,
+        "disposition": _DISPOSITION,
+    }
+    history.append(result)
+    state["recoveries"] = history
+    document[VERSION_FIELD] = 2
+    row.update(
+        pending=None,
+        observed_at=now,
+        secondary_until=max(row["secondary_until"], backoff_until),
+    )
+    return result
+
+
+def recover_stale_pending(
+    store: ReplayStore,
+    key: str,
+    *,
+    cooldown_seconds: int,
+    backoff_seconds: int = DEFAULT_STALE_PENDING_BACKOFF_SECONDS,
+    expires_at: int,
+    checkpoint: Callable[[], None] | None = None,
+) -> RecoveryRecord | None:
+    """Bounded cooldown-gated recovery of an unresolved pending fence for the active owner.
+
+    Retains full ``outcome-unknown`` provenance in ``recoveries`` (never evicting past
+    ``MAX_RECOVERIES``), never shortens existing backoff or refunds external request
+    allowances, and applies an explicit ``secondary_until`` backoff window before re-probing.
+    """
+    if not store.github_snapshot_batches:
+        raise ValueError("selected snapshot batch owner and reader required")
+    if not _identity(key, 64):
+        raise ValueError("invalid snapshot batch scope identity")
+    validate_stale_pending_cooldown(cooldown_seconds)
+    if type(backoff_seconds) is not int or not (
+        MIN_STALE_PENDING_COOLDOWN_SECONDS <= backoff_seconds <= MAX_STALE_PENDING_COOLDOWN_SECONDS
+    ):
+        raise ValueError(
+            "backoff_seconds must be an integer from "
+            f"{MIN_STALE_PENDING_COOLDOWN_SECONDS} to {MAX_STALE_PENDING_COOLDOWN_SECONDS}"
+        )
+    if checkpoint is not None and not callable(checkpoint):
+        raise ValueError("snapshot query recovery checkpoint must be callable")
+
+    def eligible(document: Document) -> str | None:
+        return stale_pending_eligible(
+            document, key, store.clock(), cooldown_seconds=cooldown_seconds,
+        )
+
+    stale_pending = store._review_transaction(
+        eligible, expires_at=expires_at, checkpoint=checkpoint, persist=False,
+    )
+    if stale_pending is None:
+        return None
+
+    recorded_at: float | None = None
+
+    def current() -> None:
+        if checkpoint is not None:
+            checkpoint()
+        if recorded_at is not None and not recorded_at <= store.clock():
+            raise ValueError("snapshot batch clock moved backwards")
+
+    def transition(document: Document) -> RecoveryRecord | None:
+        nonlocal recorded_at
+        now = store.clock()
+        if stale_pending_eligible(
+            document, key, now, cooldown_seconds=cooldown_seconds,
+        ) != stale_pending:
+            return None
+        recorded_at = now
+        return apply_stale_pending_recovery(
+            document, key, stale_pending, now, backoff_seconds=backoff_seconds,
+        )
+
+    return store._review_transaction(
+        transition, expires_at=expires_at, checkpoint=current, before_replace=current,
     )

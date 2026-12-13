@@ -7,7 +7,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-pull-requests"
-version = "0.12.1-dev1"
+version = "0.12.2-dev1"
 description = "Cross-repository pull-request CLI with agent-worktrees-mediated GitHub auth."
 readme = "README.md"
 license = "MIT"
@@ -43,10 +43,10 @@ agent-zdd = { path = "libs/zdd" }
 
 [project.optional-dependencies]
 "fleet" = []
-"dev" = ["pytest>=9.1.1", "agent-pull-requests[fleet]", "pyyaml>=6.0.3"]
+"dev" = ["pytest>=9.1.1", "agent-pull-requests[fleet]", "pyyaml>=6.0.3", "setuptools>=83.0.0"]
 
 [project.scripts]
-agent-pull-requests = "agent_pull_requests.__main__:main"
+agent-pull-requests = "agent_pull_requests._process_entry:main"
 
 [tool.copilot-extensions.application]
 setup = []
