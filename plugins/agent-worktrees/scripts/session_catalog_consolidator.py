@@ -618,6 +618,21 @@ def materialize_session_launchers_and_catalogs(
 
     marketplace = root.name if root.name != "plugins" else _MARKETPLACE_NAME
     states = _activation_states(home_dir, marketplace, cwd=cwd)
+    use_path_first = True
+    pf_mod_path = Path(__file__).resolve().with_name("path_first_guidance.py")
+    if pf_mod_path.is_file():
+        try:
+            pf_ns: dict[str, Any] = {"__file__": str(pf_mod_path)}
+            exec(
+                compile(pf_mod_path.read_text(encoding="utf-8"), str(pf_mod_path), "exec"),
+                pf_ns,
+            )
+            fn = pf_ns.get("path_first_enabled")
+            if callable(fn):
+                use_path_first = bool(fn(home=home_dir))
+        except Exception:
+            use_path_first = True
+
     for plugin_dir in candidates:
         try:
             if not plugin_dir.is_dir() or _is_link_or_reparse(plugin_dir):
@@ -676,21 +691,6 @@ def materialize_session_launchers_and_catalogs(
                 )
                 is not None
             )
-            pf_mod_path = Path(__file__).resolve().with_name("path_first_guidance.py")
-            use_path_first = True
-            if pf_mod_path.is_file():
-                try:
-                    pf_ns: dict[str, Any] = {"__file__": str(pf_mod_path)}
-                    exec(
-                        compile(pf_mod_path.read_text(encoding="utf-8"), str(pf_mod_path), "exec"),
-                        pf_ns,
-                    )
-                    fn = pf_ns.get("path_first_enabled")
-                    if callable(fn):
-                        use_path_first = bool(fn(home=home_dir))
-                except Exception:
-                    use_path_first = True
-
             if not use_path_first and has_static_emitter and not _has_own_guidance_hook(plugin_dir):
                 rendered = _render_emit_command_catalog(plugin_dir, windows=windows)
                 title = " ".join(
@@ -748,20 +748,7 @@ def materialize_session_launchers_and_catalogs(
     if index_dir is not None and manifest_path is not None:
         index_file = index_dir / "command-catalog.instructions.md"
         index_body = ""
-        pf_index_path = Path(__file__).resolve().with_name("path_first_guidance.py")
-        index_path_first = True
-        if pf_index_path.is_file():
-            try:
-                pf_idx_ns: dict[str, Any] = {"__file__": str(pf_index_path)}
-                exec(
-                    compile(pf_index_path.read_text(encoding="utf-8"), str(pf_index_path), "exec"),
-                    pf_idx_ns,
-                )
-                idx_fn = pf_idx_ns.get("path_first_enabled")
-                if callable(idx_fn):
-                    index_path_first = bool(idx_fn(home=home_dir))
-            except Exception:
-                index_path_first = True
+        index_path_first = use_path_first
 
         if commands:
             index_payload: dict[str, object] = {

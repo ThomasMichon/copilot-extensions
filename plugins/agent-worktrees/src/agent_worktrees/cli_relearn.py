@@ -7,7 +7,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from agent_killswitch import run_cli, tripped
@@ -115,6 +115,30 @@ def apply_migration_map(
     return [*target, *args[1:]]
 
 
+_HEADLESS_PASSTHROUGH_FLAGS = frozenset({"--acp", "--stdio"})
+
+
+def manager_supports_force_tty(prefix: Sequence[str]) -> bool:
+    """Return False only if an on-disk legacy Worktree Manager lacks ``killswitch_cli``."""
+    if not prefix:
+        return True
+    try:
+        cand = Path(prefix[0]).expanduser().resolve()
+        if not cand.is_file():
+            return True
+        for root in (cand.parent, *cand.parents[:3]):
+            for pkg_dir in (
+                root / "src" / "worktree_manager",
+                *root.glob("Lib/site-packages/worktree_manager"),
+                *root.glob("lib/python*/site-packages/worktree_manager"),
+            ):
+                if (pkg_dir / "__main__.py").is_file():
+                    return (pkg_dir / "killswitch_cli.py").is_file()
+    except OSError:
+        return True
+    return True
+
+
 def guard_agent_interactive_launch(
     *,
     force_tty: bool,
@@ -124,6 +148,10 @@ def guard_agent_interactive_launch(
 ) -> int | None:
     """Refuse accidental interactive Picker/session launch inside an active agent session."""
     if force_tty or tripped(AGENT_TTY_GUARD_GUID, environ=environ):
+        return None
+    if any(
+        tok in _HEADLESS_PASSTHROUGH_FLAGS or tok.startswith("--acp=") for tok in passthrough_args
+    ):
         return None
     env = os.environ if environ is None else environ
     if not env.get("COPILOT_AGENT_SESSION_ID", "").strip():
@@ -240,3 +268,20 @@ def cmd_killswitch_dispatch(rest: Sequence[str]) -> int:
         prog="agent-worktrees killswitch",
         registry_path=default_registry_path(),
     )
+
+
+def run_bare_front_door(
+    has_project: bool,
+    dispatcher: Callable[[bool], int],
+    *,
+    force_tty: bool = False,
+) -> int:
+    guarded = guard_agent_interactive_launch(force_tty=force_tty)
+    if guarded is not None:
+        return guarded
+    if force_tty:
+        from . import manager_launch_cli as _mlc
+
+        if dispatcher is _mlc.dispatch_bare_invocation:
+            return _mlc.dispatch_bare_invocation(has_project, force_tty=True)
+    return dispatcher(has_project)

@@ -6352,7 +6352,6 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
     from . import cli_relearn
 
     args_list, _force_tty = cli_relearn.consume_force_tty(args_list)
-    args_list = cli_relearn.apply_migration_map(args_list)
 
     # ── Resolve the active project + assumed CWD (git-like) ──────────────
     # Context is discovered from the current directory, or an explicit
@@ -6387,6 +6386,8 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
             )
             return _route_to_sibling_plugin(_canon, _sib_project, args_list[1:])
 
+    args_list = cli_relearn.apply_migration_map(args_list)
+
     # --project has no effect on a machine-global verb (repos/accounts/picker/
     # --version/--help). Softly note a likely-mistaken explicit one (only when it
     # names an unregistered project) -- never bounce, and never require any
@@ -6406,22 +6407,12 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
     except (OSError, ValueError, RuntimeError) as exc:
         return front_door_cli.project_resolution_failure(args_list, exc)
 
-    # No args → the binstub seam (Phase 6 / DQ7 / DQ8). A bare, no-args
-    # invocation is the human-facing path. The Manager now owns the transplanted
-    # production UX, so prefer it when healthy. The bundled Picker remains the
-    # rollback/fallback until the compatibility boundary is removed.
-    # Headless projects are never interactive, so they keep their CLI-only
-    # summary. Any args route programmatically to the CLI (below), never through
-    # this seam. A non-interactive invocation (no attached terminal) is checked
-    # ahead of both branches: opening the blocking Manager/Picker UI without a
-    # terminal to drive it risks a resident process nothing will ever close
-    # (copilot-extensions#2670) -- this takes priority over headless/Manager
-    # preference since it is a correctness guard, not a UX preference.
+    # No args -> human-facing Picker/Manager front door (guarded against
+    # headless/agent-session TUI hangs per #2670 and #16260).
     if not args_list:
-        guarded = cli_relearn.guard_agent_interactive_launch(force_tty=_force_tty)
-        if guarded is not None:
-            return guarded
-        return dispatch_bare_invocation(has_project)
+        return cli_relearn.run_bare_front_door(
+            has_project, dispatch_bare_invocation, force_tty=_force_tty
+        )
 
     if args_list[0] == "killswitch":
         return cli_relearn.cmd_killswitch_dispatch(args_list[1:])

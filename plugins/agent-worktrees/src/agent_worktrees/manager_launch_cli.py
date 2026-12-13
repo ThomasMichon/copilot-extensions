@@ -728,7 +728,11 @@ def _run_direct_launch_fallback(
 
 
 def _exec_worktree_manager(
-    mgr: str | tuple[str, ...] | list[str], project: str | None, *, subcommand: list[str] | None = None
+    mgr: str | tuple[str, ...] | list[str],
+    project: str | None,
+    *,
+    subcommand: list[str] | None = None,
+    force_tty: bool = False,
 ) -> int:
     """Hand an invocation off to the Worktree Manager (the seam).
 
@@ -774,6 +778,11 @@ def _exec_worktree_manager(
         argv += list(subcommand)
     if project:
         argv += ["--project", project]
+    if force_tty and not subcommand:
+        from . import cli_relearn
+
+        if cli_relearn.manager_supports_force_tty(prefix):
+            argv.append("--force-tty")
     env = {
         **os.environ,
         _WORKTREE_MANAGER_ENGINE_ARGV_ENV: json.dumps(_agent_worktrees_launch_command(None)),
@@ -920,7 +929,7 @@ def cmd_headless_bare() -> int:
     return rc
 
 
-def dispatch_bare_invocation(has_project: bool) -> int:
+def dispatch_bare_invocation(has_project: bool, *, force_tty: bool = False) -> int:
     """Handle the bare no-args front door."""
     # Local import: cmd_help_unrouted stays in front_door_cli (part A); this
     # module is part B. See this module's own docstring for the split.
@@ -950,6 +959,8 @@ def dispatch_bare_invocation(has_project: bool) -> int:
     )
     project = cfg.active_project() if has_project else None
     if health.command:
+        if force_tty and exec_worktree_manager is _exec_worktree_manager:
+            return _exec_worktree_manager(health.command, project, force_tty=True)
         return exec_worktree_manager(health.command, project)
     if health.diagnostic:
         with output.stdout_to_stderr():

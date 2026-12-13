@@ -116,3 +116,72 @@ def test_path_first_helper_rewrites_anti_path_prose_and_honors_killswitch(
     rewritten = str(pf.rewrite_anti_path_prose(sample))
     assert "Do not search `PATH`" not in rewritten
     assert "directly on `PATH`" in rewritten
+
+
+def test_stdlib_fallback_yaml_json_parity_and_project_prefixed_relearn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sys
+
+    pf = _load_pf_helper()
+    # Force stdlib-only evaluation (`agent_killswitch` unavailable).
+    monkeypatch.setitem(sys.modules, "agent_killswitch", None)
+    yaml_file = tmp_path / ".copilot-extensions" / "killswitches.yaml"
+    yaml_file.parent.mkdir(parents=True)
+
+    # 1. GUID entry with `tripped: false` must NOT disable PATH-first guidance.
+    yaml_file.write_text(
+        f"version: 1\ntripped_guids:\n  {pf.PATH_FIRST_GUIDANCE_GUID}:\n    tripped: false\n",
+        encoding="utf-8",
+    )
+    assert pf.path_first_enabled(home=tmp_path, environ={}) is True
+
+    # 2. Persisted parent subsystem `hooks: false` disables PATH-first guidance without library.
+    yaml_file.write_text("version: 1\nsubsystems:\n  hooks: false\n", encoding="utf-8")
+    assert pf.path_first_enabled(home=tmp_path, environ={}) is False
+
+    # 3. JSON fallback table parity (`hooks.session_start` tripped vs enabled).
+    yaml_file.unlink()
+    json_file = tmp_path / ".copilot-extensions" / "killSwitches" / "killswitch-table.json"
+    json_file.parent.mkdir(parents=True)
+    json_file.write_text(
+        json.dumps({"subsystems": {"hooks.session_start": {"tripped": True}}}),
+        encoding="utf-8",
+    )
+    assert pf.path_first_enabled(home=tmp_path, environ={}) is False
+
+
+def test_project_prefixed_aliases_headless_acp_exempt_and_manager_force_tty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("CE_KILLSWITCH_TABLE_FILE", str(tmp_path / "ks.json"))
+    monkeypatch.setenv("COPILOT_AGENT_SESSION_ID", "session-r2")
+
+    # Headless `--acp` / `--stdio` passthrough launches are never blocked by the TUI guard.
+    assert (
+        cli_relearn.guard_agent_interactive_launch(
+            force_tty=False, passthrough_args=["--", "--acp", "--stdio"]
+        )
+        is None
+    )
+
+    # Legacy on-disk Manager without `killswitch_cli.py` omits `--force-tty`; new gets it.
+    old_mgr_root = tmp_path / "old-mgr"
+    (old_mgr_root / "bin").mkdir(parents=True)
+    (old_mgr_root / "src" / "worktree_manager").mkdir(parents=True)
+    old_bin = old_mgr_root / "bin" / "worktree-manager"
+    old_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    (old_mgr_root / "src" / "worktree_manager" / "__main__.py").write_text("", encoding="utf-8")
+    assert cli_relearn.manager_supports_force_tty([str(old_bin)]) is False
+    (old_mgr_root / "src" / "worktree_manager" / "killswitch_cli.py").write_text(
+        "", encoding="utf-8"
+    )
+    assert cli_relearn.manager_supports_force_tty([str(old_bin)]) is True
+
+    # Project-prefixed and `worktrees`-folded invocations rewrite cleanly.
+    assert aw_main.main(["--project", "example", "killswitches", "guids", "--json"]) == 0
+    assert "[CLI-UPDATED]" in capsys.readouterr().err
+    assert (
+        aw_main.main(["--project", "example", "worktrees", "killswitches", "guids", "--json"]) == 0
+    )
+    assert "[CLI-UPDATED]" in capsys.readouterr().err
