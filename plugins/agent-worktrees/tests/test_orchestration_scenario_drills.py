@@ -13,7 +13,6 @@ from pathlib import Path
 
 import pytest
 from agent_cli_core import DryRunPlan, Tier, check_tty_plane
-
 from agent_worktrees import cli_relearn, job_orchestration_cli, space_pipeline_cli, tracking
 from agent_worktrees.job_orchestration_cli import JOB_ORCHESTRATION_GUID
 
@@ -107,16 +106,16 @@ def test_drill_1_cross_host_pr_to_agent_ownership_join(
     _make_record(
         ledger_a,
         "wt-live-101",
-        machine="lambda-core",
+        machine="host-alpha",
         branch="pr/feat-101",
         pr_num=101,
         pr_repo="acme/platform",
-        live_bridge_ref="bridge://borealis/sess-live-101",
+        live_bridge_ref="bridge://host-beta/sess-live-101",
     )
     _make_record(
         ledger_b,
         "wt-dormant-102",
-        machine="borealis",
+        machine="host-beta",
         branch="pr/fix-102",
         ended_session_id="sess-ended-102",
         pr_num=102,
@@ -151,15 +150,15 @@ def test_drill_1_cross_host_pr_to_agent_ownership_join(
         {
             "repo": "acme/platform",
             "number": 101,
-            "owning_machine": "lambda-core",
+            "owning_machine": "host-alpha",
             "worktree_id": "wt-live-101",
-            "head_session_id": "bridge://borealis/sess-live-101",
+            "head_session_id": "bridge://host-beta/sess-live-101",
             "agent_liveness": "live",
         },
         {
             "repo": "acme/platform",
             "number": 102,
-            "owning_machine": "borealis",
+            "owning_machine": "host-beta",
             "worktree_id": "wt-dormant-102",
             "head_session_id": "sess-ended-102",
             "agent_liveness": "dormant",
@@ -206,7 +205,7 @@ def test_drill_2_remote_task_allocation_idempotency_and_live_feed(
                 "--name",
                 "drill2",
                 "--claim-ref",
-                "lambda-core/control/wt-parent",
+                "host-alpha/control/wt-parent",
                 "--idempotency-key",
                 "drill2-once",
                 "--json",
@@ -226,7 +225,7 @@ def test_drill_2_remote_task_allocation_idempotency_and_live_feed(
     conn = sqlite3.connect(str(dispatch_db))
     row = conn.execute("SELECT task_key, parent_ref, status FROM tasks").fetchone()
     conn.close()
-    assert row == ("task-key-1", "lambda-core/control/wt-parent", "allocated")
+    assert row == ("task-key-1", "host-alpha/control/wt-parent", "allocated")
 
     assert job_orchestration_cli.cmd_job_dispatch(["collect", job_id, "--json"]) == 0
     bundle = json.loads(capsys.readouterr().out)
@@ -243,7 +242,7 @@ def test_drill_3_ssh_onboarding_dry_run_and_static_ssh_survivability(
     ssh_dir = fake_home / ".ssh"
     ssh_dir.mkdir(parents=True)
     ssh_cfg = ssh_dir / "config"
-    original_ssh = "Host borealis\n  HostName borealis.example.internal\n  User operator\n"
+    original_ssh = "Host host-beta\n  HostName host-beta.example.internal\n  User operator\n"
     ssh_cfg.write_text(original_ssh, encoding="utf-8")
     durable_home = fake_home / ".copilot-extensions"
 
@@ -254,11 +253,11 @@ def test_drill_3_ssh_onboarding_dry_run_and_static_ssh_survivability(
             "--dry-run",
             "--json",
             "--claim-ref",
-            "lambda-core/control/wt-onboard",
+            "host-alpha/control/wt-onboard",
             "--",
             "agent-ssh",
             "onboard",
-            "borealis",
+            "host-beta",
         ]
     )
     assert rc == 0
@@ -266,9 +265,9 @@ def test_drill_3_ssh_onboarding_dry_run_and_static_ssh_survivability(
     onboarding_plan = DryRunPlan(
         action="host-onboard",
         tier=Tier.SAFE,
-        target="borealis",
+        target="host-beta",
         steps=(
-            {"stage": "fleet-node-register", "host": "borealis"},
+            {"stage": "fleet-node-register", "host": "host-beta"},
             {"stage": "ssh-profile-emit", "config": str(ssh_cfg)},
             {"stage": "footprint-bootstrap", "durable_home": str(durable_home)},
             {"stage": "machines-baseline-apply", "package": "base"},
