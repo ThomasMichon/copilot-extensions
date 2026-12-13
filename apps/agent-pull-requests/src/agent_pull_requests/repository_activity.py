@@ -48,6 +48,32 @@ def review_evidence(row: dict[str, Any], observed_at: int) -> ReviewEvidence | N
     return ReviewEvidence(timestamp, row["id"], signature)
 
 
+def validate_commit_shas(value: object) -> list[str]:
+    """Validate optional bounded PR commit OIDs before uniqueness checks."""
+    if not isinstance(value, list) or not 1 <= len(value) <= 250:
+        raise ValueError("invalid commit history")
+    for oid in value:
+        if not isinstance(oid, str) or _OID.fullmatch(oid) is None:
+            raise ValueError("invalid commit history")
+    if len(set(value)) != len(value):
+        raise ValueError("invalid commit history")
+    return list(value)
+
+
+def commit_precedes_head(head_sha: object, commit_shas: object, commit_id: str) -> bool:
+    """True only when verified PR commit order proves ``commit_id`` strictly precedes ``head_sha``."""
+    if (
+        not isinstance(head_sha, str) or not _OID.fullmatch(head_sha)
+        or not isinstance(commit_id, str) or not _OID.fullmatch(commit_id)
+        or commit_id == head_sha
+        or not isinstance(commit_shas, list) or len(commit_shas) < 2
+        or commit_shas[-1] != head_sha
+        or any(not isinstance(oid, str) or not _OID.fullmatch(oid) for oid in commit_shas)
+    ):
+        return False
+    return commit_id in commit_shas[:-1]
+
+
 def extend_facts(value: dict[str, Any]) -> None:
     """Preserve prior facts without inventing their missing activity coverage."""
     value.update(reviews_complete=None, updated_at=None)
@@ -124,14 +150,33 @@ def validate(value: object, observed_at: int | None) -> None:
             raise ValueError("invalid repository activity cause")
 
 
+def _initial_review_signatures(
+    initial_facts: dict[str, Any] | None, candidate_since: int,
+) -> set[str]:
+    """Signatures proven present in the immutable initial candidate event."""
+    if not isinstance(initial_facts, dict) or initial_facts.get("reviews_complete") is not True:
+        return set()
+    reviews = initial_facts.get("reviews")
+    if not isinstance(reviews, list):
+        return set()
+    return {
+        evidence.signature
+        for row in reviews
+        if isinstance(row, dict)
+        and (evidence := review_evidence(row, candidate_since)) is not None
+    }
+
+
 def advance(
     previous: dict[str, Any] | None, facts: dict[str, Any], activity: dict[str, Any] | None,
-    event_id: str | None, observed_at: int,
+    event_id: str | None, observed_at: int, *, commit_shas: list[str] | None = None,
+    initial_candidate_facts: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Unchanged refreshes retain original candidate/conflict cause and age."""
     candidate_changed = previous is None or any(
         previous[name] != facts[name] for name in ("head_sha", "base_sha")
     )
+    is_transition = activity is None or candidate_changed
     observed_reviews = set(activity["observed_reviews"]) if activity is not None else set()
     if activity is None or candidate_changed:
         if event_id is None:
@@ -145,9 +190,22 @@ def advance(
         qualified = [(row, evidence) for row in facts["reviews"]
                      if (evidence := review_evidence(row, observed_at)) is not None]
         observed_reviews = {evidence.signature for _row, evidence in qualified}
+        candidate_since = activity["candidate"]["since"]
+        initial_observed = (
+            set() if is_transition
+            else _initial_review_signatures(initial_candidate_facts, candidate_since)
+        )
+        proven_earlier = {
+            evidence.signature
+            for row, evidence in qualified
+            if commit_shas is not None
+            and evidence.submitted_at <= candidate_since
+            and (is_transition or evidence.signature in initial_observed)
+            and commit_precedes_head(facts["head_sha"], commit_shas, row["commit_id"])
+        }
         activity["observed_reviews"] = sorted(observed_reviews)
         activity["candidate_reviews"] = sorted(
-            set(activity["candidate_reviews"]) & observed_reviews,
+            (set(activity["candidate_reviews"]) & observed_reviews) | proven_earlier,
         )
     if facts["mergeable"] is False and activity["conflict"] is None:
         if event_id is None:

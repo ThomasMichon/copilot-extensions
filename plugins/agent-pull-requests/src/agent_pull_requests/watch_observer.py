@@ -21,7 +21,7 @@ from .repository_native import (
     RepositoryNativeUnsupported, inventory as fetch_inventory,
     qualify as qualify_native,
 )
-from .repository_projection import RepositoryProjection, normalized, validate_identity
+from .repository_projection import RepositoryProjection, commit_ancestry, normalized, validate_identity
 from .filtered_projection import FilteredProjection, PopulationDemand
 from .filtered_state import Authority, Checkpoint, Document
 
@@ -42,6 +42,7 @@ class _LegacyProjection(Protocol):
     def apply_facts(
         self, inventories: dict[str, Document], snapshots: dict[TargetKey, Document | None], *,
         observed_at: int, expires_at: int, checkpoint: Checkpoint | None,
+        commit_ancestry: dict[TargetKey, list[str] | None] | None = None,
     ) -> Document: ...
 
 
@@ -216,6 +217,7 @@ class ReplayObserver:
 
         deferred_scopes: set[str] = set()
         prepared: dict[TargetKey, Document | None] = {}
+        prepared_ancestry: dict[TargetKey, list[str] | None] = {}
         inventoried = False
         backpressured = False
 
@@ -227,13 +229,25 @@ class ReplayObserver:
                     snapshot, repositories.identities[key[0]], target.number,
                     activity=self.store.repository_activity,
                 ) if snapshot is not None else None
+                if snapshot is not None and self.store.repository_activity:
+                    commits = commit_ancestry(
+                        snapshot, repositories.identities[key[0]], target.number,
+                    )
+                    if commits is not None:
+                        prepared_ancestry[key] = commits
             except (ValueError, TypeError):
                 prepared[key] = None
+                prepared_ancestry.pop(key, None)
             if backpressured and not inventoried:
                 return
+            ancestry_arg = (
+                {key: prepared_ancestry[key]} if key in prepared_ancestry else None
+            )
             try:
                 self._disk_call(lambda: repositories.apply_facts(
-                    {}, {key: prepared[key]}, observed_at=observed_at, **authority,
+                    {}, {key: prepared[key]}, observed_at=observed_at,
+                    **({"commit_ancestry": ancestry_arg} if ancestry_arg is not None else {}),
+                    **authority,
                 ), **authority)
             except RepositoryBackpressure:
                 if inventoried:
@@ -241,6 +255,7 @@ class ReplayObserver:
                 backpressured = True
             if inventoried:
                 prepared.pop(key)
+                prepared_ancestry.pop(key, None)
 
         for binding in self.bindings.values():
             if binding.repository_identity is None:
@@ -296,13 +311,21 @@ class ReplayObserver:
         seen = set(prepared)
         while len(prepared) > _MAX_REPOSITORY_READS:
             batch = {key: prepared.pop(key) for key in list(prepared)[:_MAX_REPOSITORY_READS]}
+            batch_ancestry = {
+                key: prepared_ancestry.pop(key) for key in batch if key in prepared_ancestry
+            }
             self._disk_call(lambda: repositories.apply_facts(
-                inventories, batch, observed_at=observed_at, **authority,
+                inventories, batch, observed_at=observed_at,
+                **({"commit_ancestry": batch_ancestry} if batch_ancestry else {}),
+                **authority,
             ), **authority)
         self._disk_call(lambda: repositories.apply_facts(
-            inventories, prepared, observed_at=observed_at, **authority,
+            inventories, prepared, observed_at=observed_at,
+            **({"commit_ancestry": prepared_ancestry} if prepared_ancestry else {}),
+            **authority,
         ), **authority)
         prepared.clear()
+        prepared_ancestry.clear()
         inventoried = True
         keys = sorted(key for key in repository_targets if key not in seen and key[:2] in qualified)
         if keys:

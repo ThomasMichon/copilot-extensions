@@ -24,6 +24,7 @@ from _runtime_smoke_test_proc import (
     VERSION,
     CheckResult,
     _NO_MUX_SERVER_MARKERS,
+    _is_windows,
     discover_default_project,
     discover_expected_suite_commands,
     extract_json,
@@ -100,6 +101,8 @@ _VERSION_TOKEN_RE = re.compile(
 )
 _OVERRIDE_FILE = "promoted-footprint-override.json"
 _OVERRIDE_ENV = "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT"
+# Documented idle-on-demand systemd user units that legitimately exit 0 when idle.
+_IDLE_ON_DEMAND_UNITS: frozenset[str] = frozenset({"agent-codespaces-owner.service"})
 
 
 def validate_doctor_report(doc_json: Any) -> list[str]:
@@ -497,6 +500,27 @@ def detect_version_drift(
     return stale, exempted
 
 
+def _local_runtime_is_ready(
+    unit_cmd: str,
+    readiness: Mapping[str, Mapping[str, Any]],
+    *,
+    env: Mapping[str, str],
+    deadline: float,
+) -> bool:
+    """Confirm the local runtime is ready before downgrading an inactive/failed systemd unit."""
+    if unit_cmd == "agent-dispatch":
+        ad = shutil.which("agent-dispatch", path=env.get("PATH"))
+        if not ad:
+            return False
+        budget = remaining_budget(deadline, cap=10.0)
+        if budget is None:
+            return False
+        rc, out, _err, err_msg = run_cmd([ad, "--local", "installer-readiness"], env=env, timeout=budget)
+        parsed = extract_json(out) if err_msg is None and rc == 0 else None
+        return isinstance(parsed, dict) and parsed.get("state") == "ready"
+    return readiness.get(unit_cmd, {}).get("state") == "ready"
+
+
 def check_services_and_convergence(
     *,
     env: Mapping[str, str],
@@ -546,7 +570,9 @@ def check_services_and_convergence(
             unready.append(f"{cmd}=error")
 
     inactive_enabled: list[str] = []
-    if os.name != "nt" and shutil.which("systemctl", path=env.get("PATH")):
+    idle_exited_units: list[str] = []
+    zdd_superseded_units: list[str] = []
+    if not _is_windows() and shutil.which("systemctl", path=env.get("PATH")):
         list_budget = remaining_budget(deadline, cap=10.0)
         if list_budget is None:
             return CheckResult("services_and_convergence", "fail", time.monotonic() - t0, "budget exceeded")
@@ -569,8 +595,39 @@ def check_services_and_convergence(
                 rc_a, out_a, _err_a, err_a = run_cmd(
                     ["systemctl", "--user", "is-active", unit], env=env, timeout=unit_budget,
                 )
-                if err_a is not None or rc_a != 0 or out_a.strip() != "active":
-                    inactive_enabled.append(f"{unit}({out_a.strip() or err_a or 'inactive'})")
+                unit_state = out_a.strip()
+                if err_a is None and rc_a == 0 and unit_state == "active":
+                    continue
+                if err_a is None and unit_state == "inactive" and unit in _IDLE_ON_DEMAND_UNITS:
+                    show_budget = remaining_budget(deadline, cap=5.0)
+                    if show_budget is not None:
+                        rc_sh, out_sh, _err_sh, err_sh = run_cmd(
+                            ["systemctl", "--user", "show", "-p", "Result", "-p", "ExecMainStatus", unit],
+                            env=env,
+                            timeout=show_budget,
+                        )
+                        props: dict[str, str] = {}
+                        for prop_line in out_sh.splitlines():
+                            if "=" in prop_line:
+                                key, val = prop_line.split("=", 1)
+                                props[key.strip()] = val.strip()
+                        if (
+                            err_sh is None
+                            and rc_sh == 0
+                            and props.get("Result") == "success"
+                            and props.get("ExecMainStatus") == "0"
+                        ):
+                            idle_exited_units.append(unit)
+                            continue
+                unit_cmd = unit[:-8] if unit.endswith(".service") else unit
+                if (
+                    err_a is None
+                    and unit_state in {"inactive", "failed"}
+                    and _local_runtime_is_ready(unit_cmd, readiness, env=env, deadline=deadline)
+                ):
+                    zdd_superseded_units.append(f"{unit}({unit_state})")
+                    continue
+                inactive_enabled.append(f"{unit}({unit_state or err_a or 'inactive'})")
 
     processes, proc_err = _list_processes(env, deadline=deadline)
     stale: list[dict[str, Any]] = []
@@ -581,6 +638,7 @@ def check_services_and_convergence(
         )
 
     issues: list[str] = []
+    warnings: list[str] = []
     if unready:
         issues.append(f"unready runtimes: {', '.join(unready)}")
     if inactive_enabled:
@@ -589,12 +647,16 @@ def check_services_and_convergence(
         issues.append(f"process census unavailable: {proc_err}")
     elif stale:
         issues.append(f"{len(stale)} stale non-exempt daemon(s) past {int(drift_grace_seconds)}s grace")
+    if zdd_superseded_units:
+        warnings.append(
+            f"systemd shim unit(s) not active while runtime reports ready: {', '.join(zdd_superseded_units)}"
+        )
 
-    status = "fail" if issues else "pass"
+    status = "fail" if issues else ("warn" if warnings else "pass")
     summary = (
         f"{len(readiness)} runtime(s) ready, 0 stale daemons ({len(exempted)} drift-spanning exempt)"
-        if not issues
-        else "; ".join(issues)
+        if not (issues or warnings)
+        else "; ".join(issues + warnings)
     )
     return CheckResult(
         name="services_and_convergence",
@@ -604,6 +666,8 @@ def check_services_and_convergence(
         details={
             "readiness": readiness,
             "inactive_enabled_units": inactive_enabled,
+            "idle_exited_units": idle_exited_units,
+            "zdd_superseded_units": zdd_superseded_units,
             "process_census_error": proc_err,
             "stale_processes": stale,
             "exempt_drift_processes": exempted,
