@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import auto_attribution as core
-from .gh_pr_fill import _git_stdout, split_short_cluster
+from .gh_pr_fill import _git_stdout, resolve_gh_default_host, split_short_cluster
 from .providers.attribution_body import restore_or_preserve_description
 
 _PR_OR_ISSUE_URL_RE = re.compile(r"/(?:pull|pulls|issues)/([0-9]+)(?:[/?#]|$)")
@@ -89,14 +89,16 @@ def _normalize_gh_api_tokens(gh_args: Sequence[str]) -> list[str]:
         short = split_short_cluster(tok, _API_SHORT_VALUED)
         if short is not None:
             bools, v_short, inline_val = short
+            if v_short is None:
+                norm.append(tok)
+                continue
             if bools:
                 norm.append(f"-{''.join(bools)}")
-            if v_short is not None:
-                norm.append(f"-{v_short}")
-                if inline_val is not None:
-                    norm.append(inline_val)
-                else:
-                    expect_value = True
+            norm.append(f"-{v_short}")
+            if inline_val is not None:
+                norm.append(inline_val)
+            else:
+                expect_value = True
             continue
         norm.append(tok)
     return norm
@@ -172,11 +174,12 @@ def prepare_gh_api_args(
     read_body_spec: Callable[[tuple[str, str]], str],
     write_temp_body: Callable[[str, list[Path]], Path],
     write_temp_bytes: Callable[[bytes, list[Path]], Path],
-    insert_options_before_delimiter: Callable[[Sequence[str], Sequence[str]], list[str]],
+    insert_options_before_delimiter: Callable[..., list[str]],
 ) -> list[str]:
     gh_args = _normalize_gh_api_tokens(raw_gh_args)
     method: str | None = None
-    hostname = env.get("GH_HOST", "").strip()
+    default_api_host = resolve_gh_default_host(env)
+    hostname = env.get("GH_HOST", "").strip() or default_api_host
     saw_explicit_hostname = False
     has_write_payload = False
     endpoint_idx: int | None = None
@@ -456,7 +459,12 @@ def prepare_gh_api_args(
     if not was_abs_url and endpoint != ep_before_q:
         updated[endpoint_idx] = f"{endpoint}{q_sep}{ep_query}" if q_sep else endpoint
     if not was_abs_url and not saw_explicit_hostname:
-        updated = insert_options_before_delimiter(updated, ["--hostname", eff_api_host])
+        updated = insert_options_before_delimiter(
+            updated,
+            ["--hostname", eff_api_host],
+            valued_flags=_API_LONG_VALUED_FLAGS,
+            short_valued=_API_SHORT_VALUED,
+        )
     if input_idx is not None and input_path is not None:
         raw_bytes = sys.stdin.buffer.read() if input_path == "-" else Path(input_path).read_bytes()
         try:
@@ -489,6 +497,7 @@ def prepare_gh_api_args(
                                 pr_number=pr_num,
                                 target_host=eff_api_host,
                                 cwd=cwd,
+                                environ=env,
                             )
                             mutated = True
             if isinstance(raw_p_body, str) or (
@@ -531,5 +540,10 @@ def prepare_gh_api_args(
         synthesized = _transform_body("", head_hint=head_field_val)
         if synthesized:
             temp = write_temp_body(synthesized, cleanup)
-            return insert_options_before_delimiter(updated, ["-F", f"body=@{temp}"])
+            return insert_options_before_delimiter(
+                updated,
+                ["-F", f"body=@{temp}"],
+                valued_flags=_API_LONG_VALUED_FLAGS,
+                short_valued=_API_SHORT_VALUED,
+            )
     return raw_gh_args

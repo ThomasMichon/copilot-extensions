@@ -529,3 +529,188 @@ def test_operation_retries_preserve_ledger_bound_payload_across_upgrade_and_kill
     )
     assert gt_reconciled["ok"] is True and gt_reconciled["reconciled"] is True
     _ = pr_author_close
+
+
+def test_round11_live_pr_branch_enterprise_hosts_delimiter_boolean_and_cache_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent_dir, source_dir = _setup_agent_and_source_worktrees(tmp_path, monkeypatch)
+    key_file = tmp_path / "identity.key"
+    key_file.write_text(base64.b64encode(b"\x44" * 32).decode("ascii"), encoding="utf-8")
+
+    # 1. Non-terminal PR association wins over earlier closed PR on the same branch!
+    yaml_copies = list(tmp_path.rglob("bright-sprocket-3c4d.yaml"))
+    for y in yaml_copies:
+        rec = tracking.load_record(y)
+        rec.prs = [
+            tracking.PRRecord(
+                number=10,
+                repo="example/target-repo",
+                branch="pr/reused-branch",
+                state="closed",
+                closed_at="2026-12-12T00:00:00Z",
+                provider="github",
+                attribution_mode="codename",
+                attribution_explicit=True,
+            ),
+            tracking.PRRecord(
+                number=11,
+                repo="example/target-repo",
+                branch="pr/reused-branch",
+                state="open",
+                provider="github",
+                attribution_mode="false",
+                attribution_explicit=True,
+            ),
+        ]
+        tracking.save_record(rec, y)
+
+    br_args, br_clean = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        ["pr", "comment", "pr/reused-branch", "--body", "Comment on live opted-out PR"],
+        env={},
+        cwd=source_dir,
+    )
+    try:
+        br_txt = Path(br_args[br_args.index("--body-file") + 1]).read_text("utf-8")
+        assert br_txt == "Comment on live opted-out PR"
+    finally:
+        for p in br_clean:
+            p.unlink(missing_ok=True)
+
+    # 2. `-i=false` on `gh api` is preserved verbatim without enabling response headers!
+    ro_args, ro_clean = auto_attribution.prepare_gh_invocation(
+        "gh", "example/target-repo", ["api", "user", "-i=false"], env={}, cwd=agent_dir
+    )
+    assert ro_args == ["api", "user", "-i=false"] and ro_clean == []
+
+    # 3. Value-aware delimiter scan: `--title --` keeps `--` attached to `--title`!
+    delim_args, delim_clean = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        ["issue", "create", "--title", "--", "--body", "Issue body"],
+        env={},
+        cwd=agent_dir,
+    )
+    try:
+        t_idx = delim_args.index("--title")
+        assert delim_args[t_idx + 1] == "--"
+    finally:
+        for p in delim_clean:
+            p.unlink(missing_ok=True)
+
+    # 4. Enterprise-only `hosts.yml` (with `GH_HOST` unset) uses that enterprise host for
+    #    both `gh api` pre-reads and forwarded `--hostname`!
+    gh_cfg_dir = tmp_path / "gh-enterprise-cfg"
+    gh_cfg_dir.mkdir()
+    (gh_cfg_dir / "hosts.yml").write_text(
+        "ghe.corp.example.com:\n    oauth_token: gho_fake\n    user: dev-user\n",
+        encoding="utf-8",
+    )
+    seen_gh_cmds: list[list[str]] = []
+
+    def ghe_read_runner(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        seen_gh_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(
+            cmd, 0, json.dumps({"body": "Existing GHE body"}), ""
+        )
+
+    ghe_args, ghe_clean = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "corp/service",
+        ["api", "-X", "PATCH", "repos/corp/service/issues/5", "-f", "body=Updated GHE"],
+        env={"GH_CONFIG_DIR": str(gh_cfg_dir)},
+        cwd=agent_dir,
+        runner=ghe_read_runner,
+    )
+    try:
+        assert seen_gh_cmds and "--hostname" in seen_gh_cmds[0]
+        assert seen_gh_cmds[0][seen_gh_cmds[0].index("--hostname") + 1] == "ghe.corp.example.com"
+        assert ghe_args[ghe_args.index("--hostname") + 1] == "ghe.corp.example.com"
+    finally:
+        for p in ghe_clean:
+            p.unlink(missing_ok=True)
+
+    # 5. Non-GitHub `upstream` remote (`gitlab.com`) is skipped in favor of GitHub `origin`
+    #    when `GH_HOST` is unset!
+    git_dir = tmp_path / "mixed-remotes"
+    git_dir.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(git_dir)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(git_dir), "remote", "add", "upstream", "https://gitlab.com/ext/mirror.git"],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(git_dir),
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/target-repo.git",
+        ],
+        check=True,
+    )
+    mix_args, mix_clean = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "fallback/unused",
+        ["issue", "create", "--title", "Bug", "--body", "Details"],
+        env={"GH_CONFIG_DIR": str(tmp_path / "empty-gh-cfg")},
+        cwd=git_dir,
+    )
+    try:
+        assert mix_args[mix_args.index("--repo") + 1] == "github.com/example/target-repo"
+    finally:
+        for p in mix_clean:
+            p.unlink(missing_ok=True)
+
+    # 6. Unconsumed cached codename-only payload is revalidated when strict encryption is
+    #    enabled before retry, refusing dispatch unless re-keyed with a new operation_id!
+    monkeypatch.chdir(source_dir)
+    durable = tmp_path / "durable-r11"
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DURABLE_HOME", str(durable))
+    monkeypatch.delenv("AGENT_WORKTREES_REQUIRE_ENCRYPTED_IDENTITY", raising=False)
+    monkeypatch.delenv(identity_marker.KEY_ENV_VAR, raising=False)
+    monkeypatch.setenv("OneDrive", str(tmp_path / "no-onedrive"))
+
+    unconsumed_1 = auto_attribution.stamp_body_for_operation(
+        "Pre-strict comment",
+        "example/target-repo",
+        kind="comment",
+        operation_id="op-unconsumed-strict",
+        pr_number=99,
+        head_sha="b" * 40,
+    )
+    assert "codename=" in unconsumed_1 and "enc=" not in unconsumed_1
+
+    monkeypatch.setenv(identity_marker.KEY_ENV_VAR, str(key_file))
+    monkeypatch.setenv("AGENT_WORKTREES_REQUIRE_ENCRYPTED_IDENTITY", "1")
+    with pytest.raises(ValueError, match="no longer satisfies current attribution policy"):
+        auto_attribution.stamp_body_for_operation(
+            "Pre-strict comment",
+            "example/target-repo",
+            kind="comment",
+            operation_id="op-unconsumed-strict",
+            pr_number=99,
+            head_sha="b" * 40,
+        )
+
+    # 7. Cache retention failure refuses before dispatch instead of returning unpersisted `enc=`!
+    from agent_worktrees import operation_attribution
+
+    monkeypatch.setattr(
+        operation_attribution,
+        "_atomic_retain_operation_cache",
+        lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    with pytest.raises(ValueError, match="Failed to persist operation attribution payload"):
+        auto_attribution.stamp_body_for_operation(
+            "Must not dispatch unpersisted nonce",
+            "example/target-repo",
+            kind="comment",
+            operation_id="op-disk-full",
+            pr_number=99,
+            head_sha="b" * 40,
+        )

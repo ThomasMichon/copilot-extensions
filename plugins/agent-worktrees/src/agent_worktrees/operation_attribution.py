@@ -274,9 +274,9 @@ def resolve_operation_endpoint_scope(
     if api_base:
         host = core._canonicalize_host(api_base, provider_name=provider_name)
     elif provider_name == "github":
-        host = core._canonicalize_host(
-            os.environ.get("GH_HOST", "").strip() or "github.com", provider_name="github"
-        )
+        from .gh_pr_fill import resolve_gh_default_host
+
+        host = resolve_gh_default_host(os.environ)
     else:
         host = ""
     return provider_name, host
@@ -323,37 +323,48 @@ def _atomic_retain_operation_cache(
             handle.flush()
         try:
             os.link(tmp_path, cache_file)
-            return candidate
         except FileExistsError:
-            exists, winner = _read_operation_cache(cache_file, input_hash, expected_scope)
-            if winner is not None:
-                return winner
-            if exists:
-                return candidate
-        except OSError:
-            pass
-        lock_path = cache_dir / f"{cache_file.stem}.lock"
-        deadline = time.monotonic() + 2.0
-        lock_fd: int | None = None
-        while time.monotonic() < deadline:
-            try:
-                lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                break
-            except FileExistsError:
-                time.sleep(0.01)
-        if lock_fd is None:
             _, winner = _read_operation_cache(cache_file, input_hash, expected_scope)
-            return winner if winner is not None else candidate
-        try:
-            os.close(lock_fd)
-            exists, winner = _read_operation_cache(cache_file, input_hash, expected_scope)
             if winner is not None:
                 return winner
-            if not exists:
+            raise ValueError(
+                "Operation attribution cache already binds --operation-id to another payload"
+            ) from None
+        except OSError:
+            lock_path = cache_dir / f"{cache_file.stem}.lock"
+            deadline = time.monotonic() + 2.0
+            lock_fd: int | None = None
+            while time.monotonic() < deadline:
+                try:
+                    lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    break
+                except FileExistsError:
+                    time.sleep(0.01)
+            if lock_fd is None:
+                _, winner = _read_operation_cache(cache_file, input_hash, expected_scope)
+                if winner is not None:
+                    return winner
+                raise ValueError(
+                    "Timed out acquiring operation attribution cache lock before dispatch"
+                ) from None
+            try:
+                os.close(lock_fd)
+                exists, winner = _read_operation_cache(cache_file, input_hash, expected_scope)
+                if winner is not None:
+                    return winner
+                if exists:
+                    raise ValueError(
+                        "Operation attribution cache conflict for --operation-id"
+                    ) from None
                 os.replace(tmp_path, cache_file)
-            return candidate
-        finally:
-            lock_path.unlink(missing_ok=True)
+            finally:
+                lock_path.unlink(missing_ok=True)
+        _, verified = _read_operation_cache(cache_file, input_hash, expected_scope)
+        if verified is None:
+            raise ValueError(
+                "Failed to verify persisted operation attribution payload before dispatch"
+            )
+        return verified
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -483,7 +494,7 @@ def stamp_body_for_operation(
     cache_key = hashlib.sha256(
         (
             f"{op_scope}\0{target_repo_slug.casefold()}\0{pr_number}\0"
-            f"{head_sha.strip().lower()}\0{kind}\0{canon_event}\0{operation_id}"
+            f"{head_sha.strip().lower()}\0{kind}\0{canon_event}\0{operation_id}\0{input_hash}"
         ).encode()
     ).hexdigest()
     durable = os.environ.get("COPILOT_EXTENSIONS_DURABLE_HOME", "").strip()
@@ -551,12 +562,24 @@ def stamp_body_for_operation(
     if not core.auto_attribution_enabled():
         return body
     if hit is not None:
-        return core.sanitize_unattributed_body(
+        revalidated = core.stamp_body(
             hit,
             target_repo_slug,
             pr_number=pr_number,
+            head_sha=head_sha,
             target_host=endpoint_host,
             config=active_cfg,
+        )
+        if revalidated != hit:
+            raise ValueError(
+                "Cached unconsumed operation payload no longer satisfies current "
+                "attribution policy; retry with a new --operation-id"
+            )
+        return hit
+    if exists:
+        raise ValueError(
+            "Operation attribution cache conflict or unreadable state for --operation-id; "
+            "refusing dispatch"
         )
 
     stamped = core.stamp_body(
@@ -567,8 +590,6 @@ def stamp_body_for_operation(
         target_host=endpoint_host,
         config=active_cfg,
     )
-    if exists:
-        return stamped
     payload_bytes = json.dumps(
         {"scope": op_scope, "input_sha256": input_hash, "stamped_body": stamped},
         ensure_ascii=False,
@@ -577,5 +598,7 @@ def stamp_body_for_operation(
         return _atomic_retain_operation_cache(
             cache_dir, cache_file, payload_bytes, input_hash, op_scope, stamped
         )
-    except OSError:
-        return stamped
+    except OSError as exc:
+        raise ValueError(
+            f"Failed to persist operation attribution payload before dispatch: {exc}"
+        ) from exc

@@ -19,6 +19,7 @@ from .gh_pr_fill import (
     adjust_fill_flags,
     compose_pr_fill_body,
     infer_slug_and_host,
+    resolve_gh_default_host,
     split_global_gh_prefix,
     split_short_cluster,
 )
@@ -91,12 +92,27 @@ _API_VALUED_FLAGS = frozenset(
 
 
 def _insert_options_before_delimiter(
-    tokens: Sequence[str], extra_opts: Sequence[str]
+    tokens: Sequence[str],
+    extra_opts: Sequence[str],
+    *,
+    valued_flags: frozenset[str] = _CLI_VALUED_FLAGS,
+    short_valued: frozenset[str] = CLI_SHORT_VALUED,
 ) -> list[str]:
     items = list(tokens)
-    if "--" in items:
-        idx = items.index("--")
-        return [*items[:idx], *extra_opts, *items[idx:]]
+    i = 0
+    while i < len(items):
+        tok = items[i]
+        if tok == "--":
+            return [*items[:i], *extra_opts, *items[i:]]
+        if tok in valued_flags:
+            i += 2
+            continue
+        if tok.startswith("-") and not tok.startswith("--"):
+            short = split_short_cluster(tok, short_valued)
+            if short is not None and short[1] is not None and short[2] is None:
+                i += 2
+                continue
+        i += 1
     return [*items, *extra_opts]
 
 
@@ -534,7 +550,9 @@ def prepare_gh_invocation(
         )
         if not eff_slug:
             return args, []
-        eff_dest_host = core._canonicalize_host(eff_host or "github.com", provider_name="github")
+        eff_dest_host = core._canonicalize_host(
+            eff_host or resolve_gh_default_host(env), provider_name="github"
+        )
 
         has_title = bool(seen_opts & {"-t", "--title"})
         needs_repo_pin = (
@@ -571,7 +589,10 @@ def prepare_gh_invocation(
                         stripped_tail, _CLI_VALUED_FLAGS, has_title=has_title
                     )
                     tail = _insert_options_before_delimiter(
-                        adjusted, [*pinned_repo_opts, "--body-file", str(temp)]
+                        adjusted,
+                        [*pinned_repo_opts, "--body-file", str(temp)],
+                        valued_flags=sub_valued,
+                        short_valued=sub_short,
                     )
                     return [*global_prefix, group, verb, *tail], cleanup
             return args, []
@@ -708,7 +729,10 @@ def prepare_gh_invocation(
                 stripped_tail, _CLI_VALUED_FLAGS, has_title=has_title
             )
         tail = _insert_options_before_delimiter(
-            stripped_tail, [*pinned_repo_opts, "--body-file", str(temp)]
+            stripped_tail,
+            [*pinned_repo_opts, "--body-file", str(temp)],
+            valued_flags=sub_valued,
+            short_valued=sub_short,
         )
         return [*global_prefix, group, verb, *tail], cleanup
     except Exception:

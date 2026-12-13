@@ -273,6 +273,8 @@ def _find_target_pr_and_owner(
                     return rec, pr
     if head_branch:
         clean_head = head_branch.split(":", 1)[-1].strip()
+        terminal_match: tuple[tracking.WorktreeRecord, tracking.PRRecord] | None = None
+        branch_only_match: tracking.WorktreeRecord | None = None
         for rec in records:
             for pr in rec.prs:
                 if (
@@ -280,9 +282,20 @@ def _find_target_pr_and_owner(
                     and (not pr.repo or pr.repo.strip().casefold() == norm_slug)
                     and _pr_matches_host(pr, target_host)
                 ):
-                    return rec, pr
-            if rec.branch == clean_head:
-                return rec, None
+                    is_terminal = (
+                        bool(pr.closed_at)
+                        or pr.provider_confirmed_terminal
+                        or str(pr.state or "").strip().lower() in {"closed", "merged"}
+                    )
+                    if not is_terminal:
+                        return rec, pr
+                    terminal_match = (rec, pr)
+            if rec.branch == clean_head and branch_only_match is None:
+                branch_only_match = rec
+        if terminal_match is not None:
+            return terminal_match
+        if branch_only_match is not None:
+            return branch_only_match, None
     return None, None
 
 

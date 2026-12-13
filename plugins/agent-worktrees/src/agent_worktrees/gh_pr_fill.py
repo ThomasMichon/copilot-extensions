@@ -86,14 +86,67 @@ def split_global_gh_prefix(
     return prefix, []
 
 
+def _gh_hosts_yml_paths(env: Mapping[str, str]) -> list[Path]:
+    cfg_dir = env.get("GH_CONFIG_DIR", "").strip()
+    if cfg_dir:
+        return [Path(cfg_dir).expanduser() / "hosts.yml"]
+    xdg = env.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        return [Path(xdg).expanduser() / "gh" / "hosts.yml"]
+    home_str = env.get("HOME") or env.get("USERPROFILE")
+    home = Path(home_str).expanduser() if home_str else Path.home()
+    paths: list[Path] = []
+    app_data = env.get("AppData", "").strip()
+    if app_data:
+        paths.append(Path(app_data) / "GitHub CLI" / "hosts.yml")
+    paths.append(home / ".config" / "gh" / "hosts.yml")
+    return paths
+
+
+def configured_gh_hosts(env: Mapping[str, str]) -> tuple[str, ...]:
+    import yaml
+
+    for p in _gh_hosts_yml_paths(env):
+        if not p.is_file():
+            continue
+        try:
+            raw = yaml.safe_load(p.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            continue
+        if isinstance(raw, dict):
+            out: list[str] = []
+            for k in raw:
+                if isinstance(k, str):
+                    canon = core._canonicalize_host(k, provider_name="github")
+                    if canon and canon not in out:
+                        out.append(canon)
+            return tuple(out)
+    return ()
+
+
+def resolve_gh_default_host(env: Mapping[str, str]) -> str:
+    explicit = core._canonicalize_host(env.get("GH_HOST", "").strip(), provider_name="github")
+    if explicit:
+        return explicit
+    hosts = configured_gh_hosts(env)
+    if hosts and "github.com" not in hosts:
+        return hosts[0]
+    return "github.com"
+
+
 def _infer_git_default_repo(
-    cwd: Path, default_host: str, *, required_host: str = ""
+    cwd: Path,
+    default_host: str,
+    *,
+    required_host: str = "",
+    allowed_hosts: frozenset[str] | None = None,
 ) -> tuple[str, str, bool, bool] | None:
     """Resolve ``gh``'s effective repository from ``cwd`` git remotes.
 
     Returns ``(slug, host, needs_explicit_pin, had_remotes)`` matching ``gh``'s order:
     ``remote.<name>.gh-resolved`` first, then ``upstream``, ``github``, ``origin``,
-    filtered to ``required_host`` when ``GH_HOST`` is explicitly set.
+    filtered to ``required_host`` (when ``GH_HOST`` is set) or ``allowed_hosts``
+    (``github.com`` plus configured ``hosts.yml`` enterprise hosts).
     """
     raw_cfg = _git_stdout(cwd, "config", "--get-regexp", r"^remote\..*\.(url|gh-resolved)$")
     if not raw_cfg:
@@ -115,6 +168,7 @@ def _infer_git_default_repo(
         return None
 
     want_host = core._canonicalize_host(required_host)
+    supported = allowed_hosts if allowed_hosts is not None else frozenset({"github.com"})
     ordered_names: list[str] = []
     for preferred in ("upstream", "github", "origin"):
         if preferred in urls:
@@ -130,7 +184,10 @@ def _infer_git_default_repo(
         r_url = urls.get(name, "")
         r_host = core._canonicalize_host(r_url) or default_host
         if mark == "base":
-            if want_host and r_host != want_host:
+            if want_host:
+                if r_host != want_host:
+                    continue
+            elif r_host and r_host not in supported:
                 continue
             c_slug = core._remote_slug(r_url)
             if c_slug and _SLUG_RE.fullmatch(c_slug):
@@ -139,7 +196,10 @@ def _infer_git_default_repo(
             parsed_mark = parse_repo_spec_and_host(mark, r_host)
             if parsed_mark is not None:
                 m_host = core._canonicalize_host(parsed_mark[1]) or default_host
-                if want_host and m_host != want_host:
+                if want_host:
+                    if m_host != want_host:
+                        continue
+                elif m_host and m_host not in supported:
                     continue
                 return parsed_mark[0], m_host, True, True
 
@@ -147,7 +207,10 @@ def _infer_git_default_repo(
         r_url = urls[name]
         c_slug = core._remote_slug(r_url)
         c_host = core._canonicalize_host(r_url) or default_host
-        if want_host and c_host != want_host:
+        if want_host:
+            if c_host != want_host:
+                continue
+        elif c_host and c_host not in supported:
             continue
         if c_slug and _SLUG_RE.fullmatch(c_slug):
             return c_slug, c_host, (name != "origin" or len(urls) > 1), True
@@ -163,7 +226,11 @@ def infer_slug_and_host(
     short_valued: frozenset[str] = CLI_SHORT_VALUED,
     cwd: Path | None = None,
 ) -> tuple[str, str]:
-    default_host = core._canonicalize_host(env.get("GH_HOST", "").strip())
+    explicit_gh_host = core._canonicalize_host(
+        env.get("GH_HOST", "").strip(), provider_name="github"
+    )
+    default_host = explicit_gh_host or resolve_gh_default_host(env)
+    allowed_hosts = frozenset({"github.com", default_host, *configured_gh_hosts(env)})
     other_valued = cli_valued_flags - {"-R", "--repo"}
     saw_explicit_repo = False
     last_cand_raw: str | None = None
@@ -217,13 +284,16 @@ def infer_slug_and_host(
         return parsed_env if parsed_env is not None else ("", default_host)
     if cwd is not None and cwd.is_dir():
         git_resolved = _infer_git_default_repo(
-            cwd, default_host, required_host=default_host
+            cwd,
+            default_host,
+            required_host=explicit_gh_host,
+            allowed_hosts=allowed_hosts,
         )
         if git_resolved is not None:
             if git_resolved[0]:
                 return git_resolved[0], git_resolved[1]
-            if default_host and git_resolved[3]:
-                return "", default_host
+            if explicit_gh_host and git_resolved[3]:
+                return "", explicit_gh_host
     if _SLUG_RE.fullmatch(target.strip()):
         return target.strip(), default_host
     try:
