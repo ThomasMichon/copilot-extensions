@@ -28,7 +28,6 @@ from .providers.attribution_body import restore_or_preserve_description
 _FULL_ITEM_URL_RE = re.compile(
     r"^https?://([^/\s?#]+)/([^/\s?#]+/[^/\s?#]+)/(?:pull|pulls|issues)/([0-9]+)(?:[/?#]|$)"
 )
-_PR_OR_ISSUE_URL_RE = re.compile(r"/(?:pull|pulls|issues)/([0-9]+)(?:[/?#]|$)")
 _GH_READ_TIMEOUT_S = 15.0
 _TOP_VALUED_FLAGS = frozenset({"-R", "--repo"})
 _CLI_VALUED_FLAGS = frozenset(
@@ -288,9 +287,6 @@ def _resolve_selector_target(
     if clean_num.isdigit():
         val = int(clean_num)
         return default_slug, default_host, (val if val > 0 else None)
-    m_rel = _PR_OR_ISSUE_URL_RE.search(stripped)
-    if m_rel is not None:
-        return default_slug, default_host, int(m_rel.group(1))
     return default_slug, default_host, None
 
 

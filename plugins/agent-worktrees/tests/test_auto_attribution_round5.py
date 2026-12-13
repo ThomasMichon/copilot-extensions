@@ -480,4 +480,64 @@ def test_selectorless_pr_commands_and_unset_remote_head_default_branch(
     assert scope_old == ("gitea", "https://forge.example.com/old-app")
     assert scope_new == ("gitea", "https://forge.example.com/new-app")
 
+    # 5. Branch selector containing `/issues/<n>` (`fix/issues/42`) resolves via `gh pr view`
+    #    rather than reading PR #42; `--no-attribution` on a reused attributed PR strips prior
+    #    attribution; and `gh-merge-base = dev` at `HEAD == origin/dev` keeps `--base dev`!
+    monkeypatch.setattr(cfg, "load_project_config", lambda _name: target_cfg)
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: target_cfg)
+    seen_gh_cmds.clear()
+    _br_edit_args, br_edit_clean = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        ["pr", "edit", "fix/issues/42", "--body", "Branch edit body"],
+        env={},
+        cwd=source_dir,
+        runner=_mock_gh_runner,
+    )
+    try:
+        assert any(c[1:4] == ["pr", "view", "fix/issues/42"] for c in seen_gh_cmds)
+        assert not any("pulls/42" in " ".join(c) for c in seen_gh_cmds)
+    finally:
+        for p in br_edit_clean:
+            p.unlink(missing_ok=True)
+
+    cur_attributed = (
+        "Old body\n\n<!-- agent-worktrees:source codename=bright-sprocket-3c4d -->"
+    )
+    san_cur, eff_fb = auto_attribution.prepare_native_metadata_current_and_fallback(
+        cur_attributed,
+        "Opted-out rewrite",
+        "example/target-repo",
+        88,
+        provider_name="github",
+        raw_host="github.com",
+        attribution_override=False,
+        config=target_cfg,
+    )
+    assert "agent-worktrees:source" not in san_cur and eff_fb is None
+
+    subprocess.run(
+        ["git", "-C", str(source_dir), "checkout", "-b", "feat/at-dev-tip", "origin/dev"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(source_dir), "config", "branch.feat/at-dev-tip.gh-merge-base", "dev"],
+        check=True,
+    )
+    tip_args, tip_clean = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        ["pr", "create", "--fill", "--title", "At dev tip"],
+        env={},
+        cwd=source_dir,
+        runner=_mock_gh_runner,
+    )
+    try:
+        assert tip_args[tip_args.index("--base") + 1] == "dev"
+    finally:
+        for p in tip_clean:
+            p.unlink(missing_ok=True)
+
+
 

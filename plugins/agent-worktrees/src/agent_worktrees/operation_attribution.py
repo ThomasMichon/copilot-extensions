@@ -245,7 +245,9 @@ def prepare_native_metadata_current_and_fallback(
         config=active_cfg,
     )
     if attribution_override is False:
-        return sanitized, None
+        from .providers.attribution_body import strip_unquoted_source_comments
+
+        return strip_unquoted_source_comments(sanitized).rstrip(" \t\r\n"), None
     eff_mode, frozen_explicit = core._resolve_target_policy(
         target_repo_slug,
         active_cfg,

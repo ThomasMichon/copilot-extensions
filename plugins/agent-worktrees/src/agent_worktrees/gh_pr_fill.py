@@ -449,11 +449,10 @@ def resolve_pr_fill_body_and_base(
     clean_head = head_branch.split(":", 1)[-1].strip() if head_branch else ""
     head_cands = [clean_head, f"origin/{clean_head}"] if clean_head else ["HEAD"]
     head_ref: str | None = None
-    head_sha: str | None = None
     for cand in head_cands:
         sha = _git_stdout(git_dir, "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}")
         if sha is not None:
-            head_ref, head_sha = cand, sha.strip()
+            head_ref = cand
             break
     if head_ref is None:
         if clean_head:
@@ -496,10 +495,15 @@ def resolve_pr_fill_body_and_base(
                     mb_sha = _git_stdout(
                         git_dir, "rev-parse", "--verify", "--quiet", f"{mb_cand}^{{commit}}"
                     )
-                    if mb_sha is not None and mb_sha.strip() != head_sha:
+                    if mb_sha is not None:
                         base_ref = mb_cand
                         resolved_base = gh_mb
                         break
+                if base_ref is None:
+                    raise ValueError(
+                        f"Cannot autofill PR description: configured gh-merge-base "
+                        f"{gh_mb!r} is unavailable locally"
+                    )
         if base_ref is None:
             sym = _git_stdout(
                 git_dir, "symbolic-ref", "--quiet", f"refs/remotes/{base_remote}/HEAD"
