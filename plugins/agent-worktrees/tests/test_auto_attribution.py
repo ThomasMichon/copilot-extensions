@@ -709,3 +709,4 @@ def test_security_and_fail_closed_invariants(
         pr_number=16286,
     )
     assert s1 == s2 and counter["n"] == 1
+

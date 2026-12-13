@@ -12,6 +12,8 @@ import json
 import os
 import re
 import subprocess
+import tempfile
+import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -29,20 +31,6 @@ from .providers.attribution_body import (
 AUTO_ATTRIBUTION_GUID = "4e9a2c71-8b35-4d60-a1f4-9c2d7e5b8012"
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_FULL_ITEM_URL_RE = re.compile(
-    r"^https?://([^/\s?#]+)/([^/\s?#]+/[^/\s?#]+)/(?:pull|pulls|issues)/([0-9]+)(?:[/?#]|$)"
-)
-_PR_OR_ISSUE_URL_RE = re.compile(r"/(?:pull|pulls|issues)/([0-9]+)(?:[/?#]|$)")
-_API_PULL_ITEM_RE = re.compile(r"^/?repos/([^/]+/[^/]+)/pulls/([0-9]+)$")
-_API_ISSUE_ITEM_RE = re.compile(r"^/?repos/([^/]+/[^/]+)/issues/([0-9]+)$")
-_API_CREATE_RE = re.compile(r"^/?repos/([^/]+/[^/]+)/(pulls|issues)$")
-_API_ISSUE_COMMENT_RE = re.compile(
-    r"^/?repos/([^/]+/[^/]+)/issues/(?:([0-9]+)/comments|comments/[0-9]+)$"
-)
-_API_PULL_COMMENT_RE = re.compile(
-    r"^/?repos/([^/]+/[^/]+)/pulls/(?:([0-9]+)/(?:comments(?:/[0-9]+/replies)?|reviews)|comments/[0-9]+)$"
-)
-_GH_READ_TIMEOUT_S = 15.0
 
 
 def auto_attribution_enabled(*, environ: Mapping[str, str] | None = None) -> bool:
@@ -478,6 +466,64 @@ def _supplied_marker_allowed_for_destination(
     return False, ("codename" in fields)
 
 
+def _inspect_source_comments(body: str) -> tuple[str | None, bool]:
+    """Return ``(valid_marker_or_none, has_any_nonliteral_source_comment)``."""
+    if not body:
+        return None, False
+    try:
+        marker = published_marker(body)
+        has_nonliteral = marker is not None
+    except ValueError:
+        marker = None
+        has_nonliteral = True
+    if not has_nonliteral and "agent-worktrees:source" in body:
+        has_nonliteral = strip_unquoted_source_comments(body) != body
+    return marker, has_nonliteral
+
+
+def sanitize_unattributed_body(
+    body: str,
+    target_repo_slug: str,
+    *,
+    pr_number: int | None = None,
+    head_branch: str | None = None,
+    cwd: Path | None = None,
+    config: cfg.Config | None = None,
+    visibility: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Sanitize disallowed or malformed raw source comments when no fallback marker applies."""
+    if not auto_attribution_enabled(environ=environ):
+        return body
+    active_cfg = config
+    if active_cfg is None:
+        try:
+            active_cfg = cfg.load_config()
+        except Exception:
+            active_cfg = None
+    _, _, _, _, matched_pr = resolve_source_and_agent_records(
+        target_repo_slug,
+        pr_number=pr_number,
+        head_branch=head_branch,
+        cwd=cwd,
+        config=active_cfg,
+    )
+    existing, has_nonliteral = _inspect_source_comments(body)
+    if existing is not None:
+        anon, permitted = _supplied_marker_allowed_for_destination(
+            existing,
+            target_repo_slug,
+            active_cfg=active_cfg,
+            matched_pr=matched_pr,
+            visibility=visibility,
+        )
+        if anon:
+            return strip_unquoted_source_comments(body).rstrip(" \t\r\n")
+        if permitted:
+            return body
+    return strip_unquoted_source_comments(body).rstrip(" \t\r\n") if has_nonliteral else body
+
+
 def stamp_body(
     body: str,
     target_repo_slug: str,
@@ -506,7 +552,7 @@ def stamp_body(
         cwd=cwd,
         config=active_cfg,
     )
-    existing = _safe_published_marker(body)
+    existing, has_nonliteral = _inspect_source_comments(body)
     if existing is not None:
         anon, permitted = _supplied_marker_allowed_for_destination(
             existing,
@@ -521,7 +567,7 @@ def stamp_body(
             return body
     effective_mode, _ = _resolve_target_policy(target_repo_slug, active_cfg, matched_pr)
     if effective_mode is False:
-        return strip_unquoted_source_comments(body).rstrip(" \t\r\n")
+        return strip_unquoted_source_comments(body).rstrip(" \t\r\n") if has_nonliteral else body
     marker = resolve_publication_marker(
         target_repo_slug,
         pr_number=pr_number,
@@ -533,8 +579,71 @@ def stamp_body(
         environ=environ,
     )
     if not marker:
-        return strip_unquoted_source_comments(body).rstrip(" \t\r\n") if existing else body
+        return strip_unquoted_source_comments(body).rstrip(" \t\r\n") if has_nonliteral else body
     return restore_or_preserve_description("", body, fallback_marker=marker)
+
+
+def _read_operation_cache(cache_file: Path, input_hash: str) -> tuple[bool, str | None]:
+    try:
+        raw = cache_file.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False, None
+    except OSError:
+        return True, None
+    try:
+        cached = json.loads(raw)
+    except ValueError:
+        return True, None
+    if isinstance(cached, dict):
+        if cached.get("input_sha256") == input_hash and isinstance(
+            cached.get("stamped_body"), str
+        ):
+            return True, str(cached["stamped_body"])
+        return True, None
+    return True, None
+
+
+def _atomic_retain_operation_cache(
+    cache_dir: Path, cache_file: Path, payload_bytes: bytes, input_hash: str, candidate: str
+) -> str:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_raw = tempfile.mkstemp(dir=cache_dir, prefix=f".{cache_file.stem}.", suffix=".tmp")
+    tmp_path = Path(tmp_raw)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload_bytes)
+            handle.flush()
+        try:
+            os.link(tmp_path, cache_file)
+            return candidate
+        except FileExistsError:
+            _, winner = _read_operation_cache(cache_file, input_hash)
+            return winner if winner is not None else candidate
+        except OSError:
+            lock_path = cache_dir / f"{cache_file.stem}.lock"
+            deadline = time.monotonic() + 2.0
+            lock_fd: int | None = None
+            while time.monotonic() < deadline:
+                try:
+                    lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    break
+                except FileExistsError:
+                    time.sleep(0.01)
+            if lock_fd is None:
+                _, winner = _read_operation_cache(cache_file, input_hash)
+                return winner if winner is not None else candidate
+            try:
+                os.close(lock_fd)
+                exists, winner = _read_operation_cache(cache_file, input_hash)
+                if winner is not None:
+                    return winner
+                if not exists:
+                    os.replace(tmp_path, cache_file)
+                return candidate
+            finally:
+                lock_path.unlink(missing_ok=True)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def stamp_body_for_operation(
@@ -562,17 +671,9 @@ def stamp_body_for_operation(
         base = Path(agent_home).expanduser() if agent_home else Path.home()
         cache_dir = base / ".copilot-extensions" / "state" / "operation-attribution"
     cache_file = cache_dir / f"{cache_key}.json"
-    try:
-        if cache_file.is_file():
-            cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            if (
-                isinstance(cached, dict)
-                and cached.get("input_sha256") == input_hash
-                and isinstance(cached.get("stamped_body"), str)
-            ):
-                return str(cached["stamped_body"])
-    except (OSError, UnicodeError, ValueError):
-        pass
+    exists, hit = _read_operation_cache(cache_file, input_hash)
+    if hit is not None:
+        return hit
 
     stamped = stamp_body(
         body,
@@ -581,15 +682,17 @@ def stamp_body_for_operation(
         head_sha=head_sha,
         config=config,
     )
+    if exists:
+        return stamped
+    payload_bytes = json.dumps(
+        {"input_sha256": input_hash, "stamped_body": stamped}, ensure_ascii=False
+    ).encode("utf-8")
     try:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_file.write_text(
-            json.dumps({"input_sha256": input_hash, "stamped_body": stamped}, ensure_ascii=False),
-            encoding="utf-8",
+        return _atomic_retain_operation_cache(
+            cache_dir, cache_file, payload_bytes, input_hash, stamped
         )
     except OSError:
-        pass
-    return stamped
+        return stamped
 
 
 def prepare_gh_invocation(
@@ -635,7 +738,15 @@ def sync_reused_pr_metadata(
         return
     from . import pr_metadata
 
-    meta_res = pr_metadata.update_metadata(config, slug, num, title=clean_title, body=body)
+    try:
+        meta_res = pr_metadata.update_metadata(config, slug, num, title=clean_title, body=body)
+    except Exception as exc:
+        meta_res = {"ok": False, "error": str(exc) or type(exc).__name__}
     result["metadata_update"] = meta_res
-    if warn is not None and not meta_res.get("ok") and meta_res.get("error"):
+    if (
+        warn is not None
+        and not getattr(args, "json", False)
+        and not meta_res.get("ok")
+        and meta_res.get("error")
+    ):
         warn(f"Existing PR metadata update did not confirm: {meta_res['error']}")

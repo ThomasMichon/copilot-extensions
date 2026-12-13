@@ -746,7 +746,13 @@ def cmd_create_pr(args: argparse.Namespace) -> int:
             if result.get("reused"):
                 from . import auto_attribution as _aa
                 _aa.sync_reused_pr_metadata(
-                    config, result, args=args, repo=target_repo_arg, title=title, body=body
+                    config,
+                    result,
+                    args=args,
+                    repo=target_repo_arg,
+                    title=title,
+                    body=body,
+                    warn=output.warn,
                 )
             if use_json:
                 output._json_output(result)
@@ -814,7 +820,9 @@ def cmd_create_pr(args: argparse.Namespace) -> int:
 
         if result.get("success") and result.get("pr_existing"):
             from . import auto_attribution as _aa
-            _aa.sync_reused_pr_metadata(config, result, args=args, title=getattr(args, "title", None), body=body, warn=output.warn)
+            _aa.sync_reused_pr_metadata(
+                config, result, args=args, title=getattr(args, "title", None), body=body, warn=output.warn
+            )
 
         reminder_flow = None
         if result.get("viewer_permission"):
