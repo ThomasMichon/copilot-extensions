@@ -414,6 +414,14 @@ def test_author_rebase_excluded_and_all_unavailable_fails_closed() -> None:
             clock=lambda: 150,
         )
 
+    # Current-head reviewed-base-unknown alone is idle (not damaged feed), emitting [].
+    idle_tasks, idle_unavail = collect_reviewer_tasks(
+        _StubSource([_page([], unavailable=[{"pr": 2, "reason": "reviewed-base-unknown"}])]),
+        cfg,
+        clock=lambda: 150,
+    )
+    assert idle_tasks == [] and idle_unavail == 1
+
 
 @pytest.mark.parametrize("defect", ["cursor", "stale", "expired", "duplicate", "scope"])
 def test_fail_closed_on_damaged_pages(defect: str) -> None:

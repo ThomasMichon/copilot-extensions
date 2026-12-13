@@ -55,6 +55,19 @@ def test_reviewer_worklist_keeps_author_work_out_of_its_action_queue(tmp_path: P
     assert all(row["actor_role"] == "reviewer" for row in _items(result))
     assert _items(result)[2]["reason"] == "reviewed-base-unknown"
 
+    # Current-head REQUEST_CHANGES waits on the author instead of reporting unavailable.
+    observe(
+        selected,
+        number=9,
+        members=(7, 8, 9),
+        reviews=[verdict(commit_id=HEAD, state="REQUEST_CHANGES")],
+    )
+    after_req = request(selected, "worklists", role="reviewer", reviewer="reviewer")
+    assert after_req["counts"] == {"actionable": 1, "waiting": 2, "unavailable": 0, "none": 0}
+    assert _items(after_req)[2]["status"] == "waiting"
+    assert _items(after_req)[2]["action"] == "await_author"
+    assert _items(after_req)[2]["reason"] == "changes-requested-on-head"
+
 
 def test_waiting_and_unavailable_authors_are_not_dispatch_recommendations(tmp_path: Path) -> None:
     selected = setup(tmp_path)
