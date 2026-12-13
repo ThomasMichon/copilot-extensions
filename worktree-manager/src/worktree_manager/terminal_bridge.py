@@ -336,6 +336,8 @@ def _entry_from_row(
     fallback_env: str = "",
     ssh_alias: str | None = None,
     ssh_shell: str | None = None,
+    transport_argv: Sequence[str] | None = None,
+    wrap_remote_script: Path | None = None,
     manager_command: Sequence[str] | None = None,
     now_utc: datetime | None = None,
 ) -> TerminalWorktreeEntry | None:
@@ -401,9 +403,12 @@ def _entry_from_row(
         recovery_candidate=recovery_candidate,
         mux_live=mux_live,
     )
-    from . import relocated_launch
-
-    wrap_script = None if is_local else relocated_launch._relocated_launch_script()
+    row_transport = transport_argv
+    if row_transport is None:
+        raw_t = row.get("transport_argv")
+        if isinstance(raw_t, (list, tuple)) and all(isinstance(item, str) for item in raw_t):
+            row_transport = list(raw_t)
+    wrap_script = None if is_local else wrap_remote_script
     attach_argv = tuple(
         build_direct_attach_argv(
             project=project,
@@ -414,6 +419,7 @@ def _entry_from_row(
             mux_live=mux_live,
             ssh_alias=ssh_alias,
             ssh_shell=ssh_shell,
+            transport_argv=row_transport,
             wrap_remote_script=wrap_script,
             origin_env_id=resolved_origin,
             machine=machine,
@@ -437,6 +443,7 @@ def _entry_from_row(
                 origin_env_id=resolved_origin,
                 ssh_alias=None if is_local else ssh_alias,
                 ssh_shell=None if is_local else ssh_shell,
+                transport_argv=None if is_local else row_transport,
                 manager_command=manager_command,
             )
         )
@@ -623,6 +630,9 @@ def read_warm_snapshot(
                             peer_reporters[origin_key] = parse_reporting_context(peer_obj)
                         except ValueError:
                             peer_reporters[origin_key] = None
+        from . import relocated_launch
+
+        wrap_script = relocated_launch._relocated_launch_script()
         roster_entries = _load_project_machine_roster(safe_project, runtime_home=resolved_home)
         raw_mirror_rows = mirror_resp.get("worktrees")
         if isinstance(raw_mirror_rows, list):
@@ -635,6 +645,12 @@ def read_warm_snapshot(
                 origin_machine, _, origin_env = origin.partition(":")
                 peer_reporter = peer_reporters.get(origin)
                 alias, shell = _resolve_peer_ssh(roster_entries, origin_machine, origin_env)
+                raw_transport = wt_row.get("transport_argv") or wrapper.get("transport_argv")
+                transport = (
+                    list(raw_transport)
+                    if isinstance(raw_transport, (list, tuple)) and all(isinstance(x, str) for x in raw_transport)
+                    else None
+                )
                 entry = _entry_from_row(
                     wt_row,
                     project=safe_project,
@@ -645,6 +661,8 @@ def read_warm_snapshot(
                     fallback_env=origin_env,
                     ssh_alias=alias,
                     ssh_shell=shell,
+                    transport_argv=transport,
+                    wrap_remote_script=wrap_script,
                     manager_command=manager_command,
                 )
                 if entry is None:

@@ -60,12 +60,13 @@ def test_source_status_bar_formats_and_applies_best_effort_options(
     monkeypatch.setattr(subprocess, "run", _record_run)
 
     receiving_mux._apply_source_status_bar(attempt, req)
-    assert len(seen) == 6
-    assert seen[0] == ["/usr/bin/tmux", "-S", str(sock), "set-option", "-t", "$7", "status", "on"]
-    assert seen[2] == [
-        "/usr/bin/tmux", "-S", str(sock), "set-option", "-t", "$7",
-        "@aw_ctx", "[codespaces:cs-1] (cli-mode)",
-    ]
+    assert len(seen) == 1
+    batched = seen[0]
+    assert batched[:7] == ["/usr/bin/tmux", "-S", str(sock), "set-option", "-t", "$7", "status"]
+    assert ";" in batched
+    assert "@aw_ctx" in batched
+    assert "[codespaces:cs-1] (cli-mode)" in batched
+    assert batched.count("set-option") == 6
 
     def _boom(*_a: Any, **_kw: Any) -> subprocess.CompletedProcess[str]:
         raise OSError("tmux crashed")

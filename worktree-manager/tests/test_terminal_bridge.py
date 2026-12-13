@@ -1399,64 +1399,352 @@ def test_reconcile_apply_treats_unsupported_set_title_as_skipped_while_preservin
 
 def test_build_direct_attach_supports_generalized_ssh_and_venue_transports_with_native_wrapper(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ps1 = tmp_path / "launch-session.ps1"
     sh = tmp_path / "launch-session.sh"
     ps1.write_text("# ps1\n", encoding="utf-8")
     sh.write_text("#!/bin/sh\n", encoding="utf-8")
 
-    # 1. agent-ssh prefix ending with "--" appends remote mux attach command and wraps in native ps1.
-    agent_ssh_argv = terminal_bridge.build_direct_attach_argv(
+    # 1. Plain ssh prefix (without trailing "--") still appends the remote mux attach command.
+    plain_ssh = terminal_bridge.build_direct_attach_argv(
         project="demo-proj",
         worktree_id="calm-otter-1a2b",
         is_local=False,
         env="linux",
         mux_session="wt-calm-otter-1a2b",
         mux_live=True,
-        transport_argv=["agent-ssh", "connect", "node-b", "--"],
+        transport_argv=["ssh", "-t", "node-b"],
         wrap_remote_script=ps1,
         origin_env_id="node-b:linux",
         machine="node-b",
         tab_title="[node-b/lin] calm-otter-1a2b",
         host_is_windows=True,
     )
-    assert agent_ssh_argv[:6] == ["pwsh.exe", "-NoProfile", "-NoLogo", "-File", str(ps1), "--remote-attach"]
-    sep = agent_ssh_argv.index("--")
-    assert agent_ssh_argv[sep + 1 : sep + 5] == ["agent-ssh", "connect", "node-b", "--"]
-    assert "tmux attach-session -t =wt-calm-otter-1a2b" in agent_ssh_argv[sep + 5]
+    assert plain_ssh[:6] == ["pwsh.exe", "-NoProfile", "-NoLogo", "-File", str(ps1), "--remote-attach"]
+    sep = plain_ssh.index("--")
+    assert plain_ssh[sep + 1 : sep + 4] == ["ssh", "-t", "node-b"]
+    assert "tmux attach-session -t =wt-calm-otter-1a2b" in plain_ssh[sep + 4]
 
-    # 2. Full venue CLI (agent-codespaces / agent-containers) wraps cleanly on POSIX bash.
-    cs_argv = terminal_bridge.build_direct_attach_argv(
-        project="demo-proj",
-        worktree_id="my-cs-1",
-        is_local=False,
-        env="venue",
-        mux_session=None,
-        mux_live=False,
-        transport_argv=["agent-codespaces", "copilot", "my-cs-1"],
-        wrap_remote_script=sh,
-        origin_env_id="agent-codespaces:my-cs-1",
-        machine="agent-codespaces",
-        tab_title="[agent-codespaces] my-cs-1",
-        host_is_windows=False,
-    )
-    assert cs_argv[:3] == ["bash", str(sh), "--remote-attach"]
-    sep_cs = cs_argv.index("--")
-    assert cs_argv[sep_cs + 1 :] == ["agent-codespaces", "copilot", "my-cs-1"]
-
-    # 3. agent-containers ssh -- target also works seamlessly.
-    ctr_argv = terminal_bridge.build_direct_attach_argv(
+    # 2. Supported agent-codespaces ssh --remote-cmd <cmd> and gh codespace ssh -- <cmd> targets
+    # append the remote command and wrap on POSIX.
+    cs_ssh = terminal_bridge.build_direct_attach_argv(
         project="demo-proj",
         worktree_id="calm-otter-1a2b",
         is_local=False,
         env="linux",
         mux_session=None,
         mux_live=False,
-        transport_argv=["agent-containers", "ssh", "ctr-1", "--"],
-        wrap_remote_script=None,
+        transport_argv=["agent-codespaces", "ssh", "my-cs-1", "--remote-cmd"],
+        wrap_remote_script=sh,
+        origin_env_id="agent-codespaces:my-cs-1",
+        machine="agent-codespaces",
+        tab_title="[agent-codespaces] my-cs-1",
+        host_is_windows=False,
     )
-    assert ctr_argv[:4] == ["agent-containers", "ssh", "ctr-1", "--"]
-    assert "demo-proj --worktree-id calm-otter-1a2b" in ctr_argv[4]
+    assert cs_ssh[:3] == ["bash", str(sh), "--remote-attach"]
+    sep_cs = cs_ssh.index("--")
+    assert cs_ssh[sep_cs + 1 : sep_cs + 5] == ["agent-codespaces", "ssh", "my-cs-1", "--remote-cmd"]
+    assert "demo-proj --worktree-id calm-otter-1a2b" in cs_ssh[sep_cs + 5]
+
+    gh_cs_ssh = terminal_bridge.build_direct_attach_argv(
+        project="demo-proj",
+        worktree_id="calm-otter-1a2b",
+        is_local=False,
+        env="linux",
+        mux_session=None,
+        mux_live=False,
+        transport_argv=["gh", "codespace", "ssh", "-c", "my-cs-1", "--"],
+        wrap_remote_script=sh,
+        origin_env_id="agent-codespaces:my-cs-1",
+        machine="agent-codespaces",
+        tab_title="[agent-codespaces] my-cs-1",
+        host_is_windows=False,
+    )
+    sep_gh = gh_cs_ssh.index("--")
+    assert gh_cs_ssh[sep_gh + 1 : sep_gh + 7] == ["gh", "codespace", "ssh", "-c", "my-cs-1", "--"]
+    assert "demo-proj --worktree-id calm-otter-1a2b" in gh_cs_ssh[sep_gh + 7]
+
+    # 3. Supported venue copilot targets (agent-codespaces / agent-containers / agent-ssh copilot).
+    for provider, target in [
+        ("agent-codespaces", "my-cs-1"),
+        ("agent-containers", "ctr-1"),
+        ("agent-ssh", "node-b"),
+    ]:
+        argv = terminal_bridge.build_direct_attach_argv(
+            project="demo-proj",
+            worktree_id="calm-otter-1a2b",
+            is_local=False,
+            env="venue",
+            mux_session=None,
+            mux_live=False,
+            transport_argv=[provider, "copilot", target],
+            wrap_remote_script=None,
+        )
+        assert argv == [provider, "copilot", target]
+
+    # 4. Snapshot + parked-resume round-trip threads transport_argv without requiring an SSH alias,
+    # and resolves the shared launch script once per snapshot.
+    from worktree_manager import relocated_launch
+
+    resolve_script_calls = 0
+
+    def _count_script() -> Path:
+        nonlocal resolve_script_calls
+        resolve_script_calls += 1
+        return ps1
+
+    monkeypatch.setattr(relocated_launch, "_relocated_launch_script", _count_script)
+
+    def _fake_caller(action: str, _payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if action == "worktrees-read":
+            return {"ok": True, "worktrees": []}
+        return {
+            "ok": True,
+            "peers": [],
+            "worktrees": [
+                {
+                    "origin_env_id": "agent-containers:ctr-1",
+                    "wt": {
+                        "id": "calm-otter-1a2b", "status": "active", "state": "clean",
+                        "mux_live": False, "recovery_candidate": True,
+                        "transport_argv": ["agent-containers", "copilot", "ctr-1"],
+                    },
+                },
+                {
+                    "origin_env_id": "agent-codespaces:my-cs-1",
+                    "wt": {
+                        "id": "brisk-fern-22cc", "status": "active", "state": "clean",
+                        "mux_live": False, "recovery_candidate": True,
+                        "transport_argv": ["agent-codespaces", "copilot", "my-cs-1"],
+                    },
+                },
+            ],
+        }
+
+    snap = terminal_bridge.read_warm_snapshot("demo-proj", resident_caller=_fake_caller)
+    assert snap["ok"] is True
+    assert resolve_script_calls == 1
+    by_wt = {e["worktree_id"]: e for e in snap["entries"]}
+    assert "--remote-attach" in by_wt["calm-otter-1a2b"]["attach_argv"]
+    assert by_wt["calm-otter-1a2b"]["attach_argv"][-3:] == ["agent-containers", "copilot", "ctr-1"]
+    parked = by_wt["calm-otter-1a2b"]["parked_resume_argv"]
+    assert parked is not None
+    # Verify parked-prompt CLI parser accepts the serialized --transport-arg tokens cleanly.
+    parsed = terminal_bridge_cli._build_parser().parse_args(parked[parked.index("parked-prompt") :])
+    assert parsed.transport_argv == ["agent-containers", "copilot", "ctr-1"]
+
+
+def test_remote_attach_wrappers_and_venue_transports_match_owner_parsers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise wrapper lease invocations and generalized venue transport argv against owner CLI parsers."""
+    import argparse
+    import ast
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    repo_root = Path(__file__).resolve().parents[2]
+
+    def _stub_plugin_resolve() -> None:
+        pr = ModuleType("plugin_resolve")
+        pr.__path__ = []
+        refl = ModuleType("plugin_resolve.reflection")
+        refl.selection_json = lambda value: value  # type: ignore[attr-defined]
+        refl.selection_spec = lambda value: value  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "plugin_resolve", pr)
+        monkeypatch.setitem(sys.modules, "plugin_resolve.reflection", refl)
+
+    _stub_plugin_resolve()
+
+    # 1. Native wrappers (launch-session.ps1 and launch-session.sh) <-> agent-worktrees terminal parser.
+    ps1_text = (repo_root / "worktree-manager" / "bin" / "launch-session.ps1").read_text(encoding="utf-8")
+    sh_text = (repo_root / "worktree-manager" / "bin" / "launch-session.sh").read_text(encoding="utf-8")
+    for text in (ps1_text, sh_text):
+        for token in (
+            "attach-register", "attach-release", "--timeout", "--worktree-id",
+            "--wrapper-pid", "--attachment-id", "--origin-env-id", "--machine", "--env", "--tab-title", "--json",
+        ):
+            assert token in text
+
+    tc_src = repo_root / "plugins" / "agent-worktrees" / "src" / "agent_worktrees" / "terminal_control_cli.py"
+    tc_tree = ast.parse(tc_src.read_text(encoding="utf-8"))
+    tc_fn = next(
+        n for n in tc_tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_build_parser"
+    )
+    tc_ns: dict[str, Any] = {
+        "argparse": argparse,
+        "terminal_control": SimpleNamespace(
+            DRIVER_NAMES=("wezterm", "konsole", "tabby", "wt", "none"),
+            DEFAULT_COMMAND_TIMEOUT_S=5.0,
+        ),
+    }
+    exec(compile(ast.Module(body=[tc_fn], type_ignores=[]), str(tc_src), "exec"), tc_ns)
+    aw_parser: argparse.ArgumentParser = tc_ns["_build_parser"]()
+
+    reg = aw_parser.parse_args([
+        "--timeout", "1.5", "attach-register",
+        "--worktree-id", "calm-otter-1a2b",
+        "--wrapper-pid", "4242",
+        "--attachment-id", "att-0123456789abcdef",
+        "--json",
+        "--origin-env-id", "node-b:linux",
+        "--machine", "node-b",
+        "--env", "linux",
+        "--tab-title", "[node-b/lin] calm-otter-1a2b",
+    ])
+    assert reg.subcommand == "attach-register"
+    assert reg.worktree_id == "calm-otter-1a2b"
+    assert reg.wrapper_pid == 4242
+    assert reg.attachment_id == "att-0123456789abcdef"
+    assert reg.origin_env_id == "node-b:linux"
+    assert reg.json is True
+
+    rel = aw_parser.parse_args([
+        "--timeout", "1.5", "attach-release",
+        "--attachment-id", "att-0123456789abcdef",
+        "--json",
+    ])
+    assert rel.subcommand == "attach-release"
+    assert rel.attachment_id == "att-0123456789abcdef"
+    assert rel.json is True
+
+    # 2. agent-codespaces copilot + ssh --remote-cmd owner parsers.
+    cs_pkg = ModuleType("fixture_cs")
+    cs_pkg.__path__ = []
+    cs_prep = ModuleType("fixture_cs.plugin_preparation")
+    cs_prep.disabled_plugin = lambda value: value  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fixture_cs", cs_pkg)
+    monkeypatch.setitem(sys.modules, "fixture_cs.plugin_preparation", cs_prep)
+
+    cs_venue_src = repo_root / "plugins" / "agent-codespaces" / "src" / "agent_codespaces" / "copilot_venue.py"
+    cs_venue_tree = ast.parse(cs_venue_src.read_text(encoding="utf-8"))
+    cs_venue_fn = next(
+        n for n in cs_venue_tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "add_copilot_subparser"
+    )
+    cs_ns: dict[str, Any] = {"argparse": argparse, "__package__": "fixture_cs"}
+    exec(compile(ast.Module(body=[cs_venue_fn], type_ignores=[]), str(cs_venue_src), "exec"), cs_ns)
+
+    cs_main_src = repo_root / "plugins" / "agent-codespaces" / "src" / "agent_codespaces" / "__main__.py"
+    cs_main_tree = ast.parse(cs_main_src.read_text(encoding="utf-8"))
+    cs_main_fn = next(
+        n for n in cs_main_tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_main"
+    )
+    ssh_stmts: list[ast.stmt] = []
+    collecting = False
+    for stmt in cs_main_fn.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "ssh_parser" for t in stmt.targets)
+        ):
+            collecting = True
+        elif collecting and isinstance(stmt, ast.ImportFrom) and stmt.module == "copilot_venue":
+            break
+        if collecting:
+            ssh_stmts.append(stmt)
+    assert ssh_stmts
+
+    cs_parser = argparse.ArgumentParser(prog="agent-codespaces")
+    cs_sub = cs_parser.add_subparsers(dest="command")
+    cs_ns["sub"] = cs_sub
+    exec(compile(ast.Module(body=ssh_stmts, type_ignores=[]), str(cs_main_src), "exec"), cs_ns)
+    cs_ns["add_copilot_subparser"](cs_sub)
+
+    cs_copilot_argv = terminal_bridge.build_direct_attach_argv(
+        project="demo-proj",
+        worktree_id="calm-otter-1a2b",
+        is_local=False,
+        env="venue",
+        mux_session=None,
+        mux_live=False,
+        transport_argv=["agent-codespaces", "copilot", "my-cs-1"],
+    )
+    parsed_cs_cop = cs_parser.parse_args(cs_copilot_argv[1:])
+    assert parsed_cs_cop.command == "copilot"
+    assert parsed_cs_cop.name == "my-cs-1"
+
+    cs_ssh_argv = terminal_bridge.build_direct_attach_argv(
+        project="demo-proj",
+        worktree_id="calm-otter-1a2b",
+        is_local=False,
+        env="linux",
+        mux_session=None,
+        mux_live=False,
+        transport_argv=["agent-codespaces", "ssh", "my-cs-1", "--remote-cmd"],
+    )
+    parsed_cs_ssh = cs_parser.parse_args(cs_ssh_argv[1:])
+    assert parsed_cs_ssh.command == "ssh"
+    assert parsed_cs_ssh.name == "my-cs-1"
+    assert "demo-proj --worktree-id calm-otter-1a2b" in parsed_cs_ssh.remote_cmd
+    with pytest.raises(SystemExit):
+        cs_parser.parse_args(["ssh", "my-cs-1", "--", "echo hi"])
+
+    # 3. agent-containers copilot owner parser.
+    ctr_src = repo_root / "plugins" / "agent-containers" / "src" / "agent_containers" / "copilot_venue.py"
+    ctr_tree = ast.parse(ctr_src.read_text(encoding="utf-8"))
+    ctr_fns = [
+        n for n in ctr_tree.body
+        if isinstance(n, ast.FunctionDef)
+        and n.name in {"add_plugin_selection_arguments", "add_copilot_subparser"}
+    ]
+    ctr_ns: dict[str, Any] = {
+        "argparse": argparse,
+        "selection_json": lambda value: value,
+        "selection_spec": lambda value: value,
+    }
+    exec(compile(ast.Module(body=ctr_fns, type_ignores=[]), str(ctr_src), "exec"), ctr_ns)
+    ctr_parser = argparse.ArgumentParser(prog="agent-containers")
+    ctr_sub = ctr_parser.add_subparsers(dest="command")
+    ctr_ns["add_copilot_subparser"](ctr_sub)
+
+    ctr_argv = terminal_bridge.build_direct_attach_argv(
+        project="demo-proj",
+        worktree_id="calm-otter-1a2b",
+        is_local=False,
+        env="venue",
+        mux_session=None,
+        mux_live=False,
+        transport_argv=["agent-containers", "copilot", "ctr-1"],
+    )
+    parsed_ctr = ctr_parser.parse_args(ctr_argv[1:])
+    assert parsed_ctr.command == "copilot"
+    assert parsed_ctr.name == "ctr-1"
+
+    # 4. agent-ssh copilot owner parser.
+    ssh_pkg = ModuleType("fixture_ssh")
+    ssh_pkg.__path__ = []
+    ssh_plug = ModuleType("fixture_ssh.copilot_plugins")
+    ssh_plug.disabled_plugin = lambda value: value  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fixture_ssh", ssh_pkg)
+    monkeypatch.setitem(sys.modules, "fixture_ssh.copilot_plugins", ssh_plug)
+
+    ssh_src = repo_root / "plugins" / "agent-ssh" / "src" / "agent_ssh" / "copilot_detach.py"
+    ssh_tree = ast.parse(ssh_src.read_text(encoding="utf-8"))
+    ssh_fn = next(
+        n for n in ssh_tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "add_copilot_subparser"
+    )
+    ssh_ns: dict[str, Any] = {"argparse": argparse, "__package__": "fixture_ssh"}
+    exec(compile(ast.Module(body=[ssh_fn], type_ignores=[]), str(ssh_src), "exec"), ssh_ns)
+    ssh_parser = argparse.ArgumentParser(prog="agent-ssh")
+    ssh_sub = ssh_parser.add_subparsers(dest="command")
+    ssh_ns["add_copilot_subparser"](ssh_sub)
+
+    ssh_argv = terminal_bridge.build_direct_attach_argv(
+        project="demo-proj",
+        worktree_id="calm-otter-1a2b",
+        is_local=False,
+        env="venue",
+        mux_session=None,
+        mux_live=False,
+        transport_argv=["agent-ssh", "copilot", "node-b"],
+    )
+    parsed_ssh = ssh_parser.parse_args(ssh_argv[1:])
+    assert parsed_ssh.command == "copilot"
+    assert parsed_ssh.target == "node-b"
 
 
 def test_read_warm_snapshot_and_watch_cache_reuse_default_runtime_home(

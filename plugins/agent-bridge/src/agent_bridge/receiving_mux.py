@@ -486,7 +486,7 @@ def _format_source_status_label(request: dict[str, Any]) -> str:
 
 def _apply_source_status_bar(attempt: Path, request: dict[str, Any]) -> None:
     """Best-effort source-attribution status bar for unmanaged portable remote tmux sessions."""
-    if os.name == "nt":
+    if getattr(os, "name", "") == "nt":
         return
     tmux_bin = shutil.which("tmux")
     if not tmux_bin:
@@ -519,20 +519,24 @@ def _apply_source_status_bar(attempt: Path, request: dict[str, Any]) -> None:
         ("status-right-length", "80"),
         ("status-right", " %H:%M "),
     )
-    for key, val in options:
-        try:
-            subprocess.run(
-                [tmux_bin, "-S", str(socket), "set-option", "-t", target, key, val],
-                cwd=request["cwd"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-                creationflags=0,  # headless-guard: allow standalone stdlib receiver
-            )
-        except (OSError, subprocess.SubprocessError):
-            return
+    argv: list[str] = [tmux_bin, "-S", str(socket)]
+    for idx, (key, val) in enumerate(options):
+        if idx > 0:
+            argv.append(";")
+        argv.extend(["set-option", "-t", target, key, val])
+    try:
+        subprocess.run(
+            argv,
+            cwd=request["cwd"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            creationflags=0,  # headless-guard: allow standalone stdlib receiver
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
 
 
 def child(attempt: Path) -> None:

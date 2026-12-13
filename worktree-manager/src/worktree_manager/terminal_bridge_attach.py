@@ -81,7 +81,7 @@ def _resolve_remote_transport_argv(
         for part in prefix:
             if "\x00" in part or "\n" in part or "\r" in part:
                 raise ValueError("transport_argv contains disallowed control characters")
-        if prefix[-1] == "--":
+        if prefix[-1] in {"--", "--remote-cmd"} or Path(prefix[0]).stem.lower() == "ssh":
             shell = (ssh_shell or ("pwsh" if is_windows else "bash")).strip().lower()
             remote_cmd = remote_terminal_launch.shell_command(shell, remote_inner_argv)
             return [*prefix, remote_cmd]
@@ -183,6 +183,7 @@ def build_parked_resume_argv(
     origin_env_id: str = "",
     ssh_alias: str | None = None,
     ssh_shell: str | None = None,
+    transport_argv: Sequence[str] | None = None,
     manager_command: Sequence[str] | None = None,
 ) -> list[str]:
     """Build a safe parked-tab prompt command that waits for explicit one-key Resume."""
@@ -196,6 +197,11 @@ def build_parked_resume_argv(
         argv.extend(["--origin-env-id", origin_env_id.strip()])
     if ssh_alias and ssh_shell:
         argv.extend(["--ssh-alias", ssh_alias.strip(), "--ssh-shell", ssh_shell.strip()])
+    if transport_argv:
+        for part in transport_argv:
+            tok = str(part)
+            if tok and not any(ch in tok for ch in ("\x00", "\n", "\r")):
+                argv.extend(["--transport-arg", tok])
     clean_title = re.sub(r"[\r\n\t\x00]+", " ", title or "").strip()
     if clean_title:
         argv.extend(["--title", clean_title[:120]])

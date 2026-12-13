@@ -97,6 +97,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_parked.add_argument("--origin-env-id", default="", help="Origin environment ID")
     p_parked.add_argument("--ssh-alias", default=None, help="Remote SSH alias for parked remote recovery")
     p_parked.add_argument("--ssh-shell", default=None, help="Remote SSH shell for parked remote recovery")
+    p_parked.add_argument(
+        "--transport-arg",
+        dest="transport_argv",
+        action="append",
+        default=[],
+        help="Repeatable remote SSH/venue transport argv token (e.g. agent-codespaces, copilot, <name>)",
+    )
     p_parked.add_argument("--title", default="", help="Worktree title/codename")
 
     return parser
@@ -295,7 +302,8 @@ def _run_parked_prompt(args: argparse.Namespace) -> int:
     if choice in {"", "r", "resume"}:
         from . import relocated_launch
 
-        is_remote = bool(args.ssh_alias and args.ssh_shell)
+        transport_argv = [str(tok) for tok in (getattr(args, "transport_argv", None) or ()) if str(tok)]
+        is_remote = bool(transport_argv or (args.ssh_alias and args.ssh_shell))
         wrap_script = relocated_launch._relocated_launch_script() if is_remote else None
         argv = terminal_bridge.build_direct_attach_argv(
             project=args.project,
@@ -306,6 +314,7 @@ def _run_parked_prompt(args: argparse.Namespace) -> int:
             mux_live=False,
             ssh_alias=args.ssh_alias if is_remote else None,
             ssh_shell=args.ssh_shell if is_remote else None,
+            transport_argv=transport_argv or None,
             wrap_remote_script=wrap_script,
             origin_env_id=str(getattr(args, "origin_env_id", "") or ""),
             machine=str(getattr(args, "machine", "") or ""),
