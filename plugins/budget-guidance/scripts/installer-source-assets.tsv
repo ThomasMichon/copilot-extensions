@@ -132,6 +132,7 @@ copy	libs/agent-procutil/tests/test_async_import_boundary.py	libs/agent-procutil
 copy	libs/agent-procutil/tests/test_async_required_job.py	libs/agent-procutil/tests/test_async_required_job.py
 copy	libs/agent-procutil/tests/test_caller_owned.py	libs/agent-procutil/tests/test_caller_owned.py
 copy	libs/agent-procutil/tests/test_caller_owned_native.py	libs/agent-procutil/tests/test_caller_owned_native.py
+copy	libs/agent-procutil/tests/test_caller_owned_stdout_fd.py	libs/agent-procutil/tests/test_caller_owned_stdout_fd.py
 copy	libs/agent-procutil/tests/test_cleanup_diagnostics.py	libs/agent-procutil/tests/test_cleanup_diagnostics.py
 copy	libs/agent-procutil/tests/test_command_pipe.py	libs/agent-procutil/tests/test_command_pipe.py
 copy	libs/agent-procutil/tests/test_daemon_broker.py	libs/agent-procutil/tests/test_daemon_broker.py
