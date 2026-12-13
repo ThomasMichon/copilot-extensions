@@ -33,8 +33,7 @@ from lazy_cli_dispatch import self_override as _self_override
 from agent_procutil.owned_process import OwnedCleanupError
 
 from . import (
-    activity,
-    application_admission,
+    activity, application_admission, job_orchestration_cli,
     codename_tracking,
     creation_diagnostics,
     git_ops,
@@ -936,7 +935,8 @@ def _create_worktree_core(
             )
         if launches_copilot:
             application_admission.require_received_applications(config, worktree_path, launch_preflight)
-        result = {"worktree": core._worktree_to_dict(record)}
+        wt_out = core._worktree_to_dict(record)
+        result = {"worktree": job_orchestration_cli.with_emergent_worktree(wt_out)}
         if receiving_allocation is not None:
             from .receiving_creation_recovery import note_ready
 

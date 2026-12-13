@@ -41,9 +41,11 @@ dependencies = [
     "agent-repository-policy",
     "agent-copilot-driver-core",
     "agent-killswitch",
+    "agent-cli-core",
 ]
 
 [tool.uv.sources]
+agent-cli-core = { path = "../../libs/cli-core", editable = true }
 agent-killswitch = { path = "../../libs/killswitch", editable = true }
 agent-pr-filters = { path = "../../libs/pr-filters", editable = true }
 agent-copilot-driver-core = { path = "../../libs/copilot-driver-core", editable = true }
