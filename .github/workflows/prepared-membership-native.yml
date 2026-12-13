@@ -38,6 +38,7 @@ on:
       - "plugins/agent-worktrees/scripts/registry_root.py"
       - "plugins/agent-worktrees/tests/test_managed_session.py"
       - "plugins/agent-worktrees/tests/native_rpc_fixture.py"
+      - "plugins/agent-worktrees/tests/test_native_rpc_fixture.py"
       - "plugins/agent-worktrees/tests/test_native_shell_arguments.py"
       - "plugins/agent-worktrees/tests/test_native_pre_policy.py"
       - "plugins/agent-worktrees/tests/test_pre_tool_bounded_reads.py"
@@ -183,8 +184,9 @@ jobs:
           PYTEST_ADDOPTS: "-vv --tb=short --durations=10"
         run: >-
           python tools/run-plugin-tests.py agent-worktrees
+          --test-file tests/test_native_rpc_fixture.py
           --test-file tests/test_managed_session.py
-          -k "rpc_phase_diagnostics or buffered_rpc_phase_source_contract or native_launch_timeout_reports_captured_context or native_pretool_reuses_decoded_event"
+          -k "test_native_rpc_fixture or rpc_phase_diagnostics or buffered_rpc_phase_source_contract or native_launch_timeout_reports_captured_context or native_pretool_reuses_decoded_event"
           --allow-explicit-tiers --test-timeout 30 --timeout 300
       - name: Check bounded notification diagnostics after the original packets
         if: ${{ !cancelled() && steps.setup_uv.outcome == 'success' }}
@@ -446,8 +448,9 @@ jobs:
           PYTEST_ADDOPTS: "-vv --tb=short --durations=10"
         run: >-
           python tools/run-plugin-tests.py agent-worktrees
+          --test-file tests/test_native_rpc_fixture.py
           --test-file tests/test_managed_session.py
-          -k "rpc_phase_diagnostics or buffered_rpc_phase_source_contract or native_launch_timeout_reports_captured_context or native_pretool_reuses_decoded_event"
+          -k "test_native_rpc_fixture or rpc_phase_diagnostics or buffered_rpc_phase_source_contract or native_launch_timeout_reports_captured_context or native_pretool_reuses_decoded_event"
           --allow-explicit-tiers --test-timeout 30 --timeout 300
 
   prepared-write-diagnostics-windows:

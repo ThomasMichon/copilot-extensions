@@ -519,6 +519,6 @@ context; an abort can prevent reporting. Its end marker retains the original
 exit category and declares zero intercepted calls; a successful session still
 ends in diagnostic failure. Default and late behavior is unchanged.
 Focused controls live in `tests/test_native_failure_report.py` and the actor-free
-`tools/promotion_unit_tests/test_native_rpc_fixture.py`; the opt-in
+`tests/test_native_rpc_fixture.py`; the opt-in
 `AGENT_WORKTREES_REPORT_ONLY_CONTROL=1` case deliberately fails through the
 real pytest report path and is not acceptance.
