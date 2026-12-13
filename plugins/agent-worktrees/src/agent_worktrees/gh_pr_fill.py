@@ -96,7 +96,7 @@ def _gh_hosts_yml_paths(env: Mapping[str, str]) -> list[Path]:
     home_str = env.get("HOME") or env.get("USERPROFILE")
     home = Path(home_str).expanduser() if home_str else Path.home()
     paths: list[Path] = []
-    app_data = env.get("AppData", "").strip()
+    app_data = (env.get("APPDATA") or env.get("AppData") or "").strip()
     if app_data:
         paths.append(Path(app_data) / "GitHub CLI" / "hosts.yml")
     paths.append(home / ".config" / "gh" / "hosts.yml")
