@@ -7,9 +7,57 @@ import re
 import shlex
 from typing import Any
 
-from machine_transport import resolve_machine_selection, resolve_ssh_target, wrap_remote_command
+from machine_transport import (
+    entry_physical_host,
+    known_environment_label,
+    resolve_machine_selection,
+    resolve_ssh_target,
+    wrap_remote_command,
+)
 
 from . import machine_roster
+
+
+def _resolve_target_origin(
+    selected: Any,
+    alias: str,
+    shell: str,
+    fallback_machine: str,
+    fallback_env: str | None,
+) -> tuple[str, str]:
+    """Derive canonical ``(machine, env)`` from a resolved ``MachineSelection``."""
+    entry = selected.entry
+    target = getattr(selected, "target", None)
+    target_machine = str(getattr(target, "machine", "") or "").strip()
+    if not target_machine and entry is not None:
+        try:
+            target_machine = str(entry_physical_host(entry) or "").strip()
+        except Exception:
+            target_machine = str(getattr(entry, "key", "") or "").strip()
+    if not target_machine:
+        target_machine = fallback_machine.strip()
+
+    target_env = known_environment_label(str(getattr(target, "environment", "") or ""))
+    if not target_env and entry is not None:
+        target_env = known_environment_label(str(getattr(entry, "execution_platform", "") or ""))
+    if not target_env and entry is not None:
+        for ssh_env in getattr(entry, "ssh_environments", ()) or ():
+            if str(getattr(ssh_env, "alias", "") or "").casefold() == alias.casefold():
+                target_env = known_environment_label(str(getattr(ssh_env, "name", "") or ""))
+                if target_env:
+                    break
+    if not target_env and entry is not None:
+        target_env = known_environment_label(str(getattr(entry, "environment", "") or ""))
+    if not target_env:
+        target_env = known_environment_label(str(fallback_env or ""))
+    if not target_env:
+        shell_low = shell.strip().lower()
+        target_env = (
+            "windows"
+            if shell_low in {"pwsh", "powershell", "pwsh.exe", "powershell.exe", "cmd", "cmd.exe"}
+            else "linux"
+        )
+    return target_machine, target_env
 
 
 def shell_command(shell: str, argv: list[str]) -> str:
@@ -49,8 +97,25 @@ def plan(
         args += ["--stage-launch-seed", "--seed=" + seed]
     if copilot_args:
         args += ["--", *copilot_args]
+    target_machine, target_env = _resolve_target_origin(
+        selected, alias, shell, machine, environment,
+    )
+    origin_env_id = (
+        f"{target_machine.lower()}:{target_env.lower()}"
+        if target_machine and target_env else ""
+    )
+    tab_title = ""
+    if worktree_id:
+        from . import terminal_bridge
+
+        badge = terminal_bridge.format_machine_tag(target_machine, target_env).strip("[]")
+        tab_title = f"[{badge}] {worktree_id}" if badge else worktree_id
     return {
         "action": "remote", "ssh_alias": alias,
         "remote_command": shell_command(shell, [project, *args]),
         "worktree_id": worktree_id, "remote_terminal_handoff_version": 1,
+        "target_machine": target_machine,
+        "target_env": target_env,
+        "origin_env_id": origin_env_id,
+        "tab_title": tab_title,
     }

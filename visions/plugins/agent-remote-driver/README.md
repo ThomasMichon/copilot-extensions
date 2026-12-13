@@ -12,12 +12,13 @@
 
 ## Purpose & Intent
 
-Every Copilot session—whether launched interactively in a human's terminal
-multiplexer (`tmux` / `psmux`) or spawned headlessly over ACP—runs under one
-small, durable **Session Host** (`agent-remote-driver`). Headed CLI and headless
-ACP sessions are equal first-class citizens discoverable and steerable through
-the same broker interface, retiring the separate `live-sessions` architecture
-(`docs/COMPATIBILITY.md`).
+Every Driver-managed Copilot session—whether launched interactively in a human's
+terminal multiplexer (`tmux` / `psmux`) or spawned headlessly over ACP—runs under
+one small, durable **Session Host** (`agent-remote-driver`), while preserving
+toolkit-independent standalone `copilot` break-glass operation (`docs/INVARIANTS.md` § 6)
+and alternative session hosts (`visions/session-hosting/README.md`). Within Driver,
+headed CLI and headless ACP sessions are equal first-class citizens, retiring the
+separate `live-sessions` architecture (`docs/COMPATIBILITY.md`).
 
 ## Concepts & Components
 

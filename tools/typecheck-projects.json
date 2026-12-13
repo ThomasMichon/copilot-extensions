@@ -390,6 +390,14 @@
       "level": "strict"
     },
     {
+      "name": "lib-killswitch",
+      "include": [
+        "libs/killswitch"
+      ],
+      "exclude": [],
+      "level": "strict"
+    },
+    {
       "name": "lib-worktree-identity",
       "include": [
         "libs/worktree-identity/src"
@@ -1022,6 +1030,7 @@
       "import_roots": [
         "tools",
         "libs/installer-engine",
+        "libs/killswitch/src",
         "libs/versioned-runtime",
         "worktree-manager/tests",
         "worktree-manager/tests/production_picker",

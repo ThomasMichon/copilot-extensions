@@ -1,0 +1,13 @@
+{
+  "schema": "copilot-extensions.killswitch-registry",
+  "version": 1,
+  "guids": [
+    {
+      "guid": "fd8e4b10-5c2a-4e91-8b3d-1a7c9e20f411",
+      "component": "worktree-manager",
+      "introduced_on": "2026-12-12",
+      "bake_days": 14,
+      "summary": "Refuse blocking interactive Picker TUI when COPILOT_AGENT_SESSION_ID is set without --force-tty"
+    }
+  ]
+}

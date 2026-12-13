@@ -288,6 +288,8 @@ async def _retire_previous_daemon_control(
             "longer active", successor.generation,
         )
         return
+    if previous_exit is not None:
+        app.state.cold_predecessor = previous
 
     if make_client is None:
         make_client = lambda endpoint: BridgeClient(
@@ -353,11 +355,10 @@ async def _retire_previous_daemon_control(
     pending = manager is not None and cold_outages.available(manager.db) and bool(
         manager.db.execute_read("SELECT 1 FROM cold_outages LIMIT 1"),
     )
-    if previous_exit is not None and (cold or pending):
-        app.state.cold_predecessor = previous
 
     active = await asyncio.to_thread(read_active)
     if same_daemon(active, previous):
+        app.state.cold_predecessor = None
         log.warning(
             "Superseded predecessor became active again while draining; "
             "releasing its drain gate instead of shutting it down"
@@ -365,6 +366,7 @@ async def _retire_previous_daemon_control(
         await release_drain("Failed to release restored predecessor drain")
         return
     if active is None or active.generation < successor.generation:
+        app.state.cold_predecessor = None
         log.warning(
             "Routing ownership became ambiguous while draining the predecessor; "
             "releasing its drain gate instead of shutting it down"
@@ -395,3 +397,11 @@ async def _retire_previous_daemon_control(
         )
     elif shutdown_failed:
         await release_drain("Failed to release predecessor drain after shutdown request failure")
+    elif (
+        (previous_exit is None and not pending)
+        or (previous_exit is not None and await asyncio.to_thread(previous_exit.wait, 0))
+    ):
+        await recover_owned_cold(
+            app, successor, initial_recovery_task=initial_recovery_task,
+            predecessor_exited=True,
+        )

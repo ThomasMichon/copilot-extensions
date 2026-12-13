@@ -132,7 +132,7 @@ replace them.
 - Design conventions: [process-slot ownership](../../docs/patterns/process-slot-ownership.md)
   and [service transport](../../docs/patterns/service-transport.md).
 - Implementation campaign and proposed architecture:
-  [Agent-Process Self-Report Registry](../../efforts/active/agent-process-self-report-registry/README.md).
+  [Agent-Process Self-Report Registry](../../efforts/2026/12/12%20agent-process-self-report-registry/README.md).
 
 ## Provenance
 

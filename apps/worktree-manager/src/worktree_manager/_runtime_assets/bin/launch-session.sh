@@ -1,6 +1,72 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# ---------------------------------------------------------------------------
+# Terminal-agnostic remote SSH attachment wrapper (zero Python held open).
+# Registers a live attachment lease in local status-monitor before running ssh
+# and releases it in an EXIT trap so detach/exit leaves no stale pane label.
+# ---------------------------------------------------------------------------
+_aw_run_remote_with_lease() {
+    local wt_id="" origin_env_id="" machine="" env_label="" tab_title=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --) shift; break ;;
+            --worktree-id)   wt_id="${2:-}"; shift 2 ;;
+            --origin-env-id) origin_env_id="${2:-}"; shift 2 ;;
+            --machine)       machine="${2:-}"; shift 2 ;;
+            --env)           env_label="${2:-}"; shift 2 ;;
+            --tab-title)     tab_title="${2:-}"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    if [[ $# -eq 0 ]]; then
+        printf 'error: --remote-attach requires a command after --\n' >&2
+        return 2
+    fi
+    local att_id=""
+    if [[ -n "$wt_id" ]] && command -v agent-worktrees >/dev/null 2>&1; then
+        local candidate_id
+        if [[ -r /proc/sys/kernel/random/uuid ]]; then
+            candidate_id="att-$(tr -d '-' < /proc/sys/kernel/random/uuid | cut -c1-16)"
+        else
+            candidate_id="att-$(printf '%x-%x' "$(date +%s 2>/dev/null || echo 0)" "$$")"
+        fi
+        local reg_args=(
+            terminal --timeout 1.5 attach-register
+            --worktree-id "$wt_id"
+            --wrapper-pid "$$"
+            --attachment-id "$candidate_id"
+            --json
+        )
+        [[ -n "$origin_env_id" ]] && reg_args+=(--origin-env-id "$origin_env_id")
+        [[ -n "$machine" ]]       && reg_args+=(--machine "$machine")
+        [[ -n "$env_label" ]]     && reg_args+=(--env "$env_label")
+        [[ -n "$tab_title" ]]     && reg_args+=(--tab-title "$tab_title")
+        att_id="$candidate_id"
+        agent-worktrees "${reg_args[@]}" >/dev/null 2>&1 || true
+    fi
+    _AW_ACTIVE_REMOTE_ATT_ID="$att_id"
+    _aw_release_remote_lease() {
+        if [[ -n "${_AW_ACTIVE_REMOTE_ATT_ID:-}" ]] && command -v agent-worktrees >/dev/null 2>&1; then
+            agent-worktrees terminal --timeout 1.5 attach-release \
+                --attachment-id "$_AW_ACTIVE_REMOTE_ATT_ID" --json >/dev/null 2>&1 || true
+            _AW_ACTIVE_REMOTE_ATT_ID=""
+        fi
+    }
+    trap _aw_release_remote_lease EXIT
+    local rc=0
+    "$@" || rc=$?
+    _aw_release_remote_lease
+    trap - EXIT
+    return "$rc"
+}
+
+if [[ "${1:-}" == "--remote-attach" ]]; then
+    shift
+    _aw_run_remote_with_lease "$@"
+    exit $?
+fi
+
 _MANAGER_POLICY_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || _MANAGER_POLICY_DIR=""
 
 # ---------------------------------------------------------------------------
@@ -793,9 +859,23 @@ if [[ "$ACTION" == "remote" ]]; then
     SSH_ALIAS=$(echo "$JSON" | "$PYTHON" -c "import sys,json; print(json.load(sys.stdin).get('ssh_alias',''))")
     REMOTE_CMD=$(echo "$JSON" | "$PYTHON" -c "import sys,json; print(json.load(sys.stdin).get('remote_command',''))")
     DISPLAY_NAME=$(echo "$JSON" | "$PYTHON" -c "import sys,json; print(json.load(sys.stdin).get('display_name',''))")
+    REMOTE_WT_ID=$(echo "$JSON" | "$PYTHON" -c "import sys,json; print(json.load(sys.stdin).get('worktree_id') or '')")
+    REMOTE_ORIGIN=$(echo "$JSON" | "$PYTHON" -c "import sys,json; print(json.load(sys.stdin).get('origin_env_id') or '')")
+    REMOTE_MACHINE=$(echo "$JSON" | "$PYTHON" -c "import sys,json; print(json.load(sys.stdin).get('target_machine') or '')")
+    REMOTE_ENV=$(echo "$JSON" | "$PYTHON" -c "import sys,json; print(json.load(sys.stdin).get('target_env') or '')")
+    REMOTE_TITLE=$(echo "$JSON" | "$PYTHON" -c "import sys,json; print(json.load(sys.stdin).get('tab_title') or '')")
     setup_log INFO "Handing off to remote machine: $DISPLAY_NAME via $SSH_ALIAS"
     echo "Connecting to $DISPLAY_NAME..."
-    # exec ssh with TTY allocation; the remote binstub takes over
+    if [[ -n "$REMOTE_WT_ID" ]]; then
+        _aw_run_remote_with_lease \
+            --worktree-id "$REMOTE_WT_ID" \
+            --origin-env-id "$REMOTE_ORIGIN" \
+            --machine "$REMOTE_MACHINE" \
+            --env "$REMOTE_ENV" \
+            --tab-title "$REMOTE_TITLE" \
+            -- ssh -t "$SSH_ALIAS" "$REMOTE_CMD"
+        exit $?
+    fi
     exec ssh -t "$SSH_ALIAS" "$REMOTE_CMD"
 fi
 

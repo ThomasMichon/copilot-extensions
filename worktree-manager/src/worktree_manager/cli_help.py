@@ -13,6 +13,8 @@ def print_help() -> None:
     print("  --project NAME         launch NAME's interactive Picker (binstub seam)")
     print("  doctor [--json] [--apply-daemon-health]")
     print("                         report prerequisites + the agent-worktrees core")
+    print("  killswitch status|check|guids|trip|reset [--dry-run] [--json]")
+    print("                         inspect, trip, or reset subsystem and behavior-GUID KillSwitches")
     print("  setup [--apply]        plan (default) or run prereq provisioning + core install")
     print("    [--repository HTTPS_URL] [--repository-target ABSOLUTE_PATH]")
     print("    [--repository-commit FULL_COMMIT_ID] [--trust-repository-setup]")

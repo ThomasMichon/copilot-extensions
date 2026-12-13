@@ -177,7 +177,7 @@ it never treats stale or orphaned metadata as proof a resident is live.
   `plugins/agent-worktrees/src/agent_worktrees/status_monitor_runtime.py`,
   `plugins/agent-worktrees/docs/architecture.md`.
 - Implementation campaign:
-  [Status-monitor singleton correctness](../../../../efforts/active/status-monitor-singleton-correctness/README.md).
+  [Status-monitor singleton correctness](../../../../efforts/2026/12/12%20status-monitor-singleton-correctness/README.md).
 
 ## Provenance
 
@@ -185,5 +185,5 @@ it never treats stale or orphaned metadata as proof a resident is live.
   the lifecycle distinction: ordinary-cold-start serialization does not
   establish safe replacement, restart, or promotion/cutover. One coherent
   standard covers all four transitions rather than independent point fixes.
-  The [effort Journal](../../../../efforts/active/status-monitor-singleton-correctness/README.md#journal)
+  The [effort Journal](../../../../efforts/2026/12/12%20status-monitor-singleton-correctness/README.md#journal)
   preserves the creation and planning history.

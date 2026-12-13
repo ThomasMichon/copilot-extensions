@@ -7,7 +7,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "copilot-extensions-worktree-manager"
-version = "0.15.0-dev1"
+version = "0.16.0-dev1"
 description = "Standalone, out-of-plugin control plane (installer, configurator & worktree launcher) for the copilot-extensions harness."
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -43,10 +43,11 @@ first-party-core = [
     "agent-dropin-registry", "agent-plugin-activation", "agent-work-coalescing-singleton",
     "agent-zdd", "agent-remote-login-shell", "agent-machine-transport", "agent-ssh-manager",
     "agent-update-telemetry", "agent-update-driver", "agent-worktree-identity",
-    "agent-single-instance-lease",
+    "agent-single-instance-lease", "agent-killswitch",
 ]
 
 [tool.uv.sources]
+agent-killswitch = { path = "libs/killswitch" }
 agent-copilot-driver-core = { path = "libs/copilot-driver-core" }
 agent-configuration-layers = { path = "libs/configuration-layers" }
 agent-repository-policy = { path = "libs/repository-policy" }
@@ -128,7 +129,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 # Ship the declarative plugin-knowledge catalog inside the package.
-worktree_manager = ["data/*.toml"]
+worktree_manager = ["data/*.toml", "data/*.json"]
 
 [tool.ruff]
 target-version = "py310"

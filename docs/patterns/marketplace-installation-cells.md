@@ -14,7 +14,7 @@
 corresponding Behaviors.
 **Exemplars:** Agent Machines is the command-only operative exemplar. Phase 3
 of the
-[marketplace-scoped-installations effort](../../efforts/active/marketplace-scoped-installations/README.md)
+[marketplace-scoped-installations effort](../../efforts/2026/12/12%20marketplace-scoped-installations/README.md)
 still requires a service-bearing exemplar.
 
 ## Problem
@@ -262,7 +262,7 @@ The stable schemas, resolver status precedence, and effective-mode table are
 defined by the
 [install contract](../install-contract.md#installation-mode-governance).
 The active effort's
-[installation-mode governance](../../efforts/active/marketplace-scoped-installations/installation-mode-governance.md)
+[installation-mode governance](../../efforts/2026/12/12%20marketplace-scoped-installations/installation-mode-governance.md)
 retains rollout rationale and acceptance only.
 
 ## Transition rule
