@@ -11,8 +11,10 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, ParamSpec, TypeVar, cast
 
-from . import agent_policy, config as cfg, output, profile_assignment, sessions, tracking, tracking_write, worktree_identity
+from . import agent_policy, config as cfg, output, profile_assignment, sessions, tracking, tracking_write, worktree_identity, worktree_trust
+from .execution_spaces import ExecutionSpaceError
 from .launch_preflight import LaunchPreflight
+from .permissions import FolderTrustError
 from .embody_codename import _resolve_codename_anywhere as _resolve_codename_anywhere
 from . import launch_admission, launch_seed_state, embody_resume, embody_completion, embody_receipt
 from . import reclaim_cli, resolve_launch_cli, status_monitor_runtime
@@ -427,6 +429,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
     if driver:
         env["AGENT_BRIDGE_DRIVEN_BY"] = driver
     _apply_bridge_scope(env, args)
+    env = worktree_trust.launch_environment(env, work_dir)
     if record is None:
         try:
             record = tracking.load_record(cfg.tracking_dir() / f"{wt_id}.yaml")
@@ -550,6 +553,10 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
             return output._json_error(head_refusal, exit_code=3)
         if refusal := agent_policy.json_refusal(work_dir):
             return refusal
+        try:
+            worktree_trust.ensure_record_trusted(admitted_record, config, environment=env)
+        except (FolderTrustError, ExecutionSpaceError) as exc:
+            return output._json_error(str(exc), exit_code=3)
         try:
             mux_command = embody_completion.prepare_mux_command(
                 embody_resume.with_resume(launch_cmd, resume_target),
