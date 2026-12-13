@@ -17,6 +17,8 @@ def main(argv: list[str] | None = None) -> int:
     filtered_client.add_commands(commands)
     from . import evaluation_client
     evaluation_client.add_command(commands)
+    from . import http_master
+    http_master.add_command(commands)
     for operation in ("provision", "serve", "adopt-terminal", "adopt-snapshot-batches"):
         command = commands.add_parser(operation)
         command.add_argument("--config", type=Path, required=True)
@@ -30,6 +32,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in filtered_client.COMMANDS:
         return filtered_client.run(args)
     try:
+        if args.command == http_master.COMMAND:
+            return http_master.run_command(args)
         from .hosting import ready, run
 
         if args.command == "ready":
