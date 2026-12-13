@@ -37,6 +37,7 @@ new behavior, nor permission to resume held implementation or deployment.
 
 | Effort | Status | Coordination |
 |--------|--------|--------------|
+| [Architecture, Vision, and CLI-Surface Simplification](active/architecture-and-cli-simplification/README.md) | Active; Phase 1A invariants, transitional compatibility, meta-skills, and retired-vision supersessions in review | #16260; coordinates with #7028 (`source-managed-runtime-installs`) and #7947 (`reconstructible-runtime-state`) |
 | [Conflict-Free Submissions](active/conflict-free-submissions/README.md) | Done; derived unit packet, retired same-PR hash pins, contribution rule and weekly conflict-hotspot report merged; pending archive | #15653; Phase 6 measurement in #15725 |
 | [Historical Receiving-Proof Reconciliation](active/historical-receiving-proof/README.md) | Active; reviewed receiving and coordinator ownership accepted, historical proof remains open | #15448 from #7556; exact 36 leads and wider closure/procedure proof; source/copy/resource holds retained, no implementation or rollout |
 | [Vault Cache Observation](active/vault-cache-observation/README.md) | Done; implementation released and isolated Windows observation packet qualified; pending archive | #14983; preserves #12900 maintenance and existing protection/lifecycle owners; no production rollout or consumer acceptance |

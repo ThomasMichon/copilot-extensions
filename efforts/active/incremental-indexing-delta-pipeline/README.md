@@ -325,9 +325,11 @@ separately budgeted reconciliation; this proposal authorizes no live operation.
 - [x] Publish a consumer migration recipe and staged compatibility tests.
   Consumers re-sync the shared engine and remove duplicated orchestration;
   adapter-only patches are not a substitute for shared fixes.
-- [ ] Qualify the [hosted query selector and optional metadata contract](hosted-query-selectors.md)
+- [x] Qualify the [hosted query selector and optional metadata contract](hosted-query-selectors.md)
   under #15091 before richer Python-client calls; preserve existing query,
-  source-domain and standalone-service owners and baseline GET behavior.
+  source-domain and standalone-service owners and baseline GET behavior
+  (published on `main` `5b33451b75dd` as `agent-index` `0.12.14-dev1` with v1
+  and v2 receiving qualification; ordinary CLI/MCP/Gateway callers unchanged).
 - [x] Qualify release, actual consumed source and a separately authorized
   rollout. Keep merged, released, consumed and serving evidence distinct.
 
@@ -390,6 +392,14 @@ Implementation should use dependency-ordered, reviewable PRs, with explicit
 source-owner coordination rather than one large rewrite.
 
 ## Journal
+
+### 2026-12-12 - Hosted query v2 and published receiver qualification
+
+[Published release and receiving qualification](journal/2026/12.12%20hosted-query-v2-release.md)
+records `SearchEngine.search_detailed()` (#15745), hosted query v2 (#16265),
+promotion to `main` (#16268, `agent-index` `0.12.14-dev1`), and downstream
+consumer receiving qualification across legacy and source-aware stores.
+Remaining parent Plan and Validation Plan items stay open.
 
 ### 2026-11-30 - Hosted query transport source qualification
 
