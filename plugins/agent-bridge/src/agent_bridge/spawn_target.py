@@ -20,6 +20,9 @@ from .local_launch_arguments import NATIVE_VALUE_OPTIONS
 
 REQUEST_OVERRIDES_KEY = "_agent_bridge_request_overrides"
 BRIDGE_PREAPPROVAL_ARG = "--allow-all"
+# Change KillSwitch (docs/INVARIANTS.md): tripping it restores the full raw target
+# as keyed creation identity, so automatic plugin argument drift conflicts again.
+CREATION_PLUGIN_DRIFT_KILLSWITCH_GUID = "31194418-ad45-47bb-b100-89a200302915"
 
 
 def copilot_option_layout(args: list[str]) -> tuple[list[int], int]:
@@ -52,10 +55,16 @@ def without_bridge_preapproval(args: list[str]) -> list[str]:
     return result
 
 
-def creation_target_facts(target: dict[str, Any]) -> dict[str, Any]:
-    """Serialized target facts that identify one keyed creation.
+def creation_plugin_drift_killed() -> bool:
+    try:
+        from agent_killswitch import tripped
+    except ImportError:  # stdlib-only runners do not ship the KillSwitch library
+        return False
+    return tripped(CREATION_PLUGIN_DRIFT_KILLSWITCH_GUID)
 
-    Automatic plugin arguments are re-derived for every request and may drift
+
+def normalized_creation_target_facts(target: dict[str, Any]) -> dict[str, Any]:
+    """Automatic plugin arguments are re-derived for every request and may drift
     between replays of one creation key, so only that recorded span is removed;
     the caller's base and trailing arguments take part in the identity.
     """
@@ -73,16 +82,31 @@ def creation_target_facts(target: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def raw_creation_facts_digest(facts: dict[str, Any]) -> str:
+    """Digest the full retained facts document; persisted ``facts_digest`` always uses it."""
+    return hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()
+
+
+def normalized_creation_facts_digest(facts: dict[str, Any]) -> str:
+    """Digest creation facts with only the recorded automatic plugin span excluded."""
+    return raw_creation_facts_digest({**facts, "target": normalized_creation_target_facts(facts["target"])})
+
+
 def creation_facts_digest(facts: dict[str, Any]) -> str:
-    """Digest retained creation facts without changing the retained document."""
-    normalized = {**facts, "target": creation_target_facts(facts["target"])}
-    return hashlib.sha256(json.dumps(normalized, sort_keys=True).encode()).hexdigest()
+    """Identity for comparing two creation requests: normalized unless the KillSwitch is tripped."""
+    if creation_plugin_drift_killed():
+        return raw_creation_facts_digest(facts)
+    return normalized_creation_facts_digest(facts)
 
 
-def creation_digest_matches(facts: dict[str, Any], stored: object) -> bool:
-    """Accept the current digest or one retained before automatic plugin arguments were excluded."""
-    legacy = hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()
-    return stored in {creation_facts_digest(facts), legacy}
+def creation_facts_match(original: dict[str, Any], incoming: dict[str, Any]) -> bool:
+    """Exact raw equality passes without reading the KillSwitch; read it once only for drift,
+    so a concurrent flip never compares a normalized digest with a raw one."""
+    if raw_creation_facts_digest(original) == raw_creation_facts_digest(incoming):
+        return True
+    if creation_plugin_drift_killed():
+        return False
+    return normalized_creation_facts_digest(original) == normalized_creation_facts_digest(incoming)
 
 
 class StaticPluginArgs(TypedDict):

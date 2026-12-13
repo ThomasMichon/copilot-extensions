@@ -24,23 +24,20 @@ log = logging.getLogger("agent-bridge.core-v2.compat")
 
 
 def resolve_keyed_create_id(
-    registry: Any, creation_key: str, create_payload: Mapping[str, Any],
-    serialized_target: Mapping[str, Any], candidate_id: str,
+    registry: Any, creation_key: str, create_payload: Mapping[str, Any], candidate_id: str,
 ) -> str:
-    """Resolve one create key, also accepting keys bound with the full target before
-    automatic plugin arguments were excluded from creation identity."""
-    from .operations import OperationConflictError
+    """Resolve one create key by its raw payload hash. Unless the drift KillSwitch is tripped,
+    the normalized hash retained beside it also replays automatic plugin argument drift."""
+    from agent_bridge.spawn_target import creation_plugin_drift_killed, normalized_creation_target_facts
     from .session_view import canonical_payload_hash
 
-    try:
-        resolved: str = registry.resolve_create_key(creation_key, canonical_payload_hash(create_payload), candidate_id)
-        return resolved
-    except (ValueError, OperationConflictError):
-        if serialized_target == create_payload["target"]:
-            raise
-        legacy = {**create_payload, "target": serialized_target}
-        resolved = registry.resolve_create_key(creation_key, canonical_payload_hash(legacy), candidate_id)
-        return resolved
+    normalized = None if creation_plugin_drift_killed() else canonical_payload_hash(
+        {**create_payload, "target": normalized_creation_target_facts(dict(create_payload["target"]))},
+    )
+    resolved: str = registry.resolve_create_key(
+        creation_key, canonical_payload_hash(create_payload), candidate_id, normalized_payload_hash=normalized,
+    )
+    return resolved
 
 
 class _FacadeCompatMixin(_FacadeNativeCompatMixin):
@@ -790,7 +787,6 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         """Idempotently create/reuse a ``core_v2`` session for ``/sessions/workspace-creations``."""
         from agent_bridge.acquisition_contract import AcquisitionRefused
         from .operations import OperationConflictError
-        from agent_bridge.spawn_target import creation_target_facts
         from .session_view import canonical_payload_hash, serialize_spawn_target
 
         facade = cast("CoreV2SessionFacade", self)
@@ -806,7 +802,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             else ([dict(item) for item in target.mcp_servers] if target.mcp_servers else None)
         )
         create_payload = {
-            "target": creation_target_facts(serialize_spawn_target(target)),
+            "target": serialize_spawn_target(target),
             "agent_name": agent_name,
             "caller_id": effective_caller,
             "caller_session_id": caller_session_id,
@@ -825,7 +821,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             # Verify payload matches stored creation key (409 on any mismatch).
             try:
                 resolve_keyed_create_id(
-                    facade._registry, creation_key, create_payload, serialize_spawn_target(target), existing_id,
+                    facade._registry, creation_key, create_payload, existing_id,
                 )
             except (ValueError, OperationConflictError) as exc:
                 raise AcquisitionRefused("creation_conflict", str(exc)) from exc

@@ -2741,6 +2741,7 @@ function Materialize-SnapshotVendoredLibs {
         'remote-login-shell'   = (Resolve-VendoredLib -LibName 'remote-login-shell')
         'machine-transport'    = (Resolve-VendoredLib -LibName 'machine-transport')
         'worktree-identity'    = (Resolve-VendoredLib -LibName 'worktree-identity')
+        'killswitch'           = (Resolve-VendoredLib -LibName 'killswitch')
         'process-telemetry'    = (Resolve-VendoredLib -LibName 'process-telemetry')
         'repository-policy'    = (Resolve-VendoredLib -LibName 'repository-policy')
         'update-driver'        = (Resolve-VendoredLib -LibName 'update-driver')
@@ -2777,6 +2778,7 @@ function Materialize-SnapshotVendoredLibs {
             'agent-remote-login-shell'   = 'remote-login-shell'
             'agent-machine-transport'    = 'machine-transport'
             'agent-worktree-identity'    = 'worktree-identity'
+            'agent-killswitch'           = 'killswitch'
             'agent-process-telemetry'    = 'process-telemetry'
             'agent-repository-policy'    = 'repository-policy'
             'agent-update-driver'        = 'update-driver'
@@ -3066,7 +3068,7 @@ function Invoke-InstallSlotBuild {
         '--reinstall-package', 'agent-configuration-layers', '--refresh-package', 'agent-configuration-layers',
         '--reinstall-package', 'agent-repository-policy', '--refresh-package', 'agent-repository-policy',
         '--reinstall-package', 'agent-venue-copilot', '--refresh-package', 'agent-venue-copilot',
-        '--reinstall-package', 'agent-plugin-resolve', '--refresh-package', 'agent-plugin-resolve', '--reinstall-package', 'agent-dropin-registry', '--refresh-package', 'agent-dropin-registry', '--reinstall-package', 'agent-plugin-activation', '--refresh-package', 'agent-plugin-activation', '--reinstall-package', 'agent-remote-login-shell', '--refresh-package', 'agent-remote-login-shell', '--reinstall-package', 'agent-machine-transport', '--refresh-package', 'agent-machine-transport', '--reinstall-package', 'agent-worktree-identity', '--refresh-package', 'agent-worktree-identity', '--reinstall-package', 'agent-process-telemetry', '--refresh-package', 'agent-process-telemetry', '--reinstall-package', 'agent-update-driver', '--refresh-package', 'agent-update-driver', '--quiet')
+        '--reinstall-package', 'agent-plugin-resolve', '--refresh-package', 'agent-plugin-resolve', '--reinstall-package', 'agent-dropin-registry', '--refresh-package', 'agent-dropin-registry', '--reinstall-package', 'agent-plugin-activation', '--refresh-package', 'agent-plugin-activation', '--reinstall-package', 'agent-remote-login-shell', '--refresh-package', 'agent-remote-login-shell', '--reinstall-package', 'agent-machine-transport', '--refresh-package', 'agent-machine-transport', '--reinstall-package', 'agent-worktree-identity', '--refresh-package', 'agent-worktree-identity', '--reinstall-package', 'agent-killswitch', '--refresh-package', 'agent-killswitch', '--reinstall-package', 'agent-process-telemetry', '--refresh-package', 'agent-process-telemetry', '--reinstall-package', 'agent-update-driver', '--refresh-package', 'agent-update-driver', '--quiet')
     $bridgeOut = $bridgeResult.Output
     $installResult = $bridgeResult.ExitCode
     $ErrorActionPreference = $prevEAP
@@ -4003,7 +4005,7 @@ function Invoke-UpdateSlotBuild {
         '--reinstall-package', 'agent-configuration-layers', '--refresh-package', 'agent-configuration-layers',
         '--reinstall-package', 'agent-repository-policy', '--refresh-package', 'agent-repository-policy',
         '--reinstall-package', 'agent-venue-copilot', '--refresh-package', 'agent-venue-copilot',
-        '--reinstall-package', 'agent-plugin-resolve', '--refresh-package', 'agent-plugin-resolve', '--reinstall-package', 'agent-dropin-registry', '--refresh-package', 'agent-dropin-registry', '--reinstall-package', 'agent-plugin-activation', '--refresh-package', 'agent-plugin-activation', '--reinstall-package', 'agent-remote-login-shell', '--refresh-package', 'agent-remote-login-shell', '--reinstall-package', 'agent-machine-transport', '--refresh-package', 'agent-machine-transport', '--reinstall-package', 'agent-worktree-identity', '--refresh-package', 'agent-worktree-identity', '--reinstall-package', 'agent-process-telemetry', '--refresh-package', 'agent-process-telemetry', '--reinstall-package', 'agent-update-driver', '--refresh-package', 'agent-update-driver', "$PluginDir", '--quiet')
+        '--reinstall-package', 'agent-plugin-resolve', '--refresh-package', 'agent-plugin-resolve', '--reinstall-package', 'agent-dropin-registry', '--refresh-package', 'agent-dropin-registry', '--reinstall-package', 'agent-plugin-activation', '--refresh-package', 'agent-plugin-activation', '--reinstall-package', 'agent-remote-login-shell', '--refresh-package', 'agent-remote-login-shell', '--reinstall-package', 'agent-machine-transport', '--refresh-package', 'agent-machine-transport', '--reinstall-package', 'agent-worktree-identity', '--refresh-package', 'agent-worktree-identity', '--reinstall-package', 'agent-killswitch', '--refresh-package', 'agent-killswitch', '--reinstall-package', 'agent-process-telemetry', '--refresh-package', 'agent-process-telemetry', '--reinstall-package', 'agent-update-driver', '--refresh-package', 'agent-update-driver', "$PluginDir", '--quiet')
     $bridgeOut = $bridgeResult.Output
     $updateResult = $bridgeResult.ExitCode
     $ErrorActionPreference = $prevEAP

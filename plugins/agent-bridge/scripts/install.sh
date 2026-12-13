@@ -1996,6 +1996,7 @@ _install_slot_build() {
             --reinstall-package agent-remote-login-shell --refresh-package agent-remote-login-shell \
             --reinstall-package agent-machine-transport --refresh-package agent-machine-transport \
             --reinstall-package agent-worktree-identity --refresh-package agent-worktree-identity \
+            --reinstall-package agent-killswitch --refresh-package agent-killswitch \
             --reinstall-package agent-process-telemetry --refresh-package agent-process-telemetry \
             --reinstall-package agent-update-driver --refresh-package agent-update-driver \
             "$PLUGIN_DIR" --quiet; then
@@ -2704,6 +2705,7 @@ _update_core() {
             --reinstall-package agent-remote-login-shell --refresh-package agent-remote-login-shell \
             --reinstall-package agent-machine-transport --refresh-package agent-machine-transport \
             --reinstall-package agent-worktree-identity --refresh-package agent-worktree-identity \
+            --reinstall-package agent-killswitch --refresh-package agent-killswitch \
             --reinstall-package agent-process-telemetry --refresh-package agent-process-telemetry \
             --reinstall-package agent-update-driver --refresh-package agent-update-driver \
             "$PLUGIN_DIR" --quiet; then

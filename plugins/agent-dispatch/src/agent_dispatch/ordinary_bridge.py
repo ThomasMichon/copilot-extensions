@@ -12,6 +12,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import httpx
+from agent_killswitch import tripped
 
 from .bridge import BridgeCarriedSessionBusy as BridgeCarriedSessionBusy, BridgeUnavailable
 from .procutil import agent_bridge_launch_prefix, no_window_kwargs
@@ -26,6 +27,10 @@ from .ordinary_agent_storage import (
 if TYPE_CHECKING:
     from fastapi import FastAPI
     from .client import DispatchClient
+
+# Change KillSwitches (docs/INVARIANTS.md); tripping either restores the prior behavior.
+CREATE_TIMEOUT_KILLSWITCH_GUID = "f3ede658-4898-4235-b28f-026522121e6c"
+TERMINAL_HOLD_KILLSWITCH_GUID = "59a7377d-e3e2-49f7-8bd9-5fcf54c19471"
 
 
 def reserve_for_backend(
@@ -248,7 +253,9 @@ def start(
     ``bridge create`` may cold-launch an agent, so it gets ``create_timeout``
     (default: at least 360 seconds) while other bridge calls keep ``timeout``.
     """
-    if create_timeout is None:
+    if tripped(CREATE_TIMEOUT_KILLSWITCH_GUID):
+        create_timeout = timeout
+    elif create_timeout is None:
         create_timeout = max(timeout, 360.0)
     prefix = agent_bridge_launch_prefix()
     from .client_errors import DispatchError
@@ -694,7 +701,7 @@ def start(
                 if created.returncode:
                     detail = created.stderr or created.stdout or "ordinary bridge create failed"
                     code = _terminal_creation_conflict_code(created.stderr, created.stdout)
-                    if code:
+                    if code and not tripped(TERMINAL_HOLD_KILLSWITCH_GUID):
                         # Retrying the same creation key can never succeed; hold the
                         # task so reconciliation stops deferring it every reserving_timeout.
                         try:

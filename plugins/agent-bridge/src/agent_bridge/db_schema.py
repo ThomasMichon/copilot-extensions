@@ -181,6 +181,9 @@ class _SchemaMixin:
             item[1] for item in conn.execute("PRAGMA table_info(turns)")
         }:
             conn.execute("ALTER TABLE turns ADD COLUMN native_content_origin_json TEXT")
+        # Normalized creation identity, retained beside the raw facts_digest (nullable, rollback-safe).
+        if "normalized_facts_digest" not in {item[1] for item in conn.execute("PRAGMA table_info(workspace_embodiments)")}:
+            conn.execute("ALTER TABLE workspace_embodiments ADD COLUMN normalized_facts_digest TEXT")
         live_columns = {
             row[1] for row in conn.execute("PRAGMA table_info(live_messages)").fetchall()
         }

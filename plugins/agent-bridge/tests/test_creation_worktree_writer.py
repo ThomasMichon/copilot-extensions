@@ -8,7 +8,6 @@ from collections.abc import Awaitable, Callable
 
 import asyncio
 from dataclasses import replace
-import hashlib
 import json
 import sqlite3
 import time
@@ -730,6 +729,33 @@ async def test_keyed_creation_writer_replays_automatic_plugin_drift_but_not_call
 
 
 @pytest.mark.asyncio
+async def test_keyed_creation_writer_exact_replay_survives_drift_killswitch_trip(
+    writer_creation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_bridge.spawn_target import CREATION_PLUGIN_DRIFT_KILLSWITCH_GUID
+    fixture = writer_creation
+    rig = fixture.rig
+
+    async def start(automatic: list[str]) -> Any:
+        return await workspace_creation.start(
+            rig.manager, replace(
+                rig.target, copilot_args=["--flag-a", *automatic],
+                static_plugin_args={"base": ["--flag-a"], "automatic": list(automatic)},
+            ), key="original-key", worktree_writer=fixture.requirement,
+        )
+
+    monkeypatch.setenv("CE_KILLSWITCH_TABLE_FILE", str(tmp_path / "killswitch.json"))
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    first, receipt = await start(["--plugin-dir", "/p1"])  # retained with the normalized digest
+    monkeypatch.setenv("CE_KILLSWITCH", CREATION_PLUGIN_DRIFT_KILLSWITCH_GUID)
+    replay, replay_receipt = await start(["--plugin-dir", "/p1"])
+    assert replay is first and replay_receipt["native_session_id"] == receipt["native_session_id"]
+    with pytest.raises(AcquisitionRefused):
+        await start(["--plugin-dir", "/p1", "--plugin-dir", "/p2"])
+    assert len(rig.db.execute_read("SELECT * FROM workspace_embodiments")) == 1
+
+
+@pytest.mark.asyncio
 async def test_pre_normalization_writer_row_replays_automatic_plugin_drift(
     writer_creation: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -745,9 +771,8 @@ async def test_pre_normalization_writer_row_replays_automatic_plugin_drift(
         )
 
     with monkeypatch.context() as patch:
-        # Earlier releases stored the digest of the full facts document.
-        patch.setattr(creation, "creation_facts_digest",
-                      lambda facts: hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest())
+        # Earlier releases retained only the raw digest, never a normalized one.
+        patch.setattr(workspace_creation, "creation_plugin_drift_killed", lambda: True)
         first, receipt = await start(["--plugin-dir", "/p1"])
     replay, replay_receipt = await start(["--plugin-dir", "/p1", "--plugin-dir", "/p2"])
     assert replay is first and replay_receipt["native_session_id"] == receipt["native_session_id"]

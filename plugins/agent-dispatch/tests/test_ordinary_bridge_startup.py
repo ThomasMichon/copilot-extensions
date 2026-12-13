@@ -842,6 +842,31 @@ def test_bridge_create_uses_create_timeout_and_send_keeps_timeout(startup: Any, 
     assert timeouts == {"create": expected, "send": 180}
 
 
+def test_create_timeout_killswitch_restores_shared_timeout(startup: Any, monkeypatch: Any, tmp_path: Any) -> None:
+    _, task, client, calls = startup
+    monkeypatch.setenv("CE_KILLSWITCH_TABLE_FILE", str(tmp_path / "killswitch.json"))
+    monkeypatch.setenv("CE_KILLSWITCH", ordinary_bridge.CREATE_TIMEOUT_KILLSWITCH_GUID)
+    ordinary_bridge.start(task, client=client, agent="local", project="example", charter="reviewer",
+                          prompt="assigned task")
+    timeouts = {call[0]: call[2]["timeout"] for call in calls if call[0] in {"create", "send"}}
+    assert timeouts == {"create": 180, "send": 180}
+
+
+@pytest.mark.parametrize("code", ["creation_conflict", "creation_terminal"])
+def test_terminal_hold_killswitch_skips_hold(startup: Any, monkeypatch: Any, tmp_path: Any, code: str) -> None:
+    queue, task, client, _ = startup
+    monkeypatch.setenv("CE_KILLSWITCH_TABLE_FILE", str(tmp_path / "killswitch.json"))
+    monkeypatch.setenv("CE_KILLSWITCH", ordinary_bridge.TERMINAL_HOLD_KILLSWITCH_GUID)
+    client.set_hold = lambda *a, **kw: pytest.fail("a tripped terminal hold must not contact the coordinator")
+    detail = json.dumps({"detail": {"code": code, "message": "creation key is bound to different embodiment facts"}})
+    monkeypatch.setattr(ordinary_bridge.subprocess, "run",
+                        lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", f"HTTP 409: {detail}"))
+    with pytest.raises(ordinary_bridge.CreatedAgentUnrecorded):
+        ordinary_bridge.start(task, client=client, agent="local", project="example",
+                              charter="reviewer", prompt="assigned task")
+    assert queue.get(task["id"]).hold_reason is None
+
+
 def test_supervisor_poll_reserves_creates_stores_sends_and_records(startup: Any, monkeypatch: Any) -> None:
     queue, task, _, calls = startup
     from agent_dispatch.supervisor import Supervisor

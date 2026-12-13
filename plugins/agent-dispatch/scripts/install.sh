@@ -1176,6 +1176,7 @@ _ensure_runtime() {
         agent-plugin-resolve
         agent-single-instance-lease
         agent-worktree-identity
+        agent-killswitch
         agent-process-telemetry
     )
     _scrub_payload_build_artifacts() {

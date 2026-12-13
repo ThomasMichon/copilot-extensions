@@ -1606,6 +1606,7 @@ function Materialize-DispatchSnapshot {
         'agent-plugin-resolve' = 'plugin-resolve'
         'agent-single-instance-lease' = 'single-instance-lease'
         'agent-worktree-identity' = 'worktree-identity'
+        'agent-killswitch' = 'killswitch'
         'agent-process-telemetry' = 'process-telemetry'
         'agent-plugin-activation' = 'plugin-activation'
         'agent-repository-policy' = 'repository-policy'
@@ -2287,6 +2288,7 @@ function Install-Runtime {
         @{ Dir = 'agent-procutil'; Pkg = 'agent-procutil'; Display = 'agent-procutil' },
         @{ Dir = 'update-driver'; Pkg = 'agent-update-driver'; Display = 'update-driver' },
         @{ Dir = 'worktree-identity'; Pkg = 'agent-worktree-identity'; Display = 'worktree-identity' },
+        @{ Dir = 'killswitch'; Pkg = 'agent-killswitch'; Display = 'killswitch' },
         @{ Dir = 'process-telemetry'; Pkg = 'agent-process-telemetry'; Display = 'process-telemetry' },
         @{ Dir = 'plugin-activation'; Pkg = 'agent-plugin-activation'; Display = 'plugin-activation' }
     )) {
@@ -2344,6 +2346,7 @@ function Install-Runtime {
         'agent-plugin-resolve',
         'agent-single-instance-lease',
         'agent-worktree-identity',
+        'agent-killswitch',
         'agent-process-telemetry'
     )
     $installPkg = {

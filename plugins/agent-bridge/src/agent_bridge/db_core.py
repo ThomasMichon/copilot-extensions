@@ -171,6 +171,7 @@ CREATE INDEX IF NOT EXISTS idx_cold_outage_session ON cold_outages(session_id);
 CREATE TABLE IF NOT EXISTS workspace_embodiments (
     key_digest TEXT PRIMARY KEY,
     facts_digest TEXT NOT NULL,
+    normalized_facts_digest TEXT,
     state TEXT NOT NULL,
     worktree_json TEXT,
     session_id TEXT NOT NULL,

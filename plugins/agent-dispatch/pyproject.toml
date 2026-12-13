@@ -32,6 +32,7 @@ dependencies = [
     "agent-plugin-resolve",
     "agent-single-instance-lease",
     "agent-worktree-identity",
+    "agent-killswitch",
 ]
 
 [tool.uv.sources]
@@ -40,6 +41,7 @@ agent-repository-policy = { path = "../../libs/repository-policy", editable = tr
 agent-update-driver = { path = "../../libs/update-driver", editable = true }
 agent-process-telemetry = { path = "../../libs/process-telemetry", editable = true }
 agent-worktree-identity = { path = "../../libs/worktree-identity", editable = true }
+agent-killswitch = { path = "../../libs/killswitch", editable = true }
 # zero-downtime cutover primitives -- the routing table + cutover orchestrator
 # (module ``zdd``). This is a `uv`-editable canonical reference
 # (vendor-pointer-generalization effort, Phase 1): `path` escapes this

@@ -8,6 +8,27 @@
       "introduced_on": "2026-12-12",
       "bake_days": 14,
       "summary": "Refuse blocking interactive Picker TUI when COPILOT_AGENT_SESSION_ID is set without --force-tty"
+    },
+    {
+      "guid": "31194418-ad45-47bb-b100-89a200302915",
+      "component": "agent-bridge",
+      "introduced_on": "2026-12-13",
+      "bake_days": 14,
+      "summary": "Exclude automatic plugin arguments from keyed creation identity digests while retaining trailing caller arguments"
+    },
+    {
+      "guid": "f3ede658-4898-4235-b28f-026522121e6c",
+      "component": "agent-dispatch",
+      "introduced_on": "2026-12-13",
+      "bake_days": 14,
+      "summary": "Raise ordinary bridge create subprocess timeout to 360s while leaving status and send at 180s"
+    },
+    {
+      "guid": "59a7377d-e3e2-49f7-8bd9-5fcf54c19471",
+      "component": "agent-dispatch",
+      "introduced_on": "2026-12-13",
+      "bake_days": 14,
+      "summary": "Hold tasks atomically via fenced_hold handshake on terminal creation_conflict or creation_terminal 409 refusals"
     }
   ]
 }
