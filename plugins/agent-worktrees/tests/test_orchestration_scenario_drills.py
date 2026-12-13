@@ -43,6 +43,7 @@ def _repo_pythonpath_entries() -> list[str]:
             "agent-machines",
         )
     ]
+    entries.append(str(repo_root / "worktree-manager" / "src"))
     entries.append(str(repo_root / "plugins" / "agent-ssh" / "libs" / "dropin-registry" / "src"))
     for lib_dir in sorted((repo_root / "libs").iterdir()):
         src_dir = lib_dir / "src"
@@ -214,10 +215,11 @@ def test_drill_1_cross_host_pr_to_agent_ownership_join(
 def test_drill_2_remote_task_allocation_idempotency_and_live_feed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Drill 2: Production TaskQueue dedup across distinct jobs, outbound claim, and EventLog."""
+    """Drill 2: Production TaskQueue dedup, apply_claim_add, and Bridge cursor feed."""
     _ensure_sibling_src_on_sys_path(monkeypatch)
     durable = tmp_path / "durable"
     monkeypatch.setenv("COPILOT_EXTENSIONS_DURABLE_HOME", str(durable))
+    monkeypatch.setenv("AGENT_HOME", str(tmp_path / "agent-home"))
 
     parent_tdir = tmp_path / "control" / "worktrees"
     parent_yaml = _make_record(
@@ -238,9 +240,11 @@ def test_drill_2_remote_task_allocation_idempotency_and_live_feed(
         "from agent_cli_core import record_emergent_artifact\n"
         "from agent_dispatch.events import EventBus, sse_format\n"
         "from agent_dispatch.queue import TaskQueue\n"
-        "from agent_worktrees import tracking\n"
+        "from agent_worktrees import config as cfg\n"
+        "from agent_worktrees import execution_spaces, tracking_claim_write\n"
         f"q = TaskQueue(Path({str(dispatch_db)!r}))\n"
         "parent_ref = os.environ['CE_PARENT_CLAIM_REF']\n"
+        "owner_machine, owner_proj, owner_wt = parent_ref.split('/', 2)\n"
         "outcome = q.create(\n"
         "    'Execute remote verification slice',\n"
         "    repo='https://github.com/acme/control.git',\n"
@@ -254,23 +258,30 @@ def test_drill_2_remote_task_allocation_idempotency_and_live_feed(
         "if is_created:\n"
         "    claimed = q.claim_one('worker-beta', machine='host-beta', worktree='wt-worker-1')\n"
         "    assert claimed is not None and claimed.id == task.id\n"
-        f"    parent_rec = tracking.load_record(Path({str(parent_yaml)!r}))\n"
-        "    parent_rec.resources.append(\n"
-        "        tracking.ResourceClaim(kind='bridge', ref=session_ref, state='active')\n"
-        "    )\n"
-        f"    tracking.save_record(parent_rec, Path({str(parent_yaml)!r}))\n"
+        "    # Production outbound claim write transaction (`apply_claim_add`):\n"
+        "    execution_spaces.require_project_record_mutation = lambda _r: None\n"
+        "    tracking_claim_write.require_project_record_mutation = lambda _r: None\n"
+        "    cfg.set_active_project(owner_proj)\n"
+        "    claim_res = tracking_claim_write.apply_claim_add({\n"
+        "        'worktree_id': owner_wt,\n"
+        f"        'yaml_path': {str(parent_yaml)!r},\n"
+        "        'kind': 'bridge',\n"
+        "        'ref': session_ref,\n"
+        "        'note': f'task:{task.id}',\n"
+        "    })\n"
+        "    assert 'error' not in claim_res, claim_res\n"
         "    async def _stream() -> list[dict[str, object]]:\n"
         "        bus = EventBus()\n"
         "        bus.bind_loop(asyncio.get_running_loop())\n"
-        "        agen = bus.subscribe(ready_frame={'cursor': 0, 'type': 'ready'})\n"
+        "        agen = bus.subscribe(ready_frame={'id': 0, 'event': 'ready'})\n"
         "        first = await anext(agen)\n"
-        "        assert first['cursor'] == 0\n"
-        "        bus.publish({'cursor': 1, 'type': 'turn.started', 'task_id': task.id})\n"
-        "        bus.publish({'cursor': 2, 'type': 'turn.completed', 'task_id': task.id})\n"
+        "        assert first['id'] == 0\n"
+        "        bus.publish({'id': 1, 'event': 'turn.started', 'data': {'task_id': task.id}})\n"
+        "        bus.publish({'id': 2, 'event': 'turn.completed', 'data': {'task_id': task.id}})\n"
         "        ev1 = await anext(agen)\n"
         "        ev2 = await anext(agen)\n"
         "        await agen.aclose()\n"
-        "        assert 'event: turn.completed' in sse_format(ev2)\n"
+        "        assert 'turn.completed' in sse_format(ev2)\n"
         "        return [ev1, ev2]\n"
         "    frames = asyncio.run(_stream())\n"
         f"    Path({str(feed_file)!r}).write_text(\n"
@@ -326,28 +337,87 @@ def test_drill_2_remote_task_allocation_idempotency_and_live_feed(
     finally:
         q.close()
 
-    # Verify outbound claim registration on the parent worktree:
+    # Verify outbound claim registration on the parent worktree via `apply_claim_add`:
     reloaded_parent = tracking.load_record(parent_yaml)
     assert any(
         c.kind == "bridge" and c.ref == "bridge://host-beta/sess-worker-1" and c.is_live
         for c in reloaded_parent.resources
     )
 
-    # Verify cursor-resumable SSE feed frames (`cursor > 1` skips already-seen frame 1):
-    raw_events = [json.loads(ln) for ln in feed_file.read_text(encoding="utf-8").splitlines()]
-    resumed_events = [ev for ev in raw_events if int(ev["cursor"]) > 1]
-    assert [int(ev["cursor"]) for ev in raw_events] == [1, 2]
-    assert len(resumed_events) == 1 and resumed_events[0]["type"] == "turn.completed"
+    # Verify production `agent_bridge.session_streaming_cli._stream_feed` cursor-resume loop:
+    import types
+
+    from agent_bridge import session_streaming_cli
+
+    monkeypatch.setattr(
+        session_streaming_cli, "_core", lambda: types.SimpleNamespace(_PROGRESS_INTERVAL=15.0)
+    )
+    _stream_feed = session_streaming_cli._stream_feed
+
+    persisted_frames = [
+        json.loads(raw_ln) for raw_ln in feed_file.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [int(f["id"]) for f in persisted_frames] == [1, 2]
+
+    cursors: dict[str, int] = {"orchestrator": 1}
+    delivered_ids: list[int] = []
+
+    class _LoopbackClient:
+        def get_cursor(self, _sid: str, *, caller_id: str | None = None) -> int:
+            return cursors.get(caller_id or "default", 0)
+
+        def ack_cursor(self, _sid: str, up_to: int, *, caller_id: str | None = None) -> None:
+            key = caller_id or "default"
+            cursors[key] = max(cursors.get(key, 0), up_to)
+
+        def get_session(self, _sid: str) -> dict[str, object]:
+            return {"status": "idle"}
+
+        def read_range(self, _sid: str, *, start: int) -> list[dict[str, object]]:
+            return [f for f in persisted_frames if int(f["id"]) >= start]
+
+        def stream_events(
+            self, _sid: str, *, after: int = 0, caller_id: str | None = None
+        ) -> list[dict[str, object]]:
+            del caller_id
+            frames: list[dict[str, object]] = []
+            for f in persisted_frames:
+                eid = int(f["id"])
+                if eid > after:
+                    delivered_ids.append(eid)
+                    frames.append(f)
+            frames.append({"event": "_heartbeat", "data": {}})
+            return frames
+
+    class _NullRenderer:
+        def render_event(self, _etype: str, _data: object) -> str:
+            return ""
+
+        def heartbeat_line(self, _elapsed: float) -> str:
+            return ""
+
+    res_feed = _stream_feed(
+        _LoopbackClient(),
+        "sess-worker-1",
+        caller_id="orchestrator",
+        renderer=_NullRenderer(),
+        command_timeout=2.0,
+    )
+    assert res_feed == "complete"
+    assert delivered_ids == [2]
+    assert cursors["orchestrator"] == 2
 
 
 def test_drill_3_ssh_onboarding_dry_run_and_static_ssh_survivability(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Drill 3: Production `agent-ssh` + `agent-machines` dry-run plans + static SSH fallback."""
+    """Drill 3: Node registration, SSH emit preview, footprint `--plan`, and `agent-machines`."""
     _ensure_sibling_src_on_sys_path(monkeypatch)
     from agent_machines import __main__ as am_main
+    from agent_ssh import __main__ as ssh_main
     from agent_ssh import ssh_profile
     from machine_transport import parse_machines_yaml, resolve_machine_selection
+    from worktree_manager import footprint_migration
 
     fake_home = tmp_path / "home"
     ssh_dir = fake_home / ".ssh"
@@ -393,38 +463,81 @@ def test_drill_3_ssh_onboarding_dry_run_and_static_ssh_survivability(
         ),
         encoding="utf-8",
     )
+
+    # 1. Node registration into `machines.yaml` + SSH transport registry preview (`--print`):
+    machines_doc = {
+        "machines": {
+            "host-alpha": {
+                "os": "linux",
+                "ssh": {"environments": [{"name": "linux", "alias": "host-alpha"}]},
+            }
+        }
+    }
+    machines_doc["machines"]["host-beta"] = {
+        "os": "linux",
+        "ssh": {"environments": [{"name": "linux", "alias": "host-beta"}]},
+    }
     machines_yaml = onboard_repo / "machines.yaml"
-    machines_yaml.write_text(
+    machines_yaml.write_text(yaml.safe_dump(machines_doc), encoding="utf-8")
+
+    ssh_reg_file = onboard_repo / "ssh-registry.yaml"
+    ssh_mod_file = onboard_repo / "module.yaml"
+    ssh_reg_file.write_text(
         yaml.safe_dump(
             {
-                "machines": {
-                    "host-alpha": {
-                        "os": "linux",
-                        "ssh": {"environments": [{"name": "linux", "alias": "host-alpha"}]},
-                    },
-                    "host-beta": {
-                        "os": "linux",
-                        "ssh": {"environments": [{"name": "linux", "alias": "host-beta"}]},
-                    },
-                }
+                "transport": "direct",
+                "topology": "per-machine",
+                "machines": [
+                    {
+                        "name": "host-beta",
+                        "hostname": "host-beta.example.internal",
+                        "user": "operator",
+                    }
+                ],
             }
         ),
         encoding="utf-8",
     )
+    ssh_mod_file.write_text(yaml.safe_dump({"module": "direct"}), encoding="utf-8")
 
-    ssh_registry = {
-        "transport": "direct",
-        "topology": "per-machine",
-        "machines": [
-            {"name": "host-beta", "hostname": "host-beta.example.internal", "user": "operator"}
-        ],
-    }
-    ssh_module = {"module": "direct"}
-    rendered_fragment = ssh_profile.render_fragment(ssh_registry, ssh_module)
+    p_ssh = argparse.ArgumentParser()
+    sub_ssh = p_ssh.add_subparsers(dest="command")
+    emit_p = sub_ssh.add_parser("emit-profile")
+    emit_p.add_argument("--config", type=Path, required=True)
+    emit_p.add_argument("--module", type=Path, required=True)
+    emit_p.add_argument("--print", action="store_true")
+    emit_p.add_argument("--config-d", type=Path)
+    emit_p.add_argument("--ssh-config", type=Path)
+    emit_p.add_argument("--target")
+    emit_p.add_argument("--previous-registry", type=Path)
+    rc_ssh = ssh_main._cmd_emit_profile(
+        p_ssh.parse_args(
+            [
+                "emit-profile",
+                "--config",
+                str(ssh_reg_file),
+                "--module",
+                str(ssh_mod_file),
+                "--print",
+            ]
+        )
+    )
+    assert rc_ssh == 0
+    rendered_fragment = capsys.readouterr().out
     assert "Host host-beta" in rendered_fragment
     assert "HostName host-beta.example.internal" in rendered_fragment
     assert not (ssh_dir / "config.d").exists()
 
+    # 2. Footprint-bootstrap preview (`worktree-manager footprint migrate --plan`):
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+    rc_fp = footprint_migration.main(["migrate", "--plan"])
+    assert rc_fp == 0
+    fp_plan = json.loads(capsys.readouterr().out)
+    assert fp_plan["mode"] == "plan" and fp_plan["action"] == "footprint-migrate"
+    assert fp_plan["direction"] == "legacy-to-new" and "refusals" in fp_plan
+    assert not (fake_home / ".copilot-extensions").exists()
+
+    # 3. `agent-machines` baseline package dry-run:
     rc_am = am_main.main(
         ["restore", "--repo", str(onboard_repo), "--machine", "host-beta", "--json"]
     )
@@ -761,26 +874,72 @@ def test_drill_5_instant_guid_killswitch_revert_and_breakglass(
     assert isinstance(recover_plan, dict) and recover_plan["action"] == "exec"
     assert Path(str(recover_plan["work_dir"])).resolve() == anchor_repo.resolve()
 
-    signaled_pids: list[int] = []
-    sacred_pids = {9101, 9102, 9103}
-    monkeypatch.setattr(
-        procs,
-        "processes_with_cwd_under",
-        lambda *_a, **_k: [
-            {"pid": 9101, "name": "copilot.exe"},
-            {"pid": 9102, "name": "session-host"},
-            {"pid": 9103, "name": "sshd"},
-            {"pid": 9200, "name": "stale-helper"},
-        ],
+    from agent_procutil import no_window_kwargs
+    from agent_procutil.daemon_instances import (
+        REGISTRY_ENV,
+        DaemonInstanceSpec,
+        DaemonLeasePolicy,
+        bind_instance,
+        reserve_instance,
     )
-    monkeypatch.setattr(
-        procs, "_terminate_windows", lambda _k32, pid: signaled_pids.append(pid) or True
+
+    daemon_reg = tmp_path / "daemon-instances"
+    daemon_reg.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv(REGISTRY_ENV, str(daemon_reg))
+
+    # Launch a real Python-interpreter-backed Session Host (`name="python*"`, NOT `"session-host"`)
+    # and bind it in `daemon-instances`:
+    host_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        **no_window_kwargs(),
     )
-    monkeypatch.setattr(procs, "_terminate_posix", lambda pid: signaled_pids.append(pid) or True)
-    term_results = procs.terminate_processes_under(str(anchor_repo))
-    assert sacred_pids.isdisjoint(signaled_pids)
-    assert signaled_pids == [9200]
-    assert {r["pid"] for r in term_results if r.get("sacred_skipped")} == sacred_pids
+    try:
+        receipt = reserve_instance(
+            DaemonInstanceSpec(
+                "agent-bridge-session-host",
+                tmp_path / "host-rt",
+                Path(__file__).resolve(),
+                purpose="unattended-test",
+                registry_root=daemon_reg,
+                lease=DaemonLeasePolicy(ttl_seconds=60, max_lifetime_seconds=120),
+            )
+        )
+        bind_instance(receipt, host_proc.pid)
+
+        signaled_pids: list[int] = []
+        sacred_pids = {9101, 9103, host_proc.pid}
+        monkeypatch.setattr(
+            procs,
+            "processes_with_cwd_under",
+            lambda *_a, **_k: [
+                {"pid": 9101, "name": "copilot.exe"},
+                {"pid": host_proc.pid, "name": Path(sys.executable).name},
+                {"pid": 9103, "name": "sshd"},
+                {"pid": 9200, "name": "stale-helper"},
+            ],
+        )
+
+        def _fake_kill_win(_k32: object, pid: int) -> bool:
+            signaled_pids.append(pid)
+            return True
+
+        def _fake_kill_posix(pid: int) -> bool:
+            signaled_pids.append(pid)
+            return True
+
+        monkeypatch.setattr(procs, "_terminate_windows", _fake_kill_win)
+        monkeypatch.setattr(procs, "_terminate_posix", _fake_kill_posix)
+        term_results = procs.terminate_processes_under(str(anchor_repo))
+        assert not procs._is_sacred_process_name(Path(sys.executable).name)
+        assert sacred_pids.isdisjoint(signaled_pids)
+        assert signaled_pids == [9200]
+        assert {r["pid"] for r in term_results if r.get("sacred_skipped")} == sacred_pids
+    finally:
+        host_proc.terminate()
+        host_proc.wait(timeout=5)
 
     repo_root = Path(__file__).resolve().parents[3]
     for rel in (

@@ -12,8 +12,6 @@ from typing import Any
 from agent_cli_core import (
     CE_JOB_ID,
     CE_PARENT_CLAIM_REF,
-    JobLedger,
-    default_jobs_db_path,
     record_emergent_artifact,
     run_job_cli,
 )
@@ -88,17 +86,7 @@ def _record_emergent_idempotent(
     metadata: Mapping[str, object],
     environ: Mapping[str, str],
 ) -> bool:
-    job_id = env_job_id = environ.get(CE_JOB_ID, "").strip()
-    try:
-        if env_job_id:
-            existing = JobLedger(default_jobs_db_path(environ=environ)).list_artifacts(
-                job_id=job_id
-            )
-            if any(a.kind == kind and a.ref == ref for a in existing):
-                return True
-        return record_emergent_artifact(kind, ref, metadata=metadata, environ=environ)
-    except Exception:
-        return False
+    return record_emergent_artifact(kind, ref, metadata=metadata, environ=environ)
 
 
 def record_emergent_worktree(

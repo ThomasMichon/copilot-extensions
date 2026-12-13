@@ -66,7 +66,7 @@ def _run_current_feed(argv: tuple[str, ...]) -> int:
         invocation_cwd = None
     core = sys.modules.get("agent_worktrees.__main__")
     if core is not None:
-        core._INVOCATION_CWD = invocation_cwd
+        setattr(core, "_INVOCATION_CWD", invocation_cwd)
     output.ensure_utf8_stdio()
     extract_project = cast(
         Callable[[list[str]], tuple[list[str], str | None]], context._extract_project_flag,
@@ -124,7 +124,7 @@ def _prepare_optional_project_context(
         invocation_cwd = None
     core = sys.modules.get("agent_worktrees.__main__")
     if core is not None:
-        core._INVOCATION_CWD = invocation_cwd
+        setattr(core, "_INVOCATION_CWD", invocation_cwd)
     output.ensure_utf8_stdio()
 
     # Extract any leading `--project` / `-p` flag before the command token while

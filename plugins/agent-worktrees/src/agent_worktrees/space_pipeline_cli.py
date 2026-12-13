@@ -17,7 +17,15 @@ from typing import Any, TextIO
 from agent_cli_core import DryRunPlan, OutputFormat, Tier, emit_records, iter_ndjson_stdin
 from agent_procutil import no_window_kwargs
 
-from . import app_footprint, finalize, git_ops, invocation_project, list_cache, tracking
+from . import (
+    app_footprint,
+    finalize,
+    git_ops,
+    invocation_project,
+    list_cache,
+    tracking,
+    tracking_lifecycle,
+)
 from . import config as cfg
 from .job_orchestration_cli import (
     JOB_ORCHESTRATION_GUID,
@@ -31,6 +39,8 @@ _AMBIGUOUS = object()
 _DEFAULT_PROBE_TIMEOUT_S = 0.5
 _DEFAULT_SWEEP_BUDGET_S = 1.5
 _MAX_PROBE_WORKERS = 8
+_MAX_PROJECTION_DIRTY_AGE_S = 60.0
+_TERMINAL_SESSION_STATES = frozenset({"concluded", "handed-off"})
 
 
 def _select_fmt(
@@ -84,10 +94,14 @@ def _probe_checkout_dirty(
     return bool(proc.stdout.strip())
 
 
-def _record_has_live_agent(rec: tracking.WorktreeRecord) -> tuple[bool, str]:
+def _record_has_locked_binding(rec: tracking.WorktreeRecord) -> tuple[bool, str]:
+    """Cheap record-only active-session/binding check safe to run under ``_RecordLock``."""
     sessions = rec.sessions or []
-    live_sessions = [s for s in sessions if not s.ended_at]
-    head_sid = (
+    live_sessions = [
+        s for s in sessions if not s.ended_at and s.state not in _TERMINAL_SESSION_STATES
+    ]
+    asserted_head = tracking_lifecycle.listing_head_session(rec, {})
+    head_sid = asserted_head or (
         (live_sessions[-1] if live_sessions else sessions[-1]).session_id if sessions else ""
     )
     if getattr(rec, "session_backend_opaque", False) or getattr(
@@ -105,18 +119,26 @@ def _record_has_live_agent(rec: tracking.WorktreeRecord) -> tuple[bool, str]:
         ):
             head_sid = leg_sid
         if execution_leg.state in {"active", "unknown"}:
-            return True, (head_sid or str(execution_leg.kind or "execution-leg"))
+            return True, (head_sid or str(execution_leg.provider or "execution-leg"))
     if live_sessions:
         return True, head_sid
     for claim in rec.resources:
         if claim.is_live and claim.kind in ("bridge", "session", "codespace", "container"):
             return True, (head_sid or str(claim.ref or ""))
+    return False, head_sid
+
+
+def _record_has_live_agent(rec: tracking.WorktreeRecord) -> tuple[bool, str]:
+    locked_live, head_sid = _record_has_locked_binding(rec)
+    if locked_live:
+        return True, head_sid
     with contextlib.suppress(Exception):
-        from . import local_cache_worker, sessions
+        from . import local_cache_worker
+        from . import sessions as sessions_mod
 
         if rec.worktree_path and local_cache_worker.is_active(rec.worktree_path):
             return True, (head_sid or rec.worktree_id)
-        if sessions.worktree_has_live_session(rec):
+        if sessions_mod.worktree_has_live_session(rec):
             return True, (head_sid or rec.worktree_id)
     return False, head_sid
 
@@ -243,49 +265,58 @@ def _dirty_fact_from_published_row(row: Mapping[str, Any]) -> tuple[bool, bool |
 
 
 def _load_published_dirty_facts(project: str) -> dict[str, bool | None]:
-    """Read cached/published dirty facts for ``project`` without spawning Git."""
+    """Read fresh cached/published dirty facts for ``project`` without spawning Git."""
     facts: dict[str, bool | None] = {}
     if not project:
         return facts
+    ttl = list_cache.ttl_seconds()
+    if ttl <= 0:
+        return facts
+    now = time.time()
+    max_proj_age = max(ttl, _MAX_PROJECTION_DIRTY_AGE_S)
     try:
         proj_db = app_footprint.projection_path(cfg.install_dir())
         if proj_db.is_file():
             adv = read_advisory(proj_db, project)
-            for row in adv.get("worktrees", ()):
-                if isinstance(row, Mapping):
-                    wid = str(row.get("id") or "").strip()
-                    has_fact, val = _dirty_fact_from_published_row(row)
-                    if wid and has_fact:
-                        facts[wid] = val
+            proj_meta = adv.get("projection")
+            obs_at = proj_meta.get("observed_at") if isinstance(proj_meta, Mapping) else None
+            if (
+                isinstance(obs_at, (int, float))
+                and not isinstance(obs_at, bool)
+                and (now - float(obs_at)) <= max_proj_age
+            ):
+                for row in adv.get("worktrees", ()):
+                    if isinstance(row, Mapping):
+                        wid = str(row.get("id") or "").strip()
+                        has_fact, val = _dirty_fact_from_published_row(row)
+                        if wid and has_fact:
+                            facts[wid] = val
     except (ProjectionError, ProjectionUnavailable, OSError, ValueError, TypeError):
         pass
 
-    ttl = list_cache.ttl_seconds()
-    if ttl > 0:
-        now = time.time()
-        try:
-            cache_dir = list_cache._cache_dir()
-            if cache_dir.is_dir():
-                for entry in cache_dir.glob("*.json"):
-                    payload = list_cache.read_fresh(entry.stem, ttl=ttl, now=now)
-                    if not isinstance(payload, Mapping):
+    try:
+        cache_dir = list_cache._cache_dir()
+        if cache_dir.is_dir():
+            for entry in cache_dir.glob("*.json"):
+                payload = list_cache.read_fresh(entry.stem, ttl=ttl, now=now)
+                if not isinstance(payload, Mapping):
+                    continue
+                wts = payload.get("worktrees")
+                if not isinstance(wts, list):
+                    continue
+                for row in wts:
+                    if not isinstance(row, Mapping):
                         continue
-                    wts = payload.get("worktrees")
-                    if not isinstance(wts, list):
+                    if str(row.get("repo") or "").strip() != project:
                         continue
-                    for row in wts:
-                        if not isinstance(row, Mapping):
-                            continue
-                        if str(row.get("repo") or "").strip() != project:
-                            continue
-                        wid = str(row.get("id") or "").strip()
-                        if not wid or wid in facts:
-                            continue
-                        has_fact, val = _dirty_fact_from_published_row(row)
-                        if has_fact:
-                            facts[wid] = val
-        except OSError:
-            pass
+                    wid = str(row.get("id") or "").strip()
+                    if not wid or wid in facts:
+                        continue
+                    has_fact, val = _dirty_fact_from_published_row(row)
+                    if has_fact:
+                        facts[wid] = val
+    except OSError:
+        pass
     return facts
 
 
@@ -435,14 +466,14 @@ def _scoped_finalize_context(project_name: str, row_tdir: Path) -> Iterator[None
     except Exception:
         need_patch = True
     if need_patch:
-        cfg.tracking_dir = _override_tracking_dir  # type: ignore[assignment]
-        cfg.project_dir = _override_project_dir  # type: ignore[assignment]
+        cfg.tracking_dir = _override_tracking_dir
+        cfg.project_dir = _override_project_dir
     try:
         yield
     finally:
         if need_patch:
-            cfg.tracking_dir = orig_tdir_fn  # type: ignore[assignment]
-            cfg.project_dir = orig_pdir_fn  # type: ignore[assignment]
+            cfg.tracking_dir = orig_tdir_fn
+            cfg.project_dir = orig_pdir_fn
         cfg.set_active_project(prev_proj)
 
 
@@ -493,6 +524,14 @@ def _resolve_finalize_config(
     )
 
 
+def _assert_inactive_record_guard(locked_rec: tracking.WorktreeRecord | None) -> None:
+    if locked_rec is None:
+        return
+    locked_live, _ = _record_has_locked_binding(locked_rec)
+    if locked_live:
+        raise RuntimeError("active session or execution binding")
+
+
 def _finalize_clean_candidate(
     wt_id: str, project_name: str, row_tdir: Path
 ) -> tuple[str, str]:
@@ -527,15 +566,22 @@ def _finalize_clean_candidate(
             contextlib.redirect_stderr(err_buf),
         ):
             proj_cfg = _resolve_finalize_config(proj, rec, row_tdir)
-            ok = finalize.validate_and_finalize(wt_id, proj_cfg, retain_checkout=True)
+            ok = finalize.validate_and_finalize(
+                wt_id,
+                proj_cfg,
+                retain_checkout=True,
+                record_guard=_assert_inactive_record_guard,
+            )
     except Exception as exc:
+        if "active session or execution binding" in str(exc):
+            return "active", "active session or execution binding"
         return "refused", str(exc) or type(exc).__name__
     if ok:
         return "finalized", ""
-    err_lines = [
-        ln.strip() for ln in (err_buf.getvalue() + "\n" + out_buf.getvalue()).splitlines()
-        if ln.strip()
-    ]
+    combined = err_buf.getvalue() + "\n" + out_buf.getvalue()
+    if "active session or execution binding" in combined:
+        return "active", "active session or execution binding"
+    err_lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
     return "refused", (err_lines[-1] if err_lines else "finalize validation refused")
 
 

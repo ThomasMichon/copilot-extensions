@@ -73,20 +73,19 @@ def test_probe_failures_are_unknown_and_excluded_from_auto_finalization(
     def _raise_timeout(*_a: object, **_k: object) -> subprocess.CompletedProcess[str]:
         raise subprocess.TimeoutExpired(cmd=["git"], timeout=0.5)
 
-    monkeypatch.setattr(space_pipeline_cli.subprocess, "run", _raise_timeout)
+    monkeypatch.setattr("agent_worktrees.space_pipeline_cli.subprocess.run", _raise_timeout)
     assert space_pipeline_cli._probe_checkout_dirty(str(wt_dir)) is None
 
     # 3. Launch OSError -> None
     def _raise_oserror(*_a: object, **_k: object) -> subprocess.CompletedProcess[str]:
         raise OSError("git missing")
 
-    monkeypatch.setattr(space_pipeline_cli.subprocess, "run", _raise_oserror)
+    monkeypatch.setattr("agent_worktrees.space_pipeline_cli.subprocess.run", _raise_oserror)
     assert space_pipeline_cli._probe_checkout_dirty(str(wt_dir)) is None
 
     # 4. Nonzero exit -> None
     monkeypatch.setattr(
-        space_pipeline_cli.subprocess,
-        "run",
+        "agent_worktrees.space_pipeline_cli.subprocess.run",
         lambda *_a, **_k: subprocess.CompletedProcess(["git"], 128, "", "fatal: corrupt"),
     )
     assert space_pipeline_cli._probe_checkout_dirty(str(wt_dir)) is None
@@ -222,11 +221,12 @@ def test_cached_published_facts_avoid_per_checkout_git_scans_at_scale(
     list_cache.write("scale-cache", {"worktrees": cached_rows}, fresh_for=60.0)
 
     git_calls: list[object] = []
-    monkeypatch.setattr(
-        space_pipeline_cli.subprocess,
-        "run",
-        lambda *a, **_k: git_calls.append(a) or subprocess.CompletedProcess(["git"], 0, "", ""),
-    )
+
+    def _record_git(*a: object, **_k: object) -> subprocess.CompletedProcess[str]:
+        git_calls.append(a)
+        return subprocess.CompletedProcess(["git"], 0, "", "")
+
+    monkeypatch.setattr("agent_worktrees.space_pipeline_cli.subprocess.run", _record_git)
 
     t0 = time.monotonic()
     assert (
@@ -465,3 +465,171 @@ def test_foreign_create_pr_and_non_create_worktree_entrypoints_register_job_arti
     wt_refs = [a.ref for a in arts if a.kind == "worktree"]
     assert pr_refs == ["acme/foreign#77"]
     assert len(wt_refs) == 1 and wt_id in wt_refs[0]
+
+
+def test_concluded_sessions_asserted_head_stale_advisory_and_locked_finalize_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Cover concluded-session liveness, asserted head pointer, advisory TTL, and lock guard."""
+    from agent_worktrees import app_footprint, finalize, tracking_lifecycle
+
+    durable = tmp_path / "durable"
+    agent_home = tmp_path / "agent-home"
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DURABLE_HOME", str(durable))
+    monkeypatch.setenv("AGENT_HOME", str(agent_home))
+    monkeypatch.setenv("AGENT_WORKTREES_LIST_CACHE_TTL", "15")
+
+    # 1. Concluded session (`ended_at=None`, `state='concluded'`) is NOT treated as live;
+    #    asserted head session (`s1` ahead of later `s2`) is reported by `space join-prs`:
+    t_dir = tmp_path / "proj" / "worktrees"
+    y_concluded = _write_wt_record(t_dir, "wt-concluded", project="proj", machine="host-a")
+    rec_c = tracking.load_record(y_concluded)
+    rec_c.sessions = [
+        tracking.SessionEntry(
+            session_id="sess-done", started_at="2026-12-13T00:00:00Z", state="active"
+        )
+    ]
+    tracking_lifecycle.conclude_session(rec_c, "sess-done", save=False)
+    assert rec_c.sessions[0].ended_at is None and rec_c.sessions[0].state == "concluded"
+    tracking.save_record(rec_c, y_concluded)
+    is_live, _ = space_pipeline_cli._record_has_live_agent(tracking.load_record(y_concluded))
+    assert is_live is False
+
+    y_head = _write_wt_record(
+        t_dir,
+        "wt-head",
+        project="proj",
+        machine="host-a",
+        prs=[
+            tracking.PRRecord(
+                number=55, state="open", branch="pr/h", repo="acme/proj", provider="github"
+            )
+        ],
+    )
+    rec_h = tracking.load_record(y_head)
+    rec_h.sessions = [
+        tracking.SessionEntry(session_id="s1", started_at="2026-12-13T00:00:00Z"),
+        tracking.SessionEntry(session_id="s2", started_at="2026-12-13T00:01:00Z"),
+    ]
+    tracking_lifecycle._append_head_transition(rec_h, "s1", reason="explicit-adopt")
+    tracking.save_record(rec_h, y_head)
+    assert (
+        space_pipeline_cli.cmd_space_dispatch(
+            ["join-prs", "--stdin", "--tracking-dir", str(t_dir), "--format", "jsonl"],
+            stdin=io.StringIO(json.dumps({"repo": "acme/proj", "number": 55}) + "\n"),
+        )
+        == 0
+    )
+    joined_row = json.loads(capsys.readouterr().out.strip())
+    assert joined_row["head_session_id"] == "s1"
+
+    # 2. Expired `read_advisory` dirty snapshot (`observed_at` 10 minutes old) is ignored and
+    #    falls back to fresh checkout probing:
+    origin_bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(origin_bare)], check=True)
+    anchor = tmp_path / "anchor"
+    subprocess.run(
+        ["git", "clone", str(origin_bare), str(anchor)], check=True, capture_output=True
+    )
+    subprocess.run(["git", "-C", str(anchor), "config", "user.email", "d@e.com"], check=True)
+    subprocess.run(["git", "-C", str(anchor), "config", "user.name", "D"], check=True)
+    (anchor / "f.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(anchor), "add", "f.txt"], check=True)
+    subprocess.run(["git", "-C", str(anchor), "commit", "-m", "Base"], check=True)
+    subprocess.run(["git", "-C", str(anchor), "push", "-u", "origin", "main"], check=True)
+
+    wt_clean = tmp_path / "checkouts" / "wt-cleaned"
+    wt_clean.parent.mkdir(parents=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(anchor),
+            "worktree",
+            "add",
+            "-b",
+            "worktree/wt-cleaned",
+            str(wt_clean),
+            "main",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    t_race = tmp_path / "race" / "worktrees"
+    t_race.mkdir(parents=True, exist_ok=True)
+    (t_race.parent / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "anchor": str(anchor),
+                "worktree_root": str(wt_clean.parent),
+                "default_branch": "main",
+            }
+        ),
+        encoding="utf-8",
+    )
+    y_cleaned = _write_wt_record(
+        t_race,
+        "wt-cleaned",
+        project="race-proj",
+        machine=cfg.detect_machine(),
+        branch="worktree/wt-cleaned",
+        wt_path=wt_clean,
+    )
+    fake_proj_db = app_footprint.projection_path(cfg.install_dir())
+    fake_proj_db.parent.mkdir(parents=True, exist_ok=True)
+    fake_proj_db.write_bytes(b"sqlite")
+    monkeypatch.setattr(
+        space_pipeline_cli,
+        "read_advisory",
+        lambda *_a, **_k: {
+            "projection": {"observed_at": time.time() - 600.0},
+            "worktrees": [{"id": "wt-cleaned", "state": "DIRTY", "dirty": True}],
+        },
+    )
+    assert (
+        space_pipeline_cli.cmd_space_dispatch(
+            ["list", "--tracking-dir", str(t_race), "--format", "jsonl"]
+        )
+        == 0
+    )
+    listed_clean = capsys.readouterr().out
+    assert (
+        space_pipeline_cli.cmd_space_dispatch(
+            ["at-rest", "--stdin", "--format", "jsonl"], stdin=io.StringIO(listed_clean)
+        )
+        == 0
+    )
+    at_rest_row = json.loads(capsys.readouterr().out.strip())
+    assert at_rest_row["disposition"] == "finalize-clean"
+
+    # 3. Concurrent session registration during `validate_and_finalize`'s pre-lock validation
+    #    is rejected by `record_guard` under `_RecordLock`, leaving `status == 'active'`:
+    orig_validate = finalize.validate_and_finalize
+
+    def _racing_validate(
+        wid: str, proj_cfg: cfg.Config, **kwargs: object
+    ) -> bool:
+        # Simulate a session registering AFTER `_finalize_clean_candidate`'s initial check
+        # and BEFORE `validate_and_finalize` acquires `_RecordLock`!
+        r_race = tracking.load_record(y_cleaned)
+        r_race.sessions = [
+            tracking.SessionEntry(
+                session_id="sess-raced-in", started_at="2026-12-13T01:00:00Z", state="active"
+            )
+        ]
+        tracking.save_record(r_race, y_cleaned)
+        return orig_validate(wid, proj_cfg, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(finalize, "validate_and_finalize", _racing_validate)
+    assert (
+        space_pipeline_cli.cmd_space_dispatch(
+            ["finalize-batch", "--stdin", "--json"],
+            stdin=io.StringIO(json.dumps(at_rest_row) + "\n"),
+        )
+        == 0
+    )
+    batch_res = json.loads(capsys.readouterr().out)
+    assert batch_res["finalized"] == []
+    assert batch_res["skipped_active"] == ["wt-cleaned"]
+    assert tracking.load_record(y_cleaned).status == "active"
+

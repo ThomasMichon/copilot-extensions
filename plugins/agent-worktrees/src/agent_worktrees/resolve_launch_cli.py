@@ -420,17 +420,27 @@ def prepare_base_admitted_launch(
     args: argparse.Namespace,
     config: cfg.Config,
     *,
-    checked_profile: object = None,
+    checked_profile: str | None = None,
 ) -> str | None:
     """Run ``prepare_admitted_launch`` for base/anchor mode, honoring break-glass/recovery."""
     try:
-        local_cache_refresh.prepare_admitted_launch(
-            work_dir,
-            dry_run=getattr(args, "dry_run", False),
-            defer_projections=getattr(args, "defer_projections", False),
-            config=config,
-            **({"checked_profile": checked_profile} if checked_profile is not None else {}),
-        )
+        dry_run = bool(getattr(args, "dry_run", False))
+        defer_proj = bool(getattr(args, "defer_projections", False))
+        if checked_profile is not None:
+            local_cache_refresh.prepare_admitted_launch(
+                work_dir,
+                dry_run=dry_run,
+                defer_projections=defer_proj,
+                config=config,
+                checked_profile=checked_profile,
+            )
+        else:
+            local_cache_refresh.prepare_admitted_launch(
+                work_dir,
+                dry_run=dry_run,
+                defer_projections=defer_proj,
+                config=config,
+            )
         return None
     except local_cache_refresh.ToolRosterAdmissionError as exc:
         from agent_killswitch import breakglass_active
@@ -501,7 +511,8 @@ def _resolve_base_repo(
         _emit_plan({"action": "none", "exit_code": 0})
         return 0
 
-    checked_profile = getattr(launch_preflight, "checked_profile", None)
+    raw_checked = getattr(launch_preflight, "checked_profile", None)
+    checked_profile = raw_checked if isinstance(raw_checked, str) else None
     if prep_err := prepare_base_admitted_launch(
         repo.anchor, args, config, checked_profile=checked_profile
     ):
