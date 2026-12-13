@@ -1,12 +1,12 @@
 """Capability-directed authorship forwarding; no alternate forge transport."""
 from __future__ import annotations
 
-from collections.abc import Callable
 import json
 import os
-from pathlib import Path
 import subprocess
 import time
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from agent_procutil.owned_process import OwnedCleanupError
@@ -76,6 +76,11 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
         author.set_defaults(handler=handler)
         if name == "author-capabilities":
             continue
+        author.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="emit a structured DryRunPlan without mutating the pull request",
+        )
         if name == "close":
             author.add_argument("--number", required=True, type=int)
             author.add_argument("--expected-head", required=True)
@@ -163,16 +168,16 @@ def capability(args: Any, prefix: list[str], operation: str | None = None) -> di
         or body.get("schema") != "agent-worktrees.pr-author-capabilities"
         or type(body.get("version")) is not int or body["version"] != 1
         or body.get("repo") != args.repo or not isinstance(body.get("operations"), dict)
-        or operation is not None and body["operations"].get(operation) is not True
-        or operation in ("draft-ready", "reviewer-request", "metadata-update") and (
+        or (operation is not None and body["operations"].get(operation) is not True)
+        or (operation in ("draft-ready", "reviewer-request", "metadata-update") and (
             not isinstance(body.get("provider"), str) or not body["provider"].strip()
-        )
-        or operation == "reviewer-request" and body.get("provider") != "github"
-        or operation in ("thread-resolve", "thread-reopen")
-        and body.get("provider") not in ("azure-devops", "github")
-        or operation in ("comment-post", "review-submit")
-        and body.get("provider") not in ("github", "gitea")
-        or options and body["operations"].get("worker-policy-config") is not True
+        ))
+        or (operation == "reviewer-request" and body.get("provider") != "github")
+        or (operation in ("thread-resolve", "thread-reopen")
+        and body.get("provider") not in ("azure-devops", "github"))
+        or (operation in ("comment-post", "review-submit")
+        and body.get("provider") not in ("github", "gitea"))
+        or (options and body["operations"].get("worker-policy-config") is not True)
     ):
         raise ValueError(
             "Selected Worktrees runtime does not advertise this target-qualified author operation; "
@@ -315,16 +320,16 @@ def _execute(args: Any, prefix: list[str], argv: list[str],
             or not isinstance(support.get("provider"), str) or not support["provider"]
             or not (
                 payload.get("provider") == support["provider"]
-                or status == "not-attempted" and "provider" in payload and payload["provider"] is None
+                or (status == "not-attempted" and "provider" in payload and payload["provider"] is None)
             )
             or status not in ("not-attempted", "confirmed", "failed", "unknown")
             or type(payload.get("ok")) is not bool
             or payload["ok"] != (status == "confirmed")
-            or payload["ok"] and result.returncode
-            or not payload["ok"] and (
+            or (payload["ok"] and result.returncode)
+            or (not payload["ok"] and (
                 not isinstance(payload.get("error"), str) or not payload["error"].strip()
-            )
-            or payload["ok"] and payload.get("error")
+            ))
+            or (payload["ok"] and payload.get("error"))
         ):
             raise RuntimeError("Native readiness response is unconfirmed; reconcile this PR before retrying")
     if args.command == "update" and support.get("provider") in ("github", "gitea"):

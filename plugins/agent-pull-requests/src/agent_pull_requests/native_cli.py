@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
 import json
 import math
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from typing import Any, cast
 
 from agent_procutil.owned_process import OwnedCleanupError
@@ -231,7 +231,22 @@ def run(
         return int(cancel_code)
     try:
         launch = prefix_factory() if prefix_factory is not None else [command_path(args.worktrees_command)]
-        if args.command in ("resolve-thread", "reopen-thread"):
+        if (
+            getattr(args, "dry_run", False)
+            and args.command in (
+                "update", "ready", "nudge", "comment", "review",
+                "resolve-thread", "reopen-thread", "close",
+            )
+        ):
+            from .cli_convergence import build_mutation_dry_run, convergence_enabled
+            from .native_author import claimant_run_kwargs
+
+            if convergence_enabled():
+                claimant_run_kwargs(args)
+                code, payload = 0, build_mutation_dry_run(args).to_dict()
+            else:
+                raise ValueError(f"--dry-run is disabled for {args.command}")
+        elif args.command in ("resolve-thread", "reopen-thread"):
             from .native_thread_resolution import run as resolution_run
             code, payload = resolution_run(args, launch)
         elif args.command in ("comment", "review"):
