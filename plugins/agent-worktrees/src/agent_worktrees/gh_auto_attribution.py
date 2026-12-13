@@ -644,6 +644,8 @@ def _prepare_gh_api_args(
                 raw_v = spec.split("=", 1)[1]
                 if tok in {"-F", "--field"} and raw_v.startswith("@"):
                     body_spec = ("file", raw_v[1:])
+                elif tok in {"-F", "--field"} and raw_v == "null":
+                    body_spec = ("literal", "")
                 else:
                     body_spec = ("literal", raw_v)
                 body_field_idx = i
@@ -863,16 +865,6 @@ def prepare_gh_invocation(
 
         has_title = bool(seen_opts & {"-t", "--title"})
         if body_spec is None:
-            if group == "issue" and verb == "create" and has_title:
-                marker = core.resolve_publication_marker(
-                    eff_slug, target_host=eff_dest_host, cwd=eff_cwd
-                )
-                if marker:
-                    temp = _write_temp_body(f"{marker}\n", cleanup)
-                    tail = _insert_options_before_delimiter(
-                        stripped_tail, ["--body-file", str(temp)]
-                    )
-                    return [*global_prefix, group, verb, *tail], cleanup
             if group == "pr" and verb == "create" and fill_mode is not None:
                 marker = core.resolve_publication_marker(
                     eff_slug, head_branch=head_branch, target_host=eff_dest_host, cwd=eff_cwd

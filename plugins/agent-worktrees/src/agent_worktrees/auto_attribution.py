@@ -412,23 +412,12 @@ def _resolve_target_policy(
     source_rec: tracking.WorktreeRecord | None = None,
 ) -> tuple[object, bool | None]:
     """Return ``(effective_source_attribution_mode, frozen_explicit_override)``."""
+    del source_rec
     if matched_pr is not None and matched_pr.attribution_mode:
         frozen_mode = tracking.attribution_from_frozen_mode(matched_pr)
         return frozen_mode, bool(matched_pr.attribution_explicit)
     want_host = target_host.strip().casefold()
     norm_slug = target_repo_slug.strip().casefold()
-    if source_rec is not None:
-        for prior_pr in source_rec.prs:
-            if not prior_pr.attribution_mode:
-                continue
-            if prior_pr.repo and prior_pr.repo.strip().casefold() != norm_slug:
-                continue
-            if not _pr_matches_host(prior_pr, want_host):
-                continue
-            if prior_pr.attribution_mode == "false":
-                return False, bool(prior_pr.attribution_explicit)
-            if prior_pr.attribution_mode == "codename" and not prior_pr.attribution_explicit:
-                return "codename", False
     target_prcfg: cfg.PRConfig | None = None
     if active_cfg is not None:
         try:
@@ -544,11 +533,14 @@ def resolve_publication_marker(
         sessions = source_rec.sessions or []
         live = [s for s in sessions if not s.ended_at]
         session_id = (live[-1] if live else sessions[-1]).session_id if sessions else ""
-        agent_wt = (
-            agent_rec.worktree_id
-            if agent_rec is not None and agent_rec.worktree_id != source_rec.worktree_id
-            else ""
-        )
+        agent_wt = ""
+        if agent_rec is not None and agent_rec.worktree_id != source_rec.worktree_id:
+            agent_cfg = _load_project_cfg(agent_proj)
+            if agent_cfg is not None and agent_cfg.default_repo.pr.source_attribution in (
+                True,
+                "codename",
+            ):
+                agent_wt = agent_rec.worktree_id
         return attr.build_marker(
             source_rec.worktree_id,
             agent_worktree=agent_wt,

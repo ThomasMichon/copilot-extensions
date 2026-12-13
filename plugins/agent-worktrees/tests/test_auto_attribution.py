@@ -256,12 +256,23 @@ def test_repos_gh_stamps_pr_create_edit_issue_create_edit_and_comments_from_both
         for p in cleanups:
             p.unlink(missing_ok=True)
 
-    # 2) Filing an issue (`gh issue create --title ...`) with NO `--body` from the agent worktree
-    #    automatically attributes the issue to `steady-relay-1a2b`!
-    args_issue, cleanups = auto_attribution.prepare_gh_invocation(
+    # 2) Body-less `gh issue create --title ...` passes through unchanged (preserving interactive
+    #    prompts/templates), while explicit `--body ""` stamps `steady-relay-1a2b`!
+    passthrough_issue, c_pt = auto_attribution.prepare_gh_invocation(
         "gh",
         "example/target-repo",
         ["issue", "create", "--title", "Track follow-up bug"],
+        env={},
+        cwd=agent_dir,
+        runner=fake_runner,
+    )
+    assert passthrough_issue == ["issue", "create", "--title", "Track follow-up bug"]
+    assert c_pt == []
+
+    args_issue, cleanups = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        ["issue", "create", "--title", "Track follow-up bug", "--body", ""],
         env={},
         cwd=agent_dir,
         runner=fake_runner,

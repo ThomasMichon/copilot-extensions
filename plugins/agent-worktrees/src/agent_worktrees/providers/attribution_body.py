@@ -134,6 +134,8 @@ def _strip_comments_outside_inline_code(chunk: str) -> str:
             continue
         close_c = chunk.find("-->", next_comment + 4)
         if close_c == -1:
+            if _SOURCE_COMMENT_HEAD_RE.match(chunk[next_comment:]):
+                raise ValueError("Source attribution comment is unterminated")
             parts.append(chunk[pos:])
             break
         c_end = close_c + 3
@@ -172,13 +174,7 @@ def _has_unclosed_html_comment(prose_buf: list[str]) -> bool:
 
 def strip_unquoted_source_comments(body: str) -> str:
     """Remove non-literal source HTML comments using ``marko``'s literal boundary rules."""
-    if _SOURCE not in body:
-        return body
-    try:
-        has_real_html_source = any(_SOURCE in lit for lit, _ in _html_literals(body))
-    except ValueError:
-        has_real_html_source = True
-    if not has_real_html_source:
+    if _SOURCE not in body or "<!--" not in body:
         return body
 
     lines = body.splitlines(keepends=True)

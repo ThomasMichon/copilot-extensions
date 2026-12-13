@@ -9,6 +9,7 @@ from pathlib import Path
 from agent_procutil import no_window_kwargs
 
 from . import auto_attribution as core
+from . import repos
 
 
 def _git_stdout(git_dir: Path, *git_args: str) -> str | None:
@@ -53,6 +54,29 @@ def split_short_cluster(
             break
         bools.append(ch)
     return tuple(bools), None, None
+
+
+def _resolve_base_remote(git_dir: Path, target_slug: str, target_host: str) -> str:
+    norm_slug = target_slug.strip().casefold()
+    want_host = target_host.strip().casefold()
+    raw = _git_stdout(git_dir, "remote", "-v") or ""
+    matched: list[str] = []
+    for line in raw.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or (len(parts) >= 3 and parts[2] != "(fetch)"):
+            continue
+        r_name, r_url = parts[0], parts[1]
+        if core._remote_slug(r_url).casefold() != norm_slug:
+            continue
+        if want_host:
+            u_host = str(repos.derive_https_host(r_url) or "").strip().casefold()
+            if u_host and u_host != want_host:
+                continue
+        if r_name not in matched:
+            matched.append(r_name)
+    if "upstream" in matched:
+        return "upstream"
+    return matched[0] if matched else "origin"
 
 
 def compose_pr_fill_body(
@@ -106,9 +130,10 @@ def compose_pr_fill_body(
             )
         return ""
 
+    base_remote = _resolve_base_remote(git_dir, target_slug, target_host)
     base_ref: str | None = None
     if base_branch:
-        for cand in (f"origin/{base_branch}", base_branch):
+        for cand in (f"{base_remote}/{base_branch}", base_branch):
             if (
                 _git_stdout(git_dir, "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}")
                 is not None
@@ -126,7 +151,7 @@ def compose_pr_fill_body(
                 or ""
             ).strip()
             if gh_mb:
-                for mb_cand in (f"origin/{gh_mb}", gh_mb):
+                for mb_cand in (f"{base_remote}/{gh_mb}", gh_mb):
                     mb_sha = _git_stdout(
                         git_dir, "rev-parse", "--verify", "--quiet", f"{mb_cand}^{{commit}}"
                     )
@@ -135,10 +160,14 @@ def compose_pr_fill_body(
                         break
         remote_cands: list[str] = []
         if base_ref is None:
-            sym = _git_stdout(git_dir, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+            sym = _git_stdout(
+                git_dir, "symbolic-ref", "--quiet", f"refs/remotes/{base_remote}/HEAD"
+            )
             if sym and sym.strip().startswith("refs/remotes/"):
                 remote_cands.append(sym.strip().removeprefix("refs/remotes/"))
-            remote_cands.extend(("origin/main", "origin/master", "origin/dev"))
+            remote_cands.extend(
+                (f"{base_remote}/main", f"{base_remote}/master", f"{base_remote}/dev")
+            )
             for cand in remote_cands:
                 if (
                     _git_stdout(git_dir, "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}")

@@ -296,7 +296,7 @@ def test_gh_host_override_metadata_exceptions_rest_create_opt_out_delim_and_fill
     delim_issue, c_di = auto_attribution.prepare_gh_invocation(
         "gh",
         "example/target-repo",
-        ["issue", "create", "--title", "Bug", "--"],
+        ["issue", "create", "--title", "Bug", "--body", "", "--"],
         env={},
         cwd=agent_dir,
     )

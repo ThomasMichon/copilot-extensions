@@ -115,11 +115,12 @@ def update(
     provider = providers.get_provider(prcfg.provider)
     if auto_fallback and fallback_marker == "":
         auth_fn = getattr(provider, "authority_endpoint", None)
-        resolved_host = (
+        raw_auth = (
             str(auth_fn(prcfg.api_base) or "").strip()
             if callable(auth_fn)
-            else str(repos.derive_https_host(prcfg.api_base or "") or "").strip()
+            else (prcfg.api_base or "").strip()
         )
+        resolved_host = str(repos.derive_https_host(raw_auth) or raw_auth).strip().casefold()
 
         def _lazy_fallback() -> str | None:
             return auto_attribution.resolve_fallback_marker(
