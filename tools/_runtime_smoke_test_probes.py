@@ -7,58 +7,64 @@ import os
 import re
 import shlex
 import shutil
-import subprocess
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-SCHEMA = "copilot-extensions.runtime-smoke-test"
-VERSION = 1
-
-SUITE_COMMANDS: tuple[str, ...] = (
-    "worktree-manager",
-    "agent-worktrees",
-    "agent-bridge",
-    "agent-dispatch",
-    "agent-vault",
-    "agent-mcp",
-    "agent-ssh",
+from _runtime_smoke_test_proc import (
+    BENIGN_READINESS_STATES,
+    INACTIVE_READINESS_STATES,
+    INSTALL_ROOTS,
+    READINESS_COMMANDS,
+    SCHEMA,
+    SUITE_COMMANDS,
+    TRACEBACK_MARKERS,
+    VERSION,
+    CheckResult,
+    _NO_MUX_SERVER_MARKERS,
+    discover_default_project,
+    discover_expected_suite_commands,
+    extract_json,
+    home_dir,
+    is_project_knowledge_only,
+    list_local_wt_mux_sessions,
+    remaining_budget,
+    resolve_anchor,
+    run_cmd,
 )
 
-READINESS_COMMANDS: tuple[str, ...] = (
-    "agent-worktrees",
-    "agent-bridge",
-    "agent-dispatch",
-    "agent-vault",
-    "agent-mcp",
-)
-
-INACTIVE_READINESS_STATES: frozenset[str] = frozenset({
-    "not-configured",
-    "disabled",
-    "optional-absent",
-    "configuration-empty",
-})
-
-BENIGN_READINESS_STATES: frozenset[str] = frozenset({"ready"}) | INACTIVE_READINESS_STATES
-
-INSTALL_ROOTS: tuple[str, ...] = (
-    ".worktree-manager",
-    ".agent-worktrees",
-    ".agent-bridge",
-    ".agent-dispatch",
-    ".agent-vault",
-    ".agent-mcp",
-    ".agent-ssh",
-    ".agent-logger",
-    ".agent-machines",
-    ".agent-codespaces",
-    ".agent-containers",
-    ".agent-pull-requests",
-)
+__all__ = [
+    "BENIGN_READINESS_STATES",
+    "INACTIVE_READINESS_STATES",
+    "INSTALL_ROOTS",
+    "READINESS_COMMANDS",
+    "SCHEMA",
+    "SUITE_COMMANDS",
+    "TRACEBACK_MARKERS",
+    "VERSION",
+    "CheckResult",
+    "_NO_MUX_SERVER_MARKERS",
+    "analyze_picker_captures",
+    "check_aliases_and_contexts",
+    "check_bridge_and_live_sessions",
+    "check_dispatch_and_handoff",
+    "check_promoted_overlay",
+    "check_services_and_convergence",
+    "check_vault_continuity",
+    "detect_version_drift",
+    "discover_default_project",
+    "discover_expected_suite_commands",
+    "extract_json",
+    "home_dir",
+    "is_project_knowledge_only",
+    "list_local_wt_mux_sessions",
+    "remaining_budget",
+    "resolve_anchor",
+    "run_cmd",
+    "validate_doctor_report",
+]
 
 # Role-based drift exemptions (never arbitrary path substrings).
 _EXEMPT_EXECUTABLES: frozenset[str] = frozenset({
@@ -92,155 +98,52 @@ _EXEMPT_ROLE_SUBCOMMANDS: frozenset[str] = frozenset({
 _VERSION_TOKEN_RE = re.compile(
     r"^(.*)[/\\]\.(worktree-manager|agent-[a-z-]+)[/\\]versions[/\\]([^/\\\s\"']+)(?:[/\\].*)?$"
 )
-_PROJECT_KEY_RE = re.compile(r"^  ([A-Za-z0-9][A-Za-z0-9._-]*):\s*(?:#.*)?$")
-TRACEBACK_MARKERS: tuple[str, ...] = (
-    "Traceback (most recent call last):",
-    "ModuleNotFoundError:",
-    "ImportError:",
-    "SyntaxError:",
-    "AttributeError:",
-    "Unhandled exception",
-)
-_NO_MUX_SERVER_MARKERS: tuple[str, ...] = (
-    "no server running",
-    "failed to connect to server",
-    "error connecting to",
-    "no such file or directory",
-    "no sessions",
-    "can't find server",
-)
 _OVERRIDE_FILE = "promoted-footprint-override.json"
 _OVERRIDE_ENV = "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT"
 
 
-@dataclass
-class CheckResult:
-    name: str
-    status: str  # "pass" | "warn" | "fail" | "skip"
-    duration_seconds: float
-    summary: str
-    details: dict[str, Any] = field(default_factory=dict)
+def validate_doctor_report(doc_json: Any) -> list[str]:
+    """Validate blocking ``worktree-manager doctor --json`` sections fail-closed."""
+    if not isinstance(doc_json, dict):
+        return ["worktree-manager doctor returned malformed JSON (expected object)"]
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "status": self.status,
-            "duration_seconds": round(self.duration_seconds, 3),
-            "summary": self.summary,
-            "details": self.details,
-        }
-
-
-def home_dir(env: Mapping[str, str]) -> Path:
-    raw = env.get("HOME") or env.get("USERPROFILE")
-    return Path(raw) if raw else Path.home()
-
-
-def remaining_budget(deadline: float, *, cap: float, reserve: float = 0.0) -> float | None:
-    """Return bounded remaining seconds until ``deadline - reserve``, or ``None`` if expired."""
-    left = deadline - time.monotonic() - reserve
-    if left <= 0.0:
-        return None
-    return min(cap, left)
-
-
-def run_cmd(
-    argv: Sequence[str],
-    *,
-    cwd: Path | None = None,
-    env: Mapping[str, str] | None = None,
-    timeout: float = 20.0,
-    stdin_text: str | None = None,
-) -> tuple[int | None, str, str, str | None]:
-    """Run a command fail-closed with UTF-8 replacement decoding."""
-    kwargs: dict[str, Any] = {
-        "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "timeout": max(0.5, timeout),
-    }
-    if stdin_text is None:
-        kwargs["stdin"] = subprocess.DEVNULL
+    issues: list[str] = []
+    prereqs = doc_json.get("prerequisites")
+    if not isinstance(prereqs, list) or not all(isinstance(p, dict) for p in prereqs):
+        issues.append("worktree-manager doctor missing valid 'prerequisites' list")
     else:
-        kwargs["input"] = stdin_text
-    if cwd is not None:
-        kwargs["cwd"] = str(cwd)
-    if env is not None:
-        kwargs["env"] = dict(env)
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    try:
-        proc = subprocess.run(list(argv), check=False, **kwargs)
-        return proc.returncode, proc.stdout or "", proc.stderr or "", None
-    except subprocess.TimeoutExpired:
-        return None, "", "", f"timed out after {timeout:.1f}s"
-    except OSError as exc:
-        return None, "", "", f"launch failed: {exc}"
+        for prereq in prereqs:
+            if not prereq.get("optional", False) and prereq.get("satisfied") is not True:
+                issues.append(f"unsatisfied prerequisite: {prereq.get('name')}")
 
+    core = doc_json.get("core")
+    if not isinstance(core, dict):
+        issues.append("worktree-manager doctor missing valid 'core' report")
+    elif core.get("installed") is not True:
+        issues.append(f"worktree-manager core not installed (state={core.get('state')!r})")
 
-def extract_json(text: str) -> Any:
-    """Parse JSON from stdout, tolerating leading non-JSON warning/banner lines."""
-    stripped = text.strip()
-    if not stripped:
-        return None
-    try:
-        return json.loads(stripped)
-    except ValueError:
-        pass
-    for idx, ch in enumerate(stripped):
-        if ch in "{[":
-            try:
-                return json.loads(stripped[idx:])
-            except ValueError:
-                continue
-    return None
+    alignment = doc_json.get("plugin_alignment")
+    if not isinstance(alignment, dict) or not isinstance(alignment.get("source_kind"), str):
+        issues.append("worktree-manager doctor missing valid 'plugin_alignment' report")
+    elif alignment.get("source_kind") != "none" and alignment.get("ok") is not True:
+        phantom = alignment.get("phantom")
+        gaps = alignment.get("published_prereq_gaps")
+        issues.append(f"plugin_alignment failed (phantom={phantom!r}, gaps={gaps!r})")
 
+    repo_reg = doc_json.get("repo_registration")
+    if not isinstance(repo_reg, dict) or not isinstance(repo_reg.get("ok"), bool):
+        issues.append("worktree-manager doctor missing valid 'repo_registration' report")
+    elif repo_reg.get("ok") is not True:
+        problems = repo_reg.get("problems")
+        names = [
+            str(item.get("repo") or item.get("detail") or "unknown")
+            for item in (problems if isinstance(problems, list) else [])
+            if isinstance(item, dict)
+        ]
+        suffix = f": {', '.join(names[:5])}" if names else ""
+        issues.append(f"repo_registration failed{suffix}")
 
-def discover_default_project(home: Path) -> str | None:
-    """Read the first registered project key from ``~/.agent-worktrees/projects.yaml``."""
-    projects_file = home / ".agent-worktrees" / "projects.yaml"
-    if not projects_file.is_file():
-        return None
-    try:
-        lines = projects_file.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return None
-    in_projects = False
-    for line in lines:
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if not line.startswith((" ", "\t")):
-            in_projects = stripped.startswith("projects:")
-            continue
-        if in_projects:
-            match = _PROJECT_KEY_RE.match(line)
-            if match:
-                return match.group(1)
-    return None
-
-
-def resolve_anchor(
-    env: Mapping[str, str],
-    project: str | None,
-    *,
-    deadline: float | None = None,
-) -> Path | None:
-    if not project:
-        return None
-    aw = shutil.which("agent-worktrees", path=env.get("PATH"))
-    if aw:
-        budget = 15.0 if deadline is None else remaining_budget(deadline, cap=15.0)
-        if budget is not None:
-            rc, out, _err, err_msg = run_cmd([aw, "repos", "find", project], env=env, timeout=budget)
-            if err_msg is None and rc == 0:
-                for line in out.splitlines():
-                    candidate = Path(line.strip())
-                    if candidate.is_dir():
-                        return candidate
-    fallback = home_dir(env) / "src" / project
-    return fallback if fallback.is_dir() else None
+    return issues
 
 
 def check_promoted_overlay(home: Path, anchor: Path | None, env: Mapping[str, str]) -> dict[str, Any]:
@@ -330,10 +233,19 @@ def check_aliases_and_contexts(
     commands: Sequence[str],
     worktree_cwd: Path | None,
     deadline: float,
+    knowledge_only_project: bool = False,
 ) -> CheckResult:
     t0 = time.monotonic()
     if remaining_budget(deadline, cap=1.0) is None:
         return CheckResult("aliases_and_contexts", "fail", time.monotonic() - t0, "budget exceeded")
+    if not commands:
+        return CheckResult(
+            "aliases_and_contexts",
+            "fail",
+            time.monotonic() - t0,
+            "no copilot-extensions suite components detected on PATH or in installed-footprint metadata",
+            {"contexts": [], "resolved_count": 0, "missing": [], "broken": []},
+        )
     home = home_dir(env)
     anchor = resolve_anchor(env, project, deadline=deadline)
     contexts: list[tuple[str, Path]] = []
@@ -382,15 +294,7 @@ def check_aliases_and_contexts(
             if err_msg is not None or rc != 0:
                 doctor_issues.append(f"worktree-manager doctor failed: {err_msg or (err or out).strip()[-200:]}")
             else:
-                doc_json = extract_json(out)
-                if isinstance(doc_json, dict):
-                    for prereq in doc_json.get("prerequisites", []):
-                        if (
-                            isinstance(prereq, dict)
-                            and not prereq.get("optional", False)
-                            and not prereq.get("satisfied", True)
-                        ):
-                            doctor_issues.append(f"unsatisfied prerequisite: {prereq.get('name')}")
+                doctor_issues.extend(validate_doctor_report(extract_json(out)))
 
     overlay_info = check_promoted_overlay(home, anchor, env)
     failures: list[str] = []
@@ -416,6 +320,8 @@ def check_aliases_and_contexts(
         summary=summary,
         details={
             "contexts": [name for name, _ in contexts],
+            "expected_commands": list(commands),
+            "knowledge_only_project": knowledge_only_project,
             "resolved_count": len(resolved_bins),
             "missing": missing,
             "broken": broken,
@@ -596,6 +502,7 @@ def check_services_and_convergence(
     env: Mapping[str, str],
     drift_grace_seconds: float,
     deadline: float,
+    expected_commands: Sequence[str] | None = None,
 ) -> CheckResult:
     t0 = time.monotonic()
     if remaining_budget(deadline, cap=1.0) is None:
@@ -603,7 +510,13 @@ def check_services_and_convergence(
     home = home_dir(env)
     readiness: dict[str, Any] = {}
     unready: list[str] = []
-    for cmd in READINESS_COMMANDS:
+    expected_set = set(expected_commands) if expected_commands is not None else None
+    target_readiness = (
+        [cmd for cmd in READINESS_COMMANDS if cmd in expected_set]
+        if expected_set is not None
+        else list(READINESS_COMMANDS)
+    )
+    for cmd in target_readiness:
         step_budget = remaining_budget(deadline, cap=15.0)
         if step_budget is None:
             return CheckResult(
@@ -615,6 +528,9 @@ def check_services_and_convergence(
             )
         found = shutil.which(cmd, path=env.get("PATH"))
         if not found:
+            if expected_set is not None:
+                readiness[cmd] = {"state": "missing", "detail": f"{cmd} expected in footprint but missing on PATH"}
+                unready.append(f"{cmd}=missing")
             continue
         rc, out, err, err_msg = run_cmd([found, "installer-readiness"], env=env, timeout=step_budget)
         parsed = extract_json(out) if err_msg is None else None
@@ -695,8 +611,20 @@ def check_services_and_convergence(
     )
 
 
-def check_vault_continuity(*, env: Mapping[str, str], deadline: float) -> CheckResult:
+def check_vault_continuity(
+    *,
+    env: Mapping[str, str],
+    deadline: float,
+    expected_commands: Sequence[str] | None = None,
+) -> CheckResult:
     t0 = time.monotonic()
+    if expected_commands is not None and "agent-vault" not in expected_commands:
+        return CheckResult(
+            "vault_continuity",
+            "skip",
+            time.monotonic() - t0,
+            "agent-vault not installed in this footprint",
+        )
     readiness_budget = remaining_budget(deadline, cap=10.0)
     if readiness_budget is None:
         return CheckResult("vault_continuity", "fail", time.monotonic() - t0, "budget exceeded")
@@ -759,70 +687,86 @@ def check_dispatch_and_handoff(
     env: Mapping[str, str],
     project: str | None = None,
     deadline: float,
+    expected_commands: Sequence[str] | None = None,
 ) -> CheckResult:
     t0 = time.monotonic()
     if remaining_budget(deadline, cap=1.0) is None:
         return CheckResult("dispatch_and_handoff", "fail", time.monotonic() - t0, "budget exceeded")
+    expect_dispatch = expected_commands is None or "agent-dispatch" in expected_commands
+    expect_worktrees = expected_commands is None or "agent-worktrees" in expected_commands
+    if not expect_dispatch and not expect_worktrees:
+        return CheckResult(
+            "dispatch_and_handoff",
+            "skip",
+            time.monotonic() - t0,
+            "neither agent-dispatch nor agent-worktrees installed in this footprint",
+        )
     details: dict[str, Any] = {}
     failures: list[str] = []
     warnings: list[str] = []
     anchor = resolve_anchor(env, project, deadline=deadline)
 
-    ad = shutil.which("agent-dispatch", path=env.get("PATH"))
-    if ad:
-        ad_budget = remaining_budget(deadline, cap=15.0)
-        if ad_budget is None:
-            return CheckResult("dispatch_and_handoff", "fail", time.monotonic() - t0, "budget exceeded", details)
-        rc, out, err, err_msg = run_cmd([ad, "health"], env=env, timeout=ad_budget)
-        health = extract_json(out) if err_msg is None and rc == 0 else None
-        if isinstance(health, dict):
-            raw_backlog = health.get("backlog")
-            backlog: dict[str, Any] = raw_backlog if isinstance(raw_backlog, dict) else {}
-            details["dispatch_backlog"] = backlog
-            held_gone = backlog.get("held_gone", 0)
-            dead_letter = backlog.get("dead_letter", 0)
-            if isinstance(held_gone, int) and held_gone > 0:
-                failures.append(f"agent-dispatch has {held_gone} held_gone orphaned task(s)")
-            if isinstance(dead_letter, int) and dead_letter > 0:
-                warnings.append(f"agent-dispatch dead_letter={dead_letter}")
-        else:
-            ir_budget = remaining_budget(deadline, cap=10.0)
-            if ir_budget is None:
+    if expect_dispatch:
+        ad = shutil.which("agent-dispatch", path=env.get("PATH"))
+        if ad:
+            ad_budget = remaining_budget(deadline, cap=15.0)
+            if ad_budget is None:
                 return CheckResult("dispatch_and_handoff", "fail", time.monotonic() - t0, "budget exceeded", details)
-            rc_ir, out_ir, _e, err_ir = run_cmd([ad, "installer-readiness"], env=env, timeout=ir_budget)
-            ir = extract_json(out_ir) if err_ir is None and rc_ir == 0 else None
-            ir_state = ir.get("state") if isinstance(ir, dict) else None
-            details["dispatch_health_error"] = (err_msg or err or out).strip()[:200]
-            details["dispatch_readiness"] = ir
-            if ir_state not in INACTIVE_READINESS_STATES:
-                failures.append(f"agent-dispatch health failed: {details['dispatch_health_error'][:120]}")
-    else:
-        failures.append("agent-dispatch not on PATH")
-
-    aw = shutil.which("agent-worktrees", path=env.get("PATH"))
-    if aw and anchor is not None:
-        hc_budget = remaining_budget(deadline, cap=25.0)
-        if hc_budget is None:
-            return CheckResult("dispatch_and_handoff", "fail", time.monotonic() - t0, "budget exceeded", details)
-        rc_h, out_h, err_h, err_msg_h = run_cmd(
-            [aw, "handoffs-check", "--all", "--json"], cwd=anchor, env=env, timeout=hc_budget,
-        )
-        hc = extract_json(out_h) if err_msg_h is None and rc_h == 0 else None
-        if isinstance(hc, dict):
-            found_count = hc.get("found", 0)
-            details["handoffs_check"] = {
-                "checked": hc.get("checked"),
-                "found": found_count,
-                "findings": hc.get("findings", [])[:5],
-            }
-            if isinstance(found_count, int) and found_count > 0:
-                warnings.append(f"handoffs-check found {found_count} stale/misaligned head(s)")
+            rc, out, err, err_msg = run_cmd([ad, "health"], env=env, timeout=ad_budget)
+            health = extract_json(out) if err_msg is None and rc == 0 else None
+            if isinstance(health, dict):
+                raw_backlog = health.get("backlog")
+                backlog: dict[str, Any] = raw_backlog if isinstance(raw_backlog, dict) else {}
+                details["dispatch_backlog"] = backlog
+                held_gone = backlog.get("held_gone", 0)
+                dead_letter = backlog.get("dead_letter", 0)
+                if isinstance(held_gone, int) and held_gone > 0:
+                    failures.append(f"agent-dispatch has {held_gone} held_gone orphaned task(s)")
+                if isinstance(dead_letter, int) and dead_letter > 0:
+                    warnings.append(f"agent-dispatch dead_letter={dead_letter}")
+            else:
+                ir_budget = remaining_budget(deadline, cap=10.0)
+                if ir_budget is None:
+                    return CheckResult("dispatch_and_handoff", "fail", time.monotonic() - t0, "budget exceeded", details)
+                rc_ir, out_ir, _e, err_ir = run_cmd([ad, "installer-readiness"], env=env, timeout=ir_budget)
+                ir = extract_json(out_ir) if err_ir is None and rc_ir == 0 else None
+                ir_state = ir.get("state") if isinstance(ir, dict) else None
+                details["dispatch_health_error"] = (err_msg or err or out).strip()[:200]
+                details["dispatch_readiness"] = ir
+                if ir_state not in INACTIVE_READINESS_STATES:
+                    failures.append(f"agent-dispatch health failed: {details['dispatch_health_error'][:120]}")
         else:
-            failures.append(f"handoffs-check failed: {(err_msg_h or err_h or out_h).strip()[:120]}")
-    elif not aw:
-        failures.append("agent-worktrees not on PATH")
+            failures.append("agent-dispatch not on PATH")
     else:
-        details["handoffs_check"] = {"skipped": "no adopted project anchor resolved"}
+        details["dispatch"] = {"skipped": "agent-dispatch not installed in this footprint"}
+
+    if expect_worktrees:
+        aw = shutil.which("agent-worktrees", path=env.get("PATH"))
+        if aw and anchor is not None:
+            hc_budget = remaining_budget(deadline, cap=25.0)
+            if hc_budget is None:
+                return CheckResult("dispatch_and_handoff", "fail", time.monotonic() - t0, "budget exceeded", details)
+            rc_h, out_h, err_h, err_msg_h = run_cmd(
+                [aw, "handoffs-check", "--all", "--json"], cwd=anchor, env=env, timeout=hc_budget,
+            )
+            hc = extract_json(out_h) if err_msg_h is None and rc_h == 0 else None
+            if isinstance(hc, dict):
+                found_count = hc.get("found", 0)
+                details["handoffs_check"] = {
+                    "checked": hc.get("checked"),
+                    "found": found_count,
+                    "findings": hc.get("findings", [])[:5],
+                }
+                if isinstance(found_count, int) and found_count > 0:
+                    warnings.append(f"handoffs-check found {found_count} stale/misaligned head(s)")
+            else:
+                failures.append(f"handoffs-check failed: {(err_msg_h or err_h or out_h).strip()[:120]}")
+        elif not aw:
+            failures.append("agent-worktrees not on PATH")
+        else:
+            details["handoffs_check"] = {"skipped": "no adopted project anchor resolved"}
+    else:
+        details["handoffs_check"] = {"skipped": "agent-worktrees not installed in this footprint"}
 
     if failures:
         status = "fail"
@@ -832,32 +776,14 @@ def check_dispatch_and_handoff(
         summary = "; ".join(warnings)
     else:
         status = "pass"
-        checked = details.get("handoffs_check", {}).get("checked", 0)
-        summary = f"dispatch healthy (0 held_gone), handoffs-check clean ({checked} checked)"
+        parts: list[str] = []
+        if expect_dispatch:
+            parts.append("dispatch healthy (0 held_gone)")
+        if expect_worktrees:
+            checked = details.get("handoffs_check", {}).get("checked", 0)
+            parts.append(f"handoffs-check clean ({checked} checked)")
+        summary = ", ".join(parts) or "dispatch/handoff checks skipped"
     return CheckResult("dispatch_and_handoff", status, time.monotonic() - t0, summary, details)
-
-
-def list_local_wt_mux_sessions(
-    env: Mapping[str, str],
-    *,
-    deadline: float | None = None,
-) -> tuple[list[str] | None, str | None]:
-    """Return ``(wt_sessions, error)`` distinguishing no-server from mux query failures."""
-    mux = shutil.which("psmux" if os.name == "nt" else "tmux", path=env.get("PATH"))
-    if not mux:
-        return [], None
-    budget = 8.0 if deadline is None else remaining_budget(deadline, cap=8.0)
-    if budget is None:
-        return None, "budget exceeded before mux session inspection"
-    rc, out, err, err_msg = run_cmd([mux, "list-sessions", "-F", "#{session_name}"], env=env, timeout=budget)
-    if err_msg is not None:
-        return None, f"mux list-sessions failed: {err_msg}"
-    if rc == 0:
-        return [line.strip() for line in out.splitlines() if line.strip().startswith("wt-")], None
-    combined = f"{err}\n{out}".lower()
-    if any(marker in combined for marker in _NO_MUX_SERVER_MARKERS):
-        return [], None
-    return None, f"mux list-sessions exited rc={rc}: {(err or out).strip()[:160]}"
 
 
 def check_bridge_and_live_sessions(
@@ -865,8 +791,16 @@ def check_bridge_and_live_sessions(
     env: Mapping[str, str],
     project: str | None = None,
     deadline: float,
+    expected_commands: Sequence[str] | None = None,
 ) -> CheckResult:
     t0 = time.monotonic()
+    if expected_commands is not None and "agent-bridge" not in expected_commands:
+        return CheckResult(
+            "bridge_and_live_sessions",
+            "skip",
+            time.monotonic() - t0,
+            "agent-bridge not installed in this footprint",
+        )
     if remaining_budget(deadline, cap=1.0) is None:
         return CheckResult("bridge_and_live_sessions", "fail", time.monotonic() - t0, "budget exceeded")
     ab = shutil.which("agent-bridge", path=env.get("PATH"))
@@ -922,7 +856,10 @@ def check_bridge_and_live_sessions(
     if isinstance(list_doc, dict) and list_doc.get("complete") is False:
         warnings.append("bridge inventory incomplete (complete=false)")
     if mux_err is not None:
-        issues.append(f"mux session inspection failed: {mux_err}")
+        if os.name == "nt" and "unavailable" in mux_err.lower():
+            warnings.append(mux_err)
+        else:
+            issues.append(f"mux session inspection failed: {mux_err}")
     elif local_wt_mux and len(live_bridges) == 0:
         issues.append(
             f"live bridges list is empty despite {len(local_wt_mux)} active local wt-* mux session(s)"

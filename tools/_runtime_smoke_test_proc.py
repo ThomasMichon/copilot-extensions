@@ -1,0 +1,503 @@
+"""Process, footprint-discovery, and passive mux helpers for runtime_smoke_test."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+SCHEMA = "copilot-extensions.runtime-smoke-test"
+VERSION = 1
+
+SUITE_COMMANDS: tuple[str, ...] = (
+    "worktree-manager",
+    "agent-worktrees",
+    "agent-bridge",
+    "agent-dispatch",
+    "agent-vault",
+    "agent-mcp",
+    "agent-ssh",
+)
+
+READINESS_COMMANDS: tuple[str, ...] = (
+    "agent-worktrees",
+    "agent-bridge",
+    "agent-dispatch",
+    "agent-vault",
+    "agent-mcp",
+)
+
+INACTIVE_READINESS_STATES: frozenset[str] = frozenset({
+    "not-configured",
+    "disabled",
+    "optional-absent",
+    "configuration-empty",
+})
+
+BENIGN_READINESS_STATES: frozenset[str] = frozenset({"ready"}) | INACTIVE_READINESS_STATES
+
+INSTALL_ROOTS: tuple[str, ...] = (
+    ".worktree-manager",
+    ".agent-worktrees",
+    ".agent-bridge",
+    ".agent-dispatch",
+    ".agent-vault",
+    ".agent-mcp",
+    ".agent-ssh",
+    ".agent-logger",
+    ".agent-machines",
+    ".agent-codespaces",
+    ".agent-containers",
+    ".agent-pull-requests",
+)
+
+TRACEBACK_MARKERS: tuple[str, ...] = (
+    "Traceback (most recent call last):",
+    "ModuleNotFoundError:",
+    "ImportError:",
+    "SyntaxError:",
+    "AttributeError:",
+    "Unhandled exception",
+)
+
+_NO_MUX_SERVER_MARKERS: tuple[str, ...] = (
+    "no server running",
+    "failed to connect to server",
+    "error connecting to",
+    "no such file or directory",
+    "no sessions",
+    "can't find server",
+)
+
+_PROJECT_KEY_RE = re.compile(r"^  ([A-Za-z0-9][A-Za-z0-9._-]*):\s*(?:#.*)?$")
+_KNOWLEDGE_ONLY_RE = re.compile(r"^\s*knowledge_only\s*:\s*(true|yes)\s*(?:#.*)?$", re.IGNORECASE)
+_PSMUX_NAMESPACE_RE = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
+_PSMUX_KEY_RE = re.compile(r"^[A-Za-z0-9]{16,128}$")
+_PSMUX_MAX_FILES = 256
+_PSMUX_MAX_BYTES = 4096
+_PSMUX_QUERY = b"display-message -p '#{session_name}'\n"
+
+
+@dataclass
+class CheckResult:
+    name: str
+    status: str  # "pass" | "warn" | "fail" | "skip"
+    duration_seconds: float
+    summary: str
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "status": self.status,
+            "duration_seconds": round(self.duration_seconds, 3),
+            "summary": self.summary,
+            "details": self.details,
+        }
+
+
+def home_dir(env: Mapping[str, str]) -> Path:
+    raw = env.get("HOME") or env.get("USERPROFILE")
+    return Path(raw) if raw else Path.home()
+
+
+def remaining_budget(deadline: float, *, cap: float, reserve: float = 0.0) -> float | None:
+    """Return bounded remaining seconds until ``deadline - reserve``, or ``None`` if expired."""
+    left = deadline - time.monotonic() - reserve
+    if left <= 0.0:
+        return None
+    return min(cap, left)
+
+
+def _terminate_probe_tree(proc: subprocess.Popen[str]) -> str | None:
+    """Terminate only the probe-owned process tree created by ``run_cmd``."""
+    errors: list[str] = []
+    if sys.platform != "win32":
+        killpg = getattr(os, "killpg", None)
+        sigterm = getattr(signal, "SIGTERM", None)
+        sigkill = getattr(signal, "SIGKILL", None)
+        if callable(killpg) and sigterm is not None:
+            try:
+                killpg(proc.pid, sigterm)
+            except ProcessLookupError:
+                pass
+            except OSError as exc:
+                errors.append(f"SIGTERM pgid {proc.pid}: {exc}")
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+            group_alive = proc.poll() is None
+            if not group_alive:
+                try:
+                    killpg(proc.pid, 0)
+                    group_alive = True
+                except ProcessLookupError:
+                    group_alive = False
+                except OSError:
+                    group_alive = False
+            if group_alive and sigkill is not None:
+                try:
+                    killpg(proc.pid, sigkill)
+                except ProcessLookupError:
+                    pass
+                except OSError as exc:
+                    errors.append(f"SIGKILL pgid {proc.pid}: {exc}")
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError as exc:
+                errors.append(f"kill pid {proc.pid}: {exc}")
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                errors.append(f"pid {proc.pid} did not exit after SIGKILL")
+    else:
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            tk = subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5.0,
+                stdin=subprocess.DEVNULL,
+                creationflags=no_win,
+                check=False,
+            )
+            if tk.returncode != 0 and proc.poll() is None:
+                errors.append(f"taskkill rc={tk.returncode}: {(tk.stderr or tk.stdout).strip()[:120]}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            errors.append(f"taskkill failed: {exc}")
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError as exc:
+                errors.append(f"kill pid {proc.pid}: {exc}")
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            errors.append(f"pid {proc.pid} did not exit after tree termination")
+
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    if proc.poll() is None:
+        return "; ".join(errors) if errors else f"pid {proc.pid} still running"
+    return "; ".join(errors) if errors else None
+
+
+def run_cmd(
+    argv: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    timeout: float = 20.0,
+    stdin_text: str | None = None,
+) -> tuple[int | None, str, str, str | None]:
+    """Run a command fail-closed with process-tree containment and bounded timeout cleanup."""
+    effective_timeout = max(0.5, timeout)
+    kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "stdin": subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if cwd is not None:
+        kwargs["cwd"] = str(cwd)
+    if env is not None:
+        kwargs["env"] = dict(env)
+    if sys.platform != "win32":
+        kwargs["start_new_session"] = True
+    else:
+        kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    try:
+        proc = subprocess.Popen(list(argv), **kwargs)
+    except OSError as exc:
+        return None, "", "", f"launch failed: {exc}"
+    try:
+        out, err = proc.communicate(input=stdin_text, timeout=effective_timeout)
+        return proc.returncode, out or "", err or "", None
+    except subprocess.TimeoutExpired:
+        cleanup_err = _terminate_probe_tree(proc)
+        if cleanup_err:
+            return None, "", "", f"timed out after {timeout:.1f}s (cleanup incomplete: {cleanup_err})"
+        return None, "", "", f"timed out after {timeout:.1f}s"
+    except OSError as exc:
+        _terminate_probe_tree(proc)
+        return None, "", "", f"execution failed: {exc}"
+
+
+def extract_json(text: str) -> Any:
+    """Parse JSON from stdout, tolerating leading non-JSON warning/banner lines."""
+    stripped = text.strip()
+    if not stripped:
+        return None
+    try:
+        return json.loads(stripped)
+    except ValueError:
+        pass
+    for idx, ch in enumerate(stripped):
+        if ch in "{[":
+            try:
+                return json.loads(stripped[idx:])
+            except ValueError:
+                continue
+    return None
+
+
+def _has_runtime_metadata(home: Path, cmd: str) -> bool:
+    root = home / f".{cmd}"
+    if (root / "current-version").is_file() or (root / "versions").is_dir() or (root / "bin").is_dir():
+        return True
+    if cmd == "agent-worktrees" and (root / "projects.yaml").is_file():
+        return True
+    plugin_dir = home / ".copilot" / "installed-plugins" / "copilot-extensions" / cmd
+    if plugin_dir.is_dir():
+        return True
+    if os.name != "nt":
+        systemd_user = home / ".config" / "systemd" / "user"
+        for wants in ("default.target.wants", "multi-user.target.wants"):
+            unit_link = systemd_user / wants / f"{cmd}.service"
+            if unit_link.exists() or unit_link.is_symlink():
+                return True
+    return False
+
+
+def discover_expected_suite_commands(home: Path, env: Mapping[str, str]) -> list[str]:
+    """Derive installed suite components from footprint metadata and PATH (supports subsets)."""
+    expected: list[str] = []
+    path_val = env.get("PATH")
+    for cmd in SUITE_COMMANDS:
+        if _has_runtime_metadata(home, cmd) or shutil.which(cmd, path=path_val) is not None:
+            expected.append(cmd)
+    return expected
+
+
+def discover_default_project(home: Path) -> str | None:
+    """Read the first registered project key from ``~/.agent-worktrees/projects.yaml``."""
+    projects_file = home / ".agent-worktrees" / "projects.yaml"
+    if not projects_file.is_file():
+        return None
+    try:
+        lines = projects_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    in_projects = False
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not line.startswith((" ", "\t")):
+            in_projects = stripped.startswith("projects:")
+            continue
+        if in_projects:
+            match = _PROJECT_KEY_RE.match(line)
+            if match:
+                return match.group(1)
+    return None
+
+
+def is_project_knowledge_only(anchor: Path | None) -> bool:
+    """Return True when ``<anchor>/.agent-worktrees/config.yaml`` declares ``knowledge_only: true``."""
+    if anchor is None:
+        return False
+    cfg = anchor / ".agent-worktrees" / "config.yaml"
+    if not cfg.is_file():
+        return False
+    try:
+        for line in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+            if _KNOWLEDGE_ONLY_RE.match(line):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def resolve_anchor(
+    env: Mapping[str, str],
+    project: str | None,
+    *,
+    deadline: float | None = None,
+) -> Path | None:
+    if not project:
+        return None
+    aw = shutil.which("agent-worktrees", path=env.get("PATH"))
+    if aw:
+        budget = 15.0 if deadline is None else remaining_budget(deadline, cap=15.0)
+        if budget is not None:
+            rc, out, _err, err_msg = run_cmd([aw, "repos", "find", project], env=env, timeout=budget)
+            if err_msg is None and rc == 0:
+                for line in out.splitlines():
+                    candidate = Path(line.strip())
+                    if candidate.is_dir():
+                        return candidate
+    fallback = home_dir(env) / "src" / project
+    return fallback if fallback.is_dir() else None
+
+
+def _read_regular_ascii(path: Path) -> str:
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{path.name} is not a regular file")
+    with path.open("rb") as stream:
+        raw = stream.read(_PSMUX_MAX_BYTES + 1)
+    if not raw or len(raw) > _PSMUX_MAX_BYTES:
+        raise ValueError(f"{path.name} exceeds size bounds")
+    return raw.decode("ascii").strip()
+
+
+def _passive_windows_psmux_sessions(
+    env: Mapping[str, str],
+    *,
+    deadline: float,
+) -> tuple[list[str] | None, str | None]:
+    """Passively observe live ``wt-*`` PSMux sessions via native rendezvous IPC (no CLI spawn)."""
+    raw_dir = env.get("PSMUX_DATA_DIR")
+    if raw_dir is not None:
+        if not raw_dir.strip() or not Path(raw_dir.strip()).is_absolute():
+            return None, "invalid PSMUX_DATA_DIR for passive Windows mux observation"
+        data_dir = Path(raw_dir.strip())
+    else:
+        data_dir = home_dir(env) / ".psmux"
+
+    namespace = env.get("COPILOT_DRIVER_PSMUX_NAMESPACE", "")
+    if namespace and not _PSMUX_NAMESPACE_RE.fullmatch(namespace):
+        return None, "invalid COPILOT_DRIVER_PSMUX_NAMESPACE for passive Windows mux observation"
+    prefix = f"{namespace}__" if namespace else ""
+
+    if not data_dir.exists():
+        return [], None
+    if not data_dir.is_dir():
+        return None, f"PSMux data path is not a directory: {data_dir}"
+
+    entries: list[str] = []
+    try:
+        with os.scandir(data_dir) as iterator:
+            for entry in iterator:
+                if remaining_budget(deadline, cap=1.0) is None:
+                    return None, "budget exceeded scanning PSMux registrations"
+                if len(entries) >= _PSMUX_MAX_FILES:
+                    return None, "PSMux registration directory exceeded bounded entry cap"
+                entries.append(entry.name)
+    except OSError as exc:
+        return None, f"failed to read PSMux registration dir: {exc}"
+
+    bases = sorted({
+        name[:-5]
+        for name in entries
+        if name.endswith(".port") and (not prefix or name.startswith(prefix))
+    })
+    if not bases:
+        return [], None
+
+    scheme = b"AU" + b"TH "
+    found: list[str] = []
+    unavailable_reasons: list[str] = []
+    for base in bases:
+        step = remaining_budget(deadline, cap=1.0)
+        if step is None:
+            return None, "budget exceeded querying PSMux native IPC"
+        port_file = data_dir / f"{base}.port"
+        key_file = data_dir / f"{base}.key"
+        if not key_file.exists():
+            continue
+        try:
+            port_text = _read_regular_ascii(port_file)
+            key_text = _read_regular_ascii(key_file)
+            if not port_text.isdecimal() or not (0 < int(port_text) < 65536):
+                raise ValueError(f"invalid port in {port_file.name}")
+            if not _PSMUX_KEY_RE.fullmatch(key_text):
+                raise ValueError(f"invalid key in {key_file.name}")
+            port = int(port_text)
+        except (OSError, ValueError) as exc:
+            unavailable_reasons.append(str(exc))
+            continue
+
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=step) as conn:
+                conn.settimeout(step)
+                conn.sendall(scheme + key_text.encode("ascii") + b"\n" + _PSMUX_QUERY)
+                try:
+                    conn.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                buf = bytearray()
+                while True:
+                    left = remaining_budget(deadline, cap=1.0)
+                    if left is None:
+                        raise TimeoutError("PSMux IPC read timed out")
+                    conn.settimeout(left)
+                    chunk = conn.recv(min(1024, _PSMUX_MAX_BYTES + 1 - len(buf)))
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if len(buf) > _PSMUX_MAX_BYTES:
+                        raise ValueError("PSMux IPC response exceeded byte limit")
+            ack, sep, body = bytes(buf).partition(b"\n")
+            if not sep or ack.rstrip(b"\r") != b"OK":
+                unavailable_reasons.append(f"{base}: native IPC auth not confirmed")
+                continue
+            session_name = body.decode("utf-8", errors="replace").strip()
+            if session_name.startswith("wt-"):
+                found.append(session_name)
+        except ConnectionRefusedError:
+            continue
+        except (OSError, ValueError, TimeoutError) as exc:
+            unavailable_reasons.append(f"{base}: {exc}")
+
+    if not found and unavailable_reasons:
+        return None, f"passive Windows PSMux observation unavailable ({unavailable_reasons[0]})"
+    return found, None
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def list_local_wt_mux_sessions(
+    env: Mapping[str, str],
+    *,
+    deadline: float | None = None,
+) -> tuple[list[str] | None, str | None]:
+    """Return ``(wt_sessions, error)`` passively without invoking cleanup-bearing PSMux CLI."""
+    effective_deadline = (time.monotonic() + 8.0) if deadline is None else deadline
+    if _is_windows():
+        return _passive_windows_psmux_sessions(env, deadline=effective_deadline)
+
+    mux = shutil.which("tmux", path=env.get("PATH"))
+    if not mux:
+        return [], None
+    budget = remaining_budget(effective_deadline, cap=8.0)
+    if budget is None:
+        return None, "budget exceeded before mux session inspection"
+    rc, out, err, err_msg = run_cmd([mux, "list-sessions", "-F", "#{session_name}"], env=env, timeout=budget)
+    if err_msg is not None:
+        return None, f"mux list-sessions failed: {err_msg}"
+    if rc == 0:
+        return [line.strip() for line in out.splitlines() if line.strip().startswith("wt-")], None
+    combined = f"{err}\n{out}".lower()
+    if any(marker in combined for marker in _NO_MUX_SERVER_MARKERS):
+        return [], None
+    return None, f"mux list-sessions exited rc={rc}: {(err or out).strip()[:160]}"

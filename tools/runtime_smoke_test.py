@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import json
 import os
 import platform
@@ -21,6 +22,7 @@ import shlex
 import shutil
 import socket
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Mapping, Sequence
@@ -31,13 +33,15 @@ _TOOLS_DIR = Path(__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
-import _runtime_smoke_test_probes as _probes
-from _runtime_smoke_test_probes import (
+import _runtime_smoke_test_probes as _probes  # noqa: E402
+import _runtime_smoke_test_proc as _proc  # noqa: E402
+from _runtime_smoke_test_probes import (  # noqa: E402
     SCHEMA,
     SUITE_COMMANDS,
     TRACEBACK_MARKERS,
     VERSION,
     CheckResult,
+    _NO_MUX_SERVER_MARKERS,
     analyze_picker_captures,
     check_aliases_and_contexts,
     check_bridge_and_live_sessions,
@@ -47,11 +51,15 @@ from _runtime_smoke_test_probes import (
     check_vault_continuity,
     detect_version_drift,
     discover_default_project,
+    discover_expected_suite_commands,
     extract_json,
     home_dir,
+    is_project_knowledge_only,
+    list_local_wt_mux_sessions,
     remaining_budget,
     resolve_anchor,
     run_cmd,
+    validate_doctor_report,
 )
 
 __all__ = [
@@ -73,9 +81,13 @@ __all__ = [
     "check_vault_continuity",
     "detect_version_drift",
     "discover_default_project",
+    "discover_expected_suite_commands",
+    "is_project_knowledge_only",
+    "list_local_wt_mux_sessions",
     "main",
     "run_cmd",
     "run_smoke_test",
+    "validate_doctor_report",
 ]
 
 _CLEANUP_RESERVE_SECONDS = 3.0
@@ -115,13 +127,85 @@ def _inspect_pane_state(
     return True, int(parts[1]), None
 
 
+def _cleanup_disposable_mux(
+    mux: str,
+    socket_name: str,
+    session_name: str,
+    *,
+    env: Mapping[str, str],
+) -> tuple[bool, str | None]:
+    """Terminate only the probe-owned disposable mux session and confirm cleanup."""
+    rc, out, err, err_msg = run_cmd(
+        [mux, "-L", socket_name, "kill-session", "-t", session_name],
+        env=env,
+        timeout=5.0,
+    )
+    if err_msg is None and rc == 0:
+        return True, None
+    combined = f"{err}\n{out}".lower()
+    if err_msg is None and any(marker in combined for marker in _NO_MUX_SERVER_MARKERS):
+        return True, None
+    detail = err_msg or (err or out).strip()[:160] or f"rc={rc}"
+    return False, detail
+
+
+def _apply_cleanup_status(
+    result: CheckResult,
+    *,
+    started: bool,
+    mux: str,
+    socket_name: str,
+    session_name: str,
+    env: Mapping[str, str],
+) -> CheckResult:
+    if not started:
+        return result
+    ok, err = _cleanup_disposable_mux(mux, socket_name, session_name, env=env)
+    details = dict(result.details)
+    details["cleanup_ok"] = ok
+    details["cleanup_socket"] = socket_name
+    details["cleanup_session"] = session_name
+    if not ok:
+        details["cleanup_error"] = err
+        msg = (
+            f"disposable mux cleanup unconfirmed for socket={socket_name} "
+            f"session={session_name}: {err}"
+        )
+        summary = msg if result.status == "pass" else f"{result.summary}; {msg}"
+        return CheckResult(result.name, "fail", result.duration_seconds, summary, details)
+    return CheckResult(result.name, result.status, result.duration_seconds, result.summary, details)
+
+
+def _is_pending_seed_plan(
+    plan: Mapping[str, Any],
+    launch_spec: Mapping[str, Any],
+    raw_cmd: Sequence[str],
+) -> tuple[bool, str | None]:
+    """Return True when a resolve plan would deliver/consume a staged prompt seed."""
+    seed_id = launch_spec.get("seed_id") or plan.get("seed_id")
+    seed_label = str(seed_id) if seed_id else None
+    if bool(launch_spec.get("seed_pending")) or bool(plan.get("seed_pending")):
+        return True, seed_label
+    if any("launch_seed_exec" in tok for tok in raw_cmd):
+        return True, seed_label or "launch_seed_exec"
+    return False, None
+
+
 def check_picker_tui_probe(
     *,
     env: Mapping[str, str],
     project: str | None,
     deadline: float,
+    expected_commands: Sequence[str] | None = None,
 ) -> CheckResult:
     t0 = time.monotonic()
+    if expected_commands is not None and "worktree-manager" not in expected_commands:
+        return CheckResult(
+            "picker_tui_probe",
+            "skip",
+            time.monotonic() - t0,
+            "worktree-manager not installed in this footprint",
+        )
     if remaining_budget(deadline, cap=1.0, reserve=_CLEANUP_RESERVE_SECONDS) is None:
         return CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, "budget exceeded")
     wm = shutil.which("worktree-manager", path=env.get("PATH"))
@@ -138,130 +222,189 @@ def check_picker_tui_probe(
     launch_argv = [wm, "--project", project] if project else [wm]
     captures: list[str] = []
     started = False
-    try:
-        start_budget = remaining_budget(deadline, cap=10.0, reserve=_CLEANUP_RESERVE_SECONDS)
-        if start_budget is None:
-            return CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, "budget exceeded")
-        rc_k, _ok, err_k, err_msg_k = run_cmd(
-            [mux, "-L", socket_name, "new-session", "-d", "-s", keepalive_session, "-x", "140", "-y", "40", "sleep", "60"],
-            env=env,
-            timeout=start_budget,
-        )
-        if err_msg_k is not None or rc_k != 0:
-            return CheckResult(
-                "picker_tui_probe",
-                "fail",
-                time.monotonic() - t0,
-                f"failed to start disposable mux for Picker: {err_msg_k or err_k.strip()[:160]}",
-            )
-        started = True
-        opt_budget = remaining_budget(deadline, cap=5.0, reserve=_CLEANUP_RESERVE_SECONDS)
-        if opt_budget is None:
-            return CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, "budget exceeded")
-        run_cmd([mux, "-L", socket_name, "set-option", "-g", "remain-on-exit", "on"], env=env, timeout=opt_budget)
+    probe_env = dict(env)
 
-        win_budget = remaining_budget(deadline, cap=10.0, reserve=_CLEANUP_RESERVE_SECONDS)
-        if win_budget is None:
-            return CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, "budget exceeded")
-        rc, _out, err, err_msg = run_cmd(
-            [mux, "-L", socket_name, "new-window", "-t", keepalive_session, "-n", picker_window, *launch_argv],
-            env=env,
-            timeout=win_budget,
-        )
-        if err_msg is not None or rc != 0:
-            return CheckResult(
-                "picker_tui_probe",
-                "fail",
-                time.monotonic() - t0,
-                f"failed to launch Picker in disposable mux: {err_msg or err.strip()[:160]}",
+    with contextlib.ExitStack() as stack:
+        if os.name == "nt":
+            probe_env["PSMUX_DATA_DIR"] = stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="ce-smoke-psmux-")
             )
+            probe_env["COPILOT_DRIVER_PSMUX_NAMESPACE"] = socket_name
 
-        initial = ""
-        wait_end = min(deadline - _CLEANUP_RESERVE_SECONDS, time.monotonic() + 8.0)
-        while time.monotonic() < wait_end:
-            time.sleep(min(0.75, max(0.1, wait_end - time.monotonic())))
-            cap_budget = remaining_budget(deadline, cap=5.0, reserve=_CLEANUP_RESERVE_SECONDS)
-            if cap_budget is None:
-                return CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, "budget exceeded")
-            rc_c, out_c, _e, err_c = run_cmd(
-                [mux, "-L", socket_name, "capture-pane", "-t", picker_target, "-p"],
-                env=env,
-                timeout=cap_budget,
-            )
-            if err_c is None and rc_c == 0 and out_c.strip():
-                initial = out_c
-                if len(out_c.strip().splitlines()) >= 4:
-                    break
-        if not initial:
-            return CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, "Picker produced no initial screen")
-        captures.append(initial)
-
-        dead, dead_rc, state_err = _inspect_pane_state(mux, socket_name, picker_target, env=env, deadline=deadline)
-        if state_err is not None:
-            return CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, state_err)
-        if dead:
-            return CheckResult(
-                "picker_tui_probe",
-                "fail",
-                time.monotonic() - t0,
-                f"Picker exited prematurely before pivot navigation (rc={dead_rc})",
-            )
-
-        for key in ("Right", "Right", "Down", "Left"):
-            send_budget = remaining_budget(deadline, cap=5.0, reserve=_CLEANUP_RESERVE_SECONDS)
-            if send_budget is None:
-                return CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, "budget exceeded during pivots")
-            rc_s, _os, err_s, err_msg_s = run_cmd(
-                [mux, "-L", socket_name, "send-keys", "-t", picker_target, key],
-                env=env,
-                timeout=send_budget,
-            )
-            if err_msg_s is not None or rc_s != 0:
-                return CheckResult(
-                    "picker_tui_probe",
-                    "fail",
-                    time.monotonic() - t0,
-                    f"Picker send-keys {key!r} failed: {err_msg_s or err_s.strip()[:160]}",
+        result: CheckResult | None = None
+        try:
+            start_budget = remaining_budget(deadline, cap=10.0, reserve=_CLEANUP_RESERVE_SECONDS)
+            if start_budget is None:
+                result = CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, "budget exceeded")
+            else:
+                rc_k, _ok, err_k, err_msg_k = run_cmd(
+                    [mux, "-L", socket_name, "new-session", "-d", "-s", keepalive_session, "-x", "140", "-y", "40", "sleep", "60"],
+                    env=probe_env,
+                    timeout=start_budget,
                 )
-            pause = remaining_budget(deadline, cap=0.8, reserve=_CLEANUP_RESERVE_SECONDS)
-            if pause is None:
-                return CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, "budget exceeded during pivots")
-            time.sleep(pause)
-            dead, dead_rc, state_err = _inspect_pane_state(mux, socket_name, picker_target, env=env, deadline=deadline)
-            if state_err is not None:
-                return CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, state_err)
-            if dead:
-                return CheckResult(
-                    "picker_tui_probe",
-                    "fail",
-                    time.monotonic() - t0,
-                    f"Picker crashed during pivot {key!r} (rc={dead_rc})",
-                )
-            cap_budget = remaining_budget(deadline, cap=5.0, reserve=_CLEANUP_RESERVE_SECONDS)
-            if cap_budget is None:
-                return CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, "budget exceeded during pivots")
-            rc_c, out_c, err_c_text, err_c = run_cmd(
-                [mux, "-L", socket_name, "capture-pane", "-t", picker_target, "-p"],
-                env=env,
-                timeout=cap_budget,
-            )
-            if err_c is not None or rc_c != 0 or not out_c.strip():
-                return CheckResult(
-                    "picker_tui_probe",
-                    "fail",
-                    time.monotonic() - t0,
-                    f"Picker capture-pane failed after {key!r}: {err_c or err_c_text.strip()[:160] or 'empty screen'}",
-                )
-            captures.append(out_c)
+                if err_msg_k is not None or rc_k != 0:
+                    result = CheckResult(
+                        "picker_tui_probe",
+                        "fail",
+                        time.monotonic() - t0,
+                        f"failed to start disposable mux for Picker: {err_msg_k or err_k.strip()[:160]}",
+                    )
+                else:
+                    started = True
 
-        quit_budget = remaining_budget(deadline, cap=3.0)
-        if quit_budget is not None:
-            run_cmd([mux, "-L", socket_name, "send-keys", "-t", picker_target, "q"], env=env, timeout=quit_budget)
-        status, summary, details = analyze_picker_captures(captures)
-        return CheckResult("picker_tui_probe", status, time.monotonic() - t0, summary, details)
-    finally:
-        if started:
-            run_cmd([mux, "-L", socket_name, "kill-session", "-t", keepalive_session], env=env, timeout=5.0)
+            if result is None:
+                opt_budget = remaining_budget(deadline, cap=5.0, reserve=_CLEANUP_RESERVE_SECONDS)
+                if opt_budget is None:
+                    result = CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, "budget exceeded")
+                else:
+                    run_cmd(
+                        [mux, "-L", socket_name, "set-option", "-g", "remain-on-exit", "on"],
+                        env=probe_env,
+                        timeout=opt_budget,
+                    )
+
+            if result is None:
+                win_budget = remaining_budget(deadline, cap=10.0, reserve=_CLEANUP_RESERVE_SECONDS)
+                if win_budget is None:
+                    result = CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, "budget exceeded")
+                else:
+                    rc, _out, err, err_msg = run_cmd(
+                        [mux, "-L", socket_name, "new-window", "-t", keepalive_session, "-n", picker_window, *launch_argv],
+                        env=probe_env,
+                        timeout=win_budget,
+                    )
+                    if err_msg is not None or rc != 0:
+                        result = CheckResult(
+                            "picker_tui_probe",
+                            "fail",
+                            time.monotonic() - t0,
+                            f"failed to launch Picker in disposable mux: {err_msg or err.strip()[:160]}",
+                        )
+
+            if result is None:
+                initial = ""
+                wait_end = min(deadline - _CLEANUP_RESERVE_SECONDS, time.monotonic() + 8.0)
+                while time.monotonic() < wait_end:
+                    time.sleep(min(0.75, max(0.1, wait_end - time.monotonic())))
+                    cap_budget = remaining_budget(deadline, cap=5.0, reserve=_CLEANUP_RESERVE_SECONDS)
+                    if cap_budget is None:
+                        result = CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, "budget exceeded")
+                        break
+                    rc_c, out_c, _e, err_c = run_cmd(
+                        [mux, "-L", socket_name, "capture-pane", "-t", picker_target, "-p"],
+                        env=probe_env,
+                        timeout=cap_budget,
+                    )
+                    if err_c is None and rc_c == 0 and out_c.strip():
+                        initial = out_c
+                        if len(out_c.strip().splitlines()) >= 4:
+                            break
+                if result is None and not initial:
+                    result = CheckResult(
+                        "picker_tui_probe", "fail", time.monotonic() - t0, "Picker produced no initial screen",
+                    )
+                elif result is None:
+                    captures.append(initial)
+
+            if result is None:
+                dead, dead_rc, state_err = _inspect_pane_state(
+                    mux, socket_name, picker_target, env=probe_env, deadline=deadline,
+                )
+                if state_err is not None:
+                    result = CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, state_err)
+                elif dead:
+                    result = CheckResult(
+                        "picker_tui_probe",
+                        "fail",
+                        time.monotonic() - t0,
+                        f"Picker exited prematurely before pivot navigation (rc={dead_rc})",
+                    )
+
+            if result is None:
+                for key in ("Right", "Right", "Down", "Left"):
+                    send_budget = remaining_budget(deadline, cap=5.0, reserve=_CLEANUP_RESERVE_SECONDS)
+                    if send_budget is None:
+                        result = CheckResult(
+                            "picker_tui_probe", "fail", time.monotonic() - t0, "budget exceeded during pivots",
+                        )
+                        break
+                    rc_s, _os, err_s, err_msg_s = run_cmd(
+                        [mux, "-L", socket_name, "send-keys", "-t", picker_target, key],
+                        env=probe_env,
+                        timeout=send_budget,
+                    )
+                    if err_msg_s is not None or rc_s != 0:
+                        result = CheckResult(
+                            "picker_tui_probe",
+                            "fail",
+                            time.monotonic() - t0,
+                            f"Picker send-keys {key!r} failed: {err_msg_s or err_s.strip()[:160]}",
+                        )
+                        break
+                    pause = remaining_budget(deadline, cap=0.8, reserve=_CLEANUP_RESERVE_SECONDS)
+                    if pause is None:
+                        result = CheckResult(
+                            "picker_tui_probe", "fail", time.monotonic() - t0, "budget exceeded during pivots",
+                        )
+                        break
+                    time.sleep(pause)
+                    dead, dead_rc, state_err = _inspect_pane_state(
+                        mux, socket_name, picker_target, env=probe_env, deadline=deadline,
+                    )
+                    if state_err is not None:
+                        result = CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, state_err)
+                        break
+                    if dead:
+                        result = CheckResult(
+                            "picker_tui_probe",
+                            "fail",
+                            time.monotonic() - t0,
+                            f"Picker crashed during pivot {key!r} (rc={dead_rc})",
+                        )
+                        break
+                    cap_budget = remaining_budget(deadline, cap=5.0, reserve=_CLEANUP_RESERVE_SECONDS)
+                    if cap_budget is None:
+                        result = CheckResult(
+                            "picker_tui_probe", "fail", time.monotonic() - t0, "budget exceeded during pivots",
+                        )
+                        break
+                    rc_c, out_c, err_c_text, err_c = run_cmd(
+                        [mux, "-L", socket_name, "capture-pane", "-t", picker_target, "-p"],
+                        env=probe_env,
+                        timeout=cap_budget,
+                    )
+                    if err_c is not None or rc_c != 0 or not out_c.strip():
+                        result = CheckResult(
+                            "picker_tui_probe",
+                            "fail",
+                            time.monotonic() - t0,
+                            f"Picker capture-pane failed after {key!r}: {err_c or err_c_text.strip()[:160] or 'empty screen'}",
+                        )
+                        break
+                    captures.append(out_c)
+
+            if result is None:
+                quit_budget = remaining_budget(deadline, cap=3.0)
+                if quit_budget is not None:
+                    run_cmd(
+                        [mux, "-L", socket_name, "send-keys", "-t", picker_target, "q"],
+                        env=probe_env,
+                        timeout=quit_budget,
+                    )
+                status, summary, details = analyze_picker_captures(captures)
+                result = CheckResult("picker_tui_probe", status, time.monotonic() - t0, summary, details)
+        finally:
+            if result is None:
+                result = CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, "picker probe aborted")
+            result = _apply_cleanup_status(
+                result,
+                started=started,
+                mux=mux,
+                socket_name=socket_name,
+                session_name=keepalive_session,
+                env=probe_env,
+            )
+        return result
 
 
 def check_launch_and_resume_probe(
@@ -271,8 +414,16 @@ def check_launch_and_resume_probe(
     include_resume: bool,
     resume_worktree: str | None,
     deadline: float,
+    expected_commands: Sequence[str] | None = None,
 ) -> CheckResult:
     t0 = time.monotonic()
+    if expected_commands is not None and "agent-worktrees" not in expected_commands:
+        return CheckResult(
+            "launch_and_resume_probe",
+            "skip",
+            time.monotonic() - t0,
+            "agent-worktrees not installed in this footprint",
+        )
     reserve = _CLEANUP_RESERVE_SECONDS if include_resume else 0.0
     if remaining_budget(deadline, cap=1.0, reserve=reserve) is None:
         return CheckResult("launch_and_resume_probe", "fail", time.monotonic() - t0, "budget exceeded")
@@ -347,6 +498,17 @@ def check_launch_and_resume_probe(
                 "agent-worktrees resolve did not return a valid 'cmd' list for --resume-worktree",
                 details,
             )
+        has_pending_seed, seed_id = _is_pending_seed_plan(plan, launch_spec, raw_cmd)
+        if has_pending_seed:
+            details["refused_seed_pending"] = True
+            details["seed_id"] = seed_id
+            return CheckResult(
+                "launch_and_resume_probe",
+                "warn",
+                time.monotonic() - t0,
+                "refused live resume probe: target worktree has a pending staged seed (seed_pending=true); staged intent left untouched",
+                details,
+            )
         probe_cmd = list(raw_cmd)
         raw_dir = launch_spec.get("work_dir")
         if isinstance(raw_dir, str) and Path(raw_dir).is_dir():
@@ -364,117 +526,155 @@ def check_launch_and_resume_probe(
     probe_window = "probe"
     probe_target = f"{keepalive_session}:{probe_window}"
     started = False
-    try:
-        start_budget = remaining_budget(deadline, cap=10.0, reserve=_CLEANUP_RESERVE_SECONDS)
-        if start_budget is None:
-            return CheckResult("launch_and_resume_probe", "fail", time.monotonic() - t0, "budget exceeded", details)
-        rc_k, _ok, err_k, err_msg_k = run_cmd(
-            [mux, "-L", socket_name, "new-session", "-d", "-s", keepalive_session, "sleep", "60"],
-            env=probe_env,
-            timeout=start_budget,
-        )
-        if err_msg_k is not None or rc_k != 0:
-            return CheckResult(
-                "launch_and_resume_probe",
-                "fail",
-                time.monotonic() - t0,
-                f"disposable resume mux server failed to start: {err_msg_k or err_k.strip()[:160]}",
-                details,
-            )
-        started = True
-        opt_budget = remaining_budget(deadline, cap=5.0, reserve=_CLEANUP_RESERVE_SECONDS)
-        if opt_budget is None:
-            return CheckResult("launch_and_resume_probe", "fail", time.monotonic() - t0, "budget exceeded", details)
-        run_cmd([mux, "-L", socket_name, "set-option", "-g", "remain-on-exit", "on"], env=probe_env, timeout=opt_budget)
 
-        win_budget = remaining_budget(deadline, cap=10.0, reserve=_CLEANUP_RESERVE_SECONDS)
-        if win_budget is None:
-            return CheckResult("launch_and_resume_probe", "fail", time.monotonic() - t0, "budget exceeded", details)
-        rc_m, _o, err_m, err_msg_m = run_cmd(
-            [mux, "-L", socket_name, "new-window", "-t", keepalive_session, "-n", probe_window, "-c", str(probe_cwd), *probe_cmd],
-            env=probe_env,
-            timeout=win_budget,
-        )
-        if err_msg_m is not None or rc_m != 0:
-            return CheckResult(
-                "launch_and_resume_probe",
-                "fail",
-                time.monotonic() - t0,
-                f"disposable resume mux probe window failed to start: {err_msg_m or err_m.strip()[:160]}",
-                details,
+    with contextlib.ExitStack() as stack:
+        if os.name == "nt":
+            probe_env["PSMUX_DATA_DIR"] = stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="ce-smoke-psmux-")
             )
-        wait_budget = remaining_budget(deadline, cap=4.0, reserve=_CLEANUP_RESERVE_SECONDS)
-        if wait_budget is None:
-            return CheckResult("launch_and_resume_probe", "fail", time.monotonic() - t0, "budget exceeded", details)
-        time.sleep(wait_budget)
+            probe_env["COPILOT_DRIVER_PSMUX_NAMESPACE"] = socket_name
 
-        pane_dead, pane_exit_code, state_err = _inspect_pane_state(
-            mux, socket_name, probe_target, env=probe_env, deadline=deadline,
-        )
-        details["resume_probe_ran"] = True
-        if state_err is not None or pane_dead is None:
-            return CheckResult(
-                "launch_and_resume_probe",
-                "fail",
-                time.monotonic() - t0,
-                state_err or "resume probe pane state unavailable",
-                details,
-            )
-        cap_budget = remaining_budget(deadline, cap=5.0, reserve=_CLEANUP_RESERVE_SECONDS)
-        if cap_budget is None:
-            return CheckResult("launch_and_resume_probe", "fail", time.monotonic() - t0, "budget exceeded", details)
-        rc_c, out_c, err_c_text, err_c = run_cmd(
-            [mux, "-L", socket_name, "capture-pane", "-t", probe_target, "-p"],
-            env=probe_env,
-            timeout=cap_budget,
-        )
-        if err_c is not None or rc_c != 0:
-            return CheckResult(
-                "launch_and_resume_probe",
-                "fail",
-                time.monotonic() - t0,
-                f"resume probe capture-pane failed: {err_c or err_c_text.strip()[:160]}",
-                details,
-            )
-        details["pane_dead"] = pane_dead
-        details["pane_exit_code"] = pane_exit_code
-        lines = [line for line in out_c.splitlines() if line.strip()]
-        details["capture_lines"] = len(lines)
-        if pane_dead and pane_exit_code != 0:
-            return CheckResult(
-                "launch_and_resume_probe",
-                "fail",
-                time.monotonic() - t0,
-                f"resume probe exited non-zero (rc={pane_exit_code})",
-                details,
-            )
-        for marker in TRACEBACK_MARKERS:
-            if marker in out_c:
-                return CheckResult(
-                    "launch_and_resume_probe",
-                    "fail",
-                    time.monotonic() - t0,
-                    f"resume probe hit crash marker: {marker}",
-                    details,
+        result: CheckResult | None = None
+        try:
+            start_budget = remaining_budget(deadline, cap=10.0, reserve=_CLEANUP_RESERVE_SECONDS)
+            if start_budget is None:
+                result = CheckResult("launch_and_resume_probe", "fail", time.monotonic() - t0, "budget exceeded", details)
+            else:
+                rc_k, _ok, err_k, err_msg_k = run_cmd(
+                    [mux, "-L", socket_name, "new-session", "-d", "-s", keepalive_session, "sleep", "60"],
+                    env=probe_env,
+                    timeout=start_budget,
                 )
-        if not lines:
-            return CheckResult(
-                "launch_and_resume_probe",
-                "fail",
-                time.monotonic() - t0,
-                "resume probe produced empty output",
-                details,
+                if err_msg_k is not None or rc_k != 0:
+                    result = CheckResult(
+                        "launch_and_resume_probe",
+                        "fail",
+                        time.monotonic() - t0,
+                        f"disposable resume mux server failed to start: {err_msg_k or err_k.strip()[:160]}",
+                        details,
+                    )
+                else:
+                    started = True
+
+            if result is None:
+                opt_budget = remaining_budget(deadline, cap=5.0, reserve=_CLEANUP_RESERVE_SECONDS)
+                if opt_budget is None:
+                    result = CheckResult("launch_and_resume_probe", "fail", time.monotonic() - t0, "budget exceeded", details)
+                else:
+                    run_cmd(
+                        [mux, "-L", socket_name, "set-option", "-g", "remain-on-exit", "on"],
+                        env=probe_env,
+                        timeout=opt_budget,
+                    )
+
+            if result is None:
+                win_budget = remaining_budget(deadline, cap=10.0, reserve=_CLEANUP_RESERVE_SECONDS)
+                if win_budget is None:
+                    result = CheckResult("launch_and_resume_probe", "fail", time.monotonic() - t0, "budget exceeded", details)
+                else:
+                    rc_m, _o, err_m, err_msg_m = run_cmd(
+                        [mux, "-L", socket_name, "new-window", "-t", keepalive_session, "-n", probe_window, "-c", str(probe_cwd), *probe_cmd],
+                        env=probe_env,
+                        timeout=win_budget,
+                    )
+                    if err_msg_m is not None or rc_m != 0:
+                        result = CheckResult(
+                            "launch_and_resume_probe",
+                            "fail",
+                            time.monotonic() - t0,
+                            f"disposable resume mux probe window failed to start: {err_msg_m or err_m.strip()[:160]}",
+                            details,
+                        )
+
+            if result is None:
+                wait_budget = remaining_budget(deadline, cap=4.0, reserve=_CLEANUP_RESERVE_SECONDS)
+                if wait_budget is None:
+                    result = CheckResult("launch_and_resume_probe", "fail", time.monotonic() - t0, "budget exceeded", details)
+                else:
+                    time.sleep(wait_budget)
+
+            if result is None:
+                pane_dead, pane_exit_code, state_err = _inspect_pane_state(
+                    mux, socket_name, probe_target, env=probe_env, deadline=deadline,
+                )
+                details["resume_probe_ran"] = True
+                if state_err is not None or pane_dead is None:
+                    result = CheckResult(
+                        "launch_and_resume_probe",
+                        "fail",
+                        time.monotonic() - t0,
+                        state_err or "resume probe pane state unavailable",
+                        details,
+                    )
+                else:
+                    cap_budget = remaining_budget(deadline, cap=5.0, reserve=_CLEANUP_RESERVE_SECONDS)
+                    if cap_budget is None:
+                        result = CheckResult("launch_and_resume_probe", "fail", time.monotonic() - t0, "budget exceeded", details)
+                    else:
+                        rc_c, out_c, err_c_text, err_c = run_cmd(
+                            [mux, "-L", socket_name, "capture-pane", "-t", probe_target, "-p"],
+                            env=probe_env,
+                            timeout=cap_budget,
+                        )
+                        if err_c is not None or rc_c != 0:
+                            result = CheckResult(
+                                "launch_and_resume_probe",
+                                "fail",
+                                time.monotonic() - t0,
+                                f"resume probe capture-pane failed: {err_c or err_c_text.strip()[:160]}",
+                                details,
+                            )
+                        else:
+                            details["pane_dead"] = pane_dead
+                            details["pane_exit_code"] = pane_exit_code
+                            lines = [line for line in out_c.splitlines() if line.strip()]
+                            details["capture_lines"] = len(lines)
+                            if pane_dead and pane_exit_code != 0:
+                                result = CheckResult(
+                                    "launch_and_resume_probe",
+                                    "fail",
+                                    time.monotonic() - t0,
+                                    f"resume probe exited non-zero (rc={pane_exit_code})",
+                                    details,
+                                )
+                            else:
+                                hit_marker = next((m for m in TRACEBACK_MARKERS if m in out_c), None)
+                                if hit_marker is not None:
+                                    result = CheckResult(
+                                        "launch_and_resume_probe",
+                                        "fail",
+                                        time.monotonic() - t0,
+                                        f"resume probe hit crash marker: {hit_marker}",
+                                        details,
+                                    )
+                                elif not lines:
+                                    result = CheckResult(
+                                        "launch_and_resume_probe",
+                                        "fail",
+                                        time.monotonic() - t0,
+                                        "resume probe produced empty output",
+                                        details,
+                                    )
+                                else:
+                                    result = CheckResult(
+                                        "launch_and_resume_probe",
+                                        "pass",
+                                        time.monotonic() - t0,
+                                        f"launch-plan and prompt-free disposable mux probe passed ({len(lines)} line(s))",
+                                        details,
+                                    )
+        finally:
+            if result is None:
+                result = CheckResult("launch_and_resume_probe", "fail", time.monotonic() - t0, "resume probe aborted", details)
+            result = _apply_cleanup_status(
+                result,
+                started=started,
+                mux=mux,
+                socket_name=socket_name,
+                session_name=keepalive_session,
+                env=probe_env,
             )
-        return CheckResult(
-            "launch_and_resume_probe",
-            "pass",
-            time.monotonic() - t0,
-            f"launch-plan and prompt-free disposable mux probe passed ({len(lines)} line(s))",
-            details,
-        )
-    finally:
-        if started:
-            run_cmd([mux, "-L", socket_name, "kill-session", "-t", keepalive_session], env=probe_env, timeout=5.0)
+        return result
 
 
 def summarize_overall(checks: Sequence[CheckResult]) -> str:
@@ -492,11 +692,16 @@ def run_smoke_test(args: argparse.Namespace, *, env: Mapping[str, str] | None = 
     t0 = time.monotonic()
     budget_seconds = min(300.0, float(args.timeout))
     deadline = t0 + budget_seconds
-    project: str | None = args.project if args.project else discover_default_project(home_dir(run_env))
+    home = home_dir(run_env)
+    project: str | None = args.project if args.project else discover_default_project(home)
     worktree_cwd = Path(args.worktree_cwd) if args.worktree_cwd else Path.cwd()
 
-    commands = list(SUITE_COMMANDS)
-    if project and project not in commands and shutil.which(project, path=run_env.get("PATH")):
+    expected_suite = discover_expected_suite_commands(home, run_env)
+    anchor = resolve_anchor(run_env, project, deadline=deadline)
+    knowledge_only = is_project_knowledge_only(anchor)
+
+    commands = list(expected_suite) if expected_suite else list(SUITE_COMMANDS)
+    if project and project not in commands and not knowledge_only:
         commands.append(project)
     for extra in args.extra_commands:
         if extra and extra not in commands:
@@ -509,20 +714,39 @@ def run_smoke_test(args: argparse.Namespace, *, env: Mapping[str, str] | None = 
             commands=commands,
             worktree_cwd=worktree_cwd,
             deadline=deadline,
+            knowledge_only_project=knowledge_only,
         ),
         check_services_and_convergence(
             env=run_env,
             drift_grace_seconds=float(args.drift_grace_seconds),
             deadline=deadline,
+            expected_commands=expected_suite,
         ),
-        check_vault_continuity(env=run_env, deadline=deadline),
-        check_dispatch_and_handoff(env=run_env, project=project, deadline=deadline),
-        check_bridge_and_live_sessions(env=run_env, project=project, deadline=deadline),
+        check_vault_continuity(env=run_env, deadline=deadline, expected_commands=expected_suite),
+        check_dispatch_and_handoff(
+            env=run_env,
+            project=project,
+            deadline=deadline,
+            expected_commands=expected_suite,
+        ),
+        check_bridge_and_live_sessions(
+            env=run_env,
+            project=project,
+            deadline=deadline,
+            expected_commands=expected_suite,
+        ),
     ]
     if args.skip_tui:
         checks.append(CheckResult("picker_tui_probe", "skip", 0.0, "skipped via --skip-tui"))
     else:
-        checks.append(check_picker_tui_probe(env=run_env, project=project, deadline=deadline))
+        checks.append(
+            check_picker_tui_probe(
+                env=run_env,
+                project=project,
+                deadline=deadline,
+                expected_commands=expected_suite,
+            )
+        )
 
     checks.append(
         check_launch_and_resume_probe(
@@ -531,6 +755,7 @@ def run_smoke_test(args: argparse.Namespace, *, env: Mapping[str, str] | None = 
             include_resume=bool(args.include_resume),
             resume_worktree=args.resume_worktree,
             deadline=deadline,
+            expected_commands=expected_suite,
         )
     )
 
@@ -597,16 +822,20 @@ def build_remote_ssh_command(args: argparse.Namespace) -> tuple[list[str], str]:
 
 
 def build_remote_stream_bootstrap() -> str:
-    """Bundle both stdlib modules into a self-contained script for ``python3 -`` over SSH."""
+    """Bundle all stdlib smoke-test modules into a self-contained script for ``python3 -`` over SSH."""
+    proc_path = Path(_proc.__file__ or (_TOOLS_DIR / "_runtime_smoke_test_proc.py"))
     probes_path = Path(_probes.__file__ or (_TOOLS_DIR / "_runtime_smoke_test_probes.py"))
+    proc_b64 = base64.b64encode(proc_path.read_bytes()).decode("ascii")
     probes_b64 = base64.b64encode(probes_path.read_bytes()).decode("ascii")
     cli_b64 = base64.b64encode(Path(__file__).read_bytes()).decode("ascii")
     return (
         "import base64, pathlib, sys, tempfile\n"
+        f"_u = base64.b64decode({proc_b64!r})\n"
         f"_p = base64.b64decode({probes_b64!r})\n"
         f"_c = base64.b64decode({cli_b64!r})\n"
         "with tempfile.TemporaryDirectory(prefix='ce-smoke-remote-') as _d:\n"
         "    _root = pathlib.Path(_d)\n"
+        "    (_root / '_runtime_smoke_test_proc.py').write_bytes(_u)\n"
         "    (_root / '_runtime_smoke_test_probes.py').write_bytes(_p)\n"
         "    (_root / 'runtime_smoke_test.py').write_bytes(_c)\n"
         "    sys.path.insert(0, str(_root))\n"

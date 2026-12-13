@@ -419,3 +419,340 @@ else:
     assert "configuration-empty" in res_v.summary
 
 
+def test_resume_probe_refuses_pending_seed_and_preserves_staged_intent(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    _make_stub(bin_dir, "agent-worktrees", "")
+    _make_stub(bin_dir, "copilot", "")
+    _make_stub(bin_dir, "psmux" if os.name == "nt" else "tmux", "")
+
+    staged_seed = tmp_path / "staged-seed.json"
+    staged_seed.write_text(json.dumps({"prompt": "real queued work"}), encoding="utf-8")
+    mux_invoked: list[list[str]] = []
+
+    def fake_run(argv: Any, **_kwargs: Any) -> tuple[int, str, str, str | None]:
+        parts = [str(p) for p in argv]
+        if "resolve" in parts:
+            return (
+                0,
+                json.dumps({
+                    "worktree": {"id": "wt-staged"},
+                    "launch": {
+                        "cmd": [sys.executable, "-m", "agent_worktrees.launch_seed_exec", "--seed-file", str(staged_seed)],
+                        "work_dir": str(tmp_path),
+                        "seed_pending": True,
+                        "seed_id": "seed-42",
+                        "seed_kind": "resume",
+                    },
+                }),
+                "",
+                None,
+            )
+        mux_invoked.append(parts)
+        return 0, "", "", None
+
+    monkeypatch.setattr(mod, "run_cmd", fake_run)
+    res = mod.check_launch_and_resume_probe(
+        env=_test_env(tmp_path, bin_dir),
+        project="demo-project",
+        include_resume=True,
+        resume_worktree="wt-staged",
+        deadline=time.monotonic() + 30.0,
+    )
+    assert res.status == "warn"
+    assert res.details["refused_seed_pending"] is True
+    assert res.details["seed_id"] == "seed-42"
+    assert res.details["resume_probe_ran"] is False
+    assert mux_invoked == []
+    assert json.loads(staged_seed.read_text(encoding="utf-8")) == {"prompt": "real queued work"}
+
+
+def test_run_cmd_timeout_terminates_child_process_tree(tmp_path: Path) -> None:
+    pid_file = tmp_path / "grandchild.pid"
+    wrapper_code = (
+        "import pathlib, subprocess, sys, time\n"
+        f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+        "time.sleep(60)\n"
+    )
+    rc, _out, _err, err_msg = mod.run_cmd([sys.executable, "-c", wrapper_code], timeout=0.8)
+    assert rc is None
+    assert err_msg is not None and "timed out" in err_msg
+    assert pid_file.is_file()
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    if os.name != "nt":
+        deadline = time.monotonic() + 3.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        assert not alive, f"grandchild pid {grandchild_pid} survived run_cmd timeout"
+
+
+def test_doctor_report_validation_catches_blocking_failures_and_malformed_json(tmp_path: Path) -> None:
+    valid_doc: dict[str, Any] = {
+        "prerequisites": [{"name": "git", "optional": False, "satisfied": True}],
+        "core": {"installed": True, "state": "installed"},
+        "plugin_alignment": {"source_kind": "local", "ok": True, "phantom": [], "published_prereq_gaps": []},
+        "repo_registration": {"ok": True, "problems": [], "unknown": []},
+    }
+    assert mod.validate_doctor_report(valid_doc) == []
+
+    # source_kind="none" is non-blocking per doctor_cli._alignment_blocking.
+    none_align = dict(valid_doc, plugin_alignment={"source_kind": "none", "ok": False})
+    assert mod.validate_doctor_report(none_align) == []
+
+    # Blocking repo_registration, plugin_alignment, core, and malformed JSON must fail.
+    bad_repo = dict(valid_doc, repo_registration={"ok": False, "problems": [{"repo": "broken-repo", "detail": "missing"}]})
+    assert any("repo_registration failed: broken-repo" in m for m in mod.validate_doctor_report(bad_repo))
+
+    bad_align = dict(valid_doc, plugin_alignment={"source_kind": "local", "ok": False, "phantom": ["ghost"]})
+    assert any("plugin_alignment failed" in m for m in mod.validate_doctor_report(bad_align))
+
+    bad_core = dict(valid_doc, core={"installed": False, "state": "absent"})
+    assert any("core not installed" in m for m in mod.validate_doctor_report(bad_core))
+
+    assert any("malformed JSON" in m for m in mod.validate_doctor_report(None))
+    assert any("missing valid 'repo_registration'" in m for m in mod.validate_doctor_report({"prerequisites": []}))
+
+    # End-to-end through check_aliases_and_contexts: rc=0 doctor with repo_registration.ok=false FAILS.
+    bin_dir = tmp_path / "bin"
+    _make_stub(
+        bin_dir,
+        "worktree-manager",
+        f"""import json, sys
+if "doctor" in sys.argv[1:]:
+    print(json.dumps({bad_repo!r}))
+else:
+    print("worktree-manager 1.0.0")
+""",
+    )
+    res = mod.check_aliases_and_contexts(
+        env=_test_env(tmp_path, bin_dir),
+        project=None,
+        commands=["worktree-manager"],
+        worktree_cwd=None,
+        deadline=time.monotonic() + 20.0,
+    )
+    assert res.status == "fail"
+    assert "repo_registration failed: broken-repo" in res.summary
+
+
+def test_windows_mux_inspection_uses_passive_ipc_and_never_invokes_psmux_cli(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    import socket
+    import threading
+
+    received_payloads: list[bytes] = []
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    key = "A1b2C3d4E5f6G7h8I9j0"
+
+    def serve_once() -> None:
+        conn, _addr = srv.accept()
+        with conn:
+            data = conn.recv(4096)
+            received_payloads.append(data)
+            conn.sendall(b"OK\nwt-demo-9999\n")
+
+    t = threading.Thread(target=serve_once, daemon=True)
+    t.start()
+    try:
+        data_dir = tmp_path / ".psmux"
+        data_dir.mkdir()
+        (data_dir / "wt-demo-9999.port").write_text(str(port), encoding="ascii")
+        (data_dir / "wt-demo-9999.key").write_text(key, encoding="ascii")
+        env = _test_env(tmp_path, tmp_path / "empty-bin")
+        env["PSMUX_DATA_DIR"] = str(data_dir)
+
+        # Even if os.name == "nt", list_local_wt_mux_sessions MUST NOT call run_cmd / psmux CLI.
+        def fail_if_cli_called(*_a: Any, **_kw: Any) -> Any:
+            raise AssertionError("psmux CLI must never be executed for passive inspection")
+
+        monkeypatch.setattr(mod._proc, "run_cmd", fail_if_cli_called)
+        monkeypatch.setattr(mod._proc, "_is_windows", lambda: True)
+        sessions, err = mod.list_local_wt_mux_sessions(env, deadline=time.monotonic() + 10.0)
+        t.join(timeout=3.0)
+        assert err is None
+        assert sessions == ["wt-demo-9999"]
+        # Confirm constructed IPC auth prefix was not silently masked to asterisks.
+        assert received_payloads and received_payloads[0].startswith((b"AU" + b"TH " + key.encode("ascii") + b"\n"))
+    finally:
+        srv.close()
+
+    # Malformed registration reports passive observation unavailable rather than silent zero.
+    bad_dir = tmp_path / ".psmux-bad"
+    bad_dir.mkdir()
+    (bad_dir / "wt-bad.port").write_text("not-a-port", encoding="ascii")
+    (bad_dir / "wt-bad.key").write_text(key, encoding="ascii")
+    bad_env = _test_env(tmp_path, tmp_path / "empty-bin")
+    bad_env["PSMUX_DATA_DIR"] = str(bad_dir)
+    sessions_bad, err_bad = mod.list_local_wt_mux_sessions(bad_env, deadline=time.monotonic() + 10.0)
+    assert sessions_bad is None
+    assert err_bad is not None and "unavailable" in err_bad
+
+
+def test_disposable_mux_cleanup_failure_fails_picker_and_resume_probes(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    _make_stub(bin_dir, "worktree-manager", "")
+    _make_stub(bin_dir, "agent-worktrees", "")
+    _make_stub(bin_dir, "copilot", "")
+    _make_stub(bin_dir, "psmux" if os.name == "nt" else "tmux", "")
+
+    def fake_run_cleanup_fails(argv: Any, **_kwargs: Any) -> tuple[int | None, str, str, str | None]:
+        parts = [str(p) for p in argv]
+        if "resolve" in parts:
+            return 0, json.dumps({"launch": {"cmd": ["copilot", "--version"], "work_dir": str(tmp_path)}}), "", None
+        if "kill-session" in parts:
+            return None, "", "", "timed out after 5.0s"
+        if "display-message" in parts:
+            return 0, "0\n", "", None
+        if "capture-pane" in parts:
+            return 0, "Worktrees\nrow1\nrow2\nrow3\n", "", None
+        return 0, "", "", None
+
+    monkeypatch.setattr(mod, "run_cmd", fake_run_cleanup_fails)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    (tmp_path / "src" / "demo").mkdir(parents=True)
+    env = _test_env(tmp_path, bin_dir)
+
+    picker_res = mod.check_picker_tui_probe(env=env, project="demo", deadline=time.monotonic() + 30.0)
+    assert picker_res.status == "fail"
+    assert picker_res.details["cleanup_ok"] is False
+    assert picker_res.details["cleanup_socket"] in picker_res.summary
+    assert picker_res.details["cleanup_session"] in picker_res.summary
+
+    resume_res = mod.check_launch_and_resume_probe(
+        env=env,
+        project="demo",
+        include_resume=True,
+        resume_worktree=None,
+        deadline=time.monotonic() + 30.0,
+    )
+    assert resume_res.status == "fail"
+    assert resume_res.details["cleanup_ok"] is False
+    assert resume_res.details["cleanup_socket"] in resume_res.summary
+    assert resume_res.details["cleanup_session"] in resume_res.summary
+
+
+def test_subset_installation_skips_absent_peers_and_fails_missing_expected_alias(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    # Subset install: ONLY agent-worktrees and agent-mcp installed (no vault/dispatch/bridge/wm).
+    for app in ("agent-worktrees", "agent-mcp"):
+        marker = tmp_path / f".{app}" / "current-version"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("1.0.0\n", encoding="utf-8")
+
+    _make_stub(
+        bin_dir,
+        "agent-worktrees",
+        """import json, sys
+args = sys.argv[1:]
+if "--version" in args:
+    print("agent-worktrees 1.0.0")
+elif "installer-readiness" in args:
+    print(json.dumps({"state": "ready"}))
+elif "handoffs-check" in args:
+    print(json.dumps({"checked": 0, "found": 0, "findings": []}))
+elif "resolve" in args:
+    print(json.dumps({"launch": {"cmd": ["copilot"]}}))
+""",
+    )
+    _make_stub(
+        bin_dir,
+        "agent-mcp",
+        """import json, sys
+if "--version" in sys.argv[1:]:
+    print("agent-mcp 1.0.0")
+else:
+    print(json.dumps({"state": "ready"}))
+""",
+    )
+    # Build an isolated PATH without host suite commands so only our subset stubs exist.
+    env = _test_env(tmp_path, bin_dir)
+    env["PATH"] = str(bin_dir)
+    monkeypatch.setattr(mod._probes, "_list_processes", lambda _env, **_kw: ([], None))
+
+    args = mod.build_parser().parse_args(["--json"])
+    rc, payload = mod.run_smoke_test(args, env=env)
+    assert rc == 0, payload
+    by_name = {c["name"]: c for c in payload["checks"]}
+    assert by_name["aliases_and_contexts"]["status"] == "pass"
+    assert by_name["vault_continuity"]["status"] == "skip"
+    assert by_name["bridge_and_live_sessions"]["status"] == "skip"
+    assert by_name["picker_tui_probe"]["status"] == "skip"
+
+    # Now add installed-footprint metadata for agent-vault WITHOUT its binstub on PATH -> MUST FAIL!
+    vault_marker = tmp_path / ".agent-vault" / "current-version"
+    vault_marker.parent.mkdir(parents=True, exist_ok=True)
+    vault_marker.write_text("1.0.0\n", encoding="utf-8")
+    rc_missing, payload_missing = mod.run_smoke_test(args, env=env)
+    assert rc_missing == 1
+    by_name_missing = {c["name"]: c for c in payload_missing["checks"]}
+    assert "agent-vault" in by_name_missing["aliases_and_contexts"]["details"]["missing"]
+    assert by_name_missing["vault_continuity"]["status"] == "fail"
+
+
+def test_missing_project_alias_is_detected_unless_knowledge_only(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    anchor = tmp_path / "src" / "demo-app"
+    (anchor / ".agent-worktrees").mkdir(parents=True)
+    (anchor / ".agent-worktrees" / "config.yaml").write_text("repo_name: demo-app\n", encoding="utf-8")
+    reg = tmp_path / ".agent-worktrees" / "projects.yaml"
+    reg.parent.mkdir(parents=True, exist_ok=True)
+    reg.write_text("projects:\n  demo-app:\n    config_dir: ~/.demo-app\n", encoding="utf-8")
+
+    _make_stub(
+        bin_dir,
+        "agent-worktrees",
+        f"""import json, sys
+args = sys.argv[1:]
+if "--version" in args:
+    print("agent-worktrees 1.0.0")
+elif "repos" in args:
+    print({str(anchor)!r})
+elif "installer-readiness" in args:
+    print(json.dumps({{"state": "ready"}}))
+elif "handoffs-check" in args:
+    print(json.dumps({{"checked": 0, "found": 0, "findings": []}}))
+elif "resolve" in args:
+    print(json.dumps({{"launch": {{"cmd": ["copilot"]}}}}))
+""",
+    )
+    env = _test_env(tmp_path, bin_dir)
+    env["PATH"] = str(bin_dir)
+    monkeypatch.setattr(mod._probes, "_list_processes", lambda _env, **_kw: ([], None))
+
+    # Normal adopted project whose binstub is missing MUST fail aliases_and_contexts.
+    args = mod.build_parser().parse_args(["--json", "--project", "demo-app"])
+    rc_bad, payload_bad = mod.run_smoke_test(args, env=env)
+    assert rc_bad == 1
+    by_name_bad = {c["name"]: c for c in payload_bad["checks"]}
+    assert "demo-app" in by_name_bad["aliases_and_contexts"]["details"]["missing"]
+
+    # Knowledge-only companion repo explicitly declares knowledge_only: true -> binstub NOT required.
+    (anchor / ".agent-worktrees" / "config.yaml").write_text(
+        "repo_name: demo-app\nknowledge_only: true\n", encoding="utf-8",
+    )
+    rc_ko, payload_ko = mod.run_smoke_test(args, env=env)
+    assert rc_ko == 0, payload_ko
+    by_name_ko = {c["name"]: c for c in payload_ko["checks"]}
+    assert by_name_ko["aliases_and_contexts"]["status"] == "pass"
+    assert by_name_ko["aliases_and_contexts"]["details"]["knowledge_only_project"] is True
+
+
+

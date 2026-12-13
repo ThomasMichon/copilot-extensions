@@ -27,3 +27,4 @@ plugins/agent-codespaces/src/agent_codespaces/_installation_context.py
 # Standalone zero-install smoke-test runnable directly with system python3 or streamed via SSH.
 tools/runtime_smoke_test.py
 tools/_runtime_smoke_test_probes.py
+tools/_runtime_smoke_test_proc.py
