@@ -10,8 +10,10 @@ import httpx
 from .indexing.change_hints import ChangeHints
 from .indexing.change_hints_contract import require_intake_v1, validate_scope
 from .hosted_query_contract import (
+    DETAILED_VERSION as DETAILED_QUERY_VERSION,
+    VALID_SEARCH_MODES,
     VERSION as QUERY_VERSION,
-    require_hosted_query_v1,
+    require_hosted_query_version,
     validate_hosted_query_response,
 )
 
@@ -163,8 +165,26 @@ class AgentIndexClient:
         voice: list[str] | None = None,
         model: str | None = None,
         include_metadata: bool = False,
+        mode: str | None = None,
+        include_execution: bool = False,
     ) -> dict[str, Any]:
-        """Use richer selectors only through a compatible selected receiver."""
+        """Use richer selectors or search modes only through a compatible receiver."""
+        if type(include_execution) is not bool:
+            raise TypeError("include_execution must be a bool")
+        if mode is not None and (type(mode) is not str or mode not in VALID_SEARCH_MODES):
+            raise ValueError(f"Invalid search mode: {mode!r}")
+        if mode is not None or include_execution:
+            return self._query_read(
+                "/search",
+                {
+                    "query": query, "limit": limit, "source": source, "language": language,
+                    "repo": repo, "file_path_glob": file_path_glob, "labels": labels,
+                    "camera": camera, "voice": voice, "model": model,
+                    "mode": "hybrid" if mode is None else mode,
+                },
+                include_metadata=include_metadata,
+                contract_version=DETAILED_QUERY_VERSION,
+            )
         if include_metadata or any(value is not None for value in (
             file_path_glob, labels, camera, voice, model,
         )):
@@ -217,15 +237,24 @@ class AgentIndexClient:
         )
 
     def _query_read(
-        self, path: str, body: dict[str, Any], *, include_metadata: bool,
+        self,
+        path: str,
+        body: dict[str, Any],
+        *,
+        include_metadata: bool,
+        contract_version: int = QUERY_VERSION,
     ) -> dict[str, Any]:
-        require_hosted_query_v1(self.health())
+        require_hosted_query_version(self.health(), contract_version)
         result = self._request("POST", path, json={
-            "query_contract_version": QUERY_VERSION,
+            "query_contract_version": contract_version,
             "include_metadata": include_metadata,
             **body,
         })
-        validate_hosted_query_response(result, include_metadata=include_metadata)
+        validate_hosted_query_response(
+            result,
+            include_metadata=include_metadata,
+            expected_version=contract_version,
+        )
         return result
 
     def clusters(

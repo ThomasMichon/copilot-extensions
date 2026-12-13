@@ -14,14 +14,15 @@ are separate facts.
 `GET /health` advertises the running receiver's contract:
 
 ```json
-{"query_contract": {"schema": "agent-index.hosted-query", "versions": [1]}}
+{"query_contract": {"schema": "agent-index.hosted-query", "versions": [1, 2]}}
 ```
 
 The Python client's baseline calls retain GET without a health request.
-A call requiring richer semantics makes one health request to that selected
-peer, requires version 1 and submits one POST read. It validates the response
-contract and never retries an unfiltered GET. Support is not inferred from a
-package version or cached across calls.
+A call requiring richer selectors (version 1) or explicit search modes and
+execution metadata (version 2) makes one health request to that selected peer,
+requires the matching version and submits one POST read. It validates the
+response contract and never retries an unfiltered GET or downgrades to an older
+version. Support is not inferred from a package version or cached across calls.
 
 A missing, malformed or unsupported declaration refuses the richer call.
 A rollback between negotiation and execution can produce a method/version
@@ -29,7 +30,7 @@ error or an incompatible response; that remains a failure, not an empty
 successful query. Legacy receivers' GET handlers can ignore unknown parameters,
 which is why richer semantics use a distinct, strictly parsed method.
 
-## In-process detailed search
+## Detailed search and version-2 wire contract
 
 `SearchEngine.search_detailed()` supports explicit `vector`, `fts` and
 `hybrid` modes and returns hits with the executed mode, score type, degradation
@@ -43,8 +44,22 @@ For reopened legacy stores, detailed reads can discover an existing FTS index
 from durable table metadata without rebuilding it. Hybrid fusion reuses the
 hydrated lexical results rather than hydrating them a second time.
 
-This is an in-process interface: hosted query version 1 does not advertise or
-accept mode selection or execution-quality metadata.
+Hosted query version 2 exposes this path on `POST /search` when a caller sends
+`query_contract_version: 2`, with optional `mode` (`"hybrid"`, `"vector"` or
+`"fts"`, default `"hybrid"`). Version-1 `POST /search` requests remain
+unchanged and reject `mode`; `POST /similar` remains version 1.
+
+Successful version-2 replies include `query_contract_version: 2`,
+`available: true`, `hits` and an `execution` object containing `mode`,
+`score_type`, `degraded`, `degradation_reason`, `used_engines` and
+`unavailable_engines`. Failed or unavailable version-2 replies retain
+`query_contract_version: 2`, `available: false`, `error` and `hits: []`
+without an `execution` object.
+
+`AgentIndexClient.search(..., mode=..., include_execution=...)` selects
+version 2 only when `mode` is supplied or `include_execution=True`, and refuses
+a version-1-only peer before sending a search request. Leaving both unset keeps
+existing GET and version-1 POST behavior unchanged.
 
 ## Version-1 requests
 

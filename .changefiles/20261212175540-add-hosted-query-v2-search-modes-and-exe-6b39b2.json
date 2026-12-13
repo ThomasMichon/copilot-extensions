@@ -1,0 +1,9 @@
+{
+  "comment": "Add hosted query v2 search modes and execution metadata",
+  "changes": [
+    {
+      "plugin": "agent-index",
+      "type": "patch"
+    }
+  ]
+}
