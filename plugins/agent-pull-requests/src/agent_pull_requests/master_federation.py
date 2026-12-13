@@ -755,13 +755,23 @@ class MasterClient:
                 f"expected provider {expected_provider!r}, target bound to {binding.provider!r}",
             )
         response = self.query(target, {"number": number})
+        resp_identity = response.get("identity") if isinstance(response, dict) else None
+        if not isinstance(resp_identity, dict) or (
+            str(resp_identity.get("provider") or "").casefold() != binding.provider.casefold()
+            or str(resp_identity.get("endpoint") or "").rstrip("/").casefold()
+            != binding.endpoint.rstrip("/").casefold()
+        ):
+            raise MasterUnavailableError(
+                "master_identity_mismatch",
+                f"query identity differs from target binding ({binding.provider} {binding.endpoint})",
+            )
         return _build_snapshot_and_status(
             repo=repo,
             number=number,
             response=response,
             max_age_seconds=self.config.max_age_seconds,
             clock=self._clock,
-            expected_provider=expected_provider,
+            expected_provider=expected_provider or binding.provider,
         )
 
 
@@ -769,7 +779,7 @@ def federated_fetch(
     client: MasterClient,
     fallback_fetch: Callable[[str, int], PRSnapshot],
     *,
-    expected_provider: str | None = "github",
+    expected_provider: str | None = None,
 ) -> Callable[[str, int], PRSnapshot]:
     """Route covered repos exclusively through the upstream master; never silently fall back."""
     def _fetch(repo: str, number: int) -> PRSnapshot:

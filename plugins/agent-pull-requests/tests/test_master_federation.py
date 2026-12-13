@@ -51,6 +51,9 @@ class _FakeRepositoryGatewayServer:
         self.namespace = "ns-test"
         self.repo_key = "1" * 64
         self.identity_repo = "owner/sample"
+        self.identity_provider = "github"
+        self.identity_endpoint = "https://api.github.com"
+        self.query_identity_override: dict[str, Any] | None = None
         self.extra_repos: list[dict[str, Any]] = []
         self.malformed_list_next = False
         self.fail_list_next = False
@@ -130,8 +133,8 @@ class _FakeRepositoryGatewayServer:
                             "target": "sample-repo",
                             "identity": {
                                 "namespace": server_ref.namespace,
-                                "provider": "github",
-                                "endpoint": "https://api.github.com",
+                                "provider": server_ref.identity_provider,
+                                "endpoint": server_ref.identity_endpoint,
                                 "account": "reviewer-a",
                                 "repo": server_ref.identity_repo,
                             },
@@ -160,8 +163,8 @@ class _FakeRepositoryGatewayServer:
                             "target": "sample-repo",
                             "identity": {
                                 "namespace": server_ref.namespace,
-                                "provider": "github",
-                                "endpoint": "https://api.github.com",
+                                "provider": server_ref.identity_provider,
+                                "endpoint": server_ref.identity_endpoint,
                                 "account": "reviewer-a",
                                 "repo": server_ref.identity_repo,
                             },
@@ -216,7 +219,7 @@ class _FakeRepositoryGatewayServer:
                                 "observed_at": server_ref.pr_observed_at,
                                 "error": "",
                                 "facts": {
-                                    "provider": "github",
+                                    "provider": server_ref.identity_provider,
                                     "pr_state": server_ref.pr_state,
                                     "merged": server_ref.merged,
                                     "head_sha": server_ref.head_sha,
@@ -244,10 +247,10 @@ class _FakeRepositoryGatewayServer:
                             "repository_key": server_ref.repo_key,
                             "target": "sample-repo",
                             "result": {
-                                "identity": {
+                                "identity": server_ref.query_identity_override or {
                                     "namespace": server_ref.namespace,
-                                    "provider": "github",
-                                    "endpoint": "https://api.github.com",
+                                    "provider": server_ref.identity_provider,
+                                    "endpoint": server_ref.identity_endpoint,
                                     "account": "reviewer-a",
                                     "repo": server_ref.identity_repo,
                                 },
@@ -954,6 +957,56 @@ def test_cli_installation_state_root_and_governed_serve_forwarding(
         ]
         query_calls = [p for m, p, _ in server.requests if m == "POST" and p.endswith("/query")]
         assert len(cap_calls) == 1 and len(query_calls) >= 2
+    finally:
+        server.close()
+
+
+def test_federated_status_and_watch_support_gitea_and_verify_binding(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = _FakeRepositoryGatewayServer()
+    server.identity_provider = "gitea"
+    server.identity_endpoint = "https://forge.example"
+    try:
+        cfg_path = _write_config(
+            tmp_path / "master.json",
+            {"schema": SCHEMA, "version": 1, "url": server.url, "auto_discover": True},
+        )
+        # CLI `status` and `federated_fetch` work for Gitea targets without hardcoded github pin.
+        rc = cli_main.main(
+            ["status", "--repo", "owner/sample", "--number", "42",
+             "--master-config", str(cfg_path), "--json"]
+        )
+        assert rc == 0
+        st = json.loads(capsys.readouterr().out)
+        assert st["source"] == "master" and st["provider"] == "gitea"
+
+        client = MasterClient(
+            MasterConfig(url=server.url, auto_discover=True),
+            clock=lambda: float(server.now),
+        )
+        fetch = federated_fetch(
+            client, lambda *_: (_ for _ in ()).throw(AssertionError("unexpected direct fetch")),
+        )
+        snap = fetch("owner/sample", 42)
+        assert snap.provider == "gitea" and snap.head_sha == "a" * 40
+
+        # Explicit expected_provider='github' still rejects a Gitea target fail-closed.
+        with pytest.raises(MasterUnavailableError) as exc:
+            client.fetch_pr("owner/sample", 42, expected_provider="github")
+        assert exc.value.code == "master_identity_mismatch"
+
+        # Spoofed query endpoint/provider mismatching target binding fails closed.
+        server.query_identity_override = {
+            "namespace": server.namespace,
+            "provider": "gitea",
+            "endpoint": "https://other.example",
+            "account": "reviewer-a",
+            "repo": server.identity_repo,
+        }
+        with pytest.raises(MasterUnavailableError) as exc:
+            client.fetch_pr("owner/sample", 42)
+        assert exc.value.code == "master_identity_mismatch"
     finally:
         server.close()
 
