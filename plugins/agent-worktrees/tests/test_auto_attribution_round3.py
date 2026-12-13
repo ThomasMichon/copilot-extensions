@@ -633,3 +633,201 @@ def test_round11_marko_ast_api_github_host_comment_patch_and_review_comments(
         for p in c_rev:
             p.unlink(missing_ok=True)
 
+
+def test_round12_nondefault_ports_field_reviews_last_repo_override_and_native_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_worktrees.providers import github_metadata
+
+    _, source_dir = _setup_agent_and_source_worktrees(tmp_path, monkeypatch)
+
+    # 1. Non-default ports (`:8443` vs `:9443`) remain isolated so a private `:8443` repo
+    #    never authorizes raw worktree/machine identifiers on a `:9443` service!
+    monkeypatch.setattr(
+        repos,
+        "read_registry",
+        lambda *a, **k: repos.ReposRegistry(
+            repos={
+                "priv-8443": repos.RepoEntry(
+                    name="priv-8443",
+                    remote="https://forge.example.invalid:8443/example/target-repo.git",
+                    visibility="private",
+                )
+            }
+        ),
+    )
+    port_8443_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="target-repo",
+        repos={
+            "target-repo": cfg.RepoConfig(
+                anchor="/a",
+                worktree_root=str(source_dir.parent),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="gitea",
+                    repository="example/target-repo",
+                    api_base="https://forge.example.invalid:8443",
+                    source_attribution=True,
+                    source_attribution_configured=True,
+                ),
+            )
+        },
+    )
+    port_9443_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="target-repo",
+        repos={
+            "target-repo": cfg.RepoConfig(
+                anchor="/a",
+                worktree_root=str(source_dir.parent),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="gitea",
+                    repository="example/target-repo",
+                    api_base="https://forge.example.invalid:9443",
+                    source_attribution=True,
+                    source_attribution_configured=True,
+                ),
+            )
+        },
+    )
+    m_8443 = auto_attribution.resolve_publication_marker(
+        "example/target-repo",
+        target_host="forge.example.invalid:8443",
+        cwd=source_dir,
+        config=port_8443_cfg,
+    )
+    m_9443 = auto_attribution.resolve_publication_marker(
+        "example/target-repo",
+        target_host="forge.example.invalid:9443",
+        cwd=source_dir,
+        config=port_9443_cfg,
+    )
+    assert "worktree=bright-sprocket-3c4d" in m_8443
+    assert "worktree=" not in m_9443 and "codename=bright-sprocket-3c4d" in m_9443
+
+    # 2. Multiple `--repo` / `-R` flags honor the LAST override (`gh` precedence),
+    #    `gh pr review -a -b ...` treats `-a`/`-r` as boolean flags rather than valued flags,
+    #    and field-based inline reviews (`-f comments[][body]=...`) sanitize + stamp!
+    monkeypatch.setattr(
+        repos,
+        "read_registry",
+        lambda *a, **k: repos.ReposRegistry(
+            repos={
+                "priv-gh": repos.RepoEntry(
+                    name="priv-gh",
+                    remote="https://github.com/example/private-repo.git",
+                    visibility="private",
+                ),
+                "target-repo": repos.RepoEntry(
+                    name="target-repo",
+                    remote="https://github.com/example/target-repo.git",
+                    visibility="public",
+                ),
+            }
+        ),
+    )
+    fld_rev, c_frev = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        [
+            "api",
+            "repos/example/target-repo/pulls/55/reviews",
+            "-f",
+            "event=COMMENT",
+            "-f",
+            "comments[][body]=Inline note <!-- agent-worktrees:source worktree=raw-leak -->",
+        ],
+        env={},
+        cwd=source_dir,
+    )
+    try:
+        f_idx = fld_rev.index("-F")
+        spec_val = fld_rev[f_idx + 1]
+        assert spec_val.startswith("comments[][body]=@")
+        f_txt = Path(spec_val.split("=@", 1)[1]).read_text("utf-8")
+        assert "raw-leak" not in f_txt
+        assert "codename=bright-sprocket-3c4d" in f_txt
+    finally:
+        for p in c_frev:
+            p.unlink(missing_ok=True)
+
+    multi_repo, c_mr = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/private-repo",
+        [
+            "pr",
+            "review",
+            "55",
+            "--repo",
+            "example/private-repo",
+            "-R",
+            "example/target-repo",
+            "-a",
+            "-b",
+            "Approved! <!-- agent-worktrees:source worktree=priv-leak -->",
+        ],
+        env={},
+        cwd=source_dir,
+    )
+    try:
+        mr_txt = Path(multi_repo[multi_repo.index("--body-file") + 1]).read_text("utf-8")
+        assert "priv-leak" not in mr_txt and "worktree=" not in mr_txt
+        assert "codename=bright-sprocket-3c4d" in mr_txt
+    finally:
+        for p in c_mr:
+            p.unlink(missing_ok=True)
+
+    # 4. Native `github_metadata.update` sanitizes `initial['body']` against destination and
+    #    frozen anonymous policy before malformed-marker repair!
+    src_yaml = tmp_path / "tracking" / "target-repo" / "bright-sprocket-3c4d.yaml"
+    rec = tracking.load_record(src_yaml)
+    rec.prs.append(
+        tracking.PRRecord(
+            number=123,
+            state="open",
+            branch="pr/anon-123",
+            url="https://github.com/example/target-repo/pull/123",
+            provider="github",
+            repo="example/target-repo",
+            attribution_mode="false",
+            attribution_explicit=True,
+        )
+    )
+    tracking.save_record(rec, src_yaml)
+
+    gh_pr_state: dict[str, object] = {
+        "number": 123,
+        "base": {"repo": {"full_name": "example/target-repo"}},
+        "state": "open",
+        "merged": False,
+        "draft": False,
+        "title": "Anon PR",
+        "body": "Old\n\n<!-- agent-worktrees:source worktree=raw-on-public -->\n",
+    }
+
+    def fake_gh_meta_run(
+        args: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        if "PATCH" in args and isinstance(kwargs.get("input_text"), str):
+            gh_pr_state.update(json.loads(str(kwargs["input_text"])))
+        raw_out = "HTTP/2.0 200 OK\r\n\r\n" + json.dumps(gh_pr_state)
+        return subprocess.CompletedProcess(args, 0, raw_out, "")
+
+    meta_res = github_metadata.update(
+        providers.get_provider("github"),
+        "example/target-repo",
+        123,
+        token="tok",
+        description="Rewritten\n\n<!-- agent-worktrees:source codename=bad enc=broken -->\n",
+        run=fake_gh_meta_run,
+    )
+    assert meta_res["ok"] is True
+    assert gh_pr_state["body"] == "Rewritten"
+    assert "agent-worktrees:source" not in str(gh_pr_state["body"])
+

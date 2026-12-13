@@ -24,20 +24,10 @@ from .gh_pr_fill import (
 )
 from .providers.attribution_body import restore_or_preserve_description
 
-_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _FULL_ITEM_URL_RE = re.compile(
     r"^https?://([^/\s?#]+)/([^/\s?#]+/[^/\s?#]+)/(?:pull|pulls|issues)/([0-9]+)(?:[/?#]|$)"
 )
 _PR_OR_ISSUE_URL_RE = re.compile(r"/(?:pull|pulls|issues)/([0-9]+)(?:[/?#]|$)")
-_API_PULL_ITEM_RE = re.compile(r"^/?repos/([^/]+/[^/]+)/pulls/([0-9]+)$")
-_API_ISSUE_ITEM_RE = re.compile(r"^/?repos/([^/]+/[^/]+)/issues/([0-9]+)$")
-_API_CREATE_RE = re.compile(r"^/?repos/([^/]+/[^/]+)/(pulls|issues)$")
-_API_ISSUE_COMMENT_RE = re.compile(
-    r"^/?repos/([^/]+/[^/]+)/issues/(?:([0-9]+)/comments|comments/[0-9]+)$"
-)
-_API_PULL_COMMENT_RE = re.compile(
-    r"^/?repos/([^/]+/[^/]+)/pulls/(?:([0-9]+)/(?:comments(?:/[0-9]+/replies)?|reviews)|comments/[0-9]+)$"
-)
 _GH_READ_TIMEOUT_S = 15.0
 _TOP_VALUED_FLAGS = frozenset({"-R", "--repo"})
 _CLI_VALUED_FLAGS = frozenset(
@@ -110,13 +100,21 @@ def _insert_options_before_delimiter(
     return [*items, *extra_opts]
 
 
+def _subcmd_flag_sets(group: str | None, verb: str | None) -> tuple[frozenset[str], frozenset[str]]:
+    if group == "pr" and verb == "review":
+        return (_CLI_VALUED_FLAGS - {"-a", "-r"}), (CLI_SHORT_VALUED - {"a", "r"})
+    return _CLI_VALUED_FLAGS, CLI_SHORT_VALUED
+
+
 def _scan_gh_options(args: Sequence[str]) -> tuple[list[str], bool, set[str]]:
     """Strip ``--no-attribution`` and collect seen flags strictly in option positions."""
     cleaned: list[str] = []
     saw_opt_out = False
     seen_opts: set[str] = set()
     subcmd: str | None = None
+    subverb: str | None = None
     active_valued = _TOP_VALUED_FLAGS
+    active_short_valued = CLI_SHORT_VALUED
     i = 0
     while i < len(args):
         tok = args[i]
@@ -137,7 +135,7 @@ def _scan_gh_options(args: Sequence[str]) -> tuple[list[str], bool, set[str]]:
                 i += 1
             continue
         if subcmd in {"pr", "issue"} and tok.startswith("-") and not tok.startswith("--"):
-            short = split_short_cluster(tok, CLI_SHORT_VALUED)
+            short = split_short_cluster(tok, active_short_valued)
             if short is not None:
                 bools, v_short, inline_val = short
                 for ch in bools:
@@ -166,7 +164,10 @@ def _scan_gh_options(args: Sequence[str]) -> tuple[list[str], bool, set[str]]:
             if subcmd == "api":
                 active_valued = _API_VALUED_FLAGS
             elif subcmd in {"pr", "issue"}:
-                active_valued = _CLI_VALUED_FLAGS
+                active_valued, active_short_valued = _subcmd_flag_sets(subcmd, None)
+        elif subcmd in {"pr", "issue"} and subverb is None:
+            subverb = tok
+            active_valued, active_short_valued = _subcmd_flag_sets(subcmd, subverb)
         cleaned.append(tok)
         i += 1
     return cleaned, saw_opt_out, seen_opts
@@ -241,40 +242,6 @@ def _run_bounded_gh_read(
         raise ValueError("Timed out reading current description before rewrite") from exc
 
 
-def _resolve_comment_parent_number(
-    gh_executable: str,
-    endpoint: str,
-    *,
-    hostname: str = "",
-    env: Mapping[str, str],
-    runner: Callable[..., subprocess.CompletedProcess[str]],
-) -> tuple[bool, int | None]:
-    """Resolve parent PR/issue number from a ``{pulls,issues}/comments/<id>`` endpoint."""
-    cmd = [gh_executable, "api"]
-    if hostname:
-        cmd.extend(["--hostname", hostname])
-    cmd.append(endpoint.lstrip("/"))
-    try:
-        proc = _run_bounded_gh_read(cmd, env=env, runner=runner)
-    except ValueError:
-        return False, None
-    if proc.returncode != 0:
-        return False, None
-    try:
-        data = json.loads(proc.stdout or "")
-    except ValueError:
-        return False, None
-    if not isinstance(data, dict):
-        return False, None
-    for key in ("pull_request_url", "issue_url", "html_url"):
-        raw_url = data.get(key)
-        if isinstance(raw_url, str) and raw_url:
-            m_num = _PR_OR_ISSUE_URL_RE.search(raw_url)
-            if m_num is not None:
-                return True, int(m_num.group(1))
-    return False, None
-
-
 def _fetch_gh_item_body(
     gh_executable: str,
     slug: str,
@@ -339,6 +306,8 @@ def _extract_cli_body_arg(
     tokens: list[str],
     *,
     allow_fill: bool = False,
+    cli_valued_flags: frozenset[str] = _CLI_VALUED_FLAGS,
+    short_valued: frozenset[str] = CLI_SHORT_VALUED,
 ) -> tuple[
     list[str], tuple[str, str] | None, tuple[str, ...], str | None, str | None, str | None
 ]:
@@ -350,7 +319,7 @@ def _extract_cli_body_arg(
     base_branch: str | None = None
     fill_mode: str | None = None
     after_delim = False
-    valued_flags = _CLI_VALUED_FLAGS - {"-b", "--body", "-F", "--body-file"}
+    valued_flags = cli_valued_flags - {"-b", "--body", "-F", "--body-file"}
     i = 0
     while i < len(tokens):
         tok = tokens[i]
@@ -414,7 +383,7 @@ def _extract_cli_body_arg(
             out.extend((tok, tokens[i + 1]))
             i += 2
             continue
-        short = split_short_cluster(tok, CLI_SHORT_VALUED)
+        short = split_short_cluster(tok, short_valued)
         if short is not None:
             bools, v_short, inline_val = short
             if allow_fill and "f" in bools:
@@ -460,39 +429,6 @@ def _read_body_spec(body_spec: tuple[str, str]) -> str:
     return sys.stdin.read() if value == "-" else Path(value).read_bytes().decode("utf-8")
 
 
-def _normalize_gh_api_tokens(gh_args: Sequence[str]) -> list[str]:
-    """Expand joined ``-XPATCH`` / ``--raw-field=k=v`` / ``--field=k=v`` / ``-fk=v`` tokens."""
-    norm: list[str] = []
-    after_delim = False
-    long_valued = (
-        "--raw-field=",
-        "--field=",
-        "--header=",
-        "--jq=",
-        "--template=",
-        "--cache=",
-        "--preview=",
-    )
-    for tok in gh_args:
-        if after_delim:
-            norm.append(tok)
-            continue
-        if tok == "--":
-            after_delim = True
-            norm.append(tok)
-            continue
-        matched_long = next((pfx for pfx in long_valued if tok.startswith(pfx)), None)
-        if matched_long is not None:
-            norm.extend((matched_long[:-1], tok[len(matched_long) :]))
-        elif len(tok) > 2 and tok[:2] in {"-f", "-F"} and "=" in tok[2:]:
-            norm.extend((tok[:2], tok[2:]))
-        elif len(tok) > 2 and tok[:2] in {"-X", "-H", "-q", "-t", "-p"}:
-            norm.extend((tok[:2], tok[2:].lstrip("=")))
-        else:
-            norm.append(tok)
-    return norm
-
-
 def _prepare_gh_api_args(
     gh_executable: str,
     raw_gh_args: list[str],
@@ -502,288 +438,22 @@ def _prepare_gh_api_args(
     cleanup: list[Path],
     runner: Callable[..., subprocess.CompletedProcess[str]],
 ) -> list[str]:
-    gh_args = _normalize_gh_api_tokens(raw_gh_args)
-    method: str | None = None
-    hostname = env.get("GH_HOST", "").strip()
-    has_write_payload = False
-    endpoint_idx: int | None = None
-    input_idx: int | None = None
-    input_path: str | None = None
-    body_field_idx: int | None = None
-    body_spec: tuple[str, str] | None = None
-    head_field_val: str | None = None
+    from . import gh_api_attribution
 
-    valued = {
-        "-X",
-        "--method",
-        "-H",
-        "--header",
-        "-q",
-        "--jq",
-        "-t",
-        "--template",
-        "--hostname",
-        "--cache",
-        "-p",
-        "--preview",
-    }
-    field_flags = {"-f", "--raw-field", "-F", "--field"}
-    after_delim = False
-    i = 1
-    while i < len(gh_args):
-        tok = gh_args[i]
-        if after_delim:
-            if endpoint_idx is None:
-                endpoint_idx = i
-            i += 1
-            continue
-        if tok == "--":
-            after_delim = True
-            i += 1
-            continue
-        if tok in {"-X", "--method"} and i + 1 < len(gh_args):
-            method = gh_args[i + 1].upper()
-            i += 2
-            continue
-        if tok.startswith("--method="):
-            method = tok.split("=", 1)[1].upper()
-            i += 1
-            continue
-        if tok == "--hostname" and i + 1 < len(gh_args):
-            hostname = gh_args[i + 1].strip()
-            i += 2
-            continue
-        if tok.startswith("--hostname="):
-            hostname = tok.split("=", 1)[1].strip()
-            i += 1
-            continue
-        if tok == "--input" and i + 1 < len(gh_args):
-            has_write_payload = True
-            input_idx = i + 1
-            input_path = gh_args[i + 1]
-            i += 2
-            continue
-        if tok.startswith("--input="):
-            has_write_payload = True
-            input_idx = i
-            input_path = tok.split("=", 1)[1]
-            i += 1
-            continue
-        if tok in field_flags and i + 1 < len(gh_args):
-            has_write_payload = True
-            spec = gh_args[i + 1]
-            if spec.startswith("body="):
-                raw_v = spec.split("=", 1)[1]
-                if tok in {"-F", "--field"} and raw_v.startswith("@"):
-                    body_spec = ("file", raw_v[1:])
-                elif tok in {"-F", "--field"} and raw_v == "null":
-                    body_spec = ("literal", "")
-                else:
-                    body_spec = ("literal", raw_v)
-                body_field_idx = i
-            elif spec.startswith("head="):
-                raw_h = spec.split("=", 1)[1]
-                if not (tok in {"-F", "--field"} and raw_h.startswith("@")):
-                    head_field_val = raw_h
-            i += 2
-            continue
-        if tok in valued and i + 1 < len(gh_args):
-            i += 2
-            continue
-        if not tok.startswith("-") and endpoint_idx is None:
-            endpoint_idx = i
-        i += 1
-
-    if endpoint_idx is None:
-        return gh_args
-    eff_method = method or ("POST" if has_write_payload else "GET")
-    if eff_method not in {"POST", "PATCH"}:
-        return gh_args
-
-    endpoint = gh_args[endpoint_idx].split("?", 1)[0]
-    slug = ""
-    pr_num: int | None = None
-    is_description_rewrite = False
-    is_item_create = False
-    is_pr_create = False
-    is_pull_review_create = False
-    comment_parent_unresolved = False
-    fetch_kind = "pr"
-
-    if m := _API_PULL_ITEM_RE.match(endpoint):
-        if eff_method != "PATCH":
-            return gh_args
-        slug, pr_num, is_description_rewrite, fetch_kind = m.group(1), int(m.group(2)), True, "pr"
-    elif m := _API_ISSUE_ITEM_RE.match(endpoint):
-        if eff_method != "PATCH":
-            return gh_args
-        slug, pr_num, is_description_rewrite, fetch_kind = (
-            m.group(1),
-            int(m.group(2)),
-            True,
-            "issue",
-        )
-    elif m := _API_CREATE_RE.match(endpoint):
-        if eff_method != "POST":
-            return gh_args
-        slug = m.group(1)
-        is_item_create = True
-        is_pr_create = m.group(2) == "pulls"
-    elif m := _API_PULL_COMMENT_RE.match(endpoint):
-        slug = m.group(1)
-        pr_num = int(m.group(2)) if m.group(2) else None
-        is_pull_review_create = eff_method == "POST" and endpoint.endswith("/reviews")
-        if pr_num is None and eff_method == "PATCH":
-            resolved_ok, pr_num = _resolve_comment_parent_number(
-                gh_executable, endpoint, hostname=hostname, env=env, runner=runner
-            )
-            comment_parent_unresolved = not resolved_ok
-    elif m := _API_ISSUE_COMMENT_RE.match(endpoint):
-        slug = m.group(1)
-        pr_num = int(m.group(2)) if m.group(2) else None
-        if pr_num is None and eff_method == "PATCH":
-            resolved_ok, pr_num = _resolve_comment_parent_number(
-                gh_executable, endpoint, hostname=hostname, env=env, runner=runner
-            )
-            comment_parent_unresolved = not resolved_ok
-    else:
-        return gh_args
-
-    def _transform_body(raw_body: str, *, head_hint: str | None = None) -> str:
-        eff_api_host = core._canonicalize_host(hostname or "github.com", provider_name="github")
-        if is_description_rewrite and pr_num is not None:
-            _, _, current_body = _fetch_gh_item_body(
-                gh_executable,
-                slug,
-                fetch_kind,
-                str(pr_num),
-                hostname=hostname,
-                env=env,
-                runner=runner,
-            )
-            sanitized_current = core.sanitize_unattributed_body(
-                current_body,
-                slug,
-                pr_number=pr_num,
-                target_host=eff_api_host,
-                cwd=cwd,
-            )
-            if core._safe_published_marker(sanitized_current) is not None:
-                return restore_or_preserve_description(sanitized_current, raw_body)
-            fallback = core.resolve_fallback_marker(
-                slug,
-                pr_number=pr_num,
-                target_host=eff_api_host,
-                cwd=cwd,
-            )
-            if fallback is None:
-                return restore_or_preserve_description(
-                    sanitized_current, raw_body, fallback_marker=None
-                )
-            if not fallback:
-                return core.sanitize_unattributed_body(
-                    raw_body,
-                    slug,
-                    pr_number=pr_num,
-                    target_host=eff_api_host,
-                    cwd=cwd,
-                )
-            return restore_or_preserve_description(
-                sanitized_current, raw_body, fallback_marker=fallback
-            )
-        if comment_parent_unresolved:
-            return core.sanitize_unattributed_body(
-                raw_body,
-                slug,
-                target_host=eff_api_host,
-                cwd=cwd,
-            )
-        if not raw_body.strip() and endpoint.endswith("/reviews"):
-            return raw_body
-        return core.stamp_body(
-            raw_body,
-            slug,
-            pr_number=pr_num,
-            head_branch=(head_hint if is_pr_create else None),
-            target_host=eff_api_host,
-            cwd=cwd,
-        )
-
-    updated = list(gh_args)
-    if input_idx is not None and input_path is not None:
-        raw_bytes = sys.stdin.buffer.read() if input_path == "-" else Path(input_path).read_bytes()
-        try:
-            payload = json.loads(raw_bytes.decode("utf-8"))
-        except (UnicodeError, ValueError):
-            if input_path == "-":
-                replay = _write_temp_bytes(raw_bytes, cleanup)
-                if updated[input_idx].startswith("--input="):
-                    updated[input_idx] = f"--input={replay}"
-                else:
-                    updated[input_idx] = str(replay)
-                return updated
-            return raw_gh_args
-        if isinstance(payload, dict):
-            json_head = payload.get("head")
-            eff_head = json_head if isinstance(json_head, str) else head_field_val
-            has_body_key = "body" in payload
-            raw_p_body = payload.get("body")
-            mutated = False
-            if is_pull_review_create and isinstance(payload.get("comments"), list):
-                eff_api_host = core._canonicalize_host(
-                    hostname or "github.com", provider_name="github"
-                )
-                for item in payload["comments"]:
-                    if isinstance(item, dict) and isinstance(item.get("body"), str):
-                        if item["body"].strip():
-                            item["body"] = core.stamp_body(
-                                item["body"],
-                                slug,
-                                pr_number=pr_num,
-                                target_host=eff_api_host,
-                                cwd=cwd,
-                            )
-                            mutated = True
-            if isinstance(raw_p_body, str) or (
-                is_description_rewrite and has_body_key and raw_p_body is None
-            ):
-                payload["body"] = _transform_body(raw_p_body or "", head_hint=eff_head)
-                mutated = True
-            elif is_item_create and raw_p_body is None:
-                synthesized = _transform_body("", head_hint=eff_head)
-                if synthesized:
-                    payload["body"] = synthesized
-                    mutated = True
-            if mutated:
-                temp_json = _write_temp_body(json.dumps(payload, ensure_ascii=False), cleanup)
-                if updated[input_idx].startswith("--input="):
-                    updated[input_idx] = f"--input={temp_json}"
-                else:
-                    updated[input_idx] = str(temp_json)
-                return updated
-        if input_path == "-":
-            replay = _write_temp_bytes(raw_bytes, cleanup)
-            if updated[input_idx].startswith("--input="):
-                updated[input_idx] = f"--input={replay}"
-            else:
-                updated[input_idx] = str(replay)
-            return updated
-        return raw_gh_args
-
-    if body_field_idx is not None and body_spec is not None:
-        body_val = _read_body_spec(body_spec)
-        new_body = _transform_body(body_val, head_hint=head_field_val)
-        temp = _write_temp_body(new_body, cleanup)
-        updated[body_field_idx] = "-F"
-        updated[body_field_idx + 1] = f"body=@{temp}"
-        return updated
-
-    if is_item_create:
-        synthesized = _transform_body("", head_hint=head_field_val)
-        if synthesized:
-            temp = _write_temp_body(synthesized, cleanup)
-            return _insert_options_before_delimiter(updated, ["-F", f"body=@{temp}"])
-    return raw_gh_args
+    return gh_api_attribution.prepare_gh_api_args(
+        gh_executable,
+        raw_gh_args,
+        env=env,
+        cwd=cwd,
+        cleanup=cleanup,
+        runner=runner,
+        fetch_item_body=_fetch_gh_item_body,
+        run_bounded_read=_run_bounded_gh_read,
+        read_body_spec=_read_body_spec,
+        write_temp_body=_write_temp_body,
+        write_temp_bytes=_write_temp_bytes,
+        insert_options_before_delimiter=_insert_options_before_delimiter,
+    )
 
 
 def prepare_gh_invocation(
@@ -825,11 +495,22 @@ def prepare_gh_invocation(
         if seen_opts & {"-w", "--web", "-e", "--editor"}:
             return args, []
 
+        sub_valued, sub_short = _subcmd_flag_sets(group, verb)
         default_slug, default_host = infer_slug_and_host(
-            target, [*global_prefix, *sub_args[2:]], env, _CLI_VALUED_FLAGS, cwd=eff_cwd
+            target,
+            [*global_prefix, *sub_args[2:]],
+            env,
+            sub_valued,
+            short_valued=sub_short,
+            cwd=eff_cwd,
         )
         stripped_tail, body_spec, selectors, head_branch, base_branch, fill_mode = (
-            _extract_cli_body_arg(sub_args[2:], allow_fill=(group == "pr" and verb == "create"))
+            _extract_cli_body_arg(
+                sub_args[2:],
+                allow_fill=(group == "pr" and verb == "create"),
+                cli_valued_flags=sub_valued,
+                short_valued=sub_short,
+            )
         )
         selector = selectors[0] if selectors else None
         eff_slug, eff_host, sel_num = _resolve_selector_target(

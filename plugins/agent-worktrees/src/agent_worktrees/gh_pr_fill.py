@@ -31,7 +31,7 @@ def _git_stdout(git_dir: Path, *git_args: str) -> str | None:
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _REPO_URL_RE = re.compile(
-    r"^(?:https?://([^/\s?#]+)/|ssh://(?:[^@/\s]+@)?([^/:\s]+)(?::[0-9]+)?/|git@([^:\s]+):)"
+    r"^(?:https?://([^/\s?#]+)/|ssh://(?:[^@/\s]+@)?([^/\s]+?)/|git@([^:\s]+):)"
     r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
 )
 CLI_SHORT_VALUED = frozenset({"b", "F", "t", "B", "H", "R", "l", "a", "r", "m", "p", "T"})
@@ -43,15 +43,20 @@ def parse_repo_spec_and_host(raw_spec: str, default_host: str) -> tuple[str, str
         return None
     m_url = _REPO_URL_RE.match(cand)
     if m_url is not None:
-        host = (m_url.group(1) or m_url.group(2) or m_url.group(3) or default_host).strip()
+        if m_url.group(1):
+            host = core._canonicalize_host(f"https://{m_url.group(1)}")
+        elif m_url.group(2):
+            host = core._canonicalize_host(f"ssh://{m_url.group(2)}")
+        else:
+            host = (m_url.group(3) or default_host).strip()
         slug_url = m_url.group(4)
         if _SLUG_RE.fullmatch(slug_url):
-            return slug_url, host
+            return slug_url, (host or default_host)
     parts = [p for p in cand.split("/") if p]
-    if len(parts) == 3 and "." in parts[0]:
+    if len(parts) == 3 and ("." in parts[0] or ":" in parts[0]):
         slug_cand = f"{parts[1]}/{parts[2]}"
         if _SLUG_RE.fullmatch(slug_cand):
-            return slug_cand, parts[0]
+            return slug_cand, core._canonicalize_host(parts[0])
     if _SLUG_RE.fullmatch(cand):
         return cand, default_host
     return None
@@ -87,11 +92,13 @@ def infer_slug_and_host(
     env: Mapping[str, str],
     cli_valued_flags: frozenset[str],
     *,
+    short_valued: frozenset[str] = CLI_SHORT_VALUED,
     cwd: Path | None = None,
 ) -> tuple[str, str]:
-    default_host = env.get("GH_HOST", "").strip()
+    default_host = core._canonicalize_host(env.get("GH_HOST", "").strip())
     other_valued = cli_valued_flags - {"-R", "--repo"}
     saw_explicit_repo = False
+    last_cand_raw: str | None = None
     idx = 0
     while idx < len(tokens):
         tok = tokens[idx]
@@ -110,7 +117,7 @@ def infer_slug_and_host(
             cand_raw = tok.split("=", 1)[1].strip()
             idx += 1
         elif tok.startswith("-") and not tok.startswith("--"):
-            short = split_short_cluster(tok, CLI_SHORT_VALUED)
+            short = split_short_cluster(tok, short_valued)
             if short is not None and short[1] is not None:
                 v_short, inline_val = short[1], short[2]
                 if v_short == "R":
@@ -130,9 +137,11 @@ def infer_slug_and_host(
         else:
             idx += 1
         if cand_raw is not None:
-            parsed = parse_repo_spec_and_host(cand_raw, default_host)
-            return parsed if parsed is not None else ("", default_host)
+            last_cand_raw = cand_raw
     if saw_explicit_repo:
+        if last_cand_raw is not None:
+            parsed = parse_repo_spec_and_host(last_cand_raw, default_host)
+            return parsed if parsed is not None else ("", default_host)
         return "", default_host
     gh_repo = env.get("GH_REPO", "").strip()
     if gh_repo:
@@ -141,8 +150,8 @@ def infer_slug_and_host(
     if cwd is not None and cwd.is_dir():
         origin_url = (_git_stdout(cwd, "config", "--get", "remote.origin.url") or "").strip()
         if origin_url:
-            c_slug = str(repos.github_slug(origin_url) or "")
-            c_host = str(repos.derive_https_host(origin_url) or default_host)
+            c_slug = core._remote_slug(origin_url)
+            c_host = core._canonicalize_host(origin_url) or default_host
             if c_slug and _SLUG_RE.fullmatch(c_slug):
                 return c_slug, c_host
     if _SLUG_RE.fullmatch(target.strip()):
@@ -151,8 +160,8 @@ def infer_slug_and_host(
         reg = repos.read_registry()
         entry = reg.repos.get(target.strip())
         if entry is not None:
-            derived = str(repos.github_slug(entry.remote or "") or "")
-            host = str(repos.derive_https_host(entry.remote or "") or default_host)
+            derived = core._remote_slug(entry.remote or "")
+            host = core._canonicalize_host(entry.remote or "") or default_host
             if derived and _SLUG_RE.fullmatch(derived):
                 return derived, host
     except Exception:
@@ -187,7 +196,7 @@ def split_short_cluster(
 
 def _resolve_base_remote(git_dir: Path, target_slug: str, target_host: str) -> str:
     norm_slug = target_slug.strip().casefold()
-    want_host = target_host.strip().casefold()
+    want_host = core._canonicalize_host(target_host)
     raw = _git_stdout(git_dir, "remote", "-v") or ""
     matched: list[str] = []
     for line in raw.splitlines():
@@ -198,7 +207,7 @@ def _resolve_base_remote(git_dir: Path, target_slug: str, target_host: str) -> s
         if core._remote_slug(r_url).casefold() != norm_slug:
             continue
         if want_host:
-            u_host = str(repos.derive_https_host(r_url) or "").strip().casefold()
+            u_host = core._canonicalize_host(r_url)
             if u_host and u_host != want_host:
                 continue
         if r_name not in matched:

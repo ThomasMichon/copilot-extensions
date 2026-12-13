@@ -80,7 +80,9 @@ def _safe_published_marker(body: str | None) -> str | None:
 
 
 def _canonicalize_host(raw_host: str, *, provider_name: str = "") -> str:
-    """Canonicalize API endpoints (e.g. ``https://api.github.com`` -> ``github.com``)."""
+    """Canonicalize API endpoints while preserving non-default ports (e.g. ``:8443``)."""
+    from urllib.parse import urlsplit
+
     cleaned = (raw_host or "").strip()
     if not cleaned:
         return ""
@@ -92,10 +94,20 @@ def _canonicalize_host(raw_host: str, *, provider_name: str = "") -> str:
             cleaned = providers.get_provider(prov).authority_endpoint(cleaned) or cleaned
         except Exception:
             pass
-    derived = repos.derive_https_host(
-        cleaned if "://" in cleaned else f"https://{cleaned}"
-    )
-    host = str(derived or cleaned).strip().casefold()
+    if cleaned.startswith("git@") and ":" in cleaned and "://" not in cleaned:
+        host = cleaned.split("@", 1)[1].split(":", 1)[0].strip().casefold()
+    else:
+        parsed = urlsplit(cleaned if "://" in cleaned else f"https://{cleaned}")
+        if not parsed.hostname:
+            return ""
+        host = parsed.hostname.casefold()
+        try:
+            port = parsed.port
+        except ValueError:
+            return ""
+        default_ports = {"http": 80, "https": 443, "ssh": 22, "git": 9418}
+        if port is not None and port != default_ports.get(parsed.scheme.casefold(), 443):
+            host = f"{host}:{port}"
     if host in {"api.github.com", "api.github.com:443"} and prov in {"", "github"}:
         return "github.com"
     return host
@@ -144,7 +156,7 @@ def _project_for_slug(
         reg = repos.read_registry()
         for name, entry in reg.repos.items():
             derived = _remote_slug(entry.remote or "")
-            entry_host = str(repos.derive_https_host(entry.remote or "") or "").strip().casefold()
+            entry_host = _canonicalize_host(entry.remote or "")
             if want_host and entry_host != want_host:
                 continue
             if derived.casefold() == norm or name.casefold() == norm.split("/")[-1]:
@@ -411,7 +423,7 @@ def _target_allows_raw_internal(
             derived = _remote_slug(entry.remote or "").casefold()
             if derived != norm:
                 continue
-            entry_host = str(repos.derive_https_host(entry.remote or "") or "").casefold()
+            entry_host = _canonicalize_host(entry.remote or "")
             if expected_host and entry_host != expected_host:
                 continue
             if not expected_host and entry_host == "github.com":
@@ -763,6 +775,60 @@ def sanitize_unattributed_body(
         if permitted:
             return body
     return strip_unquoted_source_comments(body).rstrip(" \t\r\n") if has_nonliteral else body
+
+
+def prepare_native_metadata_current_and_fallback(
+    raw_current: str,
+    requested: str,
+    target_repo_slug: str,
+    pr_number: int,
+    *,
+    provider_name: str,
+    raw_host: str,
+    fallback_marker: str | None | Callable[[], str | None] = "",
+    config: cfg.Config | None = None,
+) -> tuple[str, str | None | Callable[[], str | None]]:
+    """Sanitize ``raw_current`` against destination/PR policy for native metadata updates."""
+    if not auto_attribution_enabled():
+        return raw_current, fallback_marker
+    host = _canonicalize_host(raw_host, provider_name=provider_name)
+    active_cfg = config
+    if active_cfg is None:
+        try:
+            active_cfg = cfg.load_config()
+        except Exception:
+            active_cfg = None
+    source_rec, _, _, _, matched_pr = resolve_source_and_agent_records(
+        target_repo_slug, pr_number=pr_number, target_host=host, config=active_cfg
+    )
+    _, req_has_source = _inspect_source_comments(requested)
+    has_policy_binding = (
+        config is not None
+        or fallback_marker != ""
+        or matched_pr is not None
+        or _project_for_slug(target_repo_slug, active_cfg, target_host=host) is not None
+        or provider_name.strip().casefold() == "github"
+        or req_has_source
+    )
+    if not has_policy_binding:
+        return raw_current, fallback_marker
+    sanitized = sanitize_unattributed_body(
+        raw_current,
+        target_repo_slug,
+        pr_number=pr_number,
+        target_host=host,
+        config=active_cfg,
+    )
+    eff_mode, _ = _resolve_target_policy(
+        target_repo_slug,
+        active_cfg,
+        matched_pr,
+        target_host=host,
+        source_rec=source_rec,
+    )
+    if eff_mode is False:
+        return sanitized, None
+    return sanitized, fallback_marker
 
 
 def stamp_body(

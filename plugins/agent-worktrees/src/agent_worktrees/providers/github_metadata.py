@@ -40,6 +40,7 @@ def update(
     work_items: tuple[str | int, ...] = (),
     origin: Any = None,
     fallback_marker: str | None | Callable[[], str | None] = "",
+    policy_config: Any = None,
     run: Callable[..., subprocess.CompletedProcess[str]],
 ) -> dict[str, Any]:
     """Update selected existing fields, never replaying an uncertain dispatch."""
@@ -129,8 +130,20 @@ def update(
         if title is not None:
             desired["title"] = title
         if description is not None:
+            from .. import auto_attribution
+
+            sanitized_cur, eff_fb = auto_attribution.prepare_native_metadata_current_and_fallback(
+                initial.get("body") or "",
+                description,
+                repo,
+                number,
+                provider_name="github",
+                raw_host=host,
+                fallback_marker=fallback_marker,
+                config=policy_config,
+            )
             desired["description"] = restore_or_preserve_description(
-                initial.get("body") or "", description, fallback_marker=fallback_marker
+                sanitized_cur, description, fallback_marker=eff_fb
             )
     except _FAILURES as exc:
         result["error"] = str(exc)

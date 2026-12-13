@@ -100,7 +100,7 @@ def update(
     an empty description deliberately clears it. Publication origin is an explicitly
     selected ``PublicationOrigin``, not implicit merge consent.
     """
-    from . import auto_attribution, pr_config, pr_publication_labels, providers, repos
+    from . import auto_attribution, pr_config, pr_publication_labels, providers
 
     if not repo or type(number) is not int or number < 1:
         raise ValueError("Metadata update requires --repo and a positive --number")
@@ -120,7 +120,9 @@ def update(
             if callable(auth_fn)
             else (prcfg.api_base or "").strip()
         )
-        resolved_host = str(repos.derive_https_host(raw_auth) or raw_auth).strip().casefold()
+        resolved_host = auto_attribution._canonicalize_host(
+            raw_auth, provider_name=prcfg.provider
+        )
 
         def _lazy_fallback() -> str | None:
             return auto_attribution.resolve_fallback_marker(
@@ -137,7 +139,7 @@ def update(
             reviewers=reviewers, work_items=work_items, origin=origin,
             api_base=prcfg.api_base, token=token,
             wip_title_prefixes=prcfg.wip_title_prefixes,
-            fallback_marker=fallback_marker,
+            fallback_marker=fallback_marker, policy_config=config,
         )
     if prcfg.provider == "github" and operation is None:
         from .providers import github_metadata
@@ -146,7 +148,8 @@ def update(
             provider, repo, number, title=title, description=description,
             reviewers=reviewers, work_items=work_items, origin=origin,
             api_base=prcfg.api_base, token=token,
-            fallback_marker=fallback_marker, run=providers.run_cli,
+            fallback_marker=fallback_marker, policy_config=config,
+            run=providers.run_cli,
         )
     if operation is None:
         raise ProviderError(f"{prcfg.provider} does not support author metadata updates")

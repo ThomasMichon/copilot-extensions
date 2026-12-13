@@ -43,7 +43,8 @@ def update(provider: Any, repo: str, number: int, *,
            title: str | None = None, description: str | None = None,
            reviewers: tuple[str, ...] = (), work_items: tuple[str | int, ...] = (),
            origin: Any = None, wip_title_prefixes: tuple[str, ...] = (),
-           fallback_marker: str | None | Callable[[], str | None] = "") -> dict[str, Any]:
+           fallback_marker: str | None | Callable[[], str | None] = "",
+           policy_config: Any = None) -> dict[str, Any]:
     """Preserve source and draft state, confirming each selected action separately."""
     actions: dict[str, dict[str, Any]] = {
         key: {"status": "not_attempted"}
@@ -113,8 +114,20 @@ def update(provider: Any, repo: str, number: int, *,
             _title_safe(initial["title"], title, initial["draft"], wip_title_prefixes)
             desired["title"] = title
         if description is not None:
+            from .. import auto_attribution
+
+            sanitized_cur, eff_fb = auto_attribution.prepare_native_metadata_current_and_fallback(
+                initial.get("body") or "",
+                description,
+                repo,
+                number,
+                provider_name="gitea",
+                raw_host=api_base,
+                fallback_marker=fallback_marker,
+                config=policy_config,
+            )
             desired["description"] = restore_or_preserve_description(
-                initial.get("body") or "", description, fallback_marker=fallback_marker
+                sanitized_cur, description, fallback_marker=eff_fb
             )
     except _FAILURES as exc:
         result["error"] = str(exc)
