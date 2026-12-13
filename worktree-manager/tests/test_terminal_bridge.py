@@ -1397,6 +1397,152 @@ def test_reconcile_apply_treats_unsupported_set_title_as_skipped_while_preservin
     assert "unsupported_ops" not in res_failed
 
 
+def test_read_warm_snapshot_and_watch_cache_reuse_default_runtime_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Default runtime-home lookup resolves once per snapshot and is reused across healthy feed ticks."""
+    from worktree_manager import terminal_bridge_cache
+
+    resolve_calls = 0
+    fake_home = tmp_path / "rt-home"
+    fake_home.mkdir()
+
+    def _fake_default_home() -> Path:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return fake_home
+
+    monkeypatch.setattr(terminal_bridge, "_default_runtime_home", _fake_default_home)
+    seen_homes: list[Path | None] = []
+
+    def _fake_resident_call(action: str, payload: dict[str, Any], *, runtime_home: Path | None = None, **kw: Any) -> dict[str, Any]:
+        seen_homes.append(runtime_home)
+        if action == "worktrees-read":
+            return {"ok": True, "worktrees": []}
+        return {"ok": True, "peers": [], "worktrees": []}
+
+    monkeypatch.setattr(terminal_bridge, "_resident_call", _fake_resident_call)
+    snap = terminal_bridge.read_warm_snapshot("demo-proj")
+    assert snap["ok"] is True
+    assert resolve_calls == 1
+    assert seen_homes == [fake_home, fake_home]
+
+    # Across healthy watch_title_cache iterations, default runtime_home resolves once; disconnect resets it.
+    resolve_calls = 0
+    outcomes = iter(["interval", "disconnected", "interval"])
+    connected_homes: list[Path | None] = []
+
+    class _FakeFeed:
+        def __init__(self, project: str, *, runtime_home: Path | None) -> None:
+            self._runtime_home = runtime_home
+            self._sock: object | None = None
+
+        def connect(self, *, timeout_s: float, stop_event: Any) -> bool:
+            connected_homes.append(self._runtime_home)
+            self._sock = object()
+            return True
+
+        def wait_for_commit_or_interval(self, *, interval_s: float, stop_event: Any) -> str:
+            out = next(outcomes, "interval")
+            if out == "disconnected":
+                self._sock = None
+            return out
+
+        def close(self) -> None:
+            self._sock = None
+
+    monkeypatch.setattr(terminal_bridge_cache, "_PersistentFeedClient", _FakeFeed)
+    res = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "titles.json",
+        interval_s=0.1,
+        max_iterations=4,
+        sleep_fn=lambda _s, _e: None,
+    )
+    assert res["ok"] is True
+    assert res["iterations"] == 4
+    assert resolve_calls == 2  # once initially, once after disconnected reset
+    assert connected_homes == [fake_home, fake_home]
+
+
+def test_select_complete_slot_skips_versions_iterdir_when_current_marker_valid(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Valid ``current-version`` resolves without enumerating historical ``versions/*``."""
+    from collections.abc import Iterator
+    import os as _os
+    from worktree_manager import agent_plugin_runtime as apr
+
+    root = tmp_path / ".agent-worktrees"
+    versions = root / "versions"
+    active = versions / "1.42.5-dev1"
+    for slot in (active, versions / "1.40.0-dev1"):
+        py = slot / ("Scripts/python.exe" if _os.name == "nt" else "bin/python")
+        py.parent.mkdir(parents=True, exist_ok=True)
+        py.write_text("", encoding="utf-8")
+        (slot / ".install-complete.json").write_text("{}", encoding="utf-8")
+    (root / "current-version").write_text("1.42.5-dev1\n", encoding="utf-8")
+
+    real_iterdir = Path.iterdir
+    iterdir_calls: list[Path] = []
+
+    def _spy_iterdir(self: Path) -> Iterator[Path]:
+        if self == versions:
+            iterdir_calls.append(self)
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", _spy_iterdir)
+    assert apr._select_complete_slot(root) == active.resolve()
+    assert iterdir_calls == []
+
+    # Removing the active marker falls back to enumerating versions/.
+    (root / "current-version").unlink()
+    assert apr._select_complete_slot(root) == active.resolve()
+    assert len(iterdir_calls) == 1
+
+
+def test_missing_default_runtime_home_does_not_repeat_discovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """When _default_runtime_home() returns None, snapshot and watch_title_cache skip redundant scans."""
+    from worktree_manager import terminal_bridge_cache
+
+    resolve_calls = 0
+    resident_calls = 0
+
+    def _none_home() -> Path | None:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return None
+
+    def _fail_resident(*_a: Any, **_kw: Any) -> dict[str, Any] | None:
+        nonlocal resident_calls
+        resident_calls += 1
+        return None
+
+    monkeypatch.setattr(terminal_bridge, "_default_runtime_home", _none_home)
+    monkeypatch.setattr(terminal_bridge, "_resident_call", _fail_resident)
+
+    snap = terminal_bridge.read_warm_snapshot("demo-proj")
+    assert snap["ok"] is False
+    assert resolve_calls == 1
+    assert resident_calls == 0
+
+    resolve_calls = 0
+    sleeps: list[float] = []
+    res = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "missing.json",
+        interval_s=0.1,
+        max_iterations=2,
+        sleep_fn=lambda sec, _ev: sleeps.append(sec),
+    )
+    assert res["ok"] is False
+    assert resolve_calls == 2
+    assert resident_calls == 0
+    assert len(sleeps) == 1
+
+
 
 
 
