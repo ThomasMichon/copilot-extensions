@@ -599,8 +599,12 @@ def check_services_and_convergence(
                             idle_exited_units.append(unit)
                             continue
                 unit_cmd = unit[:-8] if unit.endswith(".service") else unit
-                if readiness.get(unit_cmd, {}).get("state") == "ready":
-                    zdd_superseded_units.append(f"{unit}({unit_state or err_a or 'inactive'})")
+                if (
+                    err_a is None
+                    and unit_state in {"inactive", "failed"}
+                    and readiness.get(unit_cmd, {}).get("state") == "ready"
+                ):
+                    zdd_superseded_units.append(f"{unit}({unit_state})")
                     continue
                 inactive_enabled.append(f"{unit}({unit_state or err_a or 'inactive'})")
 

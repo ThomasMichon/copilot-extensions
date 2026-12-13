@@ -1094,6 +1094,28 @@ def test_systemd_idle_exited_and_zdd_ready_units_classified_accurately(
     assert res_sup.details["inactive_enabled_units"] == ["agent-dispatch-supervisor.service(inactive)"]
     assert res_sup.details["idle_exited_units"] == []
 
+    # A timed-out is-active probe MUST fail closed even when readiness reported ready.
+    def fake_timeout_probe(argv: Any, **kwargs: Any) -> tuple[int | None, str, str, str | None]:
+        parts = [str(p) for p in argv]
+        if parts[0] == "systemctl":
+            if "list-unit-files" in parts:
+                return 0, "agent-dispatch.service enabled\n", "", None
+            if "is-active" in parts:
+                return None, "", "", "timed out after 5.0s"
+        res: tuple[int | None, str, str, str | None] = real_run(argv, **kwargs)
+        return res
+
+    monkeypatch.setattr(mod._probes, "run_cmd", fake_timeout_probe)
+    res_to = mod.check_services_and_convergence(
+        env=env,
+        drift_grace_seconds=900.0,
+        deadline=time.monotonic() + 30.0,
+        expected_commands=["agent-dispatch"],
+    )
+    assert res_to.status == "fail"
+    assert res_to.details["zdd_superseded_units"] == []
+    assert res_to.details["inactive_enabled_units"] == ["agent-dispatch.service(timed out after 5.0s)"]
+
 
 
 
