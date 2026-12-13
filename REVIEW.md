@@ -302,7 +302,7 @@ specifically when reviewing a pull request, not a replacement for them.
   Suggest binding to commit SHAs with `git diff`/Git object IDs, or recording
   hashes from a post-merge workflow whose mismatch only triggers a refresh.
   Updating an entry that an exception tracked in
-  `efforts/active/conflict-free-submissions/README.md` already requires is not
+  `efforts/2026/12/13 conflict-free-submissions/README.md` already requires is not
   a violation; external-input digests, CI-output digests and Git object IDs
   are allowed.
 - **Unattended Windows validation.** Require the focused automated launch,

@@ -58,7 +58,7 @@ host/LAN service during actual execution. The filesystem/privilege boundary
 exists for the case the turn-key runner cannot cover on its own: a buggy or
 adversarial test that escapes process-level containment via an absolute
 path write or a privilege a job object doesn't restrict. See
-`efforts/active/devcontainer-test-isolation/README.md` for the full design
+`efforts/2026/12/13 devcontainer-test-isolation/README.md` for the full design
 rationale and the findings (Phase 0) that shaped it.
 
 Requires a seasoned [devcontainers CLI](https://github.com/devcontainers/cli)
