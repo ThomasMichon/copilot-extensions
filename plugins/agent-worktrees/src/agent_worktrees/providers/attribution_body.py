@@ -88,13 +88,7 @@ def published_marker(body: str) -> str | None:
     return markers[0] if markers else None
 
 
-_UNQUOTED_SOURCE_COMMENT_RE = re.compile(
-    r"<!--\s*agent-worktrees:source\b[\s\S]*?-->",
-)
-_STANDALONE_LINE_COMMENT_RE = re.compile(
-    r"^[ \t]*<!--\s*agent-worktrees:source\b[\s\S]*?-->[ \t]*(?:\r?\n|$)",
-    re.MULTILINE,
-)
+_SOURCE_COMMENT_HEAD_RE = re.compile(r"^<!--\s*agent-worktrees:source\b")
 _LIST_PREFIX_RE = re.compile(r"^[ \t]*(?:(?:[-+*]|[0-9]+[.)])[ \t]+)+")
 
 
@@ -114,26 +108,62 @@ def _strip_comments_outside_inline_code(chunk: str) -> str:
     pos = 0
     n = len(chunk)
     while pos < n:
-        tick = chunk.find("`", pos)
-        if tick == -1:
-            prose = _STANDALONE_LINE_COMMENT_RE.sub("", chunk[pos:])
-            parts.append(_UNQUOTED_SOURCE_COMMENT_RE.sub("", prose))
+        next_tick = chunk.find("`", pos)
+        next_comment = chunk.find("<!--", pos)
+        if next_tick == -1 and next_comment == -1:
+            parts.append(chunk[pos:])
             break
-        prose = _STANDALONE_LINE_COMMENT_RE.sub("", chunk[pos:tick])
-        parts.append(_UNQUOTED_SOURCE_COMMENT_RE.sub("", prose))
-        end = tick
-        while end < n and chunk[end] == "`":
-            end += 1
-        width = end - tick
-        close = chunk.find("`" * width, end)
-        if close == -1:
-            parts.append(chunk[tick:end])
-            pos = end
+        if next_tick != -1 and (next_comment == -1 or next_tick < next_comment):
+            parts.append(chunk[pos:next_tick])
+            end = next_tick
+            while end < n and chunk[end] == "`":
+                end += 1
+            width = end - next_tick
+            close = chunk.find("`" * width, end)
+            if close == -1:
+                parts.append(chunk[next_tick:end])
+                pos = end
+            else:
+                after = close + width
+                parts.append(chunk[next_tick:after])
+                pos = after
+            continue
+        close_c = chunk.find("-->", next_comment + 4)
+        if close_c == -1:
+            parts.append(chunk[pos:])
+            break
+        c_end = close_c + 3
+        if not _SOURCE_COMMENT_HEAD_RE.match(chunk[next_comment:c_end]):
+            parts.append(chunk[pos:c_end])
+            pos = c_end
+            continue
+        line_start = chunk.rfind("\n", pos, next_comment)
+        prefix_start = pos if line_start == -1 else line_start + 1
+        leading = chunk[prefix_start:next_comment]
+        trailing_pos = c_end
+        while trailing_pos < n and chunk[trailing_pos] in (" ", "\t"):
+            trailing_pos += 1
+        at_line_start = (line_start != -1 or pos == 0) and leading.strip(" \t") == ""
+        at_line_end = trailing_pos == n or chunk[trailing_pos] in ("\r", "\n")
+        if at_line_start and at_line_end:
+            parts.append(chunk[pos:prefix_start])
+            if trailing_pos < n and chunk[trailing_pos] == "\r":
+                trailing_pos += 1
+            if trailing_pos < n and chunk[trailing_pos] == "\n":
+                trailing_pos += 1
+            pos = trailing_pos
         else:
-            after = close + width
-            parts.append(chunk[tick:after])
-            pos = after
+            parts.append(chunk[pos:next_comment])
+            pos = c_end
     return "".join(parts)
+
+
+def _has_unclosed_html_comment(prose_buf: list[str]) -> bool:
+    if not prose_buf:
+        return False
+    joined = "".join(prose_buf)
+    last_open = joined.rfind("<!--")
+    return last_open != -1 and last_open > joined.rfind("-->")
 
 
 def strip_unquoted_source_comments(body: str) -> str:
@@ -160,6 +190,9 @@ def strip_unquoted_source_comments(body: str) -> str:
             prose_buf.clear()
 
     for line in lines:
+        if not in_fence and _has_unclosed_html_comment(prose_buf):
+            prose_buf.append(line)
+            continue
         after_list = _LIST_PREFIX_RE.sub("", line)
         stripped_leading = after_list.lstrip(" ")
         if not in_fence and stripped_leading.startswith(("```", "~~~")):

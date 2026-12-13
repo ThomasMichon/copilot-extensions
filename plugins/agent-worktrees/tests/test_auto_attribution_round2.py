@@ -366,3 +366,125 @@ def test_gh_host_override_metadata_exceptions_rest_create_opt_out_delim_and_fill
         finally:
             for p in c_fill:
                 p.unlink(missing_ok=True)
+
+
+def test_round3_joined_fields_null_patch_multi_issue_backticks_and_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent_dir, _ = _setup_agent_and_source_worktrees(tmp_path, monkeypatch)
+    untracked_dir = tmp_path / "untracked2"
+    untracked_dir.mkdir()
+
+    # 1. Backticks inside a malformed HTML comment do NOT prevent stripping private fields!
+    backtick_comment = (
+        "Summary\n"
+        "- Keep `<!-- agent-worktrees:source worktree=literal-ok -->`\n\n"
+        "<!-- agent-worktrees:source worktree=secret-wt machine=secret-host session=`s1` bad -->\n"
+    )
+    san = auto_attribution.stamp_body(backtick_comment, "other/public-repo", cwd=untracked_dir)
+    assert "secret-wt" not in san and "secret-host" not in san and "`s1`" not in san
+    assert "`<!-- agent-worktrees:source worktree=literal-ok -->`" in san
+
+    # 2. Joined `--raw-field=body=...` on POST and PATCH is normalized in place!
+    joined_post, c_jp = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        [
+            "api",
+            "repos/example/target-repo/issues",
+            "-f",
+            "title=Bug",
+            "--raw-field=body=Authored",
+        ],
+        env={},
+        cwd=agent_dir,
+    )
+    try:
+        assert sum(1 for t in joined_post if t == "-F") == 1
+        assert not any(t.startswith("--raw-field=body=") for t in joined_post)
+        jp_text = Path(joined_post[joined_post.index("-F") + 1].removeprefix("body=@")).read_text(
+            "utf-8"
+        )
+        assert jp_text.startswith("Authored\n\n")
+        assert "codename=steady-relay-1a2b" in jp_text
+    finally:
+        for p in c_jp:
+            p.unlink(missing_ok=True)
+
+    # 3. Explicit `"body": null` in PATCH restores original attribution instead of clearing it!
+    existing_issue = "Issue body\n\n<!-- agent-worktrees:source codename=steady-relay-1a2b -->\n"
+
+    def issue_runner(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"body": existing_issue}), "")
+
+    null_json = tmp_path / "patch-null.json"
+    null_json.write_text(json.dumps({"body": None}), encoding="utf-8")
+    patched_null, c_np = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        ["api", "-X", "PATCH", "repos/example/target-repo/issues/42", "--input", str(null_json)],
+        env={},
+        cwd=agent_dir,
+        runner=issue_runner,
+    )
+    try:
+        np_obj = json.loads(
+            Path(patched_null[patched_null.index("--input") + 1]).read_text("utf-8")
+        )
+        assert (
+            published_marker(np_obj["body"])
+            == "<!-- agent-worktrees:source codename=steady-relay-1a2b -->"
+        )
+    finally:
+        for p in c_np:
+            p.unlink(missing_ok=True)
+
+    # 4. Multi-issue description edits (`gh issue edit 41 42 --body ...`) fail closed!
+    with pytest.raises(ValueError, match="multi-issue description edit"):
+        auto_attribution.prepare_gh_invocation(
+            "gh",
+            "example/target-repo",
+            ["issue", "edit", "41", "42", "--body", "Shared overwrite"],
+            env={},
+            cwd=agent_dir,
+            runner=issue_runner,
+        )
+
+    # 5. Private slug on internal host never authorizes raw identifiers on github.com!
+    cross_host_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="control-repo",
+        repos={
+            "control-repo": cfg.RepoConfig(
+                anchor=str(tmp_path / "control-anchor"),
+                worktree_root=str(agent_dir.parent),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="github",
+                    repository="internal/control-repo",
+                    source_attribution=True,
+                    source_attribution_configured=True,
+                ),
+            )
+        },
+    )
+    pub_marker = auto_attribution.resolve_publication_marker(
+        "internal/control-repo",
+        target_host="github.com",
+        cwd=agent_dir,
+        config=cross_host_cfg,
+    )
+    assert "worktree=" not in pub_marker and "codename=steady-relay-1a2b" in pub_marker
+
+    # 6. `AUTO_ATTRIBUTION_GUID` is registered in both killswitch registry files!
+    repo_root = Path(__file__).resolve().parents[3]
+    for rel in (
+        "schemas/killswitch-registry.json",
+        "worktree-manager/src/worktree_manager/data/killswitches.json",
+    ):
+        reg_doc = json.loads((repo_root / rel).read_text(encoding="utf-8"))
+        guids = {entry["guid"] for entry in reg_doc["guids"]}
+        assert auto_attribution.AUTO_ATTRIBUTION_GUID in guids
+

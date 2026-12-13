@@ -309,18 +309,36 @@ def _target_allows_raw_internal(
     target_slug: str,
     effective_mode: object,
     explicit_visibility: str | None,
+    *,
+    target_host: str = "",
+    active_cfg: cfg.Config | None = None,
 ) -> bool:
-    """Require affirmative private/internal visibility before emitting raw fields."""
+    """Require affirmative private/internal visibility on the matching destination host."""
     if explicit_visibility == "public" or effective_mode is not True:
         return False
     if explicit_visibility == "internal":
         return True
+    expected_host = target_host.strip().casefold()
+    if not expected_host and active_cfg is not None:
+        prcfg = active_cfg.default_repo.pr
+        api_base = (prcfg.api_base or "").strip()
+        if api_base:
+            expected_host = str(repos.derive_https_host(api_base) or "").casefold()
+        elif (prcfg.provider or "").strip().casefold() == "github":
+            expected_host = "github.com"
     try:
         reg = repos.read_registry()
         norm = target_slug.strip().casefold()
         for entry in reg.repos.values():
             derived = str(repos.github_slug(entry.remote or "") or "").casefold()
-            if derived == norm:
+            if derived != norm:
+                continue
+            entry_host = str(repos.derive_https_host(entry.remote or "") or "").casefold()
+            if expected_host and entry_host != expected_host:
+                continue
+            if not expected_host and entry_host == "github.com":
+                return entry.visibility in ("private", "internal")
+            if expected_host:
                 return entry.visibility in ("private", "internal")
     except Exception:
         pass
@@ -360,6 +378,7 @@ def resolve_publication_marker(
     pr_number: int | None = None,
     head_branch: str | None = None,
     head_sha: str = "",
+    target_host: str = "",
     cwd: Path | None = None,
     config: cfg.Config | None = None,
     visibility: str | None = None,
@@ -393,7 +412,13 @@ def resolve_publication_marker(
     if source_rec is None:
         return ""
 
-    if _target_allows_raw_internal(target_repo_slug, effective_mode, visibility):
+    if _target_allows_raw_internal(
+        target_repo_slug,
+        effective_mode,
+        visibility,
+        target_host=target_host,
+        active_cfg=active_cfg,
+    ):
         sessions = source_rec.sessions or []
         live = [s for s in sessions if not s.ended_at]
         session_id = (live[-1] if live else sessions[-1]).session_id if sessions else ""
@@ -452,6 +477,7 @@ def _supplied_marker_allowed_for_destination(
     marker: str,
     target_repo_slug: str,
     *,
+    target_host: str = "",
     active_cfg: cfg.Config | None,
     matched_pr: tracking.PRRecord | None,
     visibility: str | None,
@@ -462,7 +488,13 @@ def _supplied_marker_allowed_for_destination(
         return True, False
     fields = attr.parse_marker(marker) or {}
     if "worktree" in fields:
-        return False, _target_allows_raw_internal(target_repo_slug, effective_mode, visibility)
+        return False, _target_allows_raw_internal(
+            target_repo_slug,
+            effective_mode,
+            visibility,
+            target_host=target_host,
+            active_cfg=active_cfg,
+        )
     return False, ("codename" in fields)
 
 
@@ -487,6 +519,7 @@ def sanitize_unattributed_body(
     *,
     pr_number: int | None = None,
     head_branch: str | None = None,
+    target_host: str = "",
     cwd: Path | None = None,
     config: cfg.Config | None = None,
     visibility: str | None = None,
@@ -513,6 +546,7 @@ def sanitize_unattributed_body(
         anon, permitted = _supplied_marker_allowed_for_destination(
             existing,
             target_repo_slug,
+            target_host=target_host,
             active_cfg=active_cfg,
             matched_pr=matched_pr,
             visibility=visibility,
@@ -531,6 +565,7 @@ def stamp_body(
     pr_number: int | None = None,
     head_branch: str | None = None,
     head_sha: str = "",
+    target_host: str = "",
     cwd: Path | None = None,
     config: cfg.Config | None = None,
     visibility: str | None = None,
@@ -557,6 +592,7 @@ def stamp_body(
         anon, permitted = _supplied_marker_allowed_for_destination(
             existing,
             target_repo_slug,
+            target_host=target_host,
             active_cfg=active_cfg,
             matched_pr=matched_pr,
             visibility=visibility,
@@ -573,6 +609,7 @@ def stamp_body(
         pr_number=pr_number,
         head_branch=head_branch,
         head_sha=head_sha,
+        target_host=target_host,
         cwd=cwd,
         config=active_cfg,
         visibility=visibility,

@@ -278,11 +278,13 @@ def _extract_cli_body_arg(
     tokens: list[str],
     *,
     allow_fill: bool = False,
-) -> tuple[list[str], tuple[str, str] | None, str | None, str | None, str | None, str | None]:
-    """Parse ``gh <pr|issue> <verb>`` args into ``(rest, body, selector, head, base, fill)``."""
+) -> tuple[
+    list[str], tuple[str, str] | None, tuple[str, ...], str | None, str | None, str | None
+]:
+    """Parse ``gh <pr|issue> <verb>`` args into ``(rest, body, selectors, head, base, fill)``."""
     out: list[str] = []
     body_spec: tuple[str, str] | None = None
-    selector: str | None = None
+    selectors: list[str] = []
     head_branch: str | None = None
     base_branch: str | None = None
     fill_mode: str | None = None
@@ -292,8 +294,7 @@ def _extract_cli_body_arg(
     while i < len(tokens):
         tok = tokens[i]
         if after_delim:
-            if selector is None:
-                selector = tok
+            selectors.append(tok)
             out.append(tok)
             i += 1
             continue
@@ -352,11 +353,11 @@ def _extract_cli_body_arg(
             out.extend((tok, tokens[i + 1]))
             i += 2
             continue
-        if not tok.startswith("-") and selector is None:
-            selector = tok
+        if not tok.startswith("-"):
+            selectors.append(tok)
         out.append(tok)
         i += 1
-    return out, body_spec, selector, head_branch, base_branch, fill_mode
+    return out, body_spec, tuple(selectors), head_branch, base_branch, fill_mode
 
 
 def _git_stdout(git_dir: Path, *git_args: str) -> str | None:
@@ -558,15 +559,39 @@ def _infer_slug_and_host(
     return "", default_host
 
 
+def _normalize_gh_api_tokens(gh_args: Sequence[str]) -> list[str]:
+    """Expand joined ``--raw-field=k=v`` / ``--field=k=v`` / ``-fk=v`` / ``-Fk=v`` tokens."""
+    norm: list[str] = []
+    after_delim = False
+    for tok in gh_args:
+        if after_delim:
+            norm.append(tok)
+            continue
+        if tok == "--":
+            after_delim = True
+            norm.append(tok)
+            continue
+        if tok.startswith("--raw-field="):
+            norm.extend(("--raw-field", tok.split("=", 1)[1]))
+        elif tok.startswith("--field="):
+            norm.extend(("--field", tok.split("=", 1)[1]))
+        elif len(tok) > 2 and tok[:2] in {"-f", "-F"} and "=" in tok[2:]:
+            norm.extend((tok[:2], tok[2:]))
+        else:
+            norm.append(tok)
+    return norm
+
+
 def _prepare_gh_api_args(
     gh_executable: str,
-    gh_args: list[str],
+    raw_gh_args: list[str],
     *,
     env: Mapping[str, str],
     cwd: Path | None,
     cleanup: list[Path],
     runner: Callable[..., subprocess.CompletedProcess[str]],
 ) -> list[str]:
+    gh_args = _normalize_gh_api_tokens(raw_gh_args)
     method: str | None = None
     hostname = env.get("GH_HOST", "").strip()
     has_write_payload = False
@@ -686,6 +711,7 @@ def _prepare_gh_api_args(
         return gh_args
 
     def _transform_body(raw_body: str, *, head_hint: str | None = None) -> str:
+        eff_api_host = hostname or "github.com"
         if is_description_rewrite and pr_num is not None:
             _, _, current_body = _fetch_gh_item_body(
                 gh_executable,
@@ -699,11 +725,18 @@ def _prepare_gh_api_args(
             if core._safe_published_marker(current_body) is not None:
                 return restore_or_preserve_description(current_body, raw_body)
             fallback = core.resolve_publication_marker(
-                slug, pr_number=(pr_num if fetch_kind == "pr" else None), cwd=cwd
+                slug,
+                pr_number=(pr_num if fetch_kind == "pr" else None),
+                target_host=eff_api_host,
+                cwd=cwd,
             )
             if not fallback:
                 return core.sanitize_unattributed_body(
-                    raw_body, slug, pr_number=(pr_num if fetch_kind == "pr" else None), cwd=cwd
+                    raw_body,
+                    slug,
+                    pr_number=(pr_num if fetch_kind == "pr" else None),
+                    target_host=eff_api_host,
+                    cwd=cwd,
                 )
             return restore_or_preserve_description(
                 current_body, raw_body, fallback_marker=fallback
@@ -715,6 +748,7 @@ def _prepare_gh_api_args(
             slug,
             pr_number=pr_num,
             head_branch=(head_hint if is_pr_create else None),
+            target_host=eff_api_host,
             cwd=cwd,
         )
 
@@ -739,13 +773,16 @@ def _prepare_gh_api_args(
                 else:
                     updated[input_idx] = str(replay)
                 return updated
-            return gh_args
+            return raw_gh_args
         if isinstance(payload, dict):
             json_head = payload.get("head")
             eff_head = json_head if isinstance(json_head, str) else head_field_val
+            has_body_key = "body" in payload
             raw_p_body = payload.get("body")
-            if isinstance(raw_p_body, str):
-                payload["body"] = _transform_body(raw_p_body, head_hint=eff_head)
+            if isinstance(raw_p_body, str) or (
+                is_description_rewrite and has_body_key and raw_p_body is None
+            ):
+                payload["body"] = _transform_body(raw_p_body or "", head_hint=eff_head)
                 temp_json = _write_temp_body(json.dumps(payload, ensure_ascii=False), cleanup)
                 if updated[input_idx].startswith("--input="):
                     updated[input_idx] = f"--input={temp_json}"
@@ -769,14 +806,14 @@ def _prepare_gh_api_args(
             else:
                 updated[input_idx] = str(replay)
             return updated
-        return gh_args
+        return raw_gh_args
 
     if is_item_create:
         synthesized = _transform_body("", head_hint=head_field_val)
         if synthesized:
             temp = _write_temp_body(synthesized, cleanup)
             return _insert_options_before_delimiter(updated, ["-F", f"body=@{temp}"])
-    return gh_args
+    return raw_gh_args
 
 
 def prepare_gh_invocation(
@@ -816,19 +853,23 @@ def prepare_gh_invocation(
             return args, []
 
         default_slug, default_host = _infer_slug_and_host(target, args[2:], env)
-        stripped_tail, body_spec, selector, head_branch, base_branch, fill_mode = (
+        stripped_tail, body_spec, selectors, head_branch, base_branch, fill_mode = (
             _extract_cli_body_arg(args[2:], allow_fill=(group == "pr" and verb == "create"))
         )
+        selector = selectors[0] if selectors else None
         eff_slug, eff_host, sel_num = _resolve_selector_target(
             default_slug, default_host, selector
         )
         if not eff_slug:
             return args, []
+        eff_dest_host = eff_host or "github.com"
 
         has_title = bool(seen_opts & {"-t", "--title"})
         if body_spec is None:
             if group == "issue" and verb == "create" and has_title:
-                marker = core.resolve_publication_marker(eff_slug, cwd=cwd)
+                marker = core.resolve_publication_marker(
+                    eff_slug, target_host=eff_dest_host, cwd=cwd
+                )
                 if marker:
                     temp = _write_temp_body(f"{marker}\n", cleanup)
                     tail = _insert_options_before_delimiter(
@@ -837,7 +878,7 @@ def prepare_gh_invocation(
                     return [group, verb, *tail], cleanup
             if group == "pr" and verb == "create" and fill_mode is not None:
                 marker = core.resolve_publication_marker(
-                    eff_slug, head_branch=head_branch, cwd=cwd
+                    eff_slug, head_branch=head_branch, target_host=eff_dest_host, cwd=cwd
                 )
                 if marker:
                     generated = _compose_pr_fill_body(
@@ -855,6 +896,12 @@ def prepare_gh_invocation(
                     tail = _insert_options_before_delimiter(adjusted, ["--body-file", str(temp)])
                     return [group, verb, *tail], cleanup
             return args, []
+
+        if group == "issue" and verb == "edit" and len(selectors) > 1:
+            raise ValueError(
+                "Refusing multi-issue description edit: each issue owns distinct source "
+                "attribution; edit one issue description at a time"
+            )
 
         body_text = _read_body_spec(body_spec)
         if verb == "edit":
@@ -874,6 +921,7 @@ def prepare_gh_invocation(
                     eff_slug,
                     pr_number=(item_num if group == "pr" else None),
                     head_branch=head_branch,
+                    target_host=eff_dest_host,
                     cwd=cwd,
                 )
                 final_body = (
@@ -886,6 +934,7 @@ def prepare_gh_invocation(
                         eff_slug,
                         pr_number=(item_num if group == "pr" else None),
                         head_branch=head_branch,
+                        target_host=eff_dest_host,
                         cwd=cwd,
                     )
                 )
@@ -894,7 +943,12 @@ def prepare_gh_invocation(
                 return args, []
             pr_num = sel_num if group == "pr" else None
             final_body = core.stamp_body(
-                body_text, eff_slug, pr_number=pr_num, head_branch=head_branch, cwd=cwd
+                body_text,
+                eff_slug,
+                pr_number=pr_num,
+                head_branch=head_branch,
+                target_host=eff_dest_host,
+                cwd=cwd,
             )
 
         temp = _write_temp_body(final_body, cleanup)
