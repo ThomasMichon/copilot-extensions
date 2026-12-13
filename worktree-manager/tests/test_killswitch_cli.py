@@ -237,14 +237,17 @@ def test_force_tty_escape_hatch_works_for_project_and_bare_picker(
 
     project_launches: list[str] = []
     front_door_launches: list[bool] = []
-    monkeypatch.setattr(
-        wm_main, "_cmd_picker", lambda rest: (project_launches.append(rest[0]), 0)[1]
-    )
-    monkeypatch.setattr(
-        wm_main,
-        "_run_production_picker",
-        lambda proj, front_door=False: (front_door_launches.append(front_door), 0)[1],
-    )
+
+    def fake_cmd_picker(rest: list[str]) -> int:
+        project_launches.append(rest[0])
+        return 0
+
+    def fake_front_door(_proj: str, front_door: bool = False) -> int:
+        front_door_launches.append(front_door)
+        return 0
+
+    monkeypatch.setattr(wm_main, "_cmd_picker", fake_cmd_picker)
+    monkeypatch.setattr(wm_main, "_run_production_picker", fake_front_door)
     monkeypatch.setattr(picker_tui, "_interactive_stdin", lambda _stream: True)
 
     # `--project NAME --force-tty` and `--force-tty --project NAME` both bypass the guard cleanly.
