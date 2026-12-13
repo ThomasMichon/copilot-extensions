@@ -1,0 +1,559 @@
+#!/usr/bin/env python3
+"""Standalone, zero-install (<=5 min) runtime smoke-test for copilot-extensions hosts.
+
+Run directly in-place from any local checkout with Python 3 (stdlib-only; no
+package installation, venv, or working ``worktree-manager`` required):
+
+    python3 tools/runtime_smoke_test.py [--project NAME] [--ssh ALIAS] [--json]
+
+With ``--ssh <alias>``, streams this script and its sibling probes module over
+stdin to remote ``python3 -`` so no remote checkout or installation is needed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import platform
+import shlex
+import shutil
+import socket
+import sys
+import time
+import uuid
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+_TOOLS_DIR = Path(__file__).resolve().parent
+if str(_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TOOLS_DIR))
+
+import _runtime_smoke_test_probes as _probes
+from _runtime_smoke_test_probes import (
+    SCHEMA,
+    SUITE_COMMANDS,
+    TRACEBACK_MARKERS,
+    VERSION,
+    CheckResult,
+    analyze_picker_captures,
+    check_aliases_and_contexts,
+    check_bridge_and_live_sessions,
+    check_dispatch_and_handoff,
+    check_promoted_overlay,
+    check_services_and_convergence,
+    check_vault_continuity,
+    detect_version_drift,
+    discover_default_project,
+    extract_json,
+    home_dir,
+    resolve_anchor,
+    run_cmd,
+)
+
+__all__ = [
+    "SCHEMA",
+    "SUITE_COMMANDS",
+    "VERSION",
+    "CheckResult",
+    "analyze_picker_captures",
+    "build_parser",
+    "build_remote_ssh_command",
+    "build_remote_stream_bootstrap",
+    "check_aliases_and_contexts",
+    "check_bridge_and_live_sessions",
+    "check_dispatch_and_handoff",
+    "check_launch_and_resume_probe",
+    "check_picker_tui_probe",
+    "check_promoted_overlay",
+    "check_services_and_convergence",
+    "check_vault_continuity",
+    "detect_version_drift",
+    "discover_default_project",
+    "main",
+    "run_cmd",
+    "run_smoke_test",
+]
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def check_picker_tui_probe(
+    *,
+    env: Mapping[str, str],
+    project: str | None,
+    deadline: float,
+) -> CheckResult:
+    t0 = time.monotonic()
+    if time.monotonic() >= deadline:
+        return CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, "budget exceeded")
+    wm = shutil.which("worktree-manager", path=env.get("PATH"))
+    if not wm:
+        return CheckResult("picker_tui_probe", "fail", time.monotonic() - t0, "worktree-manager not on PATH")
+    mux = shutil.which("psmux" if os.name == "nt" else "tmux", path=env.get("PATH"))
+    if not mux:
+        return CheckResult("picker_tui_probe", "skip", time.monotonic() - t0, "tmux/psmux not installed")
+
+    socket_name = f"ce-smoke-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    session_name = "picker-probe"
+    launch_argv = [wm, "--project", project] if project else [wm]
+    captures: list[str] = []
+    try:
+        rc, _out, err, err_msg = run_cmd(
+            [mux, "-L", socket_name, "new-session", "-d", "-s", session_name, "-x", "140", "-y", "40", *launch_argv],
+            env=env,
+            timeout=10.0,
+        )
+        if err_msg is not None or rc != 0:
+            return CheckResult(
+                "picker_tui_probe",
+                "fail",
+                time.monotonic() - t0,
+                f"failed to launch Picker in disposable mux: {err_msg or err.strip()[:160]}",
+            )
+
+        initial = ""
+        wait_end = min(deadline, time.monotonic() + 8.0)
+        while time.monotonic() < wait_end:
+            time.sleep(0.75)
+            rc_c, out_c, _e, err_c = run_cmd(
+                [mux, "-L", socket_name, "capture-pane", "-t", session_name, "-p"],
+                env=env,
+                timeout=5.0,
+            )
+            if err_c is None and rc_c == 0 and out_c.strip():
+                initial = out_c
+                if len(out_c.strip().splitlines()) >= 4:
+                    break
+        if initial:
+            captures.append(initial)
+
+        for key in ("Right", "Right", "Down", "Left"):
+            if time.monotonic() + 2.0 >= deadline:
+                break
+            run_cmd([mux, "-L", socket_name, "send-keys", "-t", session_name, key], env=env, timeout=5.0)
+            time.sleep(0.8)
+            rc_c, out_c, _e, err_c = run_cmd(
+                [mux, "-L", socket_name, "capture-pane", "-t", session_name, "-p"],
+                env=env,
+                timeout=5.0,
+            )
+            if err_c is None and rc_c == 0 and out_c.strip():
+                captures.append(out_c)
+
+        run_cmd([mux, "-L", socket_name, "send-keys", "-t", session_name, "q"], env=env, timeout=3.0)
+        status, summary, details = analyze_picker_captures(captures)
+        return CheckResult("picker_tui_probe", status, time.monotonic() - t0, summary, details)
+    finally:
+        run_cmd([mux, "-L", socket_name, "kill-session", "-t", session_name], env=env, timeout=5.0)
+
+
+def check_launch_and_resume_probe(
+    *,
+    env: Mapping[str, str],
+    project: str | None,
+    include_resume: bool,
+    resume_worktree: str | None,
+    deadline: float,
+) -> CheckResult:
+    t0 = time.monotonic()
+    if time.monotonic() >= deadline:
+        return CheckResult("launch_and_resume_probe", "fail", time.monotonic() - t0, "budget exceeded")
+    aw = shutil.which("agent-worktrees", path=env.get("PATH"))
+    if not aw:
+        return CheckResult("launch_and_resume_probe", "fail", time.monotonic() - t0, "agent-worktrees not on PATH")
+    anchor = resolve_anchor(env, project)
+    if anchor is None and not resume_worktree:
+        return CheckResult(
+            "launch_and_resume_probe",
+            "skip",
+            time.monotonic() - t0,
+            "no adopted project anchor resolved (pass --project <name> to verify launch-plan resolution)",
+        )
+    target_cwd = anchor if anchor is not None else Path.cwd()
+
+    resolve_argv = [aw, "resolve", "--dry-run", "--json", "--no-mux"]
+    if resume_worktree:
+        resolve_argv.extend(["--worktree-id", resume_worktree])
+    else:
+        resolve_argv.append("--base")
+
+    rc, out, err, err_msg = run_cmd(
+        resolve_argv, cwd=target_cwd, env=env, timeout=min(25.0, max(2.0, deadline - time.monotonic())),
+    )
+    plan = extract_json(out) if err_msg is None and rc == 0 else None
+    if not isinstance(plan, dict):
+        return CheckResult(
+            "launch_and_resume_probe",
+            "fail",
+            time.monotonic() - t0,
+            f"agent-worktrees resolve --dry-run failed: {(err_msg or err or out).strip()[:180]}",
+        )
+
+    details: dict[str, Any] = {
+        "resolve_ok": True,
+        "resolved_keys": sorted(plan.keys())[:15],
+        "resume_probe_ran": False,
+    }
+    if not include_resume:
+        return CheckResult(
+            "launch_and_resume_probe",
+            "pass",
+            time.monotonic() - t0,
+            "launch-plan dry-run resolved cleanly (pass --include-resume for live prompt-free resume probe)",
+            details,
+        )
+
+    mux = shutil.which("psmux" if os.name == "nt" else "tmux", path=env.get("PATH"))
+    copilot_bin = shutil.which("copilot", path=env.get("PATH"))
+    if not mux or not copilot_bin:
+        return CheckResult(
+            "launch_and_resume_probe",
+            "warn",
+            time.monotonic() - t0,
+            "launch-plan ok, but tmux/psmux or copilot unavailable for live resume probe",
+            details,
+        )
+
+    probe_env = dict(env)
+    probe_cwd = target_cwd
+    if resume_worktree:
+        raw_cmd = plan.get("cmd")
+        if not isinstance(raw_cmd, list) or not raw_cmd or not all(isinstance(p, str) for p in raw_cmd):
+            return CheckResult(
+                "launch_and_resume_probe",
+                "fail",
+                time.monotonic() - t0,
+                "agent-worktrees resolve did not return a valid 'cmd' list for --resume-worktree",
+                details,
+            )
+        probe_cmd = list(raw_cmd)
+        raw_dir = plan.get("work_dir")
+        if isinstance(raw_dir, str) and Path(raw_dir).is_dir():
+            probe_cwd = Path(raw_dir)
+        raw_env = plan.get("env")
+        if isinstance(raw_env, dict):
+            for k, v in raw_env.items():
+                if isinstance(k, str) and isinstance(v, str):
+                    probe_env[k] = v
+    else:
+        probe_cmd = [copilot_bin, "--version"]
+
+    socket_name = f"ce-smoke-resume-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    keepalive_session = "smoke-keepalive"
+    probe_window = "probe"
+    probe_target = f"{keepalive_session}:{probe_window}"
+    try:
+        rc_k, _ok, err_k, err_msg_k = run_cmd(
+            [mux, "-L", socket_name, "new-session", "-d", "-s", keepalive_session, "sleep", "60"],
+            env=probe_env,
+            timeout=10.0,
+        )
+        if err_msg_k is not None or rc_k != 0:
+            return CheckResult(
+                "launch_and_resume_probe",
+                "fail",
+                time.monotonic() - t0,
+                f"disposable resume mux server failed to start: {err_msg_k or err_k.strip()[:160]}",
+                details,
+            )
+        run_cmd([mux, "-L", socket_name, "set-option", "-g", "remain-on-exit", "on"], env=probe_env, timeout=5.0)
+        rc_m, _o, err_m, err_msg_m = run_cmd(
+            [mux, "-L", socket_name, "new-window", "-t", keepalive_session, "-n", probe_window, "-c", str(probe_cwd), *probe_cmd],
+            env=probe_env,
+            timeout=10.0,
+        )
+        if err_msg_m is not None or rc_m != 0:
+            return CheckResult(
+                "launch_and_resume_probe",
+                "fail",
+                time.monotonic() - t0,
+                f"disposable resume mux probe window failed to start: {err_msg_m or err_m.strip()[:160]}",
+                details,
+            )
+        time.sleep(min(4.0, max(1.0, deadline - time.monotonic() - 2.0)))
+        rc_d, out_d, _ed, err_d = run_cmd(
+            [mux, "-L", socket_name, "display-message", "-t", probe_target, "-p", "#{pane_dead} #{pane_dead_status}"],
+            env=probe_env,
+            timeout=5.0,
+        )
+        rc_c, out_c, err_c_text, err_c = run_cmd(
+            [mux, "-L", socket_name, "capture-pane", "-t", probe_target, "-p"],
+            env=probe_env,
+            timeout=5.0,
+        )
+        details["resume_probe_ran"] = True
+        if err_c is not None or rc_c != 0:
+            return CheckResult(
+                "launch_and_resume_probe",
+                "fail",
+                time.monotonic() - t0,
+                f"resume probe capture-pane failed: {err_c or err_c_text.strip()[:160]}",
+                details,
+            )
+        pane_dead = False
+        pane_exit_code: int | None = None
+        if err_d is None and rc_d == 0 and out_d.strip():
+            parts = out_d.strip().split()
+            pane_dead = parts[0] == "1"
+            if len(parts) >= 2 and parts[1].lstrip("-").isdigit():
+                pane_exit_code = int(parts[1])
+        details["pane_dead"] = pane_dead
+        details["pane_exit_code"] = pane_exit_code
+        lines = [line for line in out_c.splitlines() if line.strip()]
+        details["capture_lines"] = len(lines)
+        if pane_dead and pane_exit_code not in (None, 0):
+            return CheckResult(
+                "launch_and_resume_probe",
+                "fail",
+                time.monotonic() - t0,
+                f"resume probe exited non-zero (rc={pane_exit_code})",
+                details,
+            )
+        for marker in TRACEBACK_MARKERS:
+            if marker in out_c:
+                return CheckResult(
+                    "launch_and_resume_probe",
+                    "fail",
+                    time.monotonic() - t0,
+                    f"resume probe hit crash marker: {marker}",
+                    details,
+                )
+        if not lines:
+            return CheckResult(
+                "launch_and_resume_probe",
+                "fail",
+                time.monotonic() - t0,
+                "resume probe produced empty output",
+                details,
+            )
+        return CheckResult(
+            "launch_and_resume_probe",
+            "pass",
+            time.monotonic() - t0,
+            f"launch-plan and prompt-free disposable mux probe passed ({len(lines)} line(s))",
+            details,
+        )
+    finally:
+        run_cmd([mux, "-L", socket_name, "kill-session", "-t", keepalive_session], env=probe_env, timeout=5.0)
+
+
+def summarize_overall(checks: Sequence[CheckResult]) -> str:
+    statuses = {c.status for c in checks}
+    if "fail" in statuses:
+        return "fail"
+    if "warn" in statuses:
+        return "warn"
+    return "pass"
+
+
+def run_smoke_test(args: argparse.Namespace, *, env: Mapping[str, str] | None = None) -> tuple[int, dict[str, Any]]:
+    run_env = dict(os.environ if env is None else env)
+    started_at = _utc_now()
+    t0 = time.monotonic()
+    deadline = t0 + min(300.0, float(args.timeout))
+    project: str | None = args.project if args.project else discover_default_project(home_dir(run_env))
+    worktree_cwd = Path(args.worktree_cwd) if args.worktree_cwd else Path.cwd()
+
+    commands = list(SUITE_COMMANDS)
+    if project and project not in commands and shutil.which(project, path=run_env.get("PATH")):
+        commands.append(project)
+    for extra in args.extra_commands:
+        if extra and extra not in commands:
+            commands.append(extra)
+
+    checks: list[CheckResult] = [
+        check_aliases_and_contexts(
+            env=run_env,
+            project=project,
+            commands=commands,
+            worktree_cwd=worktree_cwd,
+            deadline=deadline,
+        ),
+        check_services_and_convergence(
+            env=run_env,
+            drift_grace_seconds=float(args.drift_grace_seconds),
+            deadline=deadline,
+        ),
+        check_vault_continuity(env=run_env, deadline=deadline),
+        check_dispatch_and_handoff(env=run_env, project=project, deadline=deadline),
+        check_bridge_and_live_sessions(env=run_env, project=project, deadline=deadline),
+    ]
+    if args.skip_tui:
+        checks.append(CheckResult("picker_tui_probe", "skip", 0.0, "skipped via --skip-tui"))
+    else:
+        checks.append(check_picker_tui_probe(env=run_env, project=project, deadline=deadline))
+
+    checks.append(
+        check_launch_and_resume_probe(
+            env=run_env,
+            project=project,
+            include_resume=bool(args.include_resume),
+            resume_worktree=args.resume_worktree,
+            deadline=deadline,
+        )
+    )
+
+    overall = summarize_overall(checks)
+    payload: dict[str, Any] = {
+        "schema": SCHEMA,
+        "version": VERSION,
+        "host": socket.gethostname(),
+        "platform": platform.system().lower(),
+        "project": project,
+        "started_at": started_at,
+        "finished_at": _utc_now(),
+        "duration_seconds": round(time.monotonic() - t0, 3),
+        "overall": overall,
+        "checks": [c.to_dict() for c in checks],
+    }
+    if overall == "fail" or (overall == "warn" and args.strict_warnings):
+        return 1, payload
+    return 0, payload
+
+
+def build_remote_ssh_command(args: argparse.Namespace) -> tuple[list[str], str]:
+    """Build safe ``ssh`` argv and shell-quoted remote ``python3 -`` streaming command."""
+    target = str(args.ssh or "").strip()
+    if not target or target.startswith("-"):
+        raise ValueError(f"Invalid SSH alias (must not be empty or start with '-'): {target!r}")
+    remote_args = [
+        "--json",
+        "--timeout", str(args.timeout),
+        "--drift-grace-seconds", str(args.drift_grace_seconds),
+    ]
+    if args.project:
+        remote_args.extend(["--project", args.project])
+    for extra in args.extra_commands:
+        remote_args.extend(["--extra-command", extra])
+    if args.skip_tui:
+        remote_args.append("--skip-tui")
+    if args.include_resume:
+        remote_args.append("--include-resume")
+    if args.resume_worktree:
+        remote_args.extend(["--resume-worktree", args.resume_worktree])
+    if args.strict_warnings:
+        remote_args.append("--strict-warnings")
+
+    remote_cmd = (
+        'export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin${PATH:+:$PATH}"; '
+        + shlex.join(["python3", "-", *remote_args])
+    )
+    ssh_argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--", target, remote_cmd]
+    return ssh_argv, remote_cmd
+
+
+def build_remote_stream_bootstrap() -> str:
+    """Bundle both stdlib modules into a self-contained script for ``python3 -`` over SSH."""
+    probes_path = Path(_probes.__file__ or (_TOOLS_DIR / "_runtime_smoke_test_probes.py"))
+    probes_b64 = base64.b64encode(probes_path.read_bytes()).decode("ascii")
+    cli_b64 = base64.b64encode(Path(__file__).read_bytes()).decode("ascii")
+    return (
+        "import base64, pathlib, sys, tempfile\n"
+        f"_p = base64.b64decode({probes_b64!r})\n"
+        f"_c = base64.b64decode({cli_b64!r})\n"
+        "with tempfile.TemporaryDirectory(prefix='ce-smoke-remote-') as _d:\n"
+        "    _root = pathlib.Path(_d)\n"
+        "    (_root / '_runtime_smoke_test_probes.py').write_bytes(_p)\n"
+        "    (_root / 'runtime_smoke_test.py').write_bytes(_c)\n"
+        "    sys.path.insert(0, str(_root))\n"
+        "    import runtime_smoke_test as _m\n"
+        "    raise SystemExit(_m.main(sys.argv[1:]))\n"
+    )
+
+
+def _run_remote_ssh(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    try:
+        ssh_argv, _ = build_remote_ssh_command(args)
+    except ValueError as exc:
+        return 1, {
+            "schema": SCHEMA,
+            "version": VERSION,
+            "ssh_target": args.ssh,
+            "overall": "fail",
+            "error": str(exc),
+            "checks": [],
+        }
+    bootstrap = build_remote_stream_bootstrap()
+    rc, out, err, err_msg = run_cmd(
+        ssh_argv,
+        timeout=min(320.0, float(args.timeout) + 20.0),
+        stdin_text=bootstrap,
+    )
+    parsed = extract_json(out) if err_msg is None else None
+    if isinstance(parsed, dict) and parsed.get("schema") == SCHEMA:
+        parsed["ssh_target"] = args.ssh
+        return (rc if rc is not None else 1), parsed
+    return 1, {
+        "schema": SCHEMA,
+        "version": VERSION,
+        "ssh_target": args.ssh,
+        "overall": "fail",
+        "error": err_msg or (err or out).strip()[:400],
+        "checks": [],
+    }
+
+
+def _print_human(payload: dict[str, Any]) -> None:
+    target = payload.get("ssh_target") or payload.get("host", "local")
+    print(f"Runtime Smoke-Test [{target}] -- overall={payload.get('overall')} ({payload.get('duration_seconds', 0)}s)")
+    if payload.get("error"):
+        print(f"  ERROR: {payload['error']}")
+    for check in payload.get("checks", []):
+        tag = str(check.get("status", "")).upper().ljust(4)
+        print(f"  [{tag}] {check.get('name'):<26} ({check.get('duration_seconds')}s) {check.get('summary')}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--project", help="Adopted project name (default: first registered project, if any)")
+    parser.add_argument(
+        "--extra-command",
+        action="append",
+        dest="extra_commands",
+        default=[],
+        metavar="CMD",
+        help="Additional CLI alias to verify across contexts (repeatable)",
+    )
+    parser.add_argument("--ssh", help="Stream and execute remotely over an SSH alias (no remote install required)")
+    parser.add_argument("--worktree-cwd", help="Optional worktree path for alias context checks")
+    parser.add_argument("--timeout", type=float, default=240.0, help="Overall wall-time budget in seconds (max 300)")
+    parser.add_argument(
+        "--drift-grace-seconds",
+        type=float,
+        default=900.0,
+        help="Grace period after current-version update before flagging stale daemons (default: 900s)",
+    )
+    parser.add_argument("--skip-tui", action="store_true", help="Skip the disposable-Mux Picker TUI probe")
+    parser.add_argument(
+        "--include-resume",
+        action="store_true",
+        help="Run a prompt-free disposable-Mux launch/resume probe in addition to dry-run launch-plan resolution",
+    )
+    parser.add_argument("--resume-worktree", help="Explicit idle worktree ID for launch/resume probe")
+    parser.add_argument("--strict-warnings", action="store_true", help="Exit 1 when overall status is warn")
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON only")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.ssh:
+        rc, payload = _run_remote_ssh(args)
+    else:
+        rc, payload = run_smoke_test(args)
+    if args.json:
+        print(json.dumps(payload, sort_keys=True))
+    else:
+        _print_human(payload)
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
