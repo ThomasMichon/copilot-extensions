@@ -455,7 +455,7 @@ def _resolve_frozen_ambient_agent_codename(
     agent_rec: tracking.WorktreeRecord,
     agent_proj: str | None,
 ) -> str | None:
-    """Resolve and freeze an ambient ``agent_rec`` root codename so withholding sticks."""
+    """Resolve and freeze an ambient ``agent_rec`` root codename under the sidecar lock."""
     if agent_rec.owner_ref:
         try:
             return root_chain.resolve_root_codename(
@@ -466,16 +466,32 @@ def _resolve_frozen_ambient_agent_codename(
     src_hop = root_chain._hop_identity(source_proj, source_rec)
     agt_hop = root_chain._hop_identity(agent_proj, agent_rec)
     chain_key = root_chain._chain_identity_key((src_hop, agt_hop))
-    if chain_key is not None:
-        frozen, frozen_cname = root_chain._load_frozen_root(
-            source_proj, source_rec.worktree_id, chain_key
-        )
-        if frozen:
-            return frozen_cname
-    resolved = _publishable_record_codename(agent_rec, agent_proj)
-    if chain_key is not None:
-        root_chain._freeze_root(source_proj, source_rec.worktree_id, chain_key, resolved)
-    return resolved
+    if (
+        chain_key is None
+        or not _is_safe_segment(source_rec.worktree_id)
+        or (source_proj is not None and not _is_safe_segment(source_proj))
+    ):
+        return _publishable_record_codename(agent_rec, agent_proj)
+    freeze_file = root_chain._freeze_path(source_proj, source_rec.worktree_id)
+    try:
+        with tracking._RecordLock(freeze_file, require_sidecar=True):
+            frozen, frozen_cname = root_chain._load_frozen_root(
+                source_proj, source_rec.worktree_id, chain_key
+            )
+            if frozen:
+                return frozen_cname
+            resolved = _publishable_record_codename(agent_rec, agent_proj)
+            re_frozen, winner = root_chain._load_frozen_root(
+                source_proj, source_rec.worktree_id, chain_key
+            )
+            if re_frozen:
+                return winner
+            root_chain._freeze_root(
+                source_proj, source_rec.worktree_id, chain_key, resolved
+            )
+            return resolved
+    except Exception:
+        return _publishable_record_codename(agent_rec, agent_proj)
 
 
 def resolve_publication_marker(

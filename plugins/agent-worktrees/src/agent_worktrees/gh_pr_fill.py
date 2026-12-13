@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from agent_procutil import no_window_kwargs
@@ -28,7 +29,135 @@ def _git_stdout(git_dir: Path, *git_args: str) -> str | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
+_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_REPO_URL_RE = re.compile(
+    r"^(?:https?://([^/\s?#]+)/|ssh://(?:[^@/\s]+@)?([^/:\s]+)(?::[0-9]+)?/|git@([^:\s]+):)"
+    r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+)
 CLI_SHORT_VALUED = frozenset({"b", "F", "t", "B", "H", "R", "l", "a", "r", "m", "p", "T"})
+
+
+def parse_repo_spec_and_host(raw_spec: str, default_host: str) -> tuple[str, str] | None:
+    cand = raw_spec.strip()
+    if not cand:
+        return None
+    m_url = _REPO_URL_RE.match(cand)
+    if m_url is not None:
+        host = (m_url.group(1) or m_url.group(2) or m_url.group(3) or default_host).strip()
+        slug_url = m_url.group(4)
+        if _SLUG_RE.fullmatch(slug_url):
+            return slug_url, host
+    parts = [p for p in cand.split("/") if p]
+    if len(parts) == 3 and "." in parts[0]:
+        slug_cand = f"{parts[1]}/{parts[2]}"
+        if _SLUG_RE.fullmatch(slug_cand):
+            return slug_cand, parts[0]
+    if _SLUG_RE.fullmatch(cand):
+        return cand, default_host
+    return None
+
+
+def split_global_gh_prefix(
+    args: Sequence[str], top_valued_flags: frozenset[str]
+) -> tuple[list[str], list[str]]:
+    """Separate global ``gh`` options appearing before the subcommand."""
+    prefix: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--" or not tok.startswith("-"):
+            return prefix, list(args[i:])
+        if tok in top_valued_flags and i + 1 < len(args):
+            prefix.extend((tok, args[i + 1]))
+            i += 2
+            continue
+        short = split_short_cluster(tok, frozenset({"R"}))
+        if short is not None and short[1] == "R" and short[2] is None and i + 1 < len(args):
+            prefix.extend((tok, args[i + 1]))
+            i += 2
+            continue
+        prefix.append(tok)
+        i += 1
+    return prefix, []
+
+
+def infer_slug_and_host(
+    target: str,
+    tokens: Sequence[str],
+    env: Mapping[str, str],
+    cli_valued_flags: frozenset[str],
+    *,
+    cwd: Path | None = None,
+) -> tuple[str, str]:
+    default_host = env.get("GH_HOST", "").strip()
+    other_valued = cli_valued_flags - {"-R", "--repo"}
+    saw_explicit_repo = False
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            break
+        if tok in other_valued:
+            idx += 2
+            continue
+        cand_raw: str | None = None
+        if tok in {"-R", "--repo"} and idx + 1 < len(tokens):
+            saw_explicit_repo = True
+            cand_raw = tokens[idx + 1].strip()
+            idx += 2
+        elif tok.startswith("--repo="):
+            saw_explicit_repo = True
+            cand_raw = tok.split("=", 1)[1].strip()
+            idx += 1
+        elif tok.startswith("-") and not tok.startswith("--"):
+            short = split_short_cluster(tok, CLI_SHORT_VALUED)
+            if short is not None and short[1] is not None:
+                v_short, inline_val = short[1], short[2]
+                if v_short == "R":
+                    saw_explicit_repo = True
+                    if inline_val is not None:
+                        cand_raw = inline_val.strip()
+                        idx += 1
+                    elif idx + 1 < len(tokens):
+                        cand_raw = tokens[idx + 1].strip()
+                        idx += 2
+                    else:
+                        idx += 1
+                else:
+                    idx += 1 if inline_val is not None else 2
+            else:
+                idx += 1
+        else:
+            idx += 1
+        if cand_raw is not None:
+            parsed = parse_repo_spec_and_host(cand_raw, default_host)
+            return parsed if parsed is not None else ("", default_host)
+    if saw_explicit_repo:
+        return "", default_host
+    gh_repo = env.get("GH_REPO", "").strip()
+    if gh_repo:
+        parsed_env = parse_repo_spec_and_host(gh_repo, default_host)
+        return parsed_env if parsed_env is not None else ("", default_host)
+    if cwd is not None and cwd.is_dir():
+        origin_url = (_git_stdout(cwd, "config", "--get", "remote.origin.url") or "").strip()
+        if origin_url:
+            c_slug = str(repos.github_slug(origin_url) or "")
+            c_host = str(repos.derive_https_host(origin_url) or default_host)
+            if c_slug and _SLUG_RE.fullmatch(c_slug):
+                return c_slug, c_host
+    if _SLUG_RE.fullmatch(target.strip()):
+        return target.strip(), default_host
+    try:
+        reg = repos.read_registry()
+        entry = reg.repos.get(target.strip())
+        if entry is not None:
+            derived = str(repos.github_slug(entry.remote or "") or "")
+            host = str(repos.derive_https_host(entry.remote or "") or default_host)
+            if derived and _SLUG_RE.fullmatch(derived):
+                return derived, host
+    except Exception:
+        pass
+    return "", default_host
 
 
 def split_short_cluster(

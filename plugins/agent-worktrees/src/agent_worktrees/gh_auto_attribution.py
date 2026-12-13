@@ -14,11 +14,12 @@ from pathlib import Path
 from agent_procutil import no_window_kwargs
 
 from . import auto_attribution as core
-from . import repos
 from .gh_pr_fill import (
     CLI_SHORT_VALUED,
     adjust_fill_flags,
     compose_pr_fill_body,
+    infer_slug_and_host,
+    split_global_gh_prefix,
     split_short_cluster,
 )
 from .providers.attribution_body import restore_or_preserve_description
@@ -425,109 +426,6 @@ def _read_body_spec(body_spec: tuple[str, str]) -> str:
     return sys.stdin.read() if value == "-" else Path(value).read_bytes().decode("utf-8")
 
 
-def _parse_repo_spec_and_host(raw_spec: str, default_host: str) -> tuple[str, str] | None:
-    cand = raw_spec.strip()
-    if not cand:
-        return None
-    parts = [p for p in cand.split("/") if p]
-    if len(parts) == 3 and "." in parts[0]:
-        slug_cand = f"{parts[1]}/{parts[2]}"
-        if _SLUG_RE.fullmatch(slug_cand):
-            return slug_cand, parts[0]
-    if _SLUG_RE.fullmatch(cand):
-        return cand, default_host
-    return None
-
-
-def _split_global_gh_prefix(args: Sequence[str]) -> tuple[list[str], list[str]]:
-    """Separate global ``gh`` options appearing before the subcommand."""
-    prefix: list[str] = []
-    i = 0
-    while i < len(args):
-        tok = args[i]
-        if tok == "--" or not tok.startswith("-"):
-            return prefix, list(args[i:])
-        if tok in _TOP_VALUED_FLAGS and i + 1 < len(args):
-            prefix.extend((tok, args[i + 1]))
-            i += 2
-            continue
-        prefix.append(tok)
-        i += 1
-    return prefix, []
-
-
-def _infer_slug_and_host(
-    target: str,
-    tokens: Sequence[str],
-    env: Mapping[str, str],
-    *,
-    cwd: Path | None = None,
-) -> tuple[str, str]:
-    default_host = env.get("GH_HOST", "").strip()
-    other_valued = _CLI_VALUED_FLAGS - {"-R", "--repo"}
-    idx = 0
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if tok == "--":
-            break
-        if tok in other_valued:
-            idx += 2
-            continue
-        cand_raw: str | None = None
-        if tok in {"-R", "--repo"} and idx + 1 < len(tokens):
-            cand_raw = tokens[idx + 1].strip()
-            idx += 2
-        elif tok.startswith("--repo="):
-            cand_raw = tok.split("=", 1)[1].strip()
-            idx += 1
-        elif len(tok) > 2 and tok.startswith("-R"):
-            cand_raw = tok[2:].lstrip("=").strip()
-            idx += 1
-        else:
-            idx += 1
-        if cand_raw:
-            parsed = _parse_repo_spec_and_host(cand_raw, default_host)
-            if parsed is not None:
-                return parsed
-    gh_repo = env.get("GH_REPO", "").strip()
-    if gh_repo:
-        parsed_env = _parse_repo_spec_and_host(gh_repo, default_host)
-        if parsed_env is not None:
-            return parsed_env
-    if cwd is not None and cwd.is_dir():
-        try:
-            origin_proc = subprocess.run(
-                ["git", "-C", str(cwd), "config", "--get", "remote.origin.url"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
-                timeout=3.0,
-                **no_window_kwargs(),
-            )
-            if origin_proc.returncode == 0 and origin_proc.stdout.strip():
-                raw_remote = origin_proc.stdout.strip()
-                c_slug = str(repos.github_slug(raw_remote) or "")
-                c_host = str(repos.derive_https_host(raw_remote) or default_host)
-                if c_slug and _SLUG_RE.fullmatch(c_slug):
-                    return c_slug, c_host
-        except (OSError, subprocess.SubprocessError):
-            pass
-    if _SLUG_RE.fullmatch(target.strip()):
-        return target.strip(), default_host
-    try:
-        reg = repos.read_registry()
-        entry = reg.repos.get(target.strip())
-        if entry is not None:
-            derived = str(repos.github_slug(entry.remote or "") or "")
-            host = str(repos.derive_https_host(entry.remote or "") or default_host)
-            if derived and _SLUG_RE.fullmatch(derived):
-                return derived, host
-    except Exception:
-        pass
-    return "", default_host
-
-
 def _normalize_gh_api_tokens(gh_args: Sequence[str]) -> list[str]:
     """Expand joined ``-XPATCH`` / ``--raw-field=k=v`` / ``--field=k=v`` / ``-fk=v`` tokens."""
     norm: list[str] = []
@@ -718,17 +616,21 @@ def _prepare_gh_api_args(
             )
             if core._safe_published_marker(current_body) is not None:
                 return restore_or_preserve_description(current_body, raw_body)
-            fallback = core.resolve_publication_marker(
+            fallback = core.resolve_fallback_marker(
                 slug,
-                pr_number=(pr_num if fetch_kind == "pr" else None),
+                pr_number=pr_num,
                 target_host=eff_api_host,
                 cwd=cwd,
             )
+            if fallback is None:
+                return restore_or_preserve_description(
+                    current_body, raw_body, fallback_marker=None
+                )
             if not fallback:
                 return core.sanitize_unattributed_body(
                     raw_body,
                     slug,
-                    pr_number=(pr_num if fetch_kind == "pr" else None),
+                    pr_number=pr_num,
                     target_host=eff_api_host,
                     cwd=cwd,
                 )
@@ -828,7 +730,7 @@ def prepare_gh_invocation(
     if seen_opts & {"-h", "--help"}:
         return args, []
 
-    global_prefix, sub_args = _split_global_gh_prefix(args)
+    global_prefix, sub_args = split_global_gh_prefix(args, _TOP_VALUED_FLAGS)
     if len(sub_args) < 2:
         return args, []
 
@@ -849,8 +751,8 @@ def prepare_gh_invocation(
         if seen_opts & {"-w", "--web", "-e", "--editor"}:
             return args, []
 
-        default_slug, default_host = _infer_slug_and_host(
-            target, [*global_prefix, *sub_args[2:]], env, cwd=eff_cwd
+        default_slug, default_host = infer_slug_and_host(
+            target, [*global_prefix, *sub_args[2:]], env, _CLI_VALUED_FLAGS, cwd=eff_cwd
         )
         stripped_tail, body_spec, selectors, head_branch, base_branch, fill_mode = (
             _extract_cli_body_arg(sub_args[2:], allow_fill=(group == "pr" and verb == "create"))
@@ -909,36 +811,92 @@ def prepare_gh_invocation(
             if core._safe_published_marker(current_body) is not None:
                 final_body = restore_or_preserve_description(current_body, body_text)
             else:
-                fallback = core.resolve_publication_marker(
+                fallback = core.resolve_fallback_marker(
                     eff_slug,
-                    pr_number=(item_num if group == "pr" else None),
+                    pr_number=item_num,
                     head_branch=head_branch,
                     target_host=eff_dest_host,
                     cwd=eff_cwd,
                 )
-                final_body = (
-                    restore_or_preserve_description(
+                if fallback is None:
+                    final_body = restore_or_preserve_description(
+                        current_body, body_text, fallback_marker=None
+                    )
+                elif fallback:
+                    final_body = restore_or_preserve_description(
                         current_body, body_text, fallback_marker=fallback
                     )
-                    if fallback
-                    else core.sanitize_unattributed_body(
+                else:
+                    final_body = core.sanitize_unattributed_body(
                         body_text,
                         eff_slug,
-                        pr_number=(item_num if group == "pr" else None),
+                        pr_number=item_num,
                         head_branch=head_branch,
                         target_host=eff_dest_host,
                         cwd=eff_cwd,
                     )
-                )
         else:
             if verb == "review" and not body_text.strip():
                 return args, []
             pr_num = sel_num if group == "pr" else None
+            eff_head = head_branch
+            if group == "pr" and verb in {"comment", "review"} and pr_num is None:
+                if selector and "://" not in selector:
+                    eff_head = selector.split(":", 1)[-1].strip() or eff_head
+                elif not selector and not eff_head and eff_cwd.is_dir():
+                    try:
+                        sym = subprocess.run(
+                            [
+                                "git",
+                                "-C",
+                                str(eff_cwd),
+                                "symbolic-ref",
+                                "--quiet",
+                                "--short",
+                                "HEAD",
+                            ],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            check=False,
+                            timeout=3.0,
+                            **no_window_kwargs(),
+                        )
+                        if sym.returncode == 0 and sym.stdout.strip():
+                            eff_head = sym.stdout.strip()
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                _, _, _, _, local_pr = core.resolve_source_and_agent_records(
+                    eff_slug,
+                    head_branch=eff_head,
+                    target_host=eff_dest_host,
+                    cwd=eff_cwd,
+                )
+                if (
+                    local_pr is not None
+                    and isinstance(local_pr.number, int)
+                    and local_pr.number > 0
+                ):
+                    pr_num = local_pr.number
+                else:
+                    repo_spec = f"{eff_host}/{eff_slug}" if eff_host else eff_slug
+                    view_cmd = [gh_executable, "pr", "view"]
+                    if selector:
+                        view_cmd.append(selector)
+                    view_cmd.extend(["--repo", repo_spec, "--json", "number"])
+                    try:
+                        v_proc = _run_bounded_gh_read(view_cmd, env=env, runner=run_fn)
+                        if v_proc.returncode == 0:
+                            v_obj = json.loads(v_proc.stdout or "")
+                            if isinstance(v_obj, dict) and isinstance(v_obj.get("number"), int):
+                                pr_num = int(v_obj["number"])
+                    except (ValueError, OSError, subprocess.SubprocessError):
+                        pass
             final_body = core.stamp_body(
                 body_text,
                 eff_slug,
                 pr_number=pr_num,
-                head_branch=head_branch,
+                head_branch=eff_head,
                 target_host=eff_dest_host,
                 cwd=eff_cwd,
             )

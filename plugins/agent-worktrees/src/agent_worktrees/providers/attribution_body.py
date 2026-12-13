@@ -123,7 +123,19 @@ def _strip_comments_outside_inline_code(chunk: str) -> str:
             while end < n and chunk[end] == "`":
                 end += 1
             width = end - next_tick
-            close = chunk.find("`" * width, end)
+            close = -1
+            search_pos = end
+            while search_pos < n:
+                cand = chunk.find("`", search_pos)
+                if cand == -1:
+                    break
+                cand_end = cand
+                while cand_end < n and chunk[cand_end] == "`":
+                    cand_end += 1
+                if cand_end - cand == width:
+                    close = cand
+                    break
+                search_pos = cand_end
             if close == -1:
                 parts.append(chunk[next_tick:end])
                 pos = end
@@ -183,6 +195,8 @@ def strip_unquoted_source_comments(body: str) -> str:
     in_fence = False
     fence_char = ""
     fence_len = 0
+    in_indented_code = False
+    prev_blank = True
 
     def flush_prose() -> None:
         if prose_buf:
@@ -194,11 +208,14 @@ def strip_unquoted_source_comments(body: str) -> str:
             prose_buf.append(line)
             if not _has_unclosed_html_comment(prose_buf):
                 flush_prose()
+            prev_blank = False
             continue
         after_list = _LIST_PREFIX_RE.sub("", line)
         stripped_leading = after_list.lstrip(" ")
         if not in_fence and stripped_leading.startswith(("```", "~~~")):
             flush_prose()
+            in_indented_code = False
+            prev_blank = False
             ch = stripped_leading[0]
             run = len(stripped_leading) - len(stripped_leading.lstrip(ch))
             in_fence = True
@@ -212,30 +229,54 @@ def strip_unquoted_source_comments(body: str) -> str:
                 fence_char
             ).strip():
                 in_fence = False
+                prev_blank = True
             out.append(line)
             continue
+        if not line.strip():
+            if not in_indented_code:
+                flush_prose()
+            out.append(line)
+            prev_blank = True
+            continue
+        if line.startswith(("\t", "    ")):
+            if in_indented_code or (not prose_buf and prev_blank):
+                in_indented_code = True
+                out.append(line)
+                prev_blank = False
+                continue
+        else:
+            in_indented_code = False
         if (
-            not line.strip()
-            or line.startswith(("\t", "    "))
-            or line.lstrip(" \t").startswith(">")
+            line.lstrip(" \t").startswith(">")
             or stripped_leading.startswith(">")
             or _THEMATIC_BREAK_RE.match(line) is not None
-            or _ATX_HEADING_RE.match(after_list) is not None
         ):
             flush_prose()
             out.append(line)
+            prev_blank = True
+            continue
+        if _ATX_HEADING_RE.match(after_list) is not None:
+            flush_prose()
+            prose_buf.append(line)
+            flush_prose()
+            prev_blank = True
             continue
         if _LIST_PREFIX_RE.match(line) is not None:
             flush_prose()
             prose_buf.append(line)
+            prev_blank = False
             continue
         if _HTML_COMMENT_BLOCK_START_RE.match(line) is not None:
             flush_prose()
             prose_buf.append(line)
             if not _has_unclosed_html_comment(prose_buf):
                 flush_prose()
+                prev_blank = True
+            else:
+                prev_blank = False
             continue
         prose_buf.append(line)
+        prev_blank = False
 
     flush_prose()
     return "".join(out)

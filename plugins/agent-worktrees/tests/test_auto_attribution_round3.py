@@ -310,3 +310,127 @@ def test_round9_raw_parent_optout_unterminated_comment_typed_null_upstream_and_g
     )
     assert gitea_res["ok"] is True
     assert "worktree=bright-sprocket-3c4d" in str(gitea_state["body"])
+
+
+def test_round10_repo_urls_issues_pr_patch_branch_comments_backtick_width_and_headings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent_dir, source_dir = _setup_agent_and_source_worktrees(tmp_path, monkeypatch)
+    untracked_dir = tmp_path / "untracked-r10"
+    untracked_dir.mkdir()
+
+    # 1. Explicit `--repo https://github.com/...` URL, `GH_REPO` URL, and `-dRexample/public`
+    #    never fall back to a private checkout's `remote.origin.url`!
+    subprocess.run(
+        ["git", "init", "-b", "main", str(agent_dir)], check=True, capture_output=True
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(agent_dir),
+            "remote",
+            "add",
+            "origin",
+            "https://git.internal.invalid/internal/control-repo.git",
+        ],
+        check=True,
+    )
+    for cli_tokens, extra_env in (
+        (["pr", "comment", "5", "--repo", "https://github.com/example/target-repo", "-bHi"], {}),
+        (["pr", "comment", "5", "-bHi"], {"GH_REPO": "https://github.com/example/target-repo"}),
+        (["pr", "create", "-dRexample/target-repo", "-tTitle", "-bBody"], {}),
+    ):
+        url_args, c_url = auto_attribution.prepare_gh_invocation(
+            "gh", "internal/control-repo", cli_tokens, env=extra_env, cwd=agent_dir
+        )
+        try:
+            url_txt = Path(url_args[url_args.index("--body-file") + 1]).read_text("utf-8")
+            assert "worktree=" not in url_txt and "machine=" not in url_txt
+            assert "codename=steady-relay-1a2b" in url_txt
+        finally:
+            for p in c_url:
+                p.unlink(missing_ok=True)
+
+    # 2. `PATCH /repos/.../issues/999` and branch/cwd-selected `pr comment`/`pr review`
+    #    honor PR #999's frozen `--no-attribution` (`attribution_mode='false'`)!
+    src_yaml = tmp_path / "tracking" / "target-repo" / "bright-sprocket-3c4d.yaml"
+    rec = tracking.load_record(src_yaml)
+    rec.prs.append(
+        tracking.PRRecord(
+            number=999,
+            state="open",
+            branch="pr/anon-branch-999",
+            url="https://github.com/example/target-repo/pull/999",
+            provider="github",
+            repo="example/target-repo",
+            attribution_mode="false",
+            attribution_explicit=True,
+        )
+    )
+    tracking.save_record(rec, src_yaml)
+
+    def markerless_runner(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"body": "Markerless PR"}), "")
+
+    issues_patch, c_ip = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        [
+            "api",
+            "-X",
+            "PATCH",
+            "repos/example/target-repo/issues/999",
+            "-f",
+            "body=Edited via issues endpoint",
+        ],
+        env={},
+        cwd=source_dir,
+        runner=markerless_runner,
+    )
+    try:
+        ip_txt = Path(
+            issues_patch[issues_patch.index("-F") + 1].removeprefix("body=@")
+        ).read_text("utf-8")
+        assert ip_txt == "Edited via issues endpoint"
+        assert "agent-worktrees:source" not in ip_txt
+    finally:
+        for p in c_ip:
+            p.unlink(missing_ok=True)
+
+    br_comment, c_bc = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example/target-repo",
+        ["pr", "comment", "pr/anon-branch-999", "--body", "Branch-selected comment"],
+        env={},
+        cwd=source_dir,
+        runner=markerless_runner,
+    )
+    try:
+        bc_txt = Path(br_comment[br_comment.index("--body-file") + 1]).read_text("utf-8")
+        assert bc_txt == "Branch-selected comment"
+        assert "agent-worktrees:source" not in bc_txt
+    finally:
+        for p in c_bc:
+            p.unlink(missing_ok=True)
+
+    # 3. Mismatched backticks (` ... ``), ATX headings (`# Summary <!-- ... -->`), and 4-space
+    #    paragraph continuations all strip raw private source markers on public targets!
+    tricky_md = (
+        "# Heading <!-- agent-worktrees:source worktree=leak-heading -->\n\n"
+        "Mismatched single `tick before\n\n"
+        "<!-- agent-worktrees:source worktree=leak-backtick -->\n\n"
+        "and double ``ticks after.\n\n"
+        "Same paragraph single `tick "
+        "<!-- agent-worktrees:source worktree=leak-inline --> ``two.\n\n"
+        "Open paragraph line one\n"
+        "    <!-- agent-worktrees:source worktree=leak-continuation -->\n\n"
+        "    <!-- agent-worktrees:source worktree=indented-code-keep -->\n"
+    )
+    cleaned_tricky = auto_attribution.sanitize_unattributed_body(
+        tricky_md, "other/public-repo", cwd=untracked_dir
+    )
+    for forbidden in ("leak-heading", "leak-backtick", "leak-inline", "leak-continuation"):
+        assert forbidden not in cleaned_tricky, f"Leaked {forbidden!r} in: {cleaned_tricky!r}"
+    assert "indented-code-keep" in cleaned_tricky
+
