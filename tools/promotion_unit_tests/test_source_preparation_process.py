@@ -67,3 +67,32 @@ def test_run_preserves_bytesio_fallback_when_stdout_has_no_fileno(
     assert result.returncode == 0
     assert result.stdout is None
     assert buf.getvalue() == b"hello-bytesio"
+
+
+def test_run_does_not_bypass_transforming_wrapper_like_gzipfile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transforming binary wrappers exposing fileno() (e.g. GzipFile) must keep buffered write()."""
+    import gzip
+
+    owner = spp.procutil_module("owned_process")
+    seen: list[dict[str, Any]] = []
+
+    def fake_run_caller_owned(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        seen.append({"argv": argv, **kwargs})
+        return subprocess.CompletedProcess(argv, 0, b"compress-me", b"")
+
+    monkeypatch.setattr(owner, "run_caller_owned", fake_run_caller_owned)
+    gz_path = tmp_path / "archive.tar.gz"
+    with gzip.open(gz_path, "wb") as gz_out:
+        result = spp.run(
+            ["git", "archive", "--format=tar", "HEAD"],
+            deadline=time.monotonic() + 30.0,
+            stdout=gz_out,  # type: ignore[arg-type]
+        )
+    assert len(seen) == 1
+    assert seen[0]["stdout_fd"] is None
+    assert seen[0]["max_stdout_bytes"] == 1 << 30
+    assert result.returncode == 0
+    assert result.stdout is None
+    assert gzip.decompress(gz_path.read_bytes()) == b"compress-me"

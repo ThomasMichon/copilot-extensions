@@ -77,6 +77,25 @@ def procutil_module(name: str) -> ModuleType:
     return module
 
 
+def _direct_binary_fd(stream: BinaryIO) -> int | None:
+    """Return an open fd > 2 only for untransformed OS binary file streams (never wrappers like GzipFile)."""
+    stream_type = type(stream)
+    if stream_type is io.FileIO:
+        raw: Any = stream
+    elif stream_type in (io.BufferedWriter, io.BufferedRandom):
+        raw = getattr(stream, "raw", None)
+        if type(raw) is not io.FileIO:
+            return None
+    else:
+        return None
+    try:
+        stream.flush()
+        candidate_fd = raw.fileno()
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return None
+    return candidate_fd if type(candidate_fd) is int and candidate_fd > 2 else None
+
+
 def run(
     argv: list[str], *, deadline: float, cwd: str | Path | None = None,
     env: dict[str, str] | None = None, input: str | bytes | None = None,
@@ -96,15 +115,7 @@ def run(
     remaining = end - started
     if remaining <= 0:
         raise subprocess.TimeoutExpired(argv, 0)
-    out_fd: int | None = None
-    if stdout is not None:
-        try:
-            stdout.flush()
-            candidate_fd = stdout.fileno()
-            if type(candidate_fd) is int and candidate_fd > 2:
-                out_fd = candidate_fd
-        except (AttributeError, OSError, io.UnsupportedOperation):
-            out_fd = None
+    out_fd = _direct_binary_fd(stdout) if stdout is not None else None
     result: subprocess.CompletedProcess[Any] = owner.run_caller_owned(
         list(argv), cwd=cwd, env=env, timeout=remaining, binary=True,
         input_bytes=input.encode(encoding) if isinstance(input, str) else input,
