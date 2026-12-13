@@ -33,14 +33,17 @@ from ._job_models import (
     _ActiveJobLock as _ActiveJobLock,
 )
 from ._job_models import (
+    _POSIX_GATE_TRAMPOLINE,
     _connect_job_db,
     _ensure_private_dir,
     _init_schema_db,
     _open_private_wb,
+    _parse_receipt_file,
     _row_to_artifact,
     _row_to_job,
     _tail_log_text,
     _utc_now_iso,
+    _write_receipt_atomic,
 )
 from ._job_models import (
     _WindowsJobScope as _WindowsJobScope,
@@ -52,20 +55,6 @@ from ._job_models import (
 _CREATE_NO_WINDOW = 0x08000000
 _CREATE_SUSPENDED = 0x00000004
 _STILL_ACTIVE = 259
-_POSIX_GATE_TRAMPOLINE = (
-    "import os, sys\n"
-    "gf, ef = int(sys.argv[1]), int(sys.argv[2])\n"
-    "os.set_inheritable(ef, False)\n"
-    "tok = os.read(gf, 1)\n"
-    "os.close(gf)\n"
-    "if tok != b'1':\n"
-    "    raise SystemExit(125)\n"
-    "try:\n"
-    "    os.execvp(sys.argv[3], sys.argv[3:])\n"
-    "except OSError as exc:\n"
-    "    os.write(ef, f'{exc.errno or 2}:{exc.strerror or str(exc)}'.encode('utf-8'))\n"
-    "    raise SystemExit(127)\n"
-)
 
 
 _HAS_PROCFS: bool = sys.platform != "win32" and Path("/proc/self/stat").is_file()
@@ -508,30 +497,13 @@ class JobLedger:
     def _write_outcome_receipt(
         self, job_id: str, status: str, rc: int | None, ended_at: str
     ) -> None:
-        path = self._outcome_receipt_path(job_id)
-        tmp = path.with_suffix(".json.tmp")
-        with contextlib.suppress(OSError):
-            _ensure_private_dir(self.logs_dir, created_only=False)
-            payload = json.dumps(
-                {"status": status, "returncode": rc, "ended_at": ended_at},
-                ensure_ascii=False,
-            ).encode("utf-8")
-            with _open_private_wb(tmp) as fh:
-                fh.write(payload)
-            os.replace(tmp, path)
+        _write_receipt_atomic(self.logs_dir, self._outcome_receipt_path(job_id), status, rc, ended_at)
 
     def _recover_from_receipt(self, current: JobRecord) -> JobRecord | None:
-        receipt_path = self._outcome_receipt_path(current.job_id)
-        try:
-            raw = json.loads(receipt_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        parsed = _parse_receipt_file(self._outcome_receipt_path(current.job_id))
+        if parsed is None:
             return None
-        if not isinstance(raw, dict) or not isinstance(raw.get("status"), str):
-            return None
-        rec_status = str(raw["status"])
-        raw_rc = raw.get("returncode")
-        rec_rc = int(raw_rc) if isinstance(raw_rc, int) else None
-        rec_ended = str(raw.get("ended_at") or _utc_now_iso())
+        rec_status, rec_rc, rec_ended = parsed
         with contextlib.suppress(OSError, sqlite3.Error):
             with self._connect() as conn:
                 conn.execute(
@@ -829,10 +801,15 @@ class JobLedger:
                         os.set_inheritable(sentinel_w, True)
                         os.set_inheritable(gate_r, True)
                         os.set_inheritable(err_w, True)
+                        trampoline_env = {
+                            k: v for k, v in os.environ.items() if not k.startswith("PYTHON")
+                        }
                         try:
                             proc = subprocess.Popen(
                                 [
                                     sys.executable,
+                                    "-I",
+                                    "-S",
                                     "-c",
                                     _POSIX_GATE_TRAMPOLINE,
                                     str(gate_r),
@@ -840,7 +817,7 @@ class JobLedger:
                                     *command,
                                 ],
                                 cwd=work_dir,
-                                env=child_env,
+                                env=trampoline_env,
                                 stdin=subprocess.DEVNULL,
                                 stdout=out_fh,
                                 stderr=err_fh,
@@ -853,7 +830,13 @@ class JobLedger:
                                     os.close(child_fd)
                             sentinel_w = None
                         self._update_pid(job_id, proc.pid)
-                        os.write(gate_w, b"1")
+                        gate_payload = b"1" + json.dumps(child_env, ensure_ascii=False).encode(
+                            "utf-8"
+                        )
+                        view = memoryview(gate_payload)
+                        written = 0
+                        while written < len(view):
+                            written += os.write(gate_w, view[written:])
                         os.close(gate_w)
                         gate_w = None
                         posix_released = True

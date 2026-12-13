@@ -309,85 +309,145 @@ def _open_private_wb(path: Path) -> BinaryIO:
     return open(path, "wb")
 
 
-def _init_schema_db(db_path: Path) -> None:
+def _enable_wal_with_retry(conn: sqlite3.Connection, timeout_s: float = 5.0) -> None:
+    """Activate WAL mode, retrying transient ``SQLITE_BUSY`` / ``SQLITE_PROTOCOL``."""
+    deadline = time.monotonic() + timeout_s
+    delay = 0.01
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            err_code = getattr(exc, "sqlite_errorcode", None)
+            msg = str(exc).lower()
+            is_busy = (
+                err_code in {5, 6, 15}
+                or "locked" in msg
+                or "busy" in msg
+                or "protocol" in msg
+            )
+            rem = deadline - time.monotonic()
+            if not is_busy or rem <= 0:
+                raise
+            time.sleep(min(delay, rem))
+            delay = min(0.10, delay * 1.6)
+
+
+@contextlib.contextmanager
+def _schema_init_lock(db_path: Path, timeout_s: float = 10.0) -> Iterator[None]:
     _ensure_private_dir(db_path.parent, created_only=True)
-    if sys.platform != "win32" and os.name != "nt" and not db_path.is_dir():
-        fd = os.open(db_path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            with contextlib.suppress(OSError):
-                os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
-    conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
+    lock_file = Path(f"{db_path}.init.lock")
+    if sys.platform != "win32" and os.name != "nt":
+        fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+        with contextlib.suppress(OSError):
+            os.fchmod(fd, 0o600)
+    else:
+        fd = os.open(lock_file, os.O_RDWR | os.O_CREAT)
+    deadline = time.monotonic() + timeout_s
+    delay = 0.005
     try:
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=10000")
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS jobs (
-                    job_id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    command_json TEXT NOT NULL,
-                    cwd TEXT NOT NULL,
-                    parent_claim_ref TEXT NOT NULL,
-                    idempotency_key TEXT,
-                    owner_pid INTEGER,
-                    settling INTEGER NOT NULL DEFAULT 0,
-                    status TEXT NOT NULL,
-                    pid INTEGER,
-                    returncode INTEGER,
-                    stdout_path TEXT NOT NULL,
-                    stderr_path TEXT NOT NULL,
-                    started_at TEXT NOT NULL,
-                    ended_at TEXT
-                )
-                """
-            )
-            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
-            if "idempotency_key" not in cols:
-                conn.execute("ALTER TABLE jobs ADD COLUMN idempotency_key TEXT")
-            if "owner_pid" not in cols:
-                conn.execute("ALTER TABLE jobs ADD COLUMN owner_pid INTEGER")
-            if "settling" not in cols:
-                conn.execute("ALTER TABLE jobs ADD COLUMN settling INTEGER NOT NULL DEFAULT 0")
-            conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency_key "
-                "ON jobs(idempotency_key) WHERE idempotency_key IS NOT NULL"
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS job_artifacts (
-                    artifact_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    job_id TEXT NOT NULL,
-                    parent_claim_ref TEXT NOT NULL,
-                    kind TEXT NOT NULL,
-                    ref TEXT NOT NULL,
-                    metadata_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    UNIQUE(job_id, kind, ref)
-                )
-                """
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_job_artifacts_job ON job_artifacts(job_id)"
-            )
-            conn.execute("COMMIT")
-        except BaseException:
-            with contextlib.suppress(sqlite3.Error):
-                conn.execute("ROLLBACK")
-            raise
-        if sys.platform != "win32" and os.name != "nt":
-            for suffix in ("-wal", "-shm"):
-                sidecar = Path(f"{db_path}{suffix}")
-                if sidecar.is_file():
-                    with contextlib.suppress(OSError):
-                        os.chmod(sidecar, 0o600)
+        while True:
+            try:
+                _lock_fd_nonblocking(fd)
+                break
+            except OSError:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                time.sleep(min(delay, rem))
+                delay = min(0.05, delay * 1.5)
+        yield
     finally:
-        conn.close()
+        try:
+            _unlock_fd(fd)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _init_schema_db(db_path: Path) -> None:
+    with _schema_init_lock(db_path):
+        if sys.platform != "win32" and os.name != "nt" and not db_path.is_dir():
+            fd = os.open(db_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+        conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=10000")
+            _enable_wal_with_retry(conn, timeout_s=10.0)
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS jobs (
+                        job_id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        command_json TEXT NOT NULL,
+                        cwd TEXT NOT NULL,
+                        parent_claim_ref TEXT NOT NULL,
+                        idempotency_key TEXT,
+                        owner_pid INTEGER,
+                        settling INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL,
+                        pid INTEGER,
+                        returncode INTEGER,
+                        stdout_path TEXT NOT NULL,
+                        stderr_path TEXT NOT NULL,
+                        started_at TEXT NOT NULL,
+                        ended_at TEXT
+                    )
+                    """
+                )
+                cols = {
+                    str(r["name"]) for r in conn.execute("PRAGMA table_info(jobs)").fetchall()
+                }
+                if "idempotency_key" not in cols:
+                    conn.execute("ALTER TABLE jobs ADD COLUMN idempotency_key TEXT")
+                if "owner_pid" not in cols:
+                    conn.execute("ALTER TABLE jobs ADD COLUMN owner_pid INTEGER")
+                if "settling" not in cols:
+                    conn.execute(
+                        "ALTER TABLE jobs ADD COLUMN settling INTEGER NOT NULL DEFAULT 0"
+                    )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency_key "
+                    "ON jobs(idempotency_key) WHERE idempotency_key IS NOT NULL"
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS job_artifacts (
+                        artifact_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        job_id TEXT NOT NULL,
+                        parent_claim_ref TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        ref TEXT NOT NULL,
+                        metadata_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        UNIQUE(job_id, kind, ref)
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_job_artifacts_job ON job_artifacts(job_id)"
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise
+            if sys.platform != "win32" and os.name != "nt":
+                for suffix in ("-wal", "-shm"):
+                    sidecar = Path(f"{db_path}{suffix}")
+                    if sidecar.is_file():
+                        with contextlib.suppress(OSError):
+                            os.chmod(sidecar, 0o600)
+        finally:
+            conn.close()
 
 
 def _utc_now_iso() -> str:
@@ -485,9 +545,9 @@ def _connect_job_db(db_path: Path) -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(str(db_path), timeout=5.0)
     try:
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=5000")
+        _enable_wal_with_retry(conn, timeout_s=5.0)
+        conn.execute("PRAGMA synchronous=NORMAL")
         if sys.platform != "win32" and os.name != "nt":
             for suffix in ("-wal", "-shm"):
                 sidecar = Path(f"{db_path}{suffix}")
@@ -565,3 +625,53 @@ def _tail_log_text(path_str: str, max_bytes: int) -> str:
         fh.seek(max(0, size - max_bytes), os.SEEK_SET)
         raw = fh.read(max_bytes)
     return raw.decode("utf-8", errors="replace")
+
+
+_POSIX_GATE_TRAMPOLINE = (
+    "import json, os, sys\n"
+    "gf, ef = int(sys.argv[1]), int(sys.argv[2])\n"
+    "os.set_inheritable(ef, False)\n"
+    "chunks = []\n"
+    "while True:\n"
+    "    part = os.read(gf, 65536)\n"
+    "    if not part:\n"
+    "        break\n"
+    "    chunks.append(part)\n"
+    "os.close(gf)\n"
+    "raw = b''.join(chunks)\n"
+    "if not raw.startswith(b'1'):\n"
+    "    raise SystemExit(125)\n"
+    "target_env = json.loads(raw[1:].decode('utf-8'))\n"
+    "try:\n"
+    "    os.execvpe(sys.argv[3], sys.argv[3:], target_env)\n"
+    "except OSError as exc:\n"
+    "    os.write(ef, f'{exc.errno or 2}:{exc.strerror or str(exc)}'.encode('utf-8'))\n"
+    "    raise SystemExit(127)\n"
+)
+
+
+def _write_receipt_atomic(logs_dir: Path, path: Path, status: str, rc: int | None, ended_at: str) -> None:
+    tmp = path.with_suffix(".json.tmp")
+    with contextlib.suppress(OSError):
+        _ensure_private_dir(logs_dir, created_only=False)
+        payload = json.dumps(
+            {"status": status, "returncode": rc, "ended_at": ended_at},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        with _open_private_wb(tmp) as fh:
+            fh.write(payload)
+        os.replace(tmp, path)
+
+
+def _parse_receipt_file(receipt_path: Path) -> tuple[str, int | None, str] | None:
+    try:
+        raw = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict) or not isinstance(raw.get("status"), str):
+        return None
+    rec_status = str(raw["status"])
+    raw_rc = raw.get("returncode")
+    rec_rc = int(raw_rc) if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
+    rec_ended = str(raw.get("ended_at") or _utc_now_iso())
+    return rec_status, rec_rc, rec_ended

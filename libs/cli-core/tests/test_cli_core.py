@@ -1314,3 +1314,65 @@ def test_active_job_lock_abandoned_owner_and_cleanup_exception_receipt(
         surviving_cmd, idempotency_key="cleanup-live-child-key", timeout=3.0
     )
     assert settled_live.status == "failed" and settled_live.ended_at is not None
+
+    # 4a. Concurrent `JobLedger` constructors starting from a nonexistent DB succeed cleanly,
+    #     and `_enable_wal_with_retry` retries transient `SQLITE_BUSY` on WAL activation!
+    from concurrent.futures import ThreadPoolExecutor
+
+    brand_new_db = tmp_path / "fresh-concurrent" / "jobs.sqlite3"
+    start_barrier = __import__("threading").Barrier(8)
+
+    def construct_fresh(_idx: int) -> JobLedger:
+        start_barrier.wait(timeout=5.0)
+        return JobLedger(db_path=brand_new_db)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        ledgers = list(pool.map(construct_fresh, range(8)))
+    assert len(ledgers) == 8 and brand_new_db.is_file()
+
+    wal_attempts = [0]
+
+    class _BusyOnceConn:
+        def execute(self, sql: str) -> None:
+            assert sql == "PRAGMA journal_mode=WAL"
+            wal_attempts[0] += 1
+            if wal_attempts[0] < 3:
+                raise __import__("sqlite3").OperationalError("database is locked")
+
+    from agent_cli_core import _job_models as jm_mod
+
+    jm_mod._enable_wal_with_retry(_BusyOnceConn())  # type: ignore[arg-type]
+    assert wal_attempts[0] == 3
+
+    # 4b. Startup hooks (`sitecustomize.py` via `PYTHONPATH`) never execute before the gate
+    #     opens, and a non-Python target launches cleanly even under hostile `PYTHONHOME`!
+    hook_dir = tmp_path / "evil-site"
+    hook_dir.mkdir()
+    hook_marker = tmp_path / "sitecustomize-ran.txt"
+    (hook_dir / "sitecustomize.py").write_text(
+        f"import pathlib; pathlib.Path({str(hook_marker)!r}).write_text('hooked')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ledger, "_update_pid", boom_update)
+    with pytest.raises(RuntimeError, match="trigger except"):
+        ledger.run_command(
+            [sys.executable, "-c", "pass"],
+            environ={**__import__("os").environ, "PYTHONPATH": str(hook_dir)},
+        )
+    monkeypatch.undo()
+    time.sleep(0.2)
+    assert not hook_marker.exists()
+
+    non_py_cmd = (
+        ["cmd.exe", "/c", "echo ok-non-python"]
+        if sys.platform == "win32"
+        else ["/bin/sh", "-c", "echo ok-non-python"]
+    )
+    non_py_rec, _ = ledger.run_command(
+        non_py_cmd,
+        environ={
+            **__import__("os").environ,
+            "PYTHONHOME": str(tmp_path / "nonexistent-pythonhome"),
+        },
+    )
+    assert non_py_rec.status == "succeeded" and non_py_rec.returncode == 0
