@@ -119,6 +119,7 @@ class ReplayStore:
         repository_filtered: bool = False,
         repository_activity: bool = False,
         github_snapshot_batches: bool = False,
+        stale_pending_cooldown_seconds: int | None = None,
         workspace_generation_associations: bool = False,
         recorded_terminal_cache: bool = False,
         native_generation_associations: bool = False,
@@ -169,6 +170,12 @@ class ReplayStore:
         ):
             raise ValueError("snapshot batches require the continuing unfiltered repository owner")
         self.github_snapshot_batches = github_snapshot_batches
+        if stale_pending_cooldown_seconds is not None:
+            from .snapshot_batch_recovery import validate_stale_pending_cooldown
+            if not github_snapshot_batches:
+                raise ValueError("stale pending recovery requires selected snapshot batch persistence")
+            validate_stale_pending_cooldown(stale_pending_cooldown_seconds)
+        self.stale_pending_cooldown_seconds = stale_pending_cooldown_seconds
         if type(terminal_retention) is not bool:
             raise ValueError("explicit terminal reader selection required")
         self.terminal_retention = terminal_retention

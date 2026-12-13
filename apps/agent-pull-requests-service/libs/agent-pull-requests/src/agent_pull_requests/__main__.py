@@ -964,14 +964,14 @@ def main(
         return 0
     args = build_parser().parse_args(argv)
     if args.command == "workspace":
-        from .workspace_cli import run
-        return cast(Callable[..., int], run)(args, workspace_host)
+        from .workspace_cli import run as run_workspace
+        return cast(Callable[..., int], run_workspace)(args, workspace_host)
     if args.command == "attention":
-        from .attention_cli import run
-        return cast(Callable[..., int], run)(args, attention_host)
+        from .attention_cli import run as run_attention
+        return cast(Callable[..., int], run_attention)(args, attention_host)
     if args.command == "report":
-        from .report_cli import run
-        return cast(Callable[..., int], run)(args, report_host)
+        from .report_cli import run as run_report
+        return cast(Callable[..., int], run_report)(args, report_host)
     if args.command == "master":
         from .master_cli import installation_state_root, run_master_command
         from .watch_invocation import WatchInvocation
@@ -989,4 +989,5 @@ def main(
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from ._process_entry import run as _process_entry
+    raise SystemExit(_process_entry(main))

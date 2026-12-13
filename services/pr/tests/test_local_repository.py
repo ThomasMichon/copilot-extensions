@@ -165,6 +165,39 @@ def test_omitted_batch_selection_accepts_the_prior_core_binding_shape(
     assert not log.exists() and not config.root.exists()
 
 
+def test_local_config_stale_pending_cooldown_validation_and_forwarding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import inspect
+    path, value, _state, log = configuration(tmp_path)
+    for bad in (True, 59, 86_401, "300"):
+        path.write_text(json.dumps(value | {
+            "github_snapshot_batches": True, "stale_pending_cooldown_seconds": bad,
+        }))
+        with pytest.raises(ValueError, match="stale_pending_cooldown_seconds"):
+            load_service_config(path)
+    path.write_text(json.dumps(value | {"stale_pending_cooldown_seconds": 300}))
+    with pytest.raises(ValueError, match="stale_pending_cooldown_seconds"):
+        load_service_config(path)
+    path.write_text(json.dumps(value | {
+        "github_snapshot_batches": True, "stale_pending_cooldown_seconds": 300,
+    }))
+    config = load_service_config(path)
+    assert isinstance(config, LocalHostConfig) and config.stale_pending_cooldown_seconds == 300
+    assert config.store().stale_pending_cooldown_seconds == 300
+    original = inspect.signature
+    def old_signature(factory: Any) -> inspect.Signature:
+        signature = original(factory)
+        return signature.replace(parameters=[
+            parameter for parameter in signature.parameters.values()
+            if parameter.name != "stale_pending_cooldown_seconds"
+        ])
+    monkeypatch.setattr(inspect, "signature", old_signature)
+    with pytest.raises(ValueError, match="core/SDK unsupported"):
+        load_service_config(path)
+    assert not log.exists()
+
+
 def test_recovery_requires_executing_core_support_before_owner_or_state_access(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
