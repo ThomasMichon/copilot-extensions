@@ -648,6 +648,36 @@ This collapses the manual `git worktree add -> edit -> squash -> rebase ->
 push -> remove` ritual into the same lifecycle commands, driven from your
 existing (e.g. `my-control-harness`) session.
 
+## Scripted orchestration (`job` and `space` NDJSON pipelines)
+
+`agent-worktrees job` wraps outer orchestration scripts around the shared
+SQLite-WAL `JobLedger` (`libs/cli-core`), propagating `CE_JOB_ID` and
+`CE_PARENT_CLAIM_REF` so emergent child worktrees, pull requests, and tasks are
+automatically recorded:
+
+```bash
+agent-worktrees job run --name sweep --idempotency-key daily-1 -- python sweep.py
+agent-worktrees job status [JOB_ID] --format jsonl
+agent-worktrees job artifacts [JOB_ID] --kind worktree --format jsonl
+agent-worktrees job collect <JOB_ID> --json
+```
+
+`agent-worktrees space` provides composable `[DATA]` and `[PROC]` NDJSON
+pipelines for fleet/worktree sweeps without per-item subprocess loops or
+interactive TUI launches:
+
+```bash
+agent-worktrees space list --format jsonl \
+  | agent-worktrees space at-rest --stdin --format jsonl \
+  | agent-worktrees space finalize-batch --stdin --dry-run
+agent-worktrees space join-prs --stdin --format jsonl < open_prs.jsonl
+```
+
+Both `job` and `space` are gated by KillSwitch GUID
+`c3a9f418-7d2e-4b65-8e13-6a9c0f5b2d81` (`killswitches.yaml` / `CE_KILLSWITCH`)
+for instant `<1s` runtime revert.
+
+
 > **Choosing between headless, reference-only, or agent-exposed registration:**
 > see [Cross-Repo Setup](cross-repo-project-setup.md) for a decision table
 > keyed on what you're actually trying to do with the adopted repo (inspect

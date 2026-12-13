@@ -48,7 +48,8 @@ def resolve_invocation_project(
         return bool(cfg.active_project())
     needs_project = not is_no_project(args_list)
     optional_project = (
-        bool(args_list) and args_list[0] in {"config-root", "launch-update"}
+        bool(args_list)
+        and args_list[0] in {"config-root", "launch-update", "job", "space"}
         and is_no_project(args_list)
     )
     if explicit:
@@ -111,7 +112,9 @@ def _git_toplevel(path: Path | None) -> Path | None:
     if path is None:
         return None
     import subprocess
+
     from agent_procutil import no_window_kwargs
+
     from . import git_ops
 
     def rev_parse(*args: str) -> subprocess.CompletedProcess[str]:
@@ -146,7 +149,8 @@ def _anchor_for_project(name: str) -> Path | None:
     if override is not _anchor_for_project:
         res = override(name)
         return res if isinstance(res, Path) or res is None else Path(str(res))
-    from . import config as cfg, installer as inst
+    from . import config as cfg
+    from . import installer as inst
 
     try:
         entry = inst.read_projects_registry().get("projects", {}).get(name)

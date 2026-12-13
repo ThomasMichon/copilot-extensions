@@ -22,6 +22,13 @@
       "introduced_on": "2026-12-12",
       "bake_days": 14,
       "summary": "Enable MIGRATION_MAP real-time CLI verb forwarding and structured [CLI-RELEARN] palette hints"
+    },
+    {
+      "guid": "c3a9f418-7d2e-4b65-8e13-6a9c0f5b2d81",
+      "component": "agent-worktrees",
+      "introduced_on": "2026-12-13",
+      "bake_days": 14,
+      "summary": "Enable agent-worktrees job outer-script ledger, space NDJSON pipelines, and automatic $CE_JOB_ID emergent-artifact recording"
     }
   ]
 }

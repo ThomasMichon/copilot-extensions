@@ -30,7 +30,9 @@ import os
 import shlex
 import stat
 import sys
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 from . import config as cfg
 from . import git_ops
@@ -59,7 +61,7 @@ _SHIM_MARKER = "agent-worktrees PR-workflow hook shim"
 
 
 @contextlib.contextmanager
-def allow_pr_push():
+def allow_pr_push() -> Iterator[None]:
     """Mark the enclosed git push as a legitimate PR-workflow push.
 
     Sets ``AGENT_WORKTREES_PR_PUSH=1`` so the pre-push hook permits the
@@ -119,7 +121,7 @@ def _anchor_from_cwd(cwd: str | Path) -> Path | None:
     return common.parent
 
 
-def _inrepo(cwd: str | Path) -> dict:
+def _inrepo(cwd: str | Path) -> dict[str, Any]:
     """Read the repo's committed agent-worktrees config from *cwd*.
 
     Resolves the anchor from git-common-dir and reads the in-repo config
@@ -212,7 +214,9 @@ def _registry_default_branch(name: str) -> str | None:
     return None
 
 
-def _default_branch(cwd: str | Path, *, inrepo_config: dict | None = None) -> str | None:
+def _default_branch(
+    cwd: str | Path, *, inrepo_config: dict[str, Any] | None = None
+) -> str | None:
     """Best-effort default branch, in the SAME precedence every other
     consumer (``create``/``push-changes``/``create-pr``, via
     ``cfg.load_config()``) uses: machine-local per-project override >
@@ -316,10 +320,17 @@ def _anchor_guard_off() -> bool:
     for var in ("ANCHOR_WRITE_GUARD", "CROSS_REPO_GUARD"):
         if os.environ.get(var, "").strip().lower() in {"off", "0", "false", "no"}:
             return True
+    try:
+        from agent_killswitch import tripped
+
+        if tripped("hooks.anchor_guard"):
+            return True
+    except Exception:
+        pass
     return False
 
 
-def _worktree_class_anchor(cwd: str | Path):
+def _worktree_class_anchor(cwd: str | Path) -> Any:
     """If *cwd*'s anchor is a **worktree-class** repo in the registry, return its
     ``RepoEntry``; else None.
 

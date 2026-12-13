@@ -7,7 +7,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-worktrees"
-version = "1.44.2-dev1"
+version = "1.45.0-dev1"
 description = "Worktree isolation system for concurrent Copilot CLI sessions"
 readme = "README.md"
 license = "MIT"
@@ -41,9 +41,11 @@ dependencies = [
     "agent-repository-policy",
     "agent-copilot-driver-core",
     "agent-killswitch",
+    "agent-cli-core",
 ]
 
 [tool.uv.sources]
+agent-cli-core = { path = "libs/cli-core" }
 agent-killswitch = { path = "libs/killswitch" }
 agent-pr-filters = { path = "libs/pr-filters" }
 agent-copilot-driver-core = { path = "libs/copilot-driver-core" }
