@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
 from .repository_contract import (
@@ -12,8 +11,6 @@ from .repository_contract import (
 )
 
 METADATA_RESERVE_BYTES = 1_048_576
-_OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
-MAX_COMMIT_SHAS = 250
 
 def empty() -> dict[str, Any]:
     return {"repositories": [], "registrations": [], "events": [], "next_sequence": 1}
@@ -31,27 +28,15 @@ def _integer(value: object, minimum: int = 0) -> None:
 
 
 def facts(value: object, *, activity: bool = False) -> None:
-    required = set((
-        "provider pr_state merged head_sha base_ref base_sha mergeable checks_state "
-        "checks_complete title draft author reviews check_failures fingerprints"
-        + (" reviews_complete updated_at" if activity else "")
-    ).split())
-    optional = {"commit_shas"} if activity else set()
-    if not isinstance(value, dict) or not required <= set(value) <= required | optional:
-        raise ValueError("invalid repository cache storage fields")
+    value = _fields(value, "provider pr_state merged head_sha base_ref base_sha mergeable checks_state "
+            "checks_complete title draft author reviews check_failures fingerprints" + (
+                " reviews_complete updated_at" if activity else ""
+            ))
     if activity and (
         value["reviews_complete"] is not None and type(value["reviews_complete"]) is not bool
         or value["updated_at"] is not None and not isinstance(value["updated_at"], str)
     ):
         raise ValueError("invalid normalized review coverage")
-    if "commit_shas" in value:
-        commits = value["commit_shas"]
-        if (
-            not isinstance(commits, list) or not 1 <= len(commits) <= MAX_COMMIT_SHAS
-            or len(set(commits)) != len(commits)
-            or any(not isinstance(oid, str) or _OID.fullmatch(oid) is None for oid in commits)
-        ):
-            raise ValueError("invalid normalized commit history")
     if value["provider"] not in ("github", "gitea") or value["pr_state"] not in ("open", "closed"):
         raise ValueError("invalid normalized provider or lifecycle")
     if any(type(value[name]) is not bool for name in ("merged", "draft")) or any(

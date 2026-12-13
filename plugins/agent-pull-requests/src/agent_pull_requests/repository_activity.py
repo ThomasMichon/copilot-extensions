@@ -48,20 +48,30 @@ def review_evidence(row: dict[str, Any], observed_at: int) -> ReviewEvidence | N
     return ReviewEvidence(timestamp, row["id"], signature)
 
 
-def commit_precedes_head(facts: dict[str, Any], commit_id: str) -> bool:
+def validate_commit_shas(value: object) -> list[str]:
+    """Validate optional bounded PR commit OIDs before uniqueness checks."""
+    if not isinstance(value, list) or not 1 <= len(value) <= 250:
+        raise ValueError("invalid commit history")
+    for oid in value:
+        if not isinstance(oid, str) or _OID.fullmatch(oid) is None:
+            raise ValueError("invalid commit history")
+    if len(set(value)) != len(value):
+        raise ValueError("invalid commit history")
+    return list(value)
+
+
+def commit_precedes_head(head_sha: object, commit_shas: object, commit_id: str) -> bool:
     """True only when verified PR commit order proves ``commit_id`` strictly precedes ``head_sha``."""
-    head = facts.get("head_sha")
-    commits = facts.get("commit_shas")
     if (
-        not isinstance(head, str) or not _OID.fullmatch(head)
+        not isinstance(head_sha, str) or not _OID.fullmatch(head_sha)
         or not isinstance(commit_id, str) or not _OID.fullmatch(commit_id)
-        or commit_id == head
-        or not isinstance(commits, list) or len(commits) < 2
-        or commits[-1] != head
-        or any(not isinstance(oid, str) or not _OID.fullmatch(oid) for oid in commits)
+        or commit_id == head_sha
+        or not isinstance(commit_shas, list) or len(commit_shas) < 2
+        or commit_shas[-1] != head_sha
+        or any(not isinstance(oid, str) or not _OID.fullmatch(oid) for oid in commit_shas)
     ):
         return False
-    return commit_id in commits[:-1]
+    return commit_id in commit_shas[:-1]
 
 
 def extend_facts(value: dict[str, Any]) -> None:
@@ -142,7 +152,7 @@ def validate(value: object, observed_at: int | None) -> None:
 
 def advance(
     previous: dict[str, Any] | None, facts: dict[str, Any], activity: dict[str, Any] | None,
-    event_id: str | None, observed_at: int,
+    event_id: str | None, observed_at: int, *, commit_shas: list[str] | None = None,
 ) -> dict[str, Any]:
     """Unchanged refreshes retain original candidate/conflict cause and age."""
     candidate_changed = previous is None or any(
@@ -161,9 +171,15 @@ def advance(
         qualified = [(row, evidence) for row in facts["reviews"]
                      if (evidence := review_evidence(row, observed_at)) is not None]
         observed_reviews = {evidence.signature for _row, evidence in qualified}
+        proven_earlier = {
+            evidence.signature
+            for row, evidence in qualified
+            if commit_shas is not None
+            and commit_precedes_head(facts["head_sha"], commit_shas, row["commit_id"])
+        }
         activity["observed_reviews"] = sorted(observed_reviews)
         activity["candidate_reviews"] = sorted(
-            set(activity["candidate_reviews"]) & observed_reviews,
+            (set(activity["candidate_reviews"]) & observed_reviews) | proven_earlier,
         )
     if facts["mergeable"] is False and activity["conflict"] is None:
         if event_id is None:

@@ -92,12 +92,12 @@ def decode_snapshot(data: object, repo: str, number: int) -> PRSnapshot:
         commits = data["commit_shas"]
         if (
             not isinstance(commits, list) or not 1 <= len(commits) <= 250
-            or len(set(commits)) != len(commits)
             or any(
                 not isinstance(oid, str)
                 or re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", oid) is None
                 for oid in commits
             )
+            or len(set(commits)) != len(commits)
         ):
             raise ValueError("invalid native snapshot commit history")
     if observation is not None:

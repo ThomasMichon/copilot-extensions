@@ -62,11 +62,21 @@ def normalized(
         facts.update(
             reviews_complete=native.get("reviews_complete"), updated_at=native.get("updated_at"),
         )
-        if native.get("commit_shas") is not None:
-            facts["commit_shas"] = copy.deepcopy(native["commit_shas"])
     from .repository_state import facts as validate_facts
     validate_facts(facts, activity=activity)
     return facts
+
+
+def commit_ancestry(
+    snapshot: PRSnapshot, identity: RepositoryIdentity, number: int,
+) -> list[str] | None:
+    """Return validated transient PR commit ancestry from a native snapshot, if present."""
+    native = validate_identity(snapshot, identity, number)
+    raw = native.get("commit_shas")
+    if raw is None:
+        return None
+    from .repository_activity import validate_commit_shas
+    return validate_commit_shas(raw)
 
 
 def _active(state: dict[str, Any], now: int) -> list[dict[str, Any]]:
@@ -227,6 +237,7 @@ class RepositoryProjection:
     ) -> dict[str, Any]:
         """Commit current facts and their durable events in one owner replacement."""
         prepared: dict[ObservationKey, dict[str, Any] | None] = {}
+        ancestry: dict[ObservationKey, list[str] | None] = {}
         for key, snapshot in snapshots.items():
             try:
                 prepared[key] = normalized(
@@ -235,14 +246,23 @@ class RepositoryProjection:
                 ) if (
                     snapshot is not None
                 ) else None
+                if snapshot is not None and self.store.repository_activity:
+                    commits = commit_ancestry(snapshot, self.identities[key[0]], key[2])
+                    if commits is not None:
+                        ancestry[key] = commits
             except (ValueError, TypeError):
                 prepared[key] = None
+                ancestry.pop(key, None)
+        if ancestry:
+            return self.apply_facts(inventories, prepared, commit_ancestry=ancestry, **authority)
         return self.apply_facts(inventories, prepared, **authority)
 
     def apply_facts(
         self, inventories: dict[str, dict[str, Any]],
         snapshots: dict[ObservationKey, dict[str, Any] | None], *,
-        observed_at: int | None = None, **authority: Any,
+        observed_at: int | None = None,
+        commit_ancestry: dict[ObservationKey, list[str] | None] | None = None,
+        **authority: Any,
     ) -> dict[str, Any]:
         """Publish facts/events atomically; omitted inventories retain coverage."""
         from .repository_state import facts as validate_facts
@@ -296,9 +316,17 @@ class RepositoryProjection:
                         )
                         event_id = _event(state, key, number, kind, facts, now)
                     if self.store.repository_activity:
-                        from .repository_activity import advance
+                        from .repository_activity import advance, validate_commit_shas
+                        raw_commits = (
+                            commit_ancestry.get(selected)
+                            if commit_ancestry is not None else None
+                        )
+                        valid_commits = (
+                            validate_commit_shas(raw_commits) if raw_commits is not None else None
+                        )
                         pull["activity"] = advance(
                             previous, facts, pull["activity"], event_id, observed_at,
+                            commit_shas=valid_commits,
                         )
                     pull.update(facts=facts, observed_at=observed_at, error="")
             _trim_bytes(state, now, first_new, 2 if self.store.repository_continuing else 1)

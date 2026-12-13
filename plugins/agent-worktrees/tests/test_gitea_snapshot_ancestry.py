@@ -72,6 +72,52 @@ def test_gitea_snapshot_walks_parent_ancestry_only_for_earlier_commit_reviews(
     assert payload["commit_shas"] == [OLD, HEAD]
     assert sum("/commits" in u for u in urls) == 1
 
+    # Same reviewer requested changes on A then approved current head B: ZERO /commits calls.
+    urls.clear()
+    monkeypatch.setattr(
+        selected, "_all_review_objs",
+        lambda *_a, **_kw: (
+            Review(1, "REQUEST_CHANGES", "reviewer", "2026-01-01T00:00:00Z", OLD),
+            Review(2, "APPROVED", "reviewer", "2026-01-01T00:05:00Z", HEAD),
+        ),
+    )
+    snap_resolved = selected.get_snapshot(
+        "example/repo", 7, api_base="https://forge.example.test", token="synthetic",
+    )
+    assert snap_resolved.commit_shas == ()
+    assert not any("/commits" in u for u in urls)
+
+    # Another reviewer with an unresolved earlier review still triggers /commits.
+    urls.clear()
+    monkeypatch.setattr(
+        selected, "_all_review_objs",
+        lambda *_a, **_kw: (
+            Review(1, "REQUEST_CHANGES", "reviewer", "2026-01-01T00:00:00Z", OLD),
+            Review(2, "APPROVED", "reviewer", "2026-01-01T00:05:00Z", HEAD),
+            Review(3, "REQUEST_CHANGES", "alice", "2026-01-01T00:01:00Z", OLD),
+        ),
+    )
+    snap_other = selected.get_snapshot(
+        "example/repo", 7, api_base="https://forge.example.test", token="synthetic",
+    )
+    assert snap_other.commit_shas == (OLD, HEAD)
+    assert sum("/commits" in u for u in urls) == 1
+
+    # Earlier decisive verdict + only COMMENTED on head still preserves author evidence.
+    urls.clear()
+    monkeypatch.setattr(
+        selected, "_all_review_objs",
+        lambda *_a, **_kw: (
+            Review(1, "REQUEST_CHANGES", "reviewer", "2026-01-01T00:00:00Z", OLD),
+            Review(2, "COMMENTED", "reviewer", "2026-01-01T00:05:00Z", HEAD),
+        ),
+    )
+    snap_comment = selected.get_snapshot(
+        "example/repo", 7, api_base="https://forge.example.test", token="synthetic",
+    )
+    assert snap_comment.commit_shas == (OLD, HEAD)
+    assert sum("/commits" in u for u in urls) == 1
+
     # /commits HTTP failure degrades cleanly to empty commit_shas without failing snapshot.
     def request_fail(method: str, url: str, token: Any) -> tuple[int, str]:
         if "/commits" in url:

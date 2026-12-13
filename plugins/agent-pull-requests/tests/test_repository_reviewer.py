@@ -541,7 +541,7 @@ def test_query_page_cursor_and_actual_scope_are_not_persistent_effects(tmp_path:
 
 
 def test_verified_commit_ancestry_resolves_sub_poll_review_and_revise_loop(tmp_path: Path) -> None:
-    """First-ever poll seeing commit B after review on A resolves when commit_shas proves A -> B."""
+    """First-ever poll seeing commit B after review on A resolves while keeping v1 storage intact."""
     selected = setup(tmp_path)
     observe(
         selected,
@@ -553,7 +553,7 @@ def test_verified_commit_ancestry_resolves_sub_poll_review_and_revise_loop(tmp_p
     [action] = reviewer_result["next_actions"]
     assert action["action"] == "new_verdict"
     assert action["reasons"] == ["follow-up"]
-    assert action["review_basis"] == "commit-precedes-head"
+    assert action["review_basis"] == "observed-before-candidate"
     assert action["review"]["commit_id"] == OLD
 
     audit_result = request(selected, "audit", number=7, reviewer="reviewer")
@@ -561,9 +561,26 @@ def test_verified_commit_ancestry_resolves_sub_poll_review_and_revise_loop(tmp_p
     assert author_view["action"] == "re_request_review"
     assert author_view["reason"] == "changes-requested-on-earlier-head"
 
+    # Rollback contract: persisted replay store stays exact repository_activity_version:1
+    # with zero commit_shas written to facts or events, readable after restart.
+    persisted = json.loads(selected[1].path.read_bytes())
+    assert persisted["repository_activity_version"] == 1
+    assert "commit_shas" not in json.dumps(persisted)
+    restarted = ReplayStore(
+        selected[1].root, "test", clock=selected[1].clock, repository_cache=True,
+        repository_continuing=True, repository_activity=True,
+    )
+    restarted_proj = RepositoryProjection(restarted, (selected[2],))
+    restarted_sel: Selection = (
+        selected[0], restarted, selected[2], restarted_proj, RepositorySubscriptions(restarted_proj),
+    )
+    assert request(restarted_sel)["next_actions"][0]["action"] == "new_verdict"
+
 
 def test_unproven_or_mismatched_commit_shas_remain_fail_closed(tmp_path: Path) -> None:
     """Commits not strictly preceding head_sha in commit_shas stay review-order-unavailable."""
+    from agent_pull_requests.repository_activity import validate_commit_shas
+
     other = "d" * 40
     # Review on a commit not in commit_shas[:-1] (e.g. ahead of head or orphaned by rebase).
     selected = setup(tmp_path / "orphan")
@@ -582,8 +599,13 @@ def test_unproven_or_mismatched_commit_shas_remain_fail_closed(tmp_path: Path) -
     observe(stale, reviews=[verdict(commit_id=OLD)], commit_shas=[OLD, other])
     assert request(stale)["unavailable"] == [{"pr": 7, "reason": "review-order-unavailable"}]
 
-    # Malformed or duplicate commit_shas are rejected at snapshot decode time.
-    for bad in ([], ["not-a-sha"], [OLD, OLD], [f"{i:040x}" for i in range(251)]):
+    # Malformed, unhashable, or duplicate commit_shas raise ValueError (never TypeError).
+    bad_histories: tuple[Any, ...] = (
+        [], ["not-a-sha"], [{}], [[]], [123], [OLD, OLD], [f"{i:040x}" for i in range(251)],
+    )
+    for bad in bad_histories:
+        with pytest.raises(ValueError, match="commit history"):
+            validate_commit_shas(bad)
         with pytest.raises(ValueError, match="commit history"):
             decode_snapshot({
                 "schema": "agent-worktrees.pr-snapshot", "version": 1,

@@ -14,6 +14,34 @@ from .observation_credentials import MAX_SNAPSHOT_REQUESTS, ObservationCredentia
 
 _OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _MAX_COMMIT_SHAS = 250
+_IGNORED_REVIEW_STATES = frozenset(("PENDING", "REQUEST_REVIEW"))
+_COMMENT_REVIEW_STATES = frozenset(("COMMENT", "COMMENTED"))
+
+
+def _needs_commit_ancestry(reviews: tuple[Any, ...], head_sha: str) -> bool:
+    """True only when some reviewer has an earlier-commit review unresolved on ``head_sha``."""
+    if not _OID.fullmatch(head_sha):
+        return False
+    by_user: dict[str, list[Any]] = {}
+    for review in reviews:
+        if review.dismissed or review.state in _IGNORED_REVIEW_STATES:
+            continue
+        user = (review.user or "").strip().casefold()
+        by_user.setdefault(user, []).append(review)
+    for user_reviews in by_user.values():
+        earlier = [r for r in user_reviews if r.commit_id and r.commit_id != head_sha]
+        if not earlier:
+            continue
+        decisive = [r for r in user_reviews if r.state not in _COMMENT_REVIEW_STATES]
+        if decisive:
+            latest_decisive = max(decisive, key=lambda r: (r.submitted_at or "", r.id))
+            if latest_decisive.commit_id == head_sha:
+                continue
+            return True
+        if any(r.commit_id == head_sha for r in user_reviews):
+            continue
+        return True
+    return False
 
 
 def _commit_ancestry(
@@ -117,14 +145,9 @@ def snapshot(
     mergeable = pr.get("mergeable")
     head_sha = str(head.get("sha", ""))
     reviews = owner._all_review_objs(repo, number, api_base, token)
-    needs_ancestry = any(
-        not r.dismissed and r.state not in ("PENDING", "REQUEST_REVIEW")
-        and r.commit_id and r.commit_id != head_sha
-        for r in reviews
-    )
     commit_shas = (
         _commit_ancestry(owner, repo, number, head_sha, api_base, token)
-        if needs_ancestry else ()
+        if _needs_commit_ancestry(tuple(reviews), head_sha) else ()
     )
     return PRSnapshot(
         pr_state=str(pr.get("state", "")) or "open", endpoint=owner.authority_endpoint(api_base),
