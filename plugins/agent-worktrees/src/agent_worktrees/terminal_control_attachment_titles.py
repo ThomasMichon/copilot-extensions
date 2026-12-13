@@ -50,6 +50,8 @@ def _maybe_sync_attachment_title(
         or not att.anchor_incarnation
     ):
         return "obsolete"
+    if title and att.anchor_driver == "wezterm" and att.anchor_tab_id is None:
+        return "obsolete"
     rem: float | None = None
     if deadline is not None:
         rem = deadline - time.monotonic()
@@ -171,9 +173,15 @@ def clear_attachment_title_checked(
     deadline: float | None = None,
 ) -> tuple[bool, bool]:
     """Return ``(done, title_cleared)``; ``done=False`` retains pending cleanup for retry."""
-    key = title_scope_key(att)
-    if key is None or "set_title" not in backend_supported_ops(backend) or att.anchor_driver != backend.name:
+    if not att.tab_title:
         return True, False
+    key = title_scope_key(att)
+    if key is None:
+        return True, False
+    if att.anchor_driver == "wezterm" and att.anchor_tab_id is None:
+        return True, False
+    if "set_title" not in backend_supported_ops(backend) or att.anchor_driver != backend.name:
+        return False, False
     with store.acquire_title_lock(key, deadline=deadline) as acquired:
         if not acquired:
             return False, False
@@ -190,21 +198,23 @@ def clear_attachment_title_checked(
         if deadline is not None and deadline - time.monotonic() < 0.05:
             return False, False
         if survivors:
-            keeper = next((item for item in survivors if item.tab_title), None)
+            keeper = next(
+                (
+                    item for item in survivors
+                    if item.tab_title and not (item.anchor_driver == "wezterm" and item.anchor_tab_id is None)
+                ),
+                None,
+            )
             if keeper is not None:
-                if att.tab_title:
-                    outcome = _maybe_sync_attachment_title(
-                        backend, keeper, title=keeper.tab_title, deadline=deadline,
-                    )
-                    return (outcome != "transient"), False
-                return True, False
-            if att.tab_title:
-                target = next((item for item in survivors if item.anchor_pane_id is not None), att)
-                outcome = _maybe_sync_attachment_title(backend, target, title="", deadline=deadline)
-                if outcome == "transient":
-                    outcome = _retry_clear_via_surviving_tab_pane(backend, att, deadline=deadline)
-                return (outcome != "transient"), (outcome == "applied")
-            return True, False
+                outcome = _maybe_sync_attachment_title(
+                    backend, keeper, title=keeper.tab_title, deadline=deadline,
+                )
+                return (outcome != "transient"), False
+            target = next((item for item in survivors if item.anchor_pane_id is not None), att)
+            outcome = _maybe_sync_attachment_title(backend, target, title="", deadline=deadline)
+            if outcome == "transient":
+                outcome = _retry_clear_via_surviving_tab_pane(backend, att, deadline=deadline)
+            return (outcome != "transient"), (outcome == "applied")
         outcome = _maybe_sync_attachment_title(backend, att, title="", deadline=deadline)
         if outcome == "transient":
             outcome = _retry_clear_via_surviving_tab_pane(backend, att, deadline=deadline)

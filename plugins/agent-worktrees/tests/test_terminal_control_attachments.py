@@ -1438,3 +1438,59 @@ def test_preserves_tab_id_on_retry_rejects_full_store_and_out_of_range_pid(
     })["ok"] is True
     c_focus = c_rt.handle({"contract_version": 1, "op": "focus", "worktree_id": "comp-wt-1"})
     assert c_focus["ok"] is False and c_focus["error"]["code"] == "not-found"
+
+
+def test_untitled_release_preserves_title_inactive_driver_retains_cleanup_and_wezterm_defers_unknown_tab(
+    tmp_path: Path,
+) -> None:
+    backend = _FakeDriverBackend()
+    backend.panes = [
+        TerminalPane(pane_id=8, tab_id=3, window_id=0, title="pwsh", tab_title="User Custom Title", cwd="", is_active=True, workspace="default"),
+    ]
+    store = terminal_control.TerminalAttachmentStore(tmp_path / "title-guards.sqlite3", pid_alive=lambda _pid: True)
+    rt = terminal_control.TerminalControlRuntime(backend=backend)
+    rt._attachments = store
+    rt.activate()
+
+    # 1. Untitled lease never mutates or clears the user's pre-existing tab title.
+    reg_u = rt.handle({
+        "contract_version": 1, "op": "attach_register", "attachment_id": "att-u",
+        "worktree_id": "untitled-wt-1", "wrapper_pid": 9901,
+        "anchor_driver": "wezterm", "anchor_incarnation": backend.incarnation(), "anchor_pane_id": 8,
+    })
+    assert reg_u["ok"] is True and reg_u["title_applied"] is False
+    rel_u = rt.handle({"contract_version": 1, "op": "attach_release", "attachment_id": "att-u"})
+    assert rel_u["ok"] is True and rel_u["title_cleared"] is False
+    assert backend.titles == []
+
+    # 2. WezTerm lease without resolved anchor_tab_id defers nonempty title write.
+    class _FailingListBackend(_FakeDriverBackend):
+        def list_panes(self, *, timeout_s: float | None = None) -> list[TerminalPane]:
+            raise terminal_control.TerminalControlError("list failed", code="command-failed")
+
+    fail_rt = terminal_control.TerminalControlRuntime(backend=_FailingListBackend())
+    fail_rt._attachments = store
+    fail_rt.activate()
+    reg_notab = fail_rt.handle({
+        "contract_version": 1, "op": "attach_register", "attachment_id": "att-notab",
+        "worktree_id": "notab-wt-1", "tab_title": "[h/lin] notab-wt-1", "wrapper_pid": 9902,
+        "anchor_driver": "wezterm", "anchor_incarnation": backend.incarnation(), "anchor_pane_id": 8,
+    })
+    assert reg_notab["ok"] is True and reg_notab["title_applied"] is False
+    assert reg_notab["attachment"]["anchor_tab_id"] is None
+
+    # 3. Titled WezTerm lease released while driver is `none` retains cleanup record until WezTerm returns.
+    reg_w = rt.handle({
+        "contract_version": 1, "op": "attach_register", "attachment_id": "att-w1",
+        "worktree_id": "switch-wt-1", "tab_title": "[h/lin] switch-wt-1", "wrapper_pid": 9903,
+        "anchor_driver": "wezterm", "anchor_incarnation": backend.incarnation(), "anchor_pane_id": 8,
+    })
+    assert reg_w["ok"] is True and reg_w["title_applied"] is True
+    rt.set_backend(terminal_control.NullTerminalBackend())
+    rel_inactive = rt.handle({"contract_version": 1, "op": "attach_release", "attachment_id": "att-w1"})
+    assert rel_inactive["ok"] is True and rel_inactive["title_cleared"] is False
+    assert [a.attachment_id for a in store.list_live(delete_dead=False)[1]] == ["att-w1"]
+    rt.set_backend(backend)
+    reaped = rt.handle({"contract_version": 1, "op": "attach_list"})
+    assert reaped["reaped_count"] == 1
+    assert backend.titles[-1] == (8, "", backend.incarnation())
