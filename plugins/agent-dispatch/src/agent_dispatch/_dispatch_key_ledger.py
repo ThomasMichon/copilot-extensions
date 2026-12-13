@@ -563,6 +563,82 @@ def canonicalize_exclusive_key(raw: object) -> str | None:
     return cleaned or None
 
 
+def _compare_creation_mode(
+    existing: Mapping[str, Any],
+    req: Mapping[str, Any],
+    *,
+    client: Any = None,
+) -> RequestMatchState:
+    req_proposed = bool(req.get("proposed", False))
+    req_claim = bool(req.get("claim", False))
+    req_claim_as = req.get("claim_as") or None
+    req_supersede = bool(req.get("supersede_exclusive_key", False))
+    req_spawn = bool(req.get("spawn", False))
+
+    ci = existing.get("creation_intent")
+    if isinstance(ci, Mapping):
+        if bool(ci.get("proposed", False)) != req_proposed:
+            return "mismatch"
+        if bool(ci.get("claim", False)) != req_claim:
+            return "mismatch"
+        if (ci.get("claim_as") or None) != req_claim_as:
+            return "mismatch"
+        if bool(ci.get("supersede_exclusive_key", False)) != req_supersede:
+            return "mismatch"
+        if "spawn" in ci and bool(ci.get("spawn", False)) != req_spawn:
+            return "mismatch"
+        stored_fp = ci.get("request_fingerprint")
+        if isinstance(stored_fp, str) and stored_fp:
+            if stored_fp != DispatchKeyLedger.fingerprint(req):
+                return "mismatch"
+        return "match"
+
+    ex_status = str(existing.get("status") or "")
+    if ex_status == "proposed" and not req_proposed:
+        return "mismatch"
+
+    events_fn = getattr(client, "events", None)
+    if callable(events_fn) and existing.get("id"):
+        with contextlib.suppress(Exception):
+            evs = events_fn(str(existing["id"]))
+            if isinstance(evs, list) and any(
+                isinstance(e, Mapping) and "note" in e for e in evs
+            ):
+                create_ev = next(
+                    (
+                        e
+                        for e in evs
+                        if isinstance(e, Mapping)
+                        and e.get("from_status") is None
+                        and e.get("note") == "create"
+                    ),
+                    None,
+                )
+                claim_ev = next(
+                    (
+                        e
+                        for e in evs
+                        if isinstance(e, Mapping) and e.get("note") == "create-claim"
+                    ),
+                    None,
+                )
+                if create_ev is not None:
+                    was_proposed = str(create_ev.get("to_status") or "") == "proposed"
+                    if was_proposed != req_proposed:
+                        return "mismatch"
+                if (claim_ev is not None) != req_claim:
+                    return "mismatch"
+                if req_claim and (claim_ev.get("worker") if claim_ev else None) != req_claim_as:
+                    return "mismatch"
+                return "match"
+
+    if req_proposed and ex_status != "proposed":
+        return "mismatch"
+    if req_claim and (existing.get("owner") or None) != req_claim_as:
+        return "mismatch"
+    return "match"
+
+
 def compare_normalized_create_request(
     existing: Mapping[str, Any],
     req: Mapping[str, Any],
@@ -570,6 +646,9 @@ def compare_normalized_create_request(
     client: Any = None,
 ) -> RequestMatchState:
     """Compare an existing task against ``req``, handling spilled ``blob:`` payloads."""
+    mode_cmp = _compare_creation_mode(existing, req, client=client)
+    if mode_cmp != "match":
+        return mode_cmp
     if str(existing.get("title") or "") != str(req.get("title") or ""):
         return "mismatch"
     if str(existing.get("prompt") or "") != str(req.get("prompt") or ""):

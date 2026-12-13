@@ -488,6 +488,15 @@ def _prepare_normalized_create_request(
     return normalized, 0
 
 
+def _task_spawn_satisfied(task: Mapping[str, Any]) -> bool:
+    from .queue_records import SpawnState
+
+    if str(task.get("status") or "queued") != "queued":
+        return True
+    res = task.get("spawn_reservation")
+    return isinstance(res, Mapping) and str(res.get("state") or "") in SpawnState.ACTIVE
+
+
 def run_keyed_or_tracked_create(
     args: argparse.Namespace,
     core: Any,
@@ -516,6 +525,15 @@ def run_keyed_or_tracked_create(
 
     scope = _resolve_coordinator_scope(args, core, str(repo))
     fp = DispatchKeyLedger.fingerprint(normalized_req)
+    spawn_requested = bool(normalized_req.get("spawn", False))
+    args._creation_intent = {
+        "proposed": bool(normalized_req.get("proposed", False)),
+        "claim": bool(normalized_req.get("claim", False)),
+        "claim_as": normalized_req.get("claim_as"),
+        "supersede_exclusive_key": bool(normalized_req.get("supersede_exclusive_key", False)),
+        "spawn": spawn_requested,
+        "request_fingerprint": fp,
+    }
     ledger = DispatchKeyLedger()
     title_hint = str(getattr(args, "title", "") or "")
 
@@ -536,6 +554,8 @@ def run_keyed_or_tracked_create(
                         "uncertain",
                         f"could not read existing payload for --key {clean_key!r}",
                     )
+                if spawn_requested and not _task_spawn_satisfied(found):
+                    return ("not_applied", None)
                 return ("applied", dict(core._enrich(found)))
             if state == "absent":
                 return ("not_applied", None)
@@ -549,6 +569,7 @@ def run_keyed_or_tracked_create(
     if replay is not None:
         return int(core._emit(replay))
 
+    matched_existing: dict[str, Any] | None = None
     try:
         with core._client(args) as client:
             hist_state, existing_task = lookup_historical_or_live_dedup(
@@ -571,10 +592,8 @@ def run_keyed_or_tracked_create(
                     )
                     print(msg, file=sys.stderr)
                     return 2
-                enriched_existing = dict(core._enrich(existing_task))
-                ledger.complete(scope, clean_key, token, enriched_existing)
-                return int(core._emit({**enriched_existing, "created": False, "replayed": True}))
-            if hist_state != "absent":
+                matched_existing = existing_task
+            elif hist_state != "absent":
                 ledger.release_uncommitted(scope, clean_key, token)
                 print(
                     f"agent-dispatch create: could not verify historical --key {clean_key!r} "
@@ -591,8 +610,40 @@ def run_keyed_or_tracked_create(
         )
         return 2
 
+    if matched_existing is not None:
+        if spawn_requested and not _task_spawn_satisfied(matched_existing):
+            args._spawn_phase_settled = True
+            ledger.mark_dispatched(scope, clean_key, token)
+            try:
+                core._spawn_worker_for(args, matched_existing)
+            except BaseException:
+                ledger.release_uncommitted(scope, clean_key, token)
+                raise
+            with contextlib.suppress(Exception), core._client(args) as refresh_client:
+                get_fn = getattr(refresh_client, "get", None)
+                if callable(get_fn) and matched_existing.get("id"):
+                    refreshed = get_fn(str(matched_existing["id"]))
+                    if isinstance(refreshed, dict):
+                        matched_existing = refreshed
+            enriched_existing = dict(core._enrich(matched_existing))
+            if bool(getattr(args, "_spawn_phase_settled", False)):
+                ledger.complete(scope, clean_key, token, enriched_existing)
+            else:
+                ledger.release_uncommitted(scope, clean_key, token)
+            return int(core._emit({**enriched_existing, "created": False, "replayed": True}))
+        enriched_existing = dict(core._enrich(matched_existing))
+        if normalized_req.get("claim_as") is not None:
+            enriched_existing["claimed_by_me"] = (
+                matched_existing.get("owner") == normalized_req["claim_as"]
+                and matched_existing.get("status") == "claimed"
+            )
+        ledger.complete(scope, clean_key, token, enriched_existing)
+        return int(core._emit({**enriched_existing, "created": False, "replayed": True}))
+
     settled = False
     dispatched = False
+    pending_completion: dict[str, Any] | None = None
+    args._spawn_phase_settled = True
 
     def _before_rpc() -> None:
         nonlocal dispatched
@@ -604,7 +655,7 @@ def run_keyed_or_tracked_create(
         disposition: str | None = None,
         rpc_client: Any = None,
     ) -> dict[str, Any]:
-        nonlocal settled
+        nonlocal settled, pending_completion
         cmp = compare_normalized_create_request(created_task, normalized_req, client=rpc_client)
         if cmp != "match":
             ledger.release_uncommitted(scope, clean_key, token)
@@ -618,8 +669,16 @@ def run_keyed_or_tracked_create(
         if was_created:
             record_created_task_artifact(str(repo), created_task)
         enriched = dict(core._enrich(created_task))
-        ledger.complete(scope, clean_key, token, enriched)
-        settled = True
+        if normalized_req.get("claim_as") is not None:
+            enriched["claimed_by_me"] = (
+                created_task.get("owner") == normalized_req["claim_as"]
+                and created_task.get("status") == "claimed"
+            )
+        if spawn_requested:
+            pending_completion = enriched
+        else:
+            ledger.complete(scope, clean_key, token, enriched)
+            settled = True
         return {**created_task, "created": was_created, "replayed": not was_created}
 
     args._before_create_rpc = _before_rpc
@@ -632,13 +691,24 @@ def run_keyed_or_tracked_create(
     except BaseException as exc:
         if not settled:
             status = getattr(exc, "status", None)
-            if not dispatched or status in (400, 403, 404, 409, 422):
+            if pending_completion is not None or not dispatched or status in (
+                400,
+                403,
+                404,
+                409,
+                422,
+            ):
                 ledger.release_uncommitted(scope, clean_key, token)
             else:
                 ledger.mark_uncertain(scope, clean_key, token, str(exc))
         raise
     if not settled:
-        if not dispatched or rc == 2:
+        if pending_completion is not None:
+            if rc == 0 and bool(getattr(args, "_spawn_phase_settled", False)):
+                ledger.complete(scope, clean_key, token, pending_completion)
+            else:
+                ledger.release_uncommitted(scope, clean_key, token)
+        elif not dispatched or rc == 2:
             ledger.release_uncommitted(scope, clean_key, token)
         else:
             ledger.mark_uncertain(scope, clean_key, token, f"create exited {rc}")

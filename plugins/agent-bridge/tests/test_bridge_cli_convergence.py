@@ -399,3 +399,35 @@ def test_bridge_round2_routing_fingerprint_streaming_recovery_and_catalog(
     cli.main(["--json", "send", "wt-managed", "Hello", "--key", "mgd-k1"])
     mgd_rec = json.loads(capsys.readouterr().out)
     assert mgd_rec["outcome"] == "duplicate" and mgd_rec["managed"] == "mgd-1"
+
+    # 8. `--live-receipt-only --key` maps `idempotency_key` without caching null receipts:
+    receipt_calls: list[tuple[bool, str | None]] = []
+
+    def receipt_probe_then_real_send(args: Any) -> None:
+        receipt_calls.append((bool(args.live_receipt_only), args.idempotency_key))
+        if args.live_receipt_only:
+            print(json.dumps({"receipt": None, "target": args.target}))
+        else:
+            print(json.dumps({"outcome": "delivered", "target": args.target}))
+
+    monkeypatch.setattr(session_targeting_cli, "_cmd_send_inner", receipt_probe_then_real_send)
+    cli.main(
+        [
+            "--json",
+            "send",
+            "live:m1:repo-alpha:wt-1",
+            "Hello",
+            "--live-receipt-only",
+            "--key",
+            "ro-k1",
+        ]
+    )
+    probe_out = json.loads(capsys.readouterr().out)
+    assert probe_out["receipt"] is None
+
+    # Subsequent real send with the same `--key` must actually execute rather than replay null:
+    cli.main(["--json", "send", "live:m1:repo-alpha:wt-1", "Hello", "--key", "ro-k1"])
+    real_out = json.loads(capsys.readouterr().out)
+    assert real_out["outcome"] == "delivered"
+    assert receipt_calls == [(True, "ro-k1"), (False, "ro-k1")]
+

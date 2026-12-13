@@ -187,6 +187,7 @@ def _cmd_create_unkeyed(args: argparse.Namespace) -> int:
             done_criteria=args.done_criteria,
             not_before=args.not_before,
             claim_as=claim_as,
+            creation_intent=getattr(args, "_creation_intent", None),
         )
         create_disposition = getattr(c, "last_create_disposition", None)
         from .client_authority import qualify_task
@@ -304,6 +305,7 @@ def _spawn_worker_for(args: argparse.Namespace, task: dict[str, Any]) -> None:
     be taken (one already exists), this returns without spawning.
     """
     task_id = task["id"]
+    args._spawn_phase_settled = False
     reserved_by = f"cli:{uuid.uuid4().hex[:8]}"
     # Resolve (and validate) the worker's coordinator routing BEFORE reserving,
     # so an invalid raw --url target fails loud without leaking a reservation.
@@ -334,6 +336,7 @@ def _spawn_worker_for(args: argparse.Namespace, task: dict[str, Any]) -> None:
             raise SystemExit(1) from exc
         return
     if not resp.get("reserved"):
+        args._spawn_phase_settled = True
         res = resp.get("reservation", {})
         print(
             f"agent-dispatch: --spawn skipped -- task {task_id} already has an "
@@ -389,11 +392,14 @@ def _spawn_worker_for(args: argparse.Namespace, task: dict[str, Any]) -> None:
         if isinstance(exc, SpawnPreparationPending):
             with _core()._client(args) as c:
                 deferred = defer_pending_creation(c, key, exc)
+        args._spawn_phase_settled = True
         action = "allocation pending; replay retained creation key" if deferred else "workspace retained for repair"
         print(f"agent-dispatch: {action}: {exc}", file=sys.stderr)
         return
     except (DispatchError, embody.EmbodyUnavailable, bridge.BridgeUnavailable) as exc:
-        if prepared is None or ownership != "created":
+        if prepared is not None and ownership == "created":
+            args._spawn_phase_settled = True
+        else:
             try:
                 with _core()._client(args) as c:
                     c.fail_spawn(key, detail=f"worktree create failed: {exc}")
@@ -418,6 +424,7 @@ def _spawn_worker_for(args: argparse.Namespace, task: dict[str, Any]) -> None:
                 result, via, handle = spawned
                 if handle.get("deferred"):
                     c.defer_spawn(key, detail=result.stderr or "acquisition awaits reconciliation")
+                    args._spawn_phase_settled = True
                 elif result.returncode != 0:
                     detail = f"{via} exited {result.returncode}"
                     if spawn_task.get("spawn_worktree_ownership") == "created" and not handle.get("preserve_workspace"):
@@ -443,6 +450,7 @@ def _spawn_worker_for(args: argparse.Namespace, task: dict[str, Any]) -> None:
                         startup_complete=True,
                         startup_revision=reservation.get("startup_revision"),
                     )
+                    args._spawn_phase_settled = True
     except DispatchError:
         # Best-effort bookkeeping -- the spawn itself already ran and was
         # reported; a coordinator hiccup here must not crash `create`.
@@ -578,9 +586,11 @@ def _spawn_ordinary_worker(
             raise SystemExit(1)
         result, _, handle = spawned
         if handle.get("retained"):
+            args._spawn_phase_settled = True
             print(f"agent-dispatch: reservation {key} retained for explicit repair: {result.stderr}", file=sys.stderr)
         elif handle.get("deferred"):
             client.defer_spawn(key, detail=result.stderr)
+            args._spawn_phase_settled = True
             print(f"agent-dispatch: ordinary send deferred; reservation {key}: {result.stderr}", file=sys.stderr)
         elif result.returncode:
             client.fail_spawn(key, detail=result.stderr)
@@ -590,6 +600,7 @@ def _spawn_ordinary_worker(
                                 session_info=handle["session_info"], startup_complete=True,
                                 startup_revision=reservation.get("startup_revision"))
             published = True
+            args._spawn_phase_settled = True
             if not args.run_async:
                 observation = ordinary_bridge.observe(handle)
                 if observation.returncode:

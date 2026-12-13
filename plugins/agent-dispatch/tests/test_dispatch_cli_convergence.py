@@ -81,6 +81,19 @@ class _FakeDispatchClient:
             "not_before": float(kwargs.get("not_before") or 0.0),
             "owner": kwargs.get("claim_as"),
         }
+        ci: dict[str, object] = {
+            "proposed": bool(kwargs.get("proposed")),
+            "claim": bool(kwargs.get("claim_as") and not kwargs.get("proposed")),
+            "claim_as": kwargs.get("claim_as") if not kwargs.get("proposed") else None,
+            "supersede_exclusive_key": bool(kwargs.get("supersede_exclusive_key")),
+        }
+        raw_ci = kwargs.get("creation_intent")
+        if isinstance(raw_ci, dict):
+            if "spawn" in raw_ci:
+                ci["spawn"] = bool(raw_ci["spawn"])
+            if isinstance(raw_ci.get("request_fingerprint"), str):
+                ci["request_fingerprint"] = raw_ci["request_fingerprint"]
+        row["creation_intent"] = ci
         if kwargs.get("claim_as"):
             row["status"] = "claimed"
         self._store[tid] = row
@@ -689,3 +702,159 @@ def test_dispatch_round2_scope_completed_dedup_spawn_deferred_claims_and_peer_bo
     )
     tw_lines = capsys.readouterr().out.strip().splitlines()
     assert len(tw_lines) == 1 and json.loads(tw_lines[0])["id"] == sp_out["id"]
+
+    # 10. Real `TaskQueue` preserves `creation_intent` (`propose` vs `create` vs `--claim`),
+    #     even after mutable task status changes, and `create --spawn --key` retries spawn
+    #     when `reserve_spawn` fails on Attempt 1:
+    from dataclasses import asdict
+
+    from agent_dispatch.client import DispatchError
+    from agent_dispatch.create_cli import _spawn_worker_for
+    from agent_dispatch.queue import TaskQueue
+
+    real_q = TaskQueue(tmp_path / "real-coord.sqlite3")
+    proposed_task = real_q.propose(
+        "Draft plan",
+        repo="https://github.com/acme/control.git",
+        prompt="Review first",
+        dedup_key="mode-k1",
+    )
+    # Approve/queue the proposed task so mutable `status` becomes `queued`!
+    real_q.approve(proposed_task.id)
+
+    class _RealQueueBackedClient(_FakeDispatchClient):
+        def __init__(self, q: TaskQueue) -> None:
+            super().__init__({})
+            self._q = q
+            self.reserve_attempts = 0
+
+        def lookup_dedup(self, dedup_key: str, *, repo: str | None) -> list[dict[str, Any]]:
+            found = self._q.lookup_dedup(dedup_key, repo=repo)
+            if found is None:
+                return []
+            row = asdict(found)
+            latest = self._q.latest_reservation(found.id)
+            if latest is not None:
+                row["spawn_reservation"] = asdict(latest)
+            return [row]
+
+        def get(self, task_id: str) -> dict[str, Any]:
+            found = self._q.get(task_id)
+            assert found is not None
+            row = asdict(found)
+            latest = self._q.latest_reservation(task_id)
+            if latest is not None:
+                row["spawn_reservation"] = asdict(latest)
+            return row
+
+        def create(self, title: str, **kwargs: Any) -> dict[str, Any]:
+            proposed = bool(kwargs.pop("proposed", False))
+            outcome = (
+                self._q.propose_outcome(title, **kwargs)
+                if proposed
+                else self._q.create_outcome(title, **kwargs)
+            )
+            self.last_create_disposition = outcome.disposition
+            return asdict(outcome.task)
+
+        def reserve_spawn(self, task_id: str, *, reserved_by: str, **_kw: Any) -> dict[str, Any]:
+            self.reserve_attempts += 1
+            if self.reserve_attempts == 1:
+                raise DispatchError(503, "transient coordinator lock")
+            res, reserved = self._q.reserve_spawn(
+                task_id, reserved_by=reserved_by, driver="ordinary-bridge"
+            )
+            return {"reserved": reserved, "reservation": asdict(res)}
+
+        def record_spawn(self, key: str, **kwargs: Any) -> dict[str, Any]:
+            kwargs.pop("session_info", None)
+            res = self._q.record_spawn(key, **kwargs)
+            return asdict(res)
+
+    q_client = _RealQueueBackedClient(real_q)
+    monkeypatch.setattr(cli, "_client", lambda *_a, **_k: q_client)
+    for db_file in durable.rglob("*.sqlite3*"):
+        db_file.unlink()
+
+    # Cross-machine `create` against a task originally created via `propose` (even after confirm!)
+    # must fail closed (exit 2), while `propose` with matching intent replays cleanly:
+    assert cli.main(["create", "Draft plan", "--prompt", "Review first", "--key", "mode-k1"]) == 2
+    capsys.readouterr()
+    assert cli.main(["propose", "Draft plan", "--prompt", "Review first", "--key", "mode-k1"]) == 0
+    prop_rep = json.loads(capsys.readouterr().out)
+    assert prop_rep["id"] == proposed_task.id and prop_rep["replayed"] is True
+
+    # Failed-first / successful-retry `create --spawn --key`:
+    monkeypatch.setattr(cli, "_spawn_worker_for", _spawn_worker_for)
+    monkeypatch.setattr(cli, "_spawn_route", lambda _a: "")
+    do_spawn_calls: list[str] = []
+
+    def fake_do_spawn(
+        _args: Any, task: dict[str, Any], *, route: str = ""
+    ) -> tuple[subprocess.CompletedProcess[str], str, dict[str, Any]]:
+        del route
+        do_spawn_calls.append(str(task["id"]))
+        return (
+            subprocess.CompletedProcess(["bridge"], 0, stdout="", stderr=""),
+            "bridge",
+            {"session": "sess-99", "worktree": "wt-99", "session_info": {"id": "sess-99"}},
+        )
+
+    monkeypatch.setattr(cli, "_do_spawn", fake_do_spawn)
+    # Attempt 1: task is created, then `reserve_spawn` raises DispatchError(503) -> SystemExit(1)
+    with pytest.raises(SystemExit) as sp_fail:
+        cli.main(
+            [
+                "create",
+                "Retryable spawn",
+                "--prompt",
+                "Start worker",
+                "--spawn",
+                "--async",
+                "--key",
+                "sp-retry-k1",
+            ]
+        )
+    assert sp_fail.value.code == 1
+    capsys.readouterr()
+    assert q_client.reserve_attempts == 1 and do_spawn_calls == []
+
+    # Attempt 2: preserves created task identity AND retries `_spawn_worker_for` to completion:
+    assert (
+        cli.main(
+            [
+                "create",
+                "Retryable spawn",
+                "--prompt",
+                "Start worker",
+                "--spawn",
+                "--async",
+                "--key",
+                "sp-retry-k1",
+            ]
+        )
+        == 0
+    )
+    sp_retry_out = json.loads(capsys.readouterr().out)
+    assert sp_retry_out["replayed"] is True
+    assert q_client.reserve_attempts == 2 and do_spawn_calls == [sp_retry_out["id"]]
+
+    # Attempt 3: receipt is completed, so cached replay returns immediately without re-spawning:
+    assert (
+        cli.main(
+            [
+                "create",
+                "Retryable spawn",
+                "--prompt",
+                "Start worker",
+                "--spawn",
+                "--async",
+                "--key",
+                "sp-retry-k1",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert q_client.reserve_attempts == 2 and len(do_spawn_calls) == 1
+

@@ -143,6 +143,9 @@ class CategoryClientMixin:
             kwargs.pop("standing_parent_id", None)
         else:
             self.require_standing_charters()
+        raw_ci = kwargs.pop("creation_intent", None)
+        if raw_ci is not None and self.health().get("task_creation_intent") == 1:
+            kwargs["creation_intent"] = raw_ci
         # Omitted/work requests retain the old wire shape for older peers.
         resp = self._http.post("/tasks", json={"title": title, **kwargs})
         self.last_create_disposition: str | None = resp.headers.get(

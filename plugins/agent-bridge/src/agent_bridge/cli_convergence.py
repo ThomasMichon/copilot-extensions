@@ -445,6 +445,10 @@ def run_converged_send(
         print(f"[FAIL] {key_err}", file=sys.stderr)
         sys.exit(2)
     clean_key = str(raw_key).strip()
+    if bool(getattr(args, "live_receipt_only", False)):
+        args.idempotency_key = clean_key
+        legacy_send(args)
+        return
     from . import __main__ as core
     from .session_targeting_cli import _resolve_prompt
 

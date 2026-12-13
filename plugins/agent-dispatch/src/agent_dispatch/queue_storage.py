@@ -334,6 +334,7 @@ class QueueStorageMixin(StorageOwner):
         require_verification: bool = False,
         standing_parent_id: str | None = None,
         claim_as: str | None = None,
+        creation_intent: Mapping[str, object] | None = None,
         now: float | None = None,
         _with_outcome: bool = False,
     ) -> Task | CreationOutcome:
@@ -848,6 +849,18 @@ class QueueStorageMixin(StorageOwner):
                                 to_status=Status.ABANDONED,
                                 note=f"superseded by exclusive task {task_id}",
                             )
+                    stored_creation_intent: dict[str, object] = {
+                        "proposed": status == Status.PROPOSED,
+                        "claim": bool(claim_as and status == Status.QUEUED),
+                        "claim_as": claim_as if (claim_as and status == Status.QUEUED) else None,
+                        "supersede_exclusive_key": bool(supersede_exclusive_key),
+                    }
+                    if isinstance(creation_intent, Mapping):
+                        if "spawn" in creation_intent:
+                            stored_creation_intent["spawn"] = bool(creation_intent["spawn"])
+                        req_fp = creation_intent.get("request_fingerprint")
+                        if isinstance(req_fp, str) and req_fp:
+                            stored_creation_intent["request_fingerprint"] = req_fp
                     conn.execute(
                         "INSERT INTO tasks (id, title, prompt, status, repo, requires, excludes,"
                         " affinity, labels, payload_ref, payload_inline, target_machine,"
@@ -855,8 +868,9 @@ class QueueStorageMixin(StorageOwner):
                         " source, origin_ref, evaluator_ref, exclusive_key, dedup_key,"
                         " goal, done_criteria, require_verification,"
                         " producer_fence, producer_request_hash,"
-                        " not_before, created_at, updated_at, category, standing_parent_id, execution_mode)"
-                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        " not_before, created_at, updated_at, category, standing_parent_id,"
+                        " execution_mode, creation_intent)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             task_id,
                             title,
@@ -888,6 +902,7 @@ class QueueStorageMixin(StorageOwner):
                             category,
                             standing_parent_id,
                             execution_mode,
+                            json.dumps(stored_creation_intent, sort_keys=True),
                         ),
                     )
                     self._audit(
