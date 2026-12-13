@@ -371,7 +371,7 @@ def test_gh_host_override_metadata_exceptions_rest_create_opt_out_delim_and_fill
 def test_round3_joined_fields_null_patch_multi_issue_backticks_and_registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    agent_dir, _ = _setup_agent_and_source_worktrees(tmp_path, monkeypatch)
+    agent_dir, source_dir = _setup_agent_and_source_worktrees(tmp_path, monkeypatch)
     untracked_dir = tmp_path / "untracked2"
     untracked_dir.mkdir()
 
@@ -602,5 +602,99 @@ def test_round3_joined_fields_null_patch_multi_issue_backticks_and_registry(
     assert anon_upd["ok"] is True
     assert anon_pr["body"] == "Updated anonymous body"
     assert published_marker(str(anon_pr["body"])) is None
+
+    # 8. Endpoint-scoped operation cache never leaks raw private attribution onto public hosts,
+    #    and `cwd=None` (ordinary `run_repos_gh` calls, including bare-owner targets) discovers
+    #    the local checkout's `remote.origin.url`!
+    priv_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="control-repo",
+        repos={
+            "control-repo": cfg.RepoConfig(
+                anchor=str(tmp_path / "control-anchor"),
+                worktree_root=str(agent_dir.parent),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="gitea",
+                    api_base="https://git.internal.invalid",
+                    repository="internal/control-repo",
+                    source_attribution=True,
+                    source_attribution_configured=True,
+                ),
+            )
+        },
+    )
+    pub_same_slug_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-host",
+        platform="linux",
+        repo_name="control-repo",
+        repos={
+            "control-repo": cfg.RepoConfig(
+                anchor=str(tmp_path / "control-anchor"),
+                worktree_root=str(agent_dir.parent),
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="github",
+                    repository="internal/control-repo",
+                    source_attribution=True,
+                    source_attribution_configured=True,
+                ),
+            )
+        },
+    )
+    monkeypatch.chdir(agent_dir)
+    priv_stamped = auto_attribution.stamp_body_for_operation(
+        "Cross-host retry test",
+        "internal/control-repo",
+        kind="comment",
+        operation_id="op-cross-host",
+        pr_number=1,
+        config=priv_cfg,
+    )
+    assert "worktree=steady-relay-1a2b" in priv_stamped
+    pub_stamped = auto_attribution.stamp_body_for_operation(
+        "Cross-host retry test",
+        "internal/control-repo",
+        kind="comment",
+        operation_id="op-cross-host",
+        pr_number=1,
+        config=pub_same_slug_cfg,
+    )
+    assert "worktree=" not in pub_stamped and "codename=steady-relay-1a2b" in pub_stamped
+
+    subprocess.run(["git", "init", "-b", "main", str(source_dir)], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(source_dir),
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/target-repo.git",
+        ],
+        check=True,
+    )
+    rec = tracking.load_record(src_yaml)
+    tracking.stamp_frozen_attribution(rec.prs[0], attribution="codename", explicit=True)
+    tracking.save_record(rec, src_yaml)
+    monkeypatch.chdir(source_dir)
+    bare_owner_args, c_bo = auto_attribution.prepare_gh_invocation(
+        "gh",
+        "example",
+        ["pr", "comment", "16286", "--body", "Bare owner from git cwd"],
+        env={},
+    )
+    try:
+        bo_path = Path(bare_owner_args[bare_owner_args.index("--body-file") + 1])
+        bo_text = bo_path.read_text("utf-8")
+        assert published_marker(bo_text) == pr_marker
+    finally:
+        for p in c_bo:
+            p.unlink(missing_ok=True)
+
 
 

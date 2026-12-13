@@ -31,6 +31,17 @@ from .providers.attribution_body import (
 AUTO_ATTRIBUTION_GUID = "4e9a2c71-8b35-4d60-a1f4-9c2d7e5b8012"
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_GENERIC_REMOTE_SLUG_RE = re.compile(
+    r"(?:https?://[^/\s]+/|git@[^:\s]+:|ssh://[^/\s]+/)([^/\s]+/[^/\s]+?)(?:\.git)?/?$"
+)
+
+
+def _remote_slug(remote: str) -> str:
+    gh = str(repos.github_slug(remote or "") or "")
+    if gh:
+        return gh
+    m = _GENERIC_REMOTE_SLUG_RE.search((remote or "").strip())
+    return m.group(1) if m is not None else ""
 
 
 def auto_attribution_enabled(*, environ: Mapping[str, str] | None = None) -> bool:
@@ -81,7 +92,7 @@ def _project_for_slug(slug: str, active_cfg: cfg.Config | None) -> str | None:
     try:
         reg = repos.read_registry()
         for name, entry in reg.repos.items():
-            derived = str(repos.github_slug(entry.remote or "") or "")
+            derived = _remote_slug(entry.remote or "")
             if derived.casefold() == norm or name.casefold() == norm.split("/")[-1]:
                 if derived and derived.casefold() != norm:
                     continue
@@ -330,7 +341,7 @@ def _target_allows_raw_internal(
         reg = repos.read_registry()
         norm = target_slug.strip().casefold()
         for entry in reg.repos.values():
-            derived = str(repos.github_slug(entry.remote or "") or "").casefold()
+            derived = _remote_slug(entry.remote or "").casefold()
             if derived != norm:
                 continue
             entry_host = str(repos.derive_https_host(entry.remote or "") or "").casefold()
@@ -362,6 +373,12 @@ def _resolve_target_policy(
                 target_prcfg = res.repo_config.pr
         except Exception:
             target_prcfg = None
+        if (
+            target_prcfg is None
+            and (active_cfg.default_repo.pr.repository or "").strip().casefold()
+            == target_repo_slug.strip().casefold()
+        ):
+            target_prcfg = active_cfg.default_repo.pr
     if target_prcfg is None:
         target_proj = _project_for_slug(target_repo_slug, active_cfg)
         target_cfg = _load_project_cfg(target_proj)
@@ -662,7 +679,40 @@ def stamp_body(
     return restore_or_preserve_description("", body, fallback_marker=marker)
 
 
-def _read_operation_cache(cache_file: Path, input_hash: str) -> tuple[bool, str | None]:
+def _resolve_operation_endpoint_scope(
+    target_repo_slug: str, active_cfg: cfg.Config | None
+) -> tuple[str, str]:
+    """Return ``(provider_name, endpoint_host)`` for scoping operation attribution cache."""
+    target_prcfg: cfg.PRConfig | None = None
+    if active_cfg is not None:
+        try:
+            res = pr_config.resolve_repo_config_for_slug(active_cfg, target_repo_slug)
+            if res.resolved and res.repo_config is not None:
+                target_prcfg = res.repo_config.pr
+        except Exception:
+            target_prcfg = None
+        if target_prcfg is None:
+            target_prcfg = active_cfg.default_repo.pr
+    if target_prcfg is None:
+        target_proj = _project_for_slug(target_repo_slug, active_cfg)
+        target_cfg = _load_project_cfg(target_proj)
+        if target_cfg is not None:
+            target_prcfg = target_cfg.default_repo.pr
+    raw_prov = (target_prcfg.provider if target_prcfg else "") or "github"
+    provider_name = raw_prov.strip().casefold()
+    api_base = ((target_prcfg.api_base if target_prcfg else "") or "").strip()
+    if api_base:
+        host = str(repos.derive_https_host(api_base) or api_base).strip().casefold()
+    elif provider_name == "github":
+        host = (os.environ.get("GH_HOST", "").strip() or "github.com").casefold()
+    else:
+        host = ""
+    return provider_name, host
+
+
+def _read_operation_cache(
+    cache_file: Path, input_hash: str, expected_scope: str
+) -> tuple[bool, str | None]:
     try:
         raw = cache_file.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -674,6 +724,8 @@ def _read_operation_cache(cache_file: Path, input_hash: str) -> tuple[bool, str 
     except ValueError:
         return True, None
     if isinstance(cached, dict):
+        if cached.get("scope") != expected_scope:
+            return False, None
         if cached.get("input_sha256") == input_hash and isinstance(
             cached.get("stamped_body"), str
         ):
@@ -683,7 +735,12 @@ def _read_operation_cache(cache_file: Path, input_hash: str) -> tuple[bool, str 
 
 
 def _atomic_retain_operation_cache(
-    cache_dir: Path, cache_file: Path, payload_bytes: bytes, input_hash: str, candidate: str
+    cache_dir: Path,
+    cache_file: Path,
+    payload_bytes: bytes,
+    input_hash: str,
+    expected_scope: str,
+    candidate: str,
 ) -> str:
     cache_dir.mkdir(parents=True, exist_ok=True)
     fd, tmp_raw = tempfile.mkstemp(dir=cache_dir, prefix=f".{cache_file.stem}.", suffix=".tmp")
@@ -696,31 +753,35 @@ def _atomic_retain_operation_cache(
             os.link(tmp_path, cache_file)
             return candidate
         except FileExistsError:
-            _, winner = _read_operation_cache(cache_file, input_hash)
-            return winner if winner is not None else candidate
-        except OSError:
-            lock_path = cache_dir / f"{cache_file.stem}.lock"
-            deadline = time.monotonic() + 2.0
-            lock_fd: int | None = None
-            while time.monotonic() < deadline:
-                try:
-                    lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                    break
-                except FileExistsError:
-                    time.sleep(0.01)
-            if lock_fd is None:
-                _, winner = _read_operation_cache(cache_file, input_hash)
-                return winner if winner is not None else candidate
-            try:
-                os.close(lock_fd)
-                exists, winner = _read_operation_cache(cache_file, input_hash)
-                if winner is not None:
-                    return winner
-                if not exists:
-                    os.replace(tmp_path, cache_file)
+            exists, winner = _read_operation_cache(cache_file, input_hash, expected_scope)
+            if winner is not None:
+                return winner
+            if exists:
                 return candidate
-            finally:
-                lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        lock_path = cache_dir / f"{cache_file.stem}.lock"
+        deadline = time.monotonic() + 2.0
+        lock_fd: int | None = None
+        while time.monotonic() < deadline:
+            try:
+                lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                break
+            except FileExistsError:
+                time.sleep(0.01)
+        if lock_fd is None:
+            _, winner = _read_operation_cache(cache_file, input_hash, expected_scope)
+            return winner if winner is not None else candidate
+        try:
+            os.close(lock_fd)
+            exists, winner = _read_operation_cache(cache_file, input_hash, expected_scope)
+            if winner is not None:
+                return winner
+            if not exists:
+                os.replace(tmp_path, cache_file)
+            return candidate
+        finally:
+            lock_path.unlink(missing_ok=True)
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -735,12 +796,31 @@ def stamp_body_for_operation(
     head_sha: str = "",
     config: cfg.Config | None = None,
 ) -> str:
-    """Stamp ``body`` idempotently per ``operation_id`` even when ``enc=`` is randomized."""
+    """Stamp ``body`` idempotently per ``operation_id`` scoped to provider and endpoint."""
     if not auto_attribution_enabled():
         return body
+    active_cfg = config
+    if active_cfg is None:
+        try:
+            active_cfg = cfg.load_config()
+        except Exception:
+            active_cfg = None
+    provider_name, endpoint_host = _resolve_operation_endpoint_scope(
+        target_repo_slug, active_cfg
+    )
+    _, _, _, _, matched_pr = resolve_source_and_agent_records(
+        target_repo_slug, pr_number=pr_number, config=active_cfg
+    )
+    effective_mode, _ = _resolve_target_policy(target_repo_slug, active_cfg, matched_pr)
+    allows_raw = _target_allows_raw_internal(
+        target_repo_slug, effective_mode, None, target_host=endpoint_host, active_cfg=active_cfg
+    )
+    expected_scope = f"{provider_name}:{endpoint_host}:{effective_mode!r}:{allows_raw}"
     input_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
     cache_key = hashlib.sha256(
-        f"{target_repo_slug.casefold()}\0{pr_number}\0{kind}\0{operation_id}".encode()
+        (
+            f"{expected_scope}\0{target_repo_slug.casefold()}\0{pr_number}\0{kind}\0{operation_id}"
+        ).encode()
     ).hexdigest()
     durable = os.environ.get("COPILOT_EXTENSIONS_DURABLE_HOME", "").strip()
     if durable:
@@ -750,25 +830,33 @@ def stamp_body_for_operation(
         base = Path(agent_home).expanduser() if agent_home else Path.home()
         cache_dir = base / ".copilot-extensions" / "state" / "operation-attribution"
     cache_file = cache_dir / f"{cache_key}.json"
-    exists, hit = _read_operation_cache(cache_file, input_hash)
+    exists, hit = _read_operation_cache(cache_file, input_hash, expected_scope)
     if hit is not None:
-        return hit
+        return sanitize_unattributed_body(
+            hit,
+            target_repo_slug,
+            pr_number=pr_number,
+            target_host=endpoint_host,
+            config=active_cfg,
+        )
 
     stamped = stamp_body(
         body,
         target_repo_slug,
         pr_number=pr_number,
         head_sha=head_sha,
-        config=config,
+        target_host=endpoint_host,
+        config=active_cfg,
     )
     if exists:
         return stamped
     payload_bytes = json.dumps(
-        {"input_sha256": input_hash, "stamped_body": stamped}, ensure_ascii=False
+        {"scope": expected_scope, "input_sha256": input_hash, "stamped_body": stamped},
+        ensure_ascii=False,
     ).encode("utf-8")
     try:
         return _atomic_retain_operation_cache(
-            cache_dir, cache_file, payload_bytes, input_hash, stamped
+            cache_dir, cache_file, payload_bytes, input_hash, expected_scope, stamped
         )
     except OSError:
         return stamped

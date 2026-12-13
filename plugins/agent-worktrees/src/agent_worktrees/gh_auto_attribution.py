@@ -752,13 +752,14 @@ def prepare_gh_invocation(
     if len(sub_args) < 2:
         return args, []
 
+    eff_cwd = (cwd or Path.cwd()).resolve()
     run_fn = subprocess.run if runner is None else runner
     cleanup: list[Path] = []
 
     try:
         if sub_args[0] == "api":
             prepared_api = _prepare_gh_api_args(
-                gh_executable, sub_args, env=env, cwd=cwd, cleanup=cleanup, runner=run_fn
+                gh_executable, sub_args, env=env, cwd=eff_cwd, cleanup=cleanup, runner=run_fn
             )
             return [*global_prefix, *prepared_api], cleanup
 
@@ -769,7 +770,7 @@ def prepare_gh_invocation(
             return args, []
 
         default_slug, default_host = _infer_slug_and_host(
-            target, [*global_prefix, *sub_args[2:]], env, cwd=cwd
+            target, [*global_prefix, *sub_args[2:]], env, cwd=eff_cwd
         )
         stripped_tail, body_spec, selectors, head_branch, base_branch, fill_mode = (
             _extract_cli_body_arg(sub_args[2:], allow_fill=(group == "pr" and verb == "create"))
@@ -786,7 +787,7 @@ def prepare_gh_invocation(
         if body_spec is None:
             if group == "issue" and verb == "create" and has_title:
                 marker = core.resolve_publication_marker(
-                    eff_slug, target_host=eff_dest_host, cwd=cwd
+                    eff_slug, target_host=eff_dest_host, cwd=eff_cwd
                 )
                 if marker:
                     temp = _write_temp_body(f"{marker}\n", cleanup)
@@ -796,13 +797,13 @@ def prepare_gh_invocation(
                     return [*global_prefix, group, verb, *tail], cleanup
             if group == "pr" and verb == "create" and fill_mode is not None:
                 marker = core.resolve_publication_marker(
-                    eff_slug, head_branch=head_branch, target_host=eff_dest_host, cwd=cwd
+                    eff_slug, head_branch=head_branch, target_host=eff_dest_host, cwd=eff_cwd
                 )
                 if marker:
                     generated = compose_pr_fill_body(
                         fill_mode,
                         eff_slug,
-                        cwd=cwd,
+                        cwd=eff_cwd,
                         base_branch=base_branch,
                         head_branch=head_branch,
                     )
@@ -842,7 +843,7 @@ def prepare_gh_invocation(
                     pr_number=(item_num if group == "pr" else None),
                     head_branch=head_branch,
                     target_host=eff_dest_host,
-                    cwd=cwd,
+                    cwd=eff_cwd,
                 )
                 final_body = (
                     restore_or_preserve_description(
@@ -855,7 +856,7 @@ def prepare_gh_invocation(
                         pr_number=(item_num if group == "pr" else None),
                         head_branch=head_branch,
                         target_host=eff_dest_host,
-                        cwd=cwd,
+                        cwd=eff_cwd,
                     )
                 )
         else:
@@ -868,7 +869,7 @@ def prepare_gh_invocation(
                 pr_number=pr_num,
                 head_branch=head_branch,
                 target_host=eff_dest_host,
-                cwd=cwd,
+                cwd=eff_cwd,
             )
 
         temp = _write_temp_body(final_body, cleanup)
