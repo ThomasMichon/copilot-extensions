@@ -67,29 +67,34 @@ def test_discover_default_project_stdlib_parser(tmp_path: Path) -> None:
     assert mod.discover_default_project(tmp_path) == "demo-repo"
 
 
-def test_detect_version_drift_grace_and_exemptions(tmp_path: Path) -> None:
+def test_detect_version_drift_grace_exemptions_and_home_scoping(tmp_path: Path) -> None:
     now = 2_000_000.0
+    user_home = tmp_path / "copilot"  # Account name contains 'copilot' -- must NOT exempt stale daemons!
+    other_home = tmp_path / "other-user"
     for root, ver, age in (
         (".agent-bridge", "0.20.4-dev1", 3600.0),
         (".agent-dispatch", "0.25.19-dev1", 120.0),
         (".agent-worktrees", "1.42.2-dev1", 3600.0),
         (".agent-mcp", "0.4.20-dev1", 3600.0),
     ):
-        marker = tmp_path / root / "current-version"
+        marker = user_home / root / "current-version"
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(ver + "\n", encoding="utf-8")
         os.utime(marker, (now - age, now - age))
 
     processes = [
-        (101, f"{tmp_path}/.agent-bridge/versions/0.19.0-dev1/bin/python -m agent_bridge.server"),
-        (102, f"{tmp_path}/.agent-bridge/versions/0.20.4-dev1/bin/python -m agent_bridge.server"),
-        (103, f"{tmp_path}/.agent-dispatch/versions/0.25.0-dev1/bin/python -m agent_dispatch.serve"),
-        (104, f"{tmp_path}/.agent-worktrees/versions/1.30.0-dev1/bin/python -m agent_worktrees.normalized_backend -- copilot"),
-        (105, f"{tmp_path}/.agent-bridge/versions/0.19.0-dev1/bin/python -m agent_bridge session-host-agent"),
-        (106, f"{tmp_path}/.agent-mcp/versions/0.4.18-dev1/.venv/bin/python -m agent_mcp forward --config demo.yaml"),
+        # Account name contains 'copilot', but role is agent_bridge.server -> MUST flag as stale!
+        (101, f"{user_home}/.agent-bridge/versions/0.19.0-dev1/bin/python -m agent_bridge.server"),
+        (102, f"{user_home}/.agent-bridge/versions/0.20.4-dev1/bin/python -m agent_bridge.server"),
+        (103, f"{user_home}/.agent-dispatch/versions/0.25.0-dev1/bin/python -m agent_dispatch.serve"),
+        (104, f"{user_home}/.agent-worktrees/versions/1.30.0-dev1/bin/python -m agent_worktrees.normalized_backend -- copilot"),
+        (105, f"{user_home}/.agent-bridge/versions/0.19.0-dev1/bin/python -m agent_bridge session-host-agent"),
+        (106, f"{user_home}/.agent-mcp/versions/0.4.18-dev1/.venv/bin/python -m agent_mcp forward --config demo.yaml"),
+        # Shared-host process belonging to a DIFFERENT home directory -> MUST be ignored!
+        (107, f"{other_home}/.agent-bridge/versions/0.18.0-dev1/bin/python -m agent_bridge.server"),
     ]
     stale, exempted = mod.detect_version_drift(
-        home=tmp_path, processes=processes, grace_seconds=900.0, now_epoch=now,
+        home=user_home, processes=processes, grace_seconds=900.0, now_epoch=now,
     )
     assert [p["pid"] for p in stale] == [101]
     assert {p["pid"] for p in exempted} == {104, 105, 106}
@@ -135,7 +140,7 @@ elif "list" in args:
     print(json.dumps({"version": 1, "bridges": []}))
 """,
     )
-    monkeypatch.setattr(mod._probes, "list_local_wt_mux_sessions", lambda _env: ["wt-demo-1234"])
+    monkeypatch.setattr(mod._probes, "list_local_wt_mux_sessions", lambda _env, **_kw: (["wt-demo-1234"], None))
     res = mod.check_bridge_and_live_sessions(
         env=_test_env(tmp_path, bin_dir),
         deadline=time.monotonic() + 30.0,
@@ -143,6 +148,7 @@ elif "list" in args:
     assert res.status == "fail"
     assert "empty despite 1 active local wt-* mux" in res.summary
 
+    # Incomplete bridge inventory (complete=false) warns even with a live row.
     _make_stub(
         bin_dir,
         "agent-bridge",
@@ -152,15 +158,24 @@ if "status" in args:
     print(json.dumps({"status": "ok", "version": "0.20.4", "ready": True, "topology_ready": True, "credential_relay_ready": True, "draining": False}))
 elif "list" in args:
     assert "--all-projects" in args, f"expected --all-projects in {args}"
-    print(json.dumps({"version": 1, "bridges": [{"worktree_id": "wt-1", "live": True}]}))
+    print(json.dumps({"version": 1, "complete": False, "bridges": [{"worktree_id": "wt-1", "live": True}]}))
 """,
     )
-    res_ok = mod.check_bridge_and_live_sessions(
+    res_inc = mod.check_bridge_and_live_sessions(
         env=_test_env(tmp_path, bin_dir),
         deadline=time.monotonic() + 30.0,
     )
-    assert res_ok.status == "pass"
-    assert res_ok.details["live_bridge_count"] == 1
+    assert res_inc.status == "warn"
+    assert "incomplete" in res_inc.summary
+
+    # Mux inspection failure must fail closed rather than looking like 0 sessions.
+    monkeypatch.setattr(mod._probes, "list_local_wt_mux_sessions", lambda _env, **_kw: (None, "mux timed out"))
+    res_mux_err = mod.check_bridge_and_live_sessions(
+        env=_test_env(tmp_path, bin_dir),
+        deadline=time.monotonic() + 30.0,
+    )
+    assert res_mux_err.status == "fail"
+    assert "mux session inspection failed" in res_mux_err.summary
 
 
 def test_dispatch_held_gone_fails_and_unconfigured_is_tolerated(tmp_path: Path) -> None:
@@ -246,11 +261,21 @@ def test_promoted_overlay_pure_schema_verification(tmp_path: Path) -> None:
     assert bad_info["ok"] is False
     assert "non-Copilot keys" in bad_info["error"]
 
+    # Malformed non-object settings/manifest/override metadata fails closed without raising.
+    local_cfg.write_text("[]", encoding="utf-8")
+    assert mod.check_promoted_overlay(tmp_path, anchor, {})["ok"] is False
+    (fp_root / "promoted-footprint.json").write_text("[]", encoding="utf-8")
+    assert mod.check_promoted_overlay(tmp_path, anchor, {})["ok"] is False
+    (suite / "promoted-footprint-override.json").write_text(json.dumps({"version": 1}), encoding="utf-8")
+    bad_ovr = mod.check_promoted_overlay(tmp_path, anchor, {})
+    assert bad_ovr["active"] is True and bad_ovr["ok"] is False
+
 
 def test_remote_ssh_quoting_rejects_option_alias_and_preserves_path() -> None:
     args = mod.build_parser().parse_args([
         "--ssh", "demo-host",
         "--project", "my repo; touch /tmp/pwn",
+        "--worktree-cwd", "/srv/wt one",
         "--resume-worktree", "wt $(id)",
     ])
     ssh_argv, remote_cmd = mod.build_remote_ssh_command(args)
@@ -259,6 +284,7 @@ def test_remote_ssh_quoting_rejects_option_alias_and_preserves_path() -> None:
     assert ssh_argv[dash_idx + 1] == "demo-host"
     assert "${PATH:+:$PATH}" in remote_cmd
     assert "'my repo; touch /tmp/pwn'" in remote_cmd
+    assert "--worktree-cwd '/srv/wt one'" in remote_cmd
     assert "'wt $(id)'" in remote_cmd
 
     bad_args = mod.build_parser().parse_args(["--ssh=-oProxyCommand=evil"])
@@ -298,7 +324,16 @@ def test_include_resume_probe_fails_closed_on_nonzero_pane_exit(
     def fake_run(argv: Any, **_kwargs: Any) -> tuple[int, str, str, str | None]:
         parts = [str(p) for p in argv]
         if "resolve" in parts:
-            return 0, json.dumps({"version": 1, "cmd": ["fake-copilot"], "work_dir": str(tmp_path)}), "", None
+            # Match real nested `{worktree: ..., launch: {cmd, work_dir, env}}` envelope!
+            return (
+                0,
+                json.dumps({
+                    "worktree": {"id": "wt-test"},
+                    "launch": {"cmd": ["fake-copilot"], "work_dir": str(tmp_path), "env": {"DEMO": "1"}},
+                }),
+                "",
+                None,
+            )
         if "display-message" in parts:
             return 0, "1 2\n", "", None
         if "capture-pane" in parts:
@@ -316,6 +351,26 @@ def test_include_resume_probe_fails_closed_on_nonzero_pane_exit(
     assert res.status == "fail"
     assert "exited non-zero (rc=2)" in res.summary
 
+    # Unobservable display-message failure must fail closed rather than passing.
+    def fake_unobservable(argv: Any, **_kwargs: Any) -> tuple[int, str, str, str | None]:
+        parts = [str(p) for p in argv]
+        if "resolve" in parts:
+            return 0, json.dumps({"launch": {"cmd": ["fake-copilot"], "work_dir": str(tmp_path)}}), "", None
+        if "display-message" in parts:
+            return 1, "", "cant find pane", None
+        return 0, "hello\n", "", None
+
+    monkeypatch.setattr(mod, "run_cmd", fake_unobservable)
+    res_unobs = mod.check_launch_and_resume_probe(
+        env=_test_env(tmp_path, bin_dir),
+        project="demo-project",
+        include_resume=True,
+        resume_worktree="wt-test",
+        deadline=time.monotonic() + 30.0,
+    )
+    assert res_unobs.status == "fail"
+    assert "display-message failed" in res_unobs.summary
+
     # Verify the remote SSH bootstrap bundles both modules and runs standalone via python3 -.
     bootstrap = mod.build_remote_stream_bootstrap()
     rc_b, out_b, _err_b, err_msg_b = mod._probes.run_cmd(
@@ -325,4 +380,42 @@ def test_include_resume_probe_fails_closed_on_nonzero_pane_exit(
     )
     assert err_msg_b is None and rc_b == 0
     assert "--include-resume" in out_b
+
+
+def test_readiness_strictness_census_failure_and_inactive_vault(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    # agent-mcp returning state=failed must FAIL (not warn); nonzero rc printing ready must also FAIL.
+    _make_stub(bin_dir, "agent-mcp", "import json; print(json.dumps({'state': 'failed', 'detail': 'bad cfg'}))\n")
+    _make_stub(bin_dir, "agent-worktrees", "import json; print(json.dumps({'state': 'ready'})); raise SystemExit(1)\n")
+    monkeypatch.setattr(mod._probes, "_list_processes", lambda _env, **_kw: (None, "ps crashed"))
+    res_svc = mod.check_services_and_convergence(
+        env=_test_env(tmp_path, bin_dir),
+        drift_grace_seconds=900.0,
+        deadline=time.monotonic() + 30.0,
+    )
+    assert res_svc.status == "fail"
+    assert "agent-mcp=failed" in res_svc.summary
+    assert "agent-worktrees=error" in res_svc.summary
+    assert "process census unavailable: ps crashed" in res_svc.summary
+
+    # Explicitly inactive vault (configuration-empty) with failing ping skips cleanly.
+    _make_stub(
+        bin_dir,
+        "agent-vault",
+        """import json, sys
+if "installer-readiness" in sys.argv[1:]:
+    print(json.dumps({"state": "configuration-empty"}))
+else:
+    raise SystemExit(1)
+""",
+    )
+    res_v = mod.check_vault_continuity(
+        env=_test_env(tmp_path, bin_dir),
+        deadline=time.monotonic() + 30.0,
+    )
+    assert res_v.status == "skip"
+    assert "configuration-empty" in res_v.summary
+
 

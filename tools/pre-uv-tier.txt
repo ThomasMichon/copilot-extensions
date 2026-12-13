@@ -24,3 +24,6 @@ plugins/agent-codespaces/src/agent_codespaces/_installation_context.py
 .devcontainer/trusted-harness-base/install.py
 # install.py imports this sibling.
 .devcontainer/trusted-harness-base/build.py
+# Standalone zero-install smoke-test runnable directly with system python3 or streamed via SSH.
+tools/runtime_smoke_test.py
+tools/_runtime_smoke_test_probes.py
