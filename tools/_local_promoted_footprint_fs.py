@@ -549,10 +549,13 @@ def prune_inactive_entries(
                 legacy_marker.unlink(missing_ok=True)
     elif os.path.lexists(legacy_marker):
         legacy_marker.unlink(missing_ok=True)
-    # Remove any leftover temp swap dirs from an interrupted persistent-marketplace swap.
+    # Remove only recognized producer-owned temp artifacts from an interrupted persistent-marketplace swap.
     try:
         for entry in list(output.iterdir()):
-            if entry.name.startswith((".marketplace-stage-", ".marketplace-prev-", ".marketplace-manifest.json.")):
+            if (
+                _MARKETPLACE_TEMP_DIR_RE.fullmatch(entry.name) is not None
+                or _MARKETPLACE_TEMP_RECEIPT_RE.fullmatch(entry.name) is not None
+            ):
                 _remove_entry(entry)
     except OSError:
         pass

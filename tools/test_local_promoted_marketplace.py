@@ -461,6 +461,13 @@ def test_interrupted_first_marketplace_publication_recovers_cleanly(
     assert not leftover_tmp.exists()
     assert (output / "marketplace" / ".github" / "plugin" / "marketplace.json").is_file()
 
+    # Pruning must only remove producer-owned temp names, never unrelated prefix-matching entries.
+    user_dir = output / ".marketplace-prev-user-backup"
+    user_dir.mkdir()
+    (user_dir / "notes.txt").write_text("keep", encoding="utf-8")
+    _fs.prune_inactive_entries(output, active_generation=res["manifest"]["generation_dir"].split("/")[-1])
+    assert (user_dir / "notes.txt").read_text(encoding="utf-8") == "keep"
+
     # Unrelated files beside the ownership marker remain refused.
     unrelated = tmp_path / "unrelated-with-owner"
     unrelated.mkdir(mode=0o700)
@@ -691,7 +698,12 @@ def test_receipt_replacement_failure_rolls_back_and_rollback_failure_retains_bac
         return exchanged
 
     monkeypatch.setattr(_publish, "_exchange_directories", exchange_then_interrupt)
-    if sys.platform.startswith("linux"):
+    probe_a = tmp_path / "exchange-probe-a"
+    probe_b = tmp_path / "exchange-probe-b"
+    probe_a.mkdir()
+    probe_b.mkdir()
+    supports_exchange = real_exchange(probe_a, probe_b)
+    if supports_exchange:
         with pytest.raises(KeyboardInterrupt, match="after directory exchange"):
             _publish.begin_persistent_marketplace_update(output, gen2, deadline=time.monotonic() + 30.0)
         assert (output / "marketplace-manifest.json").read_text(encoding="utf-8") == v1_receipt
