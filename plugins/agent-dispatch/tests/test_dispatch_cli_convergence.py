@@ -978,5 +978,27 @@ def test_dispatch_round2_scope_completed_dedup_spawn_deferred_claims_and_peer_bo
     ).task
     assert d2.id != d1.id and d2.status == "queued"
 
+    # 13. Yielded/rescheduled task (`excludes` + `not_before` mutated post-create) still replays
+    #     via authoritative `request_fingerprint`, and `idx_tasks_all_dedup` is installed:
+    monkeypatch.setattr(cli, "_client", lambda *_a, **_k: q_client)
+    assert cli.main(["create", "Yielded replay", "--prompt", "Run", "--key", "yield-k1"]) == 0
+    y_created = json.loads(capsys.readouterr().out)
+    real_q.claim_one("host-a:wt-a", task_id=y_created["id"])
+    real_q.yield_task(
+        y_created["id"], worker_id="host-a:wt-a", note="env", exclude="worktree:wt-a"
+    )
+    for db_file in durable.rglob("*.sqlite3*"):
+        db_file.unlink()
+    assert cli.main(["create", "Yielded replay", "--prompt", "Run", "--key", "yield-k1"]) == 0
+    y_replayed = json.loads(capsys.readouterr().out)
+    assert y_replayed["id"] == y_created["id"] and y_replayed["replayed"] is True
+    with real_q._connect() as chk_conn:
+        idx_names = {
+            str(r["name"])
+            for r in chk_conn.execute("SELECT name FROM sqlite_master WHERE type='index'")
+        }
+    assert "idx_tasks_all_dedup" in idx_names
+
+
 
 

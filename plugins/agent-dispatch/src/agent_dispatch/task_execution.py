@@ -302,6 +302,10 @@ def migrate_execution_intent(conn: sqlite3.Connection) -> None:
         " task_id TEXT NOT NULL, accepted_at REAL NOT NULL,"
         " PRIMARY KEY (repo, idem_key))"
     )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_all_dedup "
+        "ON tasks(repo, dedup_key, created_at DESC)"
+    )
     # These row-scoped fences survive rollback to a provider that omits the
     # new field. Manual ownership/lifecycle writes remain available there.
     conn.execute(

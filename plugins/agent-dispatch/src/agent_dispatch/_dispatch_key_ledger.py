@@ -605,7 +605,12 @@ def compare_normalized_create_request(
     *,
     client: Any = None,
 ) -> RequestMatchState:
-    """Compare an existing task against ``req``, handling spilled ``blob:`` payloads."""
+    """Compare an existing task against ``req``, honoring stored ``request_fingerprint`` first."""
+    ci = existing.get("creation_intent")
+    if isinstance(ci, Mapping):
+        stored_fp = ci.get("request_fingerprint")
+        if isinstance(stored_fp, str) and stored_fp:
+            return "match" if stored_fp == DispatchKeyLedger.fingerprint(req) else "mismatch"
     mode_cmp = _compare_creation_mode(existing, req, client=client)
     if mode_cmp != "match":
         return mode_cmp
