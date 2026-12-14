@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from typing import Any
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -22,17 +24,19 @@ _AMBIGUOUS = "Installed marketplace catalog is ambiguous: example-plugins (candi
 class _FailingPreparationMgr:
     is_draining = False
 
-    def start_admission(self):
+    def start_admission(self) -> contextlib.AbstractContextManager[None]:
         return contextlib.nullcontext()
 
-    def list_sessions(self, status=None):  # noqa: ANN001, ARG002
+    def list_sessions(self, status: object = None) -> list[Any]:  # noqa: ARG002
         return []
 
-    async def start_session(self, target, **kwargs):  # noqa: ANN001, ARG002
+    async def start_session(self, target: Any, **kwargs: Any) -> Any:  # noqa: ARG002
         raise LocalLaunchPreparationError(_AMBIGUOUS)
 
 
-def test_preparation_failure_returns_typed_refusal_and_logs_error(caplog):
+def test_preparation_failure_returns_typed_refusal_and_logs_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     app = FastAPI()
     app.state.session_manager = _FailingPreparationMgr()
     app.include_router(sessions_route.router)
@@ -60,11 +64,13 @@ class _FailingV2KeyedMgr(_FailingPreparationMgr):
     def has_core_v2_create_key(self, creation_key: str) -> bool:  # noqa: ARG002
         return False
 
-    async def start_keyed_v2_session(self, target, **kwargs):  # noqa: ANN001, ARG002
+    async def start_keyed_v2_session(self, target: Any, **kwargs: Any) -> Any:  # noqa: ARG002
         raise self._exc
 
 
-def test_workspace_creations_v2_preparation_failure_returns_typed_422(caplog):
+def test_workspace_creations_v2_preparation_failure_returns_typed_422(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     app = FastAPI()
     app.state.session_manager = _FailingV2KeyedMgr(LocalLaunchPreparationError(_AMBIGUOUS))
     app.include_router(sessions_route.router)
@@ -85,7 +91,7 @@ def test_workspace_creations_v2_preparation_failure_returns_typed_422(caplog):
     assert errors and "catalog is ambiguous" in errors[0].getMessage()
 
 
-def test_workspace_creations_v2_draining_returns_503():
+def test_workspace_creations_v2_draining_returns_503() -> None:
     from agent_bridge.session_manager import DaemonDrainingError
 
     app = FastAPI()
