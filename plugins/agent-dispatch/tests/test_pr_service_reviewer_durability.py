@@ -1,0 +1,477 @@
+"""Durability, coordinator relevance, worker-instance, and deadline regressions for PR-service reviewer."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_dispatch import worker_instances
+from agent_dispatch.client_errors import DispatchError
+from agent_dispatch.pr_service_client import (
+    REPOSITORY_PROTOCOL,
+    REVIEWER_ACTIONS_PROTOCOL,
+    PRServiceClient,
+    PRServiceConnectionConfig,
+    PRServiceUnavailableError,
+)
+from agent_dispatch.producers.pr_service_reviewer import (
+    run_tick,
+    validate_emitter_config,
+)
+from agent_dispatch.queue import TaskQueue
+from agent_dispatch.queue_relevance_registration import RelevanceRegistration
+from agent_dispatch.registrar_discovery import read_declaration_file_set
+from agent_dispatch.registrations import RegistrationKind
+
+
+class _MiniPRMaster:
+    def __init__(self, *, now: int, expected_token: str | None = None) -> None:
+        self.now = now
+        self.expected_token = expected_token
+        self.identity = {
+            "namespace": "pr-master-ns",
+            "provider": "gitea",
+            "endpoint": "https://gitea.example.test",
+            "account": "reviewer-bot",
+            "repo": "owner/project",
+        }
+        self.repo_key = "b" * 64
+        self.events_queue: list[dict[str, Any]] = []
+        self.actions: list[dict[str, Any]] = []
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.auth_headers_seen: list[str] = []
+        self.acknowledged_seq: int = 100
+        self.inventory: dict[str, Any] = {"outcome": "complete", "observed_at": now, "error": ""}
+        self._sub_seq = 0
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self._server.server_port}"
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+    def _handler(self) -> type[BaseHTTPRequestHandler]:
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def _send(self, status: int, doc: dict[str, Any]) -> None:
+                raw = json.dumps(doc).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _check_auth(self) -> bool:
+                auth = self.headers.get("Authorization", "")
+                if auth:
+                    owner.auth_headers_seen.append(auth)
+                if owner.expected_token is None:
+                    return True
+                expected_scheme = "Bear" + "er "
+                return auth == expected_scheme + owner.expected_token
+
+            def do_GET(self) -> None:
+                if not self._check_auth():
+                    self._send(403, {"error": "pr_master_not_authorized"})
+                    return
+                if self.path == "/v1/repositories/project/capabilities":
+                    self._send(
+                        200,
+                        {
+                            "protocol": REPOSITORY_PROTOCOL,
+                            "namespace": owner.identity["namespace"],
+                            "repository_key": owner.repo_key,
+                            "target": "project",
+                            "identity": owner.identity,
+                            "subscriptions": {
+                                "protocol": REPOSITORY_PROTOCOL,
+                                "operations": [
+                                    "acknowledge", "cancel", "events",
+                                    "inspect", "inspect-request", "subscribe",
+                                ],
+                            },
+                        },
+                    )
+                    return
+                self._send(404, {"error": "not_found"})
+
+            def do_POST(self) -> None:
+                if not self._check_auth():
+                    self._send(403, {"error": "pr_master_not_authorized"})
+                    return
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                body = json.loads(raw.decode("utf-8"))
+                op = self.path.rsplit("/", 1)[-1]
+                req = body["request"]
+                owner.calls.append((op, dict(req)))
+                res: dict[str, Any]
+                if op == "subscribe":
+                    owner._sub_seq += 1
+                    res = {
+                        "status": "active",
+                        "subscription": {
+                            "registration_id": f"reg-{owner._sub_seq}",
+                            "request_id": req["request_id"],
+                            "expires_at": owner.now + int(req["ttl"]),
+                            "acknowledged": owner.acknowledged_seq,
+                            "delivered": owner.acknowledged_seq,
+                            "cancelled": False,
+                        },
+                        "baseline": {"cursor": owner.acknowledged_seq, "pulls": [], "more": False},
+                    }
+                elif op == "events":
+                    after = req.get("after")
+                    eff_after = owner.acknowledged_seq if after is None else int(after)
+                    evs = [e for e in owner.events_queue if int(e["sequence"]) > eff_after]
+                    res = {"status": "active", "registration_id": req["registration_id"], "events": evs, "more": False}
+                elif op == "acknowledge":
+                    for e in owner.events_queue:
+                        if e.get("event_id") == req["event_id"]:
+                            owner.acknowledged_seq = max(owner.acknowledged_seq, int(e["sequence"]))
+                    res = {"status": "acknowledged", "event_id": req["event_id"]}
+                elif op == "cancel":
+                    res = {"status": "cancelled", "registration_id": req["registration_id"]}
+                elif op == "next-actions":
+                    res = {
+                        "protocol": REVIEWER_ACTIONS_PROTOCOL,
+                        "identity": owner.identity,
+                        "reviewer": req["reviewer"],
+                        "inventory": dict(owner.inventory),
+                        "cursor": "c" * 64,
+                        "next_actions": list(owner.actions),
+                        "unavailable": [],
+                        "more": False,
+                        "next_after": None,
+                    }
+                else:
+                    self._send(405, {"error": "repository_operation_refused"})
+                    return
+                self._send(
+                    200,
+                    {
+                        "protocol": REPOSITORY_PROTOCOL,
+                        "namespace": owner.identity["namespace"],
+                        "repository_key": owner.repo_key,
+                        "target": "project",
+                        "result": res,
+                    },
+                )
+
+        return Handler
+
+
+class _MiniDispatchClient:
+    def __init__(self) -> None:
+        self.tasks: dict[str, dict[str, Any]] = {}
+        self.steers: list[dict[str, Any]] = []
+        self._seq = 0
+
+    def lookup_dedup(self, dedup_key: str, *, repo: str | None) -> list[dict[str, Any]]:
+        return [
+            dict(t)
+            for t in self.tasks.values()
+            if t["dedup_key"] == dedup_key and t["repo"] == repo
+        ]
+
+    def get(self, task_id: str) -> dict[str, Any]:
+        return dict(self.tasks[task_id])
+
+    def create(self, title: str, **fields: Any) -> dict[str, Any]:
+        self._seq += 1
+        tid = f"task-{self._seq}"
+        row = {
+            "id": tid,
+            "title": title,
+            "status": "queued",
+            "steering_revision": f"rev-{self._seq}",
+            "hold_reason": None,
+            "awaiting_steer": False,
+            **fields,
+        }
+        self.tasks[tid] = row
+        return dict(row)
+
+    def steer(self, task_id: str, **kwargs: Any) -> dict[str, Any]:
+        self.steers.append({"task_id": task_id, **kwargs})
+        return {"task": dict(self.tasks[task_id]), "accepted": True}
+
+
+def test_worker_instance_save_and_activate_handles_builtin_pr_service_relevance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent_dispatch.install_paths.install_dir", lambda: tmp_path / "inst")
+    monkeypatch.setattr(
+        "agent_dispatch.registrar_discovery.registrar_dir", lambda: tmp_path / "registrar",
+    )
+    template = worker_instances.templates()["pr-reviewer"]
+    revision = worker_instances.digest(template)
+    receipt = worker_instances.save_instance(
+        "template:pr-reviewer",
+        revision,
+        {
+            "name": "example-pr-reviewer",
+            "declaration": {
+                "repo": "gitea.example.test/owner/project",
+                "task_label": "pr-review:project",
+                "pr_service": {
+                    "target": "project",
+                    "reviewer": "reviewer-bot",
+                    "provider": "gitea",
+                    "endpoint": "https://gitea.example.test",
+                    "expected_repo": "owner/project",
+                },
+                "pool": {"body": {"type": "headless", "agent": "custom-reviewer"}},
+            },
+        },
+        activate=True,
+        consent=worker_instances.ACTIVATION_CONSENT,
+    )
+    assert receipt["persisted"] is True
+    assert receipt["activation"] == "pending"
+
+
+def test_coordinator_admits_registered_builtin_pr_service_relevance_snapshot_and_report(
+    tmp_path: Path,
+) -> None:
+    yaml_file = tmp_path / "loop.yaml"
+    yaml_file.write_text(
+        "\n".join(
+            [
+                "extends: global:pr-reviewer",
+                "name: example-loop",
+                "repo: gitea.example.test/owner/project",
+                "task_label: pr-review:project",
+                "pr_service:",
+                "  target: project",
+                "  reviewer: reviewer-bot",
+                "  expected_repo: owner/project",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    decls = read_declaration_file_set(yaml_file)
+    em_decl = next(d for d in decls if d.kind == RegistrationKind.EMITTER)
+
+    q = TaskQueue(tmp_path / "queue.sqlite3")
+    reg = q.register_registration(
+        RegistrationKind.EMITTER,
+        dict(em_decl.spec),
+        machine="host-a",
+        env="default",
+    )
+    created = q.create(
+        "Review owner/project#42",
+        repo="gitea.example.test/owner/project",
+        dedup_key="pr-review:test42",
+        payload_inline=json.dumps({"repo": "owner/project", "pr_number": 42}),
+        source="pr-service",
+        origin_ref=str(em_decl.spec["id"]),
+        evaluator_ref=str(em_decl.spec["evaluator_ref"]),
+    )
+    task_id = created.task.id if hasattr(created, "task") else created.id
+
+    selector = RelevanceRegistration(reg.id, "host-a", "default")
+    snap = q.relevance_snapshot(task_id, registration=selector)
+    assert snap["task_id"] == task_id
+    assert snap["source"] == "pr-service"
+    assert json.loads(snap["payload_inline"])["pr_number"] == 42
+
+    accepted = q.reconcile_task_relevance(
+        task_id,
+        request_id="req-obs-1",
+        expected_generation=snap["generation"],
+        expected_revision=snap["revision"],
+        verdict="obsolete",
+        reason="PR #42 merged",
+        observation_ref="pr-service:project:pr:42:merged:100",
+        scope=RelevanceRegistration(reg.id, "host-a", "default", snap["registration_revision"]),
+        reporter=f"registration:{reg.id}",
+    )
+    assert accepted["task_id"] == task_id
+    assert accepted["status"] == "abandoned"
+    after_task = q.get(task_id)
+    assert after_task is not None and after_task.status == "abandoned"
+
+
+def test_steer_clears_pending_on_explicit_cas_rejection_and_rebuilds_from_fresh_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent_dispatch.install_paths.install_dir", lambda: tmp_path)
+    now = int(time.time())
+    server = _MiniPRMaster(now=now)
+    head_v1, head_v2, base_sha = "1" * 40, "2" * 40, "a" * 40
+    server.events_queue = [
+        {"sequence": 101, "event_id": "evt-101", "number": 42, "kind": "pr_opened"}
+    ]
+    server.actions = [
+        {
+            "pr": 42,
+            "action": "initial_verdict",
+            "reason": "author_create",
+            "actor": "reviewer-bot",
+            "actor_role": "reviewer",
+            "candidate": {"head": head_v1, "base": base_sha},
+            "cause": {"event_id": "evt-101", "since": now - 5},
+            "observed_at": now,
+            "expires_at": now + 600,
+        }
+    ]
+    try:
+        pr_client = PRServiceClient(PRServiceConnectionConfig(url=server.url), clock=lambda: float(now))
+        dispatch = _MiniDispatchClient()
+        cfg: dict[str, Any] = {
+            "target": "project",
+            "reviewer": "reviewer-bot",
+            "task_label": "pr-review:project",
+            "dispatch_repo": "gitea.example.test/owner/project",
+            "steer_retained": True,
+        }
+        r1 = run_tick(dispatch, cfg, emitter_id="cas-source", clock=lambda: float(now), pr_client=pr_client)
+        tid = r1["created"][0]["id"]
+        dispatch.tasks[tid]["status"] = "suspended"
+        dispatch.tasks[tid]["steering_revision"] = "rev-stale"
+
+        server.events_queue.append(
+            {"sequence": 102, "event_id": "evt-102", "number": 42, "kind": "pr_head_updated"}
+        )
+        server.actions = [
+            {
+                "pr": 42,
+                "action": "new_verdict",
+                "reason": "author_update",
+                "actor": "reviewer-bot",
+                "actor_role": "reviewer",
+                "candidate": {"head": head_v2, "base": base_sha},
+                "cause": {"event_id": "evt-102", "since": now + 2},
+                "observed_at": now + 5,
+                "expires_at": now + 600,
+            }
+        ]
+
+        orig_steer = dispatch.steer
+
+        def reject_stale_revision(task_id: str, **kwargs: Any) -> dict[str, Any]:
+            if kwargs.get("expected_revision") == "rev-stale":
+                dispatch.tasks[task_id]["steering_revision"] = "rev-fresh"
+                raise DispatchError(409, "steering_revision mismatch")
+            return orig_steer(task_id, **kwargs)
+
+        monkeypatch.setattr(dispatch, "steer", reject_stale_revision)
+        with pytest.raises(DispatchError):
+            run_tick(dispatch, cfg, emitter_id="cas-source", clock=lambda: float(now + 5), pr_client=pr_client)
+
+        r2 = run_tick(dispatch, cfg, emitter_id="cas-source", clock=lambda: float(now + 10), pr_client=pr_client)
+        assert len(r2["steered"]) == 1
+        assert dispatch.steers[-1]["expected_revision"] == "rev-fresh"
+    finally:
+        server.close()
+
+
+def test_subscription_renewal_respects_provider_capacity_and_settles_unacked_predecessor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent_dispatch.install_paths.install_dir", lambda: tmp_path)
+    with pytest.raises(ValueError, match="subscription_ttl_seconds"):
+        validate_emitter_config(
+            {
+                "target": "project",
+                "reviewer": "reviewer-bot",
+                "task_label": "pr-review:project",
+                "dispatch_repo": "gitea.example.test/owner/project",
+                "subscription_ttl_seconds": 60,
+            }
+        )
+
+    now = int(time.time())
+    server = _MiniPRMaster(now=now)
+    head_v1, base_sha = "1" * 40, "a" * 40
+    server.events_queue = [
+        {"sequence": 101, "event_id": "evt-101", "number": 42, "kind": "pr_opened"}
+    ]
+    server.actions = [
+        {
+            "pr": 42,
+            "action": "initial_verdict",
+            "reason": "author_create",
+            "actor": "reviewer-bot",
+            "actor_role": "reviewer",
+            "candidate": {"head": head_v1, "base": base_sha},
+            "cause": {"event_id": "evt-101", "since": now - 5},
+            "observed_at": now,
+            "expires_at": now + 200_000,
+        }
+    ]
+    try:
+        pr_client = PRServiceClient(PRServiceConnectionConfig(url=server.url), clock=lambda: float(now))
+        dispatch = _MiniDispatchClient()
+        cfg: dict[str, Any] = {
+            "target": "project",
+            "reviewer": "reviewer-bot",
+            "task_label": "pr-review:project",
+            "dispatch_repo": "gitea.example.test/owner/project",
+            "subscription_ttl_seconds": 14400,
+        }
+
+        orig_create = dispatch.create
+
+        def fail_create_once(title: str, **fields: Any) -> dict[str, Any]:
+            monkeypatch.setattr(dispatch, "create", orig_create)
+            raise RuntimeError("transient dispatch outage")
+
+        monkeypatch.setattr(dispatch, "create", fail_create_once)
+        with pytest.raises(RuntimeError, match="transient dispatch outage"):
+            run_tick(dispatch, cfg, emitter_id="renew-source", clock=lambda: float(now), pr_client=pr_client)
+
+        future = now + 14400
+        server.now = future
+        server.inventory["observed_at"] = future
+        r2 = run_tick(dispatch, cfg, emitter_id="renew-source", clock=lambda: float(future), pr_client=pr_client)
+        assert len(r2["created"]) == 1
+        ack_regs = [(req["registration_id"], req["event_id"]) for op, req in server.calls if op == "acknowledge"]
+        assert ("reg-1", "evt-101") in ack_regs
+    finally:
+        server.close()
+
+
+def test_slow_credential_lookup_counts_against_shared_http_deadline() -> None:
+    now = int(time.time())
+    server = _MiniPRMaster(now=now, expected_token="slow-tok")
+    clock_val = [100.0]
+
+    def slow_cred(cmd: Any, _timeout: float) -> Any:
+        clock_val[0] += 6.0
+        return subprocess.CompletedProcess(args=list(cmd), returncode=0, stdout="slow-tok\n", stderr="")
+
+    try:
+        client = PRServiceClient(
+            PRServiceConnectionConfig(
+                url=server.url,
+                credential_command=("/usr/bin/fake-vault", "get"),
+                timeout_seconds=10.0,
+            ),
+            clock=lambda: float(now),
+            monotonic=lambda: clock_val[0],
+            credential_runner=slow_cred,
+        )
+        with pytest.raises(PRServiceUnavailableError, match="pr_service_deadline_exceeded"):
+            client.capabilities("project", deadline=105.0)
+        assert server.auth_headers_seen == []
+    finally:
+        server.close()

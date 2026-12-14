@@ -204,6 +204,8 @@ class _FakePRMaster:
                         self._send(503, {"error": "ack_reply_lost"})
                         return
                     res = {"status": "acknowledged", "event_id": req["event_id"]}
+                elif op == "cancel":
+                    res = {"status": "cancelled", "registration_id": req["registration_id"]}
                 elif op == "next-actions":
                     assert 1 <= int(req.get("limit", 16)) <= 16
                     res = {

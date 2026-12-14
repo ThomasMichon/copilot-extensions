@@ -410,16 +410,19 @@ class PRServiceClient:
         *,
         deadline: float | None = None,
     ) -> dict[str, Any]:
-        timeout = self._effective_timeout(deadline)
         raw_body = (
             json.dumps(body, allow_nan=False, separators=(",", ":")).encode("utf-8")
             if body is not None
             else None
         )
+        # Acquire headers (including credential command) first, then compute the
+        # remaining HTTP budget so credential lookup time counts against deadline.
+        headers = self._headers(has_body=raw_body is not None, deadline=deadline)
+        timeout = self._effective_timeout(deadline)
         req = urllib.request.Request(
             self.config.url + path,
             data=raw_body,
-            headers=self._headers(has_body=raw_body is not None, deadline=deadline),
+            headers=headers,
             method=method,
         )
         try:

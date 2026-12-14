@@ -163,7 +163,7 @@ def validate_emitter_config(cfg: object) -> dict[str, Any]:
     for flag in ("steer_retained", "require_subscription"):
         if flag in data and not isinstance(data[flag], bool):
             raise ValueError(f"pr_service_reviewer.{flag} must be true/false")
-    _opt_int(data, "subscription_ttl_seconds", default=3600, minimum=60, maximum=86400)
+    _opt_int(data, "subscription_ttl_seconds", default=86400, minimum=14400, maximum=86400)
     _opt_int(data, "baseline_interval_seconds", default=300, minimum=30, maximum=86400)
     return data
 
@@ -224,17 +224,19 @@ def _parse_change_ref(change_ref: str, repo: str) -> int:
 
 def _load_state(path: Any) -> dict[str, Any]:
     if not path.exists():
-        return {"version": 1, "steered": {}, "pending_steers": {}}
+        return {"version": 1, "steered": {}, "pending_steers": {}, "unsettled_predecessors": []}
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"version": 1, "steered": {}, "pending_steers": {}}
+        return {"version": 1, "steered": {}, "pending_steers": {}, "unsettled_predecessors": []}
     if not isinstance(doc, dict) or doc.get("version") != 1:
-        return {"version": 1, "steered": {}, "pending_steers": {}}
+        return {"version": 1, "steered": {}, "pending_steers": {}, "unsettled_predecessors": []}
     if not isinstance(doc.get("steered"), dict):
         doc["steered"] = {}
     if not isinstance(doc.get("pending_steers"), dict):
         doc["pending_steers"] = {}
+    if not isinstance(doc.get("unsettled_predecessors"), list):
+        doc["unsettled_predecessors"] = []
     return doc
 
 
@@ -538,16 +540,26 @@ def _steer_existing_task(
         }
         _save_state(state_path, state)
 
-    steered = client.steer(
-        task_id,
-        fields=steer_fields,
-        sender=f"emitter:{emitter_id}",
-        wake=True,
-        message=message,
-        expected_status=expected_status,
-        expected_revision=expected_revision,
-        idempotency_key=idem_key,
-    )
+    try:
+        steered = client.steer(
+            task_id,
+            fields=steer_fields,
+            sender=f"emitter:{emitter_id}",
+            wake=True,
+            message=message,
+            expected_status=expected_status,
+            expected_revision=expected_revision,
+            idempotency_key=idem_key,
+        )
+    except Exception as exc:
+        # Clear pending intent on explicit pre-acceptance CAS/state rejection (4xx)
+        # so the next tick rebuilds from fresh task state; retain it on ambiguous
+        # transport/5xx failures so retry reuses the exact original request.
+        status_code = getattr(exc, "status_code", None)
+        if isinstance(status_code, int) and status_code in {400, 404, 409, 422}:
+            pending_map.pop(dedup, None)
+            _save_state(state_path, state)
+        raise
     # Checkpoint acceptance immediately, independent of later actions or acknowledgement.
     state["steered"][dedup] = {
         "task_id": task_id,
@@ -628,6 +640,68 @@ def _apply_actions(
     return created, steered
 
 
+def _retire_or_park_predecessor(
+    svc: PRServiceClient,
+    target: str,
+    state: dict[str, Any],
+    state_path: Any,
+) -> None:
+    """Keep unsettled predecessor registrations for settlement; cancel already-settled ones."""
+    prev_reg = state.get("registration_id")
+    if not isinstance(prev_reg, str) or not prev_reg:
+        return
+    unacked = state.get("unacked_event_id")
+    if isinstance(unacked, str) and unacked:
+        unsettled: list[dict[str, str]] = state.setdefault("unsettled_predecessors", [])
+        if not any(
+            isinstance(item, Mapping) and item.get("registration_id") == prev_reg
+            for item in unsettled
+        ):
+            unsettled.append({"registration_id": prev_reg, "event_id": unacked})
+        state.pop("unacked_event_id", None)
+        _save_state(state_path, state)
+        return
+    try:
+        svc.cancel(target, registration_id=prev_reg)
+    except PRServiceUnavailableError:
+        pass
+
+
+def _settle_unsettled_predecessors(
+    svc: PRServiceClient,
+    target: str,
+    state: dict[str, Any],
+    state_path: Any,
+) -> None:
+    """Acknowledge and cancel predecessor registrations once reconciliation succeeds."""
+    unsettled = state.get("unsettled_predecessors")
+    if not isinstance(unsettled, list) or not unsettled:
+        return
+    remaining: list[dict[str, str]] = []
+    for item in unsettled:
+        if not isinstance(item, Mapping):
+            continue
+        pred_id = item.get("registration_id")
+        ev_id = item.get("event_id")
+        if not isinstance(pred_id, str) or not pred_id or not isinstance(ev_id, str) or not ev_id:
+            continue
+        try:
+            svc.acknowledge(target, registration_id=pred_id, event_id=ev_id)
+        except PRServiceHttpError as exc:
+            if exc.code not in {"repository_registration_not_found", "repository_history_gap"}:
+                remaining.append({"registration_id": pred_id, "event_id": ev_id})
+                continue
+        except PRServiceUnavailableError:
+            remaining.append({"registration_id": pred_id, "event_id": ev_id})
+            continue
+        try:
+            svc.cancel(target, registration_id=pred_id)
+        except PRServiceUnavailableError:
+            pass
+    state["unsettled_predecessors"] = remaining
+    _save_state(state_path, state)
+
+
 def _subscribe_durable(
     svc: PRServiceClient,
     target: str,
@@ -640,6 +714,7 @@ def _subscribe_durable(
     state_path: Any,
 ) -> tuple[str, int, int | None, bool]:
     """Persist subscription request intent before sending and checkpoint immediately on return."""
+    _retire_or_park_predecessor(svc, target, state, state_path)
     pending = state.get("pending_subscribe")
     if (
         isinstance(pending, Mapping)
@@ -720,7 +795,7 @@ def run_tick(
 
     cfg = validate_emitter_config(config)
     target = _req_str(cfg, "target")
-    ttl = _opt_int(cfg, "subscription_ttl_seconds", default=3600, minimum=60, maximum=86400)
+    ttl = _opt_int(cfg, "subscription_ttl_seconds", default=86400, minimum=14400, maximum=86400)
     baseline_interval = _opt_int(
         cfg, "baseline_interval_seconds", default=300, minimum=30, maximum=86400,
     )
@@ -736,14 +811,18 @@ def run_tick(
         state = _load_state(state_path)
         sub_mode = "subscription" if caps.subscriptions_supported else "poll-fallback"
         events_received: list[dict[str, Any]] = []
-        ack_event_id: str | None = None
+        ack_event_id: str | None = (
+            str(state["unacked_event_id"])
+            if isinstance(state.get("unacked_event_id"), str) and state["unacked_event_id"]
+            else None
+        )
         next_cursor = state.get("cursor")
-        needs_reconcile = False
+        needs_reconcile = bool(ack_event_id) or bool(state.get("unsettled_predecessors"))
 
         if caps.subscriptions_supported:
             reg_id = state.get("registration_id")
             expires_at = int(state.get("expires_at") or 0)
-            renew_margin = min(60, max(10, ttl // 4))
+            renew_margin = min(600, max(60, ttl // 12))
             has_pending_sub = isinstance(state.get("pending_subscribe"), Mapping)
             if (
                 has_pending_sub
@@ -762,6 +841,7 @@ def run_tick(
                     state=state,
                     state_path=state_path,
                 )
+                ack_event_id = None
                 if sub_cursor is not None and next_cursor is None:
                     next_cursor = sub_cursor
                 needs_reconcile = True
@@ -790,6 +870,11 @@ def run_tick(
                         break
             except PRServiceHttpError as exc:
                 if exc.code in {"repository_history_gap", "repository_registration_not_found"}:
+                    if events_received:
+                        last_ev = events_received[-1]
+                        if isinstance(last_ev.get("event_id"), str) and last_ev["event_id"]:
+                            state["unacked_event_id"] = last_ev["event_id"]
+                            _save_state(state_path, state)
                     state.pop("pending_subscribe", None)
                     reg_id, _exp, sub_cursor, _gap = _subscribe_durable(
                         svc,
@@ -801,6 +886,7 @@ def run_tick(
                         state=state,
                         state_path=state_path,
                     )
+                    ack_event_id = None
                     next_cursor = sub_cursor
                     needs_reconcile = True
                     events_received = []
@@ -811,6 +897,10 @@ def run_tick(
                 last_ev = events_received[-1]
                 if isinstance(last_ev.get("event_id"), str) and last_ev["event_id"]:
                     ack_event_id = last_ev["event_id"]
+                    # Checkpoint delivered event_id BEFORE reconciliation so renewal can never
+                    # abandon an unsettled registration if downstream task work fails.
+                    state["unacked_event_id"] = ack_event_id
+                    _save_state(state_path, state)
                 if type(last_ev.get("sequence")) is int:
                     next_cursor = int(last_ev["sequence"])
             last_baseline = int(state.get("last_baseline_at") or 0)
@@ -842,10 +932,13 @@ def run_tick(
             )
             state["last_baseline_at"] = now
 
-        if caps.subscriptions_supported and ack_event_id is not None and state.get("registration_id"):
-            svc.acknowledge(
-                target, registration_id=str(state["registration_id"]), event_id=ack_event_id,
-            )
+        if caps.subscriptions_supported:
+            _settle_unsettled_predecessors(svc, target, state, state_path)
+            if ack_event_id is not None and state.get("registration_id"):
+                svc.acknowledge(
+                    target, registration_id=str(state["registration_id"]), event_id=ack_event_id,
+                )
+                state.pop("unacked_event_id", None)
         if type(next_cursor) is int:
             state["cursor"] = next_cursor
         _save_state(state_path, state)

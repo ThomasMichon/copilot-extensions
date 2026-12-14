@@ -129,7 +129,7 @@ def synthesize_pr_service_reviewer_loop(data: Mapping[str, Any]) -> dict[str, An
         "dispatch_repo": repo,
         "steer_retained": raw_pr.get("steer_retained", True),
         "subscription_ttl_seconds": _opt_int(
-            raw_pr, "subscription_ttl_seconds", default=3600, minimum=60, maximum=86400,
+            raw_pr, "subscription_ttl_seconds", default=86400, minimum=14400, maximum=86400,
         ),
         "require_subscription": raw_pr.get("require_subscription", False),
         "baseline_interval_seconds": _opt_int(
