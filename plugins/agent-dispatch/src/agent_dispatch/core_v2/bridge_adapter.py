@@ -368,7 +368,11 @@ class HttpKeyedBridgeClient:
             )
             if conn_refused and method == "POST" and path == "/api/v1/sessions/workspace-creations":
                 if retry_on_conn_refresh and conn.config_dir is not None and self._explicit_base_url is None:
-                    if self._connection().base_url != conn.base_url:
+                    try:
+                        refreshed_url = self._connection().base_url
+                    except BridgeAdapterError:
+                        refreshed_url = conn.base_url
+                    if refreshed_url != conn.base_url:
                         return self._request_json(
                             method, path, body=body, allow_statuses=allow_statuses,
                             retry_on_conn_refresh=False, settle_404_on_discovered=settle_404_on_discovered,

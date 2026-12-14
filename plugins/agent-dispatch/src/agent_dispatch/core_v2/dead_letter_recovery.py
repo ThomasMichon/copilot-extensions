@@ -16,10 +16,17 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("agent-dispatch.core-v2.dead-letter")
 
-_ACTIVE_OR_COMPLETED_SQL = "('queued', 'claimed', 'started', 'suspended', 'submitted', 'completed')"
+_SUPERSEDING_STATUSES_SQL = (
+    "('proposed', 'queued', 'claimed', 'started', 'suspended', 'submitted', 'completed')"
+)
+_ACTIVE_OCCUPANT_PREDICATE_SQL = (
+    "(status IN ('proposed', 'queued', 'claimed', 'started', 'suspended') "
+    "OR (status = 'submitted' AND COALESCE(require_verification, 0) != 0))"
+)
 _SELF_HEAL_NOTE_PREFIX = "self_heal_dead_letter:"
 _MAX_RECOVERY_COOLDOWN_S = 3600.0
 _MAX_RECOVERIES_PER_CYCLE = 8
+_MAX_SUPERSESSIONS_PER_CYCLE = 32
 
 
 def bridge_is_healthy(bridge: Any) -> bool:
@@ -80,32 +87,43 @@ def _has_pending_cleanup(conn: sqlite3.Connection, task_id: str) -> bool:
     return False
 
 
-def _find_sibling_task(
+def _find_active_occupant(
     conn: sqlite3.Connection,
     *,
     task_id: str,
     repo: str,
     dedup_key: str,
-    newer_only: bool,
-    created_at: float,
 ) -> str | None:
+    """Return any sibling currently occupying the unique ``(repo, dedup_key)`` index."""
     if not dedup_key:
         return None
-    if newer_only:
-        row = conn.execute(
-            f"SELECT id FROM tasks WHERE repo = ? AND dedup_key = ? AND id != ? "  # noqa: S608
-            f"AND status IN {_ACTIVE_OR_COMPLETED_SQL} "
-            "AND (created_at > ? OR (created_at = ? AND id > ?)) "
-            "ORDER BY created_at DESC, id DESC LIMIT 1",
-            (repo, dedup_key, task_id, created_at, created_at, task_id),
-        ).fetchone()
-    else:
-        row = conn.execute(
-            f"SELECT id FROM tasks WHERE repo = ? AND dedup_key = ? AND id != ? "  # noqa: S608
-            f"AND status IN {_ACTIVE_OR_COMPLETED_SQL} "
-            "ORDER BY created_at DESC, id DESC LIMIT 1",
-            (repo, dedup_key, task_id),
-        ).fetchone()
+    row = conn.execute(
+        "SELECT id FROM tasks WHERE repo = ? AND dedup_key = ? AND id != ? "
+        f"AND {_ACTIVE_OCCUPANT_PREDICATE_SQL} "  # noqa: S608
+        "ORDER BY created_at DESC, id DESC LIMIT 1",
+        (repo, dedup_key, task_id),
+    ).fetchone()
+    return str(row["id"]) if row is not None else None
+
+
+def _find_newer_superseding_sibling(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    repo: str,
+    dedup_key: str,
+    created_at: float,
+) -> str | None:
+    """Return a newer active or completed sibling for ``(repo, dedup_key)``, if any."""
+    if not dedup_key:
+        return None
+    row = conn.execute(
+        f"SELECT id FROM tasks WHERE repo = ? AND dedup_key = ? AND id != ? "  # noqa: S608
+        f"AND status IN {_SUPERSEDING_STATUSES_SQL} "
+        "AND (created_at > ? OR (created_at = ? AND id > ?)) "
+        "ORDER BY created_at DESC, id DESC LIMIT 1",
+        (repo, dedup_key, task_id, created_at, created_at, task_id),
+    ).fetchone()
     return str(row["id"]) if row is not None else None
 
 
@@ -120,7 +138,7 @@ def _prior_self_heal_count(conn: sqlite3.Connection, task_id: str) -> int:
     return int(row["n"]) if row is not None else 0
 
 
-def _list_scoped_dead_letters(
+def _list_superseded_dead_letter_candidates(
     conn: sqlite3.Connection,
     *,
     repo: str | None,
@@ -129,18 +147,79 @@ def _list_scoped_dead_letters(
     labels: Sequence[str] | None,
     only_v2_managed: bool,
 ) -> list[sqlite3.Row]:
+    """Preselect only dead_letter rows that already have a newer superseding sibling."""
     label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
-    v2_sql = "AND COALESCE(core_v2_managed, 0) = 1 " if only_v2_managed else ""
+    v2_sql = "AND COALESCE(tasks.core_v2_managed, 0) = 1 " if only_v2_managed else ""
     rows = conn.execute(
-        "SELECT id, repo, dedup_key, target_machine, hold_reason, created_at, updated_at "
+        "SELECT tasks.id, tasks.repo, tasks.dedup_key, tasks.target_machine, "
+        "tasks.created_at, tasks.updated_at "
         "FROM tasks "
-        "WHERE status = 'dead_letter' "
-        "AND (? IS NULL OR repo = ?) "
-        "AND (? IS NULL OR target = ? OR target IS NULL) "
+        "WHERE tasks.status = 'dead_letter' "
+        "AND tasks.dedup_key IS NOT NULL AND tasks.dedup_key != '' "
+        "AND (? IS NULL OR tasks.repo = ?) "
+        "AND (? IS NULL OR tasks.target = ? OR tasks.target IS NULL) "
         f"{v2_sql}"
         f"{label_sql} "
-        "ORDER BY updated_at ASC, id ASC",
-        (repo, repo, target, target, *label_params),
+        "AND EXISTS ("
+        "  SELECT 1 FROM tasks newer "
+        "  WHERE newer.repo = tasks.repo "
+        "    AND newer.dedup_key = tasks.dedup_key "
+        "    AND newer.id != tasks.id "
+        f"    AND newer.status IN {_SUPERSEDING_STATUSES_SQL} "  # noqa: S608
+        "    AND (newer.created_at > tasks.created_at "
+        "         OR (newer.created_at = tasks.created_at AND newer.id > tasks.id))"
+        ") "
+        "ORDER BY tasks.updated_at ASC, tasks.id ASC "
+        "LIMIT ?",
+        (repo, repo, target, target, *label_params, _MAX_SUPERSESSIONS_PER_CYCLE * 2),
+    ).fetchall()
+    return [r for r in rows if row_machine_matches(r["target_machine"], machine)][
+        :_MAX_SUPERSESSIONS_PER_CYCLE
+    ]
+
+
+def _list_recoverable_dead_letter_candidates(
+    conn: sqlite3.Connection,
+    *,
+    repo: str | None,
+    target: str | None,
+    machine: str | None,
+    labels: Sequence[str] | None,
+    only_v2_managed: bool,
+    min_updated_before: float,
+) -> list[sqlite3.Row]:
+    """Preselect unheld dead_letter rows past the base cooldown with no active/newer sibling."""
+    label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+    v2_sql = "AND COALESCE(tasks.core_v2_managed, 0) = 1 " if only_v2_managed else ""
+    occ_sql = _ACTIVE_OCCUPANT_PREDICATE_SQL.replace("status", "sib.status").replace(
+        "require_verification", "sib.require_verification"
+    )
+    rows = conn.execute(
+        "SELECT tasks.id, tasks.repo, tasks.dedup_key, tasks.target_machine, "
+        "tasks.hold_reason, tasks.created_at, tasks.updated_at "
+        "FROM tasks "
+        "WHERE tasks.status = 'dead_letter' "
+        "AND tasks.hold_reason IS NULL "
+        "AND COALESCE(tasks.updated_at, tasks.created_at, 0.0) <= ? "
+        "AND (? IS NULL OR tasks.repo = ?) "
+        "AND (? IS NULL OR tasks.target = ? OR tasks.target IS NULL) "
+        f"{v2_sql}"
+        f"{label_sql} "
+        "AND NOT EXISTS ("
+        "  SELECT 1 FROM tasks sib "
+        "  WHERE tasks.dedup_key IS NOT NULL AND tasks.dedup_key != '' "
+        "    AND sib.repo = tasks.repo "
+        "    AND sib.dedup_key = tasks.dedup_key "
+        "    AND sib.id != tasks.id "
+        f"    AND ({occ_sql} OR ("  # noqa: S608
+        f"      sib.status IN {_SUPERSEDING_STATUSES_SQL} "
+        "      AND (sib.created_at > tasks.created_at "
+        "           OR (sib.created_at = tasks.created_at AND sib.id > tasks.id))"
+        "    ))"
+        ") "
+        "ORDER BY tasks.updated_at ASC, tasks.id ASC "
+        "LIMIT ?",
+        (min_updated_before, repo, repo, target, target, *label_params, _MAX_RECOVERIES_PER_CYCLE * 4),
     ).fetchall()
     return [r for r in rows if row_machine_matches(r["target_machine"], machine)]
 
@@ -159,7 +238,7 @@ def reconcile_superseded_dead_letters(
     ts = time.time() if now is None else float(now)
     superseded: list[str] = []
     with store._lock:
-        candidates = _list_scoped_dead_letters(
+        candidates = _list_superseded_dead_letter_candidates(
             store._conn,
             repo=repo,
             target=target,
@@ -170,7 +249,7 @@ def reconcile_superseded_dead_letters(
         for row in candidates:
             tid = str(row["id"])
             dk = str(row["dedup_key"] or "")
-            if not dk:
+            if not dk or _has_retained_workspace_or_rejection(store._conn, tid):
                 continue
             store._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -181,12 +260,11 @@ def reconcile_superseded_dead_letters(
                 if _has_retained_workspace_or_rejection(store._conn, tid):
                     store._conn.execute("COMMIT")
                     continue
-                newer_id = _find_sibling_task(
+                newer_id = _find_newer_superseding_sibling(
                     store._conn,
                     task_id=tid,
                     repo=cur.repo,
                     dedup_key=dk,
-                    newer_only=True,
                     created_at=cur.created_at,
                 )
                 if newer_id is None:
@@ -245,19 +323,18 @@ def recover_dead_letter_tasks(
     if cooldown_seconds is None or cooldown_seconds < 0.0:
         return []
     ts = time.time() if now is None else float(now)
-    eligible: list[tuple[str, int]] = []
+    eligible: list[str] = []
     with store._lock:
-        rows = _list_scoped_dead_letters(
+        rows = _list_recoverable_dead_letter_candidates(
             store._conn,
             repo=repo,
             target=target,
             machine=machine,
             labels=labels,
             only_v2_managed=only_v2_managed,
+            min_updated_before=ts - float(cooldown_seconds),
         )
         for row in rows:
-            if row["hold_reason"] is not None:
-                continue
             tid = str(row["id"])
             prior = _prior_self_heal_count(store._conn, tid)
             if max_recoveries is not None and prior >= max_recoveries:
@@ -270,17 +347,7 @@ def recover_dead_letter_tasks(
                 continue
             if _has_pending_cleanup(store._conn, tid):
                 continue
-            dk = str(row["dedup_key"] or "")
-            if dk and _find_sibling_task(
-                store._conn,
-                task_id=tid,
-                repo=str(row["repo"] or ""),
-                dedup_key=dk,
-                newer_only=False,
-                created_at=float(row["created_at"] or 0.0),
-            ):
-                continue
-            eligible.append((tid, prior))
+            eligible.append(tid)
             if len(eligible) >= _MAX_RECOVERIES_PER_CYCLE:
                 break
 
@@ -296,7 +363,7 @@ def recover_dead_letter_tasks(
 
     recovered: list[str] = []
     with store._lock:
-        for tid, _prior_hint in eligible:
+        for tid in eligible:
             store._conn.execute("BEGIN IMMEDIATE")
             try:
                 cur = store._select_task(tid)
@@ -312,13 +379,24 @@ def recover_dead_letter_tasks(
                 if max_recoveries is not None and prior >= max_recoveries:
                     store._conn.execute("COMMIT")
                     continue
-                if cur.dedup_key and _find_sibling_task(
-                    store._conn,
-                    task_id=tid,
-                    repo=cur.repo,
-                    dedup_key=cur.dedup_key,
-                    newer_only=False,
-                    created_at=cur.created_at,
+                eff_cooldown = min(
+                    _MAX_RECOVERY_COOLDOWN_S, float(cooldown_seconds) * (2 ** min(prior, 4))
+                )
+                cur_updated = float(cur.updated_at or cur.created_at or 0.0)
+                if (ts - cur_updated) < eff_cooldown:
+                    store._conn.execute("COMMIT")
+                    continue
+                if cur.dedup_key and (
+                    _find_active_occupant(
+                        store._conn, task_id=tid, repo=cur.repo, dedup_key=cur.dedup_key
+                    )
+                    or _find_newer_superseding_sibling(
+                        store._conn,
+                        task_id=tid,
+                        repo=cur.repo,
+                        dedup_key=cur.dedup_key,
+                        created_at=cur.created_at,
+                    )
                 ):
                     store._conn.execute("COMMIT")
                     continue

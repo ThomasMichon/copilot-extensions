@@ -315,3 +315,134 @@ def test_http_bridge_client_retries_workspace_creation_on_dynamic_port_change(
     assert ref.session_id == "v2-after-restart"
     assert any(":45001/api/v1/sessions/workspace-creations" in u for u in seen_urls)
     assert any(":45002/api/v1/sessions/workspace-creations" in u for u in seen_urls)
+
+
+def test_http_bridge_client_preserves_pre_admission_when_rediscovery_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failed endpoint rediscovery after ConnectionRefusedError still raises BridgePreAdmissionError."""
+    (tmp_path / "auth.yaml").write_text("token: tok-1\n", encoding="utf-8")
+    calls = {"discover": 0}
+
+    def fake_discover(_cfg_dir: Path, **_kwargs: Any) -> tuple[str, str]:
+        calls["discover"] += 1
+        if calls["discover"] == 1:
+            return "http://127.0.0.1:45011", "tok-1"
+        raise BridgeAdapterError("agent-bridge has no active local endpoint")
+
+    monkeypatch.setattr(
+        "agent_dispatch.core_v2.bridge_adapter._discover_bridge_connection", fake_discover
+    )
+
+    def opener(req: urllib.request.Request, _timeout: float) -> _FakeHttpResponse:
+        if req.full_url.endswith("/health"):
+            return _FakeHttpResponse(
+                200, json.dumps({"protocol_version": 40, "min_protocol_version": 1}).encode()
+            )
+        raise urllib.error.URLError(ConnectionRefusedError("bridge restarting"))
+
+    client = HttpKeyedBridgeClient(config_dir=tmp_path, http_opener=opener)
+    with pytest.raises(BridgePreAdmissionError):
+        client.ensure_session(
+            dedup_key="dispatch:t-fail:attempt:1",
+            target="reviewer",
+            worktree_id="wt-fail",
+            prompt="review",
+            task_id="t-fail",
+        )
+
+
+def test_proposed_sibling_blocks_recovery_and_older_completed_allows_recurring_recovery(
+    tmp_path: Path,
+) -> None:
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _RecoverableFakeBridge()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        target="reviewer",
+        dead_letter_recovery_cooldown_seconds=60.0,
+    )
+
+    # Case 1: older proposed sibling occupies the unique (repo, dedup_key) index -> must NOT
+    # raise IntegrityError when a dead_letter task exists with the same key.
+    t_dl_prop = store.create_task(
+        repo="org/repo", dedup_key="pr:prop", prompt="dl", now=100.0
+    ).task
+    with store._lock:
+        store._conn.execute(
+            "UPDATE tasks SET status = 'dead_letter', updated_at = 110.0 WHERE id = ?",
+            (t_dl_prop.id,),
+        )
+        store._conn.execute(
+            "INSERT INTO tasks (id, repo, dedup_key, status, prompt, payload, created_at, updated_at) "
+            "VALUES ('t-proposed-sib', 'org/repo', 'pr:prop', 'proposed', 'p', '{}', 50.0, 50.0)"
+        )
+        store._conn.commit()
+
+    # Case 2: older completed task released the recurring dedup_key -> newer dead_letter MUST recover.
+    t_older_done = store.create_task(
+        repo="org/repo", dedup_key="recurring:job", prompt="run1", now=10.0
+    ).task
+    store.claim_next("sup-1", repo="org/repo", now=11.0)
+    store.complete_task(t_older_done.id, worker="sup-1", now=20.0)
+
+    t_newer_dl = store.create_task(
+        repo="org/repo", dedup_key="recurring:job", prompt="run2", now=100.0
+    ).task
+    with store._lock:
+        store._conn.execute(
+            "UPDATE tasks SET status = 'dead_letter', updated_at = 110.0 WHERE id = ?",
+            (t_newer_dl.id,),
+        )
+        store._conn.commit()
+
+    rep = sup.run_cycle(now=250.0)
+    assert t_dl_prop.id not in rep.recovered_dead_letters
+    assert store.get_task(t_dl_prop.id).status is TaskStatusV2.DEAD_LETTER  # type: ignore[union-attr]
+    assert t_newer_dl.id in rep.recovered_dead_letters
+    assert t_newer_dl.id in rep.dispatched
+    store.close()
+
+
+def test_recovery_rechecks_cooldown_inside_transaction_after_health_probe(tmp_path: Path) -> None:
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    t = store.create_task(repo="org/repo", dedup_key="pr:race", prompt="p", now=100.0).task
+    with store._lock:
+        store._conn.execute(
+            "UPDATE tasks SET status = 'dead_letter', updated_at = 110.0 WHERE id = ?",
+            (t.id,),
+        )
+        store._conn.commit()
+
+    class _RacyBridge(_RecoverableFakeBridge):
+        def check_health(self) -> bool:
+            # Simulate another supervisor recovering and failing again while probe ran.
+            with store._lock:
+                store._conn.execute(
+                    "UPDATE tasks SET updated_at = 490.0 WHERE id = ?",
+                    (t.id,),
+                )
+                store._conn.execute(
+                    "INSERT INTO task_events (task_id, ts, from_status, to_status, worker, note) "
+                    "VALUES (?, 480.0, 'dead_letter', 'queued', 'other-sup', "
+                    "'self_heal_dead_letter:recovery=1')",
+                    (t.id,),
+                )
+                store._conn.commit()
+            return True
+
+    sup = SupervisorV2(
+        store=store,
+        bridge=_RacyBridge(),
+        supervisor_id="sup-1",
+        repo="org/repo",
+        target="reviewer",
+        dead_letter_recovery_cooldown_seconds=300.0,
+    )
+    rep = sup.run_cycle(now=500.0)
+    assert rep.recovered_dead_letters == []
+    assert store.get_task(t.id).status is TaskStatusV2.DEAD_LETTER  # type: ignore[union-attr]
+    store.close()
