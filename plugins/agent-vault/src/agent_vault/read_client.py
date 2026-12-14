@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import json
 import os
 import sys
 from typing import TYPE_CHECKING, Any
@@ -179,6 +180,30 @@ def command_query(args: Any, action: str) -> int:
         if action != "show" and isinstance(result, list) and all(
             isinstance(value, str) for value in result
         ):
+            if getattr(args, "json", False):
+                if action == "list":
+                    print(
+                        json.dumps(
+                            {
+                                "path": request["path"],
+                                "entries": [{"path": value} for value in result],
+                            },
+                            indent=2,
+                            sort_keys=True,
+                        )
+                    )
+                else:
+                    print(
+                        json.dumps(
+                            {
+                                "query": request["query"],
+                                "results": [{"path": value} for value in result],
+                            },
+                            indent=2,
+                            sort_keys=True,
+                        )
+                    )
+                return 0
             for value in result:
                 print(value)
             return 0
