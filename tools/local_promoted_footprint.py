@@ -400,6 +400,9 @@ def _existing_matches(
     expected_marketplace_dir = (
         f"{gen_dir}/{_MARKETPLACE_DIR}" if expected_marketplace_plugins is not None else None
     )
+    expected_persistent_marketplace_dir = (
+        _MARKETPLACE_DIR if expected_marketplace_plugins is not None else None
+    )
     if (
         manifest.get("source_commit") != source_commit
         or manifest.get("source_tree") != source_tree
@@ -412,6 +415,7 @@ def _existing_matches(
         or manifest.get("wheels_dir") != f"{gen_dir}/{_WHEELS_DIR}"
         or manifest.get("source_dir") != f"{gen_dir}/{_SOURCE_DIR}"
         or manifest.get("marketplace_dir") != expected_marketplace_dir
+        or manifest.get("persistent_marketplace_dir") != expected_persistent_marketplace_dir
     ):
         return None
     try:
@@ -427,6 +431,14 @@ def _existing_matches(
         )
         _marketplace.verify_marketplace(
             gen_root,
+            source_commit=source_commit,
+            source_tree=source_tree,
+            composition_tree=composition_tree,
+            expected_plugins=expected_marketplace_plugins,
+            deadline=deadline,
+        )
+        _marketplace.verify_marketplace(
+            output,
             source_commit=source_commit,
             source_tree=source_tree,
             composition_tree=composition_tree,
@@ -615,6 +627,7 @@ def promote_local(
         created_owner_marker = False
         generation_path: Path | None = None
         temp_manifest: Path | None = None
+        marketplace_txn: _marketplace.PersistentMarketplaceTransaction | None = None
         published = False
         failure: BaseException | None = None
         try:
@@ -734,6 +747,11 @@ def promote_local(
             generation_path = generations_root / gen_id
             _rename_directory(staged, generation_path, deadline=effective_deadline)
 
+            if marketplace_receipt is not None:
+                marketplace_txn = _marketplace.begin_persistent_marketplace_update(
+                    target, generation_path, deadline=effective_deadline,
+                )
+
             root_manifest: dict[str, Any] = {
                 **common_fields, "generation_dir": generation_rel,
                 "wheels_dir": f"{generation_rel}/{_WHEELS_DIR}",
@@ -741,7 +759,10 @@ def promote_local(
                 "source_dir": f"{generation_rel}/{_SOURCE_DIR}",
                 "applications": root_applications,
                 **(
-                    {"marketplace_dir": f"{generation_rel}/{_MARKETPLACE_DIR}"}
+                    {
+                        "marketplace_dir": f"{generation_rel}/{_MARKETPLACE_DIR}",
+                        "persistent_marketplace_dir": _MARKETPLACE_DIR,
+                    }
                     if marketplace_receipt is not None
                     else {}
                 ),
@@ -752,6 +773,11 @@ def promote_local(
             temp_manifest = None
             published = True
             owner_marker.unlink(missing_ok=True)
+            if marketplace_txn is not None:
+                marketplace_txn.commit()
+                marketplace_txn = None
+            else:
+                _marketplace.remove_persistent_marketplace(target)
 
             validator.validate_promoted_directory(target, deadline=effective_deadline)
             _fs.prune_inactive_entries(
@@ -767,6 +793,11 @@ def promote_local(
             _discard_staging(staged, error=failure)
             if not published:
                 definitely_unpublished = _selector_confirms_unpublished(target, generation_rel)
+                if definitely_unpublished and marketplace_txn is not None:
+                    try:
+                        marketplace_txn.rollback()
+                    except Exception:  # noqa: BLE001
+                        pass
                 if (
                     definitely_unpublished
                     and generation_path is not None

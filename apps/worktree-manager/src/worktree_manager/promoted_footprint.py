@@ -225,9 +225,9 @@ def validate_local_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
         _validate_relative_wheels_dir(wheels_dir)
     elif wheels_dir is not None:
         _validate_relative_wheels_dir(wheels_dir)
-    marketplace_dir = manifest.get("marketplace_dir")
-    if marketplace_dir is not None:
-        _validate_relative_path(marketplace_dir, field="marketplace_dir")
+    for mp_field in ("marketplace_dir", "persistent_marketplace_dir"):
+        if manifest.get(mp_field) is not None:
+            _validate_relative_path(manifest[mp_field], field=mp_field)
     return manifest
 
 
@@ -765,11 +765,16 @@ def validate_promoted_directory(
                     f"Promoted-footprint wheels directory is missing or outside footprint: {wheels_path}"
                 )
         marketplace_path: Path | None = None
-        marketplace_rel = manifest.get("marketplace_dir")
-        if marketplace_rel is not None:
-            marketplace_path = _validate_marketplace_directory(
-                target / marketplace_rel, content_root=content_root,
-            )
+        for mp_field in ("marketplace_dir", "persistent_marketplace_dir"):
+            mp_rel = manifest.get(mp_field)
+            if mp_rel is None:
+                continue
+            validated_mp = _validate_marketplace_directory(target / mp_rel, content_root=target)
+            if generation_rel is not None and validated_mp.resolve() == target.resolve():
+                raise PromotedFootprintError(
+                    f"Promoted-footprint {mp_field} must name a subdirectory inside footprint: {validated_mp}"
+                )
+            marketplace_path = validated_mp
         for app in manifest["apps"]:
             candidates = (content_root / "apps" / app, content_root / "footprint" / "apps" / app)
             found = None
