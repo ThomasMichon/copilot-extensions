@@ -63,4 +63,4 @@ the following retired designs:
 
 - [Suite invariants](INVARIANTS.md)
 - [Architecture overview](architecture.md)
-- [Umbrella simplification campaign](https://github.com/ThomasMichon/copilot-extensions/blob/dev/efforts/active/architecture-and-cli-simplification/README.md)
+- [Umbrella simplification campaign](../efforts/2026/12/13%20architecture-and-cli-simplification/README.md)

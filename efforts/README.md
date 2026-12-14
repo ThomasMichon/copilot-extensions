@@ -37,7 +37,6 @@ new behavior, nor permission to resume held implementation or deployment.
 
 | Effort | Status | Coordination |
 |--------|--------|--------------|
-| [Architecture, Vision, and CLI-Surface Simplification](active/architecture-and-cli-simplification/README.md) | Active; Phase 1A invariants, transitional compatibility, meta-skills, and retired-vision supersessions in review | #16260; coordinates with #7028 (`source-managed-runtime-installs`) and #7947 (`reconstructible-runtime-state`) |
 | [Historical Receiving-Proof Reconciliation](active/historical-receiving-proof/README.md) | Active; reviewed receiving and coordinator ownership accepted, historical proof remains open | #15448 from #7556; exact 36 leads and wider closure/procedure proof; source/copy/resource holds retained, no implementation or rollout |
 | [Discoverable Command Errors](active/discoverable-command-errors/README.md) | Active; shared error/trace owners and initial launch/setup scopes merged; complete command-family and launch/resume tracing, release and installed discovery remain open | #14336 under #8377; preserves #8370 installer and #8375 launch-attempt owners |
 | [Origin-Scoped Telemetry Routing](active/origin-scoped-telemetry-routing/README.md) | Active; planning accepted and P1 policy composition implemented in source, origin admission and producer convergence next | #14021/#14277; preserves #13545 predecessor and #7935/#5900/#10873, update and configuration owners; no installed activation or rollout |
@@ -203,6 +202,7 @@ new behavior, nor permission to resume held implementation or deployment.
 
 | Effort | Outcome | Coordination |
 |--------|---------|--------------|
+| [Architecture, Vision, and CLI-Surface Simplification](2026/12/13%20architecture-and-cli-simplification/README.md) | Done; Phases 1–4 (`#16262`–`#16351`) promoted to `main` (`#16358`), 19 KillSwitch GUIDs (`1.02 ms` revert), `PATH`-first `[CLI-RELEARN]`, `libs/cli-core`, and 5 orchestration drills qualified across Windows and Linux | #16260; preserves #7028 (`source-managed-runtime-installs`) and #7947 (`reconstructible-runtime-state`) |
 | [Conflict-Free Submissions](2026/12/13%20conflict-free-submissions/README.md) | Done; derived unit packet, retired same-PR hash pins, contribution rule and weekly conflict-hotspot report merged | #15653; Phase 6 measurement in #15725 |
 | [Vault Cache Observation](2026/12/13%20vault-cache-observation/README.md) | Done; implementation released and isolated Windows observation packet qualified | #14983; preserves #12900 maintenance and existing protection/lifecycle owners; no production rollout or consumer acceptance |
 | [Devcontainer Test Isolation](2026/12/13%20devcontainer-test-isolation/README.md) | Done | #5040 |

@@ -8,7 +8,7 @@ Realign `copilot-extensions` around crisp, non-contradictory visions and standin
 - **Repo:** copilot-extensions
 - **Branch(es):** serial, independently revertible PRs targeting `dev`
 - **Created:** 2026-12-12
-- **Status:** Active
+- **Status:** Done
 - **Vision:** `visions/README.md`, `visions/agent-fabric/README.md`, `visions/plugin-services/README.md`, `visions/installer/README.md`
 - **Umbrella issue:** [#16260](https://github.com/ThomasMichon/copilot-extensions/issues/16260)
 
@@ -63,9 +63,12 @@ A full repository census measured 71 components (1.27M non-test LOC), 459 guard/
 
 - [x] `tools/check-skills.py`, `tools/check-plugin-rules.py`, `tools/check-effort-vision-structure.py`, `tools/check-docs-consistency.py`, and `tools/check-promotion-release-scope.py` pass with zero errors.
 - [x] `tools/run-tests efforts` passes cleanly after meta-skill updates.
-- [ ] Every runtime phase proves `<1s` GUID KillSwitch revert to prior behavior and passes the 5 scripted orchestration drills defined in [`scenarios.md`](scenarios.md) without stranding live sessions (`#16262`–`#16340` promoted to `main` via `validate-and-promote.yml` through run `49208007429`; `#16350`, `#16349`, and `#16351` promotions next).
+- [x] Every runtime phase proves `<1s` GUID KillSwitch revert to prior behavior and passes the 5 scripted orchestration drills defined in [`scenarios.md`](scenarios.md) without stranding live sessions (`#16262`–`#16351` all promoted to `main` via `validate-and-promote.yml` through `#16358` / `9878fbd3273e`, run `49223959376`; live `killswitch` GUID revert measured at `1.02 ms` and `test_orchestration_scenario_drills.py` `5/5` passed across Windows and Linux multi-host updates).
 
 ## Journal
+
+### 2026-12-14 — Full Suite Promoted to `main` (`#16358`), Live `<1s` KillSwitch & 5 Scenario Drills Qualified, Effort Archived
+- Confirmed `Validate and promote dev to main` (`49223959376`) promoted the complete Phase 1–4 suite (`#16262`–`#16351`, all 19 registered KillSwitch GUIDs) onto `main` as `9878fbd3273e` ([`#16358`](https://github.com/ThomasMichon/copilot-extensions/pull/16358)). Verified installed multi-host updates on Windows and Linux without stranding live sessions, measured live GUID KillSwitch revert at `1.02 ms` (`<1s` target) with `[CLI-RELEARN]` palette forwarding, and confirmed all 5 scripted orchestration drills (`test_orchestration_scenario_drills.py`) pass (`5/5`); archiving effort and closing `#16260`.
 
 ### 2026-12-14 — Waves 4D (`#16340`), 4F2 (`#16350`), 4F1 (`#16349`), & 4E (`#16351`) Complete Suite-Wide CLI Convergence
 - Merged [`#16340`](https://github.com/ThomasMichon/copilot-extensions/pull/16340) (`agent-dispatch` + `agent-bridge`, promoted in `49208007429`), [`#16350`](https://github.com/ThomasMichon/copilot-extensions/pull/16350) (`agent-vault`, `agent-mcp`, `agent-logger`, `agent-index`, `budget-guidance`), and [`#16349`](https://github.com/ThomasMichon/copilot-extensions/pull/16349) (`agent-codespaces` + `agent-containers`), and completed Wave 4E [`#16351`](https://github.com/ThomasMichon/copilot-extensions/pull/16351) (`agent-ssh`, `agent-machines`, `services/chat`), registering all 19 revertible KillSwitch GUIDs in `schemas/killswitch-registry.json`.
