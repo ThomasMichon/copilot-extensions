@@ -1121,7 +1121,7 @@ def test_native_health_requires_all_helper_code_inside_the_immutable_slot(
         "Lib/site-packages" if os.name == "nt"
         else f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
     )
-    for name in ["agent_containers", *(name.replace("-", "_") for name in profiles.LIBRARIES)]:
+    for name in ["agent_containers", *(profiles.library_module_name(name) for name in profiles.LIBRARIES)]:
         (site / f"{name}.py").write_text("", encoding="utf-8")
     if escape:
         external = tmp_path / "mutable-source"

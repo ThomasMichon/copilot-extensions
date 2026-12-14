@@ -34,6 +34,8 @@ dependencies = [
     "agent-remote-login-shell",
     "agent-update-driver",
     "agent-process-telemetry",
+    "agent-cli-core",
+    "agent-killswitch",
 ]
 
 [tool.uv.sources]
@@ -116,6 +118,8 @@ agent-update-driver = { path = "../../libs/update-driver", editable = true }
 # Optional, content-free consumer-telemetry command route for finite CLI
 # runs (module ``process_telemetry``); inert without the local admission file.
 agent-process-telemetry = { path = "../../libs/process-telemetry", editable = true }
+agent-cli-core = { path = "../../libs/cli-core", editable = true }
+agent-killswitch = { path = "../../libs/killswitch", editable = true }
 
 [project.scripts]
 agent-codespaces = "agent_codespaces.__main__:main"
