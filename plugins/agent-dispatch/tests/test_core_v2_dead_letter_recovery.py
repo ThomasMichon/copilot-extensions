@@ -729,3 +729,67 @@ def test_recovery_queries_use_dedup_and_events_indexes_over_large_history(tmp_pa
     assert "idx_task_events_task" in ev_plan
     assert "SCAN task_events" not in ev_plan
     store.close()
+
+
+def test_newer_abandoned_and_duplicate_dead_letters_supersede_older_dead_letters(
+    tmp_path: Path,
+) -> None:
+    """Newer abandoned siblings retire older dead-letters without resurrection, and
+    duplicate dead-letters collapse so only the newest row self-heals."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _RecoverableFakeBridge()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        target="reviewer",
+        dead_letter_recovery_cooldown_seconds=60.0,
+    )
+
+    # Case 1: older dead_letter behind a newer abandoned task (e.g. merged/closed PR)
+    # must reconcile to abandoned and NEVER be resurrected.
+    t_old_closed = store.create_task(
+        repo="org/repo", dedup_key="pr:closed", prompt="old", now=100.0
+    ).task
+    with store._lock:
+        store._conn.execute(
+            "UPDATE tasks SET status = 'dead_letter', updated_at = 110.0 WHERE id = ?",
+            (t_old_closed.id,),
+        )
+        store._conn.commit()
+    t_abandoned_newer = store.create_task(
+        repo="org/repo", dedup_key="pr:closed", prompt="newer", now=200.0
+    ).task
+    store.abandon_task(t_abandoned_newer.id, note="pr_merged", now=210.0)
+
+    # Case 2: two dead_letter rows for the same open PR -> older duplicate retires to abandoned
+    # and ONLY the newest dead_letter row self-heals and dispatches.
+    t_dup_old = store.create_task(
+        repo="org/repo", dedup_key="pr:dup", prompt="stale-head", now=100.0
+    ).task
+    with store._lock:
+        store._conn.execute(
+            "UPDATE tasks SET status = 'dead_letter', updated_at = 110.0 WHERE id = ?",
+            (t_dup_old.id,),
+        )
+        store._conn.commit()
+    t_dup_new = store.create_task(
+        repo="org/repo", dedup_key="pr:dup", prompt="latest-head", now=200.0
+    ).task
+    with store._lock:
+        store._conn.execute(
+            "UPDATE tasks SET status = 'dead_letter', updated_at = 210.0 WHERE id = ?",
+            (t_dup_new.id,),
+        )
+        store._conn.commit()
+
+    rep = sup.run_cycle(now=500.0)
+    assert t_old_closed.id in rep.superseded_dead_letters
+    assert store.get_task(t_old_closed.id).status is TaskStatusV2.ABANDONED  # type: ignore[union-attr]
+    assert t_old_closed.id not in rep.recovered_dead_letters
+    assert t_dup_old.id in rep.superseded_dead_letters
+    assert store.get_task(t_dup_old.id).status is TaskStatusV2.ABANDONED  # type: ignore[union-attr]
+    assert rep.recovered_dead_letters == [t_dup_new.id]
+    assert rep.dispatched == [t_dup_new.id]
+    store.close()
