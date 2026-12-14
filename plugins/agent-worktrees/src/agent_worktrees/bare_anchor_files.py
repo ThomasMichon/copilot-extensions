@@ -20,6 +20,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from agent_procutil import no_window_flags
 from plugin_resolve.git import resolve_git
 
 from . import git_ops
@@ -92,10 +93,9 @@ def _work_with_index(
         resolve_git(env=env, cwd=path), *prefix,
         "-c", "core.bare=false", "--git-dir", str(git_dir), "--work-tree", path, *args,
     ]
-    creationflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0
     return subprocess.run(
         cmd, cwd=path, env=env, capture_output=True, text=True, check=False,
-        encoding="utf-8", errors="replace", creationflags=creationflags,
+        encoding="utf-8", errors="replace", creationflags=no_window_flags(),
     )
 
 
@@ -241,7 +241,10 @@ def _match_index_base(
     unmerged = _work(path, git_dir, "ls-files", "--unmerged", no_hooks=no_hooks)
     if unmerged.returncode != 0 or unmerged.stdout.strip():
         return None
-    tree_out = _work(path, git_dir, "write-tree", no_hooks=no_hooks)
+    with tempfile.TemporaryDirectory(prefix="aw-bare-tree-") as tmp_dir:
+        tmp_index = Path(tmp_dir) / "index"
+        shutil.copy2(git_dir / "index", tmp_index)
+        tree_out = _work_with_index(path, git_dir, tmp_index, "write-tree", no_hooks=no_hooks)
     index_tree = tree_out.stdout.strip()
     if tree_out.returncode != 0 or not index_tree:
         return None
