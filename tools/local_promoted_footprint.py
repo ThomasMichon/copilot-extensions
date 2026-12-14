@@ -796,7 +796,7 @@ def promote_local(
                 if definitely_unpublished and marketplace_txn is not None:
                     try:
                         marketplace_txn.rollback()
-                    except OSError:
+                    except Exception:  # noqa: BLE001
                         pass
                 if (
                     definitely_unpublished

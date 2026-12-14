@@ -21,6 +21,7 @@ import platform
 import shutil
 import stat
 import sys
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -142,6 +143,26 @@ def _write_file_atomic(target: Path, data: bytes, *, mode: int = 0o600) -> None:
         raise
 
 
+_ROLLBACK_MIN_BUDGET_SECONDS = 30.0
+
+
+def _reconcile_entry_type(dst_root: Path, rel_posix: str) -> None:
+    """Clear conflicting file/dir types along ``rel_posix`` inside ``dst_root`` before writing a file."""
+    parts = Path(rel_posix).parts
+    current = dst_root
+    for part in parts[:-1]:
+        current = current / part
+        if os.path.lexists(current):
+            info = current.lstat()
+            if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                current.unlink()
+    target = dst_root / rel_posix
+    if os.path.lexists(target):
+        info = target.lstat()
+        if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+            shutil.rmtree(target)
+
+
 def _sync_directory_in_place(src: Path, dst: Path, *, deadline: float) -> None:
     """Sync ``src`` into existing directory ``dst`` without ever removing ``dst``.
 
@@ -170,6 +191,7 @@ def _sync_directory_in_place(src: Path, dst: Path, *, deadline: float) -> None:
         preparation._remaining(deadline)
         src_file = src / rel
         dst_file = dst / rel
+        _reconcile_entry_type(dst, rel)
         mode = stat.S_IMODE(src_file.lstat().st_mode) if os.name != "nt" else 0o600
         _write_file_atomic(dst_file, src_file.read_bytes(), mode=mode)
 
@@ -224,8 +246,10 @@ class PersistentMarketplaceTransaction:
         """Restore the prior marketplace and receipt; retain backups if restoration fails."""
         if self.committed or self.rolled_back:
             return
-        market_error: OSError | None = None
-        receipt_error: OSError | None = None
+        # Always grant rollback its own bounded cleanup budget even if publication timed out.
+        cleanup_deadline = max(self.deadline, time.monotonic() + _ROLLBACK_MIN_BUDGET_SECONDS)
+        market_error: Exception | None = None
+        receipt_error: Exception | None = None
 
         try:
             if not self.had_prior_market:
@@ -236,10 +260,12 @@ class PersistentMarketplaceTransaction:
                     raise OSError(f"Missing persistent marketplace directory backup: {self.backup_market}")
                 if os.path.lexists(self.live_market):
                     if not (self.used_exchange and _exchange_directories(self.backup_market, self.live_market)):
-                        _sync_directory_in_place(self.backup_market, self.live_market, deadline=self.deadline)
+                        _sync_directory_in_place(
+                            self.backup_market, self.live_market, deadline=cleanup_deadline,
+                        )
                 else:
-                    _fs.rename_directory(self.backup_market, self.live_market, deadline=self.deadline)
-        except OSError as exc:
+                    _fs.rename_directory(self.backup_market, self.live_market, deadline=cleanup_deadline)
+        except Exception as exc:  # noqa: BLE001
             market_error = exc
 
         if self.receipt_replaced:
@@ -250,7 +276,7 @@ class PersistentMarketplaceTransaction:
                     _write_file_atomic(self.live_receipt, self.backup_receipt.read_bytes(), mode=0o600)
                 elif os.path.lexists(self.live_receipt):
                     self.live_receipt.unlink()
-            except OSError as exc:
+            except Exception as exc:  # noqa: BLE001
                 receipt_error = exc
 
         if market_error is not None:
@@ -364,7 +390,7 @@ def begin_persistent_marketplace_update(
         if txn is not None:
             try:
                 txn.rollback()
-            except OSError:
+            except Exception:  # noqa: BLE001
                 pass
         elif backup_receipt is not None and os.path.lexists(backup_receipt):
             try:

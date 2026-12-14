@@ -562,14 +562,19 @@ def test_receipt_replacement_failure_rolls_back_and_rollback_failure_retains_bac
     _publish.publish_persistent_marketplace(output, gen1, deadline=time.monotonic() + 30.0)
     real_replace = os.replace
     live_receipt = output / "marketplace-manifest.json"
+    receipt_failed = False
 
-    def fail_live_receipt_replace(src: object, dst: object) -> None:
+    def fail_live_receipt_replace(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str],
+    ) -> None:
+        nonlocal receipt_failed
         if Path(os.fspath(dst)) == live_receipt:
+            receipt_failed = True
             raise OSError("simulated receipt replace failure")
         real_replace(src, dst)
 
     # Case A: receipt replace fails -> rollback restores v1 marketplace + receipt and cleans backup.
-    monkeypatch.setattr(_publish.os, "replace", fail_live_receipt_replace)
+    monkeypatch.setattr(os, "replace", fail_live_receipt_replace)
     with pytest.raises(OSError, match="simulated receipt replace failure"):
         _publish.begin_persistent_marketplace_update(output, gen2, deadline=time.monotonic() + 30.0)
 
@@ -579,22 +584,23 @@ def test_receipt_replacement_failure_rolls_back_and_rollback_failure_retains_bac
     ).read_text(encoding="utf-8") == v1_skill
     assert not any(p.name.startswith((".marketplace-stage-", ".marketplace-prev-")) for p in output.iterdir())
 
-    # Case B: receipt replace fails AND directory rollback fails -> backup directory is retained!
+    # Case B: receipt replace fails AND rollback fails -> backup directory is retained on all platforms.
+    receipt_failed = False
     real_exchange = _publish._exchange_directories
-    exchange_calls = 0
+    real_sync = _publish._sync_directory_in_place
 
-    def exchange_succeed_then_fail(first: Path, second: Path) -> bool:
-        nonlocal exchange_calls
-        exchange_calls += 1
-        if exchange_calls == 1:
-            return real_exchange(first, second)
-        raise OSError("simulated rollback exchange failure")
+    def exchange_fail_on_rollback(first: Path, second: Path) -> bool:
+        if receipt_failed:
+            raise OSError("simulated rollback exchange failure")
+        return real_exchange(first, second)
 
-    def fail_sync(src: Path, dst: Path, *, deadline: float) -> None:
-        raise OSError("simulated rollback sync failure")
+    def sync_fail_on_rollback(src: Path, dst: Path, *, deadline: float) -> None:
+        if receipt_failed:
+            raise OSError("simulated rollback sync failure")
+        real_sync(src, dst, deadline=deadline)
 
-    monkeypatch.setattr(_publish, "_exchange_directories", exchange_succeed_then_fail)
-    monkeypatch.setattr(_publish, "_sync_directory_in_place", fail_sync)
+    monkeypatch.setattr(_publish, "_exchange_directories", exchange_fail_on_rollback)
+    monkeypatch.setattr(_publish, "_sync_directory_in_place", sync_fail_on_rollback)
     with pytest.raises(OSError, match="simulated receipt replace failure"):
         _publish.begin_persistent_marketplace_update(output, gen2, deadline=time.monotonic() + 30.0)
 
@@ -606,6 +612,83 @@ def test_receipt_replacement_failure_rolls_back_and_rollback_failure_retains_bac
     assert (
         retained_backups[0] / "plugins" / "efforts" / "skills" / "planning-efforts" / "SKILL.md"
     ).read_text(encoding="utf-8") == v1_skill
+
+
+def test_inplace_fallback_handles_timeout_rollback_and_file_dir_transitions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import _local_promoted_marketplace_publish as _publish
+    import prepare_runtime_source as preparation
+
+    repo, _main_commit, _dev_commit = base_tests._make_repo(tmp_path)
+    dev_v1 = _write_full_marketplace(repo)
+    # Add a file that will become a directory in v2, and a directory that will become a file in v2.
+    (repo / "plugins" / "efforts" / "morph_to_dir").write_text("was a file\n", encoding="utf-8")
+    (repo / "plugins" / "efforts" / "morph_to_file").mkdir(parents=True, exist_ok=True)
+    (repo / "plugins" / "efforts" / "morph_to_file" / "nested.txt").write_text("was a dir\n", encoding="utf-8")
+    dev_v1 = base_tests._commit(repo, "Add file/dir morph fixtures v1")
+
+    base_tests._install_fake_pipeline(monkeypatch)
+    output = tmp_path / "promoted"
+    res1 = producer.promote_local(repo, output, commit=dev_v1, apps=("demo-app",), uv="/fake/uv")
+    gen1 = output / res1["manifest"]["generation_dir"]
+    v1_receipt = (output / "marketplace-manifest.json").read_text(encoding="utf-8")
+
+    # Flip file -> directory and directory -> file in v2.
+    (repo / "plugins" / "efforts" / "morph_to_dir").unlink()
+    (repo / "plugins" / "efforts" / "morph_to_dir").mkdir()
+    (repo / "plugins" / "efforts" / "morph_to_dir" / "child.txt").write_text("now a dir\n", encoding="utf-8")
+    import shutil
+    shutil.rmtree(repo / "plugins" / "efforts" / "morph_to_file")
+    (repo / "plugins" / "efforts" / "morph_to_file").write_text("now a file\n", encoding="utf-8")
+    dev_v2 = base_tests._commit(repo, "Flip file/dir morph fixtures v2")
+    res2 = producer.promote_local(repo, output, commit=dev_v2, apps=("demo-app",), uv="/fake/uv")
+    gen2 = output / res2["manifest"]["generation_dir"]
+
+    # Force in-place fallback (no renameat2 exchange).
+    monkeypatch.setattr(_publish, "_exchange_directories", lambda a, b: False)
+
+    # Verify both transitions succeed in-place (v2 -> v1 and v1 -> v2).
+    _publish.publish_persistent_marketplace(output, gen1, deadline=time.monotonic() + 30.0)
+    assert (output / "marketplace" / "plugins" / "efforts" / "morph_to_dir").is_file()
+    assert (output / "marketplace" / "plugins" / "efforts" / "morph_to_file" / "nested.txt").is_file()
+
+    _publish.publish_persistent_marketplace(output, gen2, deadline=time.monotonic() + 30.0)
+    assert (output / "marketplace" / "plugins" / "efforts" / "morph_to_dir" / "child.txt").is_file()
+    assert (output / "marketplace" / "plugins" / "efforts" / "morph_to_file").is_file()
+
+    # Now test mid-sync timeout rollback with an actually-expired publication deadline:
+    # rollback must use a fresh cleanup budget and restore v1 completely (including file/dir flip!).
+    _publish.publish_persistent_marketplace(output, gen1, deadline=time.monotonic() + 30.0)
+    real_write_atomic = _publish._write_file_atomic
+    real_remaining = preparation._remaining
+    pub_deadline = time.monotonic() + 10.0
+    expired_after_write = False
+
+    def write_then_expire(target: Path, data: bytes, *, mode: int = 0o600) -> None:
+        nonlocal expired_after_write
+        real_write_atomic(target, data, mode=mode)
+        if not expired_after_write:
+            expired_after_write = True
+
+    def remaining_with_expiry(deadline: float | None, cap: float = 30.0) -> float:
+        if expired_after_write and deadline == pub_deadline:
+            # Publication deadline has expired; only a fresh rollback cleanup_deadline (> pub_deadline) passes.
+            return real_remaining(time.monotonic() - 1.0, cap=cap)
+        return real_remaining(deadline, cap=cap)
+
+    monkeypatch.setattr(_publish, "_write_file_atomic", write_then_expire)
+    monkeypatch.setattr(preparation, "_remaining", remaining_with_expiry)
+    with pytest.raises(preparation.SourcePreparationError, match="deadline"):
+        _publish.begin_persistent_marketplace_update(output, gen2, deadline=pub_deadline)
+
+    assert (output / "marketplace-manifest.json").read_text(encoding="utf-8") == v1_receipt
+    assert (output / "marketplace" / "plugins" / "efforts" / "morph_to_dir").read_text(
+        encoding="utf-8"
+    ) == "was a file\n"
+    assert (output / "marketplace" / "plugins" / "efforts" / "morph_to_file" / "nested.txt").read_text(
+        encoding="utf-8"
+    ) == "was a dir\n"
 
 
 
