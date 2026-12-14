@@ -461,6 +461,36 @@ def test_mode_only_staged_revert_refuses_on_posix(
     )
 
 
+def test_future_dated_reflog_entry_is_clamped_to_reflog_mtime(
+    upstream: Path, tmp_path: Path,
+) -> None:
+    """A future-dated reflog timestamp cannot push the cutoff past the reflog
+    file's own mtime and overwrite a later staged revert."""
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    commit_a = _ref(anchor)
+    commit_b = _commit(upstream, "second", {"README.md": "v2\n"})
+    _git(anchor, "fetch", "--quiet", "origin")
+    _git(anchor, "update-ref", "refs/heads/main", commit_b)
+    log_path = anchor / ".git" / "logs" / "refs" / "heads" / "main"
+    real_ns = log_path.lstat().st_mtime_ns
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    future_s = real_ns // 1_000_000_000 + 86_400
+    lines[-1] = f"{commit_a} {commit_b} Test <t@example.com> {future_s} +0000"
+    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.utime(log_path, ns=(real_ns, real_ns))
+
+    _anchor_git(anchor, "checkout", commit_a, "--", "README.md")
+    revert_ns = real_ns + 5_000_000_000
+    os.utime(anchor / "README.md", ns=(revert_ns, revert_ns))
+    os.utime(anchor / ".git" / "index", ns=(revert_ns, revert_ns))
+
+    state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+
+    assert (state, detail) == ("synced", "main; files=stale-index")
+    assert _ref(anchor) == commit_b
+    assert _read(anchor / "README.md") == "v1\n"
+
+
 def test_index_only_staged_revert_after_ref_advance_refuses(
     upstream: Path, tmp_path: Path,
 ) -> None:

@@ -143,6 +143,7 @@ def _plumbing_reflog_chain(
     expected = head
     entries: list[tuple[str, int]] = []
     zero = "0" * 40
+    upper_ns = st.st_mtime_ns
     for idx, raw in enumerate(reversed(lines)):
         if len(entries) >= _ANCESTOR_SEARCH_LIMIT:
             break
@@ -159,7 +160,8 @@ def _plumbing_reflog_chain(
         if idx == 0 and st.st_mtime_ns // 1_000_000_000 == entry_ts:
             cutoff_ns = st.st_mtime_ns
         else:
-            cutoff_ns = entry_ts * 1_000_000_000
+            cutoff_ns = min(entry_ts * 1_000_000_000, upper_ns)
+        upper_ns = min(upper_ns, cutoff_ns)
         entries.append((parts[0], cutoff_ns))
         expected = parts[0]
     return entries or None
