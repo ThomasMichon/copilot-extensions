@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shlex
 import shutil
 import subprocess
 import threading
@@ -311,7 +312,7 @@ def synthesize_pr_service_reviewer_loop(data: Mapping[str, Any]) -> dict[str, An
 
 
 _PROBE_CACHE_LOCK = threading.Lock()
-_Fingerprint = tuple[str, int, int, str, str, str, int, str, int, int]
+_Fingerprint = tuple[str, int, int, str, str, str, str, int, str, int, int, int, str, int, int]
 _PROBE_CACHE: dict[_Fingerprint, frozenset[str]] = {}
 _MAX_PROBE_CACHE = 32
 
@@ -322,29 +323,74 @@ def clear_pr_service_runtime_probe_cache() -> None:
         _PROBE_CACHE.clear()
 
 
-def _detect_runtime_root(launcher: Path, env: Mapping[str, str]) -> Path | None:
-    """Resolve the agent-pull-requests runtime root backing a binstub launcher."""
+def _parse_shell_root_assignment(line: str) -> tuple[bool, Path | None]:
+    """Decode a shell ``_root=...`` assignment with ``shlex``; return ``(seen, path)``."""
+    stripped = line.strip()
+    if not stripped.startswith("_root="):
+        return False, None
     try:
-        head = launcher.read_bytes()[:4096]
+        tokens = shlex.split(stripped, posix=True)
+    except ValueError:
+        return True, None
+    if len(tokens) != 1 or not tokens[0].startswith("_root="):
+        return True, None
+    raw_root = tokens[0][len("_root=") :]
+    if not raw_root or "$" in raw_root or "`" in raw_root:
+        return True, None
+    return True, Path(raw_root).expanduser()
+
+
+def _resolve_namespaced_runtime_root(
+    launcher: Path, env: Mapping[str, str],
+) -> Path | None:
+    """Resolve the authoritative namespaced runtime root for a payload launcher."""
+    payload_root: Path | None = None
+    for ancestor in (launcher.parent, *launcher.parents):
+        if (ancestor / "plugin.json").is_file():
+            payload_root = ancestor
+            break
+    if payload_root is None:
+        return None
+    try:
+        from ._installation_context_resolution import resolve_context
+
+        resolved = resolve_context(
+            payload_root=payload_root,
+            plugin_id="agent-pull-requests",
+            environment=env,
+        )
+    except Exception:
+        return None
+    if not isinstance(resolved, dict):
+        return None
+    plugin_root = resolved.get("pluginRoot")
+    if not isinstance(plugin_root, str) or not plugin_root:
+        return None
+    return Path(plugin_root)
+
+
+def _classify_launcher_runtime_root(
+    launcher: Path, env: Mapping[str, str],
+) -> tuple[str, Path | None]:
+    """Return ``(kind, runtime_root)`` where ``kind`` is ``direct``, ``binstub``, or ``payload``.
+
+    For ``binstub`` and ``payload`` launchers, ``runtime_root is None`` means the
+    authoritative runtime selection could not be resolved and caching MUST be skipped.
+    """
+    try:
+        head = launcher.read_bytes()[:8192]
     except OSError:
-        head = b""
-    if head:
-        try:
-            text = head.decode("utf-8", errors="ignore")
-        except Exception:
-            text = ""
-        for line in text.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("_root="):
-                raw_root = stripped[len("_root=") :].strip().strip('"').strip("'")
-                if raw_root:
-                    return Path(raw_root).expanduser()
-    home = env.get("HOME") or env.get("USERPROFILE")
-    if home:
-        candidate = Path(home) / ".agent-pull-requests"
-        if candidate.is_dir():
-            return candidate
-    return None
+        return "unresolved", None
+    if b"\x00" in head:
+        return "direct", None
+    text = head.decode("utf-8", errors="ignore")
+    if "invoke-payload-runtime" in text or (launcher.parent.name == "bin" and (launcher.parent.parent / "plugin.json").is_file()):
+        return "payload", _resolve_namespaced_runtime_root(launcher, env)
+    for line in text.splitlines():
+        seen, parsed_root = _parse_shell_root_assignment(line)
+        if seen:
+            return "binstub", parsed_root
+    return "direct", None
 
 
 def _read_marker(path: Path) -> tuple[str, int]:
@@ -364,11 +410,13 @@ def _runtime_fingerprint(
 ) -> _Fingerprint | None:
     """Return an authoritative cache key covering launcher + selected runtime slot.
 
-    Tracks both the launcher binary ``(path, mtime_ns, size)`` and the
-    authoritative versioned runtime selection (``current-version``,
-    ``payload-dir``, and the selected ``versions/<current-version>`` slot's
-    ``mtime_ns``), so upgrades or rollbacks that switch ``current-version``
-    without touching the binstub launcher still invalidate cached capabilities.
+    For wrapper launchers (legacy ``_root=`` binstubs or shipped payload
+    launchers delegating to ``invoke-payload-runtime``), binds cache reuse to
+    the authoritative selected runtime root (``current-version``,
+    ``last-known-good``, ``deploy-manifest.json``, ``payload-dir``, and the
+    selected ``versions/<current-version>`` slot). Returns ``None`` (skipping
+    caching fail-closed) whenever a wrapper's runtime selection cannot be
+    resolved authoritatively.
     """
     eff_env: Mapping[str, str] = env if env is not None else os.environ
     env_path = str(eff_env.get("PATH", ""))
@@ -390,20 +438,34 @@ def _runtime_fingerprint(
     except OSError:
         return None
 
-    cur_ver = ""
-    cur_ver_mtime = 0
-    payload_dir = ""
-    payload_dir_mtime = 0
-    slot_mtime = 0
-    runtime_root = _detect_runtime_root(real, eff_env)
-    if runtime_root is not None:
+    kind, runtime_root = _classify_launcher_runtime_root(real, eff_env)
+    if kind == "unresolved":
+        return None
+    if kind in ("binstub", "payload"):
+        if runtime_root is None or not runtime_root.is_dir():
+            return None
         cur_ver, cur_ver_mtime = _read_marker(runtime_root / "current-version")
+        if not cur_ver:
+            return None
+        lkg_ver, lkg_mtime = _read_marker(runtime_root / "last-known-good")
         payload_dir, payload_dir_mtime = _read_marker(runtime_root / "payload-dir")
-        if cur_ver:
-            try:
-                slot_mtime = (runtime_root / "versions" / cur_ver).stat().st_mtime_ns
-            except OSError:
-                slot_mtime = 0
+        try:
+            manifest_st = (runtime_root / "deploy-manifest.json").stat()
+            manifest_mtime, manifest_size = manifest_st.st_mtime_ns, manifest_st.st_size
+        except OSError:
+            manifest_mtime, manifest_size = 0, 0
+        try:
+            slot_mtime = (runtime_root / "versions" / cur_ver).stat().st_mtime_ns
+        except OSError:
+            return None
+        root_str = str(runtime_root.resolve())
+    else:
+        root_str = ""
+        cur_ver, cur_ver_mtime = "", 0
+        lkg_ver, lkg_mtime = "", 0
+        manifest_mtime, manifest_size = 0, 0
+        payload_dir, payload_dir_mtime = "", 0
+        slot_mtime = 0
 
     return (
         str(real),
@@ -411,8 +473,13 @@ def _runtime_fingerprint(
         st.st_size,
         cwd_str,
         env_path,
+        root_str,
         cur_ver,
         cur_ver_mtime,
+        lkg_ver,
+        lkg_mtime,
+        manifest_mtime,
+        manifest_size,
         payload_dir,
         payload_dir_mtime,
         slot_mtime,
