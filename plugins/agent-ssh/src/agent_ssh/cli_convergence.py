@@ -445,6 +445,24 @@ def emit_driver_result_payload(result: Mapping[str, Any], *, raw_fmt: str) -> in
     )
 
 
+def _sanitize_table_value(value: object) -> object:
+    """Escape terminal control characters in table cells while preserving structure."""
+    from . import driver
+
+    if isinstance(value, str):
+        return (
+            driver.safe_text(value)
+            .replace("\n", "\\x0a")
+            .replace("\r", "\\x0d")
+            .replace("\t", "\\x09")
+        )
+    if isinstance(value, list):
+        return [_sanitize_table_value(item) for item in value]
+    if isinstance(value, Mapping):
+        return {str(k): _sanitize_table_value(v) for k, v in value.items()}
+    return value
+
+
 def emit_formatted_payload(
     payload: Mapping[str, Any],
     *,
@@ -468,5 +486,10 @@ def emit_formatted_payload(
         rows = [item for item in raw_list if isinstance(item, Mapping)]
     else:
         rows = [dict(payload)]
+    if fmt == "table":
+        rows = [
+            {str(k): _sanitize_table_value(v) for k, v in row.items()}
+            for row in rows
+        ]
     emit_records(rows, fmt=fmt, columns=columns)
     return None

@@ -180,7 +180,9 @@ def _cmd_explore(args: argparse.Namespace) -> int:
         from .cli_convergence import emit_formatted_payload
 
         emit_formatted_payload(
-            result.to_dict(), raw_fmt=raw_fmt, columns=("target", "reachable", "os", "repos")
+            result.to_dict(),
+            raw_fmt=raw_fmt,
+            columns=("target", "reachable", "os", "repos", "error"),
         )
         return 0 if result.reachable else 1
     if args.json:

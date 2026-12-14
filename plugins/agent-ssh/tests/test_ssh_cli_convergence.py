@@ -550,4 +550,43 @@ def test_ssh_status_table_escapes_terminal_controls_preserving_jsonl(
     assert row["auth_requests"][0]["reason"] == evil_reason
 
 
+def test_ssh_explore_table_includes_probe_error_for_permitted_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_ssh import explore as explore_mod
+    from agent_ssh import fragment_registry
+
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+
+    class _PermittingReport:
+        def permits_probe(self, _target: str) -> bool:
+            return True
+
+    monkeypatch.setattr(
+        fragment_registry.FragmentRegistry,
+        "refresh",
+        lambda _self: _PermittingReport(),
+    )
+    monkeypatch.setattr(
+        explore_mod,
+        "explore",
+        lambda target, **_k: explore_mod.ExploreResult(
+            target=target,
+            reachable=False,
+            error="ssh: connect to host node-1 port 22: Connection refused\x1b]0;bad\x07",
+        ),
+    )
+
+    cfg_d = tmp_path / "config.d"
+    cfg_d.mkdir()
+    assert cli.main(["explore", "node-1", "--config-d", str(cfg_d), "--format", "table"]) == 1
+    out = capsys.readouterr().out
+    assert "ERROR" in out
+    assert "Connection refused" in out
+    assert "\x1b" not in out and "\\x1b" in out
+
+
+
 
