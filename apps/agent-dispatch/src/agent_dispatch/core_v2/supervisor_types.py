@@ -73,6 +73,8 @@ class CycleReport:
     delivered_steers: list[str] = field(default_factory=list)
     auto_suspended: list[str] = field(default_factory=list)
     timed_out_rounds: list[str] = field(default_factory=list)
+    superseded_dead_letters: list[str] = field(default_factory=list)
+    recovered_dead_letters: list[str] = field(default_factory=list)
     paused: bool = False
 
 

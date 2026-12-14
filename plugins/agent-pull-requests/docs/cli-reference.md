@@ -24,9 +24,11 @@ retain the selected Worktrees peer's policy and do not accept that author-only
 configuration option.
 
 ```text
-agent-pull-requests status --repo <owner/repo> --number <n> [--json]
-agent-pull-requests create --repo <owner/repo> --head <branch> [--base <branch>] --title <t> [--body <b>] [--draft] [--claimant-dir <abs-path>] [--json]
-agent-pull-requests merge  --repo <owner/repo> --number <n> [--squash|--merge|--rebase] [--auto] [--delete-branch] [--json]
+agent-pull-requests list   --repo <owner/repo> [--state open|closed|merged|all] [--limit <1..100>] [--format table|json|jsonl] [--json]
+agent-pull-requests status --repo <owner/repo> --number <n> [--format table|json|jsonl] [--json]
+agent-pull-requests checks --repo <owner/repo> --number <n> [--format table|json|jsonl] [--json]
+agent-pull-requests create --repo <owner/repo> --head <branch> [--base <branch>] --title <t> [--body <b>] [--draft] [--dry-run] [--key <k>] [--allow-mentions] [--claimant-dir <abs-path>] [--json]
+agent-pull-requests merge  --repo <owner/repo> --number <n> [--squash|--merge|--rebase] [--auto] [--delete-branch] [--key <k>] [--json]
 agent-pull-requests wait   --repo <owner/repo> --number <n> [--interval <s>] [--timeout <s>] [--json]
 agent-pull-requests attribution parse (--text <t> | --body-file <f>) [--json]
 agent-pull-requests attribution sweep --repo <owner/repo> --worktrees-command <path> [--fleet] [--commands <f>] [--author <u>] [--owner-machine <m>] [--unattributed-only] [--match-patch-id] [--timeout <s>] [--overall-timeout <s>] [--max-output-bytes <n>] [--json]

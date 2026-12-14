@@ -534,6 +534,8 @@
       "import_roots": [
         "plugins/ai-attribution/scripts",
         "fleet-manager/tests",
+        "libs/cli-core/src",
+        "libs/killswitch/src",
         "tools"
       ],
       "include": [

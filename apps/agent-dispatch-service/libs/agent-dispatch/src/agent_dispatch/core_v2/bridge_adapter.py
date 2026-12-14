@@ -57,6 +57,12 @@ def workspace_creation_caller_id(project: str, creation_key: str) -> str:
     return f"acquisition:creation:{digest}"
 
 
+def _is_connection_refused(exc: BaseException | None) -> bool:
+    return isinstance(exc, ConnectionRefusedError) or (
+        isinstance(exc, urllib.error.URLError) and isinstance(getattr(exc, "reason", None), ConnectionRefusedError)
+    )
+
+
 def _stat_mtime_ns(path: Path) -> int | None:
     try:
         return path.stat().st_mtime_ns
@@ -341,10 +347,15 @@ class HttpKeyedBridgeClient:
             if code in allow_statuses:
                 return code, _decode_json_optional(raw_err)
             detail = _extract_error_detail(raw_err) or str(exc)
-            if method == "POST" and path == "/api/v1/sessions/workspace-creations" and code in {400, 401, 403, 422}:
-                raise BridgePreAdmissionError(
-                    f"agent-bridge {method} {path} rejected before admission ({code}): {detail}"
-                ) from exc
+            if method == "POST" and path == "/api/v1/sessions/workspace-creations":
+                parsed_err = _decode_json_optional(raw_err)
+                err_det = parsed_err.get("detail") if isinstance(parsed_err, dict) else None
+                if code in {400, 401, 403, 422, 503} or (
+                    code == 409 and isinstance(err_det, dict) and err_det.get("effect") == "not_started"
+                ):
+                    raise BridgePreAdmissionError(
+                        f"agent-bridge {method} {path} rejected before admission ({code}): {detail}"
+                    ) from exc
             raise BridgeAdapterError(f"agent-bridge {method} {path} failed ({code}): {detail}") from exc
         except (OSError, urllib.error.URLError) as exc:
             self._invalidate_connection()
@@ -357,11 +368,7 @@ class HttpKeyedBridgeClient:
                     retry_on_conn_refresh=False,
                     settle_404_on_discovered=settle_404_on_discovered,
                 )
-            conn_refused = isinstance(exc, ConnectionRefusedError) or (
-                isinstance(exc, urllib.error.URLError)
-                and isinstance(getattr(exc, "reason", None), ConnectionRefusedError)
-            )
-            if conn_refused and method == "POST" and path == "/api/v1/sessions/workspace-creations":
+            if _is_connection_refused(exc) and method == "POST" and path == "/api/v1/sessions/workspace-creations":
                 raise BridgePreAdmissionError(
                     f"agent-bridge {method} {path} connection refused before admission: {exc}"
                 ) from exc
@@ -605,56 +612,65 @@ class HttpKeyedBridgeClient:
             else None
         )
         is_remote = bool(target and target != "local")
-        conn = self._require_workspace_creation_protocol(
-            require_directory_creation=bool(effective_dir or (resolved_wt_dir and replay_only)),
-            remote_target=is_remote if effective_dir else False,
-            replay_only=replay_only,
-        )
-        can_send_wt_dir = False
-        if resolved_wt_dir and not replay_only:
-            can_send_wt_dir = bool(
-                conn.directory_creation_supported
-                and self._is_local_target(target, project=project)
-            )
-            if require_worktree_dir and not can_send_wt_dir:
-                raise BridgePreAdmissionError(
-                    "agent-bridge cannot apply local worktree target_dir for this target; "
-                    "refusing to silently drop persisted worktree target_dir"
+        eff_args = tuple(str(a) for a in copilot_args) if copilot_args is not None else self._copilot_args
+        created: Any = None
+        for attempt_idx in range(2):
+            try:
+                conn = self._require_workspace_creation_protocol(
+                    require_directory_creation=bool(effective_dir or (resolved_wt_dir and replay_only)),
+                    remote_target=is_remote if effective_dir else False,
+                    replay_only=replay_only,
                 )
-        payload: dict[str, Any] = {
-            "caller_id": dedup_key,
-            "creation_key": dedup_key,
-            "force_new": False,
-        }
-        if target and not (target == "local" and effective_dir):
-            qualified_target = (
-                f"{project}@{target}" if project and "@" not in target else target
-            )
-            payload["agent"] = qualified_target
-        if effective_dir:
-            payload["target_dir"] = effective_dir
-        elif resolved_wt_dir and (replay_only or can_send_wt_dir):
-            # Supply the allocated worktree's concrete directory alongside worktree_id
-            # only when Bridge advertises local core_v2 directory keyed creation for a
-            # positively local target (or when replaying a persisted target_dir attempt).
-            payload["target_dir"] = resolved_wt_dir
-        if worktree_id:
-            payload["worktree_id"] = worktree_id
-        if prompt and prompt.strip():
-            payload["creation_prompt"] = prompt
-        eff_args = (
-            tuple(str(a) for a in copilot_args)
-            if copilot_args is not None
-            else self._copilot_args
-        )
-        if eff_args:
-            payload["copilot_args"] = list(eff_args)
-
-        _status, created = self._request_json(
-            "POST",
-            "/api/v1/sessions/workspace-creations",
-            body=payload,
-        )
+                can_send_wt_dir = False
+                if resolved_wt_dir and not replay_only:
+                    can_send_wt_dir = bool(
+                        conn.directory_creation_supported
+                        and self._is_local_target(target, project=project)
+                    )
+                    if require_worktree_dir and not can_send_wt_dir:
+                        raise BridgePreAdmissionError(
+                            "agent-bridge cannot apply local worktree target_dir for this target; "
+                            "refusing to silently drop persisted worktree target_dir"
+                        )
+            except BridgeAdapterError as exc:
+                if attempt_idx > 0 and not isinstance(exc, BridgePreAdmissionError):
+                    raise BridgePreAdmissionError(str(exc)) from exc
+                raise
+            payload: dict[str, Any] = {"caller_id": dedup_key, "creation_key": dedup_key, "force_new": False}
+            if target and not (target == "local" and effective_dir):
+                qualified_target = (
+                    f"{project}@{target}" if project and "@" not in target else target
+                )
+                payload["agent"] = qualified_target
+            if effective_dir:
+                payload["target_dir"] = effective_dir
+            elif resolved_wt_dir and (replay_only or can_send_wt_dir):
+                # Supply the allocated worktree's concrete directory alongside worktree_id
+                # only when Bridge advertises local core_v2 directory keyed creation for a
+                # positively local target (or when replaying a persisted target_dir attempt).
+                payload["target_dir"] = resolved_wt_dir
+            if worktree_id:
+                payload["worktree_id"] = worktree_id
+            if prompt and prompt.strip():
+                payload["creation_prompt"] = prompt
+            if eff_args:
+                payload["copilot_args"] = list(eff_args)
+            try:
+                _status, created = self._request_json(
+                    "POST", "/api/v1/sessions/workspace-creations", body=payload,
+                )
+                break
+            except BridgePreAdmissionError as exc:
+                if (
+                    attempt_idx == 0 and _is_connection_refused(exc.__cause__)
+                    and conn.config_dir is not None and self._explicit_base_url is None
+                ):
+                    try:
+                        if self._connection().base_url != conn.base_url:
+                            continue
+                    except BridgeAdapterError:
+                        raise exc from None
+                raise
         if not isinstance(created, dict) or not created.get("session_id"):
             raise BridgeAdapterError(
                 "agent-bridge POST /api/v1/sessions/workspace-creations returned no session_id"

@@ -141,6 +141,17 @@ async def start_request(
         raise HTTPException(status_code=409, detail={
             "code": exc.code, "message": str(exc), "effect": exc.effect,
         }) from exc
+    except Exception as exc:
+        from .local_launch_preparation import LocalLaunchPreparationError
+        from .routes._start_refusals import start_refusal
+        from .session_manager import DaemonDrainingError
+
+        if isinstance(exc, (DaemonDrainingError, LocalLaunchPreparationError)):
+            raise start_refusal(
+                exc, agent_name=agent_name, target_dir=target.cwd,
+                log=logging.getLogger(__name__),
+            ) from exc
+        raise
     finally:
         manager._active_acquisitions -= 1
     return StartSessionResponse(
