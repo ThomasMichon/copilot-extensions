@@ -48,6 +48,9 @@ class _MiniPRMaster:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.auth_headers_seen: list[str] = []
         self.acknowledged_seq: int = 100
+        self.fail_second_events_page: bool = False
+        self.slow_stream_capabilities: bool = False
+        self.events_page_size: int = 16
         self.inventory: dict[str, Any] = {"outcome": "complete", "observed_at": now, "error": ""}
         self._sub_seq = 0
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
@@ -92,6 +95,19 @@ class _MiniPRMaster:
                     self._send(403, {"error": "pr_master_not_authorized"})
                     return
                 if self.path == "/v1/repositories/project/capabilities":
+                    if owner.slow_stream_capabilities:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        payload = b'{"protocol":"' + REPOSITORY_PROTOCOL.encode("utf-8") + b'"}'
+                        for byte in payload:
+                            try:
+                                self.wfile.write(bytes([byte]))
+                                self.wfile.flush()
+                            except OSError:
+                                return
+                            time.sleep(0.05)
+                        return
                     self._send(
                         200,
                         {
@@ -138,9 +154,19 @@ class _MiniPRMaster:
                     }
                 elif op == "events":
                     after = req.get("after")
+                    if owner.fail_second_events_page and after is not None:
+                        owner.fail_second_events_page = False
+                        self._send(503, {"error": "second_page_unavailable"})
+                        return
                     eff_after = owner.acknowledged_seq if after is None else int(after)
                     evs = [e for e in owner.events_queue if int(e["sequence"]) > eff_after]
-                    res = {"status": "active", "registration_id": req["registration_id"], "events": evs, "more": False}
+                    page = evs[: owner.events_page_size]
+                    res = {
+                        "status": "active",
+                        "registration_id": req["registration_id"],
+                        "events": page,
+                        "more": len(evs) > len(page),
+                    }
                 elif op == "acknowledge":
                     for e in owner.events_queue:
                         if e.get("event_id") == req["event_id"]:
@@ -475,3 +501,144 @@ def test_slow_credential_lookup_counts_against_shared_http_deadline() -> None:
         assert server.auth_headers_seen == []
     finally:
         server.close()
+
+
+def test_second_events_page_failure_checkpoints_first_page_across_renewal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent_dispatch.install_paths.install_dir", lambda: tmp_path)
+    now = int(time.time())
+    server = _MiniPRMaster(now=now)
+    server.events_page_size = 1
+    server.fail_second_events_page = True
+    server.events_queue = [
+        {"sequence": 101, "event_id": "evt-101", "number": 42, "kind": "pr_opened"},
+        {"sequence": 102, "event_id": "evt-102", "number": 42, "kind": "pr_updated"},
+    ]
+    try:
+        pr_client = PRServiceClient(PRServiceConnectionConfig(url=server.url), clock=lambda: float(now))
+        dispatch = _MiniDispatchClient()
+        cfg: dict[str, Any] = {
+            "target": "project",
+            "reviewer": "reviewer-bot",
+            "task_label": "pr-review:project",
+            "dispatch_repo": "gitea.example.test/owner/project",
+            "subscription_ttl_seconds": 14400,
+        }
+        with pytest.raises(PRServiceUnavailableError, match="second_page_unavailable"):
+            run_tick(dispatch, cfg, emitter_id="page-source", clock=lambda: float(now), pr_client=pr_client)
+
+        # Renewal on the next tick MUST preserve & settle reg-1's page-1 evt-101!
+        future = now + 14400
+        server.now = future
+        server.inventory["observed_at"] = future
+        run_tick(dispatch, cfg, emitter_id="page-source", clock=lambda: float(future), pr_client=pr_client)
+        ack_regs = [(req["registration_id"], req["event_id"]) for op, req in server.calls if op == "acknowledge"]
+        assert ("reg-1", "evt-101") in ack_regs
+    finally:
+        server.close()
+
+
+def test_tilde_credential_command_preserves_expanded_executable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch.pr_service_client import load_connection_config
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    cfg = load_connection_config(
+        url="https://pr.example.test",
+        credential_command=["~/bin/fake-cred", "get"],
+    )
+    assert cfg.credential_command[0] == str(tmp_path / "bin" / "fake-cred")
+    assert not cfg.credential_command[0].startswith("~")
+
+
+def test_slow_streaming_http_response_stops_within_shared_deadline() -> None:
+    now = int(time.time())
+    server = _MiniPRMaster(now=now)
+    server.slow_stream_capabilities = True
+    try:
+        client = PRServiceClient(
+            PRServiceConnectionConfig(url=server.url, timeout_seconds=10.0),
+            clock=lambda: float(now),
+        )
+        started = time.monotonic()
+        with pytest.raises(PRServiceUnavailableError) as exc_info:
+            client.capabilities("project", deadline=started + 0.25)
+        elapsed = time.monotonic() - started
+        assert exc_info.value.code in {"pr_service_deadline_exceeded", "pr_service_unreachable"}
+        assert elapsed < 1.5
+    finally:
+        server.close()
+
+
+def test_local_mcp_side_load_adapter_supports_pr_service_reviewer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("mcp")
+    from agent_dispatch import mcp_http
+
+    monkeypatch.setattr("agent_dispatch.install_paths.install_dir", lambda: tmp_path / "inst")
+    monkeypatch.setattr("agent_dispatch.remote_dispatch.local_machine", lambda: "host-a")
+    now = int(time.time())
+    server = _MiniPRMaster(now=now)
+    head_v1, base_sha = "1" * 40, "a" * 40
+    server.actions = [
+        {
+            "pr": 42,
+            "action": "initial_verdict",
+            "reason": "author_create",
+            "actor": "reviewer-bot",
+            "actor_role": "reviewer",
+            "candidate": {"head": head_v1, "base": base_sha},
+            "cause": {"event_id": "evt-101", "since": now - 5},
+            "observed_at": now,
+            "expires_at": now + 600,
+        }
+    ]
+    try:
+        q = TaskQueue(tmp_path / "queue.sqlite3")
+        reg = q.register_registration(
+            RegistrationKind.EMITTER,
+            {
+                "id": "mcp-pr-source",
+                "interval_seconds": 30,
+                "source": "pr-service",
+                "evaluator_ref": "mcp-pr-lifecycle",
+                "pr_service_reviewer": {
+                    "target": "project",
+                    "reviewer": "reviewer-bot",
+                    "task_label": "pr-review:project",
+                    "dispatch_repo": "gitea.example.test/owner/project",
+                    "url": server.url,
+                },
+            },
+            machine="host-a",
+            env="default",
+        )
+
+        # Invoke the real MCP dispatch_emitter_side_load tool over local TaskQueue!
+        from agent_dispatch.events import EventBus
+
+        app = mcp_http.build_coordinator_mcp(q, EventBus())
+        tool = app._tool_manager._tools["dispatch_emitter_side_load"]
+        out = tool.fn(registration_id=reg.id, change_ref="owner/project#42")
+        assert "error" not in out
+        assert len(out["created"]) == 1
+        assert out["created"][0]["source"] == "pr-service"
+        # Also verify steering an existing suspended task via the local MCP adapter!
+        tid = out["created"][0]["id"]
+        q.claim_outcome("w-1", [], repo="gitea.example.test/owner/project", task_id=tid)
+        q.start(tid, "w-1")
+        q.suspend(tid, "w-1", reason="awaiting-pr-update")
+        server.actions[0]["action"] = "new_verdict"
+        server.actions[0]["reason"] = "author_update"
+        server.actions[0]["candidate"]["head"] = "2" * 40
+        server.actions[0]["cause"]["event_id"] = "evt-102"
+        out2 = tool.fn(registration_id=reg.id, change_ref="owner/project#42")
+        assert "error" not in out2
+        assert len(out2["steered"]) == 1
+    finally:
+        server.close()
+

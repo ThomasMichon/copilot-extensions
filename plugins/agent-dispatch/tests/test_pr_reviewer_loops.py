@@ -801,10 +801,23 @@ def test_evaluator_and_relevance_reject_retargeted_service_alias_and_honor_deadl
         assert obs["t-a-42"]["verdict"] == "unknown"
 
         # Shared monotonic deadline stops unfinished tasks without exceeding budget.
-        ticks = iter([100.0, 100.0, 101.0, 101.0, 106.0])
-        mono = lambda: next(ticks, 106.0)
+        now_mono = [100.0]
+        orig_audit = PRServiceClient.audit
+
+        def advance_after_first_audit(
+            self: PRServiceClient, target: str, **kwargs: Any,
+        ) -> dict[str, Any]:
+            res = orig_audit(self, target, **kwargs)
+            now_mono[0] = 106.0
+            return res
+
         pr_client_dl = PRServiceClient(
-            PRServiceConnectionConfig(url=server.url), clock=lambda: float(now), monotonic=mono,
+            PRServiceConnectionConfig(url=server.url),
+            clock=lambda: float(now),
+            monotonic=lambda: now_mono[0],
+        )
+        pr_client_dl.audit = (  # type: ignore[method-assign]
+            lambda target, **kw: advance_after_first_audit(pr_client_dl, target, **kw)
         )
         task_b_1 = {
             "task_id": "t-b-1",
@@ -819,7 +832,7 @@ def test_evaluator_and_relevance_reject_retargeted_service_alias_and_honor_deadl
             [{"snapshot": task_b_1}, {"snapshot": task_b_2}],
             timeout_seconds=5.0,
             clock=lambda: float(now),
-            monotonic=mono,
+            monotonic=lambda: now_mono[0],
             pr_client=pr_client_dl,
         )
         assert obs_dl["t-b-1"]["verdict"] == "obsolete"

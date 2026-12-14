@@ -93,8 +93,8 @@ def _validate_credential_command(raw: object, *, url: str) -> tuple[str, ...]:
         or any(not isinstance(item, str) or not item or "\0" in item for item in raw)
     ):
         raise ValueError("credential_command must be a non-empty list of strings")
-    _validate_abs_path(raw[0], "credential_command[0]")
-    return tuple(raw)
+    resolved = _validate_abs_path(raw[0], "credential_command[0]")
+    return (str(resolved), *raw[1:])
 
 
 @dataclass(frozen=True)
@@ -402,6 +402,33 @@ class PRServiceClient:
             headers["Authorization"] = scheme + token
         return headers
 
+    def _read_bounded(
+        self, stream: Any, max_bytes: int, deadline: float | None,
+    ) -> bytes:
+        """Read up to ``max_bytes`` while enforcing the remaining monotonic deadline per chunk."""
+        buf = bytearray()
+        read_fn = getattr(stream, "read1", None)
+        if not callable(read_fn):
+            read_fn = stream.read
+        while len(buf) < max_bytes:
+            if callable(getattr(stream, "isclosed", None)) and stream.isclosed():
+                break
+            if deadline is not None:
+                remaining = self._effective_timeout(deadline)
+                fp = getattr(stream, "fp", None)
+                raw_io = getattr(fp, "raw", None) if fp is not None else None
+                raw_sock = getattr(raw_io, "_sock", None) if raw_io is not None else None
+                if raw_sock is not None and hasattr(raw_sock, "settimeout"):
+                    try:
+                        raw_sock.settimeout(remaining)
+                    except OSError:
+                        pass
+            chunk = read_fn(min(4096, max_bytes - len(buf)))
+            if not chunk:
+                break
+            buf.extend(chunk)
+        return bytes(buf)
+
     def _http_json(
         self,
         method: str,
@@ -427,7 +454,7 @@ class PRServiceClient:
         )
         try:
             with self._opener.open(req, timeout=timeout) as resp:
-                raw = resp.read(MAX_RESPONSE_BYTES + 1)
+                raw = self._read_bounded(resp, MAX_RESPONSE_BYTES + 1, deadline)
                 if len(raw) > MAX_RESPONSE_BYTES:
                     raise PRServiceUnavailableError("pr_service_response_too_large")
                 parsed = json.loads(raw.decode("utf-8"))
@@ -436,16 +463,20 @@ class PRServiceClient:
             if 300 <= exc.code < 400:
                 raise PRServiceUnavailableError("pr_service_redirect_refused", f"HTTP {exc.code}") from None
             try:
-                err_raw = exc.read(8192)
+                err_raw = self._read_bounded(exc, 8192, deadline)
                 err_doc = json.loads(err_raw.decode("utf-8"))
                 if isinstance(err_doc, dict) and isinstance(err_doc.get("error"), str):
                     err_code = err_doc["error"]
+            except PRServiceUnavailableError:
+                raise
             except Exception:
                 pass
             if exc.code in (400, 404, 409, 410, 413):
                 raise PRServiceHttpError(exc.code, err_code) from None
             raise PRServiceUnavailableError(err_code, f"HTTP {exc.code}") from None
         except (urllib.error.URLError, TimeoutError, OSError, UnicodeError, ValueError) as exc:
+            if deadline is not None and deadline - self._monotonic() <= 0:
+                raise PRServiceUnavailableError("pr_service_deadline_exceeded") from None
             raise PRServiceUnavailableError("pr_service_unreachable", str(exc)) from None
         if not isinstance(parsed, dict):
             raise PRServiceUnavailableError("pr_service_invalid_response")

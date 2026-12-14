@@ -864,8 +864,14 @@ def run_tick(
                     if isinstance(raw_events, list):
                         batch = [e for e in raw_events if isinstance(e, dict)]
                         events_received.extend(batch)
-                        if batch and type(batch[-1].get("sequence")) is int:
-                            page_cursor = int(batch[-1]["sequence"])
+                        if batch:
+                            last_page_ev = batch[-1]
+                            if isinstance(last_page_ev.get("event_id"), str) and last_page_ev["event_id"]:
+                                ack_event_id = last_page_ev["event_id"]
+                                state["unacked_event_id"] = ack_event_id
+                                _save_state(state_path, state)
+                            if type(last_page_ev.get("sequence")) is int:
+                                page_cursor = int(last_page_ev["sequence"])
                     if not ev_page.get("more"):
                         break
             except PRServiceHttpError as exc:
