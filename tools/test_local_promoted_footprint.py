@@ -1830,6 +1830,44 @@ def test_updater_self_pid_container_reader_and_truncated_keyring_comm(
     )
     assert detected == frozenset({"gen-self", "gen-container"})
 
+    # 3. Unreadable container process: retained conservatively if mountinfo includes output (or is absent),
+    #    ignored only when mountinfo proves no mount overlaps output.
+    output.mkdir(parents=True, exist_ok=True)
+    st = output.resolve().stat()
+    dev_id = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+    proc_ctr_err = tmp_path / "proc-ctr-err"
+    (proc_ctr_err / "self").mkdir(parents=True)
+    (proc_ctr_err / "self" / "cgroup").write_text("0::/user.slice/user-1001.slice\n", encoding="utf-8")
+    p_unreadable = proc_ctr_err / "62001"
+    p_unreadable.mkdir()
+    (p_unreadable / "cgroup").write_text("0::/system.slice/docker-deadbeef.scope\n", encoding="utf-8")
+    (p_unreadable / "environ").write_bytes(b"")
+    (p_unreadable / "cmdline").write_bytes(b"copilot\0")
+
+    def deny_unreadable_ctr(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.name == "environ" and self.parent == p_unreadable:
+            raise PermissionError(errno.EACCES, "unreadable container")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_unreadable_ctr)
+    # Case 3a: bind mount covers output -> conservatively retain all candidates.
+    (p_unreadable / "mountinfo").write_text(
+        f"10 1 {dev_id} {output.resolve().as_posix()} /workspace/promoted rw - ext4 /dev/sda rw\n",
+        encoding="utf-8",
+    )
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=proc_ctr_err, self_pid=self_pid, uid=None,
+    ) == candidates
+
+    # Case 3b: mountinfo proves no mount overlaps output -> does not falsely retain.
+    (p_unreadable / "mountinfo").write_text(
+        f"10 1 {dev_id} /opt/unrelated-app /app ro - ext4 /dev/sda rw\n",
+        encoding="utf-8",
+    )
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=proc_ctr_err, self_pid=self_pid, uid=None,
+    ) == frozenset()
+
 
 def test_prune_bounds_simultaneous_lease_fds_across_large_backlog(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

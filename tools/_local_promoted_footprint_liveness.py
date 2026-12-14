@@ -141,51 +141,12 @@ def _read_linux_proc_stat(pid: int, *, proc_root: Path = Path("/proc")) -> tuple
     return (state, start_ticks)
 
 
-def _read_windows_start_ticks(pid: int) -> int | None:
-    """Return 64-bit Windows FILETIME creation timestamp for ``pid``, or ``None`` if unavailable."""
-    if sys.platform != "win32":
-        return None
-    import ctypes
-    from ctypes import wintypes
-
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel.OpenProcess.restype = wintypes.HANDLE
-    kernel.GetProcessTimes.argtypes = [
-        wintypes.HANDLE,
-        ctypes.POINTER(wintypes.FILETIME),
-        ctypes.POINTER(wintypes.FILETIME),
-        ctypes.POINTER(wintypes.FILETIME),
-        ctypes.POINTER(wintypes.FILETIME),
-    ]
-    kernel.GetProcessTimes.restype = wintypes.BOOL
-    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel.CloseHandle.restype = wintypes.BOOL
-
-    handle = kernel.OpenProcess(0x1000, False, pid)
-    if not handle:
-        return None
-    try:
-        creation = wintypes.FILETIME()
-        exit_t = wintypes.FILETIME()
-        kernel_t = wintypes.FILETIME()
-        user_t = wintypes.FILETIME()
-        if not kernel.GetProcessTimes(
-            handle, ctypes.byref(creation), ctypes.byref(exit_t),
-            ctypes.byref(kernel_t), ctypes.byref(user_t),
-        ):
-            return None
-        return (int(creation.dwHighDateTime) << 32) | int(creation.dwLowDateTime)
-    finally:
-        kernel.CloseHandle(handle)
-
-
 def current_process_start_ticks(pid: int, *, proc_root: Path = Path("/proc")) -> int | None:
     """Return a platform-specific process start-time token for PID-reuse detection, if available."""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return None
     if sys.platform == "win32":
-        return _read_windows_start_ticks(pid)
+        return _winproc.read_windows_start_ticks(pid)
     if proc_root.is_dir():
         parsed = _read_linux_proc_stat(pid, proc_root=proc_root)
         if parsed is not None and parsed[1] >= 0:
@@ -282,47 +243,7 @@ def pid_is_alive(
     )
     expected_id = start_id.strip() if isinstance(start_id, str) and start_id.strip() else None
     if sys.platform == "win32":
-        import ctypes
-        from ctypes import wintypes
-
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel.OpenProcess.restype = wintypes.HANDLE
-        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-        kernel.GetExitCodeProcess.restype = wintypes.BOOL
-        kernel.GetProcessTimes.argtypes = [
-            wintypes.HANDLE,
-            ctypes.POINTER(wintypes.FILETIME),
-            ctypes.POINTER(wintypes.FILETIME),
-            ctypes.POINTER(wintypes.FILETIME),
-            ctypes.POINTER(wintypes.FILETIME),
-        ]
-        kernel.GetProcessTimes.restype = wintypes.BOOL
-        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel.CloseHandle.restype = wintypes.BOOL
-
-        handle = kernel.OpenProcess(0x1000, False, pid)
-        if not handle:
-            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED => process exists
-        try:
-            exit_code = wintypes.DWORD()
-            if kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)) and exit_code.value != 259:
-                return False
-            if expected_ticks is not None:
-                creation = wintypes.FILETIME()
-                exit_t = wintypes.FILETIME()
-                kernel_t = wintypes.FILETIME()
-                user_t = wintypes.FILETIME()
-                if kernel.GetProcessTimes(
-                    handle, ctypes.byref(creation), ctypes.byref(exit_t),
-                    ctypes.byref(kernel_t), ctypes.byref(user_t),
-                ):
-                    observed = (int(creation.dwHighDateTime) << 32) | int(creation.dwLowDateTime)
-                    if observed != expected_ticks:
-                        return False
-            return True
-        finally:
-            kernel.CloseHandle(handle)
+        return _winproc.windows_pid_is_alive(pid, expected_ticks=expected_ticks)
 
     if sys.platform != "darwin" and proc_root.is_dir():
         parsed = _read_linux_proc_stat(pid, proc_root=proc_root)
@@ -696,6 +617,79 @@ def _linux_in_foreign_container(proc_dir: Path, self_in_container: bool) -> bool
     return any(token in cgroup for token in _CONTAINER_CGROUP_TOKENS)
 
 
+def _unescape_mountinfo_path(raw: str) -> str:
+    return (
+        raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def _paths_overlap_posix(left: str, right: str) -> bool:
+    norm_l = "/" if left == "/" else left.rstrip("/")
+    norm_r = "/" if right == "/" else right.rstrip("/")
+    if norm_l == "/" or norm_r == "/" or norm_l == norm_r:
+        return True
+    return norm_l.startswith(norm_r + "/") or norm_r.startswith(norm_l + "/")
+
+
+def _linux_footprint_mount_identity(
+    output: Path, proc_root: Path,
+) -> tuple[str, str] | None:
+    if sys.platform == "win32":
+        return None
+    try:
+        resolved = output.resolve()
+        st = resolved.stat()
+        target_dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+    except (OSError, AttributeError):
+        return None
+    resolved_posix = resolved.as_posix()
+    best_mp = ""
+    best_root = "/"
+    try:
+        for line in (proc_root / "self" / "mountinfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split(" - ", 1)[0].split()
+            if len(parts) < 5 or parts[2] != target_dev:
+                continue
+            mp = _unescape_mountinfo_path(parts[4])
+            if (resolved_posix == mp or mp == "/" or resolved_posix.startswith(mp.rstrip("/") + "/")) and len(mp) > len(best_mp):
+                best_mp = mp
+                best_root = _unescape_mountinfo_path(parts[3])
+    except OSError:
+        return (target_dev, resolved_posix)
+    if not best_mp:
+        return (target_dev, resolved_posix)
+    rel = "" if resolved_posix == best_mp else resolved_posix[len(best_mp.rstrip("/")):]
+    dev_path = ("/" + rel.lstrip("/")) if best_root == "/" else (best_root.rstrip("/") + rel)
+    return (target_dev, dev_path)
+
+
+def _linux_container_lacks_footprint_mount(
+    proc_dir: Path,
+    self_in_container: bool,
+    footprint_mount: tuple[str, str] | None,
+) -> bool:
+    """True only when ``proc_dir`` is in a foreign container AND mountinfo proves no mount covers output."""
+    if not _linux_in_foreign_container(proc_dir, self_in_container) or footprint_mount is None:
+        return False
+    target_dev, target_dev_path = footprint_mount
+    try:
+        lines = (proc_dir / "mountinfo").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    if not lines:
+        return False
+    for line in lines:
+        parts = line.split(" - ", 1)[0].split()
+        if len(parts) < 5 or parts[2] != target_dev:
+            continue
+        if _paths_overlap_posix(_unescape_mountinfo_path(parts[3]), target_dev_path):
+            return False
+    return True
+
+
 def _linux_is_exempt_nondumpable(proc_dir: Path, status_meta: tuple[set[int], bool, str] | None) -> bool:
     """True for Linux privileged/capability helpers and OS session daemons (systemd/gpg-agent/sshd)."""
     if status_meta is not None:
@@ -762,6 +756,8 @@ def _linux_process_generations(
         self_in_container = any(token in self_cgroup for token in _CONTAINER_CGROUP_TOKENS)
     except OSError:
         pass
+    footprint_mount: tuple[str, str] | None = None
+    footprint_mount_loaded = False
 
     try:
         entries = list(os.scandir(proc_root))
@@ -830,10 +826,14 @@ def _linux_process_generations(
             if not _is_exited_error(error):
                 proc_incomplete = True
 
-        if proc_incomplete and not _linux_in_foreign_container(proc_dir, self_in_container):
-            status_meta = _linux_proc_status_meta(proc_dir)
-            if not _linux_is_exempt_nondumpable(proc_dir, status_meta):
-                incomplete = True
+        if proc_incomplete:
+            if not footprint_mount_loaded:
+                footprint_mount = _linux_footprint_mount_identity(output, proc_root)
+                footprint_mount_loaded = True
+            if not _linux_container_lacks_footprint_mount(proc_dir, self_in_container, footprint_mount):
+                status_meta = _linux_proc_status_meta(proc_dir)
+                if not _linux_is_exempt_nondumpable(proc_dir, status_meta):
+                    incomplete = True
 
     if incomplete:
         return candidates
