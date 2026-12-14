@@ -161,6 +161,12 @@ def sync_bare_anchor(
                 return ("synced", f"{target}; files={refusal}")
             base_sha = resolved[0] if resolved else old_sha
             status = bare_anchor_files.refresh(path, base_sha, old_sha, no_hooks=no_hooks)
+            if status.startswith(bare_anchor_files.REFRESH_FAILED):
+                return (
+                    "synced",
+                    f"{target} ref at {old_sha[:12]} (index from {base_sha[:12]}) "
+                    f"but anchor files were not refreshed; files={status}",
+                )
         return ("synced", f"{target}; files={status}")
     ancestry = _git("merge-base", "--is-ancestor", old_sha, new_sha)
     if ancestry.returncode != 0:

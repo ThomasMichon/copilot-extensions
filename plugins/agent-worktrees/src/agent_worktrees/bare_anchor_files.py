@@ -143,18 +143,18 @@ def _files_predate_advance(
     path: str, candidate: str, head: str, cutoff_ns: int, strict: bool,
     index_stamp_ns: int | None, *, no_hooks: bool = False,
 ) -> bool:
-    """True when no file differing between ``candidate`` and ``head`` was
-    rewritten or mode-changed after the ref-only advance past ``candidate``."""
+    """True when neither the index nor any file differing between ``candidate``
+    and ``head`` was rewritten or mode-changed after the ref-only advance past
+    ``candidate``."""
+    if index_stamp_ns is None or not _within_cutoff(index_stamp_ns, cutoff_ns, strict):
+        return False
     diff = _git(
         path, "diff-tree", "-r", "-z", "--name-only", "--no-renames",
         "--diff-filter=MDT", candidate, head, no_hooks=no_hooks,
     )
     if diff.returncode != 0:
         return False
-    changed = [rel for rel in diff.stdout.split("\0") if rel]
-    if not changed:
-        return index_stamp_ns is not None and _within_cutoff(index_stamp_ns, cutoff_ns, strict)
-    for rel in changed:
+    for rel in filter(None, diff.stdout.split("\0")):
         local = os.path.join(path, *rel.split("/"))
         try:
             st = os.lstat(local)
