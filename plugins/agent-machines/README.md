@@ -1335,3 +1335,8 @@ For scope, hot-session delivery, installation-cell isolation and rollback, see
 [`libs/bootstrap-killswitch/README.md`](../../libs/bootstrap-killswitch/README.md#emergency-pre-tool-workflow-guard-switch).
 The control is inactive until explicitly enabled; a deployed release alone does
 not activate it.
+
+### `[DATA]` / `[PROC]` CLI convergence
+
+Read and plan commands (`discover`, `doctor`, `plan`, `validate`, `restore`, `migrate`) accept `--format {table,json,jsonl}` for line-oriented NDJSON pipelines. Mutating commands (`restore`, `migrate`, `installation-repair`) accept explicit `--dry-run` (mutually exclusive with `--apply`). Noun-verb forms (`package discover|validate|doctor|plan`, `machine restore|plan|doctor|discover`) and `MIGRATION_MAP` aliases (`list-packages`, `check`, `converge`) remain KillSwitch-gated under `5d9e3c14-7a28-4b61-9f03-2c8e6a4d1b95`.
+

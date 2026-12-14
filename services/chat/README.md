@@ -560,8 +560,9 @@ interpreter, not a command found by searching `PATH`:
 ```
 
 The version-1 `agent-chat.client-catalog` returns the current distribution
-identity, SHA-256 wheel RECORD evidence for all nine packaged Python modules
-(including `hosting.py`, `workspace.py` and `collaboration.py`) and one exact
+identity, SHA-256 wheel RECORD evidence for all ten packaged Python modules
+(including `hosting.py`, `workspace.py`, `collaboration.py` and
+`cli_convergence.py`) and one exact
 `agent-chat` argv. That argv preserves the current interpreter, including a
 virtual environment's interpreter spelling, and uses isolated module invocation.
 Source-only, editable, user-site-only, mismatched, redirected or incomplete

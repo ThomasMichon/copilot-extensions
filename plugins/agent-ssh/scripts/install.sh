@@ -642,7 +642,7 @@ _materialize_snapshot_vendored_libs() {
     local snapshot_dir="$1"
     mkdir -p "$snapshot_dir/libs"
     local lib source destination
-    for lib in agent-procutil ssh-manager venue-copilot zdd remote-login-shell fleet-contracts machine-transport plugin-resolve update-driver single-instance-lease configuration-layers; do
+    for lib in agent-procutil ssh-manager venue-copilot zdd remote-login-shell fleet-contracts machine-transport plugin-resolve update-driver single-instance-lease configuration-layers cli-core killswitch; do
         source="$(_resolve_vendored_lib "$lib")" || {
             _fail "Cannot locate required snapshot library: $lib"
             return 1
@@ -663,7 +663,7 @@ _materialize_snapshot_vendored_libs() {
     local manifest
     for manifest in "$snapshot_dir/pyproject.toml" "$snapshot_dir"/libs/*/pyproject.toml; do
         if ! awk '
-        BEGIN { split("agent-procutil ssh-manager venue-copilot zdd remote-login-shell fleet-contracts machine-transport plugin-resolve update-driver single-instance-lease configuration-layers", libs, " ") }
+        BEGIN { split("agent-procutil ssh-manager venue-copilot zdd remote-login-shell fleet-contracts machine-transport plugin-resolve update-driver single-instance-lease configuration-layers cli-core killswitch", libs, " ") }
         /^\[/ { sources = ($0 ~ /^\[tool\.uv\.sources\][[:space:]]*$/) }
         sources && $0 !~ /^[[:space:]]*#/ {
             for (i in libs) {
@@ -856,7 +856,9 @@ _snapshot_is_reusable() {
         "libs/remote-login-shell/pyproject.toml" \
         "libs/fleet-contracts/pyproject.toml" \
         "libs/machine-transport/pyproject.toml" \
-        "libs/plugin-resolve/pyproject.toml"
+        "libs/plugin-resolve/pyproject.toml" \
+        "libs/cli-core/pyproject.toml" \
+        "libs/killswitch/pyproject.toml"
     do
         [[ -f "$current_snapshot/$rel" ]] || return 1
     done
