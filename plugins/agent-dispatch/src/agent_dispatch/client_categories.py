@@ -144,7 +144,11 @@ class CategoryClientMixin:
         else:
             self.require_standing_charters()
         raw_ci = kwargs.pop("creation_intent", None)
-        if raw_ci is not None and self.health().get("task_creation_intent") == 1:
+        if raw_ci is not None:
+            if self.health().get("task_creation_intent") != 1:
+                raise DispatchUpgradeRequired(
+                    "coordinator lacks durable task_creation_intent for keyed create"
+                )
             kwargs["creation_intent"] = raw_ci
         # Omitted/work requests retain the old wire shape for older peers.
         resp = self._http.post("/tasks", json={"title": title, **kwargs})

@@ -572,6 +572,15 @@ def run_keyed_or_tracked_create(
     matched_existing: dict[str, Any] | None = None
     try:
         with core._client(args) as client:
+            health_fn = getattr(client, "health", None)
+            if callable(health_fn) and health_fn().get("task_creation_intent") != 1:
+                ledger.release_uncommitted(scope, clean_key, token)
+                print(
+                    "agent-dispatch create: coordinator must advertise "
+                    "task_creation_intent=1 for --key",
+                    file=sys.stderr,
+                )
+                return 2
             hist_state, existing_task = lookup_historical_or_live_dedup(
                 client, clean_key, repo=str(repo), title_hint=title_hint
             )
@@ -665,10 +674,18 @@ def run_keyed_or_tracked_create(
                 if cmp == "mismatch"
                 else f"could not verify returned task payload for --key {clean_key!r}"
             )
-        was_created = disposition in (None, "created")
-        if was_created:
+        if disposition == "created":
             record_created_task_artifact(str(repo), created_task)
-        enriched = dict(core._enrich(created_task))
+            disposition_fields: dict[str, Any] = {"created": True, "replayed": False}
+        elif disposition in ("deduplicated", "replayed"):
+            disposition_fields = {"created": False, "replayed": True}
+        else:
+            disposition_fields = {
+                "created": None,
+                "replayed": None,
+                "disposition_unavailable": True,
+            }
+        enriched = dict(core._enrich({**created_task, **disposition_fields}))
         if normalized_req.get("claim_as") is not None:
             enriched["claimed_by_me"] = (
                 created_task.get("owner") == normalized_req["claim_as"]
@@ -679,7 +696,7 @@ def run_keyed_or_tracked_create(
         else:
             ledger.complete(scope, clean_key, token, enriched)
             settled = True
-        return {**created_task, "created": was_created, "replayed": not was_created}
+        return {**created_task, **disposition_fields}
 
     args._before_create_rpc = _before_rpc
     args._on_task_created = _on_created

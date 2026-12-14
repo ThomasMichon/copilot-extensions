@@ -79,10 +79,9 @@ def encode_creation_intent(
         "claim": bool(claim_as and status == Status.QUEUED),
         "claim_as": claim_as if (claim_as and status == Status.QUEUED) else None,
         "supersede_exclusive_key": bool(supersede_exclusive_key),
+        "spawn": bool(extra.get("spawn", False)) if isinstance(extra, Mapping) else False,
     }
     if isinstance(extra, Mapping):
-        if "spawn" in extra:
-            stored["spawn"] = bool(extra["spawn"])
         req_fp = extra.get("request_fingerprint")
         if isinstance(req_fp, str) and req_fp:
             stored["request_fingerprint"] = req_fp

@@ -27,6 +27,10 @@ class _FakeDispatchClient:
     ) -> None:
         self._store = store
         self.base_url = base_url
+        self.last_create_disposition: str | None = None
+
+    def health(self) -> dict[str, Any]:
+        return {"task_creation_intent": 1}
 
     def __enter__(self) -> _FakeDispatchClient:
         return self
@@ -49,7 +53,9 @@ class _FakeDispatchClient:
         if dedup_key:
             existing = self.lookup_dedup(str(dedup_key), repo=repo)
             if existing:
+                self.last_create_disposition = "deduplicated"
                 return existing[0]
+        self.last_create_disposition = "created"
         tid = f"task-{len(self._store) + 1:03d}"
         row: dict[str, Any] = {
             "id": tid,
@@ -81,18 +87,16 @@ class _FakeDispatchClient:
             "not_before": float(kwargs.get("not_before") or 0.0),
             "owner": kwargs.get("claim_as"),
         }
+        raw_ci = kwargs.get("creation_intent")
         ci: dict[str, object] = {
             "proposed": bool(kwargs.get("proposed")),
             "claim": bool(kwargs.get("claim_as") and not kwargs.get("proposed")),
             "claim_as": kwargs.get("claim_as") if not kwargs.get("proposed") else None,
             "supersede_exclusive_key": bool(kwargs.get("supersede_exclusive_key")),
+            "spawn": bool(raw_ci.get("spawn", False)) if isinstance(raw_ci, dict) else False,
         }
-        raw_ci = kwargs.get("creation_intent")
-        if isinstance(raw_ci, dict):
-            if "spawn" in raw_ci:
-                ci["spawn"] = bool(raw_ci["spawn"])
-            if isinstance(raw_ci.get("request_fingerprint"), str):
-                ci["request_fingerprint"] = raw_ci["request_fingerprint"]
+        if isinstance(raw_ci, dict) and isinstance(raw_ci.get("request_fingerprint"), str):
+            ci["request_fingerprint"] = raw_ci["request_fingerprint"]
         row["creation_intent"] = ci
         if kwargs.get("claim_as"):
             row["status"] = "claimed"
@@ -369,6 +373,13 @@ def test_dispatch_round2_scope_completed_dedup_spawn_deferred_claims_and_peer_bo
         "payload_inline": "body-v1",
         "has_payload": True,
         "dedup_key": "done-k1",
+        "creation_intent": {
+            "proposed": False,
+            "claim": False,
+            "claim_as": None,
+            "supersede_exclusive_key": False,
+            "spawn": False,
+        },
         "require_verification": True,
         "not_before": 100.0,
     }
@@ -857,4 +868,51 @@ def test_dispatch_round2_scope_completed_dedup_spawn_deferred_claims_and_peer_bo
     )
     capsys.readouterr()
     assert q_client.reserve_attempts == 2 and len(do_spawn_calls) == 1
+
+    # 11. Unspawned task retried with `--spawn` from another host fails closed (exit 2),
+    #     older coordinators without `task_creation_intent=1` are rejected before mutation,
+    #     and missing `X-Dispatch-Create-Disposition` never fabricates `created: true`:
+    real_q.create(
+        "Unspawned task",
+        repo="https://github.com/acme/control.git",
+        prompt="No spawn",
+        dedup_key="no-spawn-k1",
+    )
+    for db_file in durable.rglob("*.sqlite3*"):
+        db_file.unlink()
+    assert (
+        cli.main(
+            ["create", "Unspawned task", "--prompt", "No spawn", "--spawn", "--key", "no-spawn-k1"]
+        )
+        == 2
+    )
+    capsys.readouterr()
+    assert len(do_spawn_calls) == 1
+
+    class _OldHealthClient(_FakeDispatchClient):
+        def health(self) -> dict[str, Any]:
+            return {"exact_dedup_lookup": 1}
+
+    old_store: dict[str, dict[str, Any]] = {}
+    monkeypatch.setattr(cli, "_client", lambda *_a, **_k: _OldHealthClient(old_store))
+    assert cli.main(["create", "Needs upgrade", "--prompt", "Run", "--key", "old-c-k1"]) == 2
+    assert old_store == {}
+    capsys.readouterr()
+
+    class _NoDispositionHeaderClient(_FakeDispatchClient):
+        def create(self, title: str, **kwargs: Any) -> dict[str, Any]:
+            res = super().create(title, **kwargs)
+            self.last_create_disposition = None
+            return res
+
+    no_disp_store: dict[str, dict[str, Any]] = {}
+    monkeypatch.setattr(cli, "_client", lambda *_a, **_k: _NoDispositionHeaderClient(no_disp_store))
+    monkeypatch.setenv(CE_JOB_ID, "job-nodisp-1")
+    assert cli.main(["create", "Unknown disp", "--prompt", "Run", "--key", "nodisp-k1"]) == 0
+    nodisp_out = json.loads(capsys.readouterr().out)
+    assert nodisp_out["created"] is None and nodisp_out["disposition_unavailable"] is True
+    job_ledger = JobLedger(db_path=default_jobs_db_path())
+    assert [a for a in job_ledger.list_artifacts(job_id="job-nodisp-1")] == []
+    monkeypatch.delenv(CE_JOB_ID, raising=False)
+
 
