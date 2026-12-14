@@ -89,9 +89,9 @@ def _scope() -> ReviewerLifecycleScope:
 def test_check_retained_tasks_classifies_open_merged_closed_missing_and_mismatched() -> None:
     source = _FakeSource(
         {
-            10: {"number": 10, "facts": {"pr_state": "open", "merged": False}},
-            11: {"number": 11, "facts": {"pr_state": "closed", "merged": True}},
-            12: {"number": 12, "facts": {"pr_state": "closed", "merged": False}},
+            10: {"number": 10, "observed_at": 1500, "facts": {"pr_state": "open", "merged": False}},
+            11: {"number": 11, "observed_at": 1500, "facts": {"pr_state": "closed", "merged": True}},
+            12: {"number": 12, "observed_at": 1500, "facts": {"pr_state": "closed", "merged": False}},
         },
         observed_at=1500,
     )
@@ -133,12 +133,52 @@ def test_check_retained_tasks_fails_closed_to_unknown(
     kwargs: dict[str, Any], now: float,
 ) -> None:
     source = _FakeSource(
-        {10: {"number": 10, "facts": {"pr_state": "closed", "merged": True}}},
+        {10: {"number": 10, "observed_at": 1500, "facts": {"pr_state": "closed", "merged": True}}},
         **kwargs,
     )
     req = {"version": 1, "tasks": [{"snapshot": {"task_id": "t-1", "payload_inline": _payload(10)}}]}
     res = check_retained_tasks(source, _scope(), req, clock=lambda: now)
     assert res["observations"][0]["verdict"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected_verdict", "expected_decision"),
+    [
+        # Fresh inventory + errored PR entry -> fail closed even if cached facts say closed/merged.
+        (
+            {"number": 20, "observed_at": 1550, "error": "refresh_failed", "facts": {"pr_state": "closed", "merged": False}},
+            "unknown",
+            "noop",
+        ),
+        # Fresh inventory + stale closed-unmerged PR (could have reopened) -> fail closed.
+        (
+            {"number": 20, "observed_at": 100, "facts": {"pr_state": "closed", "merged": False}},
+            "unknown",
+            "noop",
+        ),
+        # Fresh inventory + missing per-PR observed_at on open PR -> fail closed.
+        (
+            {"number": 20, "facts": {"pr_state": "open", "merged": False}},
+            "unknown",
+            "noop",
+        ),
+        # Fresh inventory + merged PR with old observed_at -> irreversibly terminal.
+        (
+            {"number": 20, "observed_at": 100, "facts": {"pr_state": "closed", "merged": True}},
+            "obsolete",
+            "confirm",
+        ),
+    ],
+)
+def test_fresh_inventory_rejects_errored_or_stale_non_merged_pr_facts(
+    entry: dict[str, Any], expected_verdict: str, expected_decision: str,
+) -> None:
+    source = _FakeSource({20: entry}, observed_at=2500)
+    req = {"version": 1, "tasks": [{"snapshot": {"task_id": "t-20", "payload_inline": _payload(20)}}]}
+    res = check_retained_tasks(source, _scope(), req, clock=lambda: 2600.0)
+    assert res["observations"][0]["verdict"] == expected_verdict
+    event = {"type": "task.submitted", "task": {"id": "t-20", "payload_inline": _payload(20)}}
+    assert evaluate_reviewer_event(source, _scope(), event, clock=lambda: 2600.0)["decision"] == expected_decision
 
 
 @pytest.mark.parametrize(
@@ -150,7 +190,7 @@ def test_check_retained_tasks_fails_closed_to_unknown(
     ],
 )
 def test_evaluate_reviewer_event_decisions(facts: dict[str, Any], expected: str) -> None:
-    source = _FakeSource({42: {"number": 42, "facts": facts}}, observed_at=1500)
+    source = _FakeSource({42: {"number": 42, "observed_at": 1500, "facts": facts}}, observed_at=1500)
     event = {"type": "task.submitted", "task": {"id": "t-42", "payload_inline": _payload(42)}}
     decision = evaluate_reviewer_event(source, _scope(), event, clock=lambda: 1600.0)
     assert decision["decision"] == expected
@@ -159,7 +199,7 @@ def test_evaluate_reviewer_event_decisions(facts: dict[str, Any], expected: str)
 
 def test_evaluate_reviewer_event_fails_closed_on_stale_or_unreachable() -> None:
     stale = _FakeSource(
-        {42: {"number": 42, "facts": {"pr_state": "closed", "merged": True}}},
+        {42: {"number": 42, "observed_at": 100, "facts": {"pr_state": "closed", "merged": True}}},
         observed_at=100,
     )
     event = {"type": "task.submitted", "task": {"id": "t-42", "payload_inline": _payload(42)}}
@@ -169,20 +209,33 @@ def test_evaluate_reviewer_event_fails_closed_on_stale_or_unreachable() -> None:
     assert evaluate_reviewer_event(down, _scope(), event, clock=lambda: 1600.0)["decision"] == "noop"
 
 
-def test_master_cli_check_retained_and_evaluate_reviewer_round_trip(
+def test_master_cli_capabilities_check_retained_and_evaluate_reviewer_round_trip(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     import time
 
     now = int(time.time())
     fake = _FakeSource(
-        {7: {"number": 7, "facts": {"pr_state": "closed", "merged": True}}},
+        {7: {"number": 7, "observed_at": now, "facts": {"pr_state": "closed", "merged": True}}},
         observed_at=now,
     )
     monkeypatch.setattr("agent_pull_requests.master_cli._require_client", lambda *_a, **_kw: fake)
 
     parser = argparse.ArgumentParser()
     add_parser(parser.add_subparsers(dest="cmd", required=True))
+
+    # 0. Offline master capabilities --json (does not require master.json)
+    args_caps = parser.parse_args(["master", "capabilities", "--json"])
+    assert run_master_command(args_caps) == 0
+    out_caps = json.loads(capsys.readouterr().out)
+    assert out_caps["schema"] == "agent-pull-requests.master-cli-capabilities"
+    assert out_caps["version"] == 1
+    assert {
+        "emit-reviewer/v1",
+        "emit-reviewer-check-retained/v1",
+        "emit-reviewer-steer-retained/v1",
+        "evaluate-reviewer/v1",
+    } <= set(out_caps["capabilities"])
 
     # 1. --check-retained via stdin/stdout
     args_rel = parser.parse_args(

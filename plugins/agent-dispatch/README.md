@@ -2062,6 +2062,15 @@ remaining provider boundaries:
   `--steer-retained` wake) plus `master evaluate-reviewer` lifecycle
   verification for both GitHub and Gitea repositories, leaving
   `pool.body.charter` free for the consuming repo's own role/charter overlay.
+  **Provider-first rollout & rollback:** upgrade `agent-pull-requests` first so
+  the selected executable advertises `agent-pull-requests.master-cli-capabilities`
+  v1 (`emit-reviewer/v1`, `emit-reviewer-check-retained/v1`,
+  `evaluate-reviewer/v1`, and `emit-reviewer-steer-retained/v1` when
+  `steer_retained: true`) via `agent-pull-requests master capabilities --json`;
+  `agent-dispatch` probes the selected executing runtime during
+  `declaration_to_registration()` and refuses enrollment with an actionable
+  upgrade error if `agent-pull-requests` is older or rolled back. To roll back
+  `agent-pull-requests`, remove or pause `pr_service:` declarations first.
 - For `global:backlog-triager`, `global:issue-reproducer`,
   `global:effort-builder`, and `global:effort-driver`, the shared recipe stops
   at the reusable lifecycle contract. The consuming repo still supplies its own

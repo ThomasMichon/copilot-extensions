@@ -2,20 +2,33 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from agent_dispatch.pr_reviewer_loops import (
+    BASE_PR_SERVICE_CAPABILITIES,
+    PR_SERVICE_CAPABILITIES_SCHEMA,
+    STEER_RETAINED_CAPABILITY,
+    probe_pr_service_runtime,
+    verify_pr_service_emitter_spec,
+)
 from agent_dispatch.producers import emitter as emitter_mod
 from agent_dispatch.producers import emitter_relevance
 from agent_dispatch.producers import evaluator as evaluator_mod
+from agent_dispatch.queue import TaskQueue
 from agent_dispatch.registrar import RegistrarError
 from agent_dispatch.registrar_recipes import resolve_extends
+from agent_dispatch.registrar_reconcile import declaration_to_registration
 from agent_dispatch.reviewer_loops import expand_reviewer_loop
 
 
-def _sample_declaration(**overrides: object) -> dict:
-    doc: dict = {
+def _sample_declaration(**overrides: Any) -> dict[str, Any]:
+    doc: dict[str, Any] = {
         "name": "repo-charter-review",
         "extends": "global:pr-reviewer",
         "repo": "forge.example/owner/project",
@@ -58,22 +71,23 @@ def test_global_pr_reviewer_expands_into_valid_emitter_evaluator_and_charter_poo
     assert set(by_kind) == {"emitter", "evaluator", "supervised-lane"}
 
     # 1. Emitter spec validates cleanly under producers.emitter and emitter_relevance.
-    em_spec = by_kind["emitter"].spec
+    em_spec: dict[str, Any] = dict(by_kind["emitter"].spec)
     emitter_mod.validate_spec(em_spec)
     emitter_relevance.validate_config(em_spec)
-    assert em_spec["command"][:3] == ["agent-pull-requests", "master", "emit-reviewer"]
-    assert "--target" in em_spec["command"] and "project" in em_spec["command"]
-    assert "--reviewer" in em_spec["command"] and "bot-reviewer" in em_spec["command"]
-    assert "--provider" in em_spec["command"] and "gitea" in em_spec["command"]
-    assert "--dispatch-repo" in em_spec["command"] and "forge.example/owner/project" in em_spec["command"]
-    assert "--steer-retained" in em_spec["command"]
+    em_cmd: list[str] = em_spec["command"]
+    assert em_cmd[:3] == ["agent-pull-requests", "master", "emit-reviewer"]
+    assert "--target" in em_cmd and "project" in em_cmd
+    assert "--reviewer" in em_cmd and "bot-reviewer" in em_cmd
+    assert "--provider" in em_cmd and "gitea" in em_cmd
+    assert "--dispatch-repo" in em_cmd and "forge.example/owner/project" in em_cmd
+    assert "--steer-retained" in em_cmd
     assert "--check-retained" in em_spec["relevance"]["command"]
     assert "{change_ref}" in em_spec["side_load"]["command"]
     assert em_spec["require_verification"] is True
 
     # 2. Evaluator spec loads as a real trusted ScriptEvaluator.
-    ev_spec = by_kind["evaluator"].spec
-    ev_ref = ev_spec["evaluator_ref"]
+    ev_spec: dict[str, Any] = dict(by_kind["evaluator"].spec)
+    ev_ref: str = str(ev_spec["evaluator_ref"])
     assert ev_ref == em_spec["evaluator_ref"]
     loaded_eval = evaluator_mod.load_evaluator(ev_spec["evaluator_spec"], evaluator_ref=ev_ref)
     assert isinstance(loaded_eval, evaluator_mod.ScriptEvaluator)
@@ -95,17 +109,19 @@ def test_pr_service_explicit_dispatch_command_and_no_steer(tmp_path: Path) -> No
     doc = _sample_declaration()
     doc["pr_service"]["steer_retained"] = False
     resolved = resolve_extends(doc, base_dir=tmp_path)
-    em_spec = {d.kind: d for d in expand_reviewer_loop(resolved)}["emitter"].spec
-    assert "--steer-retained" not in em_spec["command"]
-    assert "--dispatch-command" not in em_spec["command"]
+    em_spec: dict[str, Any] = dict({d.kind: d for d in expand_reviewer_loop(resolved)}["emitter"].spec)
+    em_cmd: list[str] = em_spec["command"]
+    assert "--steer-retained" not in em_cmd
+    assert "--dispatch-command" not in em_cmd
 
     doc2 = _sample_declaration()
     doc2["pr_service"]["dispatch_command"] = "/usr/local/bin/agent-dispatch"
     resolved2 = resolve_extends(doc2, base_dir=tmp_path)
-    em_spec2 = {d.kind: d for d in expand_reviewer_loop(resolved2)}["emitter"].spec
-    assert "--dispatch-command" in em_spec2["command"]
-    assert "/usr/local/bin/agent-dispatch" in em_spec2["command"]
-    assert "--steer-retained" not in em_spec2["command"]
+    em_spec2: dict[str, Any] = dict({d.kind: d for d in expand_reviewer_loop(resolved2)}["emitter"].spec)
+    em_cmd2: list[str] = em_spec2["command"]
+    assert "--dispatch-command" in em_cmd2
+    assert "/usr/local/bin/agent-dispatch" in em_cmd2
+    assert "--steer-retained" not in em_cmd2
 
 
 @pytest.mark.parametrize(
@@ -119,11 +135,129 @@ def test_pr_service_explicit_dispatch_command_and_no_steer(tmp_path: Path) -> No
     ],
 )
 def test_pr_service_validation_rejects_malformed_declarations(
-    tmp_path: Path, mutate: object, match: str,
+    tmp_path: Path, mutate: Callable[[dict[str, Any]], Any], match: str,
 ) -> None:
     doc = _sample_declaration()
-    assert callable(mutate)
     mutate(doc)
     resolved = resolve_extends(doc, base_dir=tmp_path)
     with pytest.raises(RegistrarError, match=match):
         expand_reviewer_loop(resolved)
+
+
+def test_pr_service_runtime_probe_mixed_version_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Old or rolled-back agent-pull-requests rejects `master capabilities --json` -> actionable error.
+    def old_runtime(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 2, "", "invalid choice: 'capabilities'")
+
+    with pytest.raises(RegistrarError, match="upgrade agent-pull-requests"):
+        probe_pr_service_runtime("agent-pull-requests", require_steer_retained=True, runner=old_runtime)
+
+    # Partial runtime missing steer-retained capability -> rejected when required, accepted when optional.
+    partial_doc = json.dumps(
+        {
+            "schema": PR_SERVICE_CAPABILITIES_SCHEMA,
+            "version": 1,
+            "capabilities": sorted(BASE_PR_SERVICE_CAPABILITIES),
+        }
+    )
+
+    def partial_runtime(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, partial_doc, "")
+
+    with pytest.raises(RegistrarError, match=STEER_RETAINED_CAPABILITY):
+        probe_pr_service_runtime("agent-pull-requests", require_steer_retained=True, runner=partial_runtime)
+    assert BASE_PR_SERVICE_CAPABILITIES <= probe_pr_service_runtime(
+        "agent-pull-requests", require_steer_retained=False, runner=partial_runtime,
+    )
+
+    # New/new runtime succeeds and declaration_to_registration enforces the probe on enrollment.
+    full_doc = json.dumps(
+        {
+            "schema": PR_SERVICE_CAPABILITIES_SCHEMA,
+            "version": 1,
+            "capabilities": sorted(BASE_PR_SERVICE_CAPABILITIES | {STEER_RETAINED_CAPABILITY}),
+        }
+    )
+    resolved = resolve_extends(_sample_declaration(), base_dir=tmp_path)
+    emitter_decl = next(d for d in expand_reviewer_loop(resolved) if d.kind == "emitter")
+
+    monkeypatch.setattr(
+        "agent_dispatch.pr_reviewer_loops.subprocess.run",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 2, "", "unsupported"),
+    )
+    with pytest.raises(RegistrarError, match="upgrade agent-pull-requests"):
+        declaration_to_registration(emitter_decl, machine="worker-host")
+
+    monkeypatch.setattr(
+        "agent_dispatch.pr_reviewer_loops.subprocess.run",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, full_doc, ""),
+    )
+    reg = declaration_to_registration(emitter_decl, machine="worker-host")
+    assert reg["kind"] == "emitter"
+    assert verify_pr_service_emitter_spec(reg["spec"], runner=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, full_doc, "")) is not None
+
+
+def test_queue_relevance_snapshot_carries_payload_inline_for_pr_reviewer_checks(
+    tmp_path: Path,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    descriptor = json.dumps(
+        {
+            "kind": "pr-reviewer-action",
+            "version": 1,
+            "identity": {
+                "namespace": "ns-1",
+                "provider": "gitea",
+                "endpoint": "https://forge.example",
+                "account": "bot-reviewer",
+                "repo": "owner/project",
+            },
+            "reviewer": "bot-reviewer",
+            "pr_number": 55,
+            "action": "initial_verdict",
+            "reason": "author_create",
+            "candidate": {"head": "a" * 40, "base": "b" * 40},
+            "cause": {"event_id": "ev-1", "since": 1000},
+            "observed_at": 1000,
+            "expires_at": 2800,
+        }
+    )
+    task = queue.create(
+        title="Review owner/project#55: initial_verdict",
+        prompt="Follow charter",
+        repo="forge.example/owner/project",
+        labels=["repo-charter-review", "pr-review"],
+        dedup_key="pr-review:abc",
+        payload_inline=descriptor,
+        source="pr-service",
+        origin_ref="repo-charter-review-source",
+    )
+    task_id = str(getattr(task, "id"))
+    snap = queue.relevance_snapshot(task_id)
+    assert snap["payload_inline"] == descriptor
+    assert snap["dedup_key"] == "pr-review:abc"
+
+    # End-to-end check: queue-generated snapshot feeds directly into agent-pull-requests check_retained_tasks().
+    from agent_pull_requests.master_emitter_lifecycle import (
+        ReviewerLifecycleScope,
+        check_retained_tasks,
+    )
+
+    class _Master:
+        def query(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "identity": json.loads(descriptor)["identity"],
+                "inventory": {"outcome": "complete", "observed_at": 1500, "pages": 1},
+                "pulls": [{"number": 55, "observed_at": 1500, "facts": {"pr_state": "closed", "merged": True}}],
+            }
+
+    res = check_retained_tasks(
+        _Master(),
+        ReviewerLifecycleScope(target="project", reviewer="bot-reviewer"),
+        {"version": 1, "tasks": [{"receipt": {"task_id": task_id}, "snapshot": snap}]},
+        clock=lambda: 1600.0,
+    )
+    assert res["observations"][0]["task_id"] == task_id
+    assert res["observations"][0]["verdict"] == "obsolete"

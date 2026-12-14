@@ -203,6 +203,8 @@ class QueueRelevanceMixin:
                 "revision": _revision(conn, task_id), "status": task.status,
                 "custody": _custody(conn, task),
                 "closeout": closeout_detail(closeout),
+                **({"dedup_key": task.dedup_key} if task.dedup_key else {}),
+                **({"payload_inline": task.payload_inline} if task.payload_inline else {}),
                 **({
                     "registration_id": registration.registration_id,
                     "registration_revision": registration_revision(conn),

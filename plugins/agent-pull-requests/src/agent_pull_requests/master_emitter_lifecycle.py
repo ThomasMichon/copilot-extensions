@@ -123,15 +123,32 @@ def _query_pr_state(
 
 def _classify_pr_entry(
     entry: dict[str, Any] | None,
+    *,
+    now: int,
+    max_age_seconds: int,
 ) -> tuple[str, str]:
-    """Return ``(state_class, detail)`` in ``('merged', 'closed', 'open', 'unknown')``."""
+    """Return ``(state_class, detail)`` in ``('merged', 'closed', 'open', 'unknown')``.
+
+    Mirrors ``master_federation.py``: reject errored PR entries, treat merged PRs
+    as irreversibly terminal, and require fresh per-PR ``observed_at`` timestamps
+    for all non-merged PRs (open or closed-unmerged, which can still reopen).
+    """
     if not isinstance(entry, dict):
         return "unknown", "pr_not_in_master_cache"
+    if entry.get("error"):
+        return "unknown", "pr_observation_error"
     facts = entry.get("facts")
     if not isinstance(facts, dict):
         return "unknown", "pr_facts_unavailable"
     if facts.get("merged") is True:
         return "merged", "pr_merged"
+    pr_observed = entry.get("observed_at")
+    if (
+        not isinstance(pr_observed, (int, float))
+        or isinstance(pr_observed, bool)
+        or not 0 <= now - float(pr_observed) <= max_age_seconds
+    ):
+        return "unknown", "pr_observation_stale"
     pr_state = str(facts.get("pr_state") or "").casefold()
     if pr_state == "closed":
         return "closed", "pr_closed_unmerged"
@@ -168,7 +185,10 @@ def check_retained_tasks(
         if not isinstance(task_id, str) or not task_id.strip():
             raise MasterUnavailableError("invalid_retained_relevance_task")
 
-        pr_number, task_identity, desc_error = _extract_descriptor(snapshot, scope)
+        pr_source: dict[str, Any] = snapshot
+        if not snapshot.get("payload_inline") and isinstance(item.get("receipt"), dict):
+            pr_source = item["receipt"]
+        pr_number, task_identity, desc_error = _extract_descriptor(pr_source, scope)
         if desc_error is not None or pr_number is None or task_identity is None:
             observations.append(
                 {
@@ -218,7 +238,9 @@ def check_retained_tasks(
             )
             continue
 
-        state_class, detail = _classify_pr_entry(entry)
+        state_class, detail = _classify_pr_entry(
+            entry, now=int(clock()), max_age_seconds=scope.max_age_seconds,
+        )
         repo = live_identity["repo"]
         ref = f"pr-master:{scope.target}#{pr_number}@{inv_observed}"
         if state_class in ("merged", "closed"):
@@ -263,7 +285,9 @@ def evaluate_reviewer_event(
     if live_identity != task_identity:
         return {"decision": "noop", "reason": "master_identity_changed"}
 
-    state_class, detail = _classify_pr_entry(entry)
+    state_class, detail = _classify_pr_entry(
+        entry, now=int(clock()), max_age_seconds=scope.max_age_seconds,
+    )
     repo = live_identity["repo"]
     if state_class == "merged":
         return {"decision": "confirm", "reason": f"pr_merged: {repo}#{pr_number}"}

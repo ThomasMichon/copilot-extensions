@@ -154,12 +154,30 @@ def _emit(args: argparse.Namespace, payload: dict[str, Any], *, code: int = 0) -
     return code
 
 
+MASTER_CLI_CAPABILITIES_SCHEMA = "agent-pull-requests.master-cli-capabilities"
+MASTER_CLI_CAPABILITIES: tuple[str, ...] = (
+    "emit-reviewer/v1",
+    "emit-reviewer-check-retained/v1",
+    "emit-reviewer-steer-retained/v1",
+    "evaluate-reviewer/v1",
+)
+
+
 def run_master_command(
     args: argparse.Namespace, *, state_root: Path | None = None,
 ) -> int:
     try:
-        client = _require_client(args, state_root=state_root)
         sub = args.master_command
+        if sub == "capabilities":
+            return _emit(
+                args,
+                {
+                    "schema": MASTER_CLI_CAPABILITIES_SCHEMA,
+                    "version": 1,
+                    "capabilities": list(MASTER_CLI_CAPABILITIES),
+                },
+            )
+        client = _require_client(args, state_root=state_root)
         if sub == "health":
             return _emit(args, client.health())
         if sub == "query":
@@ -334,6 +352,13 @@ def add_parser(subparsers: Any) -> None:
     health.add_argument("--master-config", default=None, help=cfg_help)
     health.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     health.set_defaults(handler=_cmd_master)
+
+    caps = master_sub.add_parser(
+        "capabilities",
+        help="declare offline CLI capabilities supported by this agent-pull-requests runtime",
+    )
+    caps.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    caps.set_defaults(handler=_cmd_master)
 
     query = master_sub.add_parser("query", help="query cached PR state from the upstream master")
     query.add_argument("--target", required=True, help="configured master target slug")

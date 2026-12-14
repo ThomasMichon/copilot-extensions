@@ -9,12 +9,26 @@ command wiring.
 
 from __future__ import annotations
 
+import json
 import math
-from collections.abc import Mapping
+import subprocess
+from collections.abc import Callable, Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
+from agent_procutil import no_window_kwargs
+
 from .registrar import RegistrarError
+
+PR_SERVICE_CAPABILITIES_SCHEMA = "agent-pull-requests.master-cli-capabilities"
+BASE_PR_SERVICE_CAPABILITIES = frozenset(
+    {
+        "emit-reviewer/v1",
+        "emit-reviewer-check-retained/v1",
+        "evaluate-reviewer/v1",
+    }
+)
+STEER_RETAINED_CAPABILITY = "emit-reviewer-steer-retained/v1"
 
 _PR_SERVICE_KEYS = frozenset(
     {
@@ -280,3 +294,97 @@ def synthesize_pr_service_reviewer_loop(data: Mapping[str, Any]) -> dict[str, An
     expanded["evaluator"] = evaluator
     expanded["pool"] = pool
     return expanded
+
+
+def probe_pr_service_runtime(
+    apr_command: str,
+    *,
+    require_steer_retained: bool = False,
+    runner: Callable[..., Any] | None = None,
+    timeout: float = 10.0,
+) -> frozenset[str]:
+    """Verify the selected executing ``agent-pull-requests`` runtime supports required flags.
+
+    Probes ``<apr_command> master capabilities --json`` rather than trusting
+    package-version strings or latest payload metadata. Raises an actionable
+    :class:`RegistrarError` when the runtime is absent, older, rolled back, or
+    missing required capabilities so provider-first rollout is enforced.
+    """
+    required = set(BASE_PR_SERVICE_CAPABILITIES)
+    if require_steer_retained:
+        required.add(STEER_RETAINED_CAPABILITY)
+    run_fn = subprocess.run if runner is None else runner
+    try:
+        completed = run_fn(
+            [apr_command, "master", "capabilities", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+            **no_window_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RegistrarError(
+            f"pr_service runtime {apr_command!r} could not be probed ({exc}); "
+            "install or upgrade agent-pull-requests before enabling this reviewer loop "
+            "(provider-first rollout)"
+        ) from exc
+    if completed.returncode != 0:
+        raise RegistrarError(
+            f"pr_service runtime {apr_command!r} rejected `master capabilities --json` "
+            f"(exit {completed.returncode}); upgrade agent-pull-requests to a build "
+            f"advertising {sorted(required)} before enabling this reviewer loop "
+            "(provider-first rollout)"
+        )
+    try:
+        payload = json.loads(str(completed.stdout or ""))
+    except ValueError as exc:
+        raise RegistrarError(
+            f"pr_service runtime {apr_command!r} returned non-JSON capabilities; "
+            "upgrade agent-pull-requests before enabling this reviewer loop"
+        ) from exc
+    if (
+        not isinstance(payload, dict)
+        or payload.get("schema") != PR_SERVICE_CAPABILITIES_SCHEMA
+        or type(payload.get("version")) is not int
+        or payload.get("version") != 1
+        or not isinstance(payload.get("capabilities"), list)
+        or any(not isinstance(item, str) for item in payload["capabilities"])
+    ):
+        raise RegistrarError(
+            f"pr_service runtime {apr_command!r} returned an unsupported capability "
+            "declaration; upgrade agent-pull-requests before enabling this reviewer loop"
+        )
+    advertised = frozenset(payload["capabilities"])
+    missing = sorted(required - advertised)
+    if missing:
+        raise RegistrarError(
+            f"pr_service runtime {apr_command!r} lacks required capabilities {missing}; "
+            "upgrade agent-pull-requests before enabling this reviewer loop "
+            "(provider-first rollout)"
+        )
+    return advertised
+
+
+def verify_pr_service_emitter_spec(
+    spec: Mapping[str, Any],
+    *,
+    runner: Callable[..., Any] | None = None,
+) -> frozenset[str] | None:
+    """Probe the selected runtime for any ``source: pr-service`` emitter spec."""
+    if spec.get("source") != "pr-service":
+        return None
+    command = spec.get("command")
+    if (
+        not isinstance(command, (list, tuple))
+        or len(command) < 3
+        or not isinstance(command[0], str)
+        or command[1] != "master"
+        or command[2] != "emit-reviewer"
+    ):
+        return None
+    return probe_pr_service_runtime(
+        command[0],
+        require_steer_retained="--steer-retained" in command,
+        runner=runner,
+    )
