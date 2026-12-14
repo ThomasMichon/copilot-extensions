@@ -768,8 +768,12 @@ def validate_promoted_directory(
         marketplace_rel = manifest.get("marketplace_dir")
         if marketplace_rel is not None:
             marketplace_path = _validate_marketplace_directory(
-                target / marketplace_rel, content_root=content_root,
+                target / marketplace_rel, content_root=target,
             )
+            if generation_rel is not None and marketplace_path.resolve() == target.resolve():
+                raise PromotedFootprintError(
+                    f"Promoted-footprint marketplace_dir must name a subdirectory inside footprint: {marketplace_path}"
+                )
         for app in manifest["apps"]:
             candidates = (content_root / "apps" / app, content_root / "footprint" / "apps" / app)
             found = None

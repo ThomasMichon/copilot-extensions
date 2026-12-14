@@ -342,7 +342,11 @@ def _validate_footprint(directory: Path) -> PromotedMarketplaceOverride:
             )
         _validate_relative_path(marketplace_rel, field="marketplace_dir")
         marketplace_path = directory / marketplace_rel
-        plugins = _validate_marketplace_dir(marketplace_path, content_root=content_root)
+        if generation_dir is not None and marketplace_path.resolve() == resolved_root:
+            raise PromotedOverrideError(
+                f"Promoted-footprint marketplace_dir must name a subdirectory inside footprint: {marketplace_path}"
+            )
+        plugins = _validate_marketplace_dir(marketplace_path, content_root=directory)
         return PromotedMarketplaceOverride(
             footprint_root=resolved_root,
             generation_root=content_root.resolve(),

@@ -144,7 +144,8 @@ def test_promote_local_exports_complete_materialized_marketplace_and_validates_m
     assert result["action"] == "promoted"
     root_manifest = result["manifest"]
     gen_rel = root_manifest["generation_dir"]
-    assert root_manifest["marketplace_dir"] == f"{gen_rel}/marketplace"
+    # Root manifest exposes the constant, persistent `<output>/marketplace` path (no GUID/SHA churn).
+    assert root_manifest["marketplace_dir"] == "marketplace"
     assert root_manifest["composition_tree"] == comp_tree
 
     gen_root = output / gen_rel
@@ -153,8 +154,9 @@ def test_promote_local_exports_complete_materialized_marketplace_and_validates_m
 
     validated = promoted_footprint.validate_promoted_directory(output)
     market_dir = promoted_footprint.promoted_marketplace_dir(output, validated)
-    assert market_dir == gen_root / "marketplace"
+    assert market_dir == output / "marketplace"
     assert validated["marketplace_root"] == str(market_dir)
+    assert (gen_root / "marketplace" / ".github" / "plugin" / "marketplace.json").is_file()
 
     # Full payload for BOTH runtime and payload-only plugins is present, including
     # the generated asset that exists ONLY in composition_tree (not dev_commit).
@@ -340,6 +342,43 @@ def test_export_marketplace_fails_closed_on_missing_plugin_json_vendor_pointer_a
             staged=staged3,
             deadline=time.monotonic() + 60.0,
         )
+
+
+def test_persistent_marketplace_path_remains_constant_after_generation_pruning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _main_commit, _dev_commit = base_tests._make_repo(tmp_path)
+    dev_v1 = _write_full_marketplace(repo)
+    base_tests._install_fake_pipeline(monkeypatch)
+    output = tmp_path / "promoted"
+
+    res1 = producer.promote_local(
+        repo, output, commit=dev_v1, apps=("demo-app",), uv="/fake/uv", retain_retired_seconds=0.0,
+    )
+    assert res1["action"] == "promoted"
+    gen1_rel = res1["manifest"]["generation_dir"]
+    assert res1["manifest"]["marketplace_dir"] == "marketplace"
+    constant_mp = output / "marketplace"
+    assert (constant_mp / ".github" / "plugin" / "marketplace.json").is_file()
+
+    # Advance dev to v2 and promote with retain_retired_seconds=0 so gen1 is pruned immediately.
+    (repo / "plugins" / "efforts" / "skills" / "planning-efforts" / "SKILL.md").write_text(
+        "# Planning v2\n", encoding="utf-8",
+    )
+    dev_v2 = base_tests._commit(repo, "Update efforts skill to v2")
+    res2 = producer.promote_local(
+        repo, output, commit=dev_v2, apps=("demo-app",), uv="/fake/uv", retain_retired_seconds=0.0,
+    )
+    assert res2["action"] == "promoted"
+    assert res2["manifest"]["marketplace_dir"] == "marketplace"
+    assert not (output / gen1_rel).exists(), "expected gen1 to be pruned"
+    # Constant <output>/marketplace path NEVER changed and now serves v2!
+    assert (constant_mp / "plugins" / "efforts" / "skills" / "planning-efforts" / "SKILL.md").read_text(
+        encoding="utf-8"
+    ) == "# Planning v2\n"
+    validated = promoted_footprint.validate_promoted_directory(output)
+    assert promoted_footprint.promoted_marketplace_dir(output, validated) == constant_mp
+
 
 
 def test_parse_marketplace_plugins_refuses_overlapping_sources(tmp_path: Path) -> None:

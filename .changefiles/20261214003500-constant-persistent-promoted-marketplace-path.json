@@ -1,0 +1,17 @@
+{
+  "comment": "Publish local promoted-footprint marketplace at a constant persistent <root>/marketplace path instead of volatile generation-ID directories so worktree overlays stay valid across generation pruning",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

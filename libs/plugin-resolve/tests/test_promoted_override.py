@@ -127,6 +127,41 @@ def test_resolve_fails_closed_on_invalid_or_legacy_targets(tmp_path: Path) -> No
     cfg_root = tmp_path / "suite-root"
     cfg_root.mkdir()
 
+    # Constant top-level <root>/marketplace (no GUID/SHA path) resolves cleanly.
+    const_root = tmp_path / "const-fp"
+    const_gen = const_root / "generations" / "g-const"
+    (const_gen / "wheels").mkdir(parents=True)
+    (const_gen / "apps" / "agent-worktrees").mkdir(parents=True)
+    const_mp = const_root / "marketplace"
+    (const_mp / ".github" / "plugin").mkdir(parents=True)
+    (const_mp / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({"name": "copilot-extensions", "plugins": [{"name": "efforts", "source": "./plugins/efforts"}]}),
+        encoding="utf-8",
+    )
+    (const_mp / "plugins" / "efforts").mkdir(parents=True)
+    (const_mp / "plugins" / "efforts" / "plugin.json").write_text('{"name":"efforts"}\n', encoding="utf-8")
+    (const_root / "promoted-footprint.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.promoted-footprint",
+            "version": 1,
+            "kind": "local-promotion",
+            "source_commit": "a" * 40,
+            "source_tree": "b" * 40,
+            "apps": ["agent-worktrees"],
+            "generation_dir": "generations/g-const",
+            "wheels_dir": "generations/g-const/wheels",
+            "marketplace_dir": "marketplace",
+        }),
+        encoding="utf-8",
+    )
+    resolved_const = resolve_promoted_marketplace_override(
+        env={"COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT": str(const_root)},
+        root=cfg_root,
+    )
+    assert resolved_const is not None
+    assert resolved_const.marketplace_dir == const_mp.resolve()
+    assert resolved_const.marketplace_definition()["source"]["path"] == const_mp.resolve().as_posix()
+
     # Legacy generation missing marketplace_dir fails closed.
     legacy = _make_footprint(tmp_path / "legacy", include_marketplace_dir=False)
     with pytest.raises(PromotedOverrideError, match="marketplace_dir"):

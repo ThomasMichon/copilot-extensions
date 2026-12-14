@@ -398,7 +398,7 @@ def _existing_matches(
     if not isinstance(composition_tree, str) or _SHA40.fullmatch(composition_tree) is None:
         return None
     expected_marketplace_dir = (
-        f"{gen_dir}/{_MARKETPLACE_DIR}" if expected_marketplace_plugins is not None else None
+        _MARKETPLACE_DIR if expected_marketplace_plugins is not None else None
     )
     if (
         manifest.get("source_commit") != source_commit
@@ -427,6 +427,14 @@ def _existing_matches(
         )
         _marketplace.verify_marketplace(
             gen_root,
+            source_commit=source_commit,
+            source_tree=source_tree,
+            composition_tree=composition_tree,
+            expected_plugins=expected_marketplace_plugins,
+            deadline=deadline,
+        )
+        _marketplace.verify_marketplace(
+            output,
             source_commit=source_commit,
             source_tree=source_tree,
             composition_tree=composition_tree,
@@ -734,6 +742,13 @@ def promote_local(
             generation_path = generations_root / gen_id
             _rename_directory(staged, generation_path, deadline=effective_deadline)
 
+            if marketplace_receipt is not None:
+                _marketplace.publish_persistent_marketplace(
+                    target, generation_path, deadline=effective_deadline,
+                )
+            else:
+                _marketplace.remove_persistent_marketplace(target)
+
             root_manifest: dict[str, Any] = {
                 **common_fields, "generation_dir": generation_rel,
                 "wheels_dir": f"{generation_rel}/{_WHEELS_DIR}",
@@ -741,7 +756,7 @@ def promote_local(
                 "source_dir": f"{generation_rel}/{_SOURCE_DIR}",
                 "applications": root_applications,
                 **(
-                    {"marketplace_dir": f"{generation_rel}/{_MARKETPLACE_DIR}"}
+                    {"marketplace_dir": _MARKETPLACE_DIR}
                     if marketplace_receipt is not None
                     else {}
                 ),

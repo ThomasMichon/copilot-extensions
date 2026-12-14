@@ -377,7 +377,7 @@ def assert_safe_replace_target(output: Path) -> None:
     if not os.path.lexists(manifest_path):
         # Allow recovery only when our explicit ownership breadcrumb is present and no unrelated files exist.
         names = {entry.name for entry in entries}
-        allowed_recovery = {OWNER_MARKER_NAME, GENERATIONS_DIR}
+        allowed_recovery = {OWNER_MARKER_NAME, GENERATIONS_DIR, "marketplace", "marketplace-manifest.json"}
         if (
             OWNER_MARKER_NAME in names
             and names <= allowed_recovery
@@ -539,3 +539,10 @@ def prune_inactive_entries(
                 legacy_marker.unlink(missing_ok=True)
     elif os.path.lexists(legacy_marker):
         legacy_marker.unlink(missing_ok=True)
+    # Remove any leftover temp swap dirs from an interrupted persistent-marketplace swap.
+    try:
+        for entry in list(output.iterdir()):
+            if entry.name.startswith((".marketplace-stage-", ".marketplace-prev-", ".marketplace-manifest.json.")):
+                _remove_entry(entry)
+    except OSError:
+        pass
