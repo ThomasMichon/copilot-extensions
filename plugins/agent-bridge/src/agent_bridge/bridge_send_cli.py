@@ -91,12 +91,16 @@ def send(args: argparse.Namespace) -> None:
         if floor := getattr(args, "min_daemon_protocol", None):
             hold_protocol_floor(client, floor)
         host = getattr(args, "host", None)
-        location: dict[str, Any] = {"hosts": [host]} if host else {"local_only": True}
-        row: dict[str, Any] = client.resolve_bridge(
-            args.target,
-            **location,
-            **_scope(args),
-        )["bridge"]
+        pinned_row = getattr(args, "_pinned_bridge_row", None)
+        if isinstance(pinned_row, dict):
+            row: dict[str, Any] = dict(pinned_row)
+        else:
+            location: dict[str, Any] = {"hosts": [host]} if host else {"local_only": True}
+            row = client.resolve_bridge(
+                args.target,
+                **location,
+                **_scope(args),
+            )["bridge"]
     except (BridgeClientError, BridgeConnectionError) as exc:
         _refuse(args, "bridge_selection_unavailable", str(exc))
     native = row.get("session_id")

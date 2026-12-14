@@ -43,6 +43,27 @@
       "introduced_on": "2026-12-12",
       "bake_days": 14,
       "summary": "Enforce automatic source-worktree and agent-worktree attribution on PR/issue descriptions and comments, and restore attribution on description rewrites"
+    },
+    {
+      "guid": "8d4c62f9-1b73-4e85-9a24-7c0f5e3b6190",
+      "component": "agent-pull-requests",
+      "introduced_on": "2026-12-13",
+      "bake_days": 14,
+      "summary": "Enable agent-pull-requests [DATA] --format jsonl streaming, [PROC] --dry-run plans, scoped --key idempotency, outbound @mention sanitization, MIGRATION_MAP re-learning, and $CE_JOB_ID artifact capture"
+    },
+    {
+      "guid": "3f7a1c84-5e29-4b10-9d63-8a4e2f7c1b50",
+      "component": "agent-dispatch",
+      "introduced_on": "2026-12-13",
+      "bake_days": 14,
+      "summary": "Enable agent-dispatch [DATA] --format streaming, [PROC] --dry-run plans, coordinator-reconciled --key idempotency, task noun-verb routing, bind --allocate parent claims, MIGRATION_MAP re-learning, and $CE_JOB_ID artifact capture"
+    },
+    {
+      "guid": "6c2e94b1-8d37-4f52-a190-3e7b5c8d2a14",
+      "component": "agent-bridge",
+      "introduced_on": "2026-12-13",
+      "bake_days": 14,
+      "summary": "Enable agent-bridge [DATA] --format streaming, session feed NDJSON streaming, [PROC] --dry-run plans, receiver-reconciled --key idempotency, session noun-verb routing, MIGRATION_MAP re-learning, and $CE_JOB_ID artifact capture"
     }
   ]
 }

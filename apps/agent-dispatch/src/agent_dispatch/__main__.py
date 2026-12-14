@@ -148,6 +148,7 @@ from .task_query_cli import (  # noqa: F401 -- re-exported for existing call sit
     _cmd_find,
     _cmd_inbox,
     _cmd_list,
+    register_doctor_command,
     register_list_command,
     _cmd_lookup,
     _cmd_mcp,
@@ -691,52 +692,11 @@ def build_parser() -> argparse.ArgumentParser:
     from .category_cli import register_category_commands
     register_category_commands(sub, client_factory=_client, scope_repo=_scope_repo)
 
-    register_list_command(sub, handler=_cmd_list)
+    from .cli_convergence import add_format_flag, register_bind_command
 
-    p = sub.add_parser(
-        "doctor",
-        help="diagnose held/suspended/queued-with-a-reservation tasks: "
-        "distinguish a confirmed-orphaned task (its worktree provably gone), "
-        "a queued task still carrying a failed prior spawn attempt "
-        "(#5209), from ordinary in-flight work or merely ambiguous "
-        "liveness, and (with --repair) unbind + re-queue only the "
-        "confirmed-orphaned ones",
-    )
-    p.add_argument(
-        "--task",
-        help="diagnose exactly this one task id (any status), instead of "
-        "sweeping --repo/--label",
-    )
-    p.add_argument(
-        "--repo", help="lane to examine (local name or remote URL); default: calling repo"
-    )
-    p.add_argument("--label", help="only examine tasks carrying this label")
-    p.add_argument("--limit", type=int, default=200)
-    p.add_argument(
-        "--check-live-sessions",
-        action="store_true",
-        help="walk each task's full reservation history and probe every "
-        "attempt's embody-session liveness by session id -- reports "
-        "'earlier_attempt_live' when an earlier attempt is live but shadowed "
-        "by a later dead/unknown one. Opt-in (probes the bridge per attempt).",
-    )
-    p.add_argument(
-        "--stale-lease-seconds",
-        type=float,
-        default=3600.0,
-        help="how long a 'started' task's lease may sit expired with no "
-        "reported activity before flagging it stale_lease (advisory only, "
-        "never auto-repaired; default: 3600 == agent_dispatch.doctor."
-        "DEFAULT_STALE_LEASE_GRACE_SECONDS)",
-    )
-    p.add_argument(
-        "--repair",
-        action="store_true",
-        help="unbind + re-queue every task diagnosed orphaned_worktree_gone "
-        "(fails its stale reservation, then releases/yields the task back "
-        "to queued); every other diagnosis is left untouched",
-    )
-    p.set_defaults(func=_cmd_doctor)
+    register_list_command(sub, handler=_cmd_list)
+    register_doctor_command(sub, handler=_cmd_doctor)
+    register_bind_command(sub)
 
     p = sub.add_parser(
         "inbox",
@@ -786,6 +746,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--label")
     p.add_argument("--limit", type=int, default=200)
+    add_format_flag(p)
     p.set_defaults(func=_cmd_inbox)
 
     p = sub.add_parser("lookup", help="exact repo-scoped live task lookup by dedup key")
@@ -800,6 +761,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--repo", help="lane to search (local name or remote URL); default: calling repo"
     )
     p.add_argument("--limit", type=int, default=50)
+    add_format_flag(p)
     p.set_defaults(func=_cmd_find)
 
     p = sub.add_parser(
@@ -813,6 +775,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--repo", help="lane to sweep (local name or remote URL); default: calling repo"
     )
     p.add_argument("--limit", type=int, default=500)
+    add_format_flag(p)
     p.set_defaults(func=_cmd_sweep)
 
     p = sub.add_parser("show", help="show one task")
@@ -823,6 +786,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="also include the task's durable attachment history "
         "(every session that has ever attached, newest first)",
     )
+    add_format_flag(p)
     p.set_defaults(func=_cmd_show)
 
     p = sub.add_parser(
@@ -967,11 +931,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=source_start)
 
+    from .cli_convergence import augment_lifecycle_and_events_parsers
+
+    augment_lifecycle_and_events_parsers(sub, core=sys.modules[__name__])
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .cli_convergence import maybe_handle_dry_run, rewrite_legacy_argv
+
+    argv = rewrite_legacy_argv(argv)
     args = build_parser().parse_args(argv)
+    dry_rc = maybe_handle_dry_run(args, sys.modules[__name__])
+    if dry_rc is not None:
+        return dry_rc
     try:
         from .task_worker_cli import run_task_worker, task_worker
 

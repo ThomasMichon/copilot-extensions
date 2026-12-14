@@ -514,7 +514,7 @@ from .session_targeting_cli import (  # noqa: F401
     _read_prompt_from_file,
     _resolve_prompt,
     _resolve_target,
-    _submit_and_stream,
+    _submit_and_stream as _submit_and_stream,
     _write_session_id_file,
     register_session_targeting_commands,
 )
@@ -596,18 +596,24 @@ def build_parser() -> argparse.ArgumentParser:
     register_relationship(sub)
     from .receiving_cli import register as register_receiving_support
     register_receiving_support(sub)
+    from .cli_convergence import augment_bridge_parser
+    augment_bridge_parser(sub)
     return parser
 
 
 def main(argv: list[str] | None = None) -> None:
+    from .cli_convergence import maybe_handle_dry_run, rewrite_legacy_argv
     from .posix_fd_state import scrub_posix_fd_state
 
     # An SSH-hosted carrier/daemon must not pass sshd's descriptor carrier on.
     scrub_posix_fd_state()
+    argv = rewrite_legacy_argv(argv)
     parser = build_parser()
     args = parser.parse_args(argv)
     _set_project_override(getattr(args, "project", None))
     _guard_project_scope(parser, args)
+    if maybe_handle_dry_run(args):
+        return
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s: %(message)s")
 

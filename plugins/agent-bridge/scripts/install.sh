@@ -1990,6 +1990,7 @@ _install_slot_build() {
             --reinstall-package agent-configuration-layers --refresh-package agent-configuration-layers \
             --reinstall-package agent-repository-policy --refresh-package agent-repository-policy \
             --reinstall-package agent-venue-copilot --refresh-package agent-venue-copilot \
+            --reinstall-package agent-cli-core --refresh-package agent-cli-core \
             --reinstall-package agent-killswitch --refresh-package agent-killswitch \
             --reinstall-package agent-plugin-resolve --refresh-package agent-plugin-resolve \
             --reinstall-package agent-dropin-registry --refresh-package agent-dropin-registry \
@@ -2699,6 +2700,7 @@ _update_core() {
             --reinstall-package agent-configuration-layers --refresh-package agent-configuration-layers \
             --reinstall-package agent-repository-policy --refresh-package agent-repository-policy \
             --reinstall-package agent-venue-copilot --refresh-package agent-venue-copilot \
+            --reinstall-package agent-cli-core --refresh-package agent-cli-core \
             --reinstall-package agent-killswitch --refresh-package agent-killswitch \
             --reinstall-package agent-plugin-resolve --refresh-package agent-plugin-resolve \
             --reinstall-package agent-dropin-registry --refresh-package agent-dropin-registry \

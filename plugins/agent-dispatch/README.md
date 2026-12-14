@@ -4,6 +4,23 @@ Start with [how an automated task runs](../../docs/agent-lifecycle/README.md)
 for the cross-plugin map, or the [Dispatch state model](#state-model) for
 the difference between a task, a reservation and a worker.
 
+### `[DATA]` / `[PROC]` CLI Convergence (`agent-cli-core`)
+
+Behind KillSwitch GUID `3f7a1c84-5e29-4b10-9d63-8a4e2f7c1b50` (and subsystem
+`agent-dispatch`):
+- **`[DATA]` streaming (`--format {table,json,jsonl}`):** `list`, `inbox`,
+  `find`, `sweep`, `show`, and `events` emit NDJSON (`jsonl`), human tables
+  (`table`), or default pretty JSON (`json`).
+- **`[PROC]` previews & idempotency:** `create`, `propose`, `claim`, `bind`,
+  `complete`, `yield`, `release`, and `abandon` support `--dry-run` plans;
+  `create --key <k>` enforces OS-locked SQLite-WAL receipt replay with
+  coordinator `lookup_dedup` reconciliation (`created: false` on replay); and
+  `bind <id> --allocate` binds a task and records outbound claims on
+  `$CE_PARENT_CLAIM_REF` plus `$CE_JOB_ID` emergent artifacts.
+- **Noun-verb & `MIGRATION_MAP` re-learning:** `task <verb>` routes to canonical
+  task commands, while legacy aliases (`enqueue`, `task-list`, `task-create`,
+  etc.) emit `[CLI-RELEARN]` on `stderr` and forward automatically.
+
 See the [configuration reference](docs/configuration.md) for coordinator
 environment, reusable registrar/identity fields and configuration boundaries.
 Windows scheduling is optional and separate from service capability; see

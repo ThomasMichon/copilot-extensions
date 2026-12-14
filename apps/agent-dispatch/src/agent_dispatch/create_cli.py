@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 import sys
 import uuid
-import subprocess
 from types import ModuleType
 from typing import Any, cast
 
@@ -26,6 +27,14 @@ _REPO_UNRESOLVED = (
 
 
 def _cmd_create(args: argparse.Namespace) -> int:
+    if getattr(args, "idem_key", None) is not None:
+        from .cli_convergence import run_keyed_or_tracked_create
+
+        return run_keyed_or_tracked_create(args, _core(), _cmd_create_unkeyed)
+    return _cmd_create_unkeyed(args)
+
+
+def _cmd_create_unkeyed(args: argparse.Namespace) -> int:
     if (
         getattr(args, "execution_mode", "legacy") == "coordination"
         and getattr(args, "spawn", False)
@@ -140,6 +149,9 @@ def _cmd_create(args: argparse.Namespace) -> int:
             return 2
         labels.extend(criteria)
     with _core()._client(args) as c:
+        before_rpc = getattr(args, "_before_create_rpc", None)
+        if callable(before_rpc):
+            before_rpc()
         task = c.create(
             args.title,
             repo=repo,
@@ -175,10 +187,19 @@ def _cmd_create(args: argparse.Namespace) -> int:
             done_criteria=args.done_criteria,
             not_before=args.not_before,
             claim_as=claim_as,
+            creation_intent=getattr(args, "_creation_intent", None),
         )
-    from .client_authority import qualify_task
+        create_disposition = getattr(c, "last_create_disposition", None)
+        from .client_authority import qualify_task
 
-    task = qualify_task(args, task)
+        task = qualify_task(args, task)
+        on_created = getattr(args, "_on_task_created", None)
+        if callable(on_created):
+            task = cast(dict[str, Any], on_created(task, create_disposition, c))
+        elif getattr(args, "idem_key", None) is None and os.environ.get("CE_JOB_ID", "").strip():
+            from .cli_convergence import record_created_task_artifact
+
+            record_created_task_artifact(str(repo), task)
     if claim_as is not None:
         # Signal whether THIS call won the create-and-claim (mine now) or lost the
         # dedup race (the subject was already taken by someone else).
@@ -284,6 +305,7 @@ def _spawn_worker_for(args: argparse.Namespace, task: dict[str, Any]) -> None:
     be taken (one already exists), this returns without spawning.
     """
     task_id = task["id"]
+    args._spawn_phase_settled = False
     reserved_by = f"cli:{uuid.uuid4().hex[:8]}"
     # Resolve (and validate) the worker's coordinator routing BEFORE reserving,
     # so an invalid raw --url target fails loud without leaking a reservation.
@@ -314,6 +336,7 @@ def _spawn_worker_for(args: argparse.Namespace, task: dict[str, Any]) -> None:
             raise SystemExit(1) from exc
         return
     if not resp.get("reserved"):
+        args._spawn_phase_settled = True
         res = resp.get("reservation", {})
         print(
             f"agent-dispatch: --spawn skipped -- task {task_id} already has an "
@@ -369,11 +392,15 @@ def _spawn_worker_for(args: argparse.Namespace, task: dict[str, Any]) -> None:
         if isinstance(exc, SpawnPreparationPending):
             with _core()._client(args) as c:
                 deferred = defer_pending_creation(c, key, exc)
+        if not deferred:
+            args._spawn_phase_settled = True
         action = "allocation pending; replay retained creation key" if deferred else "workspace retained for repair"
         print(f"agent-dispatch: {action}: {exc}", file=sys.stderr)
         return
     except (DispatchError, embody.EmbodyUnavailable, bridge.BridgeUnavailable) as exc:
-        if prepared is None or ownership != "created":
+        if prepared is not None and ownership == "created":
+            args._spawn_phase_settled = True
+        else:
             try:
                 with _core()._client(args) as c:
                     c.fail_spawn(key, detail=f"worktree create failed: {exc}")
@@ -423,6 +450,7 @@ def _spawn_worker_for(args: argparse.Namespace, task: dict[str, Any]) -> None:
                         startup_complete=True,
                         startup_revision=reservation.get("startup_revision"),
                     )
+                    args._spawn_phase_settled = True
     except DispatchError:
         # Best-effort bookkeeping -- the spawn itself already ran and was
         # reported; a coordinator hiccup here must not crash `create`.
@@ -558,6 +586,7 @@ def _spawn_ordinary_worker(
             raise SystemExit(1)
         result, _, handle = spawned
         if handle.get("retained"):
+            args._spawn_phase_settled = True
             print(f"agent-dispatch: reservation {key} retained for explicit repair: {result.stderr}", file=sys.stderr)
         elif handle.get("deferred"):
             client.defer_spawn(key, detail=result.stderr)
@@ -570,6 +599,7 @@ def _spawn_ordinary_worker(
                                 session_info=handle["session_info"], startup_complete=True,
                                 startup_revision=reservation.get("startup_revision"))
             published = True
+            args._spawn_phase_settled = True
             if not args.run_async:
                 observation = ordinary_bridge.observe(handle)
                 if observation.returncode:
@@ -823,6 +853,15 @@ def _create_args_parent() -> argparse.ArgumentParser:
         action="store_true",
         help="with --spawn, don't wait for the worker (fire-and-forget)",
     )
+    from .cli_convergence import add_dry_run_flag
+
+    cp.add_argument(
+        "--key",
+        dest="idem_key",
+        default=None,
+        help="[PROC] scoped idempotency key (sets --dedup-key and validates parameter match)",
+    )
+    add_dry_run_flag(cp)
     return cp
 
 def register_create_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
