@@ -673,6 +673,178 @@ def test_pane_mutations_fail_closed_if_lookup_mux_disappears(
     assert seen_pane_envs == [None, "99"]
 
 
+def test_wezterm_open_pane_cold_starts_past_dead_leftover_gui_sock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wez_dir = tmp_path / "xdg" / "wezterm"
+    wez_dir.mkdir(parents=True)
+    dead_sock = wez_dir / "gui-sock-47632"
+    live_sock = wez_dir / "gui-sock-51234"
+    _make_mock_sock(dead_sock)
+    fake_bin = tmp_path / "wezterm"
+    fake_bin.write_text("stub", encoding="utf-8")
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "xdg"))
+    monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
+
+    calls: list[tuple[list[str], str | None]] = []
+
+    def cold_start_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        env = kwargs.get("env")
+        sock = env.get("WEZTERM_UNIX_SOCKET") if isinstance(env, dict) else None
+        calls.append((list(argv), sock))
+        if sock == str(dead_sock.resolve()):
+            return subprocess.CompletedProcess(argv, 1, "", "failed to connect to Socket")
+        if "spawn" in argv:
+            _make_mock_sock(live_sock)
+            return subprocess.CompletedProcess(argv, 0, "12\n", "")
+        if "set-tab-title" in argv:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "list" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                json.dumps([{"pane_id": 12, "tab_id": 3, "window_id": 1, "title": "sh", "tab_title": "[win] wt-1"}]),
+                "",
+            )
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    backend = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=cold_start_runner)
+    res = backend.open_pane(argv=["echo", "hi"], tab_title="[win] wt-1")
+    assert res["pane_id"] == 12
+    # Unpinned cold-start spawn must stay unpinned (never post-pinned to a concurrently appearing GUI socket).
+    assert res["title_applied"] is False
+    assert res.get("_incarnation") is None
+    # First spawn hit dead_sock; retry ran with WEZTERM_UNIX_SOCKET unset; no unpinned set-tab-title ran.
+    spawn_socks = [sock for argv, sock in calls if "spawn" in argv]
+    assert spawn_socks == [str(dead_sock.resolve()), None]
+    assert [argv for argv, _ in calls if "set-tab-title" in argv] == []
+    # Because live_sock appeared as a replacement, dead_sock stays excluded and subsequent calls pin to live_sock.
+    live_inc = backend.incarnation()
+    assert live_inc is not None and "gui-sock-51234" in live_inc
+
+    # Native/domain fallback spawn with an unrelated GUI socket appearing concurrently stays unpinned
+    # and never renames panes on the concurrent GUI.
+    live_sock.unlink()
+    dead_sock.unlink()
+    concurrent_sock = wez_dir / "gui-sock-99900"
+    native_calls: list[list[str]] = []
+
+    def native_fallback_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        native_calls.append(list(argv))
+        if "spawn" in argv:
+            _make_mock_sock(concurrent_sock)
+            return subprocess.CompletedProcess(argv, 0, "5\n", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    b_native = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=native_fallback_runner)
+    res_native = b_native.open_pane(argv=["echo", "native"], tab_title="should-not-touch-concurrent-gui")
+    assert res_native["pane_id"] == 5
+    assert res_native.get("_incarnation") is None
+    assert res_native["title_applied"] is False
+    assert len(native_calls) == 1
+    concurrent_sock.unlink()
+
+    # Transient pre-connect refusal where unpinned retry succeeds on the SAME unchanged socket
+    # (no replacement socket appears): clears dead exclusion while keeping that spawn receipt unpinned.
+    _make_mock_sock(dead_sock)
+    same_sock_attempts = 0
+
+    def same_sock_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal same_sock_attempts
+        same_sock_attempts += 1
+        if same_sock_attempts == 1:
+            return subprocess.CompletedProcess(argv, 1, "", "connection refused")
+        return subprocess.CompletedProcess(argv, 0, "19\n", "")
+
+    b_same = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=same_sock_runner)
+    orig_inc = b_same.incarnation()
+    assert orig_inc is not None
+    res_same = b_same.open_pane(argv=["echo", "recover"], tab_title="recover-title")
+    assert res_same["pane_id"] == 19
+    assert res_same.get("_incarnation") is None
+    assert res_same["title_applied"] is False
+    assert b_same.incarnation() == orig_inc
+
+    # Broken pipe, wrapped pipe, Windows os error 232, and spawn ENOENT must NEVER replay spawn.
+    for err_text in (
+        "broken pipe",
+        "failed to connect: broken pipe",
+        "write error: os error 232",
+        "cannot spawn 'missing-exe': no such file or directory (os error 2)",
+        "spawn failed: cannot find the file specified",
+    ):
+        bp_calls: list[str | None] = []
+
+        def bp_runner(argv: list[str], _err: str = err_text, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            env = kwargs.get("env")
+            bp_calls.append(env.get("WEZTERM_UNIX_SOCKET") if isinstance(env, dict) else None)
+            return subprocess.CompletedProcess(argv, 1, "", _err)
+
+        b_bp = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=bp_runner)
+        with pytest.raises(terminal_control.TerminalControlError):
+            b_bp.open_pane(argv=["echo", "hi"])
+        assert len(bp_calls) == 1, f"unexpected replay for {err_text!r}"
+
+    # Read-only rediscovery retry timeout/exception must clear dead mark so live mux recovers.
+    _make_mock_sock(live_sock)
+    monkeypatch.setenv("WEZTERM_UNIX_SOCKET", str(dead_sock))
+    attempt_no = 0
+
+    def timeout_then_recover_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal attempt_no
+        attempt_no += 1
+        if attempt_no == 1:
+            return subprocess.CompletedProcess(argv, 1, "", "connection refused")
+        if attempt_no == 2:
+            raise subprocess.TimeoutExpired(argv, 0.2)
+        return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+    b_to = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=timeout_then_recover_runner)
+    inc_before = b_to.incarnation()
+    with pytest.raises(terminal_control.TerminalControlError) as exc_to:
+        b_to.list_panes(timeout_s=1.0)
+    assert exc_to.value.code == "timeout"
+    assert b_to.incarnation() == inc_before
+    assert b_to.list_panes(timeout_s=1.0) == []
+
+    # Single auto-discovered socket hitting transient broken pipe must NOT run an unpinned retry
+    # or permanently blacklist its own incarnation.
+    live_sock.unlink()
+    monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
+    single_calls: list[str | None] = []
+
+    def single_transient_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        env = kwargs.get("env")
+        single_calls.append(env.get("WEZTERM_UNIX_SOCKET") if isinstance(env, dict) else None)
+        if len(single_calls) == 1:
+            return subprocess.CompletedProcess(argv, 1, "", "broken pipe")
+        return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+    b_single = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=single_transient_runner)
+    single_inc = b_single.incarnation()
+    assert single_inc is not None
+    with pytest.raises(terminal_control.TerminalControlError):
+        b_single.list_panes(timeout_s=1.0)
+    assert len(single_calls) == 1
+    assert b_single.incarnation() == single_inc
+    assert b_single.list_panes(timeout_s=1.0) == []
+
+    # Explicit caller-pinned WEZTERM_UNIX_SOCKET must NOT replay spawn on connection refused.
+    monkeypatch.setenv("WEZTERM_UNIX_SOCKET", str(dead_sock))
+    env_calls: list[str | None] = []
+
+    def env_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        env = kwargs.get("env")
+        env_calls.append(env.get("WEZTERM_UNIX_SOCKET") if isinstance(env, dict) else None)
+        return subprocess.CompletedProcess(argv, 1, "", "connection refused")
+
+    b_env = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=env_runner)
+    with pytest.raises(terminal_control.TerminalControlError):
+        b_env.open_pane(argv=["echo", "hi"])
+    assert len(env_calls) == 1
+
+
 
 
 
