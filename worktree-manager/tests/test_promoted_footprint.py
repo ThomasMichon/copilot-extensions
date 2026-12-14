@@ -653,8 +653,24 @@ def test_validate_promoted_directory_validates_marketplace_dir_and_helper(tmp_pa
     with pytest.raises(pf.PromotedFootprintError, match="invalid marketplace_dir"):
         pf.validate_local_manifest(bad_manifest)
 
-    # 2. Valid local-promotion generation with marketplace_dir returns marketplace_root.
+    # 2. Valid local-promotion generation with constant top-level marketplace_dir returns <root>/marketplace.
     root = _make_local_promotion_dir(tmp_path / "with-market", gen_id="g1")
+    root_manifest = json.loads((root / pf.LOCAL_MANIFEST_NAME).read_text(encoding="utf-8"))
+    top_market = root / "marketplace"
+    (top_market / ".github" / "plugin").mkdir(parents=True)
+    (top_market / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({"name": "copilot-extensions", "plugins": [{"name": "efforts", "source": "./plugins/efforts"}]}),
+        encoding="utf-8",
+    )
+    (top_market / "plugins" / "efforts").mkdir(parents=True)
+    (top_market / "plugins" / "efforts" / "plugin.json").write_text('{"name":"efforts"}\n', encoding="utf-8")
+    top_manifest = {**root_manifest, "marketplace_dir": "marketplace"}
+    (root / pf.LOCAL_MANIFEST_NAME).write_text(json.dumps(top_manifest), encoding="utf-8")
+    validated_top = pf.validate_promoted_directory(root)
+    assert pf.promoted_marketplace_dir(root, validated_top) == top_market
+
+    # 2b. Dual-field mixed-version manifest (marketplace_dir under generation_dir +
+    # persistent_marketplace_dir at root) validates both and prefers <root>/marketplace.
     gen_dir = root / "generations" / "g1"
     market = gen_dir / "marketplace"
     (market / ".github" / "plugin").mkdir(parents=True)
@@ -665,7 +681,16 @@ def test_validate_promoted_directory_validates_marketplace_dir_and_helper(tmp_pa
     (market / "plugins" / "efforts").mkdir(parents=True)
     (market / "plugins" / "efforts" / "plugin.json").write_text(json.dumps({"name": "efforts"}), encoding="utf-8")
 
-    root_manifest = json.loads((root / pf.LOCAL_MANIFEST_NAME).read_text(encoding="utf-8"))
+    dual_manifest = {
+        **root_manifest,
+        "marketplace_dir": "generations/g1/marketplace",
+        "persistent_marketplace_dir": "marketplace",
+    }
+    (root / pf.LOCAL_MANIFEST_NAME).write_text(json.dumps(dual_manifest), encoding="utf-8")
+    validated_dual = pf.validate_promoted_directory(root)
+    assert pf.promoted_marketplace_dir(root, validated_dual) == top_market
+
+    # 2c. Legacy generation-scoped marketplace_dir (without persistent_marketplace_dir) remains valid.
     root_manifest["marketplace_dir"] = "generations/g1/marketplace"
     (root / pf.LOCAL_MANIFEST_NAME).write_text(json.dumps(root_manifest), encoding="utf-8")
 
