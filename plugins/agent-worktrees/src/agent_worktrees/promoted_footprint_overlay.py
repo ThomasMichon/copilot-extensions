@@ -307,6 +307,85 @@ def _ensure_git_ignored(checkout: Path) -> None:
         )
 
 
+def _is_healable_footprint_marketplace_entry(
+    current: Any, override: PromotedMarketplaceOverride, *, had_prior_ledger: bool = False,
+) -> bool:
+    """True when ``current`` is a local-promotion path under ``override.footprint_root`` to reconcile.
+
+    Surgically updating only ``extraKnownMarketplaces.copilot-extensions`` (while preserving
+    unrelated operator keys such as ``enabledPlugins``) repairs worktrees left pointing at a
+    pruned directory, a manually repaired path inside ``footprint_root``, or a legacy
+    ``generations/<id>/marketplace`` path when converging onto the constant
+    ``<footprint_root>/marketplace`` target, without ever overwriting custom operator
+    marketplace paths outside ``footprint_root``.
+    """
+    if not isinstance(current, dict) or set(current) != {"source"}:
+        return False
+    source = current.get("source")
+    if not isinstance(source, dict) or source.get("source") != "directory":
+        return False
+    raw_path = source.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return False
+    try:
+        current_path = Path(raw_path.strip()).expanduser().resolve(strict=False)
+        footprint_root = override.footprint_root.resolve(strict=False)
+        desired_market = override.marketplace_dir.resolve(strict=False)
+    except OSError:
+        return False
+    if not current_path.is_relative_to(footprint_root):
+        return False
+    if had_prior_ledger or not current_path.is_dir():
+        return True
+    generations_root = footprint_root / "generations"
+    if not desired_market.is_relative_to(generations_root):
+        return True
+    return False
+
+
+def _list_live_git_worktrees(anchor: Path) -> list[Path]:
+    """Return every live, non-bare, non-prunable checkout reported by ``git worktree list``."""
+    if not os.path.lexists(anchor / ".git"):
+        return []
+    try:
+        result = git_ops.git(
+            "worktree", "list", "--porcelain", "-z",
+            cwd=anchor, isolated_repository=True, input_data=b"",
+            timeout=10, kill_tree=True, check=False,
+        )
+    except (git_ops.GitError, subprocess.TimeoutExpired, OSError):
+        return []
+    if result.returncode != 0:
+        return []
+    tokens = os.fsdecode(result.stdout).split("\0")
+    discovered: list[Path] = []
+    wt_path: str | None = None
+    is_bare = False
+    is_prunable = False
+
+    def _flush() -> None:
+        nonlocal wt_path, is_bare, is_prunable
+        if wt_path and not is_bare and not is_prunable:
+            candidate = Path(wt_path)
+            if candidate.is_dir():
+                discovered.append(candidate)
+        wt_path = None
+        is_bare = False
+        is_prunable = False
+
+    for token in tokens:
+        if token == "":
+            _flush()
+        elif token.startswith("worktree "):
+            wt_path = token[len("worktree "):]
+        elif token == "bare":
+            is_bare = True
+        elif token == "prunable" or token.startswith("prunable "):
+            is_prunable = True
+    _flush()
+    return discovered
+
+
 def _read_ledger_entry(ledger_file: Path, entry_key: str) -> dict[str, Any] | None:
     try:
         ledger_file.lstat()
@@ -460,7 +539,9 @@ def sync_checkout_overlay(
                     and overlay.same_json_value(knowledge_mps[PROMOTED_MARKETPLACE_NAME], current)
                 ):
                     transfer_from_knowledge = True
-                else:
+                elif not _is_healable_footprint_marketplace_entry(
+                    current, resolved_override, had_prior_ledger=prior is not None,
+                ):
                     # Never claim an unowned operator-authored entry (even if its value
                     # happens to match desired) -- equality does not establish ownership.
                     if prior is not None:
@@ -586,19 +667,54 @@ def _collect_managed_checkouts(
     except Exception:
         project_entries = {}
 
-    if anchors:
-        for project_name, meta in project_entries.items():
-            anchor = meta.get("anchor") if isinstance(meta, dict) else None
-            if isinstance(anchor, str) and anchor:
-                _add(anchor)
-                continue
+    project_anchors: dict[str, Path] = {}
+
+    def _record_anchor(raw: str | Path | None) -> None:
+        if not raw:
+            return
+        try:
+            resolved = Path(raw).expanduser().resolve()
+        except OSError:
+            return
+        project_anchors.setdefault(_normalize_key(resolved), resolved)
+
+    for project_name, meta in project_entries.items():
+        anchor = meta.get("anchor") if isinstance(meta, dict) else None
+        if isinstance(anchor, str) and anchor:
+            _record_anchor(anchor)
+        else:
             try:
                 _entry, root = repos.resolve_registered_repo(project_name)
-                _add(root)
+                _record_anchor(root)
             except Exception:
-                continue
+                pass
+        # Also include any paired companion knowledge repo anchor configured for this project.
+        try:
+            project_config = cfg.load_config(
+                cfg.project_dir(project_name) / "config.yaml", project=project_name,
+            )
+            knowledge_name = getattr(project_config, "knowledge_repo", None)
+            if isinstance(knowledge_name, str) and knowledge_name:
+                _k_entry, k_root = repos.resolve_registered_repo(knowledge_name)
+                _record_anchor(k_root)
+        except Exception:
+            pass
+
+    if anchors:
+        for anchor_path in project_anchors.values():
+            _add(anchor_path)
 
     if worktrees:
+        # Discover every live checkout reported by `git worktree list` (including unindexed,
+        # detached, or manually created worktrees) for each registered project/companion anchor.
+        for anchor_key, anchor_path in project_anchors.items():
+            if not anchor_path.is_dir():
+                continue
+            for wt_path in _list_live_git_worktrees(anchor_path):
+                if not anchors and _normalize_key(wt_path) == anchor_key:
+                    continue
+                _add(wt_path)
+
         for project_name in project_entries:
             try:
                 project_config = cfg.load_config(

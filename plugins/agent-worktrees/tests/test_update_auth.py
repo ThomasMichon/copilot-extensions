@@ -822,6 +822,85 @@ def test_environment_token_selection_matches_host_in_discovery_and_replay(
     assert router.parse_attributes(answer)[router.SECRET_KEY] == "fixture-secret"
 
 
+def test_promoted_marketplace_override_skips_github_auth_probe_and_routes_global_targets(
+    tmp_path, monkeypatch,
+):
+    from plugin_resolve import PROMOTED_OVERRIDE_ENV
+
+    copilot_home = tmp_path / "copilot-home"
+    copilot_home.mkdir()
+    (copilot_home / "settings.json").write_text(
+        json.dumps({
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "github", "repo": "example-org/copilot-extensions"}
+                }
+            },
+            "enabledPlugins": {"agent-vault@copilot-extensions": True},
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cfg, "copilot_home", lambda **_kw: copilot_home)
+
+    # Create a constant-target local promoted footprint.
+    fp = tmp_path / "local-promoted"
+    mp = fp / "marketplace"
+    (mp / ".github" / "plugin").mkdir(parents=True)
+    (mp / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({
+            "name": "copilot-extensions",
+            "plugins": [{"name": "agent-vault", "source": "plugins/agent-vault"}],
+        }),
+        encoding="utf-8",
+    )
+    (mp / "plugins" / "agent-vault").mkdir(parents=True)
+    (mp / "plugins" / "agent-vault" / "plugin.json").write_text('{"name":"agent-vault"}\n', encoding="utf-8")
+    (fp / "wheels").mkdir(parents=True)
+    (fp / "apps" / "agent-vault").mkdir(parents=True)
+    (fp / "promoted-footprint.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.promoted-footprint",
+            "version": 1,
+            "kind": "local-promotion",
+            "source_commit": "e" * 40,
+            "source_tree": "f" * 40,
+            "apps": ["agent-vault"],
+            "wheels_dir": "wheels",
+            "marketplace_dir": "marketplace",
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(PROMOTED_OVERRIDE_ENV, str(fp))
+
+    # Even with context=None (user-global target), copilot-extensions resolves as local directory -> no GitHub auth source!
+    effective = sources.settings(None)
+    assert effective.marketplaces["copilot-extensions"]["source"] == {
+        "source": "directory",
+        "path": mp.resolve().as_posix(),
+    }
+    assert sources.marketplaces(None) == []
+
+    # And _update_registered_plugins routes context=None targets through the project anchor context.
+    anchor = tmp_path / "project-anchor"
+    anchor.mkdir()
+    seen_cwds: list[Path | None] = []
+    monkeypatch.setattr(update_runtime, "_core_helper", lambda _name, local: local)
+    monkeypatch.setattr(update_runtime, "_project_update_context", lambda: anchor)
+    monkeypatch.setattr(update_runtime, "_refresh_marketplace", lambda mp_name, *, cwd=None: (seen_cwds.append(cwd), True)[1])
+    monkeypatch.setattr(update_runtime, "_browse_marketplace_plugins", lambda mp_name, *, cwd=None: {"agent-vault"})
+    monkeypatch.setattr(update_runtime, "_update_one_plugin_payload", lambda name, mp_name, *, cwd=None: (seen_cwds.append(cwd), "OK")[1])
+    monkeypatch.setattr(update_events, "enter", lambda *a, **kw: None)
+    monkeypatch.setattr(update_events, "record", lambda *a, **kw: None)
+
+    targets = {
+        "agent-vault": update_runtime._RegisteredPluginTarget(
+            None, update_runtime._PluginActivation.ACTIVE, (),
+        )
+    }
+    assert update_runtime._update_registered_plugins(targets=targets) is True
+    assert seen_cwds == [anchor, anchor]
+
+
 def test_default_https_port_discovery_replays_through_real_git(tmp_path, monkeypatch):
     _clean_git_env(monkeypatch, tmp_path)
     item = auth.source("source", "https://github.com:443/team/repo", cwd=tmp_path)

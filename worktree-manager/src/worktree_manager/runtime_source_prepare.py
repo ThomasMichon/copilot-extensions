@@ -224,20 +224,25 @@ def prepare_footprint(
 def lease_local_footprint(
     tool: Path, local_folder: Path, metadata: dict[str, Any], *, deadline: float,
 ) -> Iterator[Path]:
-    """Pin and lease the selected local-promotion generation through preparation."""
+    """Pin and lease the selected local-promotion footprint or generation through preparation."""
     target = promoted_footprint.promoted_generation_root(local_folder, metadata)
     manifest = metadata.get("manifest")
     generation_dir = manifest.get("generation_dir") if isinstance(manifest, dict) else None
     fs_helper = tool.parent / "_local_promoted_footprint_fs.py"
-    if isinstance(generation_dir, str) and generation_dir and fs_helper.is_file():
+    if fs_helper.is_file():
         spec = importlib.util.spec_from_file_location("_manager_local_promoted_fs", fs_helper)
         if spec is None or spec.loader is None:
             raise ValueError(f"Local promotion lease helper is unavailable: {fs_helper}")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        with module.hold_generation_lease(local_folder, generation_dir, deadline=deadline) as gen_root:
-            yield gen_root
-            return
+        if isinstance(generation_dir, str) and generation_dir:
+            with module.hold_generation_lease(local_folder, generation_dir, deadline=deadline) as gen_root:
+                yield gen_root
+                return
+        if hasattr(module, "hold_footprint_lease"):
+            with module.hold_footprint_lease(target, exclusive=False, deadline=deadline) as leased_root:
+                yield leased_root
+                return
     yield target
 
 

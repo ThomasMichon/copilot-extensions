@@ -359,6 +359,22 @@ def _validate_footprint(directory: Path) -> PromotedMarketplaceOverride:
                 )
             plugins = _validate_marketplace_dir(persistent_path, content_root=directory)
             selected_marketplace = persistent_path.resolve()
+        elif generation_dir is not None and selected_marketplace != (directory / "marketplace").resolve():
+            # Prefer a commit-bound constant <root>/marketplace directory when present alongside
+            # a legacy generation-scoped manifest so readers always converge on the constant target.
+            constant_market = directory / "marketplace"
+            constant_receipt = directory / "marketplace-manifest.json"
+            if os.path.lexists(constant_market) and os.path.lexists(constant_receipt):
+                try:
+                    receipt = _read_ordinary_json(constant_receipt, label="marketplace-manifest.json")
+                    if (
+                        receipt.get("source_commit") == source_commit
+                        and receipt.get("source_tree") == source_tree
+                    ):
+                        plugins = _validate_marketplace_dir(constant_market, content_root=directory)
+                        selected_marketplace = constant_market.resolve()
+                except PromotedOverrideError:
+                    pass
         return PromotedMarketplaceOverride(
             footprint_root=resolved_root,
             generation_root=content_root.resolve(),

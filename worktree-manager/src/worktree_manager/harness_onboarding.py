@@ -237,13 +237,21 @@ def main(argv: list[str] | None = None) -> int:
     writer = _asset(kit / "plugins/harness-knowledge/skills/binding-knowledge/scripts", "binding_yaml")
     with ExitStack() as lease_stack:
         active_local_folder = local_promoted_folder
-        if local_promoted_folder is not None and local_generation_dir is not None:
+        if local_promoted_folder is not None:
             local_fs = _asset(kit / "tools", "_local_promoted_footprint_fs")
-            active_local_folder = lease_stack.enter_context(
-                local_fs.hold_generation_lease(
-                    local_promoted_folder, local_generation_dir, deadline=deadline,
+            if local_generation_dir is not None:
+                active_local_folder = lease_stack.enter_context(
+                    local_fs.hold_generation_lease(
+                        local_promoted_folder, local_generation_dir, deadline=deadline,
+                    )
                 )
-            )
+            elif hasattr(local_fs, "hold_footprint_lease"):
+                active_local_folder = lease_stack.enter_context(
+                    local_fs.hold_footprint_lease(
+                        local_promoted_folder, exclusive=False, deadline=deadline,
+                    )
+                )
+            assert active_local_folder is not None
             gen_meta = promoted_footprint.validate_promoted_directory(
                 active_local_folder, deadline=deadline,
             )

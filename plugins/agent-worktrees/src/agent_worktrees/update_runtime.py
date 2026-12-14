@@ -195,12 +195,32 @@ def _update_registered_plugins(
         output.info("No registered copilot-extensions plugins found")
         return True
 
+    # When a machine-local promoted-footprint override is active, user-global targets
+    # (context=None) should still run inside a project context carrying the stamped
+    # local directory marketplace overlay rather than falling back to remote GitHub.
+    promoted_fallback_context: Path | None = None
+    if any(target.context is None for target in targets.values()):
+        try:
+            from plugin_resolve import resolve_promoted_marketplace_override
+
+            if resolve_promoted_marketplace_override() is not None:
+                candidate = _core_helper("_project_update_context", _project_update_context)()
+                if candidate is not None and candidate.is_dir():
+                    promoted_fallback_context = candidate
+        except Exception:
+            promoted_fallback_context = None
+
+    def _effective_context(target: _RegisteredPluginTarget) -> Path | None:
+        return target.context if target.context is not None else promoted_fallback_context
+
     refreshed_contexts: set[Path | None] = set()
     browse_contexts: list[Path | None] = []
     refresh_marketplace = _core_helper("_refresh_marketplace", _refresh_marketplace)
-    required_contexts = {target.context for target in targets.values() if target.required}
+    required_contexts = {
+        _effective_context(target) for target in targets.values() if target.required
+    }
     for target in targets.values():
-        context = target.context
+        context = _effective_context(target)
         if context in refreshed_contexts:
             continue
         refreshed_contexts.add(context)
@@ -268,7 +288,7 @@ def _update_registered_plugins(
     for name in sorted(targets, key=lambda name: (not targets[name].required, name)):
         target = targets[name]
         status = update_one_plugin_payload(
-            name, reconcile.MARKETPLACE, cwd=target.context,
+            name, reconcile.MARKETPLACE, cwd=_effective_context(target),
         )
         results.append((name, status, target))
         if target.required and not status.startswith("OK"):
@@ -285,7 +305,7 @@ def _update_registered_plugins(
     if payloads_ok:
         for name, target in pending_purges:
             status = uninstall_one_plugin_payload(
-                name, reconcile.MARKETPLACE, cwd=target.context,
+                name, reconcile.MARKETPLACE, cwd=_effective_context(target),
             )
             purge_results.append((name, status, target))
 

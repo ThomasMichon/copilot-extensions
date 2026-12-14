@@ -255,6 +255,38 @@ def test_promoted_overlay_pure_schema_verification(tmp_path: Path) -> None:
     ok_info = mod.check_promoted_overlay(tmp_path, anchor, {})
     assert ok_info["active"] is True and ok_info["ok"] is True
 
+    # Dual-field and constant-target manifests both expect <fp_root>/marketplace.
+    const_mp = fp_root / "marketplace"
+    const_mp.mkdir(parents=True)
+    (fp_root / "promoted-footprint.json").write_text(
+        json.dumps({
+            "generation_dir": "generations/g1",
+            "marketplace_dir": "generations/g1/marketplace",
+            "persistent_marketplace_dir": "marketplace",
+        }),
+        encoding="utf-8",
+    )
+    local_cfg.write_text(
+        json.dumps({"extraKnownMarketplaces": {"copilot-extensions": {"source": {"source": "directory", "path": str(const_mp)}}}}),
+        encoding="utf-8",
+    )
+    dual_info = mod.check_promoted_overlay(tmp_path, anchor, {})
+    assert dual_info["active"] is True and dual_info["ok"] is True
+    assert dual_info["marketplace_dir"] == str(const_mp.resolve())
+
+    (fp_root / "promoted-footprint.json").write_text(
+        json.dumps({"marketplace_dir": "marketplace"}),
+        encoding="utf-8",
+    )
+    const_info = mod.check_promoted_overlay(tmp_path, anchor, {})
+    assert const_info["active"] is True and const_info["ok"] is True
+    assert const_info["marketplace_dir"] == str(const_mp.resolve())
+
+    # Restore legacy manifest for the remaining negative assertions below.
+    (fp_root / "promoted-footprint.json").write_text(
+        json.dumps({"generation_dir": "generations/g1", "marketplace_dir": "generations/g1/marketplace"}),
+        encoding="utf-8",
+    )
     local_cfg.write_text(
         json.dumps({
             "_illegal_key": True,

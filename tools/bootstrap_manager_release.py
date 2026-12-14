@@ -85,8 +85,24 @@ def lease_local_generation(
                             )
                         yield gen_root, gen_manifest
                         return
-            yield folder, manifest
-            return
+            with _local_fs.hold_footprint_lease(folder, exclusive=False, deadline=deadline) as leased_root:
+                leased_validated = pf.validate_promoted_directory(leased_root, deadline=deadline)
+                if leased_validated.get("kind") != "local-promotion":
+                    raise ValueError(
+                        f"Local wheel preparation requires kind='local-promotion', got {leased_validated.get('kind')!r}"
+                    )
+                leased_manifest = leased_validated["manifest"]
+                if leased_manifest.get("generation_dir") is not None:
+                    if attempt == 0:
+                        continue
+                    raise ValueError("Local promoted footprint transitioned layout during lease acquisition")
+                if expected_commit is not None and leased_manifest["source_commit"] != expected_commit:
+                    raise ValueError(
+                        f"Local promoted footprint commit {leased_manifest['source_commit'][:12]} "
+                        f"differs from requested {expected_commit[:12]}"
+                    )
+                yield leased_root, leased_manifest
+                return
         try:
             with _local_fs.hold_generation_lease(folder, generation_dir, deadline=deadline) as gen_root:
                 gen_validated = pf.validate_promoted_directory(gen_root, deadline=deadline)

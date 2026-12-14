@@ -7,7 +7,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from plugin_resolve import RepoPluginSettings, read_repo_settings
+from plugin_resolve import (
+    PROMOTED_MARKETPLACE_NAME,
+    RepoPluginSettings,
+    local_marketplace_path,
+    read_repo_settings,
+    resolve_promoted_marketplace_override,
+)
 
 from . import bare_anchor_sync, config as cfg, git_ops
 from .update_auth import Source, source
@@ -36,6 +42,26 @@ def settings(context: Path | None) -> RepoPluginSettings:
         repo = read_repo_settings(context)
         enabled.update(repo.enabled)
         marketplaces.update(repo.marketplaces)
+    # When a machine-local promoted-footprint override is active, copilot-extensions
+    # resolves from the local promoted marketplace directory (no GitHub credentials)
+    # unless the checkout explicitly overrides it with an external local directory.
+    promoted = resolve_promoted_marketplace_override()
+    if promoted is not None:
+        existing_local = local_marketplace_path(
+            PROMOTED_MARKETPLACE_NAME,
+            RepoPluginSettings(enabled=enabled, marketplaces=marketplaces),
+            repo_dir=context,
+        )
+        external_override = False
+        if existing_local is not None:
+            try:
+                external_override = not existing_local.resolve(strict=False).is_relative_to(
+                    promoted.footprint_root.resolve(strict=False)
+                )
+            except OSError:
+                external_override = False
+        if not external_override:
+            marketplaces[PROMOTED_MARKETPLACE_NAME] = promoted.marketplace_definition()
     return RepoPluginSettings(enabled=enabled, marketplaces=marketplaces)
 
 

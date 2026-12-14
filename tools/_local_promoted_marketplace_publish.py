@@ -127,14 +127,60 @@ def _write_temp_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
         raise
 
 
-def _write_file_atomic(target: Path, data: bytes, *, mode: int = 0o600) -> None:
+_WIN_REPLACE_RETRY_ERRORS = frozenset({5, 32})  # ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION
+
+
+def _replace_file_with_retry(src: Path, dst: Path, *, deadline: float | None = None) -> None:
+    """Atomically replace ``dst`` with ``src``, retrying transient Windows sharing violations."""
+    retry_until = time.monotonic() + 2.0
+    if deadline is not None:
+        retry_until = min(retry_until, deadline)
+    delay = 0.005
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            if (
+                os.name != "nt"
+                or getattr(exc, "winerror", None) not in _WIN_REPLACE_RETRY_ERRORS
+                or time.monotonic() >= retry_until
+            ):
+                raise
+            time.sleep(min(delay, max(0.0, retry_until - time.monotonic())))
+            delay = min(delay * 2.0, 0.05)
+
+
+def _unlink_file_with_retry(path: Path, *, deadline: float | None = None) -> None:
+    retry_until = time.monotonic() + 2.0
+    if deadline is not None:
+        retry_until = min(retry_until, deadline)
+    delay = 0.005
+    while True:
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except PermissionError as exc:
+            if (
+                os.name != "nt"
+                or getattr(exc, "winerror", None) not in _WIN_REPLACE_RETRY_ERRORS
+                or time.monotonic() >= retry_until
+            ):
+                raise
+            time.sleep(min(delay, max(0.0, retry_until - time.monotonic())))
+            delay = min(delay * 2.0, 0.05)
+
+
+def _write_file_atomic(
+    target: Path, data: bytes, *, mode: int = 0o600, deadline: float | None = None,
+) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.parent / f".{target.name}.{uuid.uuid4().hex[:12]}.tmp"
     _write_temp_bytes(tmp, data, mode=0o600)
     try:
         if os.name != "nt":
             os.chmod(tmp, mode)
-        os.replace(tmp, target)
+        _replace_file_with_retry(tmp, target, deadline=deadline)
     except BaseException:
         try:
             tmp.unlink(missing_ok=True)
@@ -208,7 +254,22 @@ def _sync_directory_in_place(src: Path, dst: Path, *, deadline: float) -> None:
         dst_file = dst / rel
         _reconcile_entry_type(dst, rel)
         mode = stat.S_IMODE(src_file.lstat().st_mode) if os.name != "nt" else 0o600
-        _write_file_atomic(dst_file, src_file.read_bytes(), mode=mode)
+        src_bytes = src_file.read_bytes()
+        if os.path.lexists(dst_file):
+            dst_info = dst_file.lstat()
+            if (
+                stat.S_ISREG(dst_info.st_mode)
+                and not stat.S_ISLNK(dst_info.st_mode)
+                and dst_info.st_size == len(src_bytes)
+            ):
+                try:
+                    if dst_file.read_bytes() == src_bytes:
+                        if os.name != "nt" and stat.S_IMODE(dst_info.st_mode) != mode:
+                            os.chmod(dst_file, mode)
+                        continue
+                except OSError:
+                    pass
+        _write_file_atomic(dst_file, src_bytes, mode=mode, deadline=deadline)
 
     for root_str, dirnames, filenames in os.walk(dst, topdown=False, followlinks=False):
         preparation._remaining(deadline)
@@ -217,7 +278,7 @@ def _sync_directory_in_place(src: Path, dst: Path, *, deadline: float) -> None:
             path = current / filename
             rel = path.relative_to(dst).as_posix()
             if rel not in expected_files:
-                path.unlink(missing_ok=True)
+                _unlink_file_with_retry(path, deadline=deadline)
         for dirname in dirnames:
             path = current / dirname
             rel = path.relative_to(dst).as_posix()

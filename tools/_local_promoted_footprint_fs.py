@@ -251,6 +251,60 @@ def _lease_path_for(output: Path, generation_name: str) -> Path:
     return output / GENERATIONS_DIR / f".{generation_name}.lease"
 
 
+def footprint_rw_lock_path(output: Path) -> Path:
+    """Return the sibling shared/exclusive read-write lockfile path for constant ``output``."""
+    target = output.absolute()
+    return target.parent / f".{target.name}.rw.lock"
+
+
+def backups_root(output: Path) -> Path:
+    """Return the sibling rollback-backup directory outside the live constant ``output``."""
+    target = output.absolute()
+    return target.parent / f".{target.name}.backups"
+
+
+@contextmanager
+def hold_footprint_lease(
+    output: Path, *, exclusive: bool = False, deadline: float | None = None,
+) -> Iterator[Path]:
+    """Hold a shared reader or exclusive writer lock on a constant-target promoted footprint.
+
+    Readers (``exclusive=False``) may hold the lock concurrently across parent and
+    child processes without deadlocking. Producers acquire ``exclusive=True`` only
+    during the brief mirror/restore critical section so readers never observe a
+    torn mix of files across ``apps/``, ``wheels/``, ``source/``, ``marketplace/``,
+    ``install-source.json``, and ``promoted-footprint.json``.
+    """
+    effective_deadline = time.monotonic() + 30.0 if deadline is None else deadline
+    target = output.absolute()
+    ordinary(target)
+    lock_path = footprint_rw_lock_path(target)
+    ordinary(lock_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    acquired = False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise LocalPromotionError(f"Footprint lease is not a regular file: {lock_path}")
+        while True:
+            preparation._remaining(effective_deadline)
+            if _try_flock_mode(fd, exclusive=exclusive):
+                acquired = True
+                break
+            time.sleep(min(0.05, preparation._remaining(effective_deadline)))
+        if not exclusive and not target.is_dir():
+            raise LocalPromotionError(f"Promoted footprint directory is unavailable: {target}")
+        yield target
+    finally:
+        if acquired:
+            try:
+                _unlock_flock_mode(fd)
+            except OSError:
+                pass
+        os.close(fd)
+
+
 @contextmanager
 def hold_generation_lease(
     output: Path, generation_dir: str, *, deadline: float | None = None,
@@ -382,7 +436,16 @@ def assert_safe_replace_target(output: Path) -> None:
     if not os.path.lexists(manifest_path):
         # Allow recovery only when our explicit ownership breadcrumb is present and no unrelated files exist.
         names = {entry.name for entry in entries}
-        allowed_exact = {OWNER_MARKER_NAME, GENERATIONS_DIR, "marketplace", "marketplace-manifest.json"}
+        allowed_exact = {
+            OWNER_MARKER_NAME,
+            GENERATIONS_DIR,
+            "apps",
+            WHEELS_DIR,
+            SOURCE_DIR,
+            INSTALL_SOURCE_NAME,
+            "marketplace",
+            "marketplace-manifest.json",
+        }
         if (
             OWNER_MARKER_NAME in names
             and all(
@@ -495,17 +558,17 @@ def _remove_entry(path: Path) -> None:
 
 
 def prune_inactive_entries(
-    output: Path, *, active_generation: str,
+    output: Path, *, active_generation: str | None = None,
     retain_retired_seconds: float = DEFAULT_RETAIN_SECONDS, now: float | None = None,
 ) -> None:
-    """Retain retired generations while readers hold a lease or within the grace window."""
+    """Retain retired legacy generations while readers hold a lease or within the grace window."""
     current_time = time.time() if now is None else now
     generations_root = output / GENERATIONS_DIR
     if generations_root.is_dir() and not generations_root.is_symlink():
         entries = list(generations_root.iterdir())
         live_names = {entry.name for entry in entries if not entry.name.startswith(".")}
         for entry in entries:
-            if entry.name == active_generation:
+            if active_generation is not None and entry.name == active_generation:
                 continue
             if entry.name.startswith("."):
                 for suffix in (".retired", ".lease"):
@@ -526,29 +589,42 @@ def prune_inactive_entries(
             if current_time - _retired_timestamp(marker, now=current_time) < retain_retired_seconds:
                 continue
             lease_path = _lease_path_for(output, entry.name)
+            removed = False
             with _try_exclusive_lease(lease_path) as exclusive:
                 if not exclusive:
                     continue
                 _remove_entry(entry)
                 if not os.path.lexists(entry):
                     marker.unlink(missing_ok=True)
-                    try:
-                        lease_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-    legacy_paths = [
-        output / name for name in ("apps", WHEELS_DIR, SOURCE_DIR, INSTALL_SOURCE_NAME)
-        if os.path.lexists(output / name)
-    ]
-    legacy_marker = generations_root / ".legacy-flat.retired"
-    if legacy_paths:
-        if current_time - _retired_timestamp(legacy_marker, now=current_time) >= retain_retired_seconds:
-            for legacy in legacy_paths:
-                _remove_entry(legacy)
-            if not any(os.path.lexists(p) for p in legacy_paths):
+                    removed = True
+            if removed:
+                # Unlink lease after closing fd so Windows permits removal.
+                try:
+                    lease_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if active_generation is None:
+            legacy_marker = generations_root / ".legacy-flat.retired"
+            if os.path.lexists(legacy_marker):
                 legacy_marker.unlink(missing_ok=True)
-    elif os.path.lexists(legacy_marker):
-        legacy_marker.unlink(missing_ok=True)
+            try:
+                generations_root.rmdir()
+            except OSError:
+                pass
+    if active_generation is not None:
+        legacy_paths = [
+            output / name for name in ("apps", WHEELS_DIR, SOURCE_DIR, INSTALL_SOURCE_NAME)
+            if os.path.lexists(output / name)
+        ]
+        legacy_marker = generations_root / ".legacy-flat.retired"
+        if legacy_paths:
+            if current_time - _retired_timestamp(legacy_marker, now=current_time) >= retain_retired_seconds:
+                for legacy in legacy_paths:
+                    _remove_entry(legacy)
+                if not any(os.path.lexists(p) for p in legacy_paths):
+                    legacy_marker.unlink(missing_ok=True)
+        elif os.path.lexists(legacy_marker):
+            legacy_marker.unlink(missing_ok=True)
     # Remove only recognized producer-owned temp artifacts from an interrupted persistent-marketplace swap.
     try:
         for entry in list(output.iterdir()):
@@ -557,5 +633,55 @@ def prune_inactive_entries(
                 or _MARKETPLACE_TEMP_RECEIPT_RE.fullmatch(entry.name) is not None
             ):
                 _remove_entry(entry)
+    except OSError:
+        pass
+
+
+def prune_backups(
+    output: Path,
+    *,
+    retain_count: int = 2,
+    retain_retired_seconds: float = DEFAULT_RETAIN_SECONDS,
+    protect: tuple[Path, ...] = (),
+    now: float | None = None,
+) -> None:
+    """Prune excess sibling rollback backups while keeping recent and protected snapshots."""
+    root = backups_root(output)
+    if not root.is_dir() or root.is_symlink():
+        return
+    current_time = time.time() if now is None else now
+    protected: set[str] = set()
+    for item in protect:
+        try:
+            protected.add(os.path.normcase(os.path.normpath(str(item.resolve()))))
+        except OSError:
+            continue
+    candidates: list[tuple[float, Path]] = []
+    for entry in list(root.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        try:
+            info = entry.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            continue
+        candidates.append((info.st_mtime, entry))
+    # Newest first so retain_count always preserves the most recent rollback targets.
+    candidates.sort(key=lambda item: (item[0], item[1].name), reverse=True)
+    for index, (mtime, entry) in enumerate(candidates):
+        if index < max(0, retain_count):
+            continue
+        if current_time - mtime < retain_retired_seconds:
+            continue
+        try:
+            norm = os.path.normcase(os.path.normpath(str(entry.resolve())))
+        except OSError:
+            continue
+        if norm in protected:
+            continue
+        _remove_entry(entry)
+    try:
+        root.rmdir()
     except OSError:
         pass
