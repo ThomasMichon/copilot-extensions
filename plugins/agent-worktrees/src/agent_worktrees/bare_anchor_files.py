@@ -35,6 +35,7 @@ QUIET_STATUSES = frozenset({REFRESHED, NONE, CURRENT})
 #: Bounded first-parent/history depth searched when recovering a clean index
 #: left behind by an earlier ref-only sync.
 _ANCESTOR_SEARCH_LIMIT = 500
+_USE_CTIME = os.name != "nt"
 
 
 def _git(path: str, *args: str, no_hooks: bool = False) -> subprocess.CompletedProcess[str]:
@@ -160,7 +161,7 @@ def _files_predate_advance(
         except OSError:
             return False
         # On POSIX, chmod updates ctime without changing mtime; check both.
-        file_ns = max(st.st_mtime_ns, st.st_ctime_ns) if os.name != "nt" else st.st_mtime_ns
+        file_ns = max(st.st_mtime_ns, st.st_ctime_ns) if _USE_CTIME else st.st_mtime_ns
         if not _within_cutoff(file_ns, cutoff_ns, strict):
             return False
     return True
@@ -204,7 +205,7 @@ def _match_index_base(
     try:
         idx_st = (git_dir / "index").lstat()
         index_stamp_ns = (
-            max(idx_st.st_mtime_ns, idx_st.st_ctime_ns) if os.name != "nt" else idx_st.st_mtime_ns
+            max(idx_st.st_mtime_ns, idx_st.st_ctime_ns) if _USE_CTIME else idx_st.st_mtime_ns
         )
     except OSError:
         index_stamp_ns = None

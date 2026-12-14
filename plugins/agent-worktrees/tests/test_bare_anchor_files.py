@@ -433,7 +433,7 @@ def test_mode_only_staged_revert_refuses_on_posix(
             return _FakeStat(old_ns, new_ns)
         return real_lstat(p)
 
-    monkeypatch.setattr(bare_anchor_files.os, "name", "posix")
+    monkeypatch.setattr(bare_anchor_files, "_USE_CTIME", True)
     monkeypatch.setattr(bare_anchor_files.os, "lstat", fake_lstat)
 
     assert not bare_anchor_files._files_predate_advance(
