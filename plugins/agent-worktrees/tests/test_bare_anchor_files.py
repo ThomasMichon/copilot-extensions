@@ -43,8 +43,8 @@ def _read(path: Path) -> str:
 
 
 @pytest.fixture
-def home(tmp_path: Path, monkeypatch) -> Path:
-    monkeypatch.setattr(repos.Path, "home", lambda: tmp_path)
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr("agent_worktrees.repos.Path.home", lambda: tmp_path)
     monkeypatch.setenv("AGENT_HOME", str(tmp_path))
     return tmp_path
 
@@ -181,13 +181,15 @@ def test_case_only_rename_refreshes(upstream: Path, tmp_path: Path) -> None:
     assert "NOTES.md" in {p.name for p in anchor.iterdir()}
 
 
-def _lock_index_after_precheck(monkeypatch, anchor: Path) -> Path:
+def _lock_index_after_precheck(monkeypatch: pytest.MonkeyPatch, anchor: Path) -> Path:
     """Simulate another git process taking the index lock between the
     (real) pre-checks and the refresh."""
     lock = anchor / ".git" / "index.lock"
     real = bare_anchor_files.precheck
 
-    def precheck_then_lock(path: str, old: str, new: str, *, no_hooks: bool = False):
+    def precheck_then_lock(
+        path: str, old: str, new: str, *, no_hooks: bool = False,
+    ) -> str | None:
         result = real(path, old, new, no_hooks=no_hooks)
         if Path(path).resolve() == anchor.resolve():
             lock.write_text("", encoding="utf-8")
@@ -214,7 +216,7 @@ def test_held_index_lock_refuses_before_ref_moves(upstream: Path, tmp_path: Path
 
 
 def test_refresh_failure_leaves_ref_moved_and_reports(
-    upstream: Path, tmp_path: Path, monkeypatch
+    upstream: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     anchor = _make_anchor(upstream, tmp_path / "anchor")
     old = _ref(anchor)
@@ -358,12 +360,14 @@ def test_linked_worktree_untouched(upstream: Path, tmp_path: Path) -> None:
 def test_status_of_extracts_files_token() -> None:
     assert bare_anchor_files.status_of("main; files=refreshed") == "refreshed"
     assert bare_anchor_files.status_of("x; files=refresh-failed:fatal: boom") == "refresh-failed"
-    assert bare_anchor_files.status_of("x; files=refresh-failed:bad files=dirty") == "refresh-failed"
+    assert (
+        bare_anchor_files.status_of("x; files=refresh-failed:bad files=dirty") == "refresh-failed"
+    )
     assert bare_anchor_files.status_of("main") is None
 
 
 def test_repos_cli_sync_warns_on_blocked_anchor_files(
-    home: Path, upstream: Path, tmp_path: Path, monkeypatch
+    home: Path, upstream: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from agent_worktrees import output, repos_cli
 
@@ -382,7 +386,9 @@ def test_repos_cli_sync_warns_on_blocked_anchor_files(
 
     lock = _lock_index_after_precheck(monkeypatch, locked)
     try:
-        rc = repos_cli.cmd_repos_dispatch(["sync", "dirty-anchor", "clean-anchor", "locked-anchor"])
+        rc = repos_cli.cmd_repos_dispatch(
+            ["sync", "dirty-anchor", "clean-anchor", "locked-anchor"],
+        )
     finally:
         lock.unlink(missing_ok=True)
 
@@ -412,7 +418,7 @@ def _decoy(tmp_path: Path) -> Path:
     return repo
 
 
-def _decoy_state(decoy: Path) -> tuple:
+def _decoy_state(decoy: Path) -> tuple[str, bytes, str, list[str], str]:
     git_dir = decoy / ".git"
     return (
         _git(decoy, "for-each-ref", "--format=%(refname) %(objectname)"),
@@ -423,14 +429,14 @@ def _decoy_state(decoy: Path) -> tuple:
     )
 
 
-def _point_git_at(monkeypatch, decoy: Path) -> None:
+def _point_git_at(monkeypatch: pytest.MonkeyPatch, decoy: Path) -> None:
     monkeypatch.setenv("GIT_DIR", str(decoy / ".git"))
     monkeypatch.setenv("GIT_WORK_TREE", str(decoy))
     monkeypatch.setenv("GIT_INDEX_FILE", str(decoy / ".git" / "index"))
 
 
 def test_sync_ignores_inherited_git_selectors(
-    upstream: Path, tmp_path: Path, monkeypatch
+    upstream: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     anchor = _make_anchor(upstream, tmp_path / "anchor")
     decoy = _decoy(tmp_path)
@@ -450,7 +456,7 @@ def test_sync_ignores_inherited_git_selectors(
 
 @pytest.mark.parametrize("step", ["refresh", "precheck", "current_status"])
 def test_anchor_files_ignore_inherited_git_selectors(
-    upstream: Path, tmp_path: Path, monkeypatch, step: str
+    upstream: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str,
 ) -> None:
     anchor = _make_anchor(upstream, tmp_path / "anchor")
     decoy = _decoy(tmp_path)
@@ -463,6 +469,7 @@ def test_anchor_files_ignore_inherited_git_selectors(
         _git(anchor, "update-ref", "refs/heads/main", new, old)
     before = _decoy_state(decoy)
 
+    result: str | None
     with monkeypatch.context() as m:
         _point_git_at(m, decoy)
         if step == "refresh":
@@ -480,21 +487,23 @@ def test_anchor_files_ignore_inherited_git_selectors(
 
 
 def test_documented_recovery_command_works_from_any_directory(
-    upstream: Path, tmp_path: Path, monkeypatch
+    upstream: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The `refresh-failed` recovery in the CLI reference must name the
     anchor's git dir, so it works without first changing into the anchor."""
     doc = Path(__file__).resolve().parents[1] / "docs" / "cli-reference.md"
     row = next(ln for ln in doc.read_text(encoding="utf-8").splitlines()
                if ln.startswith("| `refresh-failed:"))
-    command = re.search(r"then run `(git [^`]+)`", row).group(1)
+    match = re.search(r"then run `(git [^`]+)`", row)
+    assert match is not None
+    command = match.group(1)
 
     anchor = _make_anchor(upstream, tmp_path / "anchor")
     old = _ref(anchor)
     lock = _lock_index_after_precheck(monkeypatch, anchor)
     _commit(upstream, "second", {"README.md": "v2\n"})
     try:
-        state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+        _state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
     finally:
         lock.unlink(missing_ok=True)
     assert bare_anchor_files.status_of(detail) == "refresh-failed"
@@ -549,7 +558,9 @@ def test_bare_anchor_sync_uses_the_named_remote(upstream: Path, tmp_path: Path) 
     assert _ref(anchor) == new
 
 
-def test_is_bare_ignores_an_inherited_git_dir(upstream: Path, tmp_path: Path, monkeypatch) -> None:
+def test_is_bare_ignores_an_inherited_git_dir(
+    upstream: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     anchor = _make_anchor(upstream, tmp_path / "anchor")
     monkeypatch.setenv("GIT_DIR", str(upstream / ".git"))
 

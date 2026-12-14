@@ -15,6 +15,7 @@ Split out of ``bare_anchor_sync.py`` to keep each module within its size cap.
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 
 from . import git_ops
@@ -36,7 +37,7 @@ QUIET_STATUSES = frozenset({REFRESHED, NONE, CURRENT})
 _ANCESTOR_SEARCH_LIMIT = 500
 
 
-def _git(path: str, *args: str, no_hooks: bool = False):
+def _git(path: str, *args: str, no_hooks: bool = False) -> subprocess.CompletedProcess[str]:
     """Run git in the anchor, ignoring inherited repository selectors.
 
     An ambient ``GIT_DIR``/``GIT_WORK_TREE``/``GIT_INDEX_FILE`` (for example
@@ -52,7 +53,9 @@ def _git_dir(path: str) -> Path | None:
     return Path(text) if out.returncode == 0 and text else None
 
 
-def _work(path: str, git_dir: Path, *args: str, no_hooks: bool = False):
+def _work(
+    path: str, git_dir: Path, *args: str, no_hooks: bool = False,
+) -> subprocess.CompletedProcess[str]:
     """Run git against the anchor's own index and work tree.
 
     ``core.bare=false`` plus an explicit ``--git-dir``/``--work-tree`` lets
@@ -66,8 +69,9 @@ def _work(path: str, git_dir: Path, *args: str, no_hooks: bool = False):
     )
 
 
-def _tail(result) -> str:
-    lines = [ln.strip() for ln in (result.stderr or result.stdout or "").splitlines() if ln.strip()]
+def _tail(result: subprocess.CompletedProcess[str]) -> str:
+    raw = result.stderr or result.stdout or ""
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
     text = lines[-1] if lines else f"exit {result.returncode}"
     return text.replace(";", ",")[:120]
 
