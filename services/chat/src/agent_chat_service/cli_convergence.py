@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .client import ClientError, TextOutput
-from .store import strict_json, validate_request
+from .store import MAX_PAGE_BYTES, strict_json, validate_request
 
 AGENT_CHAT_CONVERGENCE_GUID = "7f2a6d83-4b19-4e52-8c71-9a3f5e2b0d64"
 
@@ -55,95 +55,254 @@ _GUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
     re.IGNORECASE,
 )
+_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_ALL_TOKENS = frozenset({"*", "all"})
+_ENTRY_META_FIELDS = frozenset({"tripped", "enabled", "reason", "set_by", "set_at"})
+_TABLE_CONTRACT_ID = "copilot-extensions.killswitch-table"
 
 
-def _entry_meta_tripped(raw: object, *, is_subsystem: bool) -> bool:
+def _parse_entry_meta(raw: object) -> dict[str, str] | None:
     if isinstance(raw, bool):
-        return (not raw) if is_subsystem else raw
+        return {} if raw else None
     if isinstance(raw, str):
         lowered = raw.strip().lower()
         if lowered in {"off", "tripped", "disabled", "paused"}:
-            return True
+            return {}
         if lowered in {"on", "enabled", "active", "normal"}:
-            return False
-        return True
-    if isinstance(raw, Mapping):
-        if raw.get("tripped") is False or raw.get("enabled") is True:
-            return False
-        return True
-    return False
+            return None
+        return {"reason": raw.strip()}
+    if isinstance(raw, dict):
+        if "tripped" in raw and raw["tripped"] is False:
+            return None
+        if "enabled" in raw and raw["enabled"] is True:
+            return None
+        meta: dict[str, str] = {}
+        for field in ("reason", "set_by", "set_at"):
+            val = raw.get(field)
+            if isinstance(val, str) and val:
+                meta[field] = val
+        return meta
+    return None
 
 
-def _yaml_scalar(raw_val: str) -> object:
+def _strip_yaml_comment(raw_line: str) -> str:
+    quote: str | None = None
+    for idx, ch in enumerate(raw_line):
+        if quote is not None:
+            if ch == quote:
+                quote = None
+        elif ch in {'"', "'"}:
+            quote = ch
+        elif ch == "#" and (idx == 0 or raw_line[idx - 1].isspace()):
+            return raw_line[:idx].rstrip()
+    return raw_line.rstrip()
+
+
+def _split_flow_items(inner: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    quote: str | None = None
+    for ch in inner:
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in {'"', "'"}:
+            quote = ch
+            buf.append(ch)
+        elif ch in {"{", "["}:
+            depth += 1
+            buf.append(ch)
+        elif ch in {"}", "]"}:
+            depth -= 1
+            if depth < 0:
+                raise ValueError("unbalanced closing bracket in YAML flow collection")
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            items.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if quote is not None or depth != 0:
+        raise ValueError("unterminated quote or nested YAML flow collection")
+    if buf:
+        items.append("".join(buf))
+    return items
+
+
+def _parse_yaml_scalar(raw_val: str) -> object:
     val = raw_val.strip()
     if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
         return val[1:-1]
-    if val.startswith("{") and val.endswith("}"):
-        out: dict[str, object] = {}
-        inner = val[1:-1].strip()
-        if inner:
-            for pair in inner.split(","):
-                if ":" in pair:
-                    ik, iv = pair.split(":", 1)
-                    out[ik.strip().strip("\"'")] = _yaml_scalar(iv)
-        return out
     lowered = val.lower()
     if lowered in {"true", "yes", "on"}:
         return True
     if lowered in {"false", "no", "off"}:
         return False
+    if lowered in {"null", "~"}:
+        return None
+    if val.isdigit():
+        return int(val)
     return val
 
 
-def _table_tripped(data: Mapping[object, object], target: str, *, is_guid: bool) -> bool:
-    section_key = "tripped_guids" if is_guid else "subsystems"
-    section = data.get(section_key)
-    if isinstance(section, list):
-        items = {str(x).strip().lower() for x in section if isinstance(x, str)}
-        return target in items
-    if isinstance(section, Mapping):
-        for raw_k, raw_v in section.items():
-            if isinstance(raw_k, str) and raw_k.strip().lower() == target:
-                return _entry_meta_tripped(raw_v, is_subsystem=not is_guid)
-    if target in data:
-        return _entry_meta_tripped(data[target], is_subsystem=not is_guid)
-    return False
+def _parse_yaml_value(raw_val: str) -> object:
+    flow = _parse_inline_flow(raw_val)
+    return flow if flow is not None else _parse_yaml_scalar(raw_val)
 
 
-def _parse_simple_yaml_sections(text: str) -> dict[object, object]:
-    root: dict[object, object] = {}
-    section_name: str | None = None
+def _parse_inline_flow(raw_val: str) -> object | None:
+    val = raw_val.strip()
+    if val.startswith("{"):
+        if not val.endswith("}"):
+            raise ValueError(f"unterminated YAML flow mapping: {val}")
+        inner = val[1:-1].strip()
+        out: dict[str, object] = {}
+        if not inner:
+            return out
+        for pair in _split_flow_items(inner):
+            if ":" not in pair:
+                raise ValueError(f"invalid YAML flow mapping entry: {pair}")
+            ik, iv = pair.split(":", 1)
+            out[ik.strip().strip("\"'")] = _parse_yaml_value(iv)
+        return out
+    if val.startswith("["):
+        if not val.endswith("]"):
+            raise ValueError(f"unterminated YAML flow sequence: {val}")
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_yaml_value(item) for item in _split_flow_items(inner) if item.strip()]
+    return None
+
+
+def _parse_minimal_yaml(text: str) -> dict[str, object]:
+    """Dependency-free indentation-stack YAML subset parser matching ``agent_killswitch``."""
+    root: dict[str, object] = {}
+    stack: list[
+        tuple[int, dict[str, object] | list[object], tuple[dict[str, object], str] | None]
+    ] = [(-1, root, None)]
     for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].rstrip()
+        line = _strip_yaml_comment(raw_line)
         if not line.strip():
             continue
         indent = len(line) - len(line.lstrip(" "))
         stripped = line.strip()
-        if indent == 0:
-            section_name = None
-            if ":" in stripped:
-                k, v = stripped.split(":", 1)
-                clean_k = k.strip().strip("\"'").lower()
-                if not v.strip():
-                    section_name = clean_k
-                    root[clean_k] = {}
-                else:
-                    root[clean_k] = _yaml_scalar(v)
+        is_seq_item = stripped.startswith("- ") or stripped == "-"
+        if is_seq_item:
+            while len(stack) > 1 and (
+                stack[-1][0] > indent or (stack[-1][0] == indent and stack[-1][2] is None)
+            ):
+                stack.pop()
+        else:
+            while len(stack) > 1 and stack[-1][0] >= indent:
+                stack.pop()
+        _, container, parent_ref = stack[-1]
+        if is_seq_item:
+            item_raw = stripped[2:].strip() if stripped.startswith("- ") else ""
+            if isinstance(container, dict):
+                if container or parent_ref is None:
+                    raise ValueError("unexpected YAML sequence item inside non-empty mapping")
+                p_dict, p_key = parent_ref
+                seq: list[object] = []
+                p_dict[p_key] = seq
+                stack[-1] = (stack[-1][0], seq, parent_ref)
+                container = seq
+            container.append(_parse_yaml_value(item_raw) if item_raw else None)
             continue
-        if section_name is None:
-            continue
-        cur = root.get(section_name)
-        if stripped.startswith("- ") or stripped == "-":
-            item = stripped[2:].strip().strip("\"'") if stripped.startswith("- ") else ""
-            if isinstance(cur, dict) and not cur:
-                cur = []
-                root[section_name] = cur
-            if isinstance(cur, list) and item:
-                cur.append(item)
-        elif ":" in stripped and isinstance(cur, dict):
-            k, v = stripped.split(":", 1)
-            cur[k.strip().strip("\"'").lower()] = _yaml_scalar(v) if v.strip() else {}
+        if ":" not in stripped or not isinstance(container, dict):
+            raise ValueError(f"unsupported YAML line: {stripped}")
+        raw_k, raw_v = stripped.split(":", 1)
+        clean_k = raw_k.strip().strip("\"'")
+        val_str = raw_v.strip()
+        if not val_str:
+            child: dict[str, object] = {}
+            container[clean_k] = child
+            stack.append((indent, child, (container, clean_k)))
+        else:
+            container[clean_k] = _parse_yaml_value(val_str)
     return root
+
+
+def _flatten_subsystem_entries(
+    mapping: Mapping[object, object], prefix: str = ""
+) -> list[tuple[str, object]]:
+    flattened: list[tuple[str, object]] = []
+    for raw_k, raw_v in mapping.items():
+        if not isinstance(raw_k, str) or not raw_k.strip():
+            continue
+        full_k = f"{prefix}.{raw_k.strip()}" if prefix else raw_k.strip()
+        if isinstance(raw_v, dict) and raw_v and not (set(raw_v.keys()) & _ENTRY_META_FIELDS):
+            flattened.extend(_flatten_subsystem_entries(raw_v, full_k))
+        else:
+            flattened.append((full_k, raw_v))
+    return flattened
+
+
+def _parse_raw_table(data: object) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
+    if not isinstance(data, dict):
+        raise ValueError("killswitch table must be a mapping")
+    if "contract" in data:
+        contract = data["contract"]
+        if (
+            not isinstance(contract, dict)
+            or contract.get("id") != _TABLE_CONTRACT_ID
+            or contract.get("version") != 1
+        ):
+            raise ValueError("unsupported killswitch-table contract")
+
+    guids: dict[str, dict[str, str]] = {}
+    raw_guids = data.get("tripped_guids", {})
+    if isinstance(raw_guids, list):
+        for item in raw_guids:
+            if isinstance(item, str) and _GUID_RE.match(item.strip()) is not None:
+                guids[item.strip().lower()] = {}
+    elif isinstance(raw_guids, dict):
+        for k, v in raw_guids.items():
+            if isinstance(k, str) and _GUID_RE.match(k.strip()) is not None:
+                meta = _parse_entry_meta(v)
+                if meta is not None:
+                    guids[k.strip().lower()] = meta
+    elif raw_guids is not None:
+        raise ValueError("tripped_guids must be an object or array")
+
+    subsystems: dict[str, dict[str, str]] = {}
+    raw_subs = data.get("subsystems", {})
+    if isinstance(raw_subs, list):
+        for item in raw_subs:
+            if isinstance(item, str) and _KEY_RE.match(item.strip()):
+                subsystems[item.strip().lower()] = {}
+    elif isinstance(raw_subs, dict):
+        for k, v in _flatten_subsystem_entries(raw_subs):
+            if not _KEY_RE.match(k):
+                continue
+            if v is False:
+                subsystems[k.lower()] = {}
+            elif v is True:
+                continue
+            else:
+                meta = _parse_entry_meta(v)
+                if meta is not None:
+                    subsystems[k.lower()] = meta
+    elif raw_subs is not None:
+        raise ValueError("subsystems must be an object or array")
+
+    return guids, subsystems
+
+
+def _matches_subsystem_hierarchy(
+    norm: str, active_keys: Mapping[str, Any] | frozenset[str]
+) -> bool:
+    if norm in active_keys:
+        return True
+    if _GUID_RE.match(norm) is not None:
+        return False
+    parts = norm.split(".")
+    for idx in range(1, len(parts)):
+        if ".".join(parts[:idx]) in active_keys:
+            return True
+    return False
 
 
 def _stdlib_tripped(key: str) -> bool:
@@ -151,8 +310,8 @@ def _stdlib_tripped(key: str) -> bool:
     is_guid = _GUID_RE.match(target) is not None
     raw_env = os.environ.get("CE_KILLSWITCH", "").strip()
     if raw_env:
-        tokens = {p.strip().lower() for p in re.split(r"[,;\s]+", raw_env) if p.strip()}
-        if "*" in tokens or "all" in tokens or target in tokens:
+        tokens = frozenset(p.strip().lower() for p in re.split(r"[,;\s]+", raw_env) if p.strip())
+        if (tokens & _ALL_TOKENS) or _matches_subsystem_hierarchy(target, tokens):
             return True
     override = os.environ.get("CE_KILLSWITCH_TABLE_FILE", "").strip()
     if override:
@@ -177,14 +336,19 @@ def _stdlib_tripped(key: str) -> bool:
         if len(raw_bytes) > 65536:
             return False
         text = raw_bytes.decode("utf-8-sig")
-        loaded: object = (
-            json.loads(text)
-            if text.lstrip().startswith("{")
-            else _parse_simple_yaml_sections(text)
-        )
+        stripped = text.lstrip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            loaded: object = json.loads(text)
+        else:
+            if ":" not in text and text.strip():
+                return False
+            loaded = _parse_minimal_yaml(text)
+        guids, subsystems = _parse_raw_table(loaded)
     except (OSError, UnicodeError, ValueError):
         return False
-    return isinstance(loaded, Mapping) and _table_tripped(loaded, target, is_guid=is_guid)
+    if is_guid:
+        return target in guids
+    return _matches_subsystem_hierarchy(target, subsystems)
 
 
 def convergence_enabled() -> bool:
@@ -377,6 +541,7 @@ def maybe_handle_chat_dry_run(
         "action": f"agent-chat {cmd}",
         "tier": "MUTATE",
         "target": channel,
+        "reversible": cmd not in {"post", "collaborate"},
         "steps": [step],
         "warnings": [],
     }
@@ -405,7 +570,12 @@ def _render_rows(
         vals: list[str] = []
         for col in columns:
             raw_v = r.get(col)
-            vals.append(json.dumps(raw_v) if isinstance(raw_v, (dict, list)) else str(raw_v or ""))
+            if raw_v is None:
+                vals.append("")
+            elif isinstance(raw_v, (dict, list)):
+                vals.append(json.dumps(raw_v, sort_keys=True))
+            else:
+                vals.append(str(raw_v))
         body_lines.append("  ".join(vals))
     rendered = "\n".join(body_lines) + "\n"
     if stream.write(rendered) != len(rendered):
@@ -424,7 +594,7 @@ class FormattedReadStream:
         self._header_emitted = False
 
     def write(self, text: str) -> int:
-        parsed = strict_json(text.encode("utf-8"))
+        parsed = strict_json(text.encode("utf-8"), max_bytes=MAX_PAGE_BYTES)
         if not isinstance(parsed, Mapping):
             raise ClientError("invalid_response", "Invalid read page.")
         raw_msgs = parsed.get("messages")
@@ -473,6 +643,127 @@ def maybe_record_chat_artifact(
         return
 
 
+def _emit_view_formatted(
+    cmd: str,
+    result: Mapping[str, Any],
+    *,
+    raw_fmt: str,
+    stream: TextOutput,
+) -> None:
+    primary_label = "actionable" if cmd == "inbox" else "entries"
+    collections: tuple[tuple[str, str], ...] = (
+        (("entries", primary_label), ("recent", "recent"))
+        if cmd == "inbox"
+        else (("entries", primary_label),)
+    )
+    jsonl_records: list[dict[str, object]] = []
+    table_rows: list[dict[str, object]] = []
+    for field, label in collections:
+        raw_items = result.get(field)
+        if not isinstance(raw_items, list):
+            continue
+        for item in raw_items:
+            if not isinstance(item, Mapping):
+                continue
+            jsonl_records.append({"record_type": "message", "collection": label, **dict(item)})
+            ev = item.get("event")
+            ev_map = ev if isinstance(ev, Mapping) else {}
+            author = ev_map.get("author")
+            codename = author.get("codename") if isinstance(author, Mapping) else None
+            table_rows.append(
+                {
+                    "collection": label,
+                    "id": ev_map.get("id"),
+                    "thread_root": item.get("thread_root"),
+                    "attention": item.get("attention"),
+                    "codename": codename,
+                    "text": ev_map.get("text"),
+                }
+            )
+    page_rec: dict[str, object] = {
+        "record_type": "page",
+        "view": result.get("view", cmd),
+        "channel": result.get("channel"),
+        "codename": result.get("codename"),
+        "epoch": result.get("epoch"),
+        "head": result.get("head"),
+        "count": result.get("count"),
+        "more": result.get("more"),
+        "next": result.get("next"),
+    }
+    if cmd == "thread" and "thread_root" in result:
+        page_rec["thread_root"] = result.get("thread_root")
+    if raw_fmt == "jsonl":
+        jsonl_records.append(page_rec)
+        _render_rows(jsonl_records, raw_fmt="jsonl", columns=(), stream=stream)
+        return
+    if table_rows:
+        _render_rows(
+            table_rows,
+            raw_fmt="table",
+            columns=("collection", "id", "thread_root", "attention", "codename", "text"),
+            stream=stream,
+        )
+    page_cols: tuple[str, ...] = (
+        ("record_type", "view", "epoch", "head", "thread_root", "count", "more", "next")
+        if cmd == "thread"
+        else ("record_type", "view", "epoch", "head", "count", "more", "next")
+    )
+    _render_rows([page_rec], raw_fmt="table", columns=page_cols, stream=stream)
+
+
+def _emit_scan_formatted(
+    result: Mapping[str, Any],
+    *,
+    raw_fmt: str,
+    stream: TextOutput,
+) -> None:
+    raw_events = result.get("events")
+    jsonl_records: list[dict[str, object]] = []
+    table_rows: list[dict[str, object]] = []
+    if isinstance(raw_events, list):
+        for ev in raw_events:
+            if not isinstance(ev, Mapping):
+                continue
+            jsonl_records.append({"record_type": "message", **dict(ev)})
+            author = ev.get("author")
+            codename = author.get("codename") if isinstance(author, Mapping) else None
+            table_rows.append(
+                {
+                    "id": ev.get("id"),
+                    "channel": ev.get("channel"),
+                    "codename": codename,
+                    "timestamp": ev.get("timestamp"),
+                }
+            )
+    page_rec: dict[str, object] = {
+        "record_type": "page",
+        "schema": result.get("schema"),
+        "installation_id": result.get("installation_id"),
+        "codename": result.get("codename"),
+        "epoch": result.get("epoch"),
+        "channels": result.get("channels"),
+        "more": result.get("more"),
+    }
+    if raw_fmt == "jsonl":
+        jsonl_records.append(page_rec)
+        _render_rows(jsonl_records, raw_fmt="jsonl", columns=(), stream=stream)
+        return
+    if table_rows:
+        _render_rows(
+            table_rows,
+            raw_fmt="table",
+            columns=("id", "channel", "codename", "timestamp"),
+            stream=stream,
+        )
+    _render_rows(
+        [page_rec],
+        raw_fmt="table",
+        columns=("record_type", "epoch", "more", "channels"),
+        stream=stream,
+    )
+
+
 def emit_chat_formatted(
     cmd: str,
     result: dict[str, Any],
@@ -490,12 +781,15 @@ def emit_chat_formatted(
     if raw_fmt == "json":
         default_emit(result, stream)
         return
+    if cmd in ("thread", "inbox"):
+        _emit_view_formatted(cmd, result, raw_fmt=raw_fmt, stream=stream)
+        return
+    if cmd == "scan":
+        _emit_scan_formatted(result, raw_fmt=raw_fmt, stream=stream)
+        return
     list_spec: dict[str, tuple[str, tuple[str, ...]]] = {
         "status": ("pending_posts", ("channel", "request_id")),
         "members": ("members", ("codename", "joined_at")),
-        "thread": ("entries", ("thread_root", "attention", "event")),
-        "inbox": ("entries", ("thread_root", "attention", "event")),
-        "scan": ("events", ("id", "channel", "timestamp")),
     }
     if cmd in list_spec:
         field, cols = list_spec[cmd]

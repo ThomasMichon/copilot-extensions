@@ -217,3 +217,239 @@ def test_chat_cli_convergence_dry_run_key_read_ndjson_relearn_and_killswitch(
     lines = table_buf.getvalue().strip().splitlines()
     assert len(lines) == 3 and lines[0].startswith("ID  CHANNEL")
 
+
+def test_chat_standalone_killswitch_yaml_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    monkeypatch.setitem(sys.modules, "agent_killswitch", None)
+    ks_yaml = tmp_path / "killswitches.yaml"
+    monkeypatch.setenv("CE_KILLSWITCH_TABLE_FILE", str(ks_yaml))
+    guid = cli_convergence.AGENT_CHAT_CONVERGENCE_GUID
+
+    # Flow list on `tripped_guids`:
+    ks_yaml.write_text(f"tripped_guids: [{guid}]\n", encoding="utf-8")
+    assert cli_convergence.convergence_enabled() is False
+    ks_yaml.write_text("tripped_guids: []\n", encoding="utf-8")
+    assert cli_convergence.convergence_enabled() is True
+
+    # Indentless block list on `tripped_guids`:
+    ks_yaml.write_text(f"tripped_guids:\n- {guid}\n", encoding="utf-8")
+    assert cli_convergence.convergence_enabled() is False
+
+    # Nested subsystem mapping with `enabled: true` must NOT falsely trip:
+    ks_yaml.write_text("subsystems:\n  agent-chat:\n    enabled: true\n", encoding="utf-8")
+    assert cli_convergence.convergence_enabled() is True
+
+    # Nested subsystem mapping with `tripped: false` reset must NOT trip:
+    ks_yaml.write_text("subsystems:\n  agent-chat:\n    tripped: false\n", encoding="utf-8")
+    assert cli_convergence.convergence_enabled() is True
+
+    # GUID mapping with `tripped: false` reset must NOT trip:
+    ks_yaml.write_text(
+        f"tripped_guids:\n  {guid}:\n    tripped: false\n",
+        encoding="utf-8",
+    )
+    assert cli_convergence.convergence_enabled() is True
+
+    # Nested subsystem mapping with `tripped: true` or `enabled: false` MUST trip:
+    ks_yaml.write_text("subsystems:\n  agent-chat:\n    tripped: true\n", encoding="utf-8")
+    assert cli_convergence.convergence_enabled() is False
+    ks_yaml.write_text("subsystems:\n  agent-chat:\n    enabled: false\n", encoding="utf-8")
+    assert cli_convergence.convergence_enabled() is False
+
+
+def test_chat_formatted_read_stream_accepts_large_pages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    big_text = "x" * 8000
+    messages = [
+        {
+            "id": i,
+            "channel": "ops-room",
+            "timestamp": "2026-12-13T20:00:00Z",
+            "author": {"codename": "peer-one"},
+            "text": big_text,
+            "request_id": f"req-{i}",
+        }
+        for i in range(1, 11)
+    ]
+    page_dict: dict[str, Any] = {
+        "channel": "ops-room",
+        "codename": "alpha-one",
+        "cursor": 0,
+        "next_cursor": 10,
+        "messages": messages,
+        "more": False,
+    }
+    raw_page = json.dumps(page_dict)
+    assert len(raw_page.encode("utf-8")) > 65536
+
+    # Both `--format jsonl` and `--format table` accept >64 KiB pages up to MAX_PAGE_BYTES:
+    jsonl_buf = io.StringIO()
+    cli_convergence.FormattedReadStream(jsonl_buf, raw_fmt="jsonl").write(raw_page)
+    jsonl_rows = [json.loads(ln) for ln in jsonl_buf.getvalue().strip().splitlines()]
+    assert len(jsonl_rows) == 10 and all(len(r["text"]) == 8000 for r in jsonl_rows)
+
+    table_buf = io.StringIO()
+    cli_convergence.FormattedReadStream(table_buf, raw_fmt="table").write(raw_page)
+    table_lines = table_buf.getvalue().strip().splitlines()
+    assert len(table_lines) == 11 and table_lines[0].startswith("ID  CHANNEL")
+
+
+def test_chat_view_and_scan_formatting_preserves_recent_and_pagination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    epoch = "0123456789abcdef0123456789abcdef"
+
+    # 1. `recent`-only inbox preserves recent items and page continuation metadata:
+    recent_only_inbox: dict[str, Any] = {
+        "schema": "agent-chat.collaboration-view",
+        "version": 1,
+        "view": "inbox",
+        "channel": "ops-room",
+        "codename": "alpha-one",
+        "epoch": epoch,
+        "head": 12,
+        "entries": [],
+        "recent": [
+            {
+                "event": {
+                    "id": 12,
+                    "channel": "ops-room",
+                    "timestamp": "2026-12-13T20:05:00Z",
+                    "author": {"codename": "peer-one"},
+                    "text": "Ambient update",
+                    "request_id": "req-12",
+                },
+                "collaboration": None,
+                "thread_root": 12,
+                "attention": None,
+            }
+        ],
+        "count": 1,
+        "more": True,
+        "next": {"epoch": epoch, "head": 12, "after": 10, "recent_after": 12, "recent_limit": 10},
+    }
+    inbox_jsonl = io.StringIO()
+    cli_convergence.emit_chat_formatted(
+        "inbox", recent_only_inbox, raw_fmt="jsonl", default_emit=lambda _v, _s: None, stream=inbox_jsonl
+    )
+    recs = [json.loads(ln) for ln in inbox_jsonl.getvalue().strip().splitlines()]
+    assert [r["record_type"] for r in recs] == ["message", "page"]
+    assert recs[0]["collection"] == "recent"
+    assert recs[0]["event"]["text"] == "Ambient update"
+    assert recs[1]["epoch"] == epoch and recs[1]["more"] is True
+    assert recs[1]["next"]["recent_after"] == 12
+
+    inbox_tbl = io.StringIO()
+    cli_convergence.emit_chat_formatted(
+        "inbox", recent_only_inbox, raw_fmt="table", default_emit=lambda _v, _s: None, stream=inbox_tbl
+    )
+    tbl_text = inbox_tbl.getvalue()
+    assert "recent" in tbl_text and "Ambient update" in tbl_text
+    assert epoch in tbl_text and "True" in tbl_text
+
+    # 2. Paginated `thread` preserves `thread_root`, `epoch`, `more`, and `next`:
+    paginated_thread: dict[str, Any] = {
+        "schema": "agent-chat.collaboration-view",
+        "version": 1,
+        "view": "thread",
+        "channel": "ops-room",
+        "codename": "alpha-one",
+        "epoch": epoch,
+        "head": 20,
+        "thread_root": 5,
+        "entries": [
+            {
+                "event": {
+                    "id": 5,
+                    "channel": "ops-room",
+                    "timestamp": "2026-12-13T20:00:00Z",
+                    "author": {"codename": "peer-one"},
+                    "text": "Root question",
+                    "request_id": "req-5",
+                },
+                "collaboration": None,
+                "thread_root": 5,
+                "attention": None,
+            }
+        ],
+        "recent": [],
+        "count": 1,
+        "more": True,
+        "next": {"epoch": epoch, "head": 20, "after": 5},
+    }
+    thread_jsonl = io.StringIO()
+    cli_convergence.emit_chat_formatted(
+        "thread", paginated_thread, raw_fmt="jsonl", default_emit=lambda _v, _s: None, stream=thread_jsonl
+    )
+    t_recs = [json.loads(ln) for ln in thread_jsonl.getvalue().strip().splitlines()]
+    assert [r["record_type"] for r in t_recs] == ["message", "page"]
+    assert t_recs[1]["thread_root"] == 5 and t_recs[1]["next"] == {"epoch": epoch, "head": 20, "after": 5}
+
+    # 3. Paginated `scan` preserves events AND channel cursor positions + `epoch` + `more`:
+    paginated_scan: dict[str, Any] = {
+        "schema": "agent-chat.scan",
+        "version": 1,
+        "installation_id": "inst-1",
+        "epoch": epoch,
+        "codename": "alpha-one",
+        "channels": [
+            {
+                "channel": "ops-room",
+                "after": 0,
+                "scan_cursor": 7,
+                "head": 15,
+                "history_start": 0,
+                "read_cursor": 3,
+            }
+        ],
+        "events": [
+            {
+                "id": 7,
+                "channel": "ops-room",
+                "timestamp": "2026-12-13T20:01:00Z",
+                "author": {"codename": "peer-one"},
+            }
+        ],
+        "more": True,
+    }
+    scan_jsonl = io.StringIO()
+    cli_convergence.emit_chat_formatted(
+        "scan", paginated_scan, raw_fmt="jsonl", default_emit=lambda _v, _s: None, stream=scan_jsonl
+    )
+    s_recs = [json.loads(ln) for ln in scan_jsonl.getvalue().strip().splitlines()]
+    assert [r["record_type"] for r in s_recs] == ["message", "page"]
+    assert s_recs[0]["id"] == 7
+    assert s_recs[1]["epoch"] == epoch and s_recs[1]["more"] is True
+    assert s_recs[1]["channels"][0]["scan_cursor"] == 7
+
+    # 4. Empty inbox & empty scan pages STILL emit page metadata in both `jsonl` and `table`:
+    empty_inbox: dict[str, Any] = {
+        **recent_only_inbox,
+        "recent": [],
+        "count": 0,
+        "more": False,
+        "next": None,
+    }
+    empty_jsonl = io.StringIO()
+    cli_convergence.emit_chat_formatted(
+        "inbox", empty_inbox, raw_fmt="jsonl", default_emit=lambda _v, _s: None, stream=empty_jsonl
+    )
+    e_recs = [json.loads(ln) for ln in empty_jsonl.getvalue().strip().splitlines()]
+    assert len(e_recs) == 1 and e_recs[0]["record_type"] == "page" and e_recs[0]["more"] is False
+
+    empty_tbl = io.StringIO()
+    cli_convergence.emit_chat_formatted(
+        "inbox", empty_inbox, raw_fmt="table", default_emit=lambda _v, _s: None, stream=empty_tbl
+    )
+    assert epoch in empty_tbl.getvalue() and "False" in empty_tbl.getvalue() and "0" in empty_tbl.getvalue()
+
+

@@ -228,6 +228,9 @@ test_artifact_helper_preserves_cwd_stdin_and_environment
 """,
     "test_chat_cli_convergence.py": """
 test_chat_cli_convergence_dry_run_key_read_ndjson_relearn_and_killswitch
+test_chat_standalone_killswitch_yaml_parity
+test_chat_formatted_read_stream_accepts_large_pages
+test_chat_view_and_scan_formatting_preserves_recent_and_pagination
 """,
 }
 

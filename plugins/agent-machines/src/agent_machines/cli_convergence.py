@@ -201,8 +201,12 @@ def _wrap_formatted_handler(
             emit_machines_formatted(
                 parsed,
                 raw_fmt=eff_fmt,
-                list_key="resource_results" if verb == "restore" and eff_fmt != "json" else None,
-                columns=("type", "id", "status", "changed") if verb == "restore" else None,
+                list_key="resources" if verb == "restore" and eff_fmt != "json" else None,
+                columns=(
+                    ("type", "id", "action", "status", "changed", "detail")
+                    if verb == "restore"
+                    else None
+                ),
                 dry_run_action=dry_action,
                 dry_run_target=dry_target,
             )

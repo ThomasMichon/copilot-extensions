@@ -257,9 +257,9 @@ def maybe_handle_dry_run(args: argparse.Namespace) -> int | None:
                 raw_machines = loaded.to_dict().get("machines", [])
                 if isinstance(raw_machines, list):
                     host_names = [
-                        str(m.get("name") or "")
+                        str(m.get("key") or m.get("name") or "")
                         for m in raw_machines
-                        if isinstance(m, Mapping) and m.get("name")
+                        if isinstance(m, Mapping) and (m.get("key") or m.get("name"))
                     ]
             except (OSError, UnicodeError, ValueError) as exc:
                 print(f"[FAIL] cannot load mesh source: {exc}", file=sys.stderr)
@@ -293,15 +293,136 @@ def maybe_handle_dry_run(args: argparse.Namespace) -> int | None:
         print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
         return 0
 
-    target_label = str(getattr(args, "machine", None) or "local")
+    if cmd == "setup":
+        return _plan_setup_dry_run(args)
+
+    return _plan_driver_dependencies_dry_run(args)
+
+
+def _plan_setup_dry_run(args: argparse.Namespace) -> int:
+    import os
+
+    from agent_cli_core import DryRunPlan, Tier
+
+    from . import driver
+
+    try:
+        cwd = Path.cwd().resolve()
+        machines_file = driver.resolve_machines_file(cwd, args.machines)
+        machines = driver.load_machines(machines_file)
+        machine = driver.select_local_machine(machines, args.machine)
+        selected_driver = driver.parse_driver(machine, machines[machine])
+        step: dict[str, object] = {
+            "step": "ssh-setup",
+            "machine": machine,
+            "machines_file": str(machines_file),
+            "driver": selected_driver.label if selected_driver is not None else None,
+        }
+        if selected_driver is not None:
+            module_path = (
+                args.module.expanduser().resolve()
+                if args.module
+                else driver.find_module(selected_driver, cwd)
+            )
+            if not module_path.is_file():
+                raise driver.DriverError(f"module.yaml not found: {module_path}")
+            module = driver.load_module(module_path, selected_driver)
+            has_setup = driver.capability(module, "setup")
+            step["module"] = str(module_path)
+            step["capability"] = has_setup
+            if has_setup:
+                script = driver.entrypoint_script(
+                    module_path, module, "setup", windows=os.name == "nt"
+                )
+                step["entrypoint"] = str(script)
+    except (driver.DriverError, OSError, ValueError) as exc:
+        print(f"[FAIL] agent-ssh setup: {exc}", file=sys.stderr)
+        return 2
     plan = DryRunPlan(
-        action=f"agent-ssh {cmd}",
+        action="agent-ssh setup",
         tier=Tier.MUTATE,
-        target=target_label,
-        steps=({"step": f"ssh-{cmd}", "machine": target_label},),
+        target=machine,
+        steps=(step,),
     )
     print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
     return 0
+
+
+def _plan_driver_dependencies_dry_run(args: argparse.Namespace) -> int:
+    from agent_cli_core import DryRunPlan, Tier
+
+    from . import driver, driver_dependencies
+
+    raw_roots = getattr(args, "project_root", None)
+    roots: list[Path] = (
+        [Path.cwd()]
+        if raw_roots is None
+        else list(raw_roots)
+        if isinstance(raw_roots, list)
+        else [raw_roots]
+    )
+    machines_arg: Path | None = getattr(args, "machines", None)
+    steps: list[dict[str, object]] = []
+    try:
+        unique_roots = tuple(dict.fromkeys(path.expanduser().resolve() for path in roots))
+        for root in unique_roots:
+            if not root.is_dir():
+                raise driver.DriverError(f"project root not found: {root}")
+            deps = driver_dependencies.selected_dependencies(root, machines_arg)
+            steps.append(
+                {
+                    "step": "ssh-driver-dependencies",
+                    "project_root": str(root),
+                    "machines": str(machines_arg) if machines_arg is not None else None,
+                    "dependencies": list(deps),
+                }
+            )
+    except (driver.DriverError, OSError, ValueError) as exc:
+        print(f"[FAIL] agent-ssh driver-dependencies: {exc}", file=sys.stderr)
+        return 2
+    target_label = (
+        str(machines_arg)
+        if machines_arg is not None
+        else (str(unique_roots[0]) if unique_roots else "local")
+    )
+    plan = DryRunPlan(
+        action="agent-ssh driver-dependencies",
+        tier=Tier.MUTATE,
+        target=target_label,
+        steps=tuple(steps),
+    )
+    print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
+    return 0
+
+
+def emit_driver_result_payload(result: Mapping[str, Any], *, raw_fmt: str) -> int | None:
+    """Format an ``agent-ssh.driver-result`` payload in ``json``, ``jsonl``, or ``table``."""
+    if raw_fmt == "table":
+        raw_reqs = result.get("auth_requests")
+        reqs = raw_reqs if isinstance(raw_reqs, list) else []
+        if reqs:
+            summary = "; ".join(
+                f"[{r.get('key', '')}] {r.get('reason', '')}".strip()
+                for r in reqs
+                if isinstance(r, Mapping)
+            )
+        else:
+            summary = "none"
+        row: dict[str, object] = {
+            "state": result.get("state", ""),
+            "detail": result.get("detail", ""),
+            "auth_requests": summary,
+        }
+        return emit_formatted_payload(
+            row,
+            raw_fmt=raw_fmt,
+            columns=("state", "detail", "auth_requests"),
+        )
+    return emit_formatted_payload(
+        result,
+        raw_fmt=raw_fmt,
+        columns=("state", "detail", "auth_requests"),
+    )
 
 
 def emit_formatted_payload(

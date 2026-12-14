@@ -45,9 +45,9 @@ def _cmd_driver(args: argparse.Namespace) -> int:
     )
     raw_fmt = getattr(args, "out_format", None)
     if raw_fmt is not None:
-        from .cli_convergence import emit_formatted_payload
+        from .cli_convergence import emit_driver_result_payload
 
-        emit_formatted_payload(result, raw_fmt=raw_fmt, columns=("status", "driver", "machine"))
+        emit_driver_result_payload(result, raw_fmt=raw_fmt)
         return driver.exit_code(result)
     if args.json:
         print(json.dumps(result, indent=2))
@@ -276,7 +276,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             doc_payload,
             raw_fmt=raw_fmt,
             list_key="findings",
-            columns=("level", "code", "path", "message"),
+            columns=("status", "reason", "entry", "detail", "remedy"),
         )
         return 1 if (report.findings or shadow_findings) else 0
     if args.json:

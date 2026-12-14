@@ -3,11 +3,15 @@
   "changes": [
     {
       "plugin": "agent-ssh",
-      "type": "minor"
+      "type": "patch"
     },
     {
       "plugin": "agent-machines",
-      "type": "minor"
+      "type": "patch"
+    },
+    {
+      "plugin": "services/chat",
+      "type": "patch"
     }
   ]
 }

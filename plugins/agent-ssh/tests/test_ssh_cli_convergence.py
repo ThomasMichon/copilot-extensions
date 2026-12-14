@@ -142,3 +142,180 @@ def test_ssh_cli_convergence_drill3_emit_dry_run_mesh_ndjson_relearn_and_killswi
     assert cli.main(["emit-profile", str(reg), "--module", str(mod), "--dry-run"]) == 2
     assert cli.main(["explore", "node-1", "--format", "jsonl"]) == 2
     assert not cfg_d.exists()
+
+
+def test_ssh_driver_status_doctor_table_refresh_mesh_and_validated_dry_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_ssh import driver, driver_dependencies
+
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+
+    # 1. Thread 3: `status --format table` and `jsonl` render real `driver.make_result()` schemas:
+    samples = [
+        (driver.make_result("ready", "tunnel active"), 0, "ready", "tunnel active", "none"),
+        (
+            driver.make_result("failed", "missing machines.yaml"),
+            1,
+            "failed",
+            "missing machines.yaml",
+            "none",
+        ),
+        (
+            driver.make_result(
+                "operator-action-required",
+                "sign in required",
+                [
+                    {
+                        "key": "auth-1",
+                        "driver": "acme:direct",
+                        "machine": "node-1",
+                        "reason": "device login",
+                        "command": ["echo", "login"],
+                    }
+                ],
+            ),
+            2,
+            "operator-action-required",
+            "sign in required",
+            "[auth-1] device login",
+        ),
+    ]
+    for sample, expected_rc, state_str, detail_str, auth_str in samples:
+        monkeypatch.setattr(driver, "run", lambda _req, s=sample: s)
+        assert cli.main(["status", "--format", "table"]) == expected_rc
+        tbl = capsys.readouterr().out.strip().splitlines()
+        assert len(tbl) == 2
+        assert "STATE" in tbl[0] and "DETAIL" in tbl[0] and "AUTH_REQUESTS" in tbl[0]
+        assert state_str in tbl[1] and detail_str in tbl[1] and auth_str in tbl[1]
+
+        assert cli.main(["status", "--format", "jsonl"]) == expected_rc
+        row = json.loads(capsys.readouterr().out.strip())
+        assert row["state"] == state_str and row["detail"] == detail_str
+        assert row["schema"] == driver.RESULT_SCHEMA
+
+    # 2. Thread 4: `doctor --format table` renders real `Finding.to_dict()` columns & remedies:
+    ssh_dir = tmp_path / "ssh"
+    cfg_d = ssh_dir / "config.d"
+    cfg_d.mkdir(parents=True)
+    ssh_cfg = ssh_dir / "config"
+    ssh_cfg.write_text("Include config.d/*.conf\n", encoding="utf-8")
+    legacy_frag = cfg_d / "50-agent-ssh-direct.conf"
+    legacy_frag.write_text(
+        "# agent-ssh :: transport=direct\nHost box-a\n  HostName 10.0.0.1\n",
+        encoding="utf-8",
+    )
+
+    assert (
+        cli.main(
+            [
+                "doctor",
+                "--config-d",
+                str(cfg_d),
+                "--ssh-config",
+                str(ssh_cfg),
+                "--format",
+                "table",
+            ]
+        )
+        == 1
+    )
+    doc_tbl = capsys.readouterr().out.strip().splitlines()
+    assert len(doc_tbl) >= 2
+    assert all(col in doc_tbl[0] for col in ("STATUS", "REASON", "ENTRY", "REMEDY"))
+    assert "legacy-unattributed" in doc_tbl[1] and "50-agent-ssh-direct.conf" in doc_tbl[1]
+
+    # 3. Thread 5: `refresh-mesh --dry-run` populates `machines` from `MeshMachine.key`:
+    machines_yaml = tmp_path / "machines.yaml"
+    machines_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "machines": {
+                    "node-1": {
+                        "hostname": "node-1",
+                        "ssh": {
+                            "driver": {"plugin": "acme-provider", "module": "direct"},
+                            "environments": [{"name": "linux", "alias": "node-1"}],
+                        },
+                    },
+                    "node-2": {
+                        "hostname": "node-2",
+                        "ssh": {"environments": [{"name": "linux", "alias": "node-2"}]},
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli.main(["refresh-mesh", "--path", str(machines_yaml), "--dry-run"]) == 0
+    rm_plan = json.loads(capsys.readouterr().out)
+    assert rm_plan["steps"][0]["machines"] == ["node-1", "node-2"]
+
+    # 4. Thread 6: `setup --dry-run` and `driver-dependencies --dry-run` validate real inputs:
+    missing = tmp_path / "nonexistent-machines.yaml"
+    assert cli.main(["setup", "--machines", str(missing), "--dry-run"]) == 2
+    assert "[FAIL]" in capsys.readouterr().err
+
+    mod_dir = tmp_path / "provider" / "transports" / "direct"
+    mod_dir.mkdir(parents=True)
+    setup_script = mod_dir / "setup.py"
+    setup_script.write_text("raise SystemExit(0)\n", encoding="utf-8")
+    mod_yaml = mod_dir / "module.yaml"
+    mod_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "module": "direct",
+                "capabilities": {"setup": True},
+                "entrypoints": {"setup": {"posix": "setup.py", "windows": "setup.py"}},
+                "runtimeDependencies": ["dep-alpha", "dep-beta"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "setup",
+                "--machines",
+                str(machines_yaml),
+                "--machine",
+                "node-1",
+                "--module",
+                str(mod_yaml),
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    setup_plan = json.loads(capsys.readouterr().out)
+    assert setup_plan["dry_run"] is True and setup_plan["target"] == "node-1"
+    assert setup_plan["steps"][0]["driver"] == "acme-provider:direct"
+    assert setup_plan["steps"][0]["capability"] is True
+
+    assert cli.main(["driver-dependencies", "--machines", str(missing), "--dry-run"]) == 2
+    assert "[FAIL]" in capsys.readouterr().err
+
+    monkeypatch.setattr(driver, "find_module", lambda _drv, _cwd, **_kw: mod_yaml)
+    assert (
+        cli.main(
+            [
+                "driver-dependencies",
+                "--project-root",
+                str(tmp_path),
+                "--machines",
+                str(machines_yaml),
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    dep_plan = json.loads(capsys.readouterr().out)
+    assert dep_plan["dry_run"] is True
+    assert dep_plan["steps"][0]["dependencies"] == ["dep-alpha", "dep-beta"]
+    assert driver_dependencies.selected_dependencies(tmp_path, machines_yaml) == (
+        "dep-alpha",
+        "dep-beta",
+    )
+
