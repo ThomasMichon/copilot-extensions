@@ -640,7 +640,6 @@ class WezTermCliBackend:
         # Pin spawn, post-spawn set-tab-title, post-spawn list lookup, and receipt
         # incarnation to one mux socket so pane IDs never leak across mux restarts.
         sock_path, creating_inc, env_stale = self._select_socket()
-        cold_start = creating_inc is None and not self._discover_candidate_sockets()
         pinned_env: dict[str, str] | None = None
         if sock_path is not None:
             pinned_env = dict(os.environ)
@@ -670,13 +669,13 @@ class WezTermCliBackend:
                 or not self._is_pre_connect_refusal(str(exc))
             ):
                 raise
-            self._dead_sockets.add(creating_inc)
+            failed_inc = creating_inc
+            self._dead_sockets.add(failed_inc)
             retry_timeout = deadline - time.monotonic()
             if retry_timeout < 0.05:
-                self._dead_sockets.discard(creating_inc)
+                self._dead_sockets.discard(failed_inc)
                 raise
             retry_sock, retry_inc, _ = self._select_socket()
-            cold_start = retry_inc is None and not self._discover_candidate_sockets()
             retry_env = dict(os.environ)
             if retry_sock is not None:
                 retry_env["WEZTERM_UNIX_SOCKET"] = str(retry_sock.resolve())
@@ -692,16 +691,15 @@ class WezTermCliBackend:
                     use_pinned_env=True,
                 ).strip()
             except TerminalControlError:
-                self._dead_sockets.discard(creating_inc)
+                self._dead_sockets.discard(failed_inc)
                 raise
+            # If the unpinned retry succeeded with no replacement socket observable,
+            # the original socket may have recovered transiently; clear its exclusion
+            # while keeping this spawn receipt safely unpinned.
+            if retry_inc is None and not self._discover_candidate_sockets():
+                self._dead_sockets.discard(failed_inc)
             creating_inc = retry_inc
             pinned_env = retry_env
-        if creating_inc is None and cold_start:
-            post_sock, post_inc, _ = self._select_socket()
-            if post_sock is not None and post_inc is not None:
-                creating_inc = post_inc
-                pinned_env = dict(os.environ)
-                pinned_env["WEZTERM_UNIX_SOCKET"] = str(post_sock.resolve())
         try:
             pane_id = int(raw_out.splitlines()[-1].strip())
         except (IndexError, ValueError) as exc:

@@ -712,18 +712,61 @@ def test_wezterm_open_pane_cold_starts_past_dead_leftover_gui_sock(
     backend = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=cold_start_runner)
     res = backend.open_pane(argv=["echo", "hi"], tab_title="[win] wt-1")
     assert res["pane_id"] == 12
-    assert res["tab_id"] == 3
-    assert res["window_id"] == 1
-    assert res["title_applied"] is True
-    assert res["_incarnation"] is not None
-    # First spawn hit dead_sock; retry ran with WEZTERM_UNIX_SOCKET unset; follow-ups pinned to live_sock.
+    # Unpinned cold-start spawn must stay unpinned (never post-pinned to a concurrently appearing GUI socket).
+    assert res["title_applied"] is False
+    assert res.get("_incarnation") is None
+    # First spawn hit dead_sock; retry ran with WEZTERM_UNIX_SOCKET unset; no unpinned set-tab-title ran.
     spawn_socks = [sock for argv, sock in calls if "spawn" in argv]
     assert spawn_socks == [str(dead_sock.resolve()), None]
-    title_socks = [sock for argv, sock in calls if "set-tab-title" in argv]
-    assert title_socks == [str(live_sock.resolve())]
+    assert [argv for argv, _ in calls if "set-tab-title" in argv] == []
+    # Because live_sock appeared as a replacement, dead_sock stays excluded and subsequent calls pin to live_sock.
+    live_inc = backend.incarnation()
+    assert live_inc is not None and "gui-sock-51234" in live_inc
+
+    # Native/domain fallback spawn with an unrelated GUI socket appearing concurrently stays unpinned
+    # and never renames panes on the concurrent GUI.
+    live_sock.unlink()
+    dead_sock.unlink()
+    concurrent_sock = wez_dir / "gui-sock-99900"
+    native_calls: list[list[str]] = []
+
+    def native_fallback_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        native_calls.append(list(argv))
+        if "spawn" in argv:
+            _make_mock_sock(concurrent_sock)
+            return subprocess.CompletedProcess(argv, 0, "5\n", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    b_native = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=native_fallback_runner)
+    res_native = b_native.open_pane(argv=["echo", "native"], tab_title="should-not-touch-concurrent-gui")
+    assert res_native["pane_id"] == 5
+    assert res_native.get("_incarnation") is None
+    assert res_native["title_applied"] is False
+    assert len(native_calls) == 1
+    concurrent_sock.unlink()
+
+    # Transient pre-connect refusal where unpinned retry succeeds on the SAME unchanged socket
+    # (no replacement socket appears): clears dead exclusion while keeping that spawn receipt unpinned.
+    _make_mock_sock(dead_sock)
+    same_sock_attempts = 0
+
+    def same_sock_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal same_sock_attempts
+        same_sock_attempts += 1
+        if same_sock_attempts == 1:
+            return subprocess.CompletedProcess(argv, 1, "", "connection refused")
+        return subprocess.CompletedProcess(argv, 0, "19\n", "")
+
+    b_same = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=same_sock_runner)
+    orig_inc = b_same.incarnation()
+    assert orig_inc is not None
+    res_same = b_same.open_pane(argv=["echo", "recover"], tab_title="recover-title")
+    assert res_same["pane_id"] == 19
+    assert res_same.get("_incarnation") is None
+    assert res_same["title_applied"] is False
+    assert b_same.incarnation() == orig_inc
 
     # Broken pipe, wrapped pipe, Windows os error 232, and spawn ENOENT must NEVER replay spawn.
-    live_sock.unlink()
     for err_text in (
         "broken pipe",
         "failed to connect: broken pipe",
