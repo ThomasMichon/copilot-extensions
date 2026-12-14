@@ -311,15 +311,7 @@ def _ensure_git_ignored(checkout: Path) -> None:
 def _is_healable_footprint_marketplace_entry(
     current: Any, override: PromotedMarketplaceOverride, *, had_prior_ledger: bool = False,
 ) -> bool:
-    """True when ``current`` is a local-promotion path under ``override.footprint_root`` to reconcile.
-
-    Surgically updating only ``extraKnownMarketplaces.copilot-extensions`` (while preserving
-    unrelated operator keys such as ``enabledPlugins``) repairs worktrees left pointing at a
-    pruned directory, a manually repaired path inside ``footprint_root``, or a legacy
-    ``generations/<id>/marketplace`` path when converging onto the constant
-    ``<footprint_root>/marketplace`` target, without ever overwriting custom operator
-    marketplace paths outside ``footprint_root``.
-    """
+    """True when ``current`` is a local-promotion path under ``override.footprint_root`` to reconcile."""
     if not isinstance(current, dict) or set(current) != {"source"}:
         return False
     source = current.get("source")
@@ -338,10 +330,7 @@ def _is_healable_footprint_marketplace_entry(
         return False
     if had_prior_ledger or not current_path.is_dir():
         return True
-    generations_root = footprint_root / "generations"
-    if not desired_market.is_relative_to(generations_root):
-        return True
-    return False
+    return not desired_market.is_relative_to(footprint_root / "generations")
 
 
 def _list_live_git_worktrees(anchor: Path) -> list[Path]:
@@ -863,16 +852,7 @@ def materialize_acquisition_context(
     fallback: Path | None = None,
     isolated_dir: Path | None = None,
 ) -> Path | None:
-    """Ensure ``copilot`` payload acquisition in ``context`` sees the active local promoted override.
-
-    When a machine-local promoted-footprint override is active:
-    - Syncs ``<target>/.github/copilot/settings.local.json`` before acquisition (preserving
-      any external operator custom directory marketplace outside the promoted footprint) so the
-      Copilot subprocess consumes a local directory instead of falling back to GitHub.
-    - When a preserved operator edit declares a remote marketplace (or no writable checkout is
-      available), writes a pure-schema ``.github/copilot/settings.local.json`` into
-      ``isolated_dir`` and returns ``isolated_dir`` without mutating the operator's settings.
-    """
+    """Ensure ``copilot`` payload acquisition sees a local promoted directory, never silent remote fallback."""
     active = override if override is not None else resolve_promoted_marketplace_override()
     if active is None:
         return context
