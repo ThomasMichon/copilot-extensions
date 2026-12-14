@@ -130,4 +130,6 @@ def invoke_cli(command: Callable[[list[str]], int | None], argv: list[str]) -> i
         if remaining == ["invocation-contract", "--json"]:
             print(json.dumps(invocation_contract()))
             return 0
-        return command(remaining)
+        from .cli_convergence import run_converged_vault_invocation
+
+        return run_converged_vault_invocation(command, remaining)
