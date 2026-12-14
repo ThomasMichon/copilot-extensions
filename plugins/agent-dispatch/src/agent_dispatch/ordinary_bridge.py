@@ -246,17 +246,13 @@ def start(
     task: dict[str, Any], *, client: Any, agent: str, prompt: str,
     project: str | None = None, charter: str | None = None,
     timeout: float = 180, no_pair: bool = False, worktree_writer: dict[str, Any] | None = None,
-    create_timeout: float | None = None,
 ) -> dict[str, Any]:
     """Create without a prompt, durably store, then send to the retained handle.
 
-    ``bridge create`` may cold-launch an agent, so it gets ``create_timeout``
-    (default: at least 360 seconds) while other bridge calls keep ``timeout``.
+    ``bridge create`` may cold-launch an agent, so it gets at least 360 seconds
+    (unless ``CREATE_TIMEOUT_KILLSWITCH_GUID`` is tripped) while other bridge calls keep ``timeout``.
     """
-    if tripped(CREATE_TIMEOUT_KILLSWITCH_GUID):
-        create_timeout = timeout
-    elif create_timeout is None:
-        create_timeout = max(timeout, 360.0)
+    create_timeout = timeout if tripped(CREATE_TIMEOUT_KILLSWITCH_GUID) else max(timeout, 360.0)
     prefix = agent_bridge_launch_prefix()
     from .client_errors import DispatchError
     if not prefix:

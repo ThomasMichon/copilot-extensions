@@ -73,18 +73,23 @@ def _plugin_target(base: list[str], automatic: list[str]) -> SpawnTarget:
 
 def test_creation_identity_ignores_automatic_plugin_drift_but_not_caller_args() -> None:
     from agent_bridge.creation_allocation import creation_request
-    from agent_bridge.spawn_target import creation_facts_digest, normalized_creation_target_facts
+    from agent_bridge.spawn_target import (
+        creation_facts_match, normalized_creation_facts_digest, normalized_creation_target_facts,
+        raw_creation_facts_digest,
+    )
 
     original = _plugin_target(["--model", "m"], ["--plugin-dir", "a"])
     drifted = _plugin_target(["--model", "m"], ["--plugin-dir", "b"])
     changed = _plugin_target(["--model", "n"], ["--plugin-dir", "a"])
     requests = [creation_request(target, "key", "go", {}) for target in (original, drifted, changed)]
-    identity = [creation_facts_digest(json.loads(request.facts_json)) for request in requests]
+    facts = [json.loads(request.facts_json) for request in requests]
+    identity = [normalized_creation_facts_digest(fact) for fact in facts]
     assert identity[0] == identity[1] != identity[2]
+    assert creation_facts_match(facts[0], facts[1]) and not creation_facts_match(facts[0], facts[2])
     # The persisted digest stays raw, and retained launch facts keep the automatic arguments.
-    assert requests[0].facts_digest != requests[1].facts_digest
-    assert json.loads(requests[1].facts_json)["target"]["copilot_args"] == ["--model", "m", "--plugin-dir", "b"]
-    legacy = [creation_facts_digest(workspace_creation.creation_facts(target, "go", {}))
+    assert requests[0].facts_digest == raw_creation_facts_digest(facts[0]) != requests[1].facts_digest
+    assert facts[1]["target"]["copilot_args"] == ["--model", "m", "--plugin-dir", "b"]
+    legacy = [normalized_creation_facts_digest(workspace_creation.creation_facts(target, "go", {}))
               for target in (original, drifted, changed)]
     assert legacy[0] == legacy[1] != legacy[2]
     assert workspace_creation.creation_facts(original, "other", {}) != workspace_creation.creation_facts(original, "go", {})
@@ -120,15 +125,15 @@ def test_creation_plugin_drift_killswitch_restores_raw_target_identity(
     from agent_bridge.core_v2.operations import OperationConflictError
     from agent_bridge.core_v2.facade_compat import resolve_keyed_create_id
     from agent_bridge.core_v2.session_view import SessionRegistryStore, serialize_spawn_target
-    from agent_bridge.spawn_target import CREATION_PLUGIN_DRIFT_KILLSWITCH_GUID, creation_facts_digest
+    from agent_bridge.spawn_target import CREATION_PLUGIN_DRIFT_KILLSWITCH_GUID, creation_facts_match
 
     monkeypatch.setenv("CE_KILLSWITCH_TABLE_FILE", str(tmp_path / "killswitch.json"))
     monkeypatch.delenv("CE_KILLSWITCH", raising=False)
     targets = [_plugin_target(["--flag-a"], automatic) for automatic in (["--plugin-dir", "/p1"], ["--plugin-dir", "/p2"])]
     facts = [{"target": serialize_spawn_target(target), "options": {}} for target in targets]
-    assert creation_facts_digest(facts[0]) == creation_facts_digest(facts[1])
+    assert creation_facts_match(facts[0], facts[1]) is True
     monkeypatch.setenv("CE_KILLSWITCH", CREATION_PLUGIN_DRIFT_KILLSWITCH_GUID)
-    assert creation_facts_digest(facts[0]) != creation_facts_digest(facts[1])
+    assert creation_facts_match(facts[0], facts[1]) is False
     store = SessionRegistryStore(tmp_path / "sessions.db")
     assert resolve_keyed_create_id(store, "key", _keyed_payload(targets[0]), "v2-a") == "v2-a"
     with pytest.raises(OperationConflictError):

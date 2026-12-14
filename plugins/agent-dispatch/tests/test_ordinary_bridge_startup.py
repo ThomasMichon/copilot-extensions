@@ -833,13 +833,12 @@ def test_bare_409_create_replay_stays_retryable_without_hold(startup: Any, monke
     assert queue.get(task["id"]).hold_reason is None
 
 
-@pytest.mark.parametrize(("create_timeout", "expected"), [(None, 360.0), (90.0, 90.0)])
-def test_bridge_create_uses_create_timeout_and_send_keeps_timeout(startup: Any, create_timeout: Any, expected: Any) -> None:
+def test_bridge_create_uses_create_timeout_and_send_keeps_timeout(startup: Any) -> None:
     _, task, client, calls = startup
     ordinary_bridge.start(task, client=client, agent="local", project="example", charter="reviewer",
-                          prompt="assigned task", create_timeout=create_timeout)
+                          prompt="assigned task")
     timeouts = {call[0]: call[2]["timeout"] for call in calls if call[0] in {"create", "send"}}
-    assert timeouts == {"create": expected, "send": 180}
+    assert timeouts == {"create": 360.0, "send": 180}
 
 
 def test_create_timeout_killswitch_restores_shared_timeout(startup: Any, monkeypatch: Any, tmp_path: Any) -> None:

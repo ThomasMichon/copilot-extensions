@@ -92,13 +92,6 @@ def normalized_creation_facts_digest(facts: dict[str, Any]) -> str:
     return raw_creation_facts_digest({**facts, "target": normalized_creation_target_facts(facts["target"])})
 
 
-def creation_facts_digest(facts: dict[str, Any]) -> str:
-    """Identity for comparing two creation requests: normalized unless the KillSwitch is tripped."""
-    if creation_plugin_drift_killed():
-        return raw_creation_facts_digest(facts)
-    return normalized_creation_facts_digest(facts)
-
-
 def creation_facts_match(original: dict[str, Any], incoming: dict[str, Any]) -> bool:
     """Exact raw equality passes without reading the KillSwitch; read it once only for drift,
     so a concurrent flip never compares a normalized digest with a raw one."""
