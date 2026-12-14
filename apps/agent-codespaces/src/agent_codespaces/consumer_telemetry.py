@@ -318,10 +318,12 @@ def instrument(main: Callable[..., Any]) -> Callable[..., Any]:
     """Wrap the console `main`; a run that noted no stage offers nothing."""
 
     def run(*args: Any, **kwargs: Any) -> Any:
+        from .cli_convergence import invoke_converged_main
+
         reset()
         code, interrupted = 1, False
         try:
-            result = main(*args, **kwargs)
+            result = invoke_converged_main(main, *args, **kwargs)
             code = _exit_code(result)
             return result
         except SystemExit as exc:

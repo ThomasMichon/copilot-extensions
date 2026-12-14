@@ -362,6 +362,14 @@ PROCESS_TELEMETRY_DIR="$PLUGIN_DIR/libs/process-telemetry"
 if [[ ! -f "$PROCESS_TELEMETRY_DIR/pyproject.toml" ]]; then
     PROCESS_TELEMETRY_DIR="$REPO_ROOT/libs/process-telemetry"
 fi
+CLI_CORE_DIR="$PLUGIN_DIR/libs/cli-core"
+if [[ ! -f "$CLI_CORE_DIR/pyproject.toml" ]]; then
+    CLI_CORE_DIR="$REPO_ROOT/libs/cli-core"
+fi
+KILLSWITCH_DIR="$PLUGIN_DIR/libs/killswitch"
+if [[ ! -f "$KILLSWITCH_DIR/pyproject.toml" ]]; then
+    KILLSWITCH_DIR="$REPO_ROOT/libs/killswitch"
+fi
 
 DEPLOY_SOURCE_PATHS=("plugins/agent-codespaces/")
 INSTALLER_REL_PATH="plugins/agent-codespaces/scripts/install.sh"
@@ -542,12 +550,20 @@ _install_package_into() (
         _fail "process-telemetry source not found at $PROCESS_TELEMETRY_DIR"
         return 1
     fi
+    if [[ ! -f "$CLI_CORE_DIR/pyproject.toml" ]]; then
+        _fail "cli-core source not found at $CLI_CORE_DIR"
+        return 1
+    fi
+    if [[ ! -f "$KILLSWITCH_DIR/pyproject.toml" ]]; then
+        _fail "killswitch source not found at $KILLSWITCH_DIR"
+        return 1
+    fi
     local packages=(agent-ssh-manager agent-credential-relay agent-config-migrate
         agent-zdd agent-venue-copilot agent-session-liveness-probe
-        agent-single-instance-lease agent-remote-login-shell agent-update-driver agent-process-telemetry agent-codespaces)
+        agent-single-instance-lease agent-remote-login-shell agent-update-driver agent-process-telemetry agent-cli-core agent-killswitch agent-codespaces)
     local sources=("$SSH_MGR_DIR" "$CRED_RELAY_DIR" "$CFG_MIGRATE_DIR"
         "$ZDD_DIR" "$VENUE_COPILOT_DIR" "$SESSION_LIVENESS_PROBE_DIR"
-        "$SINGLE_INSTANCE_LEASE_DIR" "$REMOTE_LOGIN_SHELL_DIR" "$UPDATE_DRIVER_DIR" "$PROCESS_TELEMETRY_DIR" "$PLUGIN_DIR")
+        "$SINGLE_INSTANCE_LEASE_DIR" "$REMOTE_LOGIN_SHELL_DIR" "$UPDATE_DRIVER_DIR" "$PROCESS_TELEMETRY_DIR" "$CLI_CORE_DIR" "$KILLSWITCH_DIR" "$PLUGIN_DIR")
     local i output install_args=(--python "$py")
     for i in "${!packages[@]}"; do
         install_args+=(--reinstall-package "${packages[$i]}" "${sources[$i]}")

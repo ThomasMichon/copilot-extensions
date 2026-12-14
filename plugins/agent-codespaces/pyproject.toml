@@ -7,7 +7,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-codespaces"
-version = "0.8.21-dev1"
+version = "0.8.22-dev1"
 description = "GitHub Codespaces lifecycle management, SSH transport, and credential relay"
 readme = "README.md"
 license = "MIT"
@@ -34,6 +34,8 @@ dependencies = [
     "agent-remote-login-shell",
     "agent-update-driver",
     "agent-process-telemetry",
+    "agent-cli-core",
+    "agent-killswitch",
 ]
 
 [tool.uv.sources]
@@ -116,6 +118,8 @@ agent-update-driver = { path = "libs/update-driver" }
 # Optional, content-free consumer-telemetry command route for finite CLI
 # runs (module ``process_telemetry``); inert without the local admission file.
 agent-process-telemetry = { path = "libs/process-telemetry" }
+agent-cli-core = { path = "libs/cli-core" }
+agent-killswitch = { path = "libs/killswitch" }
 
 [project.scripts]
 agent-codespaces = "agent_codespaces.__main__:main"
