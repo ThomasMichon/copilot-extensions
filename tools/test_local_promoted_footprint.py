@@ -922,6 +922,7 @@ def test_promote_local_refuses_unsafe_targets_and_invalid_inputs(
         trusted_out = tmp_path / "trusted-then-writable-gen"
         producer.promote_local(repo, trusted_out, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
         gen_dir = trusted_out / "generations"
+        gen_dir.mkdir(exist_ok=True)
         gen_dir.chmod(0o777)
         try:
             with pytest.raises(producer.LocalPromotionError, match="ownership/permission"):

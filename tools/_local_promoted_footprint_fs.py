@@ -45,6 +45,7 @@ _MARKETPLACE_TEMP_DIR_RE = re.compile(r"^\.marketplace-(?:stage|prev)-[0-9a-f]{1
 _MARKETPLACE_TEMP_RECEIPT_RE = re.compile(
     r"^\.marketplace-manifest\.json\.(?:prev-)?[0-9a-f]{12}\.tmp$"
 )
+_BACKUP_DIR_RE = re.compile(r"^(?:[0-9a-f]{12}|prior)-[0-9a-f]{12}$")
 
 
 class LocalPromotionError(RuntimeError):
@@ -660,13 +661,26 @@ def prune_backups(
             continue
     candidates: list[tuple[float, Path]] = []
     for entry in list(root.iterdir()):
-        if entry.name.startswith("."):
+        if _BACKUP_DIR_RE.fullmatch(entry.name) is None:
             continue
         try:
             info = entry.lstat()
         except OSError:
             continue
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            continue
+        manifest_file = entry / MANIFEST_NAME
+        if not manifest_file.is_file() or manifest_file.is_symlink():
+            continue
+        try:
+            parsed = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (
+            not isinstance(parsed, dict)
+            or parsed.get("schema") != MANIFEST_SCHEMA
+            or parsed.get("kind") != LOCAL_KIND
+        ):
             continue
         candidates.append((info.st_mtime, entry))
     # Newest first so retain_count always preserves the most recent rollback targets.
