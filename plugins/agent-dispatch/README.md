@@ -2056,6 +2056,12 @@ remaining provider boundaries:
   forge-facing webhook receiver plus the worker's direct verdict-posting /
   merge-or-close action path are still GitHub-shaped, and no live Azure
   DevOps or Gitea trigger/poll producer is wired yet.
+- `global:pr-reviewer` pairs `reviewer-loop` with a `pr_service:` block that
+  synthesizes `agent-pull-requests master emit-reviewer` (discovery,
+  `--check-retained` relevance, `--change-ref` side-load, and optional
+  `--steer-retained` wake) plus `master evaluate-reviewer` lifecycle
+  verification for both GitHub and Gitea repositories, leaving
+  `pool.body.charter` free for the consuming repo's own role/charter overlay.
 - For `global:backlog-triager`, `global:issue-reproducer`,
   `global:effort-builder`, and `global:effort-driver`, the shared recipe stops
   at the reusable lifecycle contract. The consuming repo still supplies its own

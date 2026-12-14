@@ -32,6 +32,7 @@ _KNOWN_KEYS = frozenset(
         "kind",
         "repo",
         "task_label",
+        "pr_service",
         "filters",
         "emitter",
         "evaluator",
@@ -515,6 +516,10 @@ def expand_reviewer_loop(data: Mapping) -> tuple[ProfileDeclaration, ...]:
         )
     if data.get("kind") != "reviewer-loop":
         raise RegistrarError("reviewer-loop kind must be 'reviewer-loop'")
+    if "pr_service" in data and data["pr_service"] is not None:
+        from .pr_reviewer_loops import synthesize_pr_service_reviewer_loop
+
+        data = synthesize_pr_service_reviewer_loop(data)
 
     name = _string(data, "name")
     repo = _string(data, "repo")

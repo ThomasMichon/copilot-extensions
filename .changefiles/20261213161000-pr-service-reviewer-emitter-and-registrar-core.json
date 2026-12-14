@@ -1,0 +1,13 @@
+{
+  "comment": "Add agent-pull-requests retained-task relevance (--check-retained) and lifecycle evaluator (evaluate-reviewer), plus agent-dispatch global:pr-reviewer registrar core for charter-backed PR reviewers",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "minor"
+    },
+    {
+      "plugin": "agent-dispatch",
+      "type": "minor"
+    }
+  ]
+}

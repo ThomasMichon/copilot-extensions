@@ -330,6 +330,15 @@ Completion requires the workspace to be clean and synchronized for reuse.
         "kind": "reviewer-loop",
         "pool": {"body": {"type": "headless", "charter": _REVIEWER_CHARTER}},
     },
+    # Portable registrar core for an agent-pull-requests-backed charter reviewer.
+    # Deliberately omits static prose in pool.body.charter so a consuming repo
+    # supplies its own role/charter overlay (e.g. a plugin-qualified agent name)
+    # alongside a compact `pr_service:` block subscribed to an agent-pull-requests
+    # master service.
+    "pr-reviewer": {
+        "kind": "reviewer-loop",
+        "pool": {"body": {"type": "headless"}},
+    },
     "conflict-resolution": {
         "kind": "reviewer-loop",
         "pool": {
