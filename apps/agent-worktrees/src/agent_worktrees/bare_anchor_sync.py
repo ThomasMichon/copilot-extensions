@@ -151,31 +151,49 @@ def sync_bare_anchor(
         return ("skipped", f"{remote}/{target} not found after fetch")
     if new_sha == old_sha:
         _cleanup_scratch()
-        return (
-            "synced",
-            f"{target}; files={bare_anchor_files.current_status(path, old_sha, no_hooks=no_hooks)}",
-        )
+        status = bare_anchor_files.current_status(path, old_sha, no_hooks=no_hooks)
+        if status == bare_anchor_files.STALE_INDEX:
+            resolved: list[str] = []
+            refusal = bare_anchor_files.precheck(
+                path, old_sha, old_sha, branch=target, no_hooks=no_hooks, base_out=resolved,
+            )
+            if refusal:
+                return ("synced", f"{target}; files={refusal}")
+            base_sha = resolved[0] if resolved else old_sha
+            status = bare_anchor_files.refresh(path, base_sha, old_sha, no_hooks=no_hooks)
+            if status.startswith(bare_anchor_files.REFRESH_FAILED):
+                return (
+                    "synced",
+                    f"{target} ref at {old_sha[:12]} (index from {base_sha[:12]}) "
+                    f"but anchor files were not refreshed; files={status}",
+                )
+        return ("synced", f"{target}; files={status}")
     ancestry = _git("merge-base", "--is-ancestor", old_sha, new_sha)
     if ancestry.returncode != 0:
         _cleanup_scratch()
         return ("skipped", "not fast-forwardable (diverged)")
-    refusal = bare_anchor_files.precheck(path, old_sha, new_sha, no_hooks=no_hooks)
+    resolved = []
+    refusal = bare_anchor_files.precheck(
+        path, old_sha, new_sha, branch=target, no_hooks=no_hooks, base_out=resolved,
+    )
     if refusal:
         _cleanup_scratch()
         return (
             "skipped",
             f"{target} not fast-forwarded: anchor files cannot advance safely; files={refusal}",
         )
+    base_sha = resolved[0] if resolved else old_sha
     updated = _git("update-ref", f"refs/heads/{target}", new_sha, old_sha)
     _cleanup_scratch()
     if updated.returncode != 0:
         return ("error", updated.stderr.strip() or "git update-ref failed")
-    files = bare_anchor_files.refresh(path, old_sha, new_sha, no_hooks=no_hooks)
+    files = bare_anchor_files.refresh(path, base_sha, new_sha, no_hooks=no_hooks)
     if files.startswith(bare_anchor_files.REFRESH_FAILED):
-        # The ref already moved; the CLI reports the stale files as a warning.
+        # The ref already moved; report the resolved index base so the
+        # documented `read-tree -m -u <from> <branch>` command matches the index.
         return (
             "synced",
-            f"{target} ref advanced from {old_sha[:12]} but anchor files were not refreshed; "
+            f"{target} ref advanced from {base_sha[:12]} but anchor files were not refreshed; "
             f"files={files}",
         )
     return ("synced", f"{target}; files={files}")

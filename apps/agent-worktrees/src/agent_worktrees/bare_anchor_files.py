@@ -15,9 +15,20 @@ Split out of ``bare_anchor_sync.py`` to keep each module within its size cap.
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 
+from agent_procutil import no_window_flags
+from plugin_resolve.git import resolve_git
+
 from . import git_ops
+from .git_repository_environment import (
+    _NO_HOOKS_PATH,
+    credential_config_scoped,
+    repository_identity_env,
+)
 
 REFRESHED = "refreshed"
 NONE = "none"
@@ -31,8 +42,13 @@ REFRESH_FAILED = "refresh-failed"
 #: Statuses that need no operator attention; anything else is a warning.
 QUIET_STATUSES = frozenset({REFRESHED, NONE, CURRENT})
 
+#: Bounded first-parent/history depth searched when recovering a clean index
+#: left behind by an earlier ref-only sync.
+_ANCESTOR_SEARCH_LIMIT = 500
+_USE_CTIME = os.name != "nt"
 
-def _git(path: str, *args: str, no_hooks: bool = False):
+
+def _git(path: str, *args: str, no_hooks: bool = False) -> subprocess.CompletedProcess[str]:
     """Run git in the anchor, ignoring inherited repository selectors.
 
     An ambient ``GIT_DIR``/``GIT_WORK_TREE``/``GIT_INDEX_FILE`` (for example
@@ -48,7 +64,9 @@ def _git_dir(path: str) -> Path | None:
     return Path(text) if out.returncode == 0 and text else None
 
 
-def _work(path: str, git_dir: Path, *args: str, no_hooks: bool = False):
+def _work(
+    path: str, git_dir: Path, *args: str, no_hooks: bool = False,
+) -> subprocess.CompletedProcess[str]:
     """Run git against the anchor's own index and work tree.
 
     ``core.bare=false`` plus an explicit ``--git-dir``/``--work-tree`` lets
@@ -62,8 +80,28 @@ def _work(path: str, git_dir: Path, *args: str, no_hooks: bool = False):
     )
 
 
-def _tail(result) -> str:
-    lines = [ln.strip() for ln in (result.stderr or result.stdout or "").splitlines() if ln.strip()]
+def _work_with_index(
+    path: str, git_dir: Path, index_file: Path, *args: str, no_hooks: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Run git against a disposable copy of the anchor's index so precheck
+    probes never mutate ``.git/index`` or its recovery timestamp."""
+    env = repository_identity_env(preserve_credentials=credential_config_scoped())
+    env["GIT_INDEX_FILE"] = str(index_file)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    prefix = ["-c", f"core.hooksPath={_NO_HOOKS_PATH}"] if no_hooks else []
+    cmd = [
+        resolve_git(env=env, cwd=path), *prefix,
+        "-c", "core.bare=false", "--git-dir", str(git_dir), "--work-tree", path, *args,
+    ]
+    return subprocess.run(
+        cmd, cwd=path, env=env, capture_output=True, text=True, check=False,
+        encoding="utf-8", errors="replace", creationflags=no_window_flags(),
+    )
+
+
+def _tail(result: subprocess.CompletedProcess[str]) -> str:
+    raw = result.stderr or result.stdout or ""
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
     text = lines[-1] if lines else f"exit {result.returncode}"
     return text.replace(";", ",")[:120]
 
@@ -80,11 +118,172 @@ def current_status(path: str, head: str, *, no_hooks: bool = False) -> str:
     return CURRENT
 
 
-def precheck(path: str, old: str, new: str, *, no_hooks: bool = False) -> str | None:
+def _plumbing_reflog_chain(
+    git_dir: Path, branch: str, head: str,
+) -> list[tuple[str, int]] | None:
+    """Return ``[(ancestor, cutoff_ns), ...]`` from an unbroken trailing
+    chain of plumbing ``update-ref`` entries (empty reflog message) ending at
+    ``head``.
+
+    Each entry's cutoff is strictly tied to the reflog step that moved the
+    branch *past* that ancestor: for the newest entry, the reflog file's
+    nanosecond mtime when it matches the entry's second; for earlier entries
+    (or mismatched mtime), ``entry_ts * 10**9``. Equal timestamps fail closed
+    (strict ``<``) so coarse-resolution filesystems cannot misclassify a
+    same-tick staged revert.
+    """
+    log_path = git_dir / "logs" / "refs" / "heads" / branch
+    try:
+        st = log_path.lstat()
+        if not os.path.isfile(log_path) or log_path.is_symlink():
+            return None
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    expected = head
+    entries: list[tuple[str, int]] = []
+    zero = "0" * 40
+    upper_ns = st.st_mtime_ns
+    for idx, raw in enumerate(reversed(lines)):
+        if len(entries) >= _ANCESTOR_SEARCH_LIMIT:
+            break
+        header, sep, message = raw.partition("\t")
+        if sep and message.strip():
+            break
+        parts = header.split()
+        if len(parts) < 4 or parts[1] != expected or parts[0] == zero:
+            break
+        try:
+            entry_ts = int(parts[-2])
+        except ValueError:
+            break
+        if idx == 0 and st.st_mtime_ns // 1_000_000_000 == entry_ts:
+            cutoff_ns = st.st_mtime_ns
+        else:
+            cutoff_ns = min(entry_ts * 1_000_000_000, upper_ns)
+        upper_ns = min(upper_ns, cutoff_ns)
+        entries.append((parts[0], cutoff_ns))
+        expected = parts[0]
+    return entries or None
+
+
+def _files_predate_advance(
+    path: str, candidate: str, head: str, cutoff_ns: int,
+    index_stamp_ns: int | None, *, no_hooks: bool = False,
+) -> bool:
+    """True when the index and every file differing between ``candidate`` and
+    ``head`` have timestamps strictly earlier than the ref-only advance past
+    ``candidate``."""
+    if index_stamp_ns is None or index_stamp_ns >= cutoff_ns:
+        return False
+    diff = _git(
+        path, "diff-tree", "-r", "-z", "--name-only", "--no-renames",
+        "--diff-filter=MDT", candidate, head, no_hooks=no_hooks,
+    )
+    if diff.returncode != 0:
+        return False
+    for rel in filter(None, diff.stdout.split("\0")):
+        local = os.path.join(path, *rel.split("/"))
+        try:
+            st = os.lstat(local)
+        except OSError:
+            return False
+        # On POSIX, chmod updates ctime without changing mtime; check both.
+        file_ns = max(st.st_mtime_ns, st.st_ctime_ns) if _USE_CTIME else st.st_mtime_ns
+        if file_ns >= cutoff_ns:
+            return False
+    return True
+
+
+def _ancestor_trees(path: str, head: str, *, no_hooks: bool = False) -> dict[str, str]:
+    """Map recent ancestor commit SHAs of ``head`` to their tree SHAs in one
+    batched git call."""
+    out = _git(
+        path, "log", f"--max-count={_ANCESTOR_SEARCH_LIMIT + 1}", "--format=%H %T", head,
+        no_hooks=no_hooks,
+    )
+    if out.returncode != 0:
+        return {}
+    trees: dict[str, str] = {}
+    for line in out.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            trees[parts[0]] = parts[1]
+    return trees
+
+
+def _match_index_base(
+    path: str, git_dir: Path, head: str, *, branch: str | None = None, no_hooks: bool = False,
+) -> tuple[str, int | None, int | None] | None:
+    """Return ``(commit, cutoff_ns, index_stamp_ns)`` or ``None``.
+
+    ``cutoff_ns`` is ``None`` on the fast path (index already at ``head``).
+    Otherwise ``index_stamp_ns`` is captured before any ``update-index`` probe
+    runs, and candidate trees are matched in one batched ``git log`` call.
+    """
+    if _work(
+        path, git_dir, "diff-index", "--cached", "--quiet", head, no_hooks=no_hooks,
+    ).returncode == 0:
+        return (head, None, None)
+    if not branch:
+        return None
+    candidates = _plumbing_reflog_chain(git_dir, branch, head)
+    if candidates is None:
+        return None
+    try:
+        idx_st = (git_dir / "index").lstat()
+        index_stamp_ns = (
+            max(idx_st.st_mtime_ns, idx_st.st_ctime_ns) if _USE_CTIME else idx_st.st_mtime_ns
+        )
+    except OSError:
+        index_stamp_ns = None
+    unmerged = _work(path, git_dir, "ls-files", "--unmerged", no_hooks=no_hooks)
+    if unmerged.returncode != 0 or unmerged.stdout.strip():
+        return None
+    with tempfile.TemporaryDirectory(prefix="aw-bare-tree-") as tmp_dir:
+        tmp_index = Path(tmp_dir) / "index"
+        shutil.copy2(git_dir / "index", tmp_index)
+        tree_out = _work_with_index(path, git_dir, tmp_index, "write-tree", no_hooks=no_hooks)
+    index_tree = tree_out.stdout.strip()
+    if tree_out.returncode != 0 or not index_tree:
+        return None
+    trees = _ancestor_trees(path, head, no_hooks=no_hooks)
+    for candidate, cutoff_ns in candidates:
+        if trees.get(candidate) != index_tree:
+            continue
+        if _work(
+            path, git_dir, "diff-index", "--cached", "--quiet", candidate, no_hooks=no_hooks,
+        ).returncode != 0:
+            continue
+        return (candidate, cutoff_ns, index_stamp_ns)
+    return None
+
+
+def _resolve_index_base(
+    path: str, git_dir: Path, head: str, *, branch: str | None = None, no_hooks: bool = False,
+) -> str | None:
+    """Return the verified commit matching the anchor's index, or ``None``."""
+    matched = _match_index_base(path, git_dir, head, branch=branch, no_hooks=no_hooks)
+    if matched is None:
+        return None
+    base, cutoff_ns, index_stamp_ns = matched
+    if cutoff_ns is not None and not _files_predate_advance(
+        path, base, head, cutoff_ns, index_stamp_ns, no_hooks=no_hooks,
+    ):
+        return None
+    return base
+
+
+def precheck(
+    path: str, old: str, new: str, *, branch: str | None = None, no_hooks: bool = False,
+    base_out: list[str] | None = None,
+) -> str | None:
     """Return a refusal status, or ``None`` when the files can advance safely.
 
     Run BEFORE the ref moves; any refusal leaves the ref where it is. A pure
-    bare repo (no index) has nothing to refresh and always passes.
+    bare repo (no index) has nothing to refresh and always passes. When
+    ``base_out`` is supplied and precheck succeeds on a repo with an index,
+    the verified index base commit is appended to it.
     """
     git_dir = _git_dir(path)
     if git_dir is None or not (git_dir / "index").is_file():
@@ -92,37 +291,47 @@ def precheck(path: str, old: str, new: str, *, no_hooks: bool = False) -> str | 
     # Another git process owns the index; every check below would misreport.
     if (git_dir / "index.lock").exists():
         return INDEX_LOCKED
-    if _work(
-        path, git_dir, "diff-index", "--cached", "--quiet", old, no_hooks=no_hooks,
-    ).returncode != 0:
+    matched = _match_index_base(path, git_dir, old, branch=branch, no_hooks=no_hooks)
+    if matched is None:
         return STALE_INDEX
-    # Re-stat the index first: plumbing diff-files and read-tree -u compare
-    # cached stat data, so an untouched-but-restatted file would otherwise
-    # read as modified. Content changes still show up below.
-    _git(
-        path, "-c", "core.bare=false", "--git-dir", str(git_dir), "--work-tree", path,
-        "update-index", "-q", "--refresh", no_hooks=no_hooks,
-    )
-    if _work(path, git_dir, "diff-files", "--quiet", no_hooks=no_hooks).returncode != 0:
-        return DIRTY
-    # No --exclude-per-directory: untracked paths in the way refuse here.
-    if _work(
-        path, git_dir, "read-tree", "-m", "-u", "-n", old, new, no_hooks=no_hooks,
-    ).returncode != 0:
-        return COLLISION
+    base, cutoff_ns, index_stamp_ns = matched
+    # Probe dirty and dry-run merge against a disposable copy of the index so
+    # `update-index --refresh` never rewrites `.git/index` or alters its
+    # recovery timestamp if a later check (such as a collision) refuses.
+    with tempfile.TemporaryDirectory(prefix="aw-bare-precheck-") as tmp_dir:
+        tmp_index = Path(tmp_dir) / "index"
+        shutil.copy2(git_dir / "index", tmp_index)
+        _work_with_index(
+            path, git_dir, tmp_index, "update-index", "-q", "--refresh", no_hooks=no_hooks,
+        )
+        if _work_with_index(
+            path, git_dir, tmp_index, "diff-files", "--quiet", no_hooks=no_hooks,
+        ).returncode != 0:
+            return DIRTY
+        if cutoff_ns is not None and not _files_predate_advance(
+            path, base, old, cutoff_ns, index_stamp_ns, no_hooks=no_hooks,
+        ):
+            return STALE_INDEX
+        # No --exclude-per-directory: untracked paths in the way refuse here.
+        if _work_with_index(
+            path, git_dir, tmp_index, "read-tree", "-m", "-u", "-n", base, new, no_hooks=no_hooks,
+        ).returncode != 0:
+            return COLLISION
     # Current git treats IGNORED files as expendable even without
     # --exclude-per-directory, so a local path that a newly tracked one would
     # overwrite or remove is refused explicitly.
     added = _git(
-        path, "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--diff-filter=A", old, new,
+        path, "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--diff-filter=A", base, new,
         no_hooks=no_hooks,
     )
     if added.returncode != 0:
         return COLLISION
-    tracked = _OldTracked(path, git_dir, old, no_hooks=no_hooks)
+    tracked = _OldTracked(path, git_dir, base, no_hooks=no_hooks)
     for rel in filter(None, added.stdout.split("\0")):
         if _in_the_way(path, rel, tracked):
             return COLLISION
+    if base_out is not None:
+        base_out.append(base)
     return None
 
 
@@ -182,12 +391,24 @@ def _in_the_way(path: str, rel: str, tracked: _OldTracked) -> bool:
     return False
 
 
-def refresh(path: str, old: str, new: str, *, no_hooks: bool = False) -> str:
-    """Advance the anchor's index and files from ``old`` to ``new``."""
+def refresh(
+    path: str, old: str, new: str, *, branch: str | None = None, no_hooks: bool = False,
+) -> str:
+    """Advance the anchor's index and files from ``old`` (or its verified
+    ref-only-sync ancestor matching the current index) to ``new``."""
     git_dir = _git_dir(path)
     if git_dir is None or not (git_dir / "index").is_file():
         return NONE
-    result = _work(path, git_dir, "read-tree", "-m", "-u", old, new, no_hooks=no_hooks)
+    base = _resolve_index_base(path, git_dir, old, branch=branch, no_hooks=no_hooks)
+    if base is None:
+        return f"{REFRESH_FAILED}:index does not match expected ancestor"
+    # Re-stat the real index now that precheck has passed: precheck probed a
+    # disposable index copy so stat-only drift was left untouched there.
+    _git(
+        path, "-c", "core.bare=false", "--git-dir", str(git_dir), "--work-tree", path,
+        "update-index", "-q", "--refresh", no_hooks=no_hooks,
+    )
+    result = _work(path, git_dir, "read-tree", "-m", "-u", base, new, no_hooks=no_hooks)
     if result.returncode != 0:
         return f"{REFRESH_FAILED}:{_tail(result)}"
     return REFRESHED

@@ -253,6 +253,10 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
             """
         )
         conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_task_inbox_task_kind "
+            "ON task_inbox(task_id, kind, consumed_at)"
+        )
+        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS task_attachments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,

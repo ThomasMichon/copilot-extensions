@@ -184,8 +184,6 @@ def _update_registered_plugins(
     allow_project_fallback: bool = True,
 ) -> bool:
     """Acquire required payloads first; stop before advisory work on failure."""
-    from . import reconcile
-
     targets = dict(
         _core_helper("_registered_plugin_targets", _registered_plugin_targets)()
         if targets is None
@@ -195,12 +193,36 @@ def _update_registered_plugins(
         output.info("No registered copilot-extensions plugins found")
         return True
 
+    from . import promoted_footprint_overlay
+
+    with promoted_footprint_overlay.promoted_acquisition_contexts(
+        (target.context for target in targets.values()),
+        fallback_resolver=_core_helper("_project_update_context", _project_update_context),
+    ) as effective_contexts:
+        return _update_registered_plugins_with_contexts(
+            targets, effective_contexts, allow_project_fallback=allow_project_fallback,
+        )
+
+
+def _update_registered_plugins_with_contexts(
+    targets: dict[str, _RegisteredPluginTarget],
+    effective_contexts: Mapping[Path | None, Path | None],
+    *,
+    allow_project_fallback: bool,
+) -> bool:
+    from . import reconcile
+
+    def _effective_context(target: _RegisteredPluginTarget) -> Path | None:
+        return effective_contexts.get(target.context, target.context)
+
     refreshed_contexts: set[Path | None] = set()
     browse_contexts: list[Path | None] = []
     refresh_marketplace = _core_helper("_refresh_marketplace", _refresh_marketplace)
-    required_contexts = {target.context for target in targets.values() if target.required}
+    required_contexts = {
+        _effective_context(target) for target in targets.values() if target.required
+    }
     for target in targets.values():
-        context = target.context
+        context = _effective_context(target)
         if context in refreshed_contexts:
             continue
         refreshed_contexts.add(context)
@@ -268,7 +290,7 @@ def _update_registered_plugins(
     for name in sorted(targets, key=lambda name: (not targets[name].required, name)):
         target = targets[name]
         status = update_one_plugin_payload(
-            name, reconcile.MARKETPLACE, cwd=target.context,
+            name, reconcile.MARKETPLACE, cwd=_effective_context(target),
         )
         results.append((name, status, target))
         if target.required and not status.startswith("OK"):
@@ -285,7 +307,7 @@ def _update_registered_plugins(
     if payloads_ok:
         for name, target in pending_purges:
             status = uninstall_one_plugin_payload(
-                name, reconcile.MARKETPLACE, cwd=target.context,
+                name, reconcile.MARKETPLACE, cwd=_effective_context(target),
             )
             purge_results.append((name, status, target))
 

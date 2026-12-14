@@ -220,24 +220,95 @@ def prepare_footprint(
     return output / "footprint"
 
 
+def _load_local_promoted_fs(tool: Path) -> Any | None:
+    fs_helper = tool.parent / "_local_promoted_footprint_fs.py"
+    if not fs_helper.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("_manager_local_promoted_fs", fs_helper)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"Local promotion lease helper is unavailable: {fs_helper}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@contextmanager
+def resolve_leased_promoted_override(
+    tool: Path | None, *, root: Path | None = None, deadline: float,
+) -> Iterator[tuple[Path, dict[str, Any], Path] | None]:
+    """Acquire the shared footprint lease BEFORE validating a configured promoted override."""
+    from contextlib import ExitStack
+
+    raw_path: Path | None = None
+    raw_env = os.environ.get(promoted_footprint.OVERRIDE_ENV)
+    if raw_env is not None and raw_env != "":
+        try:
+            raw_path = promoted_footprint.parse_promoted_footprint_path(
+                raw_env, source=promoted_footprint.OVERRIDE_ENV,
+            )
+        except promoted_footprint.PromotedFootprintError:
+            raw_path = None
+    else:
+        cfg_root = promoted_footprint.default_override_root() if root is None else Path(root)
+        cfg_file = cfg_root / promoted_footprint.OVERRIDE_FILE_NAME
+        if os.path.lexists(cfg_file) and not cfg_file.is_symlink() and cfg_file.is_file():
+            try:
+                parsed = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict) and isinstance(parsed.get("path"), str):
+                    raw_path = promoted_footprint.parse_promoted_footprint_path(
+                        parsed["path"], source=promoted_footprint.OVERRIDE_FILE_NAME,
+                    )
+            except (OSError, ValueError, promoted_footprint.PromotedFootprintError):
+                raw_path = None
+
+    with ExitStack() as stack:
+        module = _load_local_promoted_fs(tool) if tool is not None else None
+        if raw_path is not None and module is not None and hasattr(module, "hold_footprint_lease"):
+            stack.enter_context(module.hold_footprint_lease(raw_path, exclusive=False, deadline=deadline))
+        override = promoted_footprint.resolve_promoted_footprint_override(root=root, deadline=deadline)
+        if override is None:
+            yield None
+            return
+        folder, metadata = override
+        target = promoted_footprint.promoted_generation_root(folder, metadata)
+        manifest = metadata.get("manifest")
+        generation_dir = manifest.get("generation_dir") if isinstance(manifest, dict) else None
+        if (
+            metadata.get("kind") == "local-promotion"
+            and isinstance(generation_dir, str)
+            and generation_dir
+            and module is not None
+        ):
+            target = stack.enter_context(
+                module.hold_generation_lease(folder, generation_dir, deadline=deadline)
+            )
+            gen_meta = promoted_footprint.validate_promoted_directory(target, deadline=deadline)
+            if (
+                gen_meta.get("kind") != "local-promotion"
+                or gen_meta["manifest"]["source_commit"] != metadata["manifest"]["source_commit"]
+            ):
+                raise ValueError("Leased local promoted generation differs from root selector")
+        yield folder, metadata, target
+
+
 @contextmanager
 def lease_local_footprint(
     tool: Path, local_folder: Path, metadata: dict[str, Any], *, deadline: float,
 ) -> Iterator[Path]:
-    """Pin and lease the selected local-promotion generation through preparation."""
+    """Pin and lease the selected local-promotion footprint or generation through preparation."""
     target = promoted_footprint.promoted_generation_root(local_folder, metadata)
     manifest = metadata.get("manifest")
     generation_dir = manifest.get("generation_dir") if isinstance(manifest, dict) else None
-    fs_helper = tool.parent / "_local_promoted_footprint_fs.py"
-    if isinstance(generation_dir, str) and generation_dir and fs_helper.is_file():
-        spec = importlib.util.spec_from_file_location("_manager_local_promoted_fs", fs_helper)
-        if spec is None or spec.loader is None:
-            raise ValueError(f"Local promotion lease helper is unavailable: {fs_helper}")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        with module.hold_generation_lease(local_folder, generation_dir, deadline=deadline) as gen_root:
-            yield gen_root
-            return
+    module = _load_local_promoted_fs(tool)
+    if module is not None:
+        if isinstance(generation_dir, str) and generation_dir:
+            with module.hold_generation_lease(local_folder, generation_dir, deadline=deadline) as gen_root:
+                yield gen_root
+                return
+        if hasattr(module, "hold_footprint_lease"):
+            with module.hold_footprint_lease(target, exclusive=False, deadline=deadline) as leased_root:
+                yield leased_root
+                return
     yield target
 
 

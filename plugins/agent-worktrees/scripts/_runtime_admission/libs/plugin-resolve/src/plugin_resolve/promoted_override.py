@@ -13,11 +13,15 @@ incomplete, linked, or points at a raw source footprint (``.changefiles``).
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import errno
 import json
 import os
 import re
 import stat
-from collections.abc import Mapping
+import sys
+import time
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -292,6 +296,10 @@ def _validate_footprint(directory: Path) -> PromotedMarketplaceOverride:
             f"Directory {directory} is a raw source footprint (.changefiles present); "
             "only promoted footprints are valid marketplace overrides"
         )
+    if os.path.lexists(directory / ".local-promotion-in-progress.json"):
+        raise PromotedOverrideError(
+            f"Local promoted-footprint publication in {directory} was interrupted mid-mirror; re-run promotion"
+        )
     resolved_root = directory.resolve()
     local_manifest_path = directory / LOCAL_MANIFEST_NAME
     if os.path.lexists(local_manifest_path):
@@ -359,6 +367,22 @@ def _validate_footprint(directory: Path) -> PromotedMarketplaceOverride:
                 )
             plugins = _validate_marketplace_dir(persistent_path, content_root=directory)
             selected_marketplace = persistent_path.resolve()
+        elif generation_dir is not None and selected_marketplace != (directory / "marketplace").resolve():
+            # Prefer a commit-bound constant <root>/marketplace directory when present alongside
+            # a legacy generation-scoped manifest so readers always converge on the constant target.
+            constant_market = directory / "marketplace"
+            constant_receipt = directory / "marketplace-manifest.json"
+            if os.path.lexists(constant_market) and os.path.lexists(constant_receipt):
+                try:
+                    receipt = _read_ordinary_json(constant_receipt, label="marketplace-manifest.json")
+                    if (
+                        receipt.get("source_commit") == source_commit
+                        and receipt.get("source_tree") == source_tree
+                    ):
+                        plugins = _validate_marketplace_dir(constant_market, content_root=directory)
+                        selected_marketplace = constant_market.resolve()
+                except PromotedOverrideError:
+                    pass
         return PromotedMarketplaceOverride(
             footprint_root=resolved_root,
             generation_root=content_root.resolve(),
@@ -477,3 +501,109 @@ def resolve_promoted_marketplace_override(
         return _validate_footprint(candidate)
     except OSError as exc:
         raise PromotedOverrideError(f"Cannot read promoted-footprint override {candidate}: {exc}") from exc
+
+
+_WIN_LOCK_OFFSET = 1 << 30
+
+
+def _try_shared_lock(fd: int) -> bool:
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        import msvcrt
+
+        class _Overlapped(ctypes.Structure):
+            _fields_ = [
+                ("Internal", ctypes.c_void_p),
+                ("InternalHigh", ctypes.c_void_p),
+                ("Offset", wintypes.DWORD),
+                ("OffsetHigh", wintypes.DWORD),
+                ("hEvent", wintypes.HANDLE),
+            ]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.LockFileEx.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+            wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped),
+        ]
+        kernel.LockFileEx.restype = wintypes.BOOL
+        overlapped = _Overlapped(Offset=_WIN_LOCK_OFFSET, OffsetHigh=0, hEvent=None)
+        if kernel.LockFileEx(msvcrt.get_osfhandle(fd), 0x1, 0, 1, 0, ctypes.byref(overlapped)):
+            return True
+        last_error = ctypes.get_last_error()
+        if last_error in {33, 5}:
+            return False
+        raise ctypes.WinError(last_error)
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return True
+    except OSError as exc:
+        if exc.errno in {errno.EACCES, errno.EAGAIN}:
+            return False
+        raise
+
+
+def _unlock_shared_lock(fd: int) -> None:
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        import msvcrt
+
+        class _Overlapped(ctypes.Structure):
+            _fields_ = [
+                ("Internal", ctypes.c_void_p),
+                ("InternalHigh", ctypes.c_void_p),
+                ("Offset", wintypes.DWORD),
+                ("OffsetHigh", wintypes.DWORD),
+                ("hEvent", wintypes.HANDLE),
+            ]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.UnlockFileEx.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD,
+            wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped),
+        ]
+        kernel.UnlockFileEx.restype = wintypes.BOOL
+        overlapped = _Overlapped(Offset=_WIN_LOCK_OFFSET, OffsetHigh=0, hEvent=None)
+        kernel.UnlockFileEx(msvcrt.get_osfhandle(fd), 0, 1, 0, ctypes.byref(overlapped))
+        return
+    import fcntl
+
+    fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextmanager
+def hold_promoted_footprint_read_lease(
+    footprint_root: Path, *, timeout: float = 30.0,
+) -> Iterator[Path]:
+    """Hold the shared reader lock on ``<parent>/.<name>.rw.lock`` while consuming ``footprint_root``."""
+    target = Path(footprint_root).absolute()
+    _ordinary(target)
+    lock_path = target.parent / f".{target.name}.rw.lock"
+    _ordinary(lock_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    acquired = False
+    deadline = time.monotonic() + max(0.0, timeout)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise PromotedOverrideError(f"Promoted-footprint read lease is not a regular file: {lock_path}")
+        while True:
+            if _try_shared_lock(fd):
+                acquired = True
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PromotedOverrideError(f"Timed out waiting for promoted-footprint read lease: {lock_path}")
+            time.sleep(min(0.05, remaining))
+        yield target
+    finally:
+        if acquired:
+            try:
+                _unlock_shared_lock(fd)
+            except OSError:
+                pass
+        os.close(fd)

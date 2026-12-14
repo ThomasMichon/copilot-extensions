@@ -36,7 +36,6 @@ if str(_TOOLS_DIR) not in sys.path:
 import _local_promoted_footprint_fs as _fs
 from _local_promoted_footprint_fs import (
     DEFAULT_RETAIN_SECONDS as _DEFAULT_RETAIN_SECONDS,
-    GENERATIONS_DIR as _GENERATIONS_DIR,
     INSTALL_SOURCE_NAME as _INSTALL_SOURCE_NAME,
     LOCAL_KIND as _LOCAL_KIND,
     LocalPromotionError as LocalPromotionError,
@@ -46,8 +45,10 @@ from _local_promoted_footprint_fs import (
     OWNER_MARKER_NAME as _OWNER_MARKER_NAME,
     SOURCE_DIR as _SOURCE_DIR,
     WHEELS_DIR as _WHEELS_DIR,
+    hold_footprint_lease as hold_footprint_lease,
     hold_generation_lease as hold_generation_lease,
 )
+import _local_promoted_footprint_publish as _publish_fp
 import _local_promoted_marketplace as _marketplace
 from _local_promoted_marketplace import MARKETPLACE_DIR as _MARKETPLACE_DIR
 import application_roster
@@ -391,16 +392,13 @@ def _existing_matches(
     manifest = validated.get("manifest")
     if not isinstance(manifest, dict):
         return None
-    gen_dir = manifest.get("generation_dir")
-    if not isinstance(gen_dir, str) or not gen_dir:
+    # Constant-target layout has no generation_dir; legacy generation-backed folders rebuild once to migrate.
+    if manifest.get("generation_dir") is not None:
         return None
     composition_tree = manifest.get("composition_tree")
     if not isinstance(composition_tree, str) or _SHA40.fullmatch(composition_tree) is None:
         return None
     expected_marketplace_dir = (
-        f"{gen_dir}/{_MARKETPLACE_DIR}" if expected_marketplace_plugins is not None else None
-    )
-    expected_persistent_marketplace_dir = (
         _MARKETPLACE_DIR if expected_marketplace_plugins is not None else None
     )
     if (
@@ -411,30 +409,20 @@ def _existing_matches(
         or manifest.get("components") != list(closure_components)
         or manifest.get("source_policy") != source_policy
         or manifest.get("min_age_days") != min_age_days
-        or manifest.get("install_source") != f"{gen_dir}/{_INSTALL_SOURCE_NAME}"
-        or manifest.get("wheels_dir") != f"{gen_dir}/{_WHEELS_DIR}"
-        or manifest.get("source_dir") != f"{gen_dir}/{_SOURCE_DIR}"
+        or manifest.get("install_source") != _INSTALL_SOURCE_NAME
+        or manifest.get("wheels_dir") != _WHEELS_DIR
+        or manifest.get("source_dir") != _SOURCE_DIR
         or manifest.get("marketplace_dir") != expected_marketplace_dir
-        or manifest.get("persistent_marketplace_dir") != expected_persistent_marketplace_dir
+        or manifest.get("persistent_marketplace_dir") is not None
     ):
         return None
     try:
-        gen_root = _fs.relative_member(output, gen_dir, label="generation_dir")
-        validator.validate_promoted_directory(gen_root, deadline=deadline)
         _verify_generation_contents(
-            gen_root,
+            output,
             selected_apps=selected_apps,
             expected_project_keys=expected_project_keys,
             source_commit=source_commit,
             source_tree=source_tree,
-            deadline=deadline,
-        )
-        _marketplace.verify_marketplace(
-            gen_root,
-            source_commit=source_commit,
-            source_tree=source_tree,
-            composition_tree=composition_tree,
-            expected_plugins=expected_marketplace_plugins,
             deadline=deadline,
         )
         _marketplace.verify_marketplace(
@@ -490,16 +478,20 @@ def _copy_published_apps(
         shutil.copytree(emitted, apps_root / app, symlinks=False)
 
 
-def _selector_confirms_unpublished(target: Path, generation_rel: str) -> bool:
-    """True only when on-disk selector state proves ``generation_rel`` is NOT live."""
+def _selector_confirms_unpublished(
+    target: Path, temp_manifest_identity: tuple[int, int] | None,
+) -> bool:
+    """True only when on-disk selector state proves our staged selector did NOT take effect."""
+    if temp_manifest_identity is None:
+        return True
     manifest_path = target / _MANIFEST_NAME
     if not os.path.lexists(manifest_path):
         return True
     try:
-        parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        info = manifest_path.lstat()
+    except OSError:
         return False
-    return isinstance(parsed, dict) and parsed.get("generation_dir") != generation_rel
+    return (info.st_dev, info.st_ino) != temp_manifest_identity
 
 
 def _discard_staging(staged: Path, *, error: BaseException | None) -> None:
@@ -534,8 +526,9 @@ def promote_local(
     deadline: float | None = None,
     force: bool = False,
     retain_retired_seconds: float = _DEFAULT_RETAIN_SECONDS,
+    protect_backups: tuple[Path, ...] = (),
 ) -> dict[str, Any]:
-    """Promote ``commit`` from ``source_checkout`` into a validated local footprint folder."""
+    """Promote ``commit`` from ``source_checkout`` into a validated constant-target footprint folder."""
     effective_deadline = time.monotonic() + 1800.0 if deadline is None else deadline
     preparation._remaining(effective_deadline)
     if (
@@ -618,16 +611,14 @@ def promote_local(
             f"standalone:{component}" if component in COMPONENTS else component
             for component in closure_components
         )
-        gen_id = f"{resolved_commit[:12]}-{uuid.uuid4().hex[:12]}"
-        generation_rel = f"{_GENERATIONS_DIR}/{gen_id}"
-        # Stage outside target so an interrupted or failed first build never pollutes target.
+        # Stage outside target so an interrupted or failed build never pollutes target.
         staged = target.parent / f".{target.name}.staging-{uuid.uuid4().hex[:12]}"
         created_target = False
-        created_generations = False
         created_owner_marker = False
-        generation_path: Path | None = None
         temp_manifest: Path | None = None
-        marketplace_txn: _marketplace.PersistentMarketplaceTransaction | None = None
+        temp_manifest_identity: tuple[int, int] | None = None
+        mirror_txn: _publish_fp.ConstantTargetTransaction | None = None
+        retained_paths: list[Path] = []
         published = False
         failure: BaseException | None = None
         try:
@@ -672,8 +663,7 @@ def promote_local(
                     "Promoted composition_tree marketplace presence disagrees with source commit"
                 )
 
-            gen_applications: dict[str, dict[str, str]] = {}
-            root_applications: dict[str, dict[str, str]] = {}
+            applications: dict[str, dict[str, str]] = {}
             built_projects = built_record.get("projects", {})
             for app in selected_apps:
                 component = sources[app].component
@@ -682,34 +672,25 @@ def promote_local(
                     raise LocalPromotionError(
                         f"Built install-source.json is missing project {project_key!r} for app {app!r}"
                     )
-                gen_applications[app] = {
+                applications[app] = {
                     "component": component, "project_key": project_key,
                     "app_dir": f"apps/{app}", "wheels_dir": f"{_WHEELS_DIR}/{component}",
                 }
-                root_applications[app] = {
-                    "component": component, "project_key": project_key,
-                    "app_dir": f"{generation_rel}/apps/{app}",
-                    "wheels_dir": f"{generation_rel}/{_WHEELS_DIR}/{component}",
-                }
 
-            common_fields: dict[str, Any] = {
+            manifest: dict[str, Any] = {
                 "schema": _MANIFEST_SCHEMA, "version": _MANIFEST_VERSION, "kind": _LOCAL_KIND,
                 "source_commit": resolved_commit, "source_tree": source_tree,
                 "main_seed": resolved_main_seed, "composition_tree": composition_tree,
                 "promoted_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "source_policy": source_policy, "apps": list(selected_apps),
                 "components": list(closure_components),
-            }
-            if min_age_days is not None:
-                common_fields["min_age_days"] = min_age_days
-
-            gen_manifest: dict[str, Any] = {
-                **common_fields, "wheels_dir": _WHEELS_DIR, "install_source": _INSTALL_SOURCE_NAME,
-                "source_dir": _SOURCE_DIR, "applications": gen_applications,
+                "wheels_dir": _WHEELS_DIR, "install_source": _INSTALL_SOURCE_NAME,
+                "source_dir": _SOURCE_DIR, "applications": applications,
+                **({"min_age_days": min_age_days} if min_age_days is not None else {}),
                 **({"marketplace_dir": _MARKETPLACE_DIR} if marketplace_receipt is not None else {}),
             }
             (staged / _MANIFEST_NAME).write_text(
-                json.dumps(gen_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+                json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8",
             )
             validator = _promoted_footprint()
             validator.validate_promoted_directory(staged, deadline=effective_deadline)
@@ -726,106 +707,121 @@ def promote_local(
                 deadline=effective_deadline,
             )
 
-            # Only initialize target after staging is fully built and verified.
-            created_target = not os.path.lexists(target)
-            if created_target:
-                preparation._private_output_directory(target)
-            owner_marker = target / _OWNER_MARKER_NAME
-            if not os.path.lexists(target / _MANIFEST_NAME):
-                created_owner_marker = not os.path.lexists(owner_marker)
-                _fs.write_owner_marker(target)
-            generations_root = target / _GENERATIONS_DIR
-            _fs.ordinary(generations_root)
-            created_generations = not os.path.lexists(generations_root)
-            if created_generations:
-                procutil_module("_daemon_instance_owner").mkdir_private(generations_root)
-            elif not generations_root.is_dir():
-                raise LocalPromotionError(f"Generations path is not a directory: {generations_root}")
-            else:
-                _fs.check_trusted_directory(generations_root)
+            # Only touch target after staging is fully built and verified; hold exclusive rw lease
+            # continuously across mirroring, selector flip, and any rollback/cleanup on failure.
+            saved_backup: Path | None = None
+            with _fs.hold_footprint_lease(target, exclusive=True, deadline=effective_deadline):
+                try:
+                    created_target = not os.path.lexists(target)
+                    if created_target:
+                        preparation._private_output_directory(target)
+                    owner_marker = target / _OWNER_MARKER_NAME
+                    if not os.path.lexists(target / _MANIFEST_NAME):
+                        created_owner_marker = not os.path.lexists(owner_marker)
+                        _fs.write_owner_marker(target)
 
-            generation_path = generations_root / gen_id
-            _rename_directory(staged, generation_path, deadline=effective_deadline)
+                    mirror_txn = _publish_fp.begin_constant_target_mirror(
+                        target, staged, has_marketplace=marketplace_receipt is not None,
+                        deadline=effective_deadline, retained_out=retained_paths,
+                    )
+                    validator.validate_local_manifest(manifest)
+                    temp_manifest = _fs.write_selector_temp(target, manifest)
+                    temp_stat = temp_manifest.lstat()
+                    temp_manifest_identity = (temp_stat.st_dev, temp_stat.st_ino)
+                    _replace_selector(temp_manifest, target / _MANIFEST_NAME)
+                    temp_manifest = None
+                    published = True
+                    owner_marker.unlink(missing_ok=True)
+                    saved_backup = mirror_txn.commit(save_backup=True)
+                    mirror_txn = None
+                    validator.validate_promoted_directory(target, deadline=effective_deadline)
+                finally:
+                    if temp_manifest is not None:
+                        temp_manifest.unlink(missing_ok=True)
+                    if not published:
+                        definitely_unpublished = _selector_confirms_unpublished(
+                            target, temp_manifest_identity,
+                        )
+                        if not definitely_unpublished:
+                            # Selector commit succeeded before interruption; finalize marker cleanup cleanly.
+                            (target / _OWNER_MARKER_NAME).unlink(missing_ok=True)
+                            if mirror_txn is not None:
+                                try:
+                                    mirror_txn.commit(save_backup=True)
+                                except Exception:  # noqa: BLE001
+                                    (target / _fs.IN_PROGRESS_MARKER_NAME).unlink(missing_ok=True)
+                        elif mirror_txn is not None:
+                            try:
+                                mirror_txn.rollback()
+                            except Exception:  # noqa: BLE001
+                                pass
+                            if not mirror_txn.rolled_back:
+                                retained_paths.extend(mirror_txn.retained_paths)
+                        if (
+                            definitely_unpublished
+                            and created_owner_marker
+                            and os.path.lexists(target / _OWNER_MARKER_NAME)
+                        ):
+                            (target / _OWNER_MARKER_NAME).unlink(missing_ok=True)
+                        if (
+                            definitely_unpublished
+                            and created_target
+                            and not os.path.lexists(target / _MANIFEST_NAME)
+                            and os.path.lexists(target)
+                        ):
+                            shutil.rmtree(target, ignore_errors=True)
 
-            if marketplace_receipt is not None:
-                marketplace_txn = _marketplace.begin_persistent_marketplace_update(
-                    target, generation_path, deadline=effective_deadline,
-                )
-
-            root_manifest: dict[str, Any] = {
-                **common_fields, "generation_dir": generation_rel,
-                "wheels_dir": f"{generation_rel}/{_WHEELS_DIR}",
-                "install_source": f"{generation_rel}/{_INSTALL_SOURCE_NAME}",
-                "source_dir": f"{generation_rel}/{_SOURCE_DIR}",
-                "applications": root_applications,
-                **(
-                    {
-                        "marketplace_dir": f"{generation_rel}/{_MARKETPLACE_DIR}",
-                        "persistent_marketplace_dir": _MARKETPLACE_DIR,
-                    }
-                    if marketplace_receipt is not None
-                    else {}
-                ),
-            }
-            validator.validate_local_manifest(root_manifest)
-            temp_manifest = _fs.write_selector_temp(target, root_manifest)
-            _replace_selector(temp_manifest, target / _MANIFEST_NAME)
-            temp_manifest = None
-            published = True
-            owner_marker.unlink(missing_ok=True)
-            if marketplace_txn is not None:
-                marketplace_txn.commit()
-                marketplace_txn = None
-            else:
-                _marketplace.remove_persistent_marketplace(target)
-
-            validator.validate_promoted_directory(target, deadline=effective_deadline)
             _fs.prune_inactive_entries(
-                target, active_generation=gen_id, retain_retired_seconds=retain_retired_seconds,
+                target, active_generation=None, retain_retired_seconds=retain_retired_seconds,
             )
-            return {"action": "promoted", "output": str(target), "manifest": root_manifest}
+            effective_protected = (
+                (*protect_backups, saved_backup) if saved_backup is not None else protect_backups
+            )
+            _fs.prune_backups(
+                target,
+                retain_retired_seconds=retain_retired_seconds,
+                protect=effective_protected,
+            )
+            result: dict[str, Any] = {
+                "action": "promoted",
+                "output": str(target),
+                "manifest": manifest,
+            }
+            if saved_backup is not None:
+                result["previous_backup"] = str(saved_backup)
+            return result
         except BaseException as error:
             failure = error
             raise
         finally:
             if temp_manifest is not None:
                 temp_manifest.unlink(missing_ok=True)
-            _discard_staging(staged, error=failure)
-            if not published:
-                definitely_unpublished = _selector_confirms_unpublished(target, generation_rel)
-                if definitely_unpublished and marketplace_txn is not None:
-                    try:
-                        marketplace_txn.rollback()
-                    except Exception:  # noqa: BLE001
-                        pass
-                if (
-                    definitely_unpublished
-                    and generation_path is not None
-                    and os.path.lexists(generation_path)
-                ):
-                    shutil.rmtree(generation_path, ignore_errors=True)
-                if (
-                    definitely_unpublished
-                    and created_generations
-                    and os.path.lexists(target / _GENERATIONS_DIR)
-                ):
-                    try:
-                        (target / _GENERATIONS_DIR).rmdir()
-                    except OSError:
-                        pass
-                if (
-                    definitely_unpublished
-                    and created_owner_marker
-                    and os.path.lexists(target / _OWNER_MARKER_NAME)
-                ):
-                    (target / _OWNER_MARKER_NAME).unlink(missing_ok=True)
-                if (
-                    definitely_unpublished
-                    and created_target
-                    and not os.path.lexists(target / _MANIFEST_NAME)
-                    and os.path.lexists(target)
-                ):
-                    shutil.rmtree(target, ignore_errors=True)
+            retained_in_staged = any(
+                os.path.lexists(p) and p.resolve().is_relative_to(staged.resolve())
+                for p in retained_paths
+            )
+            if not retained_in_staged:
+                _discard_staging(staged, error=failure)
+
+
+def restore_local(
+    output: Path,
+    backup_dir: Path,
+    *,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    """Transactionally restore constant-target ``output`` from a verified rollback backup."""
+    effective_deadline = time.monotonic() + 300.0 if deadline is None else deadline
+    return _publish_fp.restore_constant_target(
+        output,
+        backup_dir,
+        validator=_promoted_footprint(),
+        verify_contents=_verify_generation_contents,
+        project_key_for_component=_project_key_for_component,
+        replace_selector=_replace_selector,
+        selector_confirms_unpublished=_selector_confirms_unpublished,
+        deadline=effective_deadline,
+    )
 
 
 def _find_cleanup_errors(error: BaseException) -> list[BaseException]:
@@ -864,7 +860,8 @@ def _settle_cleanup_errors(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--source-checkout", type=Path, required=True)
+    parser.add_argument("--source-checkout", type=Path)
+    parser.add_argument("--restore", type=Path, help="Restore --output from a prior constant-target backup")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--commit", default="HEAD", help="Git commit or ref to promote (default: HEAD)")
     parser.add_argument("--main-seed", help="Main commit/ref for version seeding (default: origin/main or main)")
@@ -876,21 +873,48 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-age-days", type=int, help="Minimum release age for seasoned-public")
     parser.add_argument("--uv", type=Path, help="Explicit path to uv executable")
     parser.add_argument("--timeout", type=float, default=1800.0, help="Wall-time budget in seconds (default: 1800)")
+    parser.add_argument(
+        "--retain-retired-seconds",
+        type=float,
+        default=_DEFAULT_RETAIN_SECONDS,
+        help="Grace window before pruning retired legacy generations or excess rollback backups",
+    )
+    parser.add_argument(
+        "--protect-backup",
+        action="append",
+        dest="protect_backups",
+        type=Path,
+        default=[],
+        metavar="PATH",
+        help="Rollback backup directory to exempt from pruning (repeatable)",
+    )
     parser.add_argument("--force", action="store_true", help="Rebuild even when --output already matches")
     args = parser.parse_args(argv)
+    if bool(args.source_checkout) == bool(args.restore):
+        parser.error("Provide exactly one of --source-checkout or --restore")
     if not math.isfinite(args.timeout) or not 0 < args.timeout <= 7200:
         parser.error("--timeout must be finite seconds in (0, 7200]")
+    if (
+        not math.isfinite(args.retain_retired_seconds)
+        or args.retain_retired_seconds < 0
+    ):
+        parser.error("--retain-retired-seconds must be a finite non-negative number")
     if args.source_policy == "governed" and args.min_age_days is not None:
         parser.error("--min-age-days requires --source-policy seasoned-public")
 
     deadline = time.monotonic() + args.timeout
     try:
         with redirect_stdout(sys.stderr):
-            result = promote_local(
-                args.source_checkout, args.output, commit=args.commit, main_seed=args.main_seed,
-                apps=tuple(args.apps) if args.apps else None, source_policy=args.source_policy,
-                min_age_days=args.min_age_days, uv=args.uv, deadline=deadline, force=args.force,
-            )
+            if args.restore is not None:
+                result = restore_local(args.output, args.restore, deadline=deadline)
+            else:
+                result = promote_local(
+                    args.source_checkout, args.output, commit=args.commit, main_seed=args.main_seed,
+                    apps=tuple(args.apps) if args.apps else None, source_policy=args.source_policy,
+                    min_age_days=args.min_age_days, uv=args.uv, deadline=deadline, force=args.force,
+                    retain_retired_seconds=args.retain_retired_seconds,
+                    protect_backups=tuple(args.protect_backups),
+                )
     except Exception as error:
         cleanup_errors = _find_cleanup_errors(error)
         if cleanup_errors:

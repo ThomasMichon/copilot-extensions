@@ -165,6 +165,59 @@ def test_resolve_fails_closed_on_invalid_or_legacy_targets(tmp_path: Path) -> No
     assert resolved_const.marketplace_dir == const_mp.resolve()
     assert resolved_const.marketplace_definition()["source"]["path"] == const_mp.resolve().as_posix()
 
+    # Pure constant-target manifest (no generation_dir, marketplace_dir="marketplace") resolves directly.
+    flat_root = tmp_path / "flat-fp"
+    (flat_root / "wheels").mkdir(parents=True)
+    (flat_root / "apps" / "agent-worktrees").mkdir(parents=True)
+    flat_mp = flat_root / "marketplace"
+    (flat_mp / ".github" / "plugin").mkdir(parents=True)
+    (flat_mp / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({"name": "copilot-extensions", "plugins": [{"name": "efforts", "source": "./plugins/efforts"}]}),
+        encoding="utf-8",
+    )
+    (flat_mp / "plugins" / "efforts").mkdir(parents=True)
+    (flat_mp / "plugins" / "efforts" / "plugin.json").write_text('{"name":"efforts"}\n', encoding="utf-8")
+    (flat_root / "promoted-footprint.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.promoted-footprint",
+            "version": 1,
+            "kind": "local-promotion",
+            "source_commit": "c" * 40,
+            "source_tree": "d" * 40,
+            "apps": ["agent-worktrees"],
+            "wheels_dir": "wheels",
+            "marketplace_dir": "marketplace",
+        }),
+        encoding="utf-8",
+    )
+    resolved_flat = resolve_promoted_marketplace_override(explicit=flat_root, root=cfg_root, env={})
+    assert resolved_flat is not None
+    assert resolved_flat.generation_dir is None
+    assert resolved_flat.marketplace_dir == flat_mp.resolve()
+
+    # Legacy generation-scoped manifest with commit-bound <root>/marketplace still prefers constant <root>/marketplace.
+    (const_root / "marketplace-manifest.json").write_text(
+        json.dumps({"source_commit": "a" * 40, "source_tree": "b" * 40}),
+        encoding="utf-8",
+    )
+    (const_root / "promoted-footprint.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.promoted-footprint",
+            "version": 1,
+            "kind": "local-promotion",
+            "source_commit": "a" * 40,
+            "source_tree": "b" * 40,
+            "apps": ["agent-worktrees"],
+            "generation_dir": "generations/g-const",
+            "wheels_dir": "generations/g-const/wheels",
+            "marketplace_dir": "generations/g-const/marketplace",
+        }),
+        encoding="utf-8",
+    )
+    resolved_bound = resolve_promoted_marketplace_override(explicit=const_root, root=cfg_root, env={})
+    assert resolved_bound is not None
+    assert resolved_bound.marketplace_dir == const_mp.resolve()
+
     # Legacy generation missing marketplace_dir fails closed.
     legacy = _make_footprint(tmp_path / "legacy", include_marketplace_dir=False)
     with pytest.raises(PromotedOverrideError, match="marketplace_dir"):

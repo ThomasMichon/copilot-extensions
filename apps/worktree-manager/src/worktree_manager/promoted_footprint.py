@@ -726,6 +726,10 @@ def validate_promoted_directory(
             f"Directory {target} is a raw source footprint (.changefiles present); "
             "only promoted footprints are valid install-sources"
         )
+    if os.path.lexists(target / ".local-promotion-in-progress.json"):
+        raise PromotedFootprintError(
+            f"Local promoted-footprint publication in {target} was interrupted mid-mirror; re-run promotion"
+        )
     local_manifest_path = target / LOCAL_MANIFEST_NAME
     if local_manifest_path.exists() or local_manifest_path.is_symlink():
         manifest = validate_local_manifest(
