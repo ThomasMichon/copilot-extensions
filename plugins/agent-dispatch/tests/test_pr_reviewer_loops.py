@@ -73,6 +73,10 @@ class _FakePRMaster:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.auth_headers_seen: list[str] = []
         self.fail_events_once_with: tuple[int, str] | None = None
+        self.fail_ack_once: bool = False
+        self.fail_subscribe_once: bool = False
+        self.redirect_capabilities_to: str | None = None
+        self.acknowledged_seq: int = 100
         self.inventory: dict[str, Any] = {"outcome": "complete", "observed_at": now, "error": ""}
         self._sub_seq = 0
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
@@ -113,6 +117,12 @@ class _FakePRMaster:
                 return auth == expected_scheme + owner.expected_token
 
             def do_GET(self) -> None:
+                if owner.redirect_capabilities_to is not None and self.path.endswith("/capabilities"):
+                    self.send_response(302)
+                    self.send_header("Location", owner.redirect_capabilities_to)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if not self._check_auth():
                     self._send(403, {"error": "pr_master_not_authorized"})
                     return
@@ -151,6 +161,10 @@ class _FakePRMaster:
                 owner.calls.append((op, dict(req)))
                 res: dict[str, Any]
                 if op == "subscribe":
+                    if owner.fail_subscribe_once:
+                        owner.fail_subscribe_once = False
+                        self._send(503, {"error": "transient_subscribe_loss"})
+                        return
                     owner._sub_seq += 1
                     res = {
                         "status": "active",
@@ -158,11 +172,11 @@ class _FakePRMaster:
                             "registration_id": f"reg-{owner._sub_seq}",
                             "request_id": req["request_id"],
                             "expires_at": owner.now + int(req["ttl"]),
-                            "acknowledged": 100,
-                            "delivered": 100,
+                            "acknowledged": owner.acknowledged_seq,
+                            "delivered": owner.acknowledged_seq,
                             "cancelled": False,
                         },
-                        "baseline": {"cursor": 100, "pulls": [], "more": False},
+                        "baseline": {"cursor": owner.acknowledged_seq, "pulls": [], "more": False},
                     }
                 elif op == "events":
                     assert 1 <= int(req.get("limit", 16)) <= 16
@@ -172,14 +186,26 @@ class _FakePRMaster:
                         self._send(code, {"error": err})
                         return
                     after = req.get("after")
+                    if after is not None and int(after) < owner.acknowledged_seq:
+                        self._send(400, {"error": "invalid_repository_request"})
+                        return
+                    eff_after = owner.acknowledged_seq if after is None else int(after)
                     evs = [
                         e for e in owner.events_queue
-                        if after is None or int(e["sequence"]) > int(after)
+                        if int(e["sequence"]) > eff_after
                     ]
                     res = {"status": "active", "registration_id": req["registration_id"], "events": evs, "more": False}
                 elif op == "acknowledge":
+                    for e in owner.events_queue:
+                        if e.get("event_id") == req["event_id"]:
+                            owner.acknowledged_seq = max(owner.acknowledged_seq, int(e["sequence"]))
+                    if owner.fail_ack_once:
+                        owner.fail_ack_once = False
+                        self._send(503, {"error": "ack_reply_lost"})
+                        return
                     res = {"status": "acknowledged", "event_id": req["event_id"]}
                 elif op == "next-actions":
+                    assert 1 <= int(req.get("limit", 16)) <= 16
                     res = {
                         "protocol": REVIEWER_ACTIONS_PROTOCOL,
                         "identity": owner.identity,
@@ -680,3 +706,229 @@ def test_pr_service_rejects_unknown_keys() -> None:
                 "pr_service": {"target": "project", "reviewer": "reviewer-bot", "bogus": 1},
             }
         )
+
+
+def test_pr_service_client_refuses_redirects_without_forwarding_auth() -> None:
+    now = int(time.time())
+    sink_hits: list[str] = []
+
+    class _Sink(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            sink_hits.append(self.headers.get("Authorization", ""))
+            self.send_response(200)
+            self.end_headers()
+
+    sink = ThreadingHTTPServer(("127.0.0.1", 0), _Sink)
+    sink_thread = threading.Thread(target=sink.serve_forever, daemon=True)
+    sink_thread.start()
+    server = _FakePRMaster(now=now, expected_token="secret-tok")
+    server.redirect_capabilities_to = f"http://127.0.0.1:{sink.server_port}/stolen"
+    try:
+        client = PRServiceClient(
+            PRServiceConnectionConfig(
+                url=server.url,
+                credential_command=("/usr/bin/fake-vault", "get"),
+            ),
+            clock=lambda: float(now),
+            credential_runner=lambda cmd, _t: subprocess.CompletedProcess(
+                args=list(cmd), returncode=0, stdout="secret-tok\n", stderr="",
+            ),
+        )
+        with pytest.raises(PRServiceUnavailableError, match="pr_service_redirect_refused"):
+            client.capabilities("project")
+        assert sink_hits == []
+    finally:
+        server.close()
+        sink.shutdown()
+        sink.server_close()
+        sink_thread.join(timeout=5)
+
+
+def test_evaluator_and_relevance_reject_retargeted_service_alias_and_honor_deadline() -> None:
+    now = int(time.time())
+    server = _FakePRMaster(now=now)
+    # Alias currently serves owner/repo-b where PR #42 is merged.
+    server.identity = {
+        "namespace": "pr-master-ns",
+        "provider": "gitea",
+        "endpoint": "https://gitea.example.test",
+        "account": "reviewer-bot",
+        "repo": "owner/repo-b",
+    }
+    server.audit_prs = {
+        42: {
+            "number": 42,
+            "observed_at": now,
+            "error": "",
+            "facts": {"pr_state": "merged", "merged": True, "head_sha": "1" * 40, "base_sha": "2" * 40},
+        }
+    }
+    try:
+        pr_client = PRServiceClient(PRServiceConnectionConfig(url=server.url), clock=lambda: float(now))
+        # Minimal declaration without expected_repo: task's persisted repo MUST still guard audit!
+        minimal_cfg: dict[str, Any] = {"target": "project", "reviewer": "reviewer-bot"}
+        task_from_repo_a = {
+            "id": "t-a-42",
+            "payload_inline": json.dumps(
+                {
+                    "provider": "gitea",
+                    "endpoint": "https://gitea.example.test",
+                    "repo": "owner/repo-a",
+                    "target_repo": "gitea.example.test/owner/repo-a",
+                    "pr_number": 42,
+                }
+            ),
+        }
+        ev = PRServiceReviewerEvaluator(minimal_cfg, clock=lambda: float(now), pr_client=pr_client)
+        verdict = ev.evaluate({"type": "task.submitted", "task": task_from_repo_a})[0]
+        assert isinstance(verdict, NoOp)
+        assert "audit_identity_repo_mismatch" in (verdict.reason or "")
+
+        rec = ev.evaluate({"type": "task.reconsider", "task": task_from_repo_a})[0]
+        assert isinstance(rec, RelevanceJudgment) and rec.verdict == "unknown"
+
+        obs = check_retained_tasks(
+            minimal_cfg,
+            [{"snapshot": {"task_id": "t-a-42", **task_from_repo_a}}],
+            clock=lambda: float(now),
+            pr_client=pr_client,
+        )
+        assert obs["t-a-42"]["verdict"] == "unknown"
+
+        # Shared monotonic deadline stops unfinished tasks without exceeding budget.
+        ticks = iter([100.0, 100.0, 101.0, 101.0, 106.0])
+        mono = lambda: next(ticks, 106.0)
+        pr_client_dl = PRServiceClient(
+            PRServiceConnectionConfig(url=server.url), clock=lambda: float(now), monotonic=mono,
+        )
+        task_b_1 = {
+            "task_id": "t-b-1",
+            "payload_inline": json.dumps({"repo": "owner/repo-b", "pr_number": 42}),
+        }
+        task_b_2 = {
+            "task_id": "t-b-2",
+            "payload_inline": json.dumps({"repo": "owner/repo-b", "pr_number": 99}),
+        }
+        obs_dl = check_retained_tasks(
+            minimal_cfg,
+            [{"snapshot": task_b_1}, {"snapshot": task_b_2}],
+            timeout_seconds=5.0,
+            clock=lambda: float(now),
+            monotonic=mono,
+            pr_client=pr_client_dl,
+        )
+        assert obs_dl["t-b-1"]["verdict"] == "obsolete"
+        assert obs_dl["t-b-2"]["verdict"] == "unknown"
+        assert "pr_service_deadline_exceeded" in obs_dl["t-b-2"]["reason"]
+    finally:
+        server.close()
+
+
+def test_durable_subscribe_steer_receipts_and_lost_ack_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent_dispatch.install_paths.install_dir", lambda: tmp_path)
+    now = int(time.time())
+    server = _FakePRMaster(now=now, advertise_subscriptions=True)
+    head_v1 = "1" * 40
+    head_v2 = "2" * 40
+    base_sha = "a" * 40
+    server.events_queue = [
+        {"sequence": 101, "event_id": "evt-101", "number": 42, "kind": "pr_opened"}
+    ]
+    server.actions = [
+        {
+            "pr": 42,
+            "action": "initial_verdict",
+            "reason": "author_create",
+            "actor": "reviewer-bot",
+            "actor_role": "reviewer",
+            "candidate": {"head": head_v1, "base": base_sha},
+            "cause": {"event_id": "evt-101", "since": now - 5},
+            "observed_at": now,
+            "expires_at": now + 600,
+        }
+    ]
+    try:
+        pr_client = PRServiceClient(PRServiceConnectionConfig(url=server.url), clock=lambda: float(now))
+        dispatch = _FakeDispatchClient()
+        cfg: dict[str, Any] = {
+            "target": "project",
+            "reviewer": "reviewer-bot",
+            "task_label": "pr-review:project",
+            "dispatch_repo": "gitea.example.test/owner/project",
+            "steer_retained": True,
+        }
+
+        # 1) Subscribe fails transiently: next tick MUST reuse the exact persisted request_id!
+        server.fail_subscribe_once = True
+        with pytest.raises(PRServiceUnavailableError):
+            run_tick(dispatch, cfg, emitter_id="durable-source", clock=lambda: float(now), pr_client=pr_client)
+        first_req_id = server.calls[0][1]["request_id"]
+
+        # 2) Next tick: subscribe succeeds with SAME request_id, creates task + records receipt
+        # immediately, then acknowledge reply is lost (commits remotely, returns 503).
+        server.fail_ack_once = True
+        with pytest.raises(PRServiceUnavailableError):
+            run_tick(dispatch, cfg, emitter_id="durable-source", clock=lambda: float(now), pr_client=pr_client)
+        sub_calls = [req["request_id"] for op, req in server.calls if op == "subscribe"]
+        assert sub_calls == [first_req_id, first_req_id]
+        # Durable receipt was persisted immediately upon task creation despite lost ack!
+        receipts = emitter_mod.read_receipts("durable-source")["receipts"]
+        assert len(receipts) == 1
+        task_id = receipts[0]["task_id"]
+
+        # 3) Next tick after lost ack: first events call omits `after`, so NO HTTP 400!
+        r_after_ack = run_tick(
+            dispatch, cfg, emitter_id="durable-source", clock=lambda: float(now + 5), pr_client=pr_client,
+        )
+        assert r_after_ack["events_received"] == 0
+        # Subscribe was NOT called a 3rd time (registration was checkpointed before downstream failure).
+        assert len([op for op, _ in server.calls if op == "subscribe"]) == 2
+
+        # 4) Pending steer recovery: lost steer reply after remote revision change reuses the
+        # EXACT persisted idempotency_key + expected_revision (or reconciles via steer_receipt).
+        dispatch.tasks[task_id]["status"] = "suspended"
+        server.events_queue.append(
+            {"sequence": 102, "event_id": "evt-102", "number": 42, "kind": "pr_head_updated"}
+        )
+        server.actions = [
+            {
+                "pr": 42,
+                "action": "new_verdict",
+                "reason": "author_update",
+                "actor": "reviewer-bot",
+                "actor_role": "reviewer",
+                "candidate": {"head": head_v2, "base": base_sha},
+                "cause": {"event_id": "evt-102", "since": now + 6},
+                "observed_at": now + 10,
+                "expires_at": now + 600,
+            }
+        ]
+        orig_steer = dispatch.steer
+        fail_once = {"flag": True}
+
+        def flaky_steer(task_id: str, **kwargs: Any) -> dict[str, Any]:
+            if fail_once["flag"]:
+                fail_once["flag"] = False
+                dispatch.steers.append({"task_id": task_id, **kwargs})
+                dispatch.tasks[task_id]["steering_revision"] = "rev-changed-remotely"
+                raise RuntimeError("lost steer reply")
+            return orig_steer(task_id, **kwargs)
+
+        monkeypatch.setattr(dispatch, "steer", flaky_steer)
+        with pytest.raises(RuntimeError, match="lost steer reply"):
+            run_tick(dispatch, cfg, emitter_id="durable-source", clock=lambda: float(now + 10), pr_client=pr_client)
+        r_retry = run_tick(
+            dispatch, cfg, emitter_id="durable-source", clock=lambda: float(now + 15), pr_client=pr_client,
+        )
+        assert len(r_retry["steered"]) == 1
+        assert len(dispatch.steers) == 2
+        assert dispatch.steers[0]["idempotency_key"] == dispatch.steers[1]["idempotency_key"]
+        assert dispatch.steers[0]["expected_revision"] == dispatch.steers[1]["expected_revision"]
+    finally:
+        server.close()
+

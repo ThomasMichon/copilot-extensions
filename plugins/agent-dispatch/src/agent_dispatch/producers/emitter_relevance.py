@@ -206,7 +206,11 @@ def reconcile_receipts(
                 if config.get("builtin") == "pr_service_reviewer":
                     from .pr_service_reviewer_evaluator import check_retained_tasks
 
-                    observations = check_retained_tasks(spec["pr_service_reviewer"], tasks)
+                    observations = check_retained_tasks(
+                        spec["pr_service_reviewer"],
+                        tasks,
+                        timeout_seconds=config.get("timeout_seconds", 30),
+                    )
                 else:
                     command, cwd = resolve_execution_resources(
                         emitter._render_command(config["command"]), spec.get("cwd"),

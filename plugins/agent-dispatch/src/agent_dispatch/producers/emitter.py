@@ -530,9 +530,9 @@ def run_side_load(
             change_ref,
             emitter_id=spec["id"],
             evaluator_ref=spec.get("evaluator_ref"),
+            tick_id=f"side-load:{change_ref}",
         )
         created = pr_result.get("created", [])
-        _append_receipts(spec["id"], created, tick_id=f"side-load:{change_ref}")
         return {
             "registration_id": registration.get("id"),
             "emitter_id": spec["id"],
@@ -674,6 +674,7 @@ def run_tick(
                     spec["pr_service_reviewer"],
                     emitter_id=spec["id"],
                     evaluator_ref=spec.get("evaluator_ref"),
+                    tick_id=f"{holder}:{started_at}",
                     clock=clock,
                 )
             except Exception as exc:
@@ -688,9 +689,6 @@ def run_tick(
                     **relevance,
                 }
             created = pr_result.get("created", [])
-            _append_receipts(
-                spec["id"], created, tick_id=f"{holder}:{started_at}", clock=clock,
-            )
             rel_err = (
                 "emitter relevance reconciliation has unresolved errors"
                 if relevance and relevance["relevance"]["errors"]

@@ -224,15 +224,17 @@ def _parse_change_ref(change_ref: str, repo: str) -> int:
 
 def _load_state(path: Any) -> dict[str, Any]:
     if not path.exists():
-        return {"version": 1, "steered": {}}
+        return {"version": 1, "steered": {}, "pending_steers": {}}
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"version": 1, "steered": {}}
+        return {"version": 1, "steered": {}, "pending_steers": {}}
     if not isinstance(doc, dict) or doc.get("version") != 1:
-        return {"version": 1, "steered": {}}
+        return {"version": 1, "steered": {}, "pending_steers": {}}
     if not isinstance(doc.get("steered"), dict):
         doc["steered"] = {}
+    if not isinstance(doc.get("pending_steers"), dict):
+        doc["pending_steers"] = {}
     return doc
 
 
@@ -386,6 +388,34 @@ def _build_task_fields(
     return dedup, title, fields, payload
 
 
+def _recorded_receipt_task_ids(emitter_id: str) -> set[str]:
+    from . import emitter
+
+    data = emitter.read_receipts(emitter_id)
+    return {
+        str(row["task_id"])
+        for row in data.get("receipts", [])
+        if isinstance(row, Mapping) and isinstance(row.get("task_id"), str) and row["task_id"]
+    }
+
+
+def _record_receipt_if_missing(
+    emitter_id: str,
+    task: Mapping[str, Any],
+    recorded_ids: set[str],
+    *,
+    tick_id: str | None,
+    clock: Callable[[], float],
+) -> None:
+    from . import emitter
+
+    task_id = task.get("id")
+    if not isinstance(task_id, str) or not task_id or task_id in recorded_ids:
+        return
+    emitter._append_receipts(emitter_id, [dict(task)], tick_id=tick_id, clock=clock)
+    recorded_ids.add(task_id)
+
+
 def _steer_existing_task(
     client: Any,
     task: Mapping[str, Any],
@@ -394,12 +424,8 @@ def _steer_existing_task(
     payload: Mapping[str, Any],
     emitter_id: str,
     state: dict[str, Any],
+    state_path: Any,
 ) -> dict[str, Any] | None:
-    status = str(task.get("status") or "")
-    if status not in _STEERABLE_STATUSES:
-        return None
-    if task.get("hold_reason") or task.get("awaiting_steer"):
-        return None
     task_id = str(task.get("id") or "")
     if not task_id:
         return None
@@ -415,60 +441,122 @@ def _steer_existing_task(
         and prev.get("event_id") == event_id
     ):
         return None
-    # Compare against original task creation payload to avoid steering the initial head.
-    raw_inline = task.get("payload_inline")
-    if prev is None and isinstance(raw_inline, str) and raw_inline.strip():
-        try:
-            orig = json.loads(raw_inline)
-        except ValueError:
-            orig = None
-        if (
-            isinstance(orig, Mapping)
-            and orig.get("candidate_head") == head
-            and orig.get("candidate_base") == base
-            and orig.get("event_id") == event_id
-        ):
+
+    pending_map: dict[str, Any] = state.setdefault("pending_steers", {})
+    pending = pending_map.get(dedup)
+    if (
+        isinstance(pending, Mapping)
+        and pending.get("task_id") == task_id
+        and pending.get("head") == head
+        and pending.get("base") == base
+        and pending.get("event_id") == event_id
+        and isinstance(pending.get("idempotency_key"), str)
+    ):
+        # First check whether the previously persisted steer was already accepted remotely.
+        receipt_fn = getattr(client, "steer_receipt", None)
+        if callable(receipt_fn):
+            try:
+                existing_receipt = receipt_fn(task_id, pending["idempotency_key"])
+            except Exception:
+                existing_receipt = None
+            if isinstance(existing_receipt, Mapping) and existing_receipt:
+                state["steered"][dedup] = {
+                    "task_id": task_id,
+                    "event_id": event_id,
+                    "head": head,
+                    "base": base,
+                }
+                pending_map.pop(dedup, None)
+                _save_state(state_path, state)
+                return None
+        # Reuse the exact original request parameters across retries.
+        expected_status = str(pending.get("expected_status") or "")
+        expected_revision = (
+            str(pending["expected_revision"])
+            if isinstance(pending.get("expected_revision"), str) and pending["expected_revision"]
+            else None
+        )
+        idem_key = str(pending["idempotency_key"])
+        steer_fields = dict(pending["fields"])
+        message = str(pending["message"])
+    else:
+        status = str(task.get("status") or "")
+        if status not in _STEERABLE_STATUSES:
             return None
-    revision = task.get("steering_revision")
-    steer_fields = {
-        "kind": "pr-reviewer-action",
-        "version": 1,
-        "action": payload["action"],
-        "reason": payload["reason"],
-        "pr_number": payload["pr_number"],
-        "candidate_head": head,
-        "candidate_base": base,
-        "event_id": event_id,
-    }
-    idem_key = "pr-steer:" + _digest(
-        {
-            "task_id": task_id,
-            "revision": revision or "",
-            "head": head,
-            "base": base,
+        if task.get("hold_reason") or task.get("awaiting_steer"):
+            return None
+        raw_inline = task.get("payload_inline")
+        if prev is None and isinstance(raw_inline, str) and raw_inline.strip():
+            try:
+                orig = json.loads(raw_inline)
+            except ValueError:
+                orig = None
+            if (
+                isinstance(orig, Mapping)
+                and orig.get("candidate_head") == head
+                and orig.get("candidate_base") == base
+                and orig.get("event_id") == event_id
+            ):
+                return None
+        revision = task.get("steering_revision")
+        expected_status = status
+        expected_revision = revision if isinstance(revision, str) and revision else None
+        steer_fields = {
+            "kind": "pr-reviewer-action",
+            "version": 1,
+            "action": payload["action"],
+            "reason": payload["reason"],
+            "pr_number": payload["pr_number"],
+            "candidate_head": head,
+            "candidate_base": base,
             "event_id": event_id,
         }
-    )
-    message = (
-        f"PR #{payload['pr_number']} updated to head {head[:12]} "
-        f"(base {base[:12]}, event {event_id}); re-review."
-    )
+        idem_key = "pr-steer:" + _digest(
+            {
+                "task_id": task_id,
+                "revision": expected_revision or "",
+                "head": head,
+                "base": base,
+                "event_id": event_id,
+            }
+        )
+        message = (
+            f"PR #{payload['pr_number']} updated to head {head[:12]} "
+            f"(base {base[:12]}, event {event_id}); re-review."
+        )
+        # Persist the exact steer intent BEFORE sending so retries reuse the same key/CAS.
+        pending_map[dedup] = {
+            "task_id": task_id,
+            "event_id": event_id,
+            "head": head,
+            "base": base,
+            "expected_status": expected_status,
+            "expected_revision": expected_revision,
+            "idempotency_key": idem_key,
+            "fields": steer_fields,
+            "message": message,
+        }
+        _save_state(state_path, state)
+
     steered = client.steer(
         task_id,
         fields=steer_fields,
         sender=f"emitter:{emitter_id}",
         wake=True,
         message=message,
-        expected_status=status,
-        expected_revision=revision if isinstance(revision, str) and revision else None,
+        expected_status=expected_status,
+        expected_revision=expected_revision,
         idempotency_key=idem_key,
     )
+    # Checkpoint acceptance immediately, independent of later actions or acknowledgement.
     state["steered"][dedup] = {
         "task_id": task_id,
         "event_id": event_id,
         "head": head,
         "base": base,
     }
+    pending_map.pop(dedup, None)
+    _save_state(state_path, state)
     return {"task_id": task_id, "pr_number": payload["pr_number"], "head": head, "result": steered}
 
 
@@ -480,10 +568,14 @@ def _apply_actions(
     *,
     emitter_id: str,
     evaluator_ref: str | None,
+    tick_id: str | None,
+    clock: Callable[[], float],
     state: dict[str, Any],
+    state_path: Any,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     dispatch_repo = _req_str(cfg, "dispatch_repo")
     steer_enabled = bool(cfg.get("steer_retained", True))
+    recorded_ids = _recorded_receipt_task_ids(emitter_id)
     created: list[dict[str, Any]] = []
     steered: list[dict[str, Any]] = []
 
@@ -501,6 +593,14 @@ def _apply_actions(
             None,
         )
         if active is not None:
+            # Recover missing durable receipt for deduplicated tasks owned by this emitter.
+            if (
+                active.get("origin_ref") == emitter_id
+                and active.get("source") == "pr-service"
+            ):
+                _record_receipt_if_missing(
+                    emitter_id, active, recorded_ids, tick_id=tick_id, clock=clock,
+                )
             if steer_enabled:
                 task_detail = (
                     client.get(active["id"])
@@ -514,13 +614,77 @@ def _apply_actions(
                     payload=payload,
                     emitter_id=emitter_id,
                     state=state,
+                    state_path=state_path,
                 )
                 if steer_out is not None:
                     steered.append(steer_out)
             continue
         task = client.create(title, **fields)
+        # Persist the receipt immediately on confirmation so later errors cannot drop it.
+        _record_receipt_if_missing(
+            emitter_id, task, recorded_ids, tick_id=tick_id, clock=clock,
+        )
         created.append(task)
     return created, steered
+
+
+def _subscribe_durable(
+    svc: PRServiceClient,
+    target: str,
+    *,
+    emitter_id: str,
+    ttl: int,
+    after: int | None,
+    now: int,
+    state: dict[str, Any],
+    state_path: Any,
+) -> tuple[str, int, int | None, bool]:
+    """Persist subscription request intent before sending and checkpoint immediately on return."""
+    pending = state.get("pending_subscribe")
+    if (
+        isinstance(pending, Mapping)
+        and isinstance(pending.get("request_id"), str)
+        and pending["request_id"]
+        and type(pending.get("ttl")) is int
+        and pending.get("after") in (None, after)
+    ):
+        req_id = str(pending["request_id"])
+        eff_ttl = int(pending["ttl"])
+        eff_after = pending.get("after") if type(pending.get("after")) is int else None
+    else:
+        req_id = f"dispatch:{emitter_id}:{uuid.uuid4().hex[:12]}"
+        eff_ttl = ttl
+        eff_after = after
+        state["pending_subscribe"] = {
+            "request_id": req_id,
+            "ttl": eff_ttl,
+            "after": eff_after,
+        }
+        _save_state(state_path, state)
+
+    gap_reset = False
+    try:
+        sub = svc.subscribe(target, request_id=req_id, ttl=eff_ttl, after=eff_after)
+    except PRServiceHttpError as exc:
+        if exc.code == "repository_history_gap" and eff_after is not None:
+            req_id = f"dispatch:{emitter_id}:{uuid.uuid4().hex[:12]}"
+            state["pending_subscribe"] = {"request_id": req_id, "ttl": ttl, "after": None}
+            _save_state(state_path, state)
+            sub = svc.subscribe(target, request_id=req_id, ttl=ttl, after=None)
+            gap_reset = True
+        else:
+            raise
+
+    reg_id, exp_int, sub_cursor = _extract_subscription(sub, now=now, ttl=eff_ttl)
+    state.pop("pending_subscribe", None)
+    state["registration_id"] = reg_id
+    state["request_id"] = req_id
+    state["expires_at"] = exp_int
+    if sub_cursor is not None and (gap_reset or state.get("cursor") is None):
+        state["cursor"] = sub_cursor
+    # Checkpoint returned registration BEFORE downstream events/reconcile/create work.
+    _save_state(state_path, state)
+    return reg_id, exp_int, sub_cursor, gap_reset
 
 
 def _extract_subscription(sub: Mapping[str, Any], *, now: int, ttl: int) -> tuple[str, int, int | None]:
@@ -547,6 +711,7 @@ def run_tick(
     *,
     emitter_id: str,
     evaluator_ref: str | None = None,
+    tick_id: str | None = None,
     clock: Callable[[], float] = time.time,
     pr_client: PRServiceClient | None = None,
 ) -> dict[str, Any]:
@@ -579,28 +744,33 @@ def run_tick(
             reg_id = state.get("registration_id")
             expires_at = int(state.get("expires_at") or 0)
             renew_margin = min(60, max(10, ttl // 4))
-            if not isinstance(reg_id, str) or not reg_id or now >= expires_at - renew_margin:
-                req_id = f"dispatch:{emitter_id}:{uuid.uuid4().hex[:12]}"
+            has_pending_sub = isinstance(state.get("pending_subscribe"), Mapping)
+            if (
+                has_pending_sub
+                or not isinstance(reg_id, str)
+                or not reg_id
+                or now >= expires_at - renew_margin
+            ):
                 after_arg = next_cursor if type(next_cursor) is int else None
-                try:
-                    sub = svc.subscribe(target, request_id=req_id, ttl=ttl, after=after_arg)
-                except PRServiceHttpError as exc:
-                    if exc.code == "repository_history_gap":
-                        sub = svc.subscribe(target, request_id=req_id, ttl=ttl, after=None)
-                        next_cursor = None
-                        needs_reconcile = True
-                    else:
-                        raise
-                reg_id, exp_int, sub_cursor = _extract_subscription(sub, now=now, ttl=ttl)
-                state["registration_id"] = reg_id
-                state["request_id"] = req_id
-                state["expires_at"] = exp_int
+                reg_id, _exp, sub_cursor, _gap = _subscribe_durable(
+                    svc,
+                    target,
+                    emitter_id=emitter_id,
+                    ttl=ttl,
+                    after=after_arg,
+                    now=now,
+                    state=state,
+                    state_path=state_path,
+                )
                 if sub_cursor is not None and next_cursor is None:
                     next_cursor = sub_cursor
                 needs_reconcile = True
 
             try:
-                page_cursor = next_cursor if type(next_cursor) is int else None
+                # Omit ``after`` on the first events page so the server starts from its
+                # authoritative acknowledged position (avoiding HTTP 400 if a prior
+                # acknowledge committed remotely before its reply was lost).
+                page_cursor: int | None = None
                 for _ in range(MAX_PAGES):
                     ev_page = svc.events(
                         target,
@@ -620,12 +790,17 @@ def run_tick(
                         break
             except PRServiceHttpError as exc:
                 if exc.code in {"repository_history_gap", "repository_registration_not_found"}:
-                    req_id = f"dispatch:{emitter_id}:{uuid.uuid4().hex[:12]}"
-                    sub = svc.subscribe(target, request_id=req_id, ttl=ttl, after=None)
-                    reg_id, exp_int, sub_cursor = _extract_subscription(sub, now=now, ttl=ttl)
-                    state["registration_id"] = reg_id
-                    state["request_id"] = req_id
-                    state["expires_at"] = exp_int
+                    state.pop("pending_subscribe", None)
+                    reg_id, _exp, sub_cursor, _gap = _subscribe_durable(
+                        svc,
+                        target,
+                        emitter_id=emitter_id,
+                        ttl=ttl,
+                        after=None,
+                        now=now,
+                        state=state,
+                        state_path=state_path,
+                    )
                     next_cursor = sub_cursor
                     needs_reconcile = True
                     events_received = []
@@ -660,7 +835,10 @@ def run_tick(
                 actions,
                 emitter_id=emitter_id,
                 evaluator_ref=evaluator_ref,
+                tick_id=tick_id,
+                clock=clock,
                 state=state,
+                state_path=state_path,
             )
             state["last_baseline_at"] = now
 
@@ -688,6 +866,7 @@ def run_side_load(
     *,
     emitter_id: str,
     evaluator_ref: str | None = None,
+    tick_id: str | None = None,
     clock: Callable[[], float] = time.time,
     pr_client: PRServiceClient | None = None,
 ) -> dict[str, Any]:
@@ -711,7 +890,10 @@ def run_side_load(
             actions,
             emitter_id=emitter_id,
             evaluator_ref=evaluator_ref,
+            tick_id=tick_id or f"side-load:{change_ref}",
+            clock=clock,
             state=state,
+            state_path=state_path,
         )
         _save_state(state_path, state)
     return {"created": created, "steered": steered}

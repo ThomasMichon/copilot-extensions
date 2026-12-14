@@ -305,6 +305,23 @@ def validate_audit_pr(
     return ("merged" if is_merged else str(pr_state)), is_merged, head_sha, base_sha, observed_at
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so Authorization headers can never leak across origins."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        raise urllib.error.HTTPError(
+            req.full_url, code, "redirects refused for PR service requests", headers, fp,
+        )
+
+
 class PRServiceClient:
     """Bounded stdlib HTTP/TLS client for ``agent-pull-requests.repository-cache/v1``."""
 
@@ -313,10 +330,12 @@ class PRServiceClient:
         config: PRServiceConnectionConfig,
         *,
         clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
         credential_runner: Callable[[Sequence[str], float], Any] | None = None,
     ) -> None:
         self.config = config
         self._clock = clock
+        self._monotonic = monotonic
         self._credential_runner = credential_runner
         self._cached_token: str | None = None
         self._cached_token_expires: float = 0.0
@@ -326,14 +345,26 @@ class PRServiceClient:
             if config.ca_file is not None
             else None
         )
+        handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+        if self._ssl_context is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=self._ssl_context))
+        self._opener = urllib.request.build_opener(*handlers)
 
-    def _bearer_token(self) -> str | None:
+    def _effective_timeout(self, deadline: float | None) -> float:
+        if deadline is None:
+            return self.config.timeout_seconds
+        remaining = deadline - self._monotonic()
+        if remaining <= 0:
+            raise PRServiceUnavailableError("pr_service_deadline_exceeded")
+        return min(self.config.timeout_seconds, remaining)
+
+    def _bearer_token(self, *, deadline: float | None = None) -> str | None:
         if not self.config.credential_command:
             return None
         now = self._clock()
         if self._cached_token is not None and now < self._cached_token_expires:
             return self._cached_token
-        timeout = min(10.0, self.config.timeout_seconds)
+        timeout = min(10.0, self._effective_timeout(deadline))
         try:
             if self._credential_runner is not None:
                 proc = self._credential_runner(self.config.credential_command, timeout)
@@ -360,11 +391,11 @@ class PRServiceClient:
         self._cached_token_expires = now + self.config.credential_ttl_seconds
         return token
 
-    def _headers(self, *, has_body: bool) -> dict[str, str]:
+    def _headers(self, *, has_body: bool, deadline: float | None = None) -> dict[str, str]:
         headers: dict[str, str] = {"Accept": "application/json"}
         if has_body:
             headers["Content-Type"] = "application/json"
-        token = self._bearer_token()
+        token = self._bearer_token(deadline=deadline)
         if token is not None:
             # Split scheme literal to avoid downstream content-masking rewrites.
             scheme = "Bear" + "er "
@@ -372,8 +403,14 @@ class PRServiceClient:
         return headers
 
     def _http_json(
-        self, method: str, path: str, body: dict[str, Any] | None = None,
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
+        timeout = self._effective_timeout(deadline)
         raw_body = (
             json.dumps(body, allow_nan=False, separators=(",", ":")).encode("utf-8")
             if body is not None
@@ -382,19 +419,19 @@ class PRServiceClient:
         req = urllib.request.Request(
             self.config.url + path,
             data=raw_body,
-            headers=self._headers(has_body=raw_body is not None),
+            headers=self._headers(has_body=raw_body is not None, deadline=deadline),
             method=method,
         )
         try:
-            with urllib.request.urlopen(
-                req, timeout=self.config.timeout_seconds, context=self._ssl_context,
-            ) as resp:
+            with self._opener.open(req, timeout=timeout) as resp:
                 raw = resp.read(MAX_RESPONSE_BYTES + 1)
                 if len(raw) > MAX_RESPONSE_BYTES:
                     raise PRServiceUnavailableError("pr_service_response_too_large")
                 parsed = json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
             err_code = f"http_{exc.code}"
+            if 300 <= exc.code < 400:
+                raise PRServiceUnavailableError("pr_service_redirect_refused", f"HTTP {exc.code}") from None
             try:
                 err_raw = exc.read(8192)
                 err_doc = json.loads(err_raw.decode("utf-8"))
@@ -411,12 +448,16 @@ class PRServiceClient:
             raise PRServiceUnavailableError("pr_service_invalid_response")
         return parsed
 
-    def capabilities(self, target: str, *, refresh: bool = False) -> TargetCapabilities:
+    def capabilities(
+        self, target: str, *, refresh: bool = False, deadline: float | None = None,
+    ) -> TargetCapabilities:
         if not _TARGET_RE.fullmatch(target):
             raise PRServiceUnavailableError("invalid_target")
         if not refresh and target in self._capabilities:
             return self._capabilities[target]
-        doc = self._http_json("GET", f"/v1/repositories/{target}/capabilities")
+        doc = self._http_json(
+            "GET", f"/v1/repositories/{target}/capabilities", deadline=deadline,
+        )
         protocol = doc.get("protocol")
         namespace = doc.get("namespace")
         repo_key = doc.get("repository_key")
@@ -450,9 +491,14 @@ class PRServiceClient:
         return caps
 
     def request(
-        self, target: str, operation: str, payload: dict[str, Any],
+        self,
+        target: str,
+        operation: str,
+        payload: dict[str, Any],
+        *,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
-        caps = self.capabilities(target)
+        caps = self.capabilities(target, deadline=deadline)
         envelope = {
             "protocol": caps.protocol,
             "namespace": caps.namespace,
@@ -460,7 +506,9 @@ class PRServiceClient:
             "request": payload,
         }
         try:
-            reply = self._http_json("POST", f"/v1/repositories/{target}/{operation}", envelope)
+            reply = self._http_json(
+                "POST", f"/v1/repositories/{target}/{operation}", envelope, deadline=deadline,
+            )
         except PRServiceHttpError as exc:
             if exc.status == 409 and exc.code == "repository_binding_mismatch":
                 self._capabilities.pop(target, None)
@@ -476,30 +524,52 @@ class PRServiceClient:
         return result
 
     def subscribe(
-        self, target: str, *, request_id: str, ttl: int, after: int | None = None,
+        self,
+        target: str,
+        *,
+        request_id: str,
+        ttl: int,
+        after: int | None = None,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"request_id": request_id, "ttl": ttl}
         if after is not None:
             payload["after"] = after
-        return self.request(target, "subscribe", payload)
+        return self.request(target, "subscribe", payload, deadline=deadline)
 
     def events(
-        self, target: str, *, registration_id: str, after: int | None = None, limit: int = 16,
+        self,
+        target: str,
+        *,
+        registration_id: str,
+        after: int | None = None,
+        limit: int = 16,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"registration_id": registration_id, "limit": min(max(limit, 1), 16)}
         if after is not None:
             payload["after"] = after
-        return self.request(target, "events", payload)
+        return self.request(target, "events", payload, deadline=deadline)
 
     def acknowledge(
-        self, target: str, *, registration_id: str, event_id: str,
+        self,
+        target: str,
+        *,
+        registration_id: str,
+        event_id: str,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         return self.request(
-            target, "acknowledge", {"registration_id": registration_id, "event_id": event_id},
+            target,
+            "acknowledge",
+            {"registration_id": registration_id, "event_id": event_id},
+            deadline=deadline,
         )
 
-    def cancel(self, target: str, *, registration_id: str) -> dict[str, Any]:
-        return self.request(target, "cancel", {"registration_id": registration_id})
+    def cancel(
+        self, target: str, *, registration_id: str, deadline: float | None = None,
+    ) -> dict[str, Any]:
+        return self.request(target, "cancel", {"registration_id": registration_id}, deadline=deadline)
 
     def next_actions(
         self,
@@ -508,25 +578,33 @@ class PRServiceClient:
         reviewer: str,
         max_age_seconds: int,
         after: int | None = None,
-        limit: int = 50,
+        limit: int = 16,
         cursor: str | None = None,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "reviewer": reviewer,
             "max_age_seconds": max_age_seconds,
-            "limit": limit,
+            "limit": min(max(limit, 1), 16),
         }
         if after is not None:
             payload["after"] = after
         if cursor is not None:
             payload["cursor"] = cursor
-        return self.request(target, "next-actions", payload)
+        return self.request(target, "next-actions", payload, deadline=deadline)
 
     def audit(
-        self, target: str, *, number: int, reviewer: str, max_age_seconds: int,
+        self,
+        target: str,
+        *,
+        number: int,
+        reviewer: str,
+        max_age_seconds: int,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         return self.request(
             target,
             "audit",
             {"number": number, "reviewer": reviewer, "max_age_seconds": max_age_seconds},
+            deadline=deadline,
         )
