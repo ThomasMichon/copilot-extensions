@@ -160,14 +160,19 @@ def test_chat_cli_convergence_dry_run_key_read_ndjson_relearn_and_killswitch(
     assert len(read_rows) == 1 and read_rows[0]["text"] == "Status green"
     assert transport.cursor == 1
 
-    # 4. `list-members --format jsonl` streams member rows:
+    # 4. `list-members --format jsonl` streams typed member rows + page metadata:
     assert (
         cli.main(["--config", str(cfg_file), "list-members", "ops-room", "--format", "jsonl"]) == 0
     )
     mem_cap = capsys.readouterr()
     assert "[CLI-RELEARN]" in mem_cap.err
     mem_rows = [json.loads(ln) for ln in mem_cap.out.strip().splitlines()]
-    assert [m["codename"] for m in mem_rows] == ["alpha-one", "beta-two"]
+    assert [m["record_type"] for m in mem_rows] == ["member", "member", "page"]
+    assert [m["codename"] for m in mem_rows if m["record_type"] == "member"] == [
+        "alpha-one",
+        "beta-two",
+    ]
+    assert mem_rows[-1]["more"] is False and mem_rows[-1]["next_after"] is None
 
     # 5. `<1s` GUID and subsystem KillSwitches work in zero-dependency standalone mode
     # across env vars, YAML `tripped_guids` lists, and YAML `subsystems` boolean polarity:
@@ -451,5 +456,126 @@ def test_chat_view_and_scan_formatting_preserves_recent_and_pagination(
         "inbox", empty_inbox, raw_fmt="table", default_emit=lambda _v, _s: None, stream=empty_tbl
     )
     assert epoch in empty_tbl.getvalue() and "False" in empty_tbl.getvalue() and "0" in empty_tbl.getvalue()
+
+
+def test_chat_members_formatting_preserves_pagination(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    state_dir = tmp_path / "chat-state"
+    state_dir.mkdir()
+    cfg_file = tmp_path / "chat-client.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "schema": "agent-chat.client",
+                "version": 1,
+                "endpoint": "http://127.0.0.1:9999",
+                "actor": {"codename": "alpha-one"},
+                "state_dir": str(state_dir),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    all_members = [
+        {"codename": "alpha-one", "joined_at": "2026-12-13T19:00:00Z"},
+        {"codename": "beta-two", "joined_at": "2026-12-13T19:05:00Z"},
+        {"codename": "gamma-three", "joined_at": "2026-12-13T19:10:00Z"},
+    ]
+
+    class _PagedMembersTransport:
+        identity = "fake://paged-members"
+
+        def call(self, payload: dict[str, Any]) -> dict[str, Any]:
+            assert payload["op"] == "members"
+            after = payload.get("after")
+            limit = int(payload.get("limit", 100))
+            filtered = [m for m in all_members if after is None or m["codename"] > after]
+            page = filtered[:limit]
+            more = len(filtered) > limit
+            return {
+                "channel": payload["channel"],
+                "members": page,
+                "more": more,
+                "next_after": page[-1]["codename"] if more else None,
+            }
+
+    monkeypatch.setattr(
+        cli,
+        "configured",
+        lambda _p: Client(_PagedMembersTransport(), {"codename": "alpha-one"}, str(state_dir)),
+    )
+
+    # Page 1 (`--limit 2 --format jsonl`): preserves `more=True` and `next_after="beta-two"`:
+    assert (
+        cli.main(
+            ["--config", str(cfg_file), "members", "ops-room", "--limit", "2", "--format", "jsonl"]
+        )
+        == 0
+    )
+    p1_rows = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines()]
+    assert [r["record_type"] for r in p1_rows] == ["member", "member", "page"]
+    assert [r["codename"] for r in p1_rows[:2]] == ["alpha-one", "beta-two"]
+    assert p1_rows[2]["more"] is True and p1_rows[2]["next_after"] == "beta-two"
+
+    # Page 1 (`--limit 2 --format table`): renders members AND page continuation controls:
+    assert (
+        cli.main(
+            ["--config", str(cfg_file), "members", "ops-room", "--limit", "2", "--format", "table"]
+        )
+        == 0
+    )
+    p1_tbl = capsys.readouterr().out
+    assert "alpha-one" in p1_tbl and "beta-two" in p1_tbl
+    assert "MORE" in p1_tbl and "NEXT_AFTER" in p1_tbl and "True" in p1_tbl
+
+    # Page 2 (`--after beta-two --limit 2 --format jsonl`): terminal page `more=False`:
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(cfg_file),
+                "members",
+                "ops-room",
+                "--limit",
+                "2",
+                "--after",
+                "beta-two",
+                "--format",
+                "jsonl",
+            ]
+        )
+        == 0
+    )
+    p2_rows = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines()]
+    assert [r["record_type"] for r in p2_rows] == ["member", "page"]
+    assert p2_rows[0]["codename"] == "gamma-three"
+    assert p2_rows[1]["more"] is False and p2_rows[1]["next_after"] is None
+
+    # Empty page (`--after gamma-three --limit 2 --format jsonl`): still emits page record:
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(cfg_file),
+                "members",
+                "ops-room",
+                "--limit",
+                "2",
+                "--after",
+                "gamma-three",
+                "--format",
+                "jsonl",
+            ]
+        )
+        == 0
+    )
+    p3_rows = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines()]
+    assert len(p3_rows) == 1 and p3_rows[0]["record_type"] == "page"
+    assert p3_rows[0]["count"] == 0 and p3_rows[0]["more"] is False
+
 
 

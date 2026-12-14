@@ -319,3 +319,94 @@ def test_ssh_driver_status_doctor_table_refresh_mesh_and_validated_dry_runs(
         "dep-beta",
     )
 
+
+def test_ssh_emit_profile_dry_run_validates_target_and_topology(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    mod = tmp_path / "module.yaml"
+    mod.write_text(yaml.safe_dump({"module": "direct"}), encoding="utf-8")
+
+    per_machine_reg = tmp_path / "per-machine.yaml"
+    per_machine_reg.write_text(
+        yaml.safe_dump(
+            {
+                "transport": "direct",
+                "topology": "per-machine",
+                "machines": [
+                    {"name": "node-1", "hostname": "node-1.internal", "user": "ops"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Absent `--target` must fail closed before emitting a dry-run plan:
+    assert (
+        cli.main(
+            [
+                "emit-profile",
+                str(per_machine_reg),
+                "--module",
+                str(mod),
+                "--target",
+                "missing-host",
+                "--dry-run",
+            ]
+        )
+        == 2
+    )
+    assert "Target must occur exactly once" in capsys.readouterr().err
+
+    # Targeted publication on a non-`per-machine` (`jumpbox`) topology must fail closed:
+    jumpbox_reg = tmp_path / "jumpbox.yaml"
+    jumpbox_reg.write_text(
+        yaml.safe_dump(
+            {
+                "transport": "direct",
+                "topology": "jumpbox",
+                "jumpbox": {"name": "gw", "hostname": "gw.internal", "user": "ops"},
+                "machines": [
+                    {"name": "node-1", "hostname": "node-1.internal", "user": "ops"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "emit-profile",
+                str(jumpbox_reg),
+                "--module",
+                str(mod),
+                "--target",
+                "node-1",
+                "--dry-run",
+            ]
+        )
+        == 2
+    )
+    assert "per-machine" in capsys.readouterr().err
+
+    # Valid `--target` on a `per-machine` registry succeeds:
+    assert (
+        cli.main(
+            [
+                "emit-profile",
+                str(per_machine_reg),
+                "--module",
+                str(mod),
+                "--target",
+                "node-1",
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    ok_plan = json.loads(capsys.readouterr().out)
+    assert ok_plan["dry_run"] is True and ok_plan["steps"][0]["target"] == "node-1"
+
+

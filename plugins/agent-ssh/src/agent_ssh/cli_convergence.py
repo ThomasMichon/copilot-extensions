@@ -216,6 +216,25 @@ def maybe_handle_dry_run(args: argparse.Namespace) -> int | None:
             print("[FAIL] registry 'transport' must match module.yaml 'module'", file=sys.stderr)
             return 2
         try:
+            ssh_profile.validate_profile_inputs(cfg, mod, require_transport_match=True)
+            target_arg = getattr(args, "target", None)
+            if target_arg is not None:
+                if cfg.get("topology", "per-machine") != "per-machine":
+                    raise ValueError(
+                        "Targeted publication requires attributable per-machine inputs"
+                    )
+                reg_machines = cfg["machines"]
+                if (
+                    sum(
+                        row["name"].casefold() == str(target_arg).casefold()
+                        for row in reg_machines
+                    )
+                    != 1
+                ):
+                    raise ValueError("Target must occur exactly once in publication inputs")
+                prev_reg = getattr(args, "previous_registry", None)
+                if prev_reg is not None:
+                    prev_reg.resolve(strict=True)
             rendered = ssh_profile.render_fragment(
                 cfg,
                 mod,

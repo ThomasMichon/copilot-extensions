@@ -197,16 +197,17 @@ def _wrap_formatted_handler(
             rows = [item for item in parsed if isinstance(item, Mapping)]
             emit_machines_formatted(rows, raw_fmt=eff_fmt, columns=("level", "code", "message"))
             return rc
+        if verb == "restore" and isinstance(parsed, Mapping) and eff_fmt != "json":
+            emit_machines_formatted(
+                build_restore_result_rows(parsed),
+                raw_fmt=eff_fmt,
+                columns=("record_type", "type", "id", "action", "status", "changed", "detail"),
+            )
+            return rc
         if isinstance(parsed, Mapping):
             emit_machines_formatted(
                 parsed,
                 raw_fmt=eff_fmt,
-                list_key="resources" if verb == "restore" and eff_fmt != "json" else None,
-                columns=(
-                    ("type", "id", "action", "status", "changed", "detail")
-                    if verb == "restore"
-                    else None
-                ),
                 dry_run_action=dry_action,
                 dry_run_target=dry_target,
             )
@@ -239,27 +240,182 @@ def validate_dry_run_and_format_guards(args: argparse.Namespace) -> int | None:
         print("agent-machines: --format is disabled by killswitch", file=sys.stderr)
         return 2
     if cmd_needs_dry_run_plan_only(args):
-        from agent_cli_core import DryRunPlan, Tier
-
-        cmd = str(getattr(args, "command", "") or "")
-        target = str(
-            getattr(args, "project_root", None) or getattr(args, "machine", None) or "local"
-        )
-        plan = DryRunPlan(
-            action=f"agent-machines {cmd}",
-            tier=Tier.MUTATE,
-            target=target,
-            steps=(
-                {
-                    "step": cmd,
-                    "required": bool(getattr(args, "required", False)),
-                    "modules": list(getattr(args, "module", None) or []),
-                },
-            ),
-        )
-        print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
-        return 0
+        return _plan_installation_repair_dry_run(args)
     return None
+
+
+def _plan_installation_repair_dry_run(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from agent_cli_core import DryRunPlan, Tier
+
+    from .installation_repair import plan_repair
+    from .installation_repair_admission import RepairAdmissionError
+
+    if getattr(args, "confirm_restart", None) is not None or getattr(
+        args, "confirm_cleanup", None
+    ) is not None:
+        print(
+            "agent-machines installation-repair: "
+            "--dry-run cannot be combined with confirmation flags",
+            file=sys.stderr,
+        )
+        return 2
+    project_root = Path(getattr(args, "project_root", Path.cwd()))
+    req_flag = bool(getattr(args, "required", False))
+    raw_modules = list(getattr(args, "module", None) or [])
+    try:
+        planned = plan_repair(
+            project_root,
+            modules=raw_modules,
+            required=req_flag,
+        )
+    except (RepairAdmissionError, ValueError, OSError) as exc:
+        print(f"agent-machines installation-repair: {exc}", file=sys.stderr)
+        return 1
+    selected_ids = [module.qualified_id for module in planned.selected]
+    plan = DryRunPlan(
+        action="agent-machines installation-repair",
+        tier=Tier.MUTATE,
+        target=str(planned.project_root),
+        steps=(
+            {
+                "step": "installation-repair",
+                "projectRoot": str(planned.project_root),
+                "platform": planned.platform.value,
+                "required": req_flag,
+                "selected": selected_ids,
+                "available": list(planned.available),
+                "planDigest": planned.plan_digest,
+            },
+        ),
+    )
+    out_payload: dict[str, object] = {
+        **plan.to_dict(),
+        "planDigest": planned.plan_digest,
+        "selected": selected_ids,
+        "available": list(planned.available),
+        "requiredSelection": req_flag,
+        "platform": planned.platform.value,
+        "projectRoot": str(planned.project_root),
+    }
+    print(json.dumps(out_payload, indent=2, sort_keys=True))
+    return 0
+
+
+def build_restore_result_rows(payload: Mapping[str, Any]) -> list[dict[str, object]]:
+    """Flatten ``restore_result_to_dict`` surfaces, resources, modules, and overall summary."""
+    rows: list[dict[str, object]] = []
+    surfaces_count = 0
+    resources_count = 0
+    modules_count = 0
+    failed_count = 0
+    deferred_count = 0
+
+    for surf in payload.get("surfaces") or ():
+        if not isinstance(surf, Mapping):
+            continue
+        surfaces_count += 1
+        skipped = surf.get("skipped_reason")
+        changed = bool(surf.get("changed", False))
+        status = "skipped" if skipped else ("changed" if changed else "ok")
+        action = "skip" if skipped else ("write" if changed else "none")
+        detail = str(skipped or surf.get("file") or "")
+        rows.append(
+            {
+                **dict(surf),
+                "record_type": "surface",
+                "type": "surface",
+                "id": surf.get("surface", ""),
+                "action": action,
+                "status": status,
+                "changed": changed,
+                "detail": detail,
+            }
+        )
+
+    for res in payload.get("resources") or ():
+        if not isinstance(res, Mapping):
+            continue
+        resources_count += 1
+        res_status = str(res.get("status") or "")
+        if res_status in {"error", "blocked"}:
+            failed_count += 1
+        elif res_status == "deferred":
+            deferred_count += 1
+        rows.append({**dict(res), "record_type": "resource"})
+
+    for mod in payload.get("modules") or ():
+        if not isinstance(mod, Mapping):
+            continue
+        modules_count += 1
+        rc = mod.get("returncode")
+        skipped = mod.get("skipped_reason")
+        ran = bool(mod.get("ran", False))
+        dry_run = bool(mod.get("dry_run", False))
+        if skipped is not None:
+            mod_status = "skipped"
+            mod_action = "skip"
+            mod_detail = str(skipped)
+        elif isinstance(rc, int) and rc != 0:
+            mod_status = "error"
+            mod_action = "run"
+            failed_count += 1
+            tail = str(mod.get("stderr_tail") or mod.get("stdout_tail") or "").strip()
+            mod_detail = f"exit {rc}: {tail}" if tail else f"exit {rc}"
+        elif dry_run and not ran:
+            mod_status = "planned"
+            mod_action = "plan"
+            mod_detail = str(mod.get("source_repo") or "")
+        else:
+            mod_status = "ok"
+            mod_action = "run" if ran else "none"
+            mod_detail = str(mod.get("stdout_tail") or mod.get("source_repo") or "").strip()
+        rows.append(
+            {
+                **dict(mod),
+                "record_type": "module",
+                "type": "module",
+                "id": mod.get("name", ""),
+                "action": mod_action,
+                "status": mod_status,
+                "changed": bool(ran and not dry_run and rc == 0),
+                "detail": mod_detail,
+            }
+        )
+
+    ok = bool(payload.get("ok", failed_count == 0))
+    deferred = bool(payload.get("deferred", deferred_count > 0))
+    summary_status = "deferred" if deferred else ("ok" if ok else "error")
+    plan_obj = payload.get("plan")
+    machine_id = (
+        str(plan_obj.get("machine") or "restore")
+        if isinstance(plan_obj, Mapping)
+        else "restore"
+    )
+    rows.append(
+        {
+            "record_type": "summary",
+            "type": "summary",
+            "id": machine_id,
+            "action": "restore",
+            "status": summary_status,
+            "changed": any(bool(r.get("changed")) for r in rows),
+            "ok": ok,
+            "deferred": deferred,
+            "surfaces": surfaces_count,
+            "resources": resources_count,
+            "modules": modules_count,
+            "failed": failed_count,
+            "deferred_count": deferred_count,
+            "detail": (
+                f"ok={ok} deferred={deferred} "
+                f"surfaces={surfaces_count} resources={resources_count} "
+                f"modules={modules_count} failed={failed_count}"
+            ),
+        }
+    )
+    return rows
 
 
 def cmd_needs_dry_run_plan_only(args: argparse.Namespace) -> bool:

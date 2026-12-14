@@ -154,7 +154,7 @@ def test_machines_restore_format_streams_real_resource_rows(
         encoding="utf-8",
     )
 
-    # Real CLI `restore --dry-run --format jsonl` streams rows from `"resources"`, not wrapper:
+    # Real CLI `restore --dry-run --format jsonl` streams typed rows + summary, not outer wrapper:
     assert (
         cli.main(
             [
@@ -171,14 +171,15 @@ def test_machines_restore_format_streams_real_resource_rows(
         == 0
     )
     jsonl_rows = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines()]
-    assert len(jsonl_rows) == 1
+    assert [r["record_type"] for r in jsonl_rows] == ["resource", "summary"]
     assert jsonl_rows[0]["type"] == "file"
     assert "restore-row.txt" in str(jsonl_rows[0]["id"])
     assert jsonl_rows[0]["status"] == "changed"
     assert jsonl_rows[0]["changed"] is True
     assert "plan" not in jsonl_rows[0]
+    assert jsonl_rows[1]["ok"] is True and jsonl_rows[1]["resources"] == 1
 
-    # Real CLI `restore --dry-run --format table` renders non-empty resource columns:
+    # Real CLI `restore --dry-run --format table` renders non-empty resource + summary rows:
     assert (
         cli.main(
             [
@@ -195,12 +196,21 @@ def test_machines_restore_format_streams_real_resource_rows(
         == 0
     )
     table_lines = capsys.readouterr().out.strip().splitlines()
-    assert len(table_lines) == 2
-    assert "TYPE" in table_lines[0] and "STATUS" in table_lines[0] and "ACTION" in table_lines[0]
-    assert "file" in table_lines[1] and "changed" in table_lines[1]
+    assert len(table_lines) == 3
+    assert (
+        "RECORD_TYPE" in table_lines[0]
+        and "TYPE" in table_lines[0]
+        and "STATUS" in table_lines[0]
+        and "ACTION" in table_lines[0]
+    )
+    assert "resource" in table_lines[1] and "file" in table_lines[1]
+    assert "summary" in table_lines[2] and "ok=True" in table_lines[2]
 
-    # Direct check against real `restore_result_to_dict()` payload:
-    real_payload = reconcile.restore_result_to_dict(
+    # Direct check against real `restore_result_to_dict()` with surfaces, modules, & summary:
+    from agent_machines.modules import ModuleResult
+    from agent_machines.surfaces._common import SurfaceResult
+
+    mixed_payload = reconcile.restore_result_to_dict(
         reconcile.RestoreResult(
             plan=reconcile.Plan(
                 machine="node-1",
@@ -208,27 +218,282 @@ def test_machines_restore_format_streams_real_resource_rows(
                 drift_key="dk-1",
                 package_names=["acme/demo"],
             ),
-            surface_results=[],
-            module_results=[],
+            surface_results=[
+                SurfaceResult(
+                    surface="copilot.settings",
+                    file=str(fake_home / ".copilot" / "settings.json"),
+                    changed=True,
+                    dry_run=False,
+                    applied_keys=["theme"],
+                )
+            ],
+            module_results=[
+                ModuleResult(
+                    name="runtime-mod",
+                    source_repo="sample-repo",
+                    ran=True,
+                    dry_run=False,
+                    returncode=1,
+                    stderr_tail="install boom",
+                )
+            ],
             resource_results=[
                 ResourceResult(
                     type="file",
                     id=str(managed_file),
-                    changed=True,
-                    dry_run=True,
-                    action="write",
-                    detail="would write file",
+                    changed=False,
+                    dry_run=False,
+                    action="skip",
+                    detail="awaiting reboot",
+                    deferred_reason="needs reboot",
                 )
             ],
         )
     )
-    assert "resources" in real_payload and "resource_results" not in real_payload
+    assert "resources" in mixed_payload and "resource_results" not in mixed_payload
+    mixed_rows = cli_convergence.build_restore_result_rows(mixed_payload)
+    assert [r["record_type"] for r in mixed_rows] == ["surface", "resource", "module", "summary"]
+    assert mixed_rows[0]["id"] == "copilot.settings" and mixed_rows[0]["status"] == "changed"
+    assert mixed_rows[1]["status"] == "deferred"
+    assert mixed_rows[2]["id"] == "runtime-mod" and mixed_rows[2]["status"] == "error"
+    assert "install boom" in str(mixed_rows[2]["detail"])
+    assert mixed_rows[3]["ok"] is False and mixed_rows[3]["status"] == "error"
+    assert mixed_rows[3]["failed"] == 1 and mixed_rows[3]["deferred_count"] == 1
+    assert mixed_rows[3]["surfaces"] == 1 and mixed_rows[3]["modules"] == 1
+
     cli_convergence.emit_machines_formatted(
-        real_payload,
+        mixed_rows,
         raw_fmt="table",
-        list_key="resources",
-        columns=("type", "id", "action", "status", "changed", "detail"),
+        columns=("record_type", "type", "id", "action", "status", "changed", "detail"),
     )
     direct_out = capsys.readouterr().out
-    assert "would write file" in direct_out and "changed" in direct_out
+    assert "copilot.settings" in direct_out and "install boom" in direct_out
+    assert "ok=False" in direct_out and "failed=1" in direct_out
+
+    # Real deferred restore (`runtime-spot-check` deferred, no hard failure) reports `deferred`:
+    deferred_payload = reconcile.restore_result_to_dict(
+        reconcile.RestoreResult(
+            plan=reconcile.Plan(
+                machine="node-1", surfaces=[], drift_key="dk-def", package_names=["acme/demo"]
+            ),
+            surface_results=[],
+            module_results=[],
+            resource_results=[
+                ResourceResult(
+                    type="runtime-spot-check",
+                    id="agent-ssh",
+                    changed=False,
+                    dry_run=False,
+                    action="skip",
+                    deferred_reason="self-update active",
+                )
+            ],
+        )
+    )
+    deferred_rows = cli_convergence.build_restore_result_rows(deferred_payload)
+    assert [r["record_type"] for r in deferred_rows] == ["resource", "summary"]
+    assert deferred_rows[1]["deferred"] is True and deferred_rows[1]["status"] == "deferred"
+
+    # Module-only failure restore never produces blank output:
+    mod_only_payload = reconcile.restore_result_to_dict(
+        reconcile.RestoreResult(
+            plan=reconcile.Plan(
+                machine="node-1", surfaces=[], drift_key="dk-2", package_names=["acme/demo"]
+            ),
+            surface_results=[],
+            module_results=[
+                ModuleResult(
+                    name="failing-only-mod",
+                    source_repo="sample-repo",
+                    ran=True,
+                    dry_run=False,
+                    returncode=2,
+                    stderr_tail="module failed",
+                )
+            ],
+            resource_results=[],
+        )
+    )
+    mod_only_rows = cli_convergence.build_restore_result_rows(mod_only_payload)
+    assert [r["record_type"] for r in mod_only_rows] == ["module", "summary"]
+    assert mod_only_rows[0]["status"] == "error" and mod_only_rows[1]["ok"] is False
+
+
+def test_machines_installation_repair_dry_run_validates_and_plans(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_killswitch import load_registry
+
+    from agent_machines import installation_repair as repair_api
+
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+
+    # 0. Verify schemas/killswitch-registry.json registers all 3 Wave 4E GUIDs under "guids":
+    repo_root = Path(__file__).resolve().parents[3]
+    reg_entries = load_registry(repo_root / "schemas" / "killswitch-registry.json")
+    reg_guids = {str(e["guid"]).lower() for e in reg_entries}
+    assert {
+        "4a8b2e71-9c35-4f10-b6d4-1e7a9c2f5b80",
+        "5d9e3c14-7a28-4b61-9f03-2c8e6a4d1b95",
+        "7f2a6d83-4b19-4e52-8c71-9a3f5e2b0d64",
+    } <= reg_guids
+
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    home.mkdir()
+    project.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("COPILOT_HOME", str(home / ".copilot"))
+
+    market = project / ".ai"
+    payload = market / "agent-example"
+    scripts = payload / "scripts"
+    scripts.mkdir(parents=True)
+
+    def write_json(path: Path, value: object) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value), encoding="utf-8")
+
+    write_json(
+        market / ".claude-plugin" / "marketplace.json",
+        {
+            "name": "fixture",
+            "plugins": [{"name": "agent-example", "source": "./agent-example"}],
+        },
+    )
+    write_json(
+        project / ".github" / "copilot" / "settings.json",
+        {
+            "extraKnownMarketplaces": {
+                "fixture": {"source": {"source": "directory", "path": "./.ai"}},
+            },
+            "enabledPlugins": {"agent-example@fixture": True},
+        },
+    )
+    write_json(
+        payload / "plugin.json",
+        {
+            "name": "agent-example",
+            "version": "1.0.0",
+            "installerReadiness": "installer-readiness.json",
+        },
+    )
+    write_json(
+        payload / "payload-invocation.json",
+        {
+            "schema": "copilot-extensions.payload-invocation",
+            "version": 2,
+            "command": "agent-example",
+            "module": "agent_example",
+            "legacyRuntimeRoot": ".agent-example",
+            "installationContext": "required",
+            "noSelfProvisionEnv": "AGENT_EXAMPLE_NO_SELFPROVISION",
+            "payloadRootEnv": "AGENT_EXAMPLE_PAYLOAD_ROOT",
+            "purpose": "Fixture runtime",
+        },
+    )
+    write_json(
+        payload / "readiness-isolation.json",
+        {
+            "schema": "copilot-extensions.readiness-isolation",
+            "version": 1,
+            "plugin": "agent-example",
+            "module": "agent_example",
+        },
+    )
+    (scripts / "action.ps1").write_text("exit 0\n", encoding="utf-8")
+    (scripts / "action.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    modules_spec = []
+    for name, classification, deps in (
+        ("base", "optional", []),
+        ("child", "required", ["agent-example/base"]),
+    ):
+        local_id = f"agent-example/{name}"
+        invocations = {}
+        installers = {}
+        for plat in ("windows", "linux", "wsl", "macos"):
+            target = "scripts/action." + ("ps1" if plat == "windows" else "sh")
+            invocations[plat] = {
+                "kind": "payload-script",
+                "path": target,
+                "arguments": ["probe", local_id],
+            }
+            installers[plat] = {
+                "kind": "payload-script",
+                "path": target,
+                "arguments": ["install", local_id],
+            }
+        modules_spec.append(
+            {
+                "id": local_id,
+                "platforms": list(invocations),
+                "classification": classification,
+                "installer": installers,
+                "readiness": {
+                    "schema": "copilot-extensions.module-readiness",
+                    "version": 1,
+                    "configurationEmpty": "satisfied",
+                    "invocations": invocations,
+                },
+                "dependsOn": deps,
+                "restart": "none",
+            }
+        )
+    write_json(
+        payload / "installer-readiness.json",
+        {
+            "schema": "copilot-extensions.installer-readiness",
+            "version": 1,
+            "owner": {"plugin": "agent-example"},
+            "state": "supported",
+            "modules": modules_spec,
+        },
+    )
+
+    # 1. Nonexistent project root must fail closed (non-zero exit, no bogus plan):
+    missing_root = tmp_path / "does-not-exist"
+    assert (
+        cli.main(["installation-repair", "--project-root", str(missing_root), "--dry-run"]) == 1
+    )
+    assert "agent-machines installation-repair:" in capsys.readouterr().err
+
+    # 2. Unknown module selection must fail closed (non-zero exit):
+    assert (
+        cli.main(
+            [
+                "installation-repair",
+                "--project-root",
+                str(project),
+                "--module",
+                "unknown-market::agent-example/nope",
+                "--dry-run",
+            ]
+        )
+        == 1
+    )
+    assert "missing or ambiguous" in capsys.readouterr().err
+
+    # 3. `--required --dry-run` resolves required closure (child + base dep) & real `planDigest`:
+    assert (
+        cli.main(
+            ["installation-repair", "--project-root", str(project), "--required", "--dry-run"]
+        )
+        == 0
+    )
+    dry_plan = json.loads(capsys.readouterr().out)
+    expected = repair_api.plan_repair(project, required=True, home=home)
+    assert dry_plan["dry_run"] is True and dry_plan["tier"] == "MUTATE"
+    assert dry_plan["requiredSelection"] is True
+    assert dry_plan["planDigest"] == expected.plan_digest
+    assert len(dry_plan["planDigest"]) == 64
+    assert dry_plan["selected"] == [m.qualified_id for m in expected.selected]
+    assert [s.split("::", 1)[1] for s in dry_plan["selected"]] == [
+        "agent-example/base",
+        "agent-example/child",
+    ]
+    assert dry_plan["steps"][0]["planDigest"] == expected.plan_digest
+
 

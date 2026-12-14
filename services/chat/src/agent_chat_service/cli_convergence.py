@@ -764,6 +764,47 @@ def _emit_scan_formatted(
     )
 
 
+def _emit_members_formatted(
+    result: Mapping[str, Any],
+    *,
+    raw_fmt: str,
+    stream: TextOutput,
+) -> None:
+    raw_members = result.get("members")
+    member_rows = [
+        dict(item)
+        for item in (raw_members if isinstance(raw_members, list) else [])
+        if isinstance(item, Mapping)
+    ]
+    page_rec: dict[str, object] = {
+        "record_type": "page",
+        "channel": result.get("channel"),
+        "count": len(member_rows),
+        "more": bool(result.get("more", False)),
+        "next_after": result.get("next_after"),
+    }
+    if raw_fmt == "jsonl":
+        records: list[dict[str, object]] = [
+            {"record_type": "member", **row} for row in member_rows
+        ]
+        records.append(page_rec)
+        _render_rows(records, raw_fmt="jsonl", columns=(), stream=stream)
+        return
+    if member_rows:
+        _render_rows(
+            member_rows,
+            raw_fmt="table",
+            columns=("codename", "joined_at"),
+            stream=stream,
+        )
+    _render_rows(
+        [page_rec],
+        raw_fmt="table",
+        columns=("record_type", "channel", "count", "more", "next_after"),
+        stream=stream,
+    )
+
+
 def emit_chat_formatted(
     cmd: str,
     result: dict[str, Any],
@@ -787,9 +828,11 @@ def emit_chat_formatted(
     if cmd == "scan":
         _emit_scan_formatted(result, raw_fmt=raw_fmt, stream=stream)
         return
+    if cmd == "members":
+        _emit_members_formatted(result, raw_fmt=raw_fmt, stream=stream)
+        return
     list_spec: dict[str, tuple[str, tuple[str, ...]]] = {
         "status": ("pending_posts", ("channel", "request_id")),
-        "members": ("members", ("codename", "joined_at")),
     }
     if cmd in list_spec:
         field, cols = list_spec[cmd]
