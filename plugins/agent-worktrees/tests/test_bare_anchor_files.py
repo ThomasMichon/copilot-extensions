@@ -189,8 +189,9 @@ def _lock_index_after_precheck(monkeypatch: pytest.MonkeyPatch, anchor: Path) ->
 
     def precheck_then_lock(
         path: str, old: str, new: str, *, branch: str | None = None, no_hooks: bool = False,
+        base_out: list[str] | None = None,
     ) -> str | None:
-        result = real(path, old, new, branch=branch, no_hooks=no_hooks)
+        result = real(path, old, new, branch=branch, no_hooks=no_hooks, base_out=base_out)
         if Path(path).resolve() == anchor.resolve():
             lock.write_text("", encoding="utf-8")
         return result
@@ -369,6 +370,75 @@ def test_staged_revert_after_ref_only_advance_refuses_via_mtime(
     assert (state, detail) == ("synced", "main; files=stale-index")
     assert _ref(anchor) == head_b
     assert _read(anchor / "README.md") == "v1\n"
+
+
+def test_staged_revert_between_two_ref_advances_refuses(
+    upstream: Path, tmp_path: Path,
+) -> None:
+    """After A->B ref-only advance at T1, a staged revert back to A at T_rev,
+    and a second B->C ref-only advance at T2, the cutoff is T1 (not T2), so
+    recovery refuses as stale-index and preserves the revert."""
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    commit_a = _ref(anchor)
+    commit_b = _commit(upstream, "second", {"README.md": "v2\n"})
+    commit_c = _commit(upstream, "third", {"README.md": "v3\n"})
+    _git(anchor, "fetch", "--quiet", "origin")
+    _git(anchor, "update-ref", "refs/heads/main", commit_b)
+    _anchor_git(anchor, "checkout", commit_a, "--", "README.md")
+    _git(anchor, "update-ref", "refs/heads/main", commit_c)
+
+    log_path = anchor / ".git" / "logs" / "refs" / "heads" / "main"
+    t1 = 1_700_000_100
+    t_rev = 1_700_000_200
+    t2 = 1_700_000_300
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    lines[-2] = f"{commit_a} {commit_b} Test <t@example.com> {t1} +0000"
+    lines[-1] = f"{commit_b} {commit_c} Test <t@example.com> {t2} +0000"
+    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.utime(anchor / "README.md", (t_rev, t_rev))
+    os.utime(log_path, (t2, t2))
+
+    state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+
+    assert (state, detail) == ("synced", "main; files=stale-index")
+    assert _ref(anchor) == commit_c
+    assert _read(anchor / "README.md") == "v1\n"
+
+
+def test_mode_only_staged_revert_refuses_on_posix(
+    upstream: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On POSIX, a mode-only staged revert (chmod) advances ctime without
+    changing mtime; recovery checks ctime too and fails closed."""
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    commit_a = _ref(anchor)
+    commit_b = _commit(upstream, "second", {"README.md": "v2\n"})
+    _git(anchor, "fetch", "--quiet", "origin")
+    _git(anchor, "update-ref", "refs/heads/main", commit_b)
+
+    log_path = anchor / ".git" / "logs" / "refs" / "heads" / "main"
+    ref_ns = log_path.lstat().st_mtime_ns
+    old_ns = ref_ns - 10_000_000_000
+    new_ns = ref_ns + 10_000_000_000
+    real_lstat = bare_anchor_files.os.lstat
+    target_path = str(anchor / "README.md")
+
+    class _FakeStat:
+        def __init__(self, st_mtime_ns: int, st_ctime_ns: int) -> None:
+            self.st_mtime_ns = st_mtime_ns
+            self.st_ctime_ns = st_ctime_ns
+
+    def fake_lstat(p: str | os.PathLike[str]) -> object:
+        if os.path.normcase(os.fspath(p)) == os.path.normcase(target_path):
+            return _FakeStat(old_ns, new_ns)
+        return real_lstat(p)
+
+    monkeypatch.setattr(bare_anchor_files.os, "name", "posix")
+    monkeypatch.setattr(bare_anchor_files.os, "lstat", fake_lstat)
+
+    assert not bare_anchor_files._files_predate_advance(
+        str(anchor), commit_a, commit_b, ref_ns, False, old_ns,
+    )
 
 
 def test_ancestor_refresh_failure_reports_resolved_base_and_recovers(

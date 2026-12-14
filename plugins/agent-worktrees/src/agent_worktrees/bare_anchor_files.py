@@ -88,13 +88,18 @@ def current_status(path: str, head: str, *, no_hooks: bool = False) -> str:
     return CURRENT
 
 
-def _plumbing_reflog_chain(git_dir: Path, branch: str, head: str) -> tuple[list[str], int] | None:
-    """Return ``(ancestors, log_mtime_ns)`` from an unbroken trailing chain of
-    plumbing ``update-ref`` entries (empty reflog message) ending at ``head``.
+def _plumbing_reflog_chain(
+    git_dir: Path, branch: str, head: str,
+) -> list[tuple[str, int, bool]] | None:
+    """Return ``[(ancestor, cutoff_ns, strict), ...]`` from an unbroken trailing
+    chain of plumbing ``update-ref`` entries (empty reflog message) ending at
+    ``head``.
 
-    Ordinary porcelain ref moves (``commit``, ``merge``, ``pull``, ``reset``,
-    ``checkout``, ``clone``) always record a non-empty reflog message and stop
-    the walk, so only genuine ref-only advances qualify.
+    Each entry's cutoff is tied to the exact reflog step that moved the branch
+    *past* that ancestor: for the newest entry, the reflog file's nanosecond
+    mtime is exact (``strict=False``, ``<= cutoff_ns``); for earlier entries
+    only whole-second reflog timestamps survive, so ``strict=True`` requires
+    ``< entry_ts * 10**9`` to refuse same-second ambiguity.
     """
     log_path = git_dir / "logs" / "refs" / "heads" / branch
     try:
@@ -105,29 +110,40 @@ def _plumbing_reflog_chain(git_dir: Path, branch: str, head: str) -> tuple[list[
     except OSError:
         return None
     expected = head
-    ancestors: list[str] = []
+    entries: list[tuple[str, int, bool]] = []
     zero = "0" * 40
-    for raw in reversed(lines):
-        if len(ancestors) >= _ANCESTOR_SEARCH_LIMIT:
+    for idx, raw in enumerate(reversed(lines)):
+        if len(entries) >= _ANCESTOR_SEARCH_LIMIT:
             break
         header, sep, message = raw.partition("\t")
         if sep and message.strip():
             break
         parts = header.split()
-        if len(parts) < 2 or parts[1] != expected or parts[0] == zero:
+        if len(parts) < 4 or parts[1] != expected or parts[0] == zero:
             break
-        ancestors.append(parts[0])
+        try:
+            entry_ts = int(parts[-2])
+        except ValueError:
+            break
+        if idx == 0 and st.st_mtime_ns // 1_000_000_000 == entry_ts:
+            cutoff_ns, strict = st.st_mtime_ns, False
+        else:
+            cutoff_ns, strict = entry_ts * 1_000_000_000, True
+        entries.append((parts[0], cutoff_ns, strict))
         expected = parts[0]
-    return (ancestors, st.st_mtime_ns) if ancestors else None
+    return entries or None
 
 
-def _files_predate_reflog(
-    path: str, git_dir: Path, candidate: str, head: str, reflog_mtime_ns: int, *,
-    no_hooks: bool = False,
+def _within_cutoff(ts_ns: int, cutoff_ns: int, strict: bool) -> bool:
+    return ts_ns < cutoff_ns if strict else ts_ns <= cutoff_ns
+
+
+def _files_predate_advance(
+    path: str, candidate: str, head: str, cutoff_ns: int, strict: bool,
+    index_stamp_ns: int | None, *, no_hooks: bool = False,
 ) -> bool:
     """True when no file differing between ``candidate`` and ``head`` was
-    rewritten after the ref-only advance (ruling out a staged revert to
-    ``candidate``)."""
+    rewritten or mode-changed after the ref-only advance past ``candidate``."""
     diff = _git(
         path, "diff-tree", "-r", "-z", "--name-only", "--no-renames",
         "--diff-filter=MDT", candidate, head, no_hooks=no_hooks,
@@ -136,39 +152,62 @@ def _files_predate_reflog(
         return False
     changed = [rel for rel in diff.stdout.split("\0") if rel]
     if not changed:
-        try:
-            return (git_dir / "index").lstat().st_mtime_ns <= reflog_mtime_ns
-        except OSError:
-            return False
+        return index_stamp_ns is not None and _within_cutoff(index_stamp_ns, cutoff_ns, strict)
     for rel in changed:
         local = os.path.join(path, *rel.split("/"))
         try:
-            if os.lstat(local).st_mtime_ns > reflog_mtime_ns:
-                return False
+            st = os.lstat(local)
         except OSError:
+            return False
+        # On POSIX, chmod updates ctime without changing mtime; check both.
+        file_ns = max(st.st_mtime_ns, st.st_ctime_ns) if os.name != "nt" else st.st_mtime_ns
+        if not _within_cutoff(file_ns, cutoff_ns, strict):
             return False
     return True
 
 
+def _ancestor_trees(path: str, head: str, *, no_hooks: bool = False) -> dict[str, str]:
+    """Map recent ancestor commit SHAs of ``head`` to their tree SHAs in one
+    batched git call."""
+    out = _git(
+        path, "log", f"--max-count={_ANCESTOR_SEARCH_LIMIT + 1}", "--format=%H %T", head,
+        no_hooks=no_hooks,
+    )
+    if out.returncode != 0:
+        return {}
+    trees: dict[str, str] = {}
+    for line in out.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            trees[parts[0]] = parts[1]
+    return trees
+
+
 def _match_index_base(
     path: str, git_dir: Path, head: str, *, branch: str | None = None, no_hooks: bool = False,
-) -> tuple[str, int | None] | None:
-    """Return ``(commit, reflog_mtime_ns)`` matching the index, or ``None``.
+) -> tuple[str, int | None, bool, int | None] | None:
+    """Return ``(commit, cutoff_ns, strict, index_stamp_ns)`` or ``None``.
 
-    ``reflog_mtime_ns`` is ``None`` on the fast path (index already at ``head``)
-    and an integer nanosecond timestamp when matched against a trailing
-    plumbing ``update-ref`` chain in ``branch``'s reflog.
+    ``cutoff_ns`` is ``None`` on the fast path (index already at ``head``).
+    Otherwise ``index_stamp_ns`` is captured before any ``update-index`` probe
+    runs, and candidate trees are matched in one batched ``git log`` call.
     """
     if _work(
         path, git_dir, "diff-index", "--cached", "--quiet", head, no_hooks=no_hooks,
     ).returncode == 0:
-        return (head, None)
+        return (head, None, False, None)
     if not branch:
         return None
-    chain_info = _plumbing_reflog_chain(git_dir, branch, head)
-    if chain_info is None:
+    candidates = _plumbing_reflog_chain(git_dir, branch, head)
+    if candidates is None:
         return None
-    candidates, reflog_mtime_ns = chain_info
+    try:
+        idx_st = (git_dir / "index").lstat()
+        index_stamp_ns = (
+            max(idx_st.st_mtime_ns, idx_st.st_ctime_ns) if os.name != "nt" else idx_st.st_mtime_ns
+        )
+    except OSError:
+        index_stamp_ns = None
     unmerged = _work(path, git_dir, "ls-files", "--unmerged", no_hooks=no_hooks)
     if unmerged.returncode != 0 or unmerged.stdout.strip():
         return None
@@ -176,18 +215,15 @@ def _match_index_base(
     index_tree = tree_out.stdout.strip()
     if tree_out.returncode != 0 or not index_tree:
         return None
-    for candidate in candidates:
-        anc = _git(path, "merge-base", "--is-ancestor", candidate, head, no_hooks=no_hooks)
-        if anc.returncode != 0:
-            break
-        cand_tree = _git(path, "rev-parse", "--verify", f"{candidate}^{{tree}}", no_hooks=no_hooks)
-        if cand_tree.returncode != 0 or cand_tree.stdout.strip() != index_tree:
+    trees = _ancestor_trees(path, head, no_hooks=no_hooks)
+    for candidate, cutoff_ns, strict in candidates:
+        if trees.get(candidate) != index_tree:
             continue
         if _work(
             path, git_dir, "diff-index", "--cached", "--quiet", candidate, no_hooks=no_hooks,
         ).returncode != 0:
             continue
-        return (candidate, reflog_mtime_ns)
+        return (candidate, cutoff_ns, strict, index_stamp_ns)
     return None
 
 
@@ -198,31 +234,24 @@ def _resolve_index_base(
     matched = _match_index_base(path, git_dir, head, branch=branch, no_hooks=no_hooks)
     if matched is None:
         return None
-    base, reflog_mtime_ns = matched
-    if reflog_mtime_ns is not None and not _files_predate_reflog(
-        path, git_dir, base, head, reflog_mtime_ns, no_hooks=no_hooks,
+    base, cutoff_ns, strict, index_stamp_ns = matched
+    if cutoff_ns is not None and not _files_predate_advance(
+        path, base, head, cutoff_ns, strict, index_stamp_ns, no_hooks=no_hooks,
     ):
         return None
     return base
 
 
-def resolved_base(
-    path: str, head: str, *, branch: str | None = None, no_hooks: bool = False,
-) -> str | None:
-    """Return the verified base commit matching the anchor's index, or ``None``."""
-    git_dir = _git_dir(path)
-    if git_dir is None or not (git_dir / "index").is_file():
-        return None
-    return _resolve_index_base(path, git_dir, head, branch=branch, no_hooks=no_hooks)
-
-
 def precheck(
     path: str, old: str, new: str, *, branch: str | None = None, no_hooks: bool = False,
+    base_out: list[str] | None = None,
 ) -> str | None:
     """Return a refusal status, or ``None`` when the files can advance safely.
 
     Run BEFORE the ref moves; any refusal leaves the ref where it is. A pure
-    bare repo (no index) has nothing to refresh and always passes.
+    bare repo (no index) has nothing to refresh and always passes. When
+    ``base_out`` is supplied and precheck succeeds on a repo with an index,
+    the verified index base commit is appended to it.
     """
     git_dir = _git_dir(path)
     if git_dir is None or not (git_dir / "index").is_file():
@@ -233,7 +262,7 @@ def precheck(
     matched = _match_index_base(path, git_dir, old, branch=branch, no_hooks=no_hooks)
     if matched is None:
         return STALE_INDEX
-    base, reflog_mtime_ns = matched
+    base, cutoff_ns, strict, index_stamp_ns = matched
     # Re-stat the index first: plumbing diff-files and read-tree -u compare
     # cached stat data, so an untouched-but-restatted file would otherwise
     # read as modified. Content changes still show up below.
@@ -243,8 +272,8 @@ def precheck(
     )
     if _work(path, git_dir, "diff-files", "--quiet", no_hooks=no_hooks).returncode != 0:
         return DIRTY
-    if reflog_mtime_ns is not None and not _files_predate_reflog(
-        path, git_dir, base, old, reflog_mtime_ns, no_hooks=no_hooks,
+    if cutoff_ns is not None and not _files_predate_advance(
+        path, base, old, cutoff_ns, strict, index_stamp_ns, no_hooks=no_hooks,
     ):
         return STALE_INDEX
     # No --exclude-per-directory: untracked paths in the way refuse here.
@@ -265,6 +294,8 @@ def precheck(
     for rel in filter(None, added.stdout.split("\0")):
         if _in_the_way(path, rel, tracked):
             return COLLISION
+    if base_out is not None:
+        base_out.append(base)
     return None
 
 

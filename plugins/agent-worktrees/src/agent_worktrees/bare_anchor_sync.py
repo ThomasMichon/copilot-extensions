@@ -153,25 +153,22 @@ def sync_bare_anchor(
         _cleanup_scratch()
         status = bare_anchor_files.current_status(path, old_sha, no_hooks=no_hooks)
         if status == bare_anchor_files.STALE_INDEX:
+            resolved: list[str] = []
             refusal = bare_anchor_files.precheck(
-                path, old_sha, old_sha, branch=target, no_hooks=no_hooks,
+                path, old_sha, old_sha, branch=target, no_hooks=no_hooks, base_out=resolved,
             )
             if refusal:
                 return ("synced", f"{target}; files={refusal}")
-            status = bare_anchor_files.refresh(
-                path, old_sha, old_sha, branch=target, no_hooks=no_hooks,
-            )
+            base_sha = resolved[0] if resolved else old_sha
+            status = bare_anchor_files.refresh(path, base_sha, old_sha, no_hooks=no_hooks)
         return ("synced", f"{target}; files={status}")
     ancestry = _git("merge-base", "--is-ancestor", old_sha, new_sha)
     if ancestry.returncode != 0:
         _cleanup_scratch()
         return ("skipped", "not fast-forwardable (diverged)")
-    base_sha = (
-        bare_anchor_files.resolved_base(path, old_sha, branch=target, no_hooks=no_hooks)
-        or old_sha
-    )
+    resolved = []
     refusal = bare_anchor_files.precheck(
-        path, old_sha, new_sha, branch=target, no_hooks=no_hooks,
+        path, old_sha, new_sha, branch=target, no_hooks=no_hooks, base_out=resolved,
     )
     if refusal:
         _cleanup_scratch()
@@ -179,6 +176,7 @@ def sync_bare_anchor(
             "skipped",
             f"{target} not fast-forwarded: anchor files cannot advance safely; files={refusal}",
         )
+    base_sha = resolved[0] if resolved else old_sha
     updated = _git("update-ref", f"refs/heads/{target}", new_sha, old_sha)
     _cleanup_scratch()
     if updated.returncode != 0:
