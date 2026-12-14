@@ -105,17 +105,9 @@ def declaration_to_spec(decl: ProfileDeclaration) -> dict[str, Any]:
 
 
 def declaration_to_registration(
-    decl: ProfileDeclaration,
-    *,
-    machine: str | None,
-    env: str = "default",
-    verify_pr_service: bool = True,
+    decl: ProfileDeclaration, *, machine: str | None, env: str = "default"
 ) -> dict[str, Any]:
     """Map a declaration to a daemon registration dict scoped to ``(machine, env)``."""
-    if decl.kind == RegistrationKind.EMITTER and verify_pr_service and decl.spec.get("source") == "pr-service":
-        from .pr_reviewer_loops import verify_pr_service_emitter_spec
-
-        verify_pr_service_emitter_spec(decl.spec)
     if decl.kind != RegistrationKind.SUPERVISED_LANE:
         kind = decl.kind
     elif decl.evaluator:

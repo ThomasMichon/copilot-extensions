@@ -11,14 +11,19 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import shutil
 import subprocess
+import threading
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from agent_procutil import no_window_kwargs
 
 from .registrar import RegistrarError
+from .repository_resources import resolve_execution_resources
 
 PR_SERVICE_CAPABILITIES_SCHEMA = "agent-pull-requests.master-cli-capabilities"
 BASE_PR_SERVICE_CAPABILITIES = frozenset(
@@ -186,12 +191,13 @@ def synthesize_pr_service_reviewer_loop(data: Mapping[str, Any]) -> dict[str, An
         "--dispatch-repo",
         repo,
     ]
-    if dispatch_cmd is not None:
-        emit_command.extend(["--dispatch-command", dispatch_cmd])
-    elif steer_retained:
-        emit_command.append("--steer-retained")
-    if steer_state_file is not None:
-        emit_command.extend(["--steer-state-file", steer_state_file])
+    if steer_retained:
+        if dispatch_cmd is not None:
+            emit_command.extend(["--dispatch-command", dispatch_cmd])
+        else:
+            emit_command.append("--steer-retained")
+        if steer_state_file is not None:
+            emit_command.extend(["--steer-state-file", steer_state_file])
 
     relevance_command: list[str] = [
         apr_cmd,
@@ -212,10 +218,13 @@ def synthesize_pr_service_reviewer_loop(data: Mapping[str, Any]) -> dict[str, An
         "--change-ref",
         "{change_ref}",
     ]
-    if dispatch_cmd is not None:
-        side_load_command.extend(["--dispatch-command", dispatch_cmd])
-    elif steer_retained:
-        side_load_command.append("--steer-retained")
+    if steer_retained:
+        if dispatch_cmd is not None:
+            side_load_command.extend(["--dispatch-command", dispatch_cmd])
+        else:
+            side_load_command.append("--steer-retained")
+        if steer_state_file is not None:
+            side_load_command.extend(["--steer-state-file", steer_state_file])
 
     eval_command: list[str] = [
         apr_cmd,
@@ -296,32 +305,101 @@ def synthesize_pr_service_reviewer_loop(data: Mapping[str, Any]) -> dict[str, An
     return expanded
 
 
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_CACHE: dict[tuple[str, int, int, str, str], frozenset[str]] = {}
+_MAX_PROBE_CACHE = 32
+
+
+def clear_pr_service_runtime_probe_cache() -> None:
+    """Clear cached runtime capability probes (for tests or explicit resets)."""
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE.clear()
+
+
+def _runtime_fingerprint(
+    apr_command: str,
+    *,
+    cwd: str | Path | None,
+    env: Mapping[str, str] | None,
+) -> tuple[str, int, int, str, str] | None:
+    """Return a stat-backed cache key that invalidates when the runtime changes."""
+    env_path = str((env if env is not None else os.environ).get("PATH", ""))
+    cwd_str = str(cwd) if cwd is not None else ""
+    candidate = Path(apr_command)
+    if candidate.is_absolute():
+        resolved: Path | None = candidate
+    elif "/" in apr_command or "\\" in apr_command:
+        base = Path(cwd) if cwd is not None else Path.cwd()
+        resolved = base / candidate
+    else:
+        found = shutil.which(apr_command, path=env_path)
+        resolved = Path(found) if found else None
+    if resolved is None:
+        return None
+    try:
+        real = resolved.resolve(strict=True)
+        st = real.stat()
+    except OSError:
+        return None
+    return (str(real), st.st_mtime_ns, st.st_size, cwd_str, env_path)
+
+
 def probe_pr_service_runtime(
     apr_command: str,
     *,
     require_steer_retained: bool = False,
+    cwd: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
     runner: Callable[..., Any] | None = None,
     timeout: float = 10.0,
+    use_cache: bool = True,
 ) -> frozenset[str]:
     """Verify the selected executing ``agent-pull-requests`` runtime supports required flags.
 
-    Probes ``<apr_command> master capabilities --json`` rather than trusting
-    package-version strings or latest payload metadata. Raises an actionable
-    :class:`RegistrarError` when the runtime is absent, older, rolled back, or
-    missing required capabilities so provider-first rollout is enforced.
+    Probes ``<apr_command> master capabilities --json`` in the emitter's exact
+    execution context (``cwd`` + ``env``) rather than trusting package-version
+    strings or latest payload metadata. Reuses successful probes keyed by the
+    resolved executable's ``(path, mtime_ns, size, cwd, PATH)`` so runtime
+    upgrades/rollbacks invalidate automatically.
     """
     required = set(BASE_PR_SERVICE_CAPABILITIES)
     if require_steer_retained:
         required.add(STEER_RETAINED_CAPABILITY)
+
+    cache_key = (
+        _runtime_fingerprint(apr_command, cwd=cwd, env=env)
+        if use_cache and runner is None
+        else None
+    )
+    if cache_key is not None:
+        with _PROBE_CACHE_LOCK:
+            cached = _PROBE_CACHE.get(cache_key)
+        if cached is not None:
+            missing = sorted(required - cached)
+            if missing:
+                raise RegistrarError(
+                    f"pr_service runtime {apr_command!r} lacks required capabilities {missing}; "
+                    "upgrade agent-pull-requests before enabling this reviewer loop "
+                    "(provider-first rollout)"
+                )
+            return cached
+
     run_fn = subprocess.run if runner is None else runner
+    run_kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "check": False,
+        "timeout": timeout,
+        **no_window_kwargs(),
+    }
+    if cwd is not None:
+        run_kwargs["cwd"] = cwd
+    if env is not None:
+        run_kwargs["env"] = dict(env)
     try:
         completed = run_fn(
             [apr_command, "master", "capabilities", "--json"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-            **no_window_kwargs(),
+            **run_kwargs,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise RegistrarError(
@@ -356,6 +434,11 @@ def probe_pr_service_runtime(
             "declaration; upgrade agent-pull-requests before enabling this reviewer loop"
         )
     advertised = frozenset(payload["capabilities"])
+    if cache_key is not None:
+        with _PROBE_CACHE_LOCK:
+            if len(_PROBE_CACHE) >= _MAX_PROBE_CACHE:
+                _PROBE_CACHE.clear()
+            _PROBE_CACHE[cache_key] = advertised
     missing = sorted(required - advertised)
     if missing:
         raise RegistrarError(
@@ -369,22 +452,48 @@ def probe_pr_service_runtime(
 def verify_pr_service_emitter_spec(
     spec: Mapping[str, Any],
     *,
+    resolved_command: list[str] | None = None,
+    resolved_cwd: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
     runner: Callable[..., Any] | None = None,
+    use_cache: bool = True,
 ) -> frozenset[str] | None:
-    """Probe the selected runtime for any ``source: pr-service`` emitter spec."""
+    """Probe the selected runtime for any ``source: pr-service`` emitter spec.
+
+    Resolves repository resources, ``cwd``, and ``env`` identically to
+    ``producers.emitter`` when ``resolved_command`` is not pre-supplied.
+    """
     if spec.get("source") != "pr-service":
         return None
-    command = spec.get("command")
+    if resolved_command is None:
+        raw_cmd = spec.get("command")
+        if not isinstance(raw_cmd, (list, tuple)) or not raw_cmd:
+            return None
+        command, cwd = resolve_execution_resources(
+            [str(part) for part in raw_cmd],
+            spec.get("cwd"),
+            bind_relative_executable=True,
+        )
+    else:
+        command = list(resolved_command)
+        cwd = str(resolved_cwd) if resolved_cwd is not None else None
     if (
-        not isinstance(command, (list, tuple))
-        or len(command) < 3
+        len(command) < 3
         or not isinstance(command[0], str)
         or command[1] != "master"
         or command[2] != "emit-reviewer"
     ):
         return None
+    merged_env = (
+        dict(env)
+        if env is not None
+        else {**os.environ, **(dict(spec.get("env") or {}))}
+    )
     return probe_pr_service_runtime(
         command[0],
         require_steer_retained="--steer-retained" in command,
+        cwd=cwd,
+        env=merged_env,
         runner=runner,
+        use_cache=use_cache,
     )

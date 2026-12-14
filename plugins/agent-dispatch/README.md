@@ -2067,10 +2067,12 @@ remaining provider boundaries:
   v1 (`emit-reviewer/v1`, `emit-reviewer-check-retained/v1`,
   `evaluate-reviewer/v1`, and `emit-reviewer-steer-retained/v1` when
   `steer_retained: true`) via `agent-pull-requests master capabilities --json`;
-  `agent-dispatch` probes the selected executing runtime during
-  `declaration_to_registration()` and refuses enrollment with an actionable
-  upgrade error if `agent-pull-requests` is older or rolled back. To roll back
-  `agent-pull-requests`, remove or pause `pr_service:` declarations first.
+  `agent-dispatch` probes the selected executing runtime (in the emitter's
+  resolved `cwd`/`env` context, cached by resolved binary `(mtime_ns, size)`
+  and never inside a SQLite transaction) before running a `pr-service` emitter
+  and refuses with an actionable upgrade error if `agent-pull-requests` is older
+  or rolled back. To roll back `agent-pull-requests`, remove or pause
+  `pr_service:` declarations first.
 - For `global:backlog-triager`, `global:issue-reproducer`,
   `global:effort-builder`, and `global:effort-driver`, the shared recipe stops
   at the reusable lifecycle contract. The consuming repo still supplies its own

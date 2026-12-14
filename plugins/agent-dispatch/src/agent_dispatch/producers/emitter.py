@@ -511,14 +511,24 @@ def run_side_load(
     command, cwd = resolve_execution_resources(
         _render_command(side_load["command"], change_ref=change_ref), spec.get("cwd"), bind_relative_executable=True,
     )
+    side_load_env = {
+        **os.environ,
+        **(spec.get("env") or {}),
+        RECEIPTS_PATH_ENV: str(receipts_path(spec["id"])),
+    }
+    if spec.get("source") == "pr-service":
+        from ..pr_reviewer_loops import verify_pr_service_emitter_spec
+
+        try:
+            verify_pr_service_emitter_spec(
+                spec, resolved_command=command, resolved_cwd=cwd, env=side_load_env,
+            )
+        except Exception as exc:
+            raise EmitterError(str(exc)) from exc
     completed = runner(
         command,
         cwd=cwd,
-        env={
-            **os.environ,
-            **(spec.get("env") or {}),
-            RECEIPTS_PATH_ENV: str(receipts_path(spec["id"])),
-        },
+        env=side_load_env,
         timeout=spec.get("timeout_seconds"),
         check=False,
         capture_output=True,
@@ -653,6 +663,15 @@ def run_tick(
         command, command_cwd = resolve_execution_resources(
             _render_command(spec["command"]), spec.get("cwd"), bind_relative_executable=True,
         )
+        if spec.get("source") == "pr-service":
+            from ..pr_reviewer_loops import verify_pr_service_emitter_spec
+
+            try:
+                verify_pr_service_emitter_spec(
+                    spec, resolved_command=command, resolved_cwd=command_cwd, env=env,
+                )
+            except Exception as exc:
+                raise EmitterError(str(exc)) from exc
         completed = runner(
             command,
             cwd=command_cwd,

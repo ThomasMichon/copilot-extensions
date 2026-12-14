@@ -14,6 +14,7 @@ from agent_dispatch.pr_reviewer_loops import (
     BASE_PR_SERVICE_CAPABILITIES,
     PR_SERVICE_CAPABILITIES_SCHEMA,
     STEER_RETAINED_CAPABILITY,
+    clear_pr_service_runtime_probe_cache,
     probe_pr_service_runtime,
     verify_pr_service_emitter_spec,
 )
@@ -108,11 +109,15 @@ def test_global_pr_reviewer_expands_into_valid_emitter_evaluator_and_charter_poo
 def test_pr_service_explicit_dispatch_command_and_no_steer(tmp_path: Path) -> None:
     doc = _sample_declaration()
     doc["pr_service"]["steer_retained"] = False
+    doc["pr_service"]["dispatch_command"] = "/usr/local/bin/agent-dispatch"
     resolved = resolve_extends(doc, base_dir=tmp_path)
     em_spec: dict[str, Any] = dict({d.kind: d for d in expand_reviewer_loop(resolved)}["emitter"].spec)
     em_cmd: list[str] = em_spec["command"]
+    sl_cmd: list[str] = em_spec["side_load"]["command"]
     assert "--steer-retained" not in em_cmd
     assert "--dispatch-command" not in em_cmd
+    assert "--steer-retained" not in sl_cmd
+    assert "--dispatch-command" not in sl_cmd
 
     doc2 = _sample_declaration()
     doc2["pr_service"]["dispatch_command"] = "/usr/local/bin/agent-dispatch"
@@ -172,7 +177,33 @@ def test_pr_service_runtime_probe_mixed_version_and_rollback(
         "agent-pull-requests", require_steer_retained=False, runner=partial_runtime,
     )
 
-    # New/new runtime succeeds and declaration_to_registration enforces the probe on enrollment.
+    # declaration_to_registration stays pure/side-effect-free (no subprocesses under SQLite locks).
+    resolved = resolve_extends(_sample_declaration(), base_dir=tmp_path)
+    emitter_decl = next(d for d in expand_reviewer_loop(resolved) if d.kind == "emitter")
+
+    def _forbid_run(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("declaration_to_registration must not spawn subprocesses")
+
+    monkeypatch.setattr("agent_dispatch.pr_reviewer_loops.subprocess.run", _forbid_run)
+    reg = declaration_to_registration(emitter_decl, machine="worker-host")
+    assert reg["kind"] == "emitter"
+
+    # Unlocked execution probe honors cwd + env PATH and invalidates cache when the binary changes.
+    clear_pr_service_runtime_probe_cache()
+    work_dir = tmp_path / "repo"
+    bin_dir = work_dir / "bin"
+    bin_dir.mkdir(parents=True)
+    fake_bin = bin_dir / "agent-pull-requests"
+    fake_bin.write_text("#!/bin/sh\necho v1\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    rel_doc = _sample_declaration()
+    rel_doc["pr_service"]["apr_command"] = "./bin/agent-pull-requests"
+    rel_doc["emitter"] = {"cwd": str(work_dir), "env": {"PATH": str(bin_dir)}}
+    rel_em_spec: dict[str, Any] = dict(
+        next(d for d in expand_reviewer_loop(resolve_extends(rel_doc, base_dir=tmp_path)) if d.kind == "emitter").spec
+    )
+    probe_calls: list[tuple[list[str], Any, Any]] = []
     full_doc = json.dumps(
         {
             "schema": PR_SERVICE_CAPABILITIES_SCHEMA,
@@ -180,23 +211,24 @@ def test_pr_service_runtime_probe_mixed_version_and_rollback(
             "capabilities": sorted(BASE_PR_SERVICE_CAPABILITIES | {STEER_RETAINED_CAPABILITY}),
         }
     )
-    resolved = resolve_extends(_sample_declaration(), base_dir=tmp_path)
-    emitter_decl = next(d for d in expand_reviewer_loop(resolved) if d.kind == "emitter")
 
-    monkeypatch.setattr(
-        "agent_dispatch.pr_reviewer_loops.subprocess.run",
-        lambda argv, **_kw: subprocess.CompletedProcess(argv, 2, "", "unsupported"),
-    )
-    with pytest.raises(RegistrarError, match="upgrade agent-pull-requests"):
-        declaration_to_registration(emitter_decl, machine="worker-host")
+    def _recording_run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        probe_calls.append((argv, kw.get("cwd"), (kw.get("env") or {}).get("PATH")))
+        return subprocess.CompletedProcess(argv, 0, full_doc, "")
 
-    monkeypatch.setattr(
-        "agent_dispatch.pr_reviewer_loops.subprocess.run",
-        lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, full_doc, ""),
-    )
-    reg = declaration_to_registration(emitter_decl, machine="worker-host")
-    assert reg["kind"] == "emitter"
-    assert verify_pr_service_emitter_spec(reg["spec"], runner=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, full_doc, "")) is not None
+    monkeypatch.setattr("agent_dispatch.pr_reviewer_loops.subprocess.run", _recording_run)
+    assert verify_pr_service_emitter_spec(rel_em_spec) is not None
+    assert verify_pr_service_emitter_spec(rel_em_spec) is not None
+    assert len(probe_calls) == 1  # cached for unchanged binary
+    assert probe_calls[0][0][0] == str(fake_bin.resolve())
+    assert probe_calls[0][1] == str(work_dir)
+    assert probe_calls[0][2] == str(bin_dir)
+
+    # Replacing the binary (different size) invalidates the cache immediately.
+    fake_bin.write_text("#!/bin/sh\necho v2-upgraded-runtime\n", encoding="utf-8")
+    assert verify_pr_service_emitter_spec(rel_em_spec) is not None
+    assert len(probe_calls) == 2
+    clear_pr_service_runtime_probe_cache()
 
 
 def test_queue_relevance_snapshot_carries_payload_inline_for_pr_reviewer_checks(
