@@ -292,14 +292,14 @@ def test_behind_index_with_collision_refuses(upstream: Path, tmp_path: Path) -> 
     anchor = _make_anchor(upstream, tmp_path / "anchor")
     middle = _commit(upstream, "second", {"build.log": "upstream\n"}, force=True)
     latest = _commit(upstream, "third", {"README.md": "v3\n"})
+    # Alter README.md's stat mtime BEFORE the ref-only advance so both mtime
+    # and POSIX ctime predate the reflog move while still differing from the
+    # index's cached stat (which would cause a real-index refresh to rewrite it).
+    old_ns = (anchor / "README.md").lstat().st_mtime_ns - 5_000_000_000
+    os.utime(anchor / "README.md", ns=(old_ns, old_ns))
     _git(anchor, "fetch", "--quiet", "origin")
     _git(anchor, "update-ref", "refs/heads/main", middle)
     (anchor / "build.log").write_text("local ignored\n", encoding="utf-8")
-    # Alter README.md's stat mtime (still before the reflog advance) so a
-    # real-index `update-index --refresh` would rewrite `.git/index`.
-    log_ns = (anchor / ".git" / "logs" / "refs" / "heads" / "main").lstat().st_mtime_ns
-    older_ns = log_ns - 5_000_000_000
-    os.utime(anchor / "README.md", ns=(older_ns, older_ns))
     orig_index_ns = (anchor / ".git" / "index").lstat().st_mtime_ns
 
     state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")

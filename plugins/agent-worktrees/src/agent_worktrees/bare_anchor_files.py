@@ -20,7 +20,14 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from plugin_resolve.git import resolve_git
+
 from . import git_ops
+from .git_repository_environment import (
+    _NO_HOOKS_PATH,
+    credential_config_scoped,
+    repository_identity_env,
+)
 
 REFRESHED = "refreshed"
 NONE = "none"
@@ -77,12 +84,12 @@ def _work_with_index(
 ) -> subprocess.CompletedProcess[str]:
     """Run git against a disposable copy of the anchor's index so precheck
     probes never mutate ``.git/index`` or its recovery timestamp."""
-    env = git_ops.repository_identity_env(preserve_credentials=git_ops.credential_config_scoped())
+    env = repository_identity_env(preserve_credentials=credential_config_scoped())
     env["GIT_INDEX_FILE"] = str(index_file)
     env["GIT_TERMINAL_PROMPT"] = "0"
-    prefix = ["-c", f"core.hooksPath={git_ops._NO_HOOKS_PATH}"] if no_hooks else []
+    prefix = ["-c", f"core.hooksPath={_NO_HOOKS_PATH}"] if no_hooks else []
     cmd = [
-        git_ops.resolve_git(env=env, cwd=path), *prefix,
+        resolve_git(env=env, cwd=path), *prefix,
         "-c", "core.bare=false", "--git-dir", str(git_dir), "--work-tree", path, *args,
     ]
     creationflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0
