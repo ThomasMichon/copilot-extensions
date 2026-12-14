@@ -557,7 +557,7 @@ def _sync_auto_open_tabs(
     *,
     include_remote: bool,
     terminal_caller: Callable[[dict[str, Any]], dict[str, Any]],
-    last_open_targets: set[tuple[str, str]],
+    last_open_targets: dict[tuple[str, str], bool],
     user_closed_targets: dict[tuple[str, str], bool],
 ) -> int:
     """Auto-open tabs for newly active live mux sessions while respecting user-closed tabs."""
@@ -577,7 +577,7 @@ def _sync_auto_open_tabs(
     panes: list[Mapping[str, Any]] = [p for p in panes_resp["panes"] if isinstance(p, Mapping)]
 
     dup_wt_ids, dup_tags = terminal_bridge._origin_collision_sets(entries)
-    current_open: set[tuple[str, str]] = set()
+    current_open: dict[tuple[str, str], bool] = {}
     current_live_mux: dict[tuple[str, str], bool] = {}
     for entry in entries:
         wt_id = str(entry.get("worktree_id") or "").strip()
@@ -599,12 +599,12 @@ def _sync_auto_open_tabs(
             )
             for p in panes
         ):
-            current_open.add(key)
+            current_open[key] = is_local
 
     # Targets that disappeared from open panes while their mux stayed live were closed by the operator.
-    for vanished in last_open_targets - current_open:
-        if vanished in current_live_mux:
-            user_closed_targets[vanished] = current_live_mux[vanished]
+    for vanished, van_is_local in list(last_open_targets.items()):
+        if vanished not in current_open and vanished in current_live_mux:
+            user_closed_targets[vanished] = van_is_local
     # Re-arm auto-open only when the owning source is available and the mux stopped,
     # or when the operator reopened the tab directly.
     for suppressed, sup_is_local in list(user_closed_targets.items()):
@@ -624,7 +624,7 @@ def _sync_auto_open_tabs(
         not in user_closed_targets
     )
     opened_count = 0
-    newly_opened: set[tuple[str, str]] = set()
+    newly_opened: dict[tuple[str, str], bool] = {}
     if filtered_open or plan.update_titles:
         filtered_plan = terminal_bridge.TabReconcilePlan(
             open_background_mux=filtered_open,
@@ -637,6 +637,10 @@ def _sync_auto_open_tabs(
         outcome = terminal_bridge.apply_tab_reconcile(
             filtered_plan, project=project, dry_run=False, terminal_caller=terminal_caller,
         )
+        planned_locality = {
+            (str(item.get("origin_env_id") or "").strip().lower(), str(item.get("worktree_id") or "").strip()): bool(item.get("is_local", True))
+            for item in filtered_open
+        }
         raw_applied = outcome.get("applied")
         if isinstance(raw_applied, list):
             for rec in raw_applied:
@@ -645,9 +649,19 @@ def _sync_auto_open_tabs(
                     wt_opened = str(rec.get("worktree_id") or "").strip()
                     origin_opened = str(rec.get("origin_env_id") or "").strip().lower()
                     if wt_opened:
-                        newly_opened.add((origin_opened, wt_opened))
+                        pair = (origin_opened, wt_opened)
+                        newly_opened[pair] = planned_locality.get(pair, True)
+    # Preserve last-open history for targets whose snapshot source is temporarily unavailable
+    # so a tab closed during an outage is still recognized as manually closed on recovery.
+    retained_unavailable = {
+        key: is_loc
+        for key, is_loc in last_open_targets.items()
+        if not (local_available if is_loc else mirror_available)
+    }
     last_open_targets.clear()
-    last_open_targets.update(current_open | newly_opened)
+    last_open_targets.update(retained_unavailable)
+    last_open_targets.update(current_open)
+    last_open_targets.update(newly_opened)
     return opened_count
 
 
@@ -691,9 +705,11 @@ def watch_title_cache(
     write_failed = False
     periodic_interval = max(0.05, float(interval_s))
     reconnect_backoff = min(periodic_interval, 1.0)
+    mirror_backoff = min(periodic_interval, 1.0)
+    mirror_next_retry_at = 0.0
     cache_default_home = runtime_home is None and snapshot_reader is None
     cached_home: Path | None = None
-    last_open_targets: set[tuple[str, str]] = set()
+    last_open_targets: dict[tuple[str, str], bool] = {}
     user_closed_targets: dict[tuple[str, str], bool] = {}
     feed = _PersistentFeedClient(project, runtime_home=runtime_home)
     mirror_feed: _PersistentFeedClient | None = None
@@ -764,9 +780,15 @@ def watch_title_cache(
                     sleeper(reconnect_backoff, stop_event)
                     reconnect_backoff = min(300.0, reconnect_backoff * 2.0)
                     continue
-            if mirror_feed is not None and mirror_feed._sock is None:
-                # Best-effort remote mirror feed; falls back to periodic_interval backstop if unavailable.
-                mirror_feed.connect(timeout_s=min(periodic_interval, 2.0), stop_event=stop_event)
+            if mirror_feed is not None and mirror_feed._sock is None and time.monotonic() >= mirror_next_retry_at:
+                # Best-effort remote mirror feed with independent backoff so mirror outages
+                # never block local updates or spin on repeated connect failures.
+                if mirror_feed.connect(timeout_s=min(periodic_interval, 2.0), stop_event=stop_event):
+                    mirror_backoff = min(periodic_interval, 1.0)
+                    mirror_next_retry_at = 0.0
+                else:
+                    mirror_next_retry_at = time.monotonic() + mirror_backoff
+                    mirror_backoff = min(300.0, mirror_backoff * 2.0)
 
             active_feeds = [feed] + ([mirror_feed] if mirror_feed is not None and mirror_feed._sock is not None else [])
             outcome = _wait_any_feed(active_feeds, interval_s=periodic_interval, stop_event=stop_event)
@@ -778,10 +800,22 @@ def watch_title_cache(
                     sleeper(reconnect_backoff, stop_event)
                     reconnect_backoff = min(300.0, reconnect_backoff * 2.0)
                 else:
-                    # Only optional mirror_feed dropped; refresh immediately without stalling local feed.
+                    # Only optional mirror_feed dropped; apply mirror-specific backoff so
+                    # fast mirror disconnects never spin, while continuing to wait on local feed.
+                    mirror_next_retry_at = time.monotonic() + mirror_backoff
+                    mirror_backoff = min(300.0, mirror_backoff * 2.0)
                     reconnect_backoff = min(periodic_interval, 1.0)
+                    local_outcome = feed.wait_for_commit_or_interval(
+                        interval_s=periodic_interval, stop_event=stop_event,
+                    )
+                    if local_outcome == "disconnected":
+                        cached_home = None
+                        sleeper(reconnect_backoff, stop_event)
+                        reconnect_backoff = min(300.0, reconnect_backoff * 2.0)
             else:
                 reconnect_backoff = min(periodic_interval, 1.0)
+                if mirror_feed is not None and mirror_feed._sock is not None:
+                    mirror_backoff = min(periodic_interval, 1.0)
     finally:
         feed.close()
         if mirror_feed is not None:

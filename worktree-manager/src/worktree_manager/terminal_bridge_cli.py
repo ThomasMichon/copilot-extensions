@@ -200,6 +200,35 @@ def _is_unsupported_op(resp: Any) -> bool:
     return isinstance(err, dict) and err.get("code") == "unsupported-op"
 
 
+def _is_definite_terminal_not_running(resp: Any) -> bool:
+    """True only when ``terminal list`` returned a definite not-running / pre-connect error."""
+    if not isinstance(resp, dict) or resp.get("ok") is not False:
+        return False
+    err = resp.get("error")
+    if not isinstance(err, dict):
+        return False
+    code = str(err.get("code") or "").strip().lower()
+    if code not in {"command-failed", "unavailable"}:
+        return False
+    msg = str(err.get("message") or "").lower()
+    if not msg or any(bad in msg for bad in ("broken pipe", "timeout", "timed out", "invalid json", "non-list")):
+        return False
+    return any(
+        marker in msg
+        for marker in (
+            "connection refused",
+            "failed to connect",
+            "unable to connect",
+            "could not connect",
+            "not running",
+            "no running",
+            "no such file or directory",
+            "cannot find the file",
+            "os error 111",
+        )
+    )
+
+
 def _run_jump(
     project: str,
     worktree_id: str,
@@ -586,7 +615,8 @@ def main(argv: list[str]) -> int:
 
         prompted = False
         if not bool(getattr(args, "yes", False)):
-            if as_json or not sys.stdin.isatty():
+            managed_session = bool(os.environ.get("COPILOT_AGENT_SESSION_ID", "").strip())
+            if as_json or managed_session or not sys.stdin.isatty():
                 _emit(
                     {
                         "ok": False,
@@ -709,7 +739,7 @@ def main(argv: list[str]) -> int:
         panes = panes_resp["panes"]
     elif list_unsupported:
         panes = []
-    elif not dry_run and bool(getattr(args, "launch", False)):
+    elif not dry_run and bool(getattr(args, "launch", False)) and _is_definite_terminal_not_running(panes_resp):
         cap_resp = terminal_bridge.call_resident_terminal_control({"op": "capabilities"}, timeout=max(args.timeout, 5.0))
         if (
             cap_resp.get("ok") is True

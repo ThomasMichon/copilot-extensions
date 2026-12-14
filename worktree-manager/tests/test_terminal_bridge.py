@@ -2083,7 +2083,16 @@ def test_final_tab_detection_badges_stale_tabs_and_close_final_safety(
 
     import sys as _sys
 
+    # Managed agent session (COPILOT_AGENT_SESSION_ID set) must never block on input() even on a TTY.
+    monkeypatch.setenv("COPILOT_AGENT_SESSION_ID", "agent-session-123")
     monkeypatch.setattr(_sys, "stdin", _FakeTty())
+    monkeypatch.setattr("builtins.input", lambda _p="": (_ for _ in ()).throw(AssertionError("must not prompt")))
+    rc_managed = terminal_bridge_cli.main(["close-final", "--project", "demo-proj", "--pane-id", "11"])
+    assert rc_managed == 1
+    _ = capsys.readouterr()
+    assert closed_panes == []
+
+    monkeypatch.delenv("COPILOT_AGENT_SESSION_ID", raising=False)
     monkeypatch.setattr("builtins.input", _confirm_and_resume)
     rc_reval = terminal_bridge_cli.main(["close-final", "--project", "demo-proj", "--pane-id", "11"])
     assert rc_reval == 1
@@ -2128,7 +2137,6 @@ def test_watch_title_cache_auto_open_respects_user_closed_tabs_and_dual_feed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """watch_title_cache --auto-open opens new agents, suppresses user-closed tabs until resume, and wakes on mirror commits."""
-    import socket as _socket
     from worktree_manager import terminal_bridge_cache
 
     live_entry = {
@@ -2212,9 +2220,10 @@ def test_watch_title_cache_auto_open_respects_user_closed_tabs_and_dual_feed(
     assert res["auto_opened"] == 2
     assert len(opened_calls) == 2
 
-    # Temporary mirror unavailability must NOT clear remote manual-close suppression.
-    last_open: set[tuple[str, str]] = {("node-b:linux", "fresh-otter-33cc")}
-    user_closed: dict[tuple[str, str], bool] = {("node-b:linux", "fresh-otter-33cc"): False}
+    # Temporary mirror unavailability must preserve last_open_targets AND manual-close suppression:
+    # if the user closes a remote tab DURING a mirror outage, recovery must suppress it (zero reopen).
+    last_open: dict[tuple[str, str], bool] = {("node-b:linux", "fresh-otter-33cc"): False}
+    user_closed: dict[tuple[str, str], bool] = {}
     reopened_after_drop: list[dict[str, Any]] = []
 
     def _drop_caller(payload: dict[str, Any]) -> dict[str, Any]:
@@ -2223,7 +2232,7 @@ def test_watch_title_cache_auto_open_respects_user_closed_tabs_and_dual_feed(
         reopened_after_drop.append(dict(payload))
         return {"ok": True, "pane_id": 60}
 
-    # Mirror drops temporarily (mirror_available=False, entries empty) -> suppression retained.
+    # Mirror drops temporarily while operator closes the pane -> last_open history survives outage.
     assert terminal_bridge_cache._sync_auto_open_tabs(
         "demo-proj",
         {"ok": True, "local_available": True, "mirror_available": False, "entries": []},
@@ -2232,8 +2241,8 @@ def test_watch_title_cache_auto_open_respects_user_closed_tabs_and_dual_feed(
         last_open_targets=last_open,
         user_closed_targets=user_closed,
     ) == 0
-    assert ("node-b:linux", "fresh-otter-33cc") in user_closed
-    # Mirror recovers with mux still live -> remains suppressed (zero surprise reopen).
+    assert ("node-b:linux", "fresh-otter-33cc") in last_open
+    # Mirror recovers with mux still live -> missing-pane transition recorded as user-closed (zero reopen).
     assert terminal_bridge_cache._sync_auto_open_tabs(
         "demo-proj",
         {"ok": True, "local_available": True, "mirror_available": True, "entries": [live_entry]},
@@ -2242,6 +2251,7 @@ def test_watch_title_cache_auto_open_respects_user_closed_tabs_and_dual_feed(
         last_open_targets=last_open,
         user_closed_targets=user_closed,
     ) == 0
+    assert ("node-b:linux", "fresh-otter-33cc") in user_closed
     assert reopened_after_drop == []
 
     # Shared worktree_id across two origins: if only one open succeeds, the failed origin
@@ -2260,7 +2270,7 @@ def test_watch_title_cache_auto_open_respects_user_closed_tabs_and_dual_feed(
         "tab_title": "[dev/WSL] shared-wt-55ee ✓",
         "attach_argv": ["ssh", "-t", "dev-wsl", "bash -lc 'tmux attach-session -t =wt-shared-wt-55ee'"],
     }
-    dup_last: set[tuple[str, str]] = set()
+    dup_last: dict[tuple[str, str], bool] = {}
     dup_closed: dict[tuple[str, str], bool] = {}
 
     def _partial_open(payload: dict[str, Any]) -> dict[str, Any]:
@@ -2280,7 +2290,7 @@ def test_watch_title_cache_auto_open_respects_user_closed_tabs_and_dual_feed(
         last_open_targets=dup_last,
         user_closed_targets=dup_closed,
     ) == 1
-    assert dup_last == {("dev:windows", "shared-wt-55ee")}
+    assert dup_last == {("dev:windows", "shared-wt-55ee"): True}
     assert ("dev:wsl", "shared-wt-55ee") not in dup_last
 
     # When no terminal is running (list fails), auto-open never spawns a cold terminal.
@@ -2305,7 +2315,12 @@ def test_watch_title_cache_auto_open_respects_user_closed_tabs_and_dual_feed(
     assert res_cold["auto_opened"] == 0
     assert cold_opens == []
 
-    # Real loopback socketpair verifies _wait_any_feed wakes immediately on fleet-mirror-feed snapshot.
+
+def test_wait_any_feed_wakes_immediately_on_mirror_snapshot_socketpair() -> None:
+    """Real unpatched _PersistentFeedClient + _wait_any_feed wakes on fleet-mirror-feed snapshot."""
+    import socket as _socket
+    from worktree_manager import terminal_bridge_cache
+
     s1_a, s1_b = _socket.socketpair()
     s2_a, s2_b = _socket.socketpair()
     try:
@@ -2313,8 +2328,10 @@ def test_watch_title_cache_auto_open_respects_user_closed_tabs_and_dual_feed(
         f_mirror = terminal_bridge_cache._PersistentFeedClient("demo-proj", runtime_home=None, action="fleet-mirror-feed")
         f_local._sock = s1_a
         f_mirror._sock = s2_a
-        s2_b.sendall(b'{"type":"snapshot","mirror_seq":5}\n')
+        # Heartbeat alone does not wake early; subsequent snapshot frame wakes immediately as "commit".
+        s2_b.sendall(b'{"type":"heartbeat","mirror_seq":4}\n{"type":"snapshot","mirror_seq":5}\n')
         assert terminal_bridge_cache._wait_any_feed([f_local, f_mirror], interval_s=1.0, stop_event=None) == "commit"
+        assert f_mirror._buf == b""
     finally:
         for sock in (s1_a, s1_b, s2_a, s2_b):
             sock.close()
@@ -2363,7 +2380,27 @@ def test_reconcile_launch_cold_starts_terminal_and_lua_wires_close_final(
     _ = capsys.readouterr()
     assert seen_ops == ["list"]
 
-    # With --launch, reconcile --apply checks capabilities and passes bounded cold-start timeout_s to open.
+    # Transient/malformed list errors must NEVER cold-launch even with --launch.
+    for bad_list in (
+        {"ok": False, "error": {"code": "timeout", "message": "wezterm cli timed out"}},
+        {"ok": False, "error": {"code": "command-failed", "message": "wezterm cli list returned invalid JSON"}},
+        {"ok": False, "error": {"code": "command-failed", "message": "broken pipe"}},
+    ):
+        seen_ops.clear()
+
+        def _bad_ctrl(payload: dict[str, Any], _resp: dict[str, Any] = bad_list, **_kw: Any) -> dict[str, Any]:
+            seen_ops.append(str(payload["op"]))
+            return _resp
+
+        monkeypatch.setattr(terminal_bridge, "call_resident_terminal_control", _bad_ctrl)
+        rc_bad = terminal_bridge_cli.main(["--json", "reconcile", "--project", "demo-proj", "--apply", "--launch"])
+        assert rc_bad == 1
+        _ = capsys.readouterr()
+        assert seen_ops == ["list"]
+
+    monkeypatch.setattr(terminal_bridge, "call_resident_terminal_control", _cold_ctrl)
+
+    # With --launch and definite not-running list error, checks capabilities and passes bounded timeout_s to open.
     seen_ops.clear()
     seen_open_timeouts.clear()
     rc_ok = terminal_bridge_cli.main(["--json", "reconcile", "--project", "demo-proj", "--apply", "--launch"])
