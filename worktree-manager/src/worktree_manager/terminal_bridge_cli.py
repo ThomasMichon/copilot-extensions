@@ -82,6 +82,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_close_final.add_argument("--include-remote", action="store_true", help="Include remote mirrored worktrees")
     p_close_final.add_argument("--pane-id", type=int, action="append", default=[], help="Close specific FINAL pane ID (repeatable)")
     p_close_final.add_argument("--all", dest="close_all", action="store_true", help="Target all open FINAL worktree tabs")
+    p_close_final.add_argument("--dry-run", "-n", action="store_true", help="Validate targets and preview closes without mutating terminal state")
     p_close_final.add_argument("--yes", action="store_true", help="Skip interactive confirmation prompt")
     p_close_final.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
@@ -537,8 +538,18 @@ def main(argv: list[str]) -> int:
                 as_json=as_json,
             )
             return 2
-        if not stale_tabs:
-            _emit({"ok": True, "project": args.project, "closed": [], "errors": [], "stale_final_tabs": []}, as_json=as_json)
+        if not stale_tabs and not requested_ids:
+            payload_empty: dict[str, Any] = {
+                "ok": True,
+                "project": args.project,
+                "closed": [],
+                "errors": [],
+                "stale_final_tabs": [],
+            }
+            if bool(getattr(args, "dry_run", False)):
+                payload_empty["dry_run"] = True
+                payload_empty["would_close"] = []
+            _emit(payload_empty, as_json=as_json)
             return 0
         by_pane = {int(t["pane_id"]): t for t in stale_tabs if type(t.get("pane_id")) is int}
         if requested_ids:
@@ -559,6 +570,21 @@ def main(argv: list[str]) -> int:
         else:
             targets = stale_tabs
 
+        if bool(getattr(args, "dry_run", False)):
+            _emit(
+                {
+                    "ok": True,
+                    "dry_run": True,
+                    "project": args.project,
+                    "would_close": targets,
+                    "closed": [],
+                    "errors": [],
+                },
+                as_json=as_json,
+            )
+            return 0
+
+        prompted = False
         if not bool(getattr(args, "yes", False)):
             if as_json or not sys.stdin.isatty():
                 _emit(
@@ -585,10 +611,62 @@ def main(argv: list[str]) -> int:
             if ans not in {"y", "yes"}:
                 print("Cancelled; no tabs closed.")
                 return 0
+            prompted = True
+
+        # After an unbounded interactive confirmation prompt, re-read snapshot + live panes
+        # and verify every pane ID still maps to the exact same FINAL (origin, worktree_id).
+        close_errors: list[dict[str, Any]] = []
+        verified_targets: list[dict[str, Any]] = targets
+        if prompted:
+            fresh_snap = terminal_bridge.read_warm_snapshot(args.project, timeout=args.timeout)
+            fresh_panes_resp = terminal_bridge.call_resident_terminal_control(
+                {"op": "list"}, timeout=max(args.timeout, 5.0),
+            )
+            if (
+                not fresh_snap.get("ok")
+                or fresh_panes_resp.get("ok") is not True
+                or not isinstance(fresh_panes_resp.get("panes"), list)
+            ):
+                _emit(
+                    {
+                        "ok": False,
+                        "project": args.project,
+                        "closed": [],
+                        "errors": [{"error": {"code": "revalidation-failed", "message": "could not revalidate FINAL tabs after confirmation"}}],
+                    },
+                    as_json=as_json,
+                )
+                return 1
+            fresh_plan = terminal_bridge.plan_tab_reconcile(
+                fresh_snap.get("entries") or [],
+                fresh_panes_resp["panes"],
+                include_remote=bool(args.include_remote),
+            )
+            fresh_by_pane = {
+                int(t["pane_id"]): t for t in fresh_plan.stale_final_tabs if type(t.get("pane_id")) is int
+            }
+            verified_targets = []
+            for tab in targets:
+                pid = int(tab["pane_id"])
+                cur = fresh_by_pane.get(pid)
+                if (
+                    cur is None
+                    or cur.get("worktree_id") != tab.get("worktree_id")
+                    or cur.get("origin_env_id") != tab.get("origin_env_id")
+                ):
+                    close_errors.append({
+                        "pane_id": pid,
+                        "worktree_id": tab["worktree_id"],
+                        "error": {
+                            "code": "stale-target",
+                            "message": f"pane {pid} no longer matches FINAL worktree {tab['worktree_id']!r}; skipped close",
+                        },
+                    })
+                else:
+                    verified_targets.append(cur)
 
         closed: list[dict[str, Any]] = []
-        close_errors: list[dict[str, Any]] = []
-        for tab in targets:
+        for tab in verified_targets:
             res = terminal_bridge.call_resident_terminal_control(
                 {"op": "close", "pane_id": int(tab["pane_id"])},
                 timeout=max(args.timeout, 5.0),
@@ -677,13 +755,19 @@ def main(argv: list[str]) -> int:
         startup_only=bool(args.startup),
     )
     term_timeout = max(args.timeout, 15.0) if cold_launch else max(args.timeout, 5.0)
+    cold_open_budget_s = min(12.0, max(5.0, term_timeout - 2.0))
+
+    def _reconcile_term_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        req = dict(payload)
+        if cold_launch and req.get("op") == "open" and "timeout_s" not in req:
+            req["timeout_s"] = cold_open_budget_s
+        return terminal_bridge.call_resident_terminal_control(req, timeout=term_timeout)
+
     outcome = terminal_bridge.apply_tab_reconcile(
         plan,
         project=args.project,
         dry_run=dry_run,
-        terminal_caller=lambda payload: terminal_bridge.call_resident_terminal_control(
-            payload, timeout=term_timeout,
-        ),
+        terminal_caller=_reconcile_term_caller,
     )
     _emit(outcome, as_json=as_json)
     return 0 if outcome.get("ok") else 1

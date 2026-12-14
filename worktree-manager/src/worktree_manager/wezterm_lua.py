@@ -184,7 +184,9 @@ local function update_live_titles_from_snapshot(snap)
   local updated_final = {{}}
   for _, entry in ipairs(snap.entries) do
     if entry.worktree_id and entry.tab_title then
-      local is_final = entry.status and TERMINAL_STATUSES[string.lower(entry.status)] == true
+      local is_final = entry.is_final == true
+        or (entry.status and TERMINAL_STATUSES[string.lower(entry.status)] == true)
+        or (entry.state and TERMINAL_STATUSES[string.lower(entry.state)] == true)
       if entry.origin_env_id and #entry.origin_env_id > 0 then
         local okey = string.lower(entry.origin_env_id) .. "::" .. entry.worktree_id
         updated[okey] = entry.tab_title

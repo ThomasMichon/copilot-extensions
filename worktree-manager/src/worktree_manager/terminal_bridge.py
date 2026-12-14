@@ -949,7 +949,12 @@ def apply_tab_reconcile(
             duplicate_tags_for_wt=dup_tags, explicit_origin=bool(item.get("origin_env_id")),
         )
         if res.get("ok") is True:
-            applied.append({"action": item["reason"], "worktree_id": item["worktree_id"], "result": res})
+            applied.append({
+                "action": item["reason"],
+                "worktree_id": item["worktree_id"],
+                "origin_env_id": str(item.get("origin_env_id") or ""),
+                "result": res,
+            })
             unsupported_ops.update(op for op in (res.get("unsupported_ops") or ()) if isinstance(op, str) and op)
         else:
             err_rec: dict[str, Any] = {"action": item["reason"], "worktree_id": item["worktree_id"], "error": res.get("error")}

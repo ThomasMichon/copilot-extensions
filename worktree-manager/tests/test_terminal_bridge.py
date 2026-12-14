@@ -1999,20 +1999,26 @@ def test_final_tab_detection_badges_stale_tabs_and_close_final_safety(
 
     # apply_tab_reconcile never auto-closes stale FINAL tabs.
     term_ops: list[dict[str, Any]] = []
+
+    def _record_term_op(payload: dict[str, Any]) -> dict[str, Any]:
+        term_ops.append(dict(payload))
+        return {"ok": True}
+
     applied = terminal_bridge.apply_tab_reconcile(
         plan,
         project="demo-proj",
         dry_run=False,
-        terminal_caller=lambda p: (term_ops.append(dict(p)) or {"ok": True}),
+        terminal_caller=_record_term_op,
     )
     assert applied["ok"] is True
     assert [op["op"] for op in term_ops] == ["set_title"]
 
     # CLI stale-tabs + close-final safety checks.
+    current_entries: list[dict[str, Any]] = list(entries)
     monkeypatch.setattr(
         terminal_bridge,
         "read_warm_snapshot",
-        lambda _p, **_kw: {"ok": True, "entries": entries},
+        lambda _p, **_kw: {"ok": True, "entries": list(current_entries)},
     )
     closed_panes: list[int] = []
 
@@ -2031,6 +2037,16 @@ def test_final_tab_detection_badges_stale_tabs_and_close_final_safety(
     stale_out = json.loads(capsys.readouterr().out)
     assert [t["pane_id"] for t in stale_out["stale_final_tabs"]] == [11]
 
+    # close-final --dry-run validates targets and previews closes without prompting or mutating.
+    rc_dry = terminal_bridge_cli.main([
+        "--json", "close-final", "--project", "demo-proj", "--pane-id", "11", "--dry-run",
+    ])
+    assert rc_dry == 0
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["dry_run"] is True
+    assert [t["pane_id"] for t in dry_out["would_close"]] == [11]
+    assert closed_panes == []
+
     # close-final refuses without --yes in --json mode.
     rc_need_confirm = terminal_bridge_cli.main(["--json", "close-final", "--project", "demo-proj", "--all"])
     assert rc_need_confirm == 1
@@ -2038,13 +2054,42 @@ def test_final_tab_detection_badges_stale_tabs_and_close_final_safety(
     assert need_out["confirmation_required"] is True
     assert closed_panes == []
 
-    # close-final refuses non-FINAL active pane.
+    # close-final refuses non-FINAL active pane, even when zero FINAL tabs exist.
     rc_non_final = terminal_bridge_cli.main([
         "--json", "close-final", "--project", "demo-proj", "--pane-id", "12", "--yes",
     ])
     assert rc_non_final == 1
     assert json.loads(capsys.readouterr().out)["error"]["code"] == "not-final"
     assert closed_panes == []
+
+    current_entries[:] = [entries[1]]  # only active worktree, zero FINAL tabs
+    rc_empty_explicit = terminal_bridge_cli.main([
+        "--json", "close-final", "--project", "demo-proj", "--pane-id", "12", "--yes",
+    ])
+    assert rc_empty_explicit == 1
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "not-final"
+    assert closed_panes == []
+    current_entries[:] = list(entries)
+
+    # Interactive confirmation revalidates snapshot + panes after input(); if worktree resumed, refuses close.
+    class _FakeTty:
+        def isatty(self) -> bool:
+            return True
+
+    def _confirm_and_resume(_prompt: str = "") -> str:
+        # Simulate worktree resuming to active while operator was reading the confirmation prompt.
+        current_entries[0] = {**entries[0], "status": "active", "state": "clean", "mux_live": True}
+        return "y"
+
+    import sys as _sys
+
+    monkeypatch.setattr(_sys, "stdin", _FakeTty())
+    monkeypatch.setattr("builtins.input", _confirm_and_resume)
+    rc_reval = terminal_bridge_cli.main(["close-final", "--project", "demo-proj", "--pane-id", "11"])
+    assert rc_reval == 1
+    _ = capsys.readouterr()
+    assert closed_panes == []
+    current_entries[:] = list(entries)
 
     # close-final closes verified FINAL pane with --yes.
     rc_close = terminal_bridge_cli.main([
@@ -2055,6 +2100,27 @@ def test_final_tab_detection_badges_stale_tabs_and_close_final_safety(
     assert close_out["ok"] is True
     assert [c["pane_id"] for c in close_out["closed"]] == [11]
     assert closed_panes == [11]
+
+    # compact_title_cache_payload derives is_final from either status or state (matching planner).
+    from worktree_manager import terminal_bridge_cache
+
+    compact = terminal_bridge_cache.compact_title_cache_payload(
+        "demo-proj",
+        {
+            "entries": [
+                {
+                    "origin_env_id": "dev-box:windows",
+                    "worktree_id": "state-only-final-44dd",
+                    "machine": "dev-box",
+                    "env": "windows",
+                    "status": "",
+                    "state": "finalized",
+                    "tab_title": "[dev-box/win] state-only-final-44dd ✓ FINAL",
+                },
+            ],
+        },
+    )
+    assert compact["entries"][0]["is_final"] is True
 
 
 def test_watch_title_cache_auto_open_respects_user_closed_tabs_and_dual_feed(
@@ -2146,8 +2212,86 @@ def test_watch_title_cache_auto_open_respects_user_closed_tabs_and_dual_feed(
     assert res["auto_opened"] == 2
     assert len(opened_calls) == 2
 
+    # Temporary mirror unavailability must NOT clear remote manual-close suppression.
+    last_open: set[tuple[str, str]] = {("node-b:linux", "fresh-otter-33cc")}
+    user_closed: dict[tuple[str, str], bool] = {("node-b:linux", "fresh-otter-33cc"): False}
+    reopened_after_drop: list[dict[str, Any]] = []
+
+    def _drop_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["op"] == "list":
+            return {"ok": True, "panes": []}
+        reopened_after_drop.append(dict(payload))
+        return {"ok": True, "pane_id": 60}
+
+    # Mirror drops temporarily (mirror_available=False, entries empty) -> suppression retained.
+    assert terminal_bridge_cache._sync_auto_open_tabs(
+        "demo-proj",
+        {"ok": True, "local_available": True, "mirror_available": False, "entries": []},
+        include_remote=True,
+        terminal_caller=_drop_caller,
+        last_open_targets=last_open,
+        user_closed_targets=user_closed,
+    ) == 0
+    assert ("node-b:linux", "fresh-otter-33cc") in user_closed
+    # Mirror recovers with mux still live -> remains suppressed (zero surprise reopen).
+    assert terminal_bridge_cache._sync_auto_open_tabs(
+        "demo-proj",
+        {"ok": True, "local_available": True, "mirror_available": True, "entries": [live_entry]},
+        include_remote=True,
+        terminal_caller=_drop_caller,
+        last_open_targets=last_open,
+        user_closed_targets=user_closed,
+    ) == 0
+    assert reopened_after_drop == []
+
+    # Shared worktree_id across two origins: if only one open succeeds, the failed origin
+    # must NOT enter last_open_targets (or get suppressed on the next tick).
+    dup_win = {
+        "origin_env_id": "dev:windows", "worktree_id": "shared-wt-55ee",
+        "machine": "dev", "env": "windows", "is_local": True,
+        "status": "active", "state": "clean", "mux_live": True,
+        "tab_title": "[dev/win] shared-wt-55ee ✓",
+        "attach_argv": ["psmux", "attach-session", "-t", "wt-shared-wt-55ee"],
+    }
+    dup_wsl = {
+        "origin_env_id": "dev:wsl", "worktree_id": "shared-wt-55ee",
+        "machine": "dev", "env": "wsl", "is_local": False,
+        "status": "active", "state": "clean", "mux_live": True,
+        "tab_title": "[dev/WSL] shared-wt-55ee ✓",
+        "attach_argv": ["ssh", "-t", "dev-wsl", "bash -lc 'tmux attach-session -t =wt-shared-wt-55ee'"],
+    }
+    dup_last: set[tuple[str, str]] = set()
+    dup_closed: dict[tuple[str, str], bool] = {}
+
+    def _partial_open(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["op"] == "list":
+            return {"ok": True, "panes": []}
+        if payload["op"] == "open":
+            if "[dev/win]" in str(payload.get("tab_title") or ""):
+                return {"ok": True, "pane_id": 70}
+            return {"ok": False, "error": {"code": "command-failed", "message": "transient"}}
+        return {"ok": True}
+
+    assert terminal_bridge_cache._sync_auto_open_tabs(
+        "demo-proj",
+        {"ok": True, "local_available": True, "mirror_available": True, "entries": [dup_win, dup_wsl]},
+        include_remote=True,
+        terminal_caller=_partial_open,
+        last_open_targets=dup_last,
+        user_closed_targets=dup_closed,
+    ) == 1
+    assert dup_last == {("dev:windows", "shared-wt-55ee")}
+    assert ("dev:wsl", "shared-wt-55ee") not in dup_last
+
     # When no terminal is running (list fails), auto-open never spawns a cold terminal.
     cold_opens: list[dict[str, Any]] = []
+
+    def _cold_list_fail_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["op"] == "list":
+            return {"ok": False, "error": {"code": "command-failed", "message": "not running"}}
+        cold_opens.append(dict(payload))
+        return {"ok": True}
+
     res_cold = terminal_bridge_cache.watch_title_cache(
         "demo-proj",
         out_path=tmp_path / "titles2.json",
@@ -2155,11 +2299,7 @@ def test_watch_title_cache_auto_open_respects_user_closed_tabs_and_dual_feed(
         snapshot_reader=lambda _p, **_kw: {"ok": True, "entries": [live_entry]},
         auto_open=True,
         include_remote=True,
-        terminal_caller=lambda p: (
-            {"ok": False, "error": {"code": "command-failed", "message": "not running"}}
-            if p["op"] == "list"
-            else (cold_opens.append(p) or {"ok": True})
-        ),
+        terminal_caller=_cold_list_fail_caller,
     )
     assert res_cold["ok"] is True
     assert res_cold["auto_opened"] == 0
@@ -2201,6 +2341,7 @@ def test_reconcile_launch_cold_starts_terminal_and_lua_wires_close_final(
     ]
     monkeypatch.setattr(terminal_bridge, "read_warm_snapshot", lambda _p, **_kw: {"ok": True, "entries": entries})
     seen_ops: list[str] = []
+    seen_open_timeouts: list[float | None] = []
 
     def _cold_ctrl(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
         seen_ops.append(str(payload["op"]))
@@ -2209,6 +2350,8 @@ def test_reconcile_launch_cold_starts_terminal_and_lua_wires_close_final(
         if payload["op"] == "capabilities":
             return {"ok": True, "available": True, "ops": ["capabilities", "list", "open", "focus", "close", "set_title"]}
         if payload["op"] == "open":
+            raw_t = payload.get("timeout_s")
+            seen_open_timeouts.append(float(raw_t) if isinstance(raw_t, (int, float)) else None)
             return {"ok": True, "pane_id": 1}
         return {"ok": True}
 
@@ -2220,13 +2363,15 @@ def test_reconcile_launch_cold_starts_terminal_and_lua_wires_close_final(
     _ = capsys.readouterr()
     assert seen_ops == ["list"]
 
-    # With --launch, reconcile --apply checks capabilities and cold-opens the planned tab.
+    # With --launch, reconcile --apply checks capabilities and passes bounded cold-start timeout_s to open.
     seen_ops.clear()
+    seen_open_timeouts.clear()
     rc_ok = terminal_bridge_cli.main(["--json", "reconcile", "--project", "demo-proj", "--apply", "--launch"])
     assert rc_ok == 0
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is True
     assert seen_ops[:3] == ["list", "capabilities", "open"]
+    assert seen_open_timeouts == [12.0]
 
     # Generated Lua includes remote reconcile, Ctrl+Shift+X close-final InputSelector, and cache-only toast.
     lua = wezterm_lua.render_wezterm_bridge_lua("demo-proj", include_remote=True, close_final_key="X")

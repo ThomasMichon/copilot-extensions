@@ -217,7 +217,7 @@ def default_title_cache_path(project: str, *, home_dir: Path | None = None) -> P
 def compact_title_cache_payload(project: str, snapshot: dict[str, Any]) -> dict[str, Any]:
     """Project a full snapshot into a compact title-only cache document for Lua."""
     raw_entries = snapshot.get("entries")
-    compact_entries: list[dict[str, str]] = []
+    compact_entries: list[dict[str, Any]] = []
     if isinstance(raw_entries, list):
         for item in raw_entries:
             if not isinstance(item, dict):
@@ -230,12 +230,19 @@ def compact_title_cache_payload(project: str, snapshot: dict[str, Any]) -> dict[
                 str(item.get("machine") or ""),
                 str(item.get("env") or ""),
             ).strip("[]").lower()
+            status = str(item.get("status") or "").strip().lower()
+            state = str(item.get("state") or "").strip().lower()
+            is_final = (
+                status in terminal_bridge._TERMINAL_STATES
+                or state in terminal_bridge._TERMINAL_STATES
+            )
             compact_entries.append({
                 "origin_env_id": str(item.get("origin_env_id") or "").strip().lower(),
                 "worktree_id": wt_id,
                 "machine_tag": badge,
                 "tab_title": tab_title,
-                "status": str(item.get("status") or "").strip().lower(),
+                "status": status,
+                "is_final": is_final,
             })
     return {
         "version": 1,
@@ -551,7 +558,7 @@ def _sync_auto_open_tabs(
     include_remote: bool,
     terminal_caller: Callable[[dict[str, Any]], dict[str, Any]],
     last_open_targets: set[tuple[str, str]],
-    user_closed_targets: set[tuple[str, str]],
+    user_closed_targets: dict[tuple[str, str], bool],
 ) -> int:
     """Auto-open tabs for newly active live mux sessions while respecting user-closed tabs."""
     raw_entries = snapshot.get("entries")
@@ -560,6 +567,8 @@ def _sync_auto_open_tabs(
         if isinstance(raw_entries, list)
         else []
     )
+    local_available = bool(snapshot.get("local_available", True))
+    mirror_available = bool(snapshot.get("mirror_available", True))
     panes_resp = terminal_caller({"op": "list"})
     if panes_resp.get("ok") is not True or not isinstance(panes_resp.get("panes"), list):
         # Never cold-launch a terminal in the background when no terminal window is active
@@ -569,12 +578,13 @@ def _sync_auto_open_tabs(
 
     dup_wt_ids, dup_tags = terminal_bridge._origin_collision_sets(entries)
     current_open: set[tuple[str, str]] = set()
-    current_live_mux: set[tuple[str, str]] = set()
+    current_live_mux: dict[tuple[str, str], bool] = {}
     for entry in entries:
         wt_id = str(entry.get("worktree_id") or "").strip()
         if not wt_id:
             continue
-        if not bool(entry.get("is_local", True)) and not include_remote:
+        is_local = bool(entry.get("is_local", True))
+        if not is_local and not include_remote:
             continue
         status = str(entry.get("status") or "").strip().lower()
         state = str(entry.get("state") or "").strip().lower()
@@ -582,7 +592,7 @@ def _sync_auto_open_tabs(
         key = (origin, wt_id)
         is_terminal = status in terminal_bridge._TERMINAL_STATES or state in terminal_bridge._TERMINAL_STATES
         if not is_terminal and bool(entry.get("mux_live", False)):
-            current_live_mux.add(key)
+            current_live_mux[key] = is_local
         if any(
             terminal_bridge.pane_matches_entry(
                 p, entry, duplicate_wt_ids=dup_wt_ids, duplicate_tags_for_wt=dup_tags,
@@ -594,11 +604,16 @@ def _sync_auto_open_tabs(
     # Targets that disappeared from open panes while their mux stayed live were closed by the operator.
     for vanished in last_open_targets - current_open:
         if vanished in current_live_mux:
-            user_closed_targets.add(vanished)
-    # Re-arm auto-open once the mux stops (so a later resume opens cleanly) or if user reopened it.
-    for suppressed in list(user_closed_targets):
-        if suppressed not in current_live_mux or suppressed in current_open:
-            user_closed_targets.discard(suppressed)
+            user_closed_targets[vanished] = current_live_mux[vanished]
+    # Re-arm auto-open only when the owning source is available and the mux stopped,
+    # or when the operator reopened the tab directly.
+    for suppressed, sup_is_local in list(user_closed_targets.items()):
+        if suppressed in current_open:
+            user_closed_targets.pop(suppressed, None)
+            continue
+        source_avail = local_available if sup_is_local else mirror_available
+        if source_avail and suppressed not in current_live_mux:
+            user_closed_targets.pop(suppressed, None)
 
     plan = terminal_bridge.plan_tab_reconcile(
         entries, panes, include_remote=include_remote, startup_only=False,
@@ -628,11 +643,9 @@ def _sync_auto_open_tabs(
                 if isinstance(rec, Mapping) and rec.get("action") == "background-mux":
                     opened_count += 1
                     wt_opened = str(rec.get("worktree_id") or "").strip()
-                    for item in filtered_open:
-                        if str(item.get("worktree_id") or "").strip() == wt_opened:
-                            newly_opened.add(
-                                (str(item.get("origin_env_id") or "").strip().lower(), wt_opened)
-                            )
+                    origin_opened = str(rec.get("origin_env_id") or "").strip().lower()
+                    if wt_opened:
+                        newly_opened.add((origin_opened, wt_opened))
     last_open_targets.clear()
     last_open_targets.update(current_open | newly_opened)
     return opened_count
@@ -681,7 +694,7 @@ def watch_title_cache(
     cache_default_home = runtime_home is None and snapshot_reader is None
     cached_home: Path | None = None
     last_open_targets: set[tuple[str, str]] = set()
-    user_closed_targets: set[tuple[str, str]] = set()
+    user_closed_targets: dict[tuple[str, str], bool] = {}
     feed = _PersistentFeedClient(project, runtime_home=runtime_home)
     mirror_feed: _PersistentFeedClient | None = None
     if include_remote:
