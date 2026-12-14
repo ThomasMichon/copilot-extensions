@@ -245,6 +245,7 @@ class Task:
     handoff_claim: dict[str, Any] | None = None
     execution_mode: str = "legacy"
     execution_project: str | None = None
+    creation_intent: dict[str, Any] | None = None
 
     @property
     def card_draft_revision(self) -> str:
@@ -305,6 +306,10 @@ class Task:
             handoff_claim=(
                 json.loads(row["handoff_claim"])
                 if "handoff_claim" in columns and row["handoff_claim"] else None
+            ),
+            creation_intent=(
+                json.loads(row["creation_intent"])
+                if "creation_intent" in columns and row["creation_intent"] else None
             ),
             target_machine=row["target_machine"],
             target_worktree=row["target_worktree"],
@@ -524,6 +529,7 @@ _COLUMNS: dict[str, str] = {
     "payload_ref": "TEXT",
     "payload_inline": "TEXT",
     "handoff_claim": "TEXT",
+    "creation_intent": "TEXT",
     "target_machine": "TEXT",
     "target_worktree": "TEXT",
     "target_repo": "TEXT",

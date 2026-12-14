@@ -10,10 +10,9 @@ from dataclasses import asdict
 from typing import Any
 import uuid
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 
-from . import telemetry
-from . import emission_trace
+from . import emission_trace, telemetry
 from .assignment_workspace import AssignmentWorkspace
 from .coordinator_auth import ControlTokenLike, _make_control_auth
 from .coordinator_categories import CategorySelection, register_category_routes
@@ -63,6 +62,7 @@ from .task_authority import (
 )
 from .queue_dedup import DedupConflictError
 from .steering import SteeringError, steer_request_fingerprint, steer_wake_message
+from .task_execution import KeyedCreateConflictError
 
 # Heartbeats and activity still wake subscribers but are not state transitions.
 _NO_TELEMETRY_EVENT_TYPES = frozenset({"task.heartbeat", "task.activity_updated"})
@@ -259,15 +259,11 @@ def register_task_routes(
         return result
 
     @app.post("/tasks")
-    def create(body: CreateBody) -> dict[str, Any]:
+    def create(body: CreateBody, response: Response) -> dict[str, Any]:
         data = body.model_dump()
         proposed = data.pop("proposed")
         try:
-            outcome = (
-                queue.propose_outcome(**data)
-                if proposed
-                else queue.create_outcome(**data)
-            )
+            outcome = queue.propose_outcome(**data) if proposed else queue.create_outcome(**data)
             task = _task_dict(outcome.task)
         except ProducerScopeValidationError as exc:
             detail = exc.detail(operation="create")
@@ -282,7 +278,7 @@ def register_task_routes(
             raise HTTPException(
                 status_code=status, detail=exc.detail(operation="create")
             ) from exc
-        except DedupConflictError as exc:
+        except (DedupConflictError, KeyedCreateConflictError) as exc:
             raise HTTPException(status_code=409, detail=exc.detail()) from exc
         except WorkerAdmissionInhibited as exc:
             raise HTTPException(status_code=409, detail=exc.detail()) from exc
@@ -292,6 +288,7 @@ def register_task_routes(
             emission_trace.record("dispatch.create_result", body.origin_ref, row=data, task_id=task["id"], outcome=outcome.disposition)
         if outcome.event_type is not None:
             _emit(outcome.event_type, task)
+        response.headers["X-Dispatch-Create-Disposition"] = str(outcome.disposition)
         return task
 
     @app.get("/tasks")
