@@ -19,7 +19,8 @@ if TYPE_CHECKING:
 log = logging.getLogger("agent-dispatch.core-v2.dead-letter")
 
 _SUPERSEDING_STATUSES_SQL = (
-    "('proposed', 'queued', 'claimed', 'started', 'suspended', 'submitted', 'completed')"
+    "('proposed', 'queued', 'claimed', 'started', 'suspended', 'submitted', "
+    "'completed', 'abandoned', 'dead_letter')"
 )
 _ACTIVE_OCCUPANT_PREDICATE_SQL = (
     "(status IN ('proposed', 'queued', 'claimed', 'started', 'suspended') "
