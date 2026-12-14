@@ -391,7 +391,9 @@ def test_ssh_emit_profile_dry_run_validates_target_and_topology(
     )
     assert "per-machine" in capsys.readouterr().err
 
-    # Valid `--target` on a `per-machine` registry succeeds:
+    # Valid `--target` on a single-host `per-machine` registry with empty `--config-d` succeeds:
+    empty_cfg_d = tmp_path / "empty-config-d"
+    empty_cfg_d.mkdir()
     assert (
         cli.main(
             [
@@ -399,6 +401,8 @@ def test_ssh_emit_profile_dry_run_validates_target_and_topology(
                 str(per_machine_reg),
                 "--module",
                 str(mod),
+                "--config-d",
+                str(empty_cfg_d),
                 "--target",
                 "node-1",
                 "--dry-run",
@@ -408,5 +412,101 @@ def test_ssh_emit_profile_dry_run_validates_target_and_topology(
     )
     ok_plan = json.loads(capsys.readouterr().out)
     assert ok_plan["dry_run"] is True and ok_plan["steps"][0]["target"] == "node-1"
+
+    # Initial targeted dry-run on a two-host registry with empty `--config-d` fails closed:
+    two_host_reg = tmp_path / "two-host.yaml"
+    two_host_reg.write_text(
+        yaml.safe_dump(
+            {
+                "transport": "direct",
+                "topology": "per-machine",
+                "machines": [
+                    {"name": "node-1", "hostname": "node-1.internal", "user": "ops"},
+                    {"name": "node-2", "hostname": "node-2.internal", "user": "ops"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "emit-profile",
+                str(two_host_reg),
+                "--module",
+                str(mod),
+                "--config-d",
+                str(empty_cfg_d),
+                "--target",
+                "node-1",
+                "--dry-run",
+            ]
+        )
+        == 2
+    )
+    assert "predecessor" in capsys.readouterr().err
+
+    # After writing initial `per_machine_reg`, wrong `--previous-registry` fails,
+    # while matching `--previous-registry` adding `node-2` (targeting `node-2`) succeeds:
+    ssh_cfg = tmp_path / "ssh_config"
+    assert (
+        cli.main(
+            [
+                "emit-profile",
+                str(per_machine_reg),
+                "--module",
+                str(mod),
+                "--config-d",
+                str(empty_cfg_d),
+                "--ssh-config",
+                str(ssh_cfg),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    wrong_prev = tmp_path / "wrong-prev.yaml"
+    wrong_prev.write_text(per_machine_reg.read_text(encoding="utf-8"), encoding="utf-8")
+    assert (
+        cli.main(
+            [
+                "emit-profile",
+                str(two_host_reg),
+                "--module",
+                str(mod),
+                "--config-d",
+                str(empty_cfg_d),
+                "--target",
+                "node-2",
+                "--previous-registry",
+                str(wrong_prev),
+                "--dry-run",
+            ]
+        )
+        == 2
+    )
+    assert "predecessor" in capsys.readouterr().err
+
+    assert (
+        cli.main(
+            [
+                "emit-profile",
+                str(two_host_reg),
+                "--module",
+                str(mod),
+                "--config-d",
+                str(empty_cfg_d),
+                "--target",
+                "node-2",
+                "--previous-registry",
+                str(per_machine_reg),
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    upd_plan = json.loads(capsys.readouterr().out)
+    assert upd_plan["dry_run"] is True and upd_plan["steps"][0]["target"] == "node-2"
 
 

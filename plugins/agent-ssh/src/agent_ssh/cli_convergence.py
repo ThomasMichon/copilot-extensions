@@ -217,29 +217,25 @@ def maybe_handle_dry_run(args: argparse.Namespace) -> int | None:
             return 2
         try:
             ssh_profile.validate_profile_inputs(cfg, mod, require_transport_match=True)
-            target_arg = getattr(args, "target", None)
-            if target_arg is not None:
-                if cfg.get("topology", "per-machine") != "per-machine":
-                    raise ValueError(
-                        "Targeted publication requires attributable per-machine inputs"
-                    )
-                reg_machines = cfg["machines"]
-                if (
-                    sum(
-                        row["name"].casefold() == str(target_arg).casefold()
-                        for row in reg_machines
-                    )
-                    != 1
-                ):
-                    raise ValueError("Target must occur exactly once in publication inputs")
-                prev_reg = getattr(args, "previous_registry", None)
-                if prev_reg is not None:
-                    prev_reg.resolve(strict=True)
+            reg_resolved = args.config.resolve(strict=True)
+            mod_resolved = args.module.resolve(strict=True)
+            target_frag = ssh_profile.inspect_dry_run_target_fragment(
+                getattr(args, "config_d", None), mod_name
+            )
+            ssh_profile.validate_publication_predecessor(
+                cfg,
+                mod,
+                target_frag=target_frag,
+                registry_path=reg_resolved,
+                module_path=mod_resolved,
+                target=getattr(args, "target", None),
+                previous_registry=getattr(args, "previous_registry", None),
+            )
             rendered = ssh_profile.render_fragment(
                 cfg,
                 mod,
-                registry_path=args.config.resolve(strict=True),
-                module_path=args.module.resolve(strict=True),
+                registry_path=reg_resolved,
+                module_path=mod_resolved,
             )
         except (OSError, KeyError, TypeError, ValueError) as exc:
             print(f"[FAIL] cannot render managed SSH fragment: {exc}", file=sys.stderr)
