@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
-from decimal import Decimal
 import json
-from pathlib import Path
 import stat
 import sys
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 from . import __version__
@@ -211,14 +211,20 @@ def build_parser() -> argparse.ArgumentParser:
     quota.set_defaults(handler=_quota)
     version = subparsers.add_parser("version", help="print the budget-guidance version and exit")
     version.set_defaults(handler=_version)
+    from .cli_convergence import augment_budget_parser
+
+    augment_budget_parser(subparsers)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     """Run the budget-guidance CLI."""
-    args = build_parser().parse_args(argv)
+    from .cli_convergence import dispatch_budget_command, rewrite_legacy_argv
+
+    effective = rewrite_legacy_argv(argv)
+    args = build_parser().parse_args(effective)
     try:
-        return args.handler(args)
+        return dispatch_budget_command(args)
     except ModelError as exc:
         print(f"budget-guidance: {exc}", file=sys.stderr)
         return 2

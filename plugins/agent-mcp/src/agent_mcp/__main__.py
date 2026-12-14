@@ -52,12 +52,14 @@ from __future__ import annotations
 from agent_procutil.daemon_instances import daemon_entrypoint
 
 import argparse
+from collections.abc import Callable, Sequence
 import json
 import logging
 import os
 import shutil
 import sys
 from pathlib import Path
+from typing import Any, cast
 
 
 def _configure_logging(level: str) -> None:
@@ -132,7 +134,7 @@ def _cmd_diagnose(args: argparse.Namespace) -> int:
     from .incoming import AdmissionRefused, require_selected
 
     try:
-        require_selected()
+        cast(Callable[[], None], require_selected)()
     except AdmissionRefused as exc:
         print(f"agent-mcp diagnose: {exc}", file=sys.stderr)
         return 1
@@ -252,8 +254,8 @@ def _cmd_clean_tool_cache(args: argparse.Namespace) -> int:
         print(f"  {len(stale)} stale entr{'y' if len(stale) == 1 else 'ies'} ({stale_bytes:,} bytes)")
         if args.apply:
             print(f"  Deleted {deleted} of {len(stale)} stale entries")
-            for error in delete_errors:
-                print(f"  \u2717 Failed to delete {error}")
+            for del_err in delete_errors:
+                print(f"  \u2717 Failed to delete {del_err}")
         elif stale:
             print("  Dry run -- pass --apply to actually delete these entries")
 
@@ -323,12 +325,8 @@ def _cmd_mcp_health(args: argparse.Namespace) -> int:
 # call -- one-shot invoke a single upstream tool
 # ---------------------------------------------------------------------------
 
-def _extract_args(obj: object, *, where: str) -> dict:
-    """Pull the MCP ``arguments`` object out of a parsed request payload.
-
-    Accepts the bare arguments object, or a wrapper ``{"arguments": {...}}``
-    (optionally with a ``tool`` key). Returns the arguments mapping.
-    """
+def _extract_args(obj: object, *, where: str) -> dict[str, Any]:
+    """Pull the MCP ``arguments`` object out of a parsed request payload."""
     if isinstance(obj, dict):
         inner = obj.get("arguments")
         if isinstance(inner, dict):
@@ -339,7 +337,7 @@ def _extract_args(obj: object, *, where: str) -> dict:
 
 
 def _resolve_arguments(inline: str | None, request_file: str | None,
-                       arguments_flag: str | None) -> dict:
+                       arguments_flag: str | None) -> dict[str, Any]:
     """Resolve the tool ``arguments`` from --arguments / --request-file / inline /
     stdin, in that precedence. Missing everywhere means an empty object."""
     if arguments_flag is not None:
@@ -382,7 +380,7 @@ def _emit_call_output(text: str, structured: object | None, is_error: bool,
     return 0
 
 
-async def _run_call(cfg, tool: str, arguments: dict) -> int:
+async def _run_call(cfg: Any, tool: str, arguments: dict[str, Any]) -> int:
     from .incoming import require_selected
     from .client import (
         OneShotSession,
@@ -390,14 +388,14 @@ async def _run_call(cfg, tool: str, arguments: dict) -> int:
         result_structured,
         result_text,
     )
-    require_selected()
+    cast(Callable[[], None], require_selected)()
     async with OneShotSession(cfg) as sess:
         result = await sess.call_tool(tool, arguments)
     return _emit_call_output(result_text(result), result_structured(result),
                              result_is_error(result), tool=tool)
 
 
-def _try_serve_call(bridge_ref: str, tool: str, arguments: dict,
+def _try_serve_call(bridge_ref: str, tool: str, arguments: dict[str, Any],
                     *, no_serve: bool) -> int | None:
     """Attempt the call via a running ``agent-mcp serve`` daemon.
 
@@ -482,39 +480,17 @@ def _cmd_call(args: argparse.Namespace) -> int:
 # materialize -- project the upstream catalog into a CLI stub fleet
 # ---------------------------------------------------------------------------
 
-async def _run_materialize(cfg) -> list[dict]:
+async def _run_materialize(cfg: Any) -> list[dict[str, Any]]:
     from .client import OneShotSession
     from .incoming import require_selected
 
-    require_selected()
+    cast(Callable[[], None], require_selected)()
     async with OneShotSession(cfg) as sess:
         return await sess.list_tools()
 
 
-def _try_serve_materialize(bridge_ref: str, *, no_serve: bool) -> list[dict] | None:
-    """Attempt to fetch the upstream tool catalog via a running ``agent-mcp
-    serve`` daemon instead of spawning a fresh upstream process.
-
-    Mirrors ``_try_serve_call``'s fast-path/fallback shape: returns the tool
-    list (bridge ``tools:`` filter already applied, identical to what the
-    cold ``OneShotSession.list_tools()`` path returns) when a warm daemon
-    served the request, or ``None`` when no daemon is available so the
-    caller falls back to the cold spawn. A daemon-reported error also
-    returns ``None`` (not raised) -- materialize's cold path re-derives and
-    reports the same failure with its own error handling, so surfacing it
-    twice would be redundant and the fallback path is always safe to
-    attempt.
-
-    This is the fix for a reproduced failure mode: on a host running many
-    concurrent Copilot CLI sessions, an upstream spawned via a package-runner
-    shim (e.g. ``bunx``/``npx``) can share a single per-user, per-package
-    temp workspace across every concurrent invocation. A fresh materialize
-    that always spawns cold contends with every other concurrent spawn for
-    that bridge on the same workspace, and can stall for minutes with no
-    daemon-warmth fast path to avoid it. Consulting a resident ``serve``
-    daemon first means a fleet host that already keeps a bridge warm never
-    pays that cost again for materialize.
-    """
+def _try_serve_materialize(bridge_ref: str, *, no_serve: bool) -> list[dict[str, Any]] | None:
+    """Attempt to fetch the upstream tool catalog via a running ``agent-mcp serve`` daemon."""
     from . import ipc
     socket = None if no_serve else ipc.serve_socket_if_available()
     if socket is None:
@@ -532,7 +508,7 @@ def _try_serve_materialize(bridge_ref: str, *, no_serve: bool) -> list[dict] | N
     except OSError:
         from .incoming import require_selected
 
-        require_selected()
+        cast(Callable[[], None], require_selected)()
         return None  # socket vanished/refused -> fall back to cold path
     if not isinstance(resp, dict) or not resp.get("ok"):
         # A malformed/skewed daemon could return non-dict JSON in principle;
@@ -750,12 +726,18 @@ class _LazyVersionAction(argparse.Action):
     the importlib.metadata cost the lazy ``__version__`` exists to avoid.
     """
 
-    def __init__(self, option_strings, dest, **kwargs) -> None:
+    def __init__(self, option_strings: Sequence[str], dest: str, **kwargs: Any) -> None:
         kwargs.setdefault("nargs", 0)
         kwargs.setdefault("help", "show the version and exit")
         super().__init__(option_strings, dest, **kwargs)
 
-    def __call__(self, parser, namespace, values, option_string=None) -> None:
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
         from . import __version__
         print(f"agent-mcp {__version__}")
         parser.exit()
@@ -962,29 +944,33 @@ def build_parser() -> argparse.ArgumentParser:
                        help="emit the Windows .ps1/.cmd shim farm instead of symlinks")
     p_mat.add_argument("--quiet", action="store_true", help="suppress the summary")
     p_mat.add_argument("--no-serve", action="store_true",
-                       help="bypass a running 'agent-mcp serve' daemon and always "
-                            "spawn the upstream cold to enumerate its catalog")
+                       help="bypass a running 'agent-mcp serve' daemon and spawn cold")
     p_mat.set_defaults(func=_cmd_materialize)
+    from .cli_convergence import augment_mcp_parser
 
+    augment_mcp_parser(sub)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .cli_convergence import (
+        dispatch_mcp_command,
+        is_hot_stdio_invocation,
+        rewrite_legacy_argv,
+    )
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    if is_hot_stdio_invocation(argv):
+        args = parser.parse_args(argv)
+        _configure_logging(args.log_level)
+        return int(args.func(args))
+    args = parser.parse_args(rewrite_legacy_argv(argv))
     _configure_logging(args.log_level)
-    return args.func(args)
+    return dispatch_mcp_command(args)
 
 
 def console_entry() -> None:
-    """Entry point for both the ``python -m agent_mcp`` guard below and the
-    installed ``agent-mcp`` console script (`pyproject.toml`'s
-    ``[project.scripts]``) -- the generated script wrapper calls this
-    directly, bypassing the ``__main__`` guard, so routing both through here
-    is required for the shutdown-crash workaround to cover the installed
-    command too (including ``agent-mcp bridge --config ...``, the MCP-server
-    subprocess Copilot CLI itself spawns and communicates with over stdio).
-    """
+    """Entry point for ``python -m agent_mcp`` and installed ``agent-mcp`` console script."""
     from ._shutdown_exit import run_and_exit
 
     run_and_exit(main)

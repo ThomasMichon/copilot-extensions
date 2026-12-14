@@ -65,5 +65,6 @@
       "bake_days": 14,
       "summary": "Enable agent-bridge [DATA] --format streaming, session feed NDJSON streaming, [PROC] --dry-run plans, receiver-reconciled --key idempotency, session noun-verb routing, MIGRATION_MAP re-learning, and $CE_JOB_ID artifact capture"
     }
-  ]
+  ],
+  "switches": []
 }

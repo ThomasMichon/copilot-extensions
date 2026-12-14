@@ -1,0 +1,25 @@
+{
+  "comment": "Converge agent-vault, agent-mcp, agent-logger, agent-index, and budget-guidance CLIs onto [DATA] --format NDJSON streaming, [PROC] --dry-run plans, noun-verb routing, MIGRATION_MAP re-learning, and GUID KillSwitch revert",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "minor"
+    },
+    {
+      "plugin": "agent-mcp",
+      "type": "minor"
+    },
+    {
+      "plugin": "agent-logger",
+      "type": "minor"
+    },
+    {
+      "plugin": "agent-index",
+      "type": "minor"
+    },
+    {
+      "plugin": "budget-guidance",
+      "type": "minor"
+    }
+  ]
+}
