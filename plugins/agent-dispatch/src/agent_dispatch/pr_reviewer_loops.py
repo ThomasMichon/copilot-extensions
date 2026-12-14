@@ -17,14 +17,15 @@ import shutil
 import subprocess
 import threading
 from collections.abc import Callable, Mapping
-from pathlib import Path
+from dataclasses import replace
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 from urllib.parse import urlsplit
 
 from agent_procutil import no_window_kwargs
 
-from .registrar import RegistrarError
-from .repository_resources import resolve_execution_resources
+from .registrar import ProfileDeclaration, RegistrarError
+from .repository_resources import is_repository_resource, resolve_execution_resources
 
 PR_SERVICE_CAPABILITIES_SCHEMA = "agent-pull-requests.master-cli-capabilities"
 BASE_PR_SERVICE_CAPABILITIES = frozenset(
@@ -311,6 +312,45 @@ def synthesize_pr_service_reviewer_loop(data: Mapping[str, Any]) -> dict[str, An
     return expanded
 
 
+def _rebase_relative_cwd(cwd: object, directory: Path) -> str | None:
+    if is_repository_resource(cwd):
+        return None
+    is_absolute = (
+        Path(cwd).is_absolute()
+        or PurePosixPath(cwd).is_absolute()
+        or PureWindowsPath(cwd).is_absolute()
+    ) if isinstance(cwd, str) else False
+    if not isinstance(cwd, str) or not cwd or is_absolute:
+        return None
+    return str((directory / cwd).resolve())
+
+
+def rebase_declaration_paths(
+    declaration: ProfileDeclaration, directory: Path,
+) -> ProfileDeclaration:
+    """Rebase relative emitter ``spec.cwd`` and evaluator ``spec.evaluator_spec.cwd``."""
+    if declaration.kind == "emitter":
+        spec = dict(declaration.spec)
+        rebased = _rebase_relative_cwd(spec.get("cwd"), directory)
+        if rebased is None:
+            return declaration
+        spec["cwd"] = rebased
+        return replace(declaration, spec=spec)
+    if declaration.kind == "evaluator":
+        spec = dict(declaration.spec)
+        eval_spec = spec.get("evaluator_spec")
+        if not isinstance(eval_spec, Mapping):
+            return declaration
+        rebased = _rebase_relative_cwd(eval_spec.get("cwd"), directory)
+        if rebased is None:
+            return declaration
+        updated_eval = dict(eval_spec)
+        updated_eval["cwd"] = rebased
+        spec["evaluator_spec"] = updated_eval
+        return replace(declaration, spec=spec)
+    return declaration
+
+
 _PROBE_CACHE_LOCK = threading.Lock()
 _Fingerprint = tuple[str, int, int, str, str, str, str, int, str, int, int, int, str, int, int]
 _PROBE_CACHE: dict[_Fingerprint, frozenset[str]] = {}
@@ -352,9 +392,12 @@ def _resolve_namespaced_runtime_root(
     if payload_root is None:
         return None
     try:
-        from ._installation_context_resolution import resolve_context
+        from . import _installation_context as ic
 
-        resolved = resolve_context(
+        resolve_fn = getattr(ic, "resolve_context", None)
+        if not callable(resolve_fn):
+            return None
+        resolved = resolve_fn(
             payload_root=payload_root,
             plugin_id="agent-pull-requests",
             environment=env,
@@ -369,13 +412,38 @@ def _resolve_namespaced_runtime_root(
     return Path(plugin_root)
 
 
+def _parse_app_binstub_shell_root(text: str, env: Mapping[str, str]) -> Path | None:
+    """Resolve the runtime root for a POSIX ``runtime_application_binstubs`` launcher."""
+    import re
+
+    m_env = re.search(
+        r'^root="\$\{([A-Z0-9_]+):-\$HOME/([^"$\n]+)\}"$', text, flags=re.MULTILINE,
+    )
+    if m_env:
+        env_var, default_rel = m_env.group(1), m_env.group(2)
+        explicit = env.get(env_var)
+        if explicit:
+            return Path(explicit).expanduser()
+        home = env.get("HOME") or env.get("USERPROFILE")
+        return (Path(home) / default_rel) if home else None
+    m_fixed = re.search(
+        r'^root="\$\{([A-Z0-9_]+):-([^"$\n]+)\}"$', text, flags=re.MULTILINE,
+    )
+    if m_fixed:
+        env_var, fallback = m_fixed.group(1), m_fixed.group(2)
+        explicit = env.get(env_var)
+        return Path(explicit or fallback).expanduser()
+    return None
+
+
 def _classify_launcher_runtime_root(
     launcher: Path, env: Mapping[str, str],
 ) -> tuple[str, Path | None]:
-    """Return ``(kind, runtime_root)`` where ``kind`` is ``direct``, ``binstub``, or ``payload``.
+    """Return ``(kind, runtime_root)`` where ``kind`` is ``direct``, ``binstub``, ``payload``, or ``selector-wrapper``.
 
-    For ``binstub`` and ``payload`` launchers, ``runtime_root is None`` means the
-    authoritative runtime selection could not be resolved and caching MUST be skipped.
+    For any wrapper kind (``binstub``, ``payload``, ``selector-wrapper``),
+    ``runtime_root is None`` means the authoritative runtime selection could not
+    be resolved and caching MUST be skipped fail-closed.
     """
     try:
         head = launcher.read_bytes()[:8192]
@@ -384,12 +452,26 @@ def _classify_launcher_runtime_root(
     if b"\x00" in head:
         return "direct", None
     text = head.decode("utf-8", errors="ignore")
-    if "invoke-payload-runtime" in text or (launcher.parent.name == "bin" and (launcher.parent.parent / "plugin.json").is_file()):
+    if "invoke-payload-runtime" in text or (
+        launcher.parent.name == "bin" and (launcher.parent.parent / "plugin.json").is_file()
+    ):
         return "payload", _resolve_namespaced_runtime_root(launcher, env)
     for line in text.splitlines():
         seen, parsed_root = _parse_shell_root_assignment(line)
         if seen:
             return "binstub", parsed_root
+    suffix = launcher.suffix.casefold()
+    lower = text.casefold()
+    if (
+        suffix in (".ps1", ".cmd", ".bat")
+        or "current-version" in lower
+        or "resolve-runtime" in lower
+        or "powershell" in lower
+        or "pwsh" in lower
+    ):
+        if suffix not in (".ps1", ".cmd", ".bat") and "current-version" in text:
+            return "selector-wrapper", _parse_app_binstub_shell_root(text, env)
+        return "selector-wrapper", None
     return "direct", None
 
 
@@ -441,7 +523,7 @@ def _runtime_fingerprint(
     kind, runtime_root = _classify_launcher_runtime_root(real, eff_env)
     if kind == "unresolved":
         return None
-    if kind in ("binstub", "payload"):
+    if kind in ("binstub", "payload", "selector-wrapper"):
         if runtime_root is None or not runtime_root.is_dir():
             return None
         cur_ver, cur_ver_mtime = _read_marker(runtime_root / "current-version")

@@ -356,21 +356,9 @@ def _decode(text: str, suffix: str, *, where: str) -> Mapping[str, Any]:
 def _resolve_declaration_paths(
     declaration: ProfileDeclaration, directory: Path
 ) -> ProfileDeclaration:
-    if declaration.kind != "emitter":
-        return declaration
-    spec = dict(declaration.spec)
-    cwd = spec.get("cwd")
-    if is_repository_resource(cwd):
-        return declaration
-    is_absolute = (
-        Path(cwd).is_absolute()
-        or PurePosixPath(cwd).is_absolute()
-        or PureWindowsPath(cwd).is_absolute()
-    ) if isinstance(cwd, str) else False
-    if not isinstance(cwd, str) or not cwd or is_absolute:
-        return declaration
-    spec["cwd"] = str((directory / cwd).resolve())
-    return replace(declaration, spec=spec)
+    from .pr_reviewer_loops import rebase_declaration_paths
+
+    return rebase_declaration_paths(declaration, directory)
 
 
 def _field_defining_hop_is_cross_repo(

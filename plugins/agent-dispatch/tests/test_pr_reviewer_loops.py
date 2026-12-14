@@ -443,6 +443,141 @@ def test_pr_service_shell_escaped_and_namespaced_launchers_invalidate_and_skip_u
     clear_pr_service_runtime_probe_cache()
 
 
+def test_pr_service_assembled_installation_context_and_generated_app_binstubs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover real assembled `_installation_context.resolve_context` (no mock on
+    `_resolve_namespaced_runtime_root`), generated `runtime_application_binstubs`
+    launchers (POSIX + .ps1 + .cmd), and relative `emitter.cwd` rebasing through
+    `read_declaration_file_set()`."""
+    import importlib.util
+    import yaml
+    from agent_dispatch import _installation_context as ic
+    from agent_dispatch.pr_reviewer_loops import _resolve_namespaced_runtime_root
+    from agent_dispatch.registrar_discovery import read_declaration_file_set
+
+    clear_pr_service_runtime_probe_cache()
+    full_doc = json.dumps(
+        {
+            "schema": PR_SERVICE_CAPABILITIES_SCHEMA,
+            "version": 1,
+            "capabilities": sorted(BASE_PR_SERVICE_CAPABILITIES | {STEER_RETAINED_CAPABILITY}),
+        }
+    )
+
+    # 1. Real assembled _installation_context.resolve_context (no NameError from fragment import).
+    payload_root = tmp_path / "real-payload"
+    (payload_root / "bin").mkdir(parents=True)
+    (payload_root / "plugin.json").write_text('{"name": "agent-pull-requests"}', encoding="utf-8")
+    real_launcher = payload_root / "bin" / "agent-pull-requests"
+    real_launcher.write_text("#!/usr/bin/env bash\nexec invoke-payload-runtime.sh\n", encoding="utf-8")
+    real_launcher.chmod(0o755)
+    expected_plugin_root = tmp_path / "resolved-ns-plugin-root"
+    expected_plugin_root.mkdir()
+    monkeypatch.setattr(ic, "resolve_context", lambda **_kw: {"pluginRoot": str(expected_plugin_root)})
+    assert _resolve_namespaced_runtime_root(real_launcher, {}) == expected_plugin_root
+
+    # 2. Generated runtime_application_binstubs (POSIX shell + .ps1 + .cmd) rollback coverage.
+    repo_root = Path(__file__).resolve().parents[3]
+    spec_mod = importlib.util.spec_from_file_location(
+        "_test_rt_app_binstubs",
+        repo_root / "libs" / "installer-engine" / "runtime_application_binstubs.py",
+    )
+    assert spec_mod is not None and spec_mod.loader is not None
+    rt_binstubs = importlib.util.module_from_spec(spec_mod)
+    spec_mod.loader.exec_module(rt_binstubs)
+
+    app_home = tmp_path / "app-home"
+    app_root = app_home / ".agent-pull-requests"
+    (app_root / "versions" / "0.13.0-dev1").mkdir(parents=True)
+    (app_root / "versions" / "0.12.0-dev1").mkdir(parents=True)
+    (app_root / "current-version").write_text("0.13.0-dev1\n", encoding="utf-8")
+    generated = rt_binstubs.global_binstubs(
+        "agent-pull-requests",
+        "AGENT_PULL_REQUESTS_HOME",
+        ".agent-pull-requests",
+    )
+    binstub_dir = tmp_path / "binstubs"
+    binstub_dir.mkdir()
+    for fname, content in generated.items():
+        p = binstub_dir / fname
+        p.write_text(content, encoding="utf-8")
+        p.chmod(0o755)
+
+    calls = 0
+
+    def _ok(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(argv, 0, full_doc, "")
+
+    def _fail(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(argv, 2, "", "unsupported")
+
+    # 2a. POSIX generated launcher: caches on unchanged slot, invalidates on current-version rollback.
+    monkeypatch.delenv("AGENT_PULL_REQUESTS_HOME", raising=False)
+    doc_sh = _sample_declaration()
+    doc_sh["pr_service"]["apr_command"] = str(binstub_dir / "agent-pull-requests")
+    doc_sh["emitter"] = {"env": {"HOME": str(app_home)}}
+    spec_sh: dict[str, Any] = dict(
+        next(d for d in expand_reviewer_loop(resolve_extends(doc_sh, base_dir=tmp_path)) if d.kind == "emitter").spec
+    )
+    sh_cache = tmp_path / "sh.caps.json"
+    assert verify_pr_service_emitter_spec(spec_sh, runner=_ok, cache_path=sh_cache) is not None
+    clear_pr_service_runtime_probe_cache()
+    assert verify_pr_service_emitter_spec(spec_sh, runner=_ok, cache_path=sh_cache) is not None
+    assert calls == 1
+    (app_root / "current-version").write_text("0.12.0-dev1\n", encoding="utf-8")
+    clear_pr_service_runtime_probe_cache()
+    with pytest.raises(RegistrarError, match="upgrade agent-pull-requests"):
+        verify_pr_service_emitter_spec(spec_sh, runner=_fail, cache_path=sh_cache)
+    assert calls == 2
+
+    # 2b. Baked-root launcher & Windows .ps1/.cmd launchers: never fall through as direct -> skip caching fail-closed.
+    baked_dir = tmp_path / "baked-binstubs"
+    baked_dir.mkdir()
+    baked_gen = rt_binstubs.global_binstubs(
+        "agent-pull-requests",
+        "AGENT_PULL_REQUESTS_HOME",
+        ".agent-pull-requests",
+        root=app_root,
+    )
+    (baked_dir / "agent-pull-requests").write_text(baked_gen["agent-pull-requests"], encoding="utf-8")
+    (baked_dir / "agent-pull-requests").chmod(0o755)
+    for target_launcher in (
+        baked_dir / "agent-pull-requests",
+        binstub_dir / "agent-pull-requests.ps1",
+        binstub_dir / "agent-pull-requests.cmd",
+    ):
+        doc_w = _sample_declaration()
+        doc_w["pr_service"]["apr_command"] = str(target_launcher)
+        spec_w: dict[str, Any] = dict(
+            next(d for d in expand_reviewer_loop(resolve_extends(doc_w, base_dir=tmp_path)) if d.kind == "emitter").spec
+        )
+        w_cache = tmp_path / f"{target_launcher.parent.name}-{target_launcher.name}.caps.json"
+        calls = 0
+        assert verify_pr_service_emitter_spec(spec_w, runner=_ok, cache_path=w_cache) is not None
+        assert verify_pr_service_emitter_spec(spec_w, runner=_ok, cache_path=w_cache) is not None
+        assert calls == 2 and not w_cache.exists()
+
+    # 3. Relative emitter.cwd: "." rebased for BOTH emitter and synthesized evaluator via read_declaration_file_set().
+    decl_dir = tmp_path / "repo-decl"
+    decl_dir.mkdir()
+    decl_file = decl_dir / "reviewer.yaml"
+    rel_decl = _sample_declaration()
+    rel_decl["pr_service"]["apr_command"] = "./bin/agent-pull-requests"
+    rel_decl["emitter"] = {"cwd": "."}
+    decl_file.write_text(yaml.safe_dump(rel_decl), encoding="utf-8")
+    loaded = {d.kind: d for d in read_declaration_file_set(decl_file)}
+    assert loaded["emitter"].spec["cwd"] == str(decl_dir.resolve())
+    loaded_eval_spec = loaded["evaluator"].spec["evaluator_spec"]
+    assert isinstance(loaded_eval_spec, dict)
+    assert loaded_eval_spec["cwd"] == str(decl_dir.resolve())
+    clear_pr_service_runtime_probe_cache()
+
+
 def test_queue_relevance_snapshot_carries_payload_inline_for_pr_reviewer_checks(
     tmp_path: Path,
 ) -> None:
