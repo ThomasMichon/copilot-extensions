@@ -16,6 +16,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 import _local_promoted_footprint_fs as _fs
 from _local_promoted_footprint_fs import LocalPromotionError as LocalPromotionError
+import _local_promoted_marketplace_publish as _publish
 import prepare_runtime_source as preparation
 from source_preparation_process import procutil_module
 
@@ -528,3 +529,9 @@ def verify_marketplace(
             raise LocalPromotionError(
                 f"Promoted marketplace file digest mismatch for {rel}: {actual_digest} != {expected_digest}"
             )
+
+
+PersistentMarketplaceTransaction = _publish.PersistentMarketplaceTransaction
+begin_persistent_marketplace_update = _publish.begin_persistent_marketplace_update
+publish_persistent_marketplace = _publish.publish_persistent_marketplace
+remove_persistent_marketplace = _publish.remove_persistent_marketplace
