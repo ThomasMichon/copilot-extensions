@@ -673,6 +673,84 @@ def test_pane_mutations_fail_closed_if_lookup_mux_disappears(
     assert seen_pane_envs == [None, "99"]
 
 
+def test_wezterm_open_pane_cold_starts_past_dead_leftover_gui_sock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wez_dir = tmp_path / "xdg" / "wezterm"
+    wez_dir.mkdir(parents=True)
+    dead_sock = wez_dir / "gui-sock-47632"
+    live_sock = wez_dir / "gui-sock-51234"
+    _make_mock_sock(dead_sock)
+    fake_bin = tmp_path / "wezterm"
+    fake_bin.write_text("stub", encoding="utf-8")
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "xdg"))
+    monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
+
+    calls: list[tuple[list[str], str | None]] = []
+
+    def cold_start_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        env = kwargs.get("env")
+        sock = env.get("WEZTERM_UNIX_SOCKET") if isinstance(env, dict) else None
+        calls.append((list(argv), sock))
+        if sock == str(dead_sock.resolve()):
+            return subprocess.CompletedProcess(argv, 1, "", "failed to connect to Socket")
+        if "spawn" in argv:
+            _make_mock_sock(live_sock)
+            return subprocess.CompletedProcess(argv, 0, "12\n", "")
+        if "set-tab-title" in argv:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "list" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                json.dumps([{"pane_id": 12, "tab_id": 3, "window_id": 1, "title": "sh", "tab_title": "[win] wt-1"}]),
+                "",
+            )
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    backend = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=cold_start_runner)
+    res = backend.open_pane(argv=["echo", "hi"], tab_title="[win] wt-1")
+    assert res["pane_id"] == 12
+    assert res["tab_id"] == 3
+    assert res["window_id"] == 1
+    assert res["title_applied"] is True
+    assert res["_incarnation"] is not None
+    # First spawn hit dead_sock; retry ran with WEZTERM_UNIX_SOCKET unset; follow-ups pinned to live_sock.
+    spawn_socks = [sock for argv, sock in calls if "spawn" in argv]
+    assert spawn_socks == [str(dead_sock.resolve()), None]
+    title_socks = [sock for argv, sock in calls if "set-tab-title" in argv]
+    assert title_socks == [str(live_sock.resolve())]
+
+    # Broken pipe on an auto-discovered socket must NEVER replay spawn.
+    live_sock.unlink()
+    bp_calls: list[str | None] = []
+
+    def bp_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        env = kwargs.get("env")
+        bp_calls.append(env.get("WEZTERM_UNIX_SOCKET") if isinstance(env, dict) else None)
+        return subprocess.CompletedProcess(argv, 1, "", "broken pipe")
+
+    b_bp = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=bp_runner)
+    with pytest.raises(terminal_control.TerminalControlError):
+        b_bp.open_pane(argv=["echo", "hi"])
+    assert len(bp_calls) == 1
+
+    # Explicit caller-pinned WEZTERM_UNIX_SOCKET must NOT replay spawn on connection refused.
+    monkeypatch.setenv("WEZTERM_UNIX_SOCKET", str(dead_sock))
+    env_calls: list[str | None] = []
+
+    def env_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        env = kwargs.get("env")
+        env_calls.append(env.get("WEZTERM_UNIX_SOCKET") if isinstance(env, dict) else None)
+        return subprocess.CompletedProcess(argv, 1, "", "connection refused")
+
+    b_env = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=env_runner)
+    with pytest.raises(terminal_control.TerminalControlError):
+        b_env.open_pane(argv=["echo", "hi"])
+    assert len(env_calls) == 1
+
+
 
 
 
