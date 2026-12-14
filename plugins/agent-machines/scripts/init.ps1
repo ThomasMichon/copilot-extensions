@@ -2596,6 +2596,8 @@ foreach ($lib in @(
     @{ Dir = 'machine-transport'; Pkg = 'agent-machine-transport' },
     @{ Dir = 'installation-context'; Pkg = 'agent-installation-context' },
     @{ Dir = 'installer-readiness'; Pkg = 'agent-installer-readiness' },
+    @{ Dir = 'cli-core'; Pkg = 'agent-cli-core' },
+    @{ Dir = 'killswitch'; Pkg = 'agent-killswitch' },
     @{ Dir = 'plugin-activation'; Pkg = 'agent-plugin-activation' }
 )) {
     $libDir = Join-Path $PluginDir "libs\$($lib.Dir)"

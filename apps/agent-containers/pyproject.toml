@@ -7,7 +7,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-containers"
-version = "0.5.20-dev1"
+version = "0.5.21-dev1"
 description = "Local Docker dev-container fleet management, lease broker, and agent-bridge container: namespace resolver"
 readme = "README.md"
 license = "MIT"
@@ -31,6 +31,8 @@ dependencies = [
     "agent-dropin-registry",
     "agent-single-instance-lease",
     "agent-process-telemetry",
+    "agent-cli-core",
+    "agent-killswitch",
 ]
 
 [tool.uv.sources]
@@ -99,6 +101,8 @@ agent-session-liveness-probe = { path = "libs/session-liveness-probe" }
 # Optional, content-free consumer-telemetry command route for finite CLI
 # runs (module ``process_telemetry``); inert without the local admission file.
 agent-process-telemetry = { path = "libs/process-telemetry" }
+agent-cli-core = { path = "libs/cli-core" }
+agent-killswitch = { path = "libs/killswitch" }
 
 [project.scripts]
 agent-containers = "agent_containers.__main__:main"

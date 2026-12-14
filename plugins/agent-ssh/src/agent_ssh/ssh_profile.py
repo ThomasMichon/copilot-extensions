@@ -471,6 +471,88 @@ def ensure_root_include(
         return True
 
 
+def validate_publication_predecessor(
+    cfg: dict[str, Any],
+    module: dict[str, Any],
+    *,
+    target_frag: Path | None,
+    registry_path: Path | None = None,
+    module_path: Path | None = None,
+    target: str | None = None,
+    previous_registry: Path | None = None,
+) -> None:
+    """Validate ownership, predecessor, and sibling-route invariants read-only."""
+    from .fragment_registry import publication_predecessor
+
+    proposed = {alias.casefold() for alias in profile_aliases(cfg)}
+    current = (
+        publication_predecessor(target_frag, proposed, targeted=target is not None)
+        if target_frag is not None
+        else None
+    )
+    if target is None:
+        return
+    if (
+        registry_path is None
+        or module_path is None
+        or cfg.get("topology", "per-machine") != "per-machine"
+    ):
+        raise ValueError("Targeted publication requires attributable per-machine inputs")
+    machines = cfg["machines"]
+    if sum(row["name"].casefold() == target.casefold() for row in machines) != 1:
+        raise ValueError("Target must occur exactly once in publication inputs")
+    if current is None:
+        if (
+            previous_registry is not None
+            or len(machines) != 1
+            or (target_frag is not None and os.path.lexists(target_frag))
+        ):
+            raise ValueError("Targeted publication expected a different predecessor")
+        return
+    meta = current.metadata
+    if (
+        meta is None
+        or previous_registry is None
+        or Path(meta.registry) != previous_registry.resolve(strict=True)
+    ):
+        raise ValueError("Targeted publication predecessor changed")
+    stamped_registry = Path(meta.registry)
+    prior = load_file(stamped_registry)
+    prior_module = load_file(Path(meta.module))
+    if not current.matches_document(
+        render_fragment(
+            prior,
+            prior_module,
+            registry_path=stamped_registry,
+            module_path=Path(meta.module),
+        )
+    ):
+        raise ValueError("Targeted publication predecessor changed after inspection")
+    if prior.get("topology", "per-machine") != "per-machine":
+        raise ValueError("Targeted publication cannot replace another topology")
+
+    def siblings(reg: dict[str, Any], recipe: dict[str, Any]) -> list[str]:
+        return [
+            render_host_block(row, recipe, reg)
+            for row in reg["machines"]
+            if row["name"].casefold() != target.casefold()
+        ]
+
+    if siblings(prior, prior_module) != siblings(cfg, module):
+        raise ValueError("Targeted publication would change sibling routes")
+
+
+def inspect_dry_run_target_fragment(
+    config_d: Path | None, module_name: str
+) -> Path | None:
+    """Resolve the managed fragment path read-only without creating directories."""
+    eff_config_d = config_d or (_ssh_dir() / "config.d")
+    if not os.path.lexists(eff_config_d):
+        return None
+    canonical = _regular_config_directory(eff_config_d)
+    return canonical / fragment_name(module_name)
+
+
 def write_fragment(
     cfg: dict[str, Any],
     module: dict[str, Any],
@@ -490,39 +572,18 @@ def write_fragment(
     _chmod(config_d, 0o700)  # mkdir(mode=) is a no-op for ACLs on Windows
     frag = config_d / fragment_name(module["module"])
     target_frag = canonical_config_d / frag.name
-    from .fragment_registry import publication_predecessor
 
     lock_dir = canonical_config_d.parent / _LOCK_DIR_NAME
     with exclusive_file_lock(lock_dir / PUBLICATION_LOCK_NAME), exclusive_file_lock(lock_dir / f"{frag.name}.lock"):
-        proposed = {alias.casefold() for alias in profile_aliases(cfg)}
-        current = publication_predecessor(target_frag, proposed, targeted=target is not None)
-        if target is not None:
-            if registry_path is None or module_path is None or cfg.get("topology", "per-machine") != "per-machine":
-                raise ValueError("Targeted publication requires attributable per-machine inputs")
-            machines = cfg["machines"]
-            if sum(row["name"].casefold() == target.casefold() for row in machines) != 1:
-                raise ValueError("Target must occur exactly once in publication inputs")
-            if current is None:
-                if previous_registry is not None or len(machines) != 1 or os.path.lexists(target_frag):
-                    raise ValueError("Targeted publication expected a different predecessor")
-            else:
-                meta = current.metadata
-                if meta is None or previous_registry is None or Path(meta.registry) != previous_registry.resolve(strict=True):
-                    raise ValueError("Targeted publication predecessor changed")
-                stamped_registry = Path(meta.registry)
-                prior = load_file(stamped_registry)
-                prior_module = load_file(Path(meta.module))
-                if not current.matches_document(render_fragment(
-                    prior, prior_module, registry_path=stamped_registry, module_path=Path(meta.module),
-                )):
-                    raise ValueError("Targeted publication predecessor changed after inspection")
-                if prior.get("topology", "per-machine") != "per-machine":
-                    raise ValueError("Targeted publication cannot replace another topology")
-                def siblings(reg: dict[str, Any], recipe: dict[str, Any]) -> list[str]:
-                    return [render_host_block(row, recipe, reg) for row in reg["machines"]
-                            if row["name"].casefold() != target.casefold()]
-                if siblings(prior, prior_module) != siblings(cfg, module):
-                    raise ValueError("Targeted publication would change sibling routes")
+        validate_publication_predecessor(
+            cfg,
+            module,
+            target_frag=target_frag,
+            registry_path=registry_path,
+            module_path=module_path,
+            target=target,
+            previous_registry=previous_registry,
+        )
         fd, temporary = tempfile.mkstemp(
             dir=str(canonical_config_d.parent),
             prefix=".agent-ssh-fragment-",  # marketplace-isolation: allow shared-config-lock

@@ -577,6 +577,14 @@ $ProcessTelemetryDir = Join-Path $PluginDir 'libs\process-telemetry'
 if (-not (Test-Path (Join-Path $ProcessTelemetryDir 'pyproject.toml'))) {
     $ProcessTelemetryDir = Join-Path $RepoRoot 'libs\process-telemetry'
 }
+$CliCoreDir = Join-Path $PluginDir 'libs\cli-core'
+if (-not (Test-Path (Join-Path $CliCoreDir 'pyproject.toml'))) {
+    $CliCoreDir = Join-Path $RepoRoot 'libs\cli-core'
+}
+$KillswitchDir = Join-Path $PluginDir 'libs\killswitch'
+if (-not (Test-Path (Join-Path $KillswitchDir 'pyproject.toml'))) {
+    $KillswitchDir = Join-Path $RepoRoot 'libs\killswitch'
+}
 
 $DeploySourcePaths = @('plugins/agent-codespaces/')
 $InstallerRelPath  = 'plugins/agent-codespaces/scripts/install.ps1'
@@ -866,6 +874,14 @@ function Install-PackageInto {
         Write-ServiceErr "process-telemetry source not found at $ProcessTelemetryDir"
         return $false
     }
+    if (-not (Test-Path (Join-Path $CliCoreDir 'pyproject.toml'))) {
+        Write-ServiceErr "cli-core source not found at $CliCoreDir"
+        return $false
+    }
+    if (-not (Test-Path (Join-Path $KillswitchDir 'pyproject.toml'))) {
+        Write-ServiceErr "killswitch source not found at $KillswitchDir"
+        return $false
+    }
     # Pre-strip: rename any locked console-script trampoline aside so uv can write
     # a fresh one (Windows denies overwriting an in-use .exe -- os error 5; the
     # stale binstub or a live `agent-codespaces ssh` session may hold it open).
@@ -881,6 +897,8 @@ function Install-PackageInto {
         'agent-remote-login-shell' = $RemoteLoginShellDir
         'agent-update-driver' = $UpdateDriverDir
         'agent-process-telemetry' = $ProcessTelemetryDir
+        'agent-cli-core' = $CliCoreDir
+        'agent-killswitch' = $KillswitchDir
         'agent-codespaces' = $PluginDir
     }
     $installArguments = @('--python', $Python)
@@ -1789,6 +1807,8 @@ function Materialize-SnapshotDependencies {
         'agent-configuration-layers' = 'configuration-layers'
         'agent-update-driver' = 'update-driver'
         'agent-process-telemetry' = 'process-telemetry'
+        'agent-cli-core' = 'cli-core'
+        'agent-killswitch' = 'killswitch'
         'agent-ssh-manager' = 'ssh-manager'
         'agent-credential-relay' = 'credential-relay'
         'agent-config-migrate' = 'config-migrate'

@@ -960,15 +960,24 @@ def _build_parser() -> argparse.ArgumentParser:
     for verb in ("capture", "prune"):
         p = add(verb, _cmd_todo)
         p.set_defaults(verb=verb)
+    from .cli_convergence import augment_machines_parser
+
+    augment_machines_parser(sub)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .cli_convergence import rewrite_legacy_argv, validate_dry_run_and_format_guards
+
+    argv = rewrite_legacy_argv(argv)
     parser = _build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):
         parser.print_help()
         return 0
+    guard_rc = validate_dry_run_and_format_guards(args)
+    if guard_rc is not None:
+        return guard_rc
     try:
         command = cast(Callable[[argparse.Namespace], int], args.func)
         return command(args)

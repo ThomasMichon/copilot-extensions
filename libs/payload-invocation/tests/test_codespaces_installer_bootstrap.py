@@ -600,7 +600,7 @@ def test_ssh_stamp_retains_bootstrap_after_checkout_removal(
     for name in (
         "agent-procutil", "ssh-manager", "venue-copilot", "zdd", "remote-login-shell",
         "fleet-contracts", "machine-transport", "plugin-resolve", "update-driver",
-        "single-instance-lease", "configuration-layers",
+        "single-instance-lease", "configuration-layers", "cli-core", "killswitch",
     ):
         library = source / "libs" / name
         library.mkdir(parents=True, exist_ok=True)

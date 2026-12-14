@@ -61,7 +61,17 @@ LIBRARIES = (
     "single-instance-lease",
     "plugin-activation",
     "process-telemetry",
+    "cli-core",
+    "killswitch",
 )
+LIBRARY_MODULES = {
+    "cli-core": "agent_cli_core",
+    "killswitch": "agent_killswitch",
+}
+
+
+def library_module_name(name: str) -> str:
+    return LIBRARY_MODULES.get(name, name.replace("-", "_"))
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, Any]:
@@ -353,7 +363,7 @@ def _construct_runtime(slot: Path, uv: str, *, payload: Path) -> None:
 
 
 def _health(python: Path, profile: str, *, cwd: Path) -> None:
-    modules = ["agent_containers", *(name.replace("-", "_") for name in LIBRARIES)]
+    modules = ["agent_containers", *(library_module_name(name) for name in LIBRARIES)]
     code = (
         "import agent_containers, credential_relay, importlib.util, sys; from pathlib import Path"
         f"; assert all(Path(importlib.util.find_spec(n).origin).resolve().is_relative_to("

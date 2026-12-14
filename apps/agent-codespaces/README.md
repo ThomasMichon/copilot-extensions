@@ -1218,3 +1218,13 @@ uv venv .venv
 uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
 python ..\..\tools\run-plugin-tests.py agent-codespaces --guards
 ```
+
+## CLI Convergence (`agent-cli-core`)
+
+`agent-codespaces` supports `[DATA]` `--format {table,json,jsonl}` on query verbs
+(`list`, `pool`, `leases`, `in-use`, `doctor`), `[PROC]` `--dry-run` plans on
+lifecycle/lease mutations (`create`, `delete`, `finalize`, `borrow`, `release`,
+`stop`), `space`/`lease` noun-verb routing, `MIGRATION_MAP` `[CLI-RELEARN]`
+forwarding, and `$CE_JOB_ID` emergent artifact recording, gated behind
+KillSwitch GUID `9a4c7e18-3b52-4d81-8f26-6e1a0c9d3b74`.
+
