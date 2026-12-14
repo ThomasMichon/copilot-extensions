@@ -35,3 +35,34 @@ def test_budget_guidance_cli_convergence_format_relearn_noun_verb_and_killswitch
     monkeypatch.setenv("CE_KILLSWITCH", cli_convergence.BUDGET_GUIDANCE_CONVERGENCE_GUID)
     assert cli.main(["status", "--config", missing_cfg, "--format", "jsonl"]) == 2
     capsys.readouterr()
+
+
+def test_budget_guidance_standalone_killswitch_yaml_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    guid = cli_convergence.BUDGET_GUIDANCE_CONVERGENCE_GUID
+    ks_file = tmp_path / "killswitches.yaml"
+    monkeypatch.setenv("CE_KILLSWITCH_TABLE_FILE", str(ks_file))
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    monkeypatch.setitem(sys.modules, "agent_killswitch", None)
+
+    ks_file.write_text(f"tripped_guids: [{guid}]\n", encoding="utf-8")
+    assert cli_convergence.convergence_enabled() is False
+
+    ks_file.write_text(
+        f"guids:\n  {guid}:\n    tripped: false\n"
+        f"tripped_guids:\n  {guid}:\n    tripped: false\n"
+        "subsystems:\n  budget-guidance:\n    enabled: true\n",
+        encoding="utf-8",
+    )
+    assert cli_convergence.convergence_enabled() is True
+
+    ks_file.write_text(
+        "subsystems:\n  budget-guidance:\n    enabled: false\n",
+        encoding="utf-8",
+    )
+    assert cli_convergence.convergence_enabled() is False
+

@@ -3,23 +3,27 @@
   "changes": [
     {
       "plugin": "agent-vault",
-      "type": "minor"
+      "type": "patch"
     },
     {
       "plugin": "agent-mcp",
-      "type": "minor"
+      "type": "patch"
     },
     {
       "plugin": "agent-logger",
-      "type": "minor"
+      "type": "patch"
     },
     {
       "plugin": "agent-index",
-      "type": "minor"
+      "type": "patch"
     },
     {
       "plugin": "budget-guidance",
-      "type": "minor"
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
     }
   ]
 }

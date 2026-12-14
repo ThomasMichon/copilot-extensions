@@ -11,7 +11,8 @@ import os
 import re
 import sys
 import weakref
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -63,69 +64,261 @@ _GUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
     re.IGNORECASE,
 )
+_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_ENTRY_META_FIELDS = frozenset({"tripped", "enabled", "reason", "set_by", "set_at"})
+_CAPTURE_TRANSPORT_STDOUT: ContextVar[bool] = ContextVar(
+    "agent_index_capture_transport_stdout", default=False
+)
 
 
-def _entry_meta_tripped(raw: object, *, is_subsystem: bool) -> bool:
+def should_capture_transport_stdout() -> bool:
+    """Return True when client-side ``--format`` needs subprocess stdout captured."""
+    return _CAPTURE_TRANSPORT_STDOUT.get()
+
+
+@contextlib.contextmanager
+def _capture_transport_stdout() -> Iterator[None]:
+    token = _CAPTURE_TRANSPORT_STDOUT.set(True)
+    try:
+        yield
+    finally:
+        _CAPTURE_TRANSPORT_STDOUT.reset(token)
+
+
+def _parse_entry_meta(raw: object) -> dict[str, str] | None:
     if isinstance(raw, bool):
-        return (not raw) if is_subsystem else raw
+        return {} if raw else None
     if isinstance(raw, str):
         lowered = raw.strip().lower()
         if lowered in {"off", "tripped", "disabled", "paused"}:
-            return True
+            return {}
         if lowered in {"on", "enabled", "active", "normal"}:
-            return False
+            return None
+        return {"reason": raw.strip()}
+    if isinstance(raw, dict):
+        if "tripped" in raw and raw["tripped"] is False:
+            return None
+        if "enabled" in raw and raw["enabled"] is True:
+            return None
+        meta: dict[str, str] = {}
+        for field in ("reason", "set_by", "set_at"):
+            val = raw.get(field)
+            if isinstance(val, str) and val:
+                meta[field] = val
+        return meta
+    return None
+
+
+def _strip_yaml_comment(raw_line: str) -> str:
+    quote: str | None = None
+    for idx, ch in enumerate(raw_line):
+        if quote is not None:
+            if ch == quote:
+                quote = None
+        elif ch in {'"', "'"}:
+            quote = ch
+        elif ch == "#" and (idx == 0 or raw_line[idx - 1].isspace()):
+            return raw_line[:idx].rstrip()
+    return raw_line.rstrip()
+
+
+def _split_flow_items(inner: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    quote: str | None = None
+    for ch in inner:
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in {'"', "'"}:
+            quote = ch
+            buf.append(ch)
+        elif ch in {"{", "["}:
+            depth += 1
+            buf.append(ch)
+        elif ch in {"}", "]"}:
+            depth -= 1
+            if depth < 0:
+                raise ValueError("unbalanced closing bracket in YAML flow collection")
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            items.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if quote is not None or depth != 0:
+        raise ValueError("unterminated quote or nested YAML flow collection")
+    if buf:
+        items.append("".join(buf))
+    return items
+
+
+def _parse_yaml_scalar(raw_val: str) -> object:
+    val = raw_val.strip()
+    if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
+        return val[1:-1]
+    lowered = val.lower()
+    if lowered in {"true", "yes", "on"}:
         return True
-    if isinstance(raw, Mapping):
-        return not (raw.get("tripped") is False or raw.get("enabled") is True)
-    return False
+    if lowered in {"false", "no", "off"}:
+        return False
+    if lowered in {"null", "~"}:
+        return None
+    if val.isdigit():
+        return int(val)
+    return val
 
 
-def _parse_simple_yaml_sections(text: str) -> dict[object, object]:
-    root: dict[object, object] = {}
-    section_name: str | None = None
+def _parse_inline_flow(raw_val: str) -> object | None:
+    val = raw_val.strip()
+    if val.startswith("{"):
+        if not val.endswith("}"):
+            raise ValueError(f"unterminated YAML flow mapping: {val}")
+        inner = val[1:-1].strip()
+        out: dict[str, object] = {}
+        if not inner:
+            return out
+        for pair in _split_flow_items(inner):
+            if ":" not in pair:
+                raise ValueError(f"invalid YAML flow mapping entry: {pair}")
+            ik, iv = pair.split(":", 1)
+            out[ik.strip().strip("\"'")] = _parse_yaml_value(iv)
+        return out
+    if val.startswith("["):
+        if not val.endswith("]"):
+            raise ValueError(f"unterminated YAML flow sequence: {val}")
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_yaml_value(item) for item in _split_flow_items(inner) if item.strip()]
+    return None
+
+
+def _parse_yaml_value(raw_val: str) -> object:
+    flow = _parse_inline_flow(raw_val)
+    return flow if flow is not None else _parse_yaml_scalar(raw_val)
+
+
+def _parse_minimal_yaml(text: str) -> dict[str, object]:
+    root: dict[str, object] = {}
+    stack: list[
+        tuple[int, dict[str, object] | list[object], tuple[dict[str, object], str] | None]
+    ] = [(-1, root, None)]
     for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].rstrip()
+        line = _strip_yaml_comment(raw_line)
         if not line.strip():
             continue
         indent = len(line) - len(line.lstrip(" "))
         stripped = line.strip()
-        if indent == 0:
-            section_name = None
-            if ":" in stripped:
-                k, v = stripped.split(":", 1)
-                clean_k = k.strip().strip("\"'").lower()
-                if not v.strip():
-                    section_name = clean_k
-                    root[clean_k] = {}
-                else:
-                    val = v.strip().strip("\"'")
-                    low = val.lower()
-                    root[clean_k] = (
-                        low in {"true", "yes", "on"}
-                        if low in {"true", "yes", "on", "false", "no", "off"}
-                        else val
-                    )
+        is_seq_item = stripped.startswith("- ") or stripped == "-"
+        if is_seq_item:
+            while len(stack) > 1 and (
+                stack[-1][0] > indent or (stack[-1][0] == indent and stack[-1][2] is None)
+            ):
+                stack.pop()
+        else:
+            while len(stack) > 1 and stack[-1][0] >= indent:
+                stack.pop()
+        _, container, parent_ref = stack[-1]
+        if is_seq_item:
+            item_raw = stripped[2:].strip() if stripped.startswith("- ") else ""
+            if isinstance(container, dict):
+                if container or parent_ref is None:
+                    raise ValueError("unexpected YAML sequence item inside non-empty mapping")
+                p_dict, p_key = parent_ref
+                seq: list[object] = []
+                p_dict[p_key] = seq
+                stack[-1] = (stack[-1][0], seq, parent_ref)
+                container = seq
+            container.append(_parse_yaml_value(item_raw) if item_raw else None)
             continue
-        if section_name is None:
-            continue
-        cur = root.get(section_name)
-        if stripped.startswith("- ") or stripped == "-":
-            item = stripped[2:].strip().strip("\"'") if stripped.startswith("- ") else ""
-            if isinstance(cur, dict) and not cur:
-                cur = []
-                root[section_name] = cur
-            if isinstance(cur, list) and item:
-                cur.append(item)
-        elif ":" in stripped and isinstance(cur, dict):
-            k, v = stripped.split(":", 1)
-            val = v.strip().strip("\"'")
-            low = val.lower()
-            cur[k.strip().strip("\"'").lower()] = (
-                low in {"true", "yes", "on"}
-                if low in {"true", "yes", "on", "false", "no", "off"}
-                else val
-            )
+        if ":" not in stripped or not isinstance(container, dict):
+            raise ValueError(f"unsupported YAML line: {stripped}")
+        raw_k, raw_v = stripped.split(":", 1)
+        clean_k = raw_k.strip().strip("\"'")
+        val_str = raw_v.strip()
+        if not val_str:
+            child: dict[str, object] = {}
+            container[clean_k] = child
+            stack.append((indent, child, (container, clean_k)))
+        else:
+            container[clean_k] = _parse_yaml_value(val_str)
     return root
+
+
+def _flatten_subsystem_entries(
+    mapping: Mapping[object, object], prefix: str = ""
+) -> list[tuple[str, object]]:
+    flattened: list[tuple[str, object]] = []
+    for raw_k, raw_v in mapping.items():
+        if not isinstance(raw_k, str) or not raw_k.strip():
+            continue
+        full_k = f"{prefix}.{raw_k.strip()}" if prefix else raw_k.strip()
+        if isinstance(raw_v, dict) and raw_v and not (set(raw_v.keys()) & _ENTRY_META_FIELDS):
+            flattened.extend(_flatten_subsystem_entries(raw_v, full_k))
+        else:
+            flattened.append((full_k, raw_v))
+    return flattened
+
+
+def _matches_subsystem_hierarchy(
+    norm: str, active_keys: Mapping[str, Any] | frozenset[str]
+) -> bool:
+    if norm in active_keys:
+        return True
+    if _GUID_RE.match(norm) is not None:
+        return False
+    parts = norm.split(".")
+    for idx in range(1, len(parts)):
+        if ".".join(parts[:idx]) in active_keys:
+            return True
+    return False
+
+
+def _table_tripped(data: dict[object, object], target: str, *, is_guid: bool) -> bool:
+    if "contract" in data:
+        contract = data["contract"]
+        if (
+            not isinstance(contract, dict)
+            or contract.get("id") != "copilot-extensions.killswitch-table"
+            or contract.get("version") != 1
+        ):
+            return False
+    if is_guid:
+        tripped_guids: dict[str, dict[str, str]] = {}
+        raw_guids = data.get("tripped_guids", {})
+        if isinstance(raw_guids, list):
+            for item in raw_guids:
+                if isinstance(item, str) and _GUID_RE.match(item.strip()) is not None:
+                    tripped_guids[item.strip().lower()] = {}
+        elif isinstance(raw_guids, dict):
+            for k, v in raw_guids.items():
+                if isinstance(k, str) and _GUID_RE.match(k.strip()) is not None:
+                    meta = _parse_entry_meta(v)
+                    if meta is not None:
+                        tripped_guids[k.strip().lower()] = meta
+        return target in tripped_guids
+    subsystems: dict[str, dict[str, str]] = {}
+    raw_subs = data.get("subsystems", {})
+    if isinstance(raw_subs, list):
+        for item in raw_subs:
+            if isinstance(item, str) and _KEY_RE.match(item.strip()):
+                subsystems[item.strip().lower()] = {}
+    elif isinstance(raw_subs, dict):
+        for k, v in _flatten_subsystem_entries(raw_subs):
+            if not _KEY_RE.match(k):
+                continue
+            if v is False:
+                subsystems[k.lower()] = {}
+            elif v is True:
+                continue
+            else:
+                meta = _parse_entry_meta(v)
+                if meta is not None:
+                    subsystems[k.lower()] = meta
+    return _matches_subsystem_hierarchy(target, subsystems)
 
 
 def _stdlib_tripped(key: str) -> bool:
@@ -133,8 +326,8 @@ def _stdlib_tripped(key: str) -> bool:
     is_guid = _GUID_RE.match(target) is not None
     raw_env = os.environ.get("CE_KILLSWITCH", "").strip()
     if raw_env:
-        tokens = {p.strip().lower() for p in re.split(r"[,;\s]+", raw_env) if p.strip()}
-        if "*" in tokens or "all" in tokens or target in tokens:
+        tokens = frozenset(p.strip().lower() for p in re.split(r"[,;\s]+", raw_env) if p.strip())
+        if (tokens & {"*", "all"}) or _matches_subsystem_hierarchy(target, tokens):
             return True
     override = os.environ.get("CE_KILLSWITCH_TABLE_FILE", "").strip()
     if override:
@@ -156,26 +349,16 @@ def _stdlib_tripped(key: str) -> bool:
         if len(raw_bytes) > 65536:
             return False
         text = raw_bytes.decode("utf-8-sig")
-        loaded: object = (
-            json.loads(text)
-            if text.lstrip().startswith("{")
-            else _parse_simple_yaml_sections(text)
-        )
+        stripped = text.lstrip()
+        if stripped.startswith(("{", "[")):
+            loaded: object = json.loads(text)
+        else:
+            if ":" not in text and text.strip():
+                return False
+            loaded = _parse_minimal_yaml(text)
     except (OSError, UnicodeError, ValueError):
         return False
-    if not isinstance(loaded, Mapping):
-        return False
-    section_key = "tripped_guids" if is_guid else "subsystems"
-    section = loaded.get(section_key)
-    if isinstance(section, list):
-        return target in {str(x).strip().lower() for x in section if isinstance(x, str)}
-    if isinstance(section, Mapping):
-        for raw_k, raw_v in section.items():
-            if isinstance(raw_k, str) and raw_k.strip().lower() == target:
-                return _entry_meta_tripped(raw_v, is_subsystem=not is_guid)
-    if target in loaded:
-        return _entry_meta_tripped(loaded[target], is_subsystem=not is_guid)
-    return False
+    return isinstance(loaded, dict) and _table_tripped(loaded, target, is_guid=is_guid)
 
 
 def convergence_enabled() -> bool:
@@ -262,6 +445,87 @@ def _augment_subparsers(parser: argparse.ArgumentParser) -> None:
             )
 
 
+def _strip_format_for_transport(sub: str, tokens: Sequence[str], out_fmt: str | None) -> list[str]:
+    """Strip ``--format`` so older remote/server-venv runtimes receive legacy flags."""
+    cleaned: list[str] = []
+    idx = 0
+    end_opts = len(tokens)
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            end_opts = len(cleaned)
+            cleaned.extend(tokens[idx:])
+            break
+        if tok == "--format":
+            idx += 2
+            continue
+        if tok.startswith("--format="):
+            idx += 1
+            continue
+        if sub == "search" and out_fmt == "table" and tok == "--json":
+            idx += 1
+            continue
+        cleaned.append(tok)
+        idx += 1
+    if sub == "search" and out_fmt in {"json", "jsonl"} and "--json" not in cleaned[:end_opts]:
+        cleaned.insert(end_opts, "--json")
+    return cleaned
+
+
+def _render_formatted_output(raw_out: str, out_fmt: str, rc: int) -> None:
+    """Format captured legacy output on the client while preserving error envelopes."""
+    text = raw_out.strip()
+    if not text:
+        return
+    try:
+        doc: Any = json.loads(text)
+    except ValueError:
+        print(text)
+        return
+    is_error_envelope = isinstance(doc, Mapping) and (
+        bool(doc.get("error")) or (rc != 0 and "error" in doc)
+    )
+    if out_fmt == "json":
+        print(json.dumps(doc, indent=2, sort_keys=True))
+        return
+    if out_fmt == "table":
+        if is_error_envelope:
+            print(f"error: {doc.get('error')}")
+            return
+        rows: list[object] | None = None
+        if isinstance(doc, Mapping) and isinstance(doc.get("hits"), list):
+            rows = doc["hits"]
+        elif isinstance(doc, Mapping) and isinstance(doc.get("clusters"), list):
+            rows = doc["clusters"]
+        elif isinstance(doc, list):
+            rows = doc
+        if rows is not None:
+            for item in rows:
+                if isinstance(item, Mapping):
+                    parts = [f"{k}={v}" for k, v in sorted(item.items())]
+                    print("  ".join(parts))
+                else:
+                    print(item)
+            return
+        print(json.dumps(doc, indent=2, sort_keys=True))
+        return
+    # jsonl (NDJSON): preserve error envelopes before unpacking hits/clusters.
+    if is_error_envelope:
+        print(json.dumps(doc, sort_keys=True))
+        return
+    if isinstance(doc, Mapping) and isinstance(doc.get("hits"), list):
+        for hit in doc["hits"]:
+            print(json.dumps(hit, sort_keys=True))
+    elif isinstance(doc, Mapping) and isinstance(doc.get("clusters"), list):
+        for cl in doc["clusters"]:
+            print(json.dumps(cl, sort_keys=True))
+    elif isinstance(doc, list):
+        for item in doc:
+            print(json.dumps(item, sort_keys=True))
+    else:
+        print(json.dumps(doc, sort_keys=True))
+
+
 def _wrap_parsed_namespace(ns: argparse.Namespace) -> argparse.Namespace:
     orig_func: Callable[[argparse.Namespace], int] | None = getattr(ns, "func", None)
     if orig_func is None:
@@ -283,16 +547,19 @@ def _wrap_parsed_namespace(ns: argparse.Namespace) -> argparse.Namespace:
                     file=sys.stderr,
                 )
                 return 2
+            tier = _PROC_TIERS[orig_cmd]
             step: dict[str, object] = {"step": f"index-{orig_cmd}"}
             if getattr(parsed_args, "source", None):
                 step["source"] = str(parsed_args.source)
             if getattr(parsed_args, "full", False):
                 step["full"] = True
             plan = {
+                "ok": True,
                 "dry_run": True,
                 "action": f"agent-index {orig_cmd}",
-                "tier": _PROC_TIERS[orig_cmd],
+                "tier": tier,
                 "target": str(getattr(parsed_args, "source", None) or "local-index"),
+                "reversible": tier != "DESTRUCTIVE",
                 "steps": [step],
                 "warnings": [],
             }
@@ -315,30 +582,93 @@ def _wrap_parsed_namespace(ns: argparse.Namespace) -> argparse.Namespace:
         if out_fmt == "json":
             return int(orig_func(parsed_args))
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc = int(orig_func(parsed_args))
-        raw_out = buf.getvalue().strip()
-        if raw_out:
-            try:
-                doc: Any = json.loads(raw_out)
-                if isinstance(doc, Mapping) and isinstance(doc.get("hits"), list):
-                    for hit in doc["hits"]:
-                        print(json.dumps(hit, sort_keys=True))
-                elif isinstance(doc, Mapping) and isinstance(doc.get("clusters"), list):
-                    for cl in doc["clusters"]:
-                        print(json.dumps(cl, sort_keys=True))
-                elif isinstance(doc, list):
-                    for item in doc:
-                        print(json.dumps(item, sort_keys=True))
-                else:
-                    print(json.dumps(doc, sort_keys=True))
-            except ValueError:
-                print(raw_out)
+        try:
+            with contextlib.redirect_stdout(buf):
+                rc = int(orig_func(parsed_args))
+        except BaseException:
+            captured = buf.getvalue()
+            if captured:
+                sys.stdout.write(captured)
+            raise
+        _render_formatted_output(buf.getvalue(), str(out_fmt), rc)
         return rc
 
-    # Keep local formatting in-process unless unconfigured:
     ns.func = _formatted_func
     return ns
+
+
+def dispatch_converged_main(
+    args: argparse.Namespace,
+    *,
+    raw_argv: list[str],
+    transport_mod: Any,
+    dispatch_server_venv: Callable[..., int | None],
+    emit_error: Callable[[BaseException], int],
+) -> int:
+    """Apply KillSwitch and ``--format`` gating before SSH/server-venv transport dispatch."""
+    sub = getattr(args, "command", None)
+    rewritten_raw = list(getattr(args, "_converged_argv", None) or raw_argv)
+    if sub is None:
+        sub, rewritten_raw = "status", ["status"]
+
+    out_fmt = getattr(args, "out_format", None)
+    if out_fmt is not None and not convergence_enabled():
+        print("agent-index: --format is disabled by killswitch", file=sys.stderr)
+        return 2
+
+    if sub == "status":
+        role, _indexer = transport_mod.plan_route()
+        if role == "unconfigured":
+            return int(args.func(args))
+
+    transport_argv = (
+        _strip_format_for_transport(str(sub), rewritten_raw, str(out_fmt))
+        if out_fmt is not None
+        else rewritten_raw
+    )
+
+    def _run_transport(call: Callable[[], int | None]) -> int | None:
+        if out_fmt is None:
+            return call()
+        buf = io.StringIO()
+        try:
+            with _capture_transport_stdout(), contextlib.redirect_stdout(buf):
+                rc = call()
+        except BaseException:
+            captured = buf.getvalue()
+            if captured:
+                sys.stdout.write(captured)
+            raise
+        if rc is None:
+            return None
+        _render_formatted_output(buf.getvalue(), str(out_fmt), int(rc))
+        return int(rc)
+
+    if sub in transport_mod.DELEGABLE:
+        rc = _run_transport(lambda: transport_mod.maybe_delegate(sub, transport_argv))
+        if rc is not None:
+            return rc
+
+    if sub in {"index", "index-worker", "search", "similar", "clusters"}:
+        role, _indexer = transport_mod.plan_route()
+        if role == "host":
+            def _invoke_venv() -> int | None:
+                if out_fmt is not None:
+                    args._capture_stdout = True
+                try:
+                    return dispatch_server_venv(args, sub, raw_args=transport_argv)
+                finally:
+                    if out_fmt is not None:
+                        args._capture_stdout = False
+
+            try:
+                dispatched = _run_transport(_invoke_venv)
+            except (FileNotFoundError, RuntimeError) as exc:
+                return emit_error(exc)
+            if dispatched is not None:
+                return dispatched
+
+    return int(args.func(args))
 
 
 def install_parser_convergence(parser: argparse.ArgumentParser) -> None:
@@ -356,9 +686,11 @@ def install_parser_convergence(parser: argparse.ArgumentParser) -> None:
             if rewritten != raw:
                 sys.argv[1:] = rewritten
             parsed = orig_parse_args(rewritten, namespace)
+            parsed._converged_argv = rewritten
         else:
             rewritten_list = _rewrite_tokens(list(args))
             parsed = orig_parse_args(rewritten_list, namespace)
+            parsed._converged_argv = rewritten_list
         return _wrap_parsed_namespace(parsed)
 
     parser.__dict__["parse_args"] = _converged_parse_args

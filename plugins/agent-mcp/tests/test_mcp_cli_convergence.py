@@ -32,6 +32,7 @@ def test_mcp_cli_convergence_dry_run_ndjson_relearn_hot_stdio_bypass_and_killswi
     assert cli.main(["materialize", "vei", "--dry-run"]) == 0
     mat_plan = json.loads(capsys.readouterr().out)
     assert mat_plan["dry_run"] is True and mat_plan["target"] == "vei"
+    assert mat_plan["reversible"] is True
 
     assert cli.main(["daemon", "cutover", "--dry-run"]) == 0
     cut_plan = json.loads(capsys.readouterr().out)
@@ -62,3 +63,34 @@ def test_mcp_cli_convergence_dry_run_ndjson_relearn_hot_stdio_bypass_and_killswi
     assert cli.main(["materialize", "vei", "--dry-run"]) == 2
     assert cli.main(["status", "--format", "jsonl"]) == 2
     capsys.readouterr()
+
+
+def test_mcp_standalone_killswitch_yaml_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    guid = cli_convergence.AGENT_MCP_CONVERGENCE_GUID
+    ks_file = tmp_path / "killswitches.yaml"
+    monkeypatch.setenv("CE_KILLSWITCH_TABLE_FILE", str(ks_file))
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    monkeypatch.setitem(sys.modules, "agent_killswitch", None)
+
+    ks_file.write_text(f"tripped_guids: [{guid}]\n", encoding="utf-8")
+    assert cli_convergence.convergence_enabled() is False
+
+    ks_file.write_text(
+        f"guids:\n  {guid}:\n    tripped: false\n"
+        f"tripped_guids:\n  {guid}:\n    tripped: false\n"
+        "subsystems:\n  agent-mcp:\n    enabled: true\n",
+        encoding="utf-8",
+    )
+    assert cli_convergence.convergence_enabled() is True
+
+    ks_file.write_text(
+        "subsystems:\n  agent-mcp:\n    enabled: false\n",
+        encoding="utf-8",
+    )
+    assert cli_convergence.convergence_enabled() is False
+

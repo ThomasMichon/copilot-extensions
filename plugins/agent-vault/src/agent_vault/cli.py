@@ -40,6 +40,7 @@ from .vault_registry_cli import cmd_vault_add as cmd_vault_add, register as regi
 from .winpipe import pipe_send
 
 if TYPE_CHECKING:
+    import argparse
     from .command_transport import CommandRoute
 
 _read_cache_manifest = read_cache_manifest
@@ -608,13 +609,18 @@ def cmd_search(args: Any) -> int:
 
 
 def cmd_ping(args: Any) -> int:
-    from .service_status import format_service_status
+    from .service_status import format_service_status, service_status_payload
     from .cache_warm_client import scoped_status
 
+    as_json = bool(getattr(args, "json", False))
     try:
         resp = scoped_status()
     except (OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError):
-        print("Error: selected vault context or status could not be qualified", file=sys.stderr)
+        msg = "selected vault context or status could not be qualified"
+        if as_json:
+            print(json.dumps({"ok": False, "running": False, "error": msg}, sort_keys=True))
+        else:
+            print(f"Error: {msg}", file=sys.stderr)
         return 1
     if resp and resp.get("ok"):
         status = _vault_status_label(resp["cli"])
@@ -622,9 +628,16 @@ def cmd_ping(args: Any) -> int:
         if not isinstance(transport_name, str):
             transport_name = "unknown"
         transport = _TRANSPORT_LABELS.get(transport_name, transport_name)
-        print(format_service_status(resp, status=status, transport=transport))
+        if as_json:
+            payload = service_status_payload(resp, status=status, transport=transport)
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            print(format_service_status(resp, status=status, transport=transport))
         return 0
-    print("Vault service not running")
+    if as_json:
+        print(json.dumps({"ok": False, "running": False, "status": "not_running"}, sort_keys=True))
+    else:
+        print("Vault service not running")
     return 1
 
 
@@ -1147,7 +1160,7 @@ def main(argv: list[str] | None = None) -> int | None:
     return invoke_cli(_main, sys.argv[1:] if argv is None else argv)
 
 
-def _main(argv: list[str] | None = None) -> int | None:
+def build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
     import argparse
 
     class _LazyVersionAction(argparse.Action):
@@ -1240,9 +1253,11 @@ def _main(argv: list[str] | None = None) -> int | None:
 
     p = sub.add_parser("search", help="Search entries")
     p.add_argument("query", help="Search query")
+    p.add_argument("--json", action="store_true", help="Print metadata as JSON")
     p.set_defaults(func=cmd_search)
 
     p = sub.add_parser("ping", help="Check service status")
+    p.add_argument("--json", action="store_true", help="Print service status as JSON")
     p.set_defaults(func=cmd_ping)
 
     p = sub.add_parser(
@@ -1293,6 +1308,7 @@ def _main(argv: list[str] | None = None) -> int | None:
     p.add_argument("path", nargs="?", default="/", help="Group path (default: /)")
     p.add_argument("-R", "--recursive", action="store_true", help="Recurse into subgroups")
     p.add_argument("-f", "--flatten", action="store_true", help="Flatten to full paths")
+    p.add_argument("--json", action="store_true", help="Print metadata as JSON")
     p.set_defaults(func=cmd_list)
 
     p = sub.add_parser("show", help="Show all fields of an entry")
@@ -1399,13 +1415,17 @@ def _main(argv: list[str] | None = None) -> int | None:
 
     from .extensions import get_registry
     get_registry().apply_cli_commands(sub)
+    return parser, p
 
+
+def _main(argv: list[str] | None = None) -> int | None:
+    parser, vault_parser = build_parser()
     args = parser.parse_args(argv)
     if not args.command:
         parser.print_help()
         return 1
     if args.command == "vault" and not getattr(args, "vault_command", None):
-        p.print_help()
+        vault_parser.print_help()
         return 1
 
     from configuration_context import RepositoryContextRequired
