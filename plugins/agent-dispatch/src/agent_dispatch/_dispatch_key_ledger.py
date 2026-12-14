@@ -442,7 +442,10 @@ def lookup_historical_or_live_dedup(
                 callable(get_fn)
                 and isinstance(first_h, Mapping)
                 and first_h.get("id")
-                and "prompt" not in first_h
+                and (
+                    "prompt" not in first_h
+                    or (first_h.get("status") == "queued" and "spawn_reservation" not in first_h)
+                )
             ):
                 with contextlib.suppress(Exception):
                     fetched = get_fn(str(first_h["id"]))
@@ -466,7 +469,13 @@ def lookup_historical_or_live_dedup(
                         callable(get_fn)
                         and isinstance(first_all, Mapping)
                         and first_all.get("id")
-                        and "prompt" not in first_all
+                        and (
+                            "prompt" not in first_all
+                            or (
+                                first_all.get("status") == "queued"
+                                and "spawn_reservation" not in first_all
+                            )
+                        )
                     ):
                         with contextlib.suppress(Exception):
                             fetched = get_fn(str(first_all["id"]))

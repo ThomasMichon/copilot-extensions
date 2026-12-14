@@ -45,8 +45,12 @@ def register(
             return []
         with queue._connect() as conn:
             rows = conn.execute(
-                f"SELECT {_TASK_BULK_SELECT} FROM tasks WHERE repo=? AND dedup_key=? "
-                "ORDER BY created_at DESC LIMIT 20",  # noqa: S608
+                f"SELECT {_TASK_BULK_SELECT} FROM tasks WHERE repo=? AND dedup_key=? "  # noqa: S608
+                "ORDER BY EXISTS ("
+                "SELECT 1 FROM keyed_create_requests kcr "
+                "WHERE kcr.repo=tasks.repo AND kcr.idem_key=tasks.dedup_key "
+                "AND kcr.task_id=tasks.id"
+                ") DESC, created_at DESC LIMIT 20",
                 (lane, key),
             ).fetchall()
         return bulk(Task._from_row(row) for row in rows)

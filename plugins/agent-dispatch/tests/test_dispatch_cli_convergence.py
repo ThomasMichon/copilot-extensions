@@ -1000,5 +1000,157 @@ def test_dispatch_round2_scope_completed_dedup_spawn_deferred_claims_and_peer_bo
     assert "idx_tasks_all_dedup" in idx_names
 
 
+def test_dispatch_round9_mixed_keyed_unkeyed_dedup_history_and_deferred_spawn_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Covers bound-first `/tasks/dedup-history` ordering and deferred-spawn retries."""
+    from dataclasses import asdict
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from agent_dispatch import admission_page
+    from agent_dispatch.coordinator_task_views import _bulk_task_dict
+    from agent_dispatch.create_cli import _spawn_worker_for
+    from agent_dispatch.queue import TaskQueue
+
+    durable = tmp_path / "durable-r9"
+    durable.mkdir()
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DURABLE_HOME", str(durable))
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+
+    q = TaskQueue(tmp_path / "r9-coord.sqlite3")
+    app = FastAPI()
+    admission_page.register(app, q, lambda tasks: [_bulk_task_dict(t) for t in tasks])
+    http_client = TestClient(app)
+
+    class _HttpBackedQueueClient(_FakeDispatchClient):
+        def __init__(self) -> None:
+            super().__init__({})
+            self._http = http_client
+
+        def _unwrap(self, resp: Any) -> Any:
+            return resp.json()
+
+        def get(self, task_id: str) -> dict[str, Any]:
+            found = q.get(task_id)
+            assert found is not None
+            row = asdict(found)
+            latest = q.latest_reservation(task_id)
+            if latest is not None:
+                row["spawn_reservation"] = asdict(latest)
+            return row
+
+        def create(self, title: str, **kwargs: Any) -> dict[str, Any]:
+            proposed = bool(kwargs.pop("proposed", False))
+            outcome = (
+                q.propose_outcome(title, **kwargs)
+                if proposed
+                else q.create_outcome(title, **kwargs)
+            )
+            self.last_create_disposition = outcome.disposition
+            return asdict(outcome.task)
+
+        def reserve_spawn(self, task_id: str, *, reserved_by: str, **_kw: Any) -> dict[str, Any]:
+            res, reserved = q.reserve_spawn(
+                task_id, reserved_by=reserved_by, driver="ordinary-bridge"
+            )
+            return {"reserved": reserved, "reservation": asdict(res)}
+
+        def defer_spawn(self, key: str, *, detail: str = "") -> dict[str, Any]:
+            return asdict(q.defer_spawn(key, detail=detail))
+
+        def record_spawn(self, key: str, **kwargs: Any) -> dict[str, Any]:
+            kwargs.pop("session_info", None)
+            return asdict(q.record_spawn(key, **kwargs))
+
+    client = _HttpBackedQueueClient()
+    monkeypatch.setattr(cli, "_client", lambda *_a, **_k: client)
+    monkeypatch.setattr(cli, "_scope_repo", lambda _a: "https://github.com/acme/control.git")
+    monkeypatch.setattr(cli, "_enrich", lambda val, **_k: val)
+
+    # 1. Mixed `--key` (completed) followed by ordinary `--dedup-key` reuse:
+    #    `/tasks/dedup-history` orders the `keyed_create_requests`-bound task FIRST, so
+    #    a cross-host retry of the original `--key` replays the bound task and rejects
+    #    changed parameters rather than matching the newer unkeyed row:
+    assert cli.main(["create", "Keyed original", "--prompt", "Orig", "--key", "mix-k1"]) == 0
+    orig_out = json.loads(capsys.readouterr().out)
+    orig_id = str(orig_out["id"])
+    q.claim_one("host-a:wt-a", task_id=orig_id)
+    q.start(orig_id, worker_id="host-a:wt-a")
+    q.complete(orig_id, worker_id="host-a:wt-a", result={"summary": "done"})
+
+    later_unkeyed = q.create_outcome(
+        "Unkeyed reuse",
+        repo="https://github.com/acme/control.git",
+        prompt="Newer unkeyed",
+        dedup_key="mix-k1",
+    ).task
+    assert later_unkeyed.id != orig_id
+
+    for db_file in durable.rglob("*.sqlite3*"):
+        db_file.unlink()
+
+    assert cli.main(["create", "Keyed original", "--prompt", "Orig", "--key", "mix-k1"]) == 0
+    rep_orig = json.loads(capsys.readouterr().out)
+    assert rep_orig["id"] == orig_id and rep_orig["replayed"] is True
+
+    for db_file in durable.rglob("*.sqlite3*"):
+        db_file.unlink()
+    assert (
+        cli.main(["create", "Unkeyed reuse", "--prompt", "Newer unkeyed", "--key", "mix-k1"]) == 2
+    )
+    capsys.readouterr()
+
+    # 2. Deferred-first / successful-retry `create --spawn --key`:
+    monkeypatch.setattr(cli, "_spawn_worker_for", _spawn_worker_for)
+    monkeypatch.setattr(cli, "_spawn_route", lambda _a: "")
+    spawn_calls = 0
+
+    def deferred_then_ok(
+        _args: Any, _task: dict[str, Any], *, route: str = ""
+    ) -> tuple[subprocess.CompletedProcess[str], str, dict[str, Any]]:
+        nonlocal spawn_calls
+        del route
+        spawn_calls += 1
+        if spawn_calls == 1:
+            return (
+                subprocess.CompletedProcess(["bridge"], 0, stdout="", stderr="carried busy"),
+                "bridge",
+                {"deferred": True},
+            )
+        return (
+            subprocess.CompletedProcess(["bridge"], 0, stdout="", stderr=""),
+            "bridge",
+            {"session": "sess-ok", "worktree": "wt-ok", "session_info": {"id": "sess-ok"}},
+        )
+
+    monkeypatch.setattr(cli, "_do_spawn", deferred_then_ok)
+    def_argv = [
+        "create", "Deferred spawn", "--prompt", "Go",
+        "--spawn", "--async", "--key", "def-sp-k1",
+    ]
+
+    # Attempt 1: task created, spawn deferred -> receipt stays uncommitted/retryable:
+    assert cli.main(def_argv) == 0
+    def_out1 = json.loads(capsys.readouterr().out)
+    capsys.readouterr()
+    assert spawn_calls == 1
+
+    # Attempt 2: retries `_spawn_worker_for` on the SAME task, succeeds, and completes receipt:
+    assert cli.main(def_argv) == 0
+    def_out2 = json.loads(capsys.readouterr().out)
+    capsys.readouterr()
+    assert def_out2["id"] == def_out1["id"] and spawn_calls == 2
+
+    # Attempt 3: completed receipt replays from cache without invoking `_do_spawn` again:
+    assert cli.main(def_argv) == 0
+    capsys.readouterr()
+    assert spawn_calls == 2
+
+
+
 
 

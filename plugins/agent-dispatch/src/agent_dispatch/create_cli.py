@@ -392,7 +392,8 @@ def _spawn_worker_for(args: argparse.Namespace, task: dict[str, Any]) -> None:
         if isinstance(exc, SpawnPreparationPending):
             with _core()._client(args) as c:
                 deferred = defer_pending_creation(c, key, exc)
-        args._spawn_phase_settled = True
+        if not deferred:
+            args._spawn_phase_settled = True
         action = "allocation pending; replay retained creation key" if deferred else "workspace retained for repair"
         print(f"agent-dispatch: {action}: {exc}", file=sys.stderr)
         return
@@ -424,7 +425,6 @@ def _spawn_worker_for(args: argparse.Namespace, task: dict[str, Any]) -> None:
                 result, via, handle = spawned
                 if handle.get("deferred"):
                     c.defer_spawn(key, detail=result.stderr or "acquisition awaits reconciliation")
-                    args._spawn_phase_settled = True
                 elif result.returncode != 0:
                     detail = f"{via} exited {result.returncode}"
                     if spawn_task.get("spawn_worktree_ownership") == "created" and not handle.get("preserve_workspace"):
@@ -590,7 +590,6 @@ def _spawn_ordinary_worker(
             print(f"agent-dispatch: reservation {key} retained for explicit repair: {result.stderr}", file=sys.stderr)
         elif handle.get("deferred"):
             client.defer_spawn(key, detail=result.stderr)
-            args._spawn_phase_settled = True
             print(f"agent-dispatch: ordinary send deferred; reservation {key}: {result.stderr}", file=sys.stderr)
         elif result.returncode:
             client.fail_spawn(key, detail=result.stderr)

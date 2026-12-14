@@ -1177,6 +1177,8 @@ _ensure_runtime() {
         agent-single-instance-lease
         agent-worktree-identity
         agent-process-telemetry
+        agent-cli-core
+        agent-killswitch
     )
     _scrub_payload_build_artifacts() {
         # Installing FROM the pristine payload directory ("$PLUGIN_DIR",
