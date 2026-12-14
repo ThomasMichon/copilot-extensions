@@ -283,7 +283,12 @@ def _send(args: argparse.Namespace) -> None:
                 file=sys.stderr,
             )
             sys.exit(2)
-        _deliver_to_live_session(client, args, live["session_id"], prompt)
+        target_session_id = (
+            str(expected_session_id)
+            if getattr(args, "exact_session", False) and expected_session_id
+            else live["session_id"]
+        )
+        _deliver_to_live_session(client, args, target_session_id, prompt)
         return
     if address is not None:
         if getattr(args, "wait_delivery", False):

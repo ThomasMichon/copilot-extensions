@@ -176,11 +176,57 @@ class BridgeKeyLedger:
                     owner_token TEXT NOT NULL DEFAULT '',
                     response_json TEXT NOT NULL,
                     recorded_at REAL NOT NULL,
+                    admission_identity_json TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (scope, idem_key)
                 )
                 """
             )
+            cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(bridge_key_receipts)").fetchall()
+            }
+            if "admission_identity_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE bridge_key_receipts "
+                    "ADD COLUMN admission_identity_json TEXT NOT NULL DEFAULT ''"
+                )
         _tighten_sqlite_perms(self._db_path)
+
+    def get_admission_identity(self, scope: str, idem_key: str) -> dict[str, Any] | None:
+        clean_key = idem_key.strip()
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT admission_identity_json FROM bridge_key_receipts "
+                "WHERE scope = ? AND idem_key = ?",
+                (scope, clean_key),
+            ).fetchone()
+        if row is None or not row[0]:
+            return None
+        with contextlib.suppress(ValueError, TypeError):
+            parsed = json.loads(str(row[0]))
+            if isinstance(parsed, dict) and parsed:
+                return parsed
+        return None
+
+    def record_admission_identity(
+        self,
+        scope: str,
+        idem_key: str,
+        token: str,
+        identity: Mapping[str, Any],
+    ) -> None:
+        if not token or not identity:
+            return
+        serialized = json.dumps(dict(identity), sort_keys=True)
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE bridge_key_receipts "
+                "SET admission_identity_json = ?, recorded_at = ? "
+                "WHERE scope = ? AND idem_key = ? AND owner_token = ?",
+                (serialized, time.time(), scope, idem_key.strip(), token),
+            )
+            conn.execute("COMMIT")
 
     @staticmethod
     def fingerprint(params: Mapping[str, object]) -> str:
@@ -320,15 +366,25 @@ class BridgeKeyLedger:
                         return "", {**info, "replayed": True}
                     if kind in ("not_applied", "retry_via_receiver"):
                         token = uuid.uuid4().hex
+                        clear_identity = kind == "not_applied"
                         with contextlib.closing(self._connect()) as conn:
                             conn.execute("BEGIN IMMEDIATE")
-                            conn.execute(
-                                "UPDATE bridge_key_receipts "
-                                "SET state = 'reserved', owner_token = ?, "
-                                "response_json = '{}', recorded_at = ? "
-                                "WHERE scope = ? AND idem_key = ?",
-                                (token, time.time(), scope, clean_key),
-                            )
+                            if clear_identity:
+                                conn.execute(
+                                    "UPDATE bridge_key_receipts "
+                                    "SET state = 'reserved', owner_token = ?, "
+                                    "response_json = '{}', admission_identity_json = '', "
+                                    "recorded_at = ? WHERE scope = ? AND idem_key = ?",
+                                    (token, time.time(), scope, clean_key),
+                                )
+                            else:
+                                conn.execute(
+                                    "UPDATE bridge_key_receipts "
+                                    "SET state = 'reserved', owner_token = ?, "
+                                    "response_json = '{}', recorded_at = ? "
+                                    "WHERE scope = ? AND idem_key = ?",
+                                    (token, time.time(), scope, clean_key),
+                                )
                             conn.execute("COMMIT")
                         with _HELD_MUTEX:
                             _HELD_LOCKS[token] = active_lock
@@ -381,19 +437,35 @@ class BridgeKeyLedger:
         finally:
             self._drop_lock(token)
 
-    def release_uncommitted(self, scope: str, idem_key: str, token: str) -> None:
+    def release_uncommitted(
+        self,
+        scope: str,
+        idem_key: str,
+        token: str,
+        *,
+        preserve_identity: bool = False,
+    ) -> None:
         """Delete an uncommitted reservation (``reserved`` or ``dispatched``) on non-admission."""
         if not token:
             return
         try:
             with contextlib.closing(self._connect()) as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "DELETE FROM bridge_key_receipts "
-                    "WHERE scope = ? AND idem_key = ? AND owner_token = ? "
-                    "AND state IN ('reserved', 'dispatched')",
-                    (scope, idem_key.strip(), token),
-                )
+                if preserve_identity:
+                    conn.execute(
+                        "UPDATE bridge_key_receipts "
+                        "SET state = 'reserved', owner_token = '', response_json = '{}', "
+                        "recorded_at = ? WHERE scope = ? AND idem_key = ? AND owner_token = ? "
+                        "AND state IN ('reserved', 'dispatched')",
+                        (time.time(), scope, idem_key.strip(), token),
+                    )
+                else:
+                    conn.execute(
+                        "DELETE FROM bridge_key_receipts "
+                        "WHERE scope = ? AND idem_key = ? AND owner_token = ? "
+                        "AND state IN ('reserved', 'dispatched')",
+                        (scope, idem_key.strip(), token),
+                    )
                 conn.execute("COMMIT")
         finally:
             self._drop_lock(token)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import sqlite3
@@ -121,6 +122,19 @@ class KeyedCreateConflictError(TaskError):
         }
 
 
+def _normalized_spawn_config(extra: Mapping[str, object] | None) -> dict[str, object] | None:
+    if not isinstance(extra, Mapping) or not bool(extra.get("spawn", False)):
+        return None
+    raw = extra.get("spawn_config")
+    if not isinstance(raw, Mapping):
+        return {"agent": "task-worker", "backend": "bridge", "charter": None}
+    return {
+        "agent": str(raw.get("agent") or "task-worker"),
+        "backend": str(raw.get("backend") or "bridge"),
+        "charter": raw.get("charter") or None,
+    }
+
+
 def build_keyed_fingerprint(
     *,
     repo: str,
@@ -156,7 +170,7 @@ def build_keyed_fingerprint(
         if payload_inline is not None
         else None
     )
-    basis = {
+    basis: dict[str, object] = {
         "repo": repo,
         "title": title,
         "prompt": prompt,
@@ -188,6 +202,9 @@ def build_keyed_fingerprint(
         if isinstance(creation_intent, Mapping)
         else False,
     }
+    spawn_cfg = _normalized_spawn_config(creation_intent)
+    if spawn_cfg is not None:
+        basis["spawn_config"] = spawn_cfg
     encoded = json.dumps(basis, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -208,6 +225,9 @@ def encode_creation_intent(
         "supersede_exclusive_key": bool(supersede_exclusive_key),
         "spawn": bool(extra.get("spawn", False)) if isinstance(extra, Mapping) else False,
     }
+    spawn_cfg = _normalized_spawn_config(extra)
+    if spawn_cfg is not None:
+        stored["spawn_config"] = spawn_cfg
     if coord_fingerprint:
         stored["coordinator_fingerprint"] = coord_fingerprint
     if isinstance(extra, Mapping):
@@ -292,6 +312,17 @@ def record_keyed_create_in_txn(
         "VALUES (?,?,?,?,?,?)",
         (repo, dedup_key, coord_fp, client_fp, task_id, ts),
     )
+    if client_fp:
+        row = conn.execute("SELECT creation_intent FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is not None and row[0]:
+            with contextlib.suppress(ValueError, TypeError):
+                ci_obj = json.loads(str(row[0]))
+                if isinstance(ci_obj, dict) and not ci_obj.get("request_fingerprint"):
+                    ci_obj["request_fingerprint"] = client_fp
+                    conn.execute(
+                        "UPDATE tasks SET creation_intent = ? WHERE id = ?",
+                        (json.dumps(ci_obj, sort_keys=True), task_id),
+                    )
 
 
 def migrate_execution_intent(conn: sqlite3.Connection) -> None:

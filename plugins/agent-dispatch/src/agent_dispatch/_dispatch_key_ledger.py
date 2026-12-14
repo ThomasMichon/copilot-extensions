@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import hashlib
 import json
@@ -601,11 +602,48 @@ def _compare_creation_mode(
         return "mismatch"
     if bool(ci.get("spawn", False)) != req_spawn:
         return "mismatch"
+    if (ci.get("spawn_config") or None) != (req.get("spawn_config") or None):
+        return "mismatch"
     stored_fp = ci.get("request_fingerprint")
     if isinstance(stored_fp, str) and stored_fp:
         if stored_fp != DispatchKeyLedger.fingerprint(req):
             return "mismatch"
     return "match"
+
+
+def bind_existing_keyed_task(
+    client: Any,
+    *,
+    repo: str,
+    idem_key: str,
+    task_id: str,
+    request_fingerprint: str,
+) -> dict[str, Any] | None:
+    """Atomically register an adopted existing task in coordinator ``keyed_create_requests``."""
+    bind_fn = getattr(client, "bind_keyed_create", None)
+    if callable(bind_fn):
+        res = bind_fn(
+            repo=repo,
+            dedup_key=idem_key,
+            task_id=task_id,
+            request_fingerprint=request_fingerprint,
+        )
+        return dict(res) if isinstance(res, Mapping) else None
+    http = getattr(client, "_http", None)
+    unwrap = getattr(client, "_unwrap", None)
+    if http is None or not callable(unwrap):
+        return None
+    resp = http.post(
+        "/tasks/keyed-bind",
+        json={
+            "repo": repo,
+            "dedup_key": idem_key,
+            "task_id": task_id,
+            "request_fingerprint": request_fingerprint,
+        },
+    )
+    bound = unwrap(resp)
+    return dict(bound) if isinstance(bound, Mapping) else None
 
 
 def compare_normalized_create_request(
@@ -714,3 +752,155 @@ def matches_normalized_create_request(
     client: Any = None,
 ) -> bool:
     return compare_normalized_create_request(existing, req, client=client) == "match"
+
+
+def prepare_normalized_create_request(
+    args: argparse.Namespace,
+    core: Any,
+    repo: str,
+) -> tuple[dict[str, object] | None, int]:
+    """Validate and normalize all creation inputs into one canonical request dictionary."""
+    if getattr(args, "execution_mode", "legacy") == "coordination" and getattr(
+        args, "spawn", False
+    ):
+        print("agent-dispatch create: coordination tasks cannot use --spawn", file=sys.stderr)
+        return None, 2
+    from . import remote_dispatch
+
+    if remote_dispatch.is_cross_machine(args):
+        print(
+            "agent-dispatch create: --key is not supported with cross-machine --spawn; "
+            "enqueue with --target-machine without --spawn or run on the target coordinator",
+            file=sys.stderr,
+        )
+        return None, 2
+
+    payload_inline = getattr(args, "payload_inline", None)
+    producer_capability = getattr(args, "producer_capability", None)
+    if getattr(args, "remote_create_envelope", None):
+        if getattr(args, "payload_file", None) or payload_inline is not None:
+            print(
+                "agent-dispatch create: --remote-create-envelope cannot be "
+                "combined with --payload-file/--payload-inline",
+                file=sys.stderr,
+            )
+            return None, 2
+        try:
+            envelope = json.loads(core._read_payload_file(args.remote_create_envelope))
+        except (OSError, ValueError) as exc:
+            print(f"agent-dispatch create: invalid remote create envelope: {exc}", file=sys.stderr)
+            return None, 2
+        if (
+            not isinstance(envelope, dict)
+            or set(envelope) != {"payload", "producer_capability"}
+            or (envelope["payload"] is not None and not isinstance(envelope["payload"], str))
+            or not isinstance(envelope["producer_capability"], str)
+            or not envelope["producer_capability"]
+        ):
+            print(
+                "agent-dispatch create: remote create envelope must contain "
+                "exactly payload (string or null) and producer_capability (non-empty string)",
+                file=sys.stderr,
+            )
+            return None, 2
+        payload_inline = envelope["payload"]
+        producer_capability = envelope["producer_capability"]
+        args.payload_inline = payload_inline
+        args.producer_capability = producer_capability
+        args.remote_create_envelope = None
+    elif getattr(args, "payload_file", None):
+        payload_inline = core._read_payload_file(args.payload_file)
+        args.payload_inline = payload_inline
+        args.payload_file = None
+
+    claim_as: str | None = None
+    if getattr(args, "claim", False):
+        claim_as = core._owner_from_identity(args)
+        if claim_as is None:
+            print(
+                "agent-dispatch create --claim: could not resolve this worktree's "
+                "identity to claim as; run inside a worktree or pass --machine/--worktree.",
+                file=sys.stderr,
+            )
+            return None, 2
+
+    labels = list(getattr(args, "label", None) or [])
+    if getattr(args, "criteria_json", None):
+        try:
+            criteria = json.loads(args.criteria_json)
+        except ValueError as exc:
+            print(
+                f"agent-dispatch create: --criteria-json must be valid JSON: {exc}",
+                file=sys.stderr,
+            )
+            return None, 2
+        if not isinstance(criteria, list) or any(
+            not isinstance(item, str) or not item for item in criteria
+        ):
+            print(
+                "agent-dispatch create: --criteria-json must be a JSON array of non-empty strings",
+                file=sys.stderr,
+            )
+            return None, 2
+        labels.extend(criteria)
+
+    parse_aff = getattr(core, "_parse_affinity", None)
+    affinity = (
+        parse_aff(getattr(args, "affinity", None))
+        if callable(parse_aff)
+        else list(getattr(args, "affinity", None) or [])
+    )
+    norm_exclusive = canonicalize_exclusive_key(getattr(args, "exclusive_key", None))
+    if getattr(args, "supersede_exclusive_key", False) and norm_exclusive is None:
+        print(
+            "agent-dispatch create: --supersede-exclusive-key requires non-empty --exclusive-key",
+            file=sys.stderr,
+        )
+        return None, 2
+
+    spawn_enabled = bool(getattr(args, "spawn", False) and not getattr(args, "proposed", False))
+    spawn_config: dict[str, object] | None = (
+        {
+            "backend": str(getattr(args, "spawn_backend", None) or "bridge"),
+            "agent": str(getattr(args, "spawn_agent", None) or "task-worker"),
+            "charter": getattr(args, "spawn_charter", None) or None,
+        }
+        if spawn_enabled
+        else None
+    )
+    normalized: dict[str, object] = {
+        "repo": repo,
+        "title": getattr(args, "title", None),
+        "prompt": getattr(args, "prompt", None),
+        "category": getattr(args, "category", "work") or "work",
+        "execution_mode": getattr(args, "execution_mode", "legacy") or "legacy",
+        "proposed": bool(getattr(args, "proposed", False)),
+        "requires": canonicalize_selector_list(list(getattr(args, "require", None) or [])),
+        "excludes": canonicalize_selector_list(list(getattr(args, "exclude", None) or [])),
+        "affinity": affinity,
+        "labels": labels,
+        "payload_ref": getattr(args, "payload_ref", None),
+        "payload_inline": payload_inline,
+        "target_machine": getattr(args, "target_machine", None),
+        "target_worktree": getattr(args, "target_worktree", None),
+        "target_repo": getattr(args, "target_repo", None),
+        "exclusive_key": norm_exclusive,
+        "supersede_exclusive_key": bool(getattr(args, "supersede_exclusive_key", False)),
+        "source": getattr(args, "source", None),
+        "origin_ref": getattr(args, "origin_ref", None),
+        "evaluator_ref": getattr(args, "evaluator_ref", None),
+        "require_verification": bool(getattr(args, "require_verification", False)),
+        "standing_parent_id": getattr(args, "standing_parent", None),
+        "producer_id": getattr(args, "producer_id", None),
+        "producer_generation": getattr(args, "producer_generation", None),
+        "producer_capability": producer_capability,
+        "producer_request_id": getattr(args, "producer_request_id", None),
+        "goal": getattr(args, "goal", None),
+        "done_criteria": getattr(args, "done_criteria", None),
+        "not_before": float(getattr(args, "not_before", None) or 0.0),
+        "claim": bool(getattr(args, "claim", False)),
+        "claim_as": claim_as,
+        "spawn": spawn_enabled,
+        "spawn_config": spawn_config,
+    }
+    return normalized, 0

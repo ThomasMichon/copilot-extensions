@@ -431,3 +431,140 @@ def test_bridge_round2_routing_fingerprint_streaming_recovery_and_catalog(
     assert real_out["outcome"] == "delivered"
     assert receipt_calls == [(True, "ro-k1"), (False, "ro-k1")]
 
+
+def test_bridge_round10_persisted_admission_identity_prevents_handle_retargeting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """After a lost response, workspace handle rollover to session B never retargets session B."""
+
+    durable = tmp_path / "durable-r10"
+    durable.mkdir()
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DURABLE_HOME", str(durable))
+    monkeypatch.setenv("AGENT_HOME", str(tmp_path / "agent-home-r10"))
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+
+    current_bridge = {
+        "session_id": "nat-sess-A",
+        "managed_session_id": "mgd-sess-A",
+        "registered_session_id": None,
+    }
+    managed_deliveries: list[tuple[str, str, str]] = []
+    managed_store: dict[tuple[str, str], dict[str, Any]] = {}
+    drop_first_response = True
+
+    class _RolloverBridgeClient(_FakeBridgeClient):
+        _base = "http://127.0.0.1:4770"
+
+        def resolve_bridge(self, *_a: Any, **_k: Any) -> dict[str, Any]:
+            return {"bridge": dict(current_bridge)}
+
+        def submit_managed_message(
+            self,
+            session_id: str,
+            prompt: str,
+            *,
+            idempotency_key: str,
+            expected_native_session_id: str,
+            caller_id: str | None = None,
+        ) -> dict[str, Any]:
+            nonlocal drop_first_response
+            del caller_id
+            managed_deliveries.append((session_id, expected_native_session_id, idempotency_key))
+            pair = (session_id, idempotency_key)
+            is_dup = pair in managed_store
+            if not is_dup:
+                managed_store[pair] = {
+                    "queue_id": f"q-{len(managed_store) + 1}",
+                    "session_id": session_id,
+                    "native_session_id": expected_native_session_id,
+                    "idempotency_key": idempotency_key,
+                    "prompt": prompt,
+                    "state": "queued",
+                }
+            if drop_first_response:
+                drop_first_response = False
+                raise RuntimeError("simulated lost HTTP response after session A accepted")
+            return {**managed_store[pair], "duplicate": is_dup}
+
+    from agent_bridge import hosting_admission_cli, startup_observation
+
+    roll_client = _RolloverBridgeClient()
+    monkeypatch.setattr(cli, "_get_client", lambda **_k: roll_client)
+    monkeypatch.setattr(cli, "_caller_id_for", lambda _a: "caller-r10")
+    monkeypatch.setattr(cli, "_sender_repo", lambda: "repo-r10")
+    monkeypatch.setattr(hosting_admission_cli, "configure_client", lambda *_a, **_k: None)
+    monkeypatch.setattr(startup_observation, "configure_client", lambda *_a, **_k: None)
+
+    # Attempt 1: resolves `wt-rollover` -> session A (`mgd-sess-A`), accepts, loses response:
+    with pytest.raises(RuntimeError, match="lost HTTP response"):
+        cli.main(["--json", "send", "wt-rollover", "Run migration", "--key", "pin-k1"])
+    capsys.readouterr()
+    assert managed_deliveries == [("mgd-sess-A", "nat-sess-A", "pin-k1")]
+
+    # Workspace handle `wt-rollover` rolls over to session B before caller retries:
+    current_bridge.update({"session_id": "nat-sess-B", "managed_session_id": "mgd-sess-B"})
+
+    # Attempt 2: reuses persisted session A identity (`mgd-sess-A`), NEVER delivers to session B:
+    cli.main(["--json", "send", "wt-rollover", "Run migration", "--key", "pin-k1"])
+    retry_out = json.loads(capsys.readouterr().out)
+    assert retry_out["duplicate"] is True
+    assert retry_out["session_id"] == "mgd-sess-A"
+    assert all(sid == "mgd-sess-A" for sid, _, _ in managed_deliveries)
+    assert ("mgd-sess-B", "pin-k1") not in managed_store
+
+    # Also verify non-bridge live inbox handle pinning (`--notify` bypasses `--bridge`):
+    current_live = {"session_id": "live-sess-A"}
+    live_targets_seen: list[tuple[str, str | None, bool]] = []
+    live_attempts = 0
+
+    class _RolloverLiveClient(_FakeBridgeClient):
+        _base = "http://127.0.0.1:4770"
+
+        def resolve_live_session(self, handle: str, **_k: Any) -> dict[str, Any] | None:
+            if handle in ("live-sess-A", "live-sess-B"):
+                return {"session_id": handle}
+            return dict(current_live)
+
+        def daemon_supports(self, _v: int) -> bool:
+            return True
+
+    live_client = _RolloverLiveClient()
+    monkeypatch.setattr(cli, "_get_client", lambda **_k: live_client)
+
+    def fake_deliver_live(_c: Any, a: Any, session_id: str, _prompt: str, **_kw: Any) -> None:
+        nonlocal live_attempts
+        live_attempts += 1
+        live_targets_seen.append(
+            (
+                session_id,
+                getattr(a, "expected_session_id", None),
+                bool(getattr(a, "exact_session", False)),
+            )
+        )
+        if live_attempts == 1:
+            raise RuntimeError("lost live inbox HTTP response")
+        from agent_bridge.send_outcome import emit
+
+        emit({"outcome": "duplicate", "target": session_id, "accepted": True})
+
+    monkeypatch.setattr(session_targeting_cli, "_deliver_to_live_session", fake_deliver_live)
+    monkeypatch.setattr(startup_observation, "refuse_live_target", lambda *_a, **_k: None)
+
+    with pytest.raises(RuntimeError, match="lost live inbox"):
+        cli.main(
+            ["--json", "send", "--notify", "wt-live-handle", "Heads up", "--key", "pin-live-1"]
+        )
+    capsys.readouterr()
+
+    # Rollover `wt-live-handle` to `live-sess-B`:
+    current_live["session_id"] = "live-sess-B"
+
+    cli.main(["--json", "send", "--notify", "wt-live-handle", "Heads up", "--key", "pin-live-1"])
+    live_retry_out = json.loads(capsys.readouterr().out)
+    assert live_retry_out["target"] == "live-sess-A"
+    assert live_targets_seen == [
+        ("live-sess-A", "live-sess-A", True),
+        ("live-sess-A", "live-sess-A", True),
+    ]

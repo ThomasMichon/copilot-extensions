@@ -346,14 +346,114 @@ def _normalized_send_request(
     }
 
 
+def _select_send_admission_identity(
+    args: argparse.Namespace,
+    core: Any,
+    routing: Mapping[str, object],
+) -> dict[str, Any] | None:
+    expected_native = getattr(args, "expected_native_session_id", None)
+    target_str = str(getattr(args, "target", "") or "")
+    if expected_native is not None:
+        return {
+            "kind": "native_bound",
+            "target": target_str,
+            "expected_native_session_id": str(expected_native),
+        }
+    if bool(getattr(args, "live_exact", False)) or bool(getattr(args, "live_exact_notify", False)):
+        return {
+            "kind": "live_exact",
+            "target": target_str,
+            "expected_session_id": getattr(args, "expected_session_id", None),
+        }
+    get_client = getattr(core, "_get_client", None)
+    if callable(get_client):
+        with contextlib.suppress(Exception):
+            client = get_client(ensure=False)
+            if bool(routing.get("bridge_enabled")):
+                resolve_bridge = getattr(client, "resolve_bridge", None)
+                if callable(resolve_bridge):
+                    host = routing.get("host")
+                    loc: dict[str, object] = {"hosts": [host]} if host else {"local_only": True}
+                    resolved = resolve_bridge(
+                        target_str,
+                        **loc,
+                        project=routing.get("project"),
+                        machine=routing.get("machine"),
+                        namespace=routing.get("namespace"),
+                        all_projects=bool(routing.get("all_projects", False)),
+                    )
+                    bridge_info = resolved.get("bridge") if isinstance(resolved, Mapping) else None
+                    if (
+                        isinstance(bridge_info, Mapping)
+                        and isinstance(bridge_info.get("session_id"), str)
+                        and bridge_info["session_id"]
+                        and any(
+                            bridge_info.get(field)
+                            for field in (
+                                "registered_session_id",
+                                "managed_session_id",
+                                "retained_managed_session_id",
+                            )
+                        )
+                    ):
+                        return {"kind": "bridge", "bridge_row": dict(bridge_info)}
+            else:
+                resolve_live = getattr(client, "resolve_live_session", None)
+                if callable(resolve_live):
+                    live = resolve_live(target_str)
+                    if isinstance(live, Mapping) and isinstance(live.get("session_id"), str):
+                        return {"kind": "live_session", "session_id": live["session_id"]}
+    if target_str.startswith("live:"):
+        return {"kind": "live_peer", "target": target_str}
+    return None
+
+
+def _bind_args_to_admission_identity(
+    args: argparse.Namespace,
+    identity: Mapping[str, Any] | None,
+) -> argparse.Namespace:
+    if identity is None:
+        return args
+    bound = argparse.Namespace(**vars(args))
+    kind = identity.get("kind")
+    if kind == "bridge" and isinstance(identity.get("bridge_row"), Mapping):
+        bound._pinned_bridge_row = dict(identity["bridge_row"])
+    elif kind == "live_session" and isinstance(identity.get("session_id"), str):
+        sid = identity["session_id"]
+        bound.target = sid
+        bound.expected_session_id = sid
+        bound.exact_session = True
+    elif kind == "live_exact":
+        if isinstance(identity.get("target"), str) and identity["target"]:
+            bound.target = identity["target"]
+        if (
+            isinstance(identity.get("expected_session_id"), str)
+            and identity["expected_session_id"]
+        ):
+            bound.expected_session_id = identity["expected_session_id"]
+    elif kind == "native_bound" and isinstance(identity.get("expected_native_session_id"), str):
+        bound.target = str(identity.get("target") or args.target)
+        bound.expected_native_session_id = identity["expected_native_session_id"]
+    return bound
+
+
 def _reconcile_bridge_send(
     args: argparse.Namespace,
     core: Any,
     routing: Mapping[str, object],
     prompt: str,
     clean_key: str,
+    persisted_identity: Mapping[str, Any] | None = None,
 ) -> BridgeReconcileResult:
+    del routing
     expected_native = getattr(args, "expected_native_session_id", None)
+    observe_target = str(getattr(args, "target", "") or "")
+    if (
+        isinstance(persisted_identity, Mapping)
+        and persisted_identity.get("kind") == "native_bound"
+    ):
+        expected_native = persisted_identity.get("expected_native_session_id") or expected_native
+        observe_target = str(persisted_identity.get("target") or observe_target)
     get_client = getattr(core, "_get_client", None)
     if expected_native is not None:
         if callable(get_client):
@@ -367,7 +467,7 @@ def _reconcile_bridge_send(
                 try:
                     obs = observe_native_receipt(
                         client,
-                        str(args.target),
+                        observe_target,
                         prompt,
                         expected_native_session_id=str(expected_native),
                         idempotency_key=clean_key,
@@ -382,43 +482,14 @@ def _reconcile_bridge_send(
                         return ("not_applied", None)
         return ("retry_via_receiver", None)
 
-    target_str = str(getattr(args, "target", "") or "")
-    if (
-        target_str.startswith("live:")
-        or bool(getattr(args, "live_exact", False))
-        or bool(getattr(args, "live_exact_notify", False))
-    ):
+    if isinstance(persisted_identity, Mapping) and persisted_identity.get("kind") in {
+        "bridge",
+        "live_session",
+        "live_exact",
+        "live_peer",
+    }:
         return ("retry_via_receiver", None)
 
-    if callable(get_client):
-        with contextlib.suppress(Exception):
-            client = get_client(ensure=False)
-            resolve_live = getattr(client, "resolve_live_session", None)
-            if callable(resolve_live) and resolve_live(target_str):
-                return ("retry_via_receiver", None)
-            if bool(routing.get("bridge_enabled")):
-                resolve_bridge = getattr(client, "resolve_bridge", None)
-                if callable(resolve_bridge):
-                    host = routing.get("host")
-                    loc: dict[str, object] = {"hosts": [host]} if host else {"local_only": True}
-                    row = resolve_bridge(
-                        target_str,
-                        **loc,
-                        project=routing.get("project"),
-                        machine=routing.get("machine"),
-                        namespace=routing.get("namespace"),
-                        all_projects=bool(routing.get("all_projects", False)),
-                    )
-                    bridge_info = row.get("bridge") if isinstance(row, Mapping) else None
-                    if isinstance(bridge_info, Mapping) and any(
-                        bridge_info.get(field)
-                        for field in (
-                            "registered_session_id",
-                            "managed_session_id",
-                            "retained_managed_session_id",
-                        )
-                    ):
-                        return ("retry_via_receiver", None)
     return (
         "uncertain",
         f"previous send with --key {clean_key!r} left an unconfirmed outcome; "
@@ -461,7 +532,8 @@ def run_converged_send(
     ledger = BridgeKeyLedger()
 
     def _reconcile() -> BridgeReconcileResult:
-        return _reconcile_bridge_send(args, core, routing, prompt or "", clean_key)
+        persisted_now = ledger.get_admission_identity(scope, clean_key)
+        return _reconcile_bridge_send(args, core, routing, prompt or "", clean_key, persisted_now)
 
     try:
         token, replay = ledger.acquire_or_wait(scope, clean_key, fp, reconcile_fn=_reconcile)
@@ -475,18 +547,36 @@ def run_converged_send(
             print(f"[replayed] Session {replay.get('target', args.target)} -- key {clean_key}")
         return
 
+    persisted_identity = ledger.get_admission_identity(scope, clean_key)
+    had_persisted = persisted_identity is not None
+    active_identity = (
+        persisted_identity
+        if had_persisted
+        else _select_send_admission_identity(args, core, routing)
+    )
+    if not had_persisted and active_identity is not None:
+        ledger.record_admission_identity(scope, clean_key, token, active_identity)
+    exec_args = _bind_args_to_admission_identity(args, active_identity)
+
     observer = LiveStdoutObserver(sys.stdout)
     ledger.mark_dispatched(scope, clean_key, token)
     try:
         with contextlib.redirect_stdout(observer):  # type: ignore[type-var]
-            legacy_send(args)
+            legacy_send(exec_args)
     except SystemExit as exc:
         parsed_err = observer.parsed_json_dict()
         err_outcome = str(parsed_err.get("outcome") or "") if isinstance(parsed_err, dict) else ""
         if exc.code in (0, None):
             pass
         elif exc.code in NON_ADMISSION_EXIT_CODES or err_outcome in NON_ADMISSION_OUTCOMES:
-            ledger.release_uncommitted(scope, clean_key, token)
+            if had_persisted and err_outcome != "refused_busy":
+                ledger.mark_uncertain(
+                    scope, clean_key, token, f"pinned target refused ({err_outcome or exc.code})"
+                )
+            else:
+                ledger.release_uncommitted(
+                    scope, clean_key, token, preserve_identity=had_persisted
+                )
             raise
         else:
             ledger.mark_uncertain(scope, clean_key, token, f"send exited {exc.code}")
@@ -500,7 +590,13 @@ def run_converged_send(
         isinstance(parsed_out, dict)
         and str(parsed_out.get("outcome") or "") in NON_ADMISSION_OUTCOMES
     ):
-        ledger.release_uncommitted(scope, clean_key, token)
+        out_outcome = str(parsed_out.get("outcome") or "")
+        if had_persisted and out_outcome != "refused_busy":
+            ledger.mark_uncertain(
+                scope, clean_key, token, f"pinned target refused ({out_outcome})"
+            )
+        else:
+            ledger.release_uncommitted(scope, clean_key, token, preserve_identity=had_persisted)
         return
     receipt: dict[str, Any] = (
         dict(parsed_out)

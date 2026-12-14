@@ -814,8 +814,14 @@ def test_dispatch_round2_scope_completed_dedup_spawn_deferred_claims_and_peer_bo
     monkeypatch.setattr(cli, "_do_spawn", fake_do_spawn)
     # Attempt 1: task is created, then `reserve_spawn` raises DispatchError(503) -> SystemExit(1)
     sp_argv = [
-        "create", "Retryable spawn", "--prompt", "Start worker",
-        "--spawn", "--async", "--key", "sp-retry-k1",
+        "create",
+        "Retryable spawn",
+        "--prompt",
+        "Start worker",
+        "--spawn",
+        "--async",
+        "--key",
+        "sp-retry-k1",
     ]
     with pytest.raises(SystemExit) as sp_fail:
         cli.main(sp_argv)
@@ -1012,6 +1018,7 @@ def test_dispatch_round9_mixed_keyed_unkeyed_dedup_history_and_deferred_spawn_re
     from fastapi.testclient import TestClient
 
     from agent_dispatch import admission_page
+    from agent_dispatch.client import DispatchError
     from agent_dispatch.coordinator_task_views import _bulk_task_dict
     from agent_dispatch.create_cli import _spawn_worker_for
     from agent_dispatch.queue import TaskQueue
@@ -1032,6 +1039,8 @@ def test_dispatch_round9_mixed_keyed_unkeyed_dedup_history_and_deferred_spawn_re
             self._http = http_client
 
         def _unwrap(self, resp: Any) -> Any:
+            if resp.status_code >= 400:
+                raise DispatchError(resp.status_code, resp.text)
             return resp.json()
 
         def get(self, task_id: str) -> dict[str, Any]:
@@ -1129,8 +1138,14 @@ def test_dispatch_round9_mixed_keyed_unkeyed_dedup_history_and_deferred_spawn_re
 
     monkeypatch.setattr(cli, "_do_spawn", deferred_then_ok)
     def_argv = [
-        "create", "Deferred spawn", "--prompt", "Go",
-        "--spawn", "--async", "--key", "def-sp-k1",
+        "create",
+        "Deferred spawn",
+        "--prompt",
+        "Go",
+        "--spawn",
+        "--async",
+        "--key",
+        "def-sp-k1",
     ]
 
     # Attempt 1: task created, spawn deferred -> receipt stays uncommitted/retryable:
@@ -1150,7 +1165,244 @@ def test_dispatch_round9_mixed_keyed_unkeyed_dedup_history_and_deferred_spawn_re
     capsys.readouterr()
     assert spawn_calls == 2
 
+    # 3. Round 10a: `--spawn-backend`, `--spawn-agent`, and `--spawn-charter` are fingerprinted:
+    cfg_base = [
+        "create",
+        "Configured spawn",
+        "--prompt",
+        "Run",
+        "--spawn",
+        "--async",
+        "--spawn-backend",
+        "bridge",
+        "--spawn-agent",
+        "worker-alpha",
+        "--spawn-charter",
+        "charter-v1",
+        "--key",
+        "sp-cfg-k1",
+    ]
+    assert cli.main(cfg_base) == 0
+    capsys.readouterr()
+    for variant in (
+        [
+            "--spawn-backend",
+            "bridge",
+            "--spawn-agent",
+            "worker-alpha",
+            "--spawn-charter",
+            "charter-v2",
+        ],
+        [
+            "--spawn-backend",
+            "bridge",
+            "--spawn-agent",
+            "worker-beta",
+            "--spawn-charter",
+            "charter-v1",
+        ],
+        [
+            "--spawn-backend",
+            "embody",
+            "--spawn-agent",
+            "worker-alpha",
+            "--spawn-charter",
+            "charter-v1",
+        ],
+    ):
+        # Rejects on same-host ledger:
+        assert (
+            cli.main(
+                [
+                    "create",
+                    "Configured spawn",
+                    "--prompt",
+                    "Run",
+                    "--spawn",
+                    "--async",
+                    *variant,
+                    "--key",
+                    "sp-cfg-k1",
+                ]
+            )
+            == 2
+        )
+        capsys.readouterr()
+        # Rejects on cross-host coordinator reconciliation too:
+        for db_file in durable.rglob("*.sqlite3*"):
+            db_file.unlink()
+        assert (
+            cli.main(
+                [
+                    "create",
+                    "Configured spawn",
+                    "--prompt",
+                    "Run",
+                    "--spawn",
+                    "--async",
+                    *variant,
+                    "--key",
+                    "sp-cfg-k1",
+                ]
+            )
+            == 2
+        )
+        capsys.readouterr()
 
+    # 4. Round 10b: Unkeyed `--dedup-key` adopted by `create --key`, followed by completion
+    #    and later unkeyed reuse, persists coordinator `keyed_create_requests` binding so
+    #    another host still replays the adopted task and rejects the newer unkeyed parameters:
+    unkeyed_orig = q.create_outcome(
+        "Adopted unkeyed",
+        repo="https://github.com/acme/control.git",
+        prompt="Adopted v1",
+        dedup_key="adopt-u-k1",
+    ).task
+    for db_file in durable.rglob("*.sqlite3*"):
+        db_file.unlink()
+    assert (
+        cli.main(["create", "Adopted unkeyed", "--prompt", "Adopted v1", "--key", "adopt-u-k1"])
+        == 0
+    )
+    adopted_out = json.loads(capsys.readouterr().out)
+    assert adopted_out["id"] == unkeyed_orig.id and adopted_out["replayed"] is True
 
+    # Mutate & complete `unkeyed_orig`, then reuse `adopt-u-k1` unkeyed:
+    q.claim_one("host-a:wt-a", task_id=unkeyed_orig.id)
+    q.yield_task(unkeyed_orig.id, worker_id="host-a:wt-a", note="env", exclude="worktree:wt-a")
+    q.claim_one("host-b:wt-b", task_id=unkeyed_orig.id)
+    q.start(unkeyed_orig.id, worker_id="host-b:wt-b")
+    q.complete(unkeyed_orig.id, worker_id="host-b:wt-b", result={"summary": "ok"})
+    unkeyed_reuse = q.create_outcome(
+        "Later unkeyed reuse",
+        repo="https://github.com/acme/control.git",
+        prompt="Later v2",
+        dedup_key="adopt-u-k1",
+    ).task
+    assert unkeyed_reuse.id != unkeyed_orig.id
 
+    for db_file in durable.rglob("*.sqlite3*"):
+        db_file.unlink()
+    assert (
+        cli.main(["create", "Adopted unkeyed", "--prompt", "Adopted v1", "--key", "adopt-u-k1"])
+        == 0
+    )
+    host2_adopt = json.loads(capsys.readouterr().out)
+    assert host2_adopt["id"] == unkeyed_orig.id and host2_adopt["replayed"] is True
 
+    for db_file in durable.rglob("*.sqlite3*"):
+        db_file.unlink()
+    assert (
+        cli.main(["create", "Later unkeyed reuse", "--prompt", "Later v2", "--key", "adopt-u-k1"])
+        == 2
+    )
+    capsys.readouterr()
+
+    # 5. Round 10c: Historical replay, refreshed-spawn replay, and uncertain reconciliation
+    #    all apply `qualify_task()` (`task_authority` + `claim_ref`) before caching and emitting:
+    assert (
+        cli.main(
+            ["--local", "create", "Qualified task", "--prompt", "Local auth", "--key", "qual-k1"]
+        )
+        == 0
+    )
+    q_fresh = json.loads(capsys.readouterr().out)
+    q_tid = str(q_fresh["id"])
+    assert q_fresh["task_authority"] == "local"
+    assert q_fresh["claim_ref"] == f"dispatch-local-task:{q_tid}"
+
+    # Cross-host historical replay with `--local` preserves `task_authority` + `claim_ref`
+    # both on immediate coordinator replay AND subsequent SQLite-WAL cache hit:
+    for db_file in durable.rglob("*.sqlite3*"):
+        db_file.unlink()
+    assert (
+        cli.main(
+            ["--local", "create", "Qualified task", "--prompt", "Local auth", "--key", "qual-k1"]
+        )
+        == 0
+    )
+    q_hist = json.loads(capsys.readouterr().out)
+    assert q_hist["replayed"] is True
+    assert q_hist["task_authority"] == "local"
+    assert q_hist["claim_ref"] == f"dispatch-local-task:{q_tid}"
+
+    assert (
+        cli.main(
+            ["--local", "create", "Qualified task", "--prompt", "Local auth", "--key", "qual-k1"]
+        )
+        == 0
+    )
+    q_cached = json.loads(capsys.readouterr().out)
+    assert q_cached["replayed"] is True
+    assert q_cached["task_authority"] == "local"
+    assert q_cached["claim_ref"] == f"dispatch-local-task:{q_tid}"
+
+    # Uncertain-ledger `_reconcile_coord` recovery with `--shared` also qualifies before caching:
+    monkeypatch.setenv("AGENT_DISPATCH_SHARED_URL", "http://127.0.0.1:4780")
+    assert (
+        cli.main(
+            [
+                "--shared",
+                "create",
+                "Shared qualified",
+                "--prompt",
+                "Central auth",
+                "--key",
+                "qual-shared-k1",
+            ]
+        )
+        == 0
+    )
+    qs_fresh = json.loads(capsys.readouterr().out)
+    qs_tid = str(qs_fresh["id"])
+    assert qs_fresh["task_authority"] == "central"
+
+    for db_file in durable.rglob("*.sqlite3*"):
+        db_file.unlink()
+    # Seed an `uncertain` receipt in the ledger and verify `_reconcile_coord` qualifies it:
+    from agent_dispatch._dispatch_key_ledger import (
+        DispatchKeyLedger,
+        prepare_normalized_create_request,
+    )
+    from agent_dispatch.cli_convergence import _resolve_coordinator_scope
+
+    sh_args = cli.build_parser().parse_args(
+        [
+            "--shared",
+            "create",
+            "Shared qualified",
+            "--prompt",
+            "Central auth",
+            "--key",
+            "qual-shared-k1",
+        ]
+    )
+    sh_norm, _ = prepare_normalized_create_request(
+        sh_args, cli, "https://github.com/acme/control.git"
+    )
+    assert sh_norm is not None
+    sh_scope = _resolve_coordinator_scope(sh_args, cli, "https://github.com/acme/control.git")
+    sh_ledger = DispatchKeyLedger()
+    sh_tok, _ = sh_ledger.acquire_or_wait(
+        sh_scope, "qual-shared-k1", DispatchKeyLedger.fingerprint(sh_norm)
+    )
+    sh_ledger.mark_uncertain(sh_scope, "qual-shared-k1", sh_tok, "simulated lost HTTP response")
+
+    assert (
+        cli.main(
+            [
+                "--shared",
+                "create",
+                "Shared qualified",
+                "--prompt",
+                "Central auth",
+                "--key",
+                "qual-shared-k1",
+            ]
+        )
+        == 0
+    )
+    qs_rec = json.loads(capsys.readouterr().out)
+    assert qs_rec["replayed"] is True
+    assert qs_rec["task_authority"] == "central"
+    assert qs_rec["claim_ref"] == f"dispatch-central-task:{qs_tid}"

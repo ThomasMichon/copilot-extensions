@@ -25,10 +25,12 @@ from ._dispatch_key_ledger import (
 )
 from ._dispatch_key_ledger import (
     ReconcileResult,
-    canonicalize_exclusive_key,
-    canonicalize_selector_list,
+    bind_existing_keyed_task,
     compare_normalized_create_request,
     lookup_historical_or_live_dedup,
+)
+from ._dispatch_key_ledger import (
+    prepare_normalized_create_request as _prepare_normalized_create_request,
 )
 
 if TYPE_CHECKING:
@@ -347,147 +349,6 @@ def _resolve_coordinator_scope(args: argparse.Namespace, core: Any, repo: str) -
     return f"create:{authority}:{'worker' if is_worker else 'cli'}:{endpoint}:{repo}"
 
 
-def _prepare_normalized_create_request(
-    args: argparse.Namespace,
-    core: Any,
-    repo: str,
-) -> tuple[dict[str, object] | None, int]:
-    """Validate and normalize all creation inputs into one canonical request dictionary."""
-    if getattr(args, "execution_mode", "legacy") == "coordination" and getattr(
-        args, "spawn", False
-    ):
-        print("agent-dispatch create: coordination tasks cannot use --spawn", file=sys.stderr)
-        return None, 2
-    from . import remote_dispatch
-
-    if remote_dispatch.is_cross_machine(args):
-        print(
-            "agent-dispatch create: --key is not supported with cross-machine --spawn; "
-            "enqueue with --target-machine without --spawn or run on the target coordinator",
-            file=sys.stderr,
-        )
-        return None, 2
-
-    payload_inline = getattr(args, "payload_inline", None)
-    producer_capability = getattr(args, "producer_capability", None)
-    if getattr(args, "remote_create_envelope", None):
-        if getattr(args, "payload_file", None) or payload_inline is not None:
-            print(
-                "agent-dispatch create: --remote-create-envelope cannot be "
-                "combined with --payload-file/--payload-inline",
-                file=sys.stderr,
-            )
-            return None, 2
-        try:
-            envelope = json.loads(core._read_payload_file(args.remote_create_envelope))
-        except (OSError, ValueError) as exc:
-            print(f"agent-dispatch create: invalid remote create envelope: {exc}", file=sys.stderr)
-            return None, 2
-        if (
-            not isinstance(envelope, dict)
-            or set(envelope) != {"payload", "producer_capability"}
-            or (envelope["payload"] is not None and not isinstance(envelope["payload"], str))
-            or not isinstance(envelope["producer_capability"], str)
-            or not envelope["producer_capability"]
-        ):
-            print(
-                "agent-dispatch create: remote create envelope must contain "
-                "exactly payload (string or null) and producer_capability (non-empty string)",
-                file=sys.stderr,
-            )
-            return None, 2
-        payload_inline = envelope["payload"]
-        producer_capability = envelope["producer_capability"]
-        args.payload_inline = payload_inline
-        args.producer_capability = producer_capability
-        args.remote_create_envelope = None
-    elif getattr(args, "payload_file", None):
-        payload_inline = core._read_payload_file(args.payload_file)
-        args.payload_inline = payload_inline
-        args.payload_file = None
-
-    claim_as: str | None = None
-    if getattr(args, "claim", False):
-        claim_as = core._owner_from_identity(args)
-        if claim_as is None:
-            print(
-                "agent-dispatch create --claim: could not resolve this worktree's "
-                "identity to claim as; run inside a worktree or pass --machine/--worktree.",
-                file=sys.stderr,
-            )
-            return None, 2
-
-    labels = list(getattr(args, "label", None) or [])
-    if getattr(args, "criteria_json", None):
-        try:
-            criteria = json.loads(args.criteria_json)
-        except ValueError as exc:
-            print(
-                f"agent-dispatch create: --criteria-json must be valid JSON: {exc}",
-                file=sys.stderr,
-            )
-            return None, 2
-        if not isinstance(criteria, list) or any(
-            not isinstance(item, str) or not item for item in criteria
-        ):
-            print(
-                "agent-dispatch create: --criteria-json must be a JSON array of non-empty strings",
-                file=sys.stderr,
-            )
-            return None, 2
-        labels.extend(criteria)
-
-    parse_aff = getattr(core, "_parse_affinity", None)
-    affinity = (
-        parse_aff(getattr(args, "affinity", None))
-        if callable(parse_aff)
-        else list(getattr(args, "affinity", None) or [])
-    )
-    norm_exclusive = canonicalize_exclusive_key(getattr(args, "exclusive_key", None))
-    if getattr(args, "supersede_exclusive_key", False) and norm_exclusive is None:
-        print(
-            "agent-dispatch create: --supersede-exclusive-key requires non-empty --exclusive-key",
-            file=sys.stderr,
-        )
-        return None, 2
-
-    normalized: dict[str, object] = {
-        "repo": repo,
-        "title": getattr(args, "title", None),
-        "prompt": getattr(args, "prompt", None),
-        "category": getattr(args, "category", "work") or "work",
-        "execution_mode": getattr(args, "execution_mode", "legacy") or "legacy",
-        "proposed": bool(getattr(args, "proposed", False)),
-        "requires": canonicalize_selector_list(list(getattr(args, "require", None) or [])),
-        "excludes": canonicalize_selector_list(list(getattr(args, "exclude", None) or [])),
-        "affinity": affinity,
-        "labels": labels,
-        "payload_ref": getattr(args, "payload_ref", None),
-        "payload_inline": payload_inline,
-        "target_machine": getattr(args, "target_machine", None),
-        "target_worktree": getattr(args, "target_worktree", None),
-        "target_repo": getattr(args, "target_repo", None),
-        "exclusive_key": norm_exclusive,
-        "supersede_exclusive_key": bool(getattr(args, "supersede_exclusive_key", False)),
-        "source": getattr(args, "source", None),
-        "origin_ref": getattr(args, "origin_ref", None),
-        "evaluator_ref": getattr(args, "evaluator_ref", None),
-        "require_verification": bool(getattr(args, "require_verification", False)),
-        "standing_parent_id": getattr(args, "standing_parent", None),
-        "producer_id": getattr(args, "producer_id", None),
-        "producer_generation": getattr(args, "producer_generation", None),
-        "producer_capability": producer_capability,
-        "producer_request_id": getattr(args, "producer_request_id", None),
-        "goal": getattr(args, "goal", None),
-        "done_criteria": getattr(args, "done_criteria", None),
-        "not_before": float(getattr(args, "not_before", None) or 0.0),
-        "claim": bool(getattr(args, "claim", False)),
-        "claim_as": claim_as,
-        "spawn": bool(getattr(args, "spawn", False) and not getattr(args, "proposed", False)),
-    }
-    return normalized, 0
-
-
 def _task_spawn_satisfied(task: Mapping[str, Any]) -> bool:
     from .queue_records import SpawnState
 
@@ -523,6 +384,8 @@ def run_keyed_or_tracked_create(
         return prep_rc
     args.dedup_key = clean_key
 
+    from .client_authority import qualify_task
+
     scope = _resolve_coordinator_scope(args, core, str(repo))
     fp = DispatchKeyLedger.fingerprint(normalized_req)
     spawn_requested = bool(normalized_req.get("spawn", False))
@@ -533,10 +396,21 @@ def run_keyed_or_tracked_create(
         "claim_as": normalized_req.get("claim_as"),
         "supersede_exclusive_key": bool(normalized_req.get("supersede_exclusive_key", False)),
         "spawn": spawn_requested,
+        "spawn_config": normalized_req.get("spawn_config"),
         "request_fingerprint": fp,
     }
     ledger = DispatchKeyLedger()
     title_hint = str(getattr(args, "title", "") or "")
+
+    def _enrich_replay(raw_task: Mapping[str, Any]) -> dict[str, Any]:
+        qualified = qualify_task(args, dict(raw_task))
+        enriched = dict(core._enrich(qualified))
+        if normalized_req.get("claim_as") is not None:
+            enriched["claimed_by_me"] = (
+                qualified.get("owner") == normalized_req["claim_as"]
+                and qualified.get("status") == "claimed"
+            )
+        return enriched
 
     def _reconcile_coord() -> ReconcileResult:
         with contextlib.suppress(Exception), core._client(args) as client:
@@ -555,9 +429,19 @@ def run_keyed_or_tracked_create(
                         "uncertain",
                         f"could not read existing payload for --key {clean_key!r}",
                     )
+                if found.get("id"):
+                    bound = bind_existing_keyed_task(
+                        client,
+                        repo=str(repo),
+                        idem_key=clean_key,
+                        task_id=str(found["id"]),
+                        request_fingerprint=fp,
+                    )
+                    if bound is not None:
+                        found = bound
                 if spawn_requested and not _task_spawn_satisfied(found):
                     return ("not_applied", None)
-                return ("applied", dict(core._enrich(found)))
+                return ("applied", _enrich_replay(found))
             if state == "absent":
                 return ("not_applied", None)
         return ("uncertain", f"could not reconcile --key {clean_key!r} with coordinator")
@@ -602,6 +486,21 @@ def run_keyed_or_tracked_create(
                     )
                     print(msg, file=sys.stderr)
                     return 2
+                if existing_task.get("id"):
+                    bound_task = bind_existing_keyed_task(
+                        client,
+                        repo=str(repo),
+                        idem_key=clean_key,
+                        task_id=str(existing_task["id"]),
+                        request_fingerprint=fp,
+                    )
+                    if bound_task is not None:
+                        existing_task = {
+                            **existing_task,
+                            "creation_intent": bound_task.get(
+                                "creation_intent", existing_task.get("creation_intent")
+                            ),
+                        }
                 matched_existing = existing_task
             elif hist_state != "absent":
                 ledger.release_uncommitted(scope, clean_key, token)
@@ -613,6 +512,14 @@ def run_keyed_or_tracked_create(
                 return 2
     except Exception as exc:
         ledger.release_uncommitted(scope, clean_key, token)
+        err_status = getattr(exc, "status_code", getattr(exc, "status", None))
+        if err_status == 409 and "idempotency_key_conflict" in str(exc):
+            print(
+                f"agent-dispatch create: idempotency --key {clean_key!r} was already "
+                "used with different parameters",
+                file=sys.stderr,
+            )
+            return 2
         print(
             f"agent-dispatch create: failed to reconcile --key {clean_key!r} "
             f"before create ({exc})",
@@ -635,18 +542,13 @@ def run_keyed_or_tracked_create(
                     refreshed = get_fn(str(matched_existing["id"]))
                     if isinstance(refreshed, dict):
                         matched_existing = refreshed
-            enriched_existing = dict(core._enrich(matched_existing))
+            enriched_existing = _enrich_replay(matched_existing)
             if bool(getattr(args, "_spawn_phase_settled", False)):
                 ledger.complete(scope, clean_key, token, enriched_existing)
             else:
                 ledger.release_uncommitted(scope, clean_key, token)
             return int(core._emit({**enriched_existing, "created": False, "replayed": True}))
-        enriched_existing = dict(core._enrich(matched_existing))
-        if normalized_req.get("claim_as") is not None:
-            enriched_existing["claimed_by_me"] = (
-                matched_existing.get("owner") == normalized_req["claim_as"]
-                and matched_existing.get("status") == "claimed"
-            )
+        enriched_existing = _enrich_replay(matched_existing)
         ledger.complete(scope, clean_key, token, enriched_existing)
         return int(core._emit({**enriched_existing, "created": False, "replayed": True}))
 
@@ -722,12 +624,17 @@ def run_keyed_or_tracked_create(
             )
             return 2
         if not settled:
-            if pending_completion is not None or not dispatched or err_status in (
-                400,
-                403,
-                404,
-                409,
-                422,
+            if (
+                pending_completion is not None
+                or not dispatched
+                or err_status
+                in (
+                    400,
+                    403,
+                    404,
+                    409,
+                    422,
+                )
             ):
                 ledger.release_uncommitted(scope, clean_key, token)
             else:
