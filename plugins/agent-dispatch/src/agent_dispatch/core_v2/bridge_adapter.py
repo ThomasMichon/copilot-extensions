@@ -59,8 +59,7 @@ def workspace_creation_caller_id(project: str, creation_key: str) -> str:
 
 def _is_connection_refused(exc: BaseException | None) -> bool:
     return isinstance(exc, ConnectionRefusedError) or (
-        isinstance(exc, urllib.error.URLError)
-        and isinstance(getattr(exc, "reason", None), ConnectionRefusedError)
+        isinstance(exc, urllib.error.URLError) and isinstance(getattr(exc, "reason", None), ConnectionRefusedError)
     )
 
 
@@ -616,27 +615,28 @@ class HttpKeyedBridgeClient:
         eff_args = tuple(str(a) for a in copilot_args) if copilot_args is not None else self._copilot_args
         created: Any = None
         for attempt_idx in range(2):
-            conn = self._require_workspace_creation_protocol(
-                require_directory_creation=bool(effective_dir or (resolved_wt_dir and replay_only)),
-                remote_target=is_remote if effective_dir else False,
-                replay_only=replay_only,
-            )
-            can_send_wt_dir = False
-            if resolved_wt_dir and not replay_only:
-                can_send_wt_dir = bool(
-                    conn.directory_creation_supported
-                    and self._is_local_target(target, project=project)
+            try:
+                conn = self._require_workspace_creation_protocol(
+                    require_directory_creation=bool(effective_dir or (resolved_wt_dir and replay_only)),
+                    remote_target=is_remote if effective_dir else False,
+                    replay_only=replay_only,
                 )
-                if require_worktree_dir and not can_send_wt_dir:
-                    raise BridgePreAdmissionError(
-                        "agent-bridge cannot apply local worktree target_dir for this target; "
-                        "refusing to silently drop persisted worktree target_dir"
+                can_send_wt_dir = False
+                if resolved_wt_dir and not replay_only:
+                    can_send_wt_dir = bool(
+                        conn.directory_creation_supported
+                        and self._is_local_target(target, project=project)
                     )
-            payload: dict[str, Any] = {
-                "caller_id": dedup_key,
-                "creation_key": dedup_key,
-                "force_new": False,
-            }
+                    if require_worktree_dir and not can_send_wt_dir:
+                        raise BridgePreAdmissionError(
+                            "agent-bridge cannot apply local worktree target_dir for this target; "
+                            "refusing to silently drop persisted worktree target_dir"
+                        )
+            except BridgeAdapterError as exc:
+                if attempt_idx > 0 and not isinstance(exc, BridgePreAdmissionError):
+                    raise BridgePreAdmissionError(str(exc)) from exc
+                raise
+            payload: dict[str, Any] = {"caller_id": dedup_key, "creation_key": dedup_key, "force_new": False}
             if target and not (target == "local" and effective_dir):
                 qualified_target = (
                     f"{project}@{target}" if project and "@" not in target else target

@@ -486,7 +486,7 @@ def test_http_bridge_client_revalidates_successor_capabilities_after_port_rotati
         return _FakeHttpResponse(201, json.dumps({"session_id": "should-never-post"}).encode())
 
     client = HttpKeyedBridgeClient(config_dir=tmp_path, http_opener=opener)
-    with pytest.raises(BridgeAdapterError, match="protocol 34"):
+    with pytest.raises(BridgePreAdmissionError, match="protocol 34"):
         client.ensure_session(
             dedup_key="dispatch:t-rot:attempt:1",
             target="reviewer",
@@ -576,4 +576,48 @@ def test_ineligible_backlog_prefix_does_not_starve_supersession_or_recovery(
     assert store.get_task(t_sup_elig.id).status is TaskStatusV2.ABANDONED  # type: ignore[union-attr]
     assert t_rec_elig.id in rep.recovered_dead_letters
     assert t_rec_elig.id in rep.dispatched
+    store.close()
+
+
+def test_empty_string_dedup_key_occupant_blocks_recovery_and_events_index_exists(
+    tmp_path: Path,
+) -> None:
+    """Empty-string dedup_key='' participates in the unique index and must block recovery,
+    and standalone TaskStoreV2 DBs index task_events(task_id, id) for recovery scans."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _RecoverableFakeBridge()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        target="reviewer",
+        dead_letter_recovery_cooldown_seconds=60.0,
+    )
+
+    # Verify standalone V2 schema creates idx_task_events_task and SQLite uses it.
+    plan_rows = store._conn.execute(
+        "EXPLAIN QUERY PLAN "
+        "SELECT 1 FROM task_events WHERE task_id = 't-1' AND note LIKE '%retained_worktree=%'"
+    ).fetchall()
+    plan_text = " ".join(str(r["detail"]) for r in plan_rows)
+    assert "idx_task_events_task" in plan_text
+
+    # Older queued sibling + newer dead_letter task both with dedup_key="" must not IntegrityError.
+    t_dl = store.create_task(repo="org/repo", dedup_key="", prompt="dl", now=200.0).task
+    with store._lock:
+        store._conn.execute(
+            "UPDATE tasks SET status = 'dead_letter', updated_at = 210.0 WHERE id = ?",
+            (t_dl.id,),
+        )
+        store._conn.execute(
+            "INSERT INTO tasks (id, repo, dedup_key, status, prompt, payload, created_at, updated_at) "
+            "VALUES ('t-empty-queued', 'org/repo', '', 'queued', 'q', '{}', 50.0, 50.0)"
+        )
+        store._conn.commit()
+
+    rep = sup.run_cycle(now=500.0)
+    assert t_dl.id not in rep.recovered_dead_letters
+    assert store.get_task(t_dl.id).status is TaskStatusV2.DEAD_LETTER  # type: ignore[union-attr]
+    assert "t-empty-queued" in rep.dispatched
     store.close()

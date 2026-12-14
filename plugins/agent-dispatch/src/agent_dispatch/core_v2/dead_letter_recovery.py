@@ -92,10 +92,10 @@ def _find_active_occupant(
     *,
     task_id: str,
     repo: str,
-    dedup_key: str,
+    dedup_key: str | None,
 ) -> str | None:
     """Return any sibling currently occupying the unique ``(repo, dedup_key)`` index."""
-    if not dedup_key:
+    if dedup_key is None:
         return None
     row = conn.execute(
         "SELECT id FROM tasks WHERE repo = ? AND dedup_key = ? AND id != ? "
@@ -111,11 +111,11 @@ def _find_newer_superseding_sibling(
     *,
     task_id: str,
     repo: str,
-    dedup_key: str,
+    dedup_key: str | None,
     created_at: float,
 ) -> str | None:
     """Return a newer active or completed sibling for ``(repo, dedup_key)``, if any."""
-    if not dedup_key:
+    if dedup_key is None:
         return None
     row = conn.execute(
         f"SELECT id FROM tasks WHERE repo = ? AND dedup_key = ? AND id != ? "  # noqa: S608
@@ -204,7 +204,7 @@ def _list_superseded_dead_letter_candidates(
             "tasks.created_at, tasks.updated_at "
             "FROM tasks "
             "WHERE tasks.status = 'dead_letter' "
-            "AND tasks.dedup_key IS NOT NULL AND tasks.dedup_key != '' "
+            "AND tasks.dedup_key IS NOT NULL "
             "AND (? IS NULL OR tasks.repo = ?) "
             "AND (? IS NULL OR tasks.target = ? OR tasks.target IS NULL) "
             f"{v2_sql}"
@@ -297,7 +297,7 @@ def _list_recoverable_dead_letter_candidates(
             f"{cursor_sql}"
             "AND NOT EXISTS ("
             "  SELECT 1 FROM tasks sib "
-            "  WHERE tasks.dedup_key IS NOT NULL AND tasks.dedup_key != '' "
+            "  WHERE tasks.dedup_key IS NOT NULL "
             "    AND sib.repo = tasks.repo "
             "    AND sib.dedup_key = tasks.dedup_key "
             "    AND sib.id != tasks.id "
@@ -368,13 +368,13 @@ def reconcile_superseded_dead_letters(
         )
         for row in candidates:
             tid = str(row["id"])
-            dk = str(row["dedup_key"] or "")
-            if not dk or _has_retained_workspace_or_rejection(store._conn, tid):
+            dk = row["dedup_key"]
+            if dk is None or _has_retained_workspace_or_rejection(store._conn, tid):
                 continue
             store._conn.execute("BEGIN IMMEDIATE")
             try:
                 cur = store._select_task(tid)
-                if cur is None or cur.status is not TaskStatusV2.DEAD_LETTER:
+                if cur is None or cur.status is not TaskStatusV2.DEAD_LETTER or cur.dedup_key is None:
                     store._conn.execute("COMMIT")
                     continue
                 if _has_retained_workspace_or_rejection(store._conn, tid):
@@ -384,7 +384,7 @@ def reconcile_superseded_dead_letters(
                     store._conn,
                     task_id=tid,
                     repo=cur.repo,
-                    dedup_key=dk,
+                    dedup_key=cur.dedup_key,
                     created_at=cur.created_at,
                 )
                 if newer_id is None:
@@ -491,7 +491,7 @@ def recover_dead_letter_tasks(
                 if (ts - cur_updated) < eff_cooldown:
                     store._conn.execute("COMMIT")
                     continue
-                if cur.dedup_key and (
+                if cur.dedup_key is not None and (
                     _find_active_occupant(
                         store._conn, task_id=tid, repo=cur.repo, dedup_key=cur.dedup_key
                     )
