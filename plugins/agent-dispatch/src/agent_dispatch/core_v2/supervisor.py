@@ -35,9 +35,8 @@ from .store import (
     TaskStoreV2,
 )
 from .dead_letter_recovery import (
-    bridge_is_healthy,
     reconcile_superseded_dead_letters,
-    recover_dead_letter_tasks,
+    run_dead_letter_recovery_pass,
 )
 from .supervisor_rounds import _SupervisorRoundsMixin
 from .supervisor_submitted import _SupervisorSubmittedMixin
@@ -150,6 +149,8 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
         self._max_dead_letter_recoveries = (
             int(max_dead_letter_recoveries) if max_dead_letter_recoveries is not None else None
         )
+        self._dead_letter_health_next_probe: float = 0.0
+        self._dead_letter_health_failures: int = 0
         self._idle_nudge_cooldown_seconds = 180.0
         self._max_idle_nudges = 3
         self._idle_nudge_last: dict[str, float] = {}
@@ -740,22 +741,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
             return report
 
         # 4-pre. Self-heal eligible unsuperseded dead_letter tasks after cooldown when Bridge is healthy.
-        if self._dead_letter_recovery_cooldown_seconds is not None:
-            report.recovered_dead_letters.extend(
-                recover_dead_letter_tasks(
-                    self._store,
-                    supervisor_id=self._supervisor_id,
-                    repo=self._repo,
-                    target=self._scope_target,
-                    machine=self._machine,
-                    labels=self._labels,
-                    only_v2_managed=self._only_v2_managed,
-                    cooldown_seconds=self._dead_letter_recovery_cooldown_seconds,
-                    max_recoveries=self._max_dead_letter_recoveries,
-                    bridge_ready_fn=lambda: bridge_is_healthy(self._bridge),
-                    now=ts,
-                )
-            )
+        run_dead_letter_recovery_pass(self, ts=ts, report=report)
 
         # 4a. Retry due unresolved launches first (they already hold a concurrency slot),
         # then resume capacity-gated rejected submissions, then dispatch fresh queued tasks.

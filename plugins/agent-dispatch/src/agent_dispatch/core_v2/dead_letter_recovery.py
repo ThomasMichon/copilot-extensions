@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import time
+import urllib.request
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -29,15 +31,41 @@ _MAX_RECOVERIES_PER_CYCLE = 8
 _MAX_SUPERSESSIONS_PER_CYCLE = 32
 
 
-def bridge_is_healthy(bridge: Any) -> bool:
-    """Return True when ``bridge`` passes a live health probe (or does not expose one)."""
+_HEALTH_PROBE_TIMEOUT_S = 2.0
+
+
+def bridge_is_healthy(bridge: Any, *, timeout_s: float = _HEALTH_PROBE_TIMEOUT_S) -> bool:
+    """Return True when ``bridge`` passes a short-budget live health probe."""
     check_fn = getattr(bridge, "check_health", None)
     if callable(check_fn):
         return bool(check_fn())
+    conn_fn = getattr(bridge, "_connection", None)
+    opener_fn = getattr(bridge, "_http_opener", None)
+    if callable(conn_fn) and callable(opener_fn):
+        from .bridge_adapter import build_authorization_header
+
+        budget = max(0.25, float(timeout_s))
+        try:
+            conn = conn_fn()
+            req = urllib.request.Request(f"{conn.base_url}/health", method="GET")
+            req.add_header("Authorization", build_authorization_header(conn.token))
+            req.add_header("Accept", "application/json")
+            resp = opener_fn(req, budget)
+            try:
+                status = int(getattr(resp, "status", 200))
+                raw = resp.read()
+            finally:
+                resp.close()
+            return status == 200 and isinstance(json.loads(raw.decode("utf-8", errors="replace")), dict)
+        except Exception:
+            inv = getattr(bridge, "_invalidate_connection", None)
+            if callable(inv):
+                inv()
+            return False
     req_fn = getattr(bridge, "_request_json", None)
     if callable(req_fn):
         try:
-            code, payload = req_fn("GET", "/health")
+            code, payload = req_fn("GET", "/health", retry_on_conn_refresh=False)
             return code == 200 and isinstance(payload, dict)
         except Exception:
             return False
@@ -544,3 +572,41 @@ def recover_dead_letter_tasks(
     if recovered:
         log.info("Self-healed %d dead_letter task(s) back to queued", len(recovered))
     return recovered
+
+
+def run_dead_letter_recovery_pass(
+    supervisor: Any,
+    *,
+    ts: float,
+    report: Any,
+) -> None:
+    """Run bounded dead-letter self-healing with supervisor-owned Bridge health probe backoff."""
+    cooldown = supervisor._dead_letter_recovery_cooldown_seconds
+    if cooldown is None or ts < supervisor._dead_letter_health_next_probe:
+        return
+
+    def _probe_bridge_health() -> bool:
+        if bridge_is_healthy(supervisor._bridge):
+            supervisor._dead_letter_health_failures = 0
+            supervisor._dead_letter_health_next_probe = 0.0
+            return True
+        fails = supervisor._dead_letter_health_failures + 1
+        supervisor._dead_letter_health_failures = fails
+        supervisor._dead_letter_health_next_probe = ts + min(300.0, 15.0 * (2 ** min(fails - 1, 5)))
+        return False
+
+    report.recovered_dead_letters.extend(
+        recover_dead_letter_tasks(
+            supervisor._store,
+            supervisor_id=supervisor._supervisor_id,
+            repo=supervisor._repo,
+            target=supervisor._scope_target,
+            machine=supervisor._machine,
+            labels=supervisor._labels,
+            only_v2_managed=supervisor._only_v2_managed,
+            cooldown_seconds=cooldown,
+            max_recoveries=supervisor._max_dead_letter_recoveries,
+            bridge_ready_fn=_probe_bridge_health,
+            now=ts,
+        )
+    )

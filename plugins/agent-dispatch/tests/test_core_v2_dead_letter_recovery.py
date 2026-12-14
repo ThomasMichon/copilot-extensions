@@ -227,10 +227,10 @@ def test_dead_letter_self_heals_after_cooldown_when_bridge_healthy(tmp_path: Pat
     assert rep_unhealthy.recovered_dead_letters == []
     assert store.get_task(t.id).status is TaskStatusV2.DEAD_LETTER  # type: ignore[union-attr]
 
-    # Once Bridge is healthy again past cooldown: self-heals to queued and dispatches!
+    # Once Bridge is healthy again past cooldown + health-probe backoff: self-heals and dispatches!
     bridge.healthy = True
     bridge.fail_ensure_with = None
-    rep_heal = sup.run_cycle(now=1405.0)
+    rep_heal = sup.run_cycle(now=1420.0)
     assert rep_heal.recovered_dead_letters == [t.id]
     assert rep_heal.dispatched == [t.id]
     healed = store.get_task(t.id)
@@ -620,4 +620,112 @@ def test_empty_string_dedup_key_occupant_blocks_recovery_and_events_index_exists
     assert t_dl.id not in rep.recovered_dead_letters
     assert store.get_task(t_dl.id).status is TaskStatusV2.DEAD_LETTER  # type: ignore[union-attr]
     assert "t-empty-queued" in rep.dispatched
+    store.close()
+
+
+def test_failed_health_probe_backs_off_and_uses_short_timeout_budget(tmp_path: Path) -> None:
+    """Repeated unhealthy cycles must back off instead of re-probing Bridge every cycle,
+    and HttpKeyedBridgeClient health probes must use a short <= 2s timeout."""
+    from agent_dispatch.core_v2.dead_letter_recovery import bridge_is_healthy
+
+    seen_timeouts: list[float] = []
+
+    def slow_opener(_req: urllib.request.Request, timeout: float) -> _FakeHttpResponse:
+        seen_timeouts.append(timeout)
+        raise TimeoutError("bridge unresponsive")
+
+    http_client = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:45865",
+        token="tok",
+        timeout_s=30.0,
+        http_opener=slow_opener,
+    )
+    assert bridge_is_healthy(http_client) is False
+    assert len(seen_timeouts) == 1
+    assert seen_timeouts[0] <= 2.0
+
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    probe_calls = {"n": 0}
+
+    class _CountingUnhealthyBridge(_RecoverableFakeBridge):
+        def check_health(self) -> bool:
+            probe_calls["n"] += 1
+            return self.healthy
+
+    bridge = _CountingUnhealthyBridge()
+    bridge.healthy = False
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        target="reviewer",
+        dead_letter_recovery_cooldown_seconds=60.0,
+    )
+    t = store.create_task(repo="org/repo", dedup_key="pr:bo", prompt="p", now=100.0).task
+    with store._lock:
+        store._conn.execute(
+            "UPDATE tasks SET status = 'dead_letter', updated_at = 110.0 WHERE id = ?",
+            (t.id,),
+        )
+        store._conn.commit()
+
+    # Cycle at t=200 probes once and fails -> sets 15s backoff (until t=215).
+    sup.run_cycle(now=200.0)
+    assert probe_calls["n"] == 1
+    # Cycles within backoff window do NOT re-probe Bridge!
+    sup.run_cycle(now=205.0)
+    sup.run_cycle(now=210.0)
+    assert probe_calls["n"] == 1
+    # Cycle after backoff elapses probes again (and now fails -> 30s backoff until t=246).
+    sup.run_cycle(now=216.0)
+    assert probe_calls["n"] == 2
+    sup.run_cycle(now=230.0)
+    assert probe_calls["n"] == 2
+    # Once healthy and past backoff, recovers cleanly.
+    bridge.healthy = True
+    rep = sup.run_cycle(now=250.0)
+    assert probe_calls["n"] == 3
+    assert rep.recovered_dead_letters == [t.id]
+    store.close()
+
+
+def test_recovery_queries_use_dedup_and_events_indexes_over_large_history(tmp_path: Path) -> None:
+    """Sibling and audit-history subqueries use indexes instead of scanning repository history."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    with store._lock:
+        for i in range(250):
+            store._conn.execute(
+                "INSERT INTO tasks (id, repo, dedup_key, status, prompt, payload, created_at, updated_at) "
+                "VALUES (?, 'org/repo', ?, 'completed', 'p', '{}', ?, ?)",
+                (f"hist-{i}", f"pr:hist:{i}", float(i), float(i)),
+            )
+            store._conn.execute(
+                "INSERT INTO task_events (task_id, ts, from_status, to_status, worker, note) "
+                "VALUES (?, ?, 'started', 'completed', 'sup-1', 'done')",
+                (f"hist-{i}", float(i)),
+            )
+        store._conn.commit()
+
+    sib_plan = " ".join(
+        str(r["detail"])
+        for r in store._conn.execute(
+            "EXPLAIN QUERY PLAN "
+            "SELECT id FROM tasks WHERE repo = 'org/repo' AND dedup_key = 'pr:hist:10' "
+            "AND id != 'x' AND status IN ('completed') AND created_at > 5.0"
+        ).fetchall()
+    )
+    assert "idx_tasks_repo_dedup_created" in sib_plan
+    assert "SCAN tasks" not in sib_plan
+
+    ev_plan = " ".join(
+        str(r["detail"])
+        for r in store._conn.execute(
+            "EXPLAIN QUERY PLAN "
+            "SELECT COUNT(*) FROM task_events WHERE task_id = 'hist-10' "
+            "AND note LIKE 'self_heal_dead_letter:%'"
+        ).fetchall()
+    )
+    assert "idx_task_events_task" in ev_plan
+    assert "SCAN task_events" not in ev_plan
     store.close()
