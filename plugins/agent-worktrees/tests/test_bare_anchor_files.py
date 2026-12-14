@@ -291,16 +291,32 @@ def test_behind_index_with_dirty_worktree_refuses(upstream: Path, tmp_path: Path
 def test_behind_index_with_collision_refuses(upstream: Path, tmp_path: Path) -> None:
     anchor = _make_anchor(upstream, tmp_path / "anchor")
     middle = _commit(upstream, "second", {"build.log": "upstream\n"}, force=True)
-    _commit(upstream, "third", {"README.md": "v3\n"})
+    latest = _commit(upstream, "third", {"README.md": "v3\n"})
     _git(anchor, "fetch", "--quiet", "origin")
     _git(anchor, "update-ref", "refs/heads/main", middle)
     (anchor / "build.log").write_text("local ignored\n", encoding="utf-8")
+    # Alter README.md's stat mtime (still before the reflog advance) so a
+    # real-index `update-index --refresh` would rewrite `.git/index`.
+    log_ns = (anchor / ".git" / "logs" / "refs" / "heads" / "main").lstat().st_mtime_ns
+    older_ns = log_ns - 5_000_000_000
+    os.utime(anchor / "README.md", ns=(older_ns, older_ns))
+    orig_index_ns = (anchor / ".git" / "index").lstat().st_mtime_ns
 
     state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
 
     assert (state, _ref(anchor)) == ("skipped", middle)
     assert detail.endswith("files=collision")
     assert _read(anchor / "build.log") == "local ignored\n"
+    assert (anchor / ".git" / "index").lstat().st_mtime_ns == orig_index_ns
+
+    # Removing the obstructing file and retrying must recover cleanly instead
+    # of failing with stale-index.
+    (anchor / "build.log").unlink()
+    state2, detail2 = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+    assert (state2, detail2) == ("synced", "main; files=refreshed")
+    assert _ref(anchor) == latest
+    assert _read(anchor / "README.md") == "v3\n"
+    assert _read(anchor / "build.log") == "upstream\n"
 
 
 def test_stale_index(upstream: Path, tmp_path: Path) -> None:

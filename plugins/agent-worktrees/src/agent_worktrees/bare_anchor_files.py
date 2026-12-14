@@ -15,7 +15,9 @@ Split out of ``bare_anchor_sync.py`` to keep each module within its size cap.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 from . import git_ops
@@ -67,6 +69,26 @@ def _work(
     return _git(
         path, "--no-optional-locks", "-c", "core.bare=false",
         "--git-dir", str(git_dir), "--work-tree", path, *args, no_hooks=no_hooks,
+    )
+
+
+def _work_with_index(
+    path: str, git_dir: Path, index_file: Path, *args: str, no_hooks: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Run git against a disposable copy of the anchor's index so precheck
+    probes never mutate ``.git/index`` or its recovery timestamp."""
+    env = git_ops.repository_identity_env(preserve_credentials=git_ops.credential_config_scoped())
+    env["GIT_INDEX_FILE"] = str(index_file)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    prefix = ["-c", f"core.hooksPath={git_ops._NO_HOOKS_PATH}"] if no_hooks else []
+    cmd = [
+        git_ops.resolve_git(env=env, cwd=path), *prefix,
+        "-c", "core.bare=false", "--git-dir", str(git_dir), "--work-tree", path, *args,
+    ]
+    creationflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0
+    return subprocess.run(
+        cmd, cwd=path, env=env, capture_output=True, text=True, check=False,
+        encoding="utf-8", errors="replace", creationflags=creationflags,
     )
 
 
@@ -264,24 +286,28 @@ def precheck(
     if matched is None:
         return STALE_INDEX
     base, cutoff_ns, strict, index_stamp_ns = matched
-    # Re-stat the index first: plumbing diff-files and read-tree -u compare
-    # cached stat data, so an untouched-but-restatted file would otherwise
-    # read as modified. Content changes still show up below.
-    _git(
-        path, "-c", "core.bare=false", "--git-dir", str(git_dir), "--work-tree", path,
-        "update-index", "-q", "--refresh", no_hooks=no_hooks,
-    )
-    if _work(path, git_dir, "diff-files", "--quiet", no_hooks=no_hooks).returncode != 0:
-        return DIRTY
-    if cutoff_ns is not None and not _files_predate_advance(
-        path, base, old, cutoff_ns, strict, index_stamp_ns, no_hooks=no_hooks,
-    ):
-        return STALE_INDEX
-    # No --exclude-per-directory: untracked paths in the way refuse here.
-    if _work(
-        path, git_dir, "read-tree", "-m", "-u", "-n", base, new, no_hooks=no_hooks,
-    ).returncode != 0:
-        return COLLISION
+    # Probe dirty and dry-run merge against a disposable copy of the index so
+    # `update-index --refresh` never rewrites `.git/index` or alters its
+    # recovery timestamp if a later check (such as a collision) refuses.
+    with tempfile.TemporaryDirectory(prefix="aw-bare-precheck-") as tmp_dir:
+        tmp_index = Path(tmp_dir) / "index"
+        shutil.copy2(git_dir / "index", tmp_index)
+        _work_with_index(
+            path, git_dir, tmp_index, "update-index", "-q", "--refresh", no_hooks=no_hooks,
+        )
+        if _work_with_index(
+            path, git_dir, tmp_index, "diff-files", "--quiet", no_hooks=no_hooks,
+        ).returncode != 0:
+            return DIRTY
+        if cutoff_ns is not None and not _files_predate_advance(
+            path, base, old, cutoff_ns, strict, index_stamp_ns, no_hooks=no_hooks,
+        ):
+            return STALE_INDEX
+        # No --exclude-per-directory: untracked paths in the way refuse here.
+        if _work_with_index(
+            path, git_dir, tmp_index, "read-tree", "-m", "-u", "-n", base, new, no_hooks=no_hooks,
+        ).returncode != 0:
+            return COLLISION
     # Current git treats IGNORED files as expendable even without
     # --exclude-per-directory, so a local path that a newly tracked one would
     # overwrite or remove is refused explicitly.
@@ -367,6 +393,12 @@ def refresh(
     base = _resolve_index_base(path, git_dir, old, branch=branch, no_hooks=no_hooks)
     if base is None:
         return f"{REFRESH_FAILED}:index does not match expected ancestor"
+    # Re-stat the real index now that precheck has passed: precheck probed a
+    # disposable index copy so stat-only drift was left untouched there.
+    _git(
+        path, "-c", "core.bare=false", "--git-dir", str(git_dir), "--work-tree", path,
+        "update-index", "-q", "--refresh", no_hooks=no_hooks,
+    )
     result = _work(path, git_dir, "read-tree", "-m", "-u", base, new, no_hooks=no_hooks)
     if result.returncode != 0:
         return f"{REFRESH_FAILED}:{_tail(result)}"
