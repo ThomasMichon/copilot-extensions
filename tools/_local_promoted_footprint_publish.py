@@ -15,6 +15,7 @@ non-exchange filesystems (zero missing-directory window, zero symlinks).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import json
 import os
@@ -22,6 +23,7 @@ from pathlib import Path
 import shutil
 import sys
 import time
+from typing import Any
 import uuid
 
 _TOOLS_DIR = Path(__file__).resolve().parent
@@ -45,6 +47,7 @@ class _DirRecord:
     name: str
     had_prior: bool
     used_exchange: bool
+    backup_path: Path | None = None
 
 
 @dataclass
@@ -69,6 +72,7 @@ class ConstantTargetTransaction:
     files: list[_FileRecord] = field(default_factory=list)
     committed: bool = False
     rolled_back: bool = False
+    retained_paths: list[Path] = field(default_factory=list)
 
     def commit(self, *, save_backup: bool = True) -> Path | None:
         """Finalize after selector replacement; optionally archive prior snapshot for rollback."""
@@ -107,7 +111,7 @@ class ConstantTargetTransaction:
 
         for dir_rec in reversed(self.dirs):
             live_dir = self.target / dir_rec.name
-            backup_dir = self.backup_staging / dir_rec.name
+            backup_dir = dir_rec.backup_path or (self.backup_staging / dir_rec.name)
             try:
                 if not dir_rec.had_prior:
                     if os.path.lexists(live_dir):
@@ -123,6 +127,8 @@ class ConstantTargetTransaction:
                     else:
                         _fs.rename_directory(backup_dir, live_dir, deadline=cleanup_deadline)
             except Exception as exc:  # noqa: BLE001
+                if dir_rec.had_prior and os.path.lexists(backup_dir):
+                    self.retained_paths.append(backup_dir)
                 errors.append(exc)
 
         for file_rec in reversed(self.files):
@@ -254,18 +260,32 @@ def begin_constant_target_mirror(
                 if os.path.lexists(src_dir):
                     src_stat = src_dir.lstat()
                     if (src_stat.st_dev, src_stat.st_ino) == live_identity_before:
-                        # Exchange completed before interruption; preserve old live tree for rollback.
-                        _fs.rename_directory(src_dir, backup_staging / name, deadline=deadline)
-                        txn.dirs.append(_DirRecord(name=name, had_prior=True, used_exchange=True))
+                        # Record rollback ownership immediately at src_dir before attempting any move.
+                        rec = _DirRecord(
+                            name=name, had_prior=True, used_exchange=True, backup_path=src_dir,
+                        )
+                        txn.dirs.append(rec)
+                        try:
+                            _fs.rename_directory(src_dir, backup_staging / name, deadline=deadline)
+                            rec.backup_path = backup_staging / name
+                        except BaseException:
+                            pass
                 raise
 
             if exchanged:
-                # src_dir now atomically holds the previous live dst_dir; move into backup_staging.
+                # Record rollback ownership immediately at src_dir so a failed move never loses the old tree.
+                rec = _DirRecord(
+                    name=name, had_prior=True, used_exchange=True, backup_path=src_dir,
+                )
+                txn.dirs.append(rec)
                 _fs.rename_directory(src_dir, backup_staging / name, deadline=deadline)
-                txn.dirs.append(_DirRecord(name=name, had_prior=True, used_exchange=True))
+                rec.backup_path = backup_staging / name
             else:
-                shutil.copytree(dst_dir, backup_staging / name, symlinks=False)
-                txn.dirs.append(_DirRecord(name=name, had_prior=True, used_exchange=False))
+                backup_dst = backup_staging / name
+                shutil.copytree(dst_dir, backup_dst, symlinks=False)
+                txn.dirs.append(
+                    _DirRecord(name=name, had_prior=True, used_exchange=False, backup_path=backup_dst)
+                )
                 _publish._sync_directory_in_place(src_dir, dst_dir, deadline=deadline)
 
         for name in file_names:
@@ -301,4 +321,174 @@ def begin_constant_target_mirror(
             txn.rollback()
         except Exception:  # noqa: BLE001
             pass
+        if not txn.rolled_back:
+            for dir_rec in txn.dirs:
+                if (
+                    dir_rec.had_prior
+                    and dir_rec.backup_path is not None
+                    and os.path.lexists(dir_rec.backup_path)
+                    and dir_rec.backup_path not in txn.retained_paths
+                ):
+                    txn.retained_paths.append(dir_rec.backup_path)
         raise
+
+
+def verify_staged_marketplace_for_restore(
+    staged: Path,
+    manifest: dict[str, object],
+    *,
+    deadline: float,
+) -> None:
+    """Verify staged backup marketplace catalog and file digests before restoring live target."""
+    import _local_promoted_marketplace as _marketplace
+
+    marketplace_dir = manifest.get("marketplace_dir")
+    source_commit = manifest.get("source_commit")
+    source_tree = manifest.get("source_tree")
+    composition_tree = manifest.get("composition_tree")
+    if (
+        not isinstance(source_commit, str)
+        or not isinstance(source_tree, str)
+        or not isinstance(composition_tree, str)
+    ):
+        raise _fs.LocalPromotionError("Rollback backup manifest is missing source/composition provenance")
+    if marketplace_dir is None:
+        _marketplace.verify_marketplace(
+            staged,
+            source_commit=source_commit,
+            source_tree=source_tree,
+            composition_tree=composition_tree,
+            expected_plugins=None,
+            deadline=deadline,
+        )
+        return
+    market_root = staged / _marketplace.MARKETPLACE_DIR
+    manifest_files = [
+        rel for rel in _marketplace._MARKETPLACE_JSON_CANDIDATES if (market_root / rel).is_file()
+    ]
+    if not manifest_files:
+        raise _fs.LocalPromotionError(f"Rollback backup marketplace is missing marketplace.json: {market_root}")
+    expected = _marketplace._parse_marketplace_plugins(
+        (market_root / manifest_files[0]).read_text(encoding="utf-8"), label=manifest_files[0],
+    )
+    for secondary in manifest_files[1:]:
+        if (
+            _marketplace._parse_marketplace_plugins(
+                (market_root / secondary).read_text(encoding="utf-8"), label=secondary,
+            )
+            != expected
+        ):
+            raise _fs.LocalPromotionError("Rollback backup marketplace catalogs disagree")
+    _marketplace.verify_marketplace(
+        staged,
+        source_commit=source_commit,
+        source_tree=source_tree,
+        composition_tree=composition_tree,
+        expected_plugins=expected,
+        deadline=deadline,
+    )
+
+
+def restore_constant_target(
+    output: Path,
+    backup_dir: Path,
+    *,
+    validator: Any,
+    verify_contents: Callable[..., Any],
+    project_key_for_component: Callable[[str], str],
+    replace_selector: Callable[[Path, Path], None],
+    selector_confirms_unpublished: Callable[[Path, tuple[int, int] | None], bool],
+    deadline: float,
+) -> dict[str, Any]:
+    """Transactionally restore constant-target ``output`` from a verified rollback backup."""
+    preparation._remaining(deadline)
+    target = output.absolute()
+    backup = backup_dir.absolute()
+    _fs.ordinary(target)
+    _fs.ordinary(backup)
+    if not backup.is_dir():
+        raise _fs.LocalPromotionError(f"Rollback backup directory does not exist: {backup}")
+    validated = validator.validate_promoted_directory(backup, deadline=deadline)
+    if validated.get("kind") != _fs.LOCAL_KIND:
+        raise _fs.LocalPromotionError(f"Rollback backup is not a {_fs.LOCAL_KIND} footprint: {backup}")
+    backup_manifest = validated.get("manifest")
+    if not isinstance(backup_manifest, dict) or backup_manifest.get("generation_dir") is not None:
+        raise _fs.LocalPromotionError(
+            f"Rollback backup must be a constant-target footprint without generation_dir: {backup}"
+        )
+    raw_apps = backup_manifest.get("apps")
+    raw_components = backup_manifest.get("components")
+    if (
+        not isinstance(raw_apps, list)
+        or not isinstance(raw_components, list)
+        or not all(isinstance(item, str) for item in (*raw_apps, *raw_components))
+    ):
+        raise _fs.LocalPromotionError(f"Rollback backup manifest lacks valid apps/components: {backup}")
+    selected_apps = tuple(raw_apps)
+    expected_project_keys = frozenset(project_key_for_component(comp) for comp in raw_components)
+
+    lock_path = target.parent / f".{target.name}.promote.lock"
+    with _fs.promotion_lock(lock_path, deadline=deadline):
+        _fs.assert_safe_replace_target(target)
+        staged = target.parent / f".{target.name}.restore-{uuid.uuid4().hex[:12]}"
+        temp_manifest: Path | None = None
+        temp_manifest_identity: tuple[int, int] | None = None
+        mirror_txn: ConstantTargetTransaction | None = None
+        published = False
+        try:
+            shutil.copytree(backup, staged, symlinks=False)
+            _fs.ordinary_tree(staged, deadline=deadline)
+            verify_contents(
+                staged,
+                selected_apps=selected_apps,
+                expected_project_keys=expected_project_keys,
+                source_commit=backup_manifest["source_commit"],
+                source_tree=backup_manifest["source_tree"],
+                deadline=deadline,
+            )
+            verify_staged_marketplace_for_restore(staged, backup_manifest, deadline=deadline)
+            has_marketplace = backup_manifest.get("marketplace_dir") is not None
+            with _fs.hold_footprint_lease(target, exclusive=True, deadline=deadline):
+                try:
+                    if not os.path.lexists(target):
+                        preparation._private_output_directory(target)
+                    mirror_txn = begin_constant_target_mirror(
+                        target, staged, has_marketplace=has_marketplace, deadline=deadline,
+                    )
+                    temp_manifest = _fs.write_selector_temp(target, backup_manifest)
+                    temp_stat = temp_manifest.lstat()
+                    temp_manifest_identity = (temp_stat.st_dev, temp_stat.st_ino)
+                    replace_selector(temp_manifest, target / _fs.MANIFEST_NAME)
+                    temp_manifest = None
+                    published = True
+                    mirror_txn.commit(save_backup=False)
+                    mirror_txn = None
+                    validator.validate_promoted_directory(target, deadline=deadline)
+                finally:
+                    if temp_manifest is not None:
+                        temp_manifest.unlink(missing_ok=True)
+                    if not published and mirror_txn is not None:
+                        if selector_confirms_unpublished(target, temp_manifest_identity):
+                            try:
+                                mirror_txn.rollback()
+                            except Exception:  # noqa: BLE001
+                                pass
+            return {
+                "action": "restored",
+                "output": str(target),
+                "backup": str(backup),
+                "manifest": backup_manifest,
+            }
+        finally:
+            if temp_manifest is not None:
+                temp_manifest.unlink(missing_ok=True)
+            retained_in_staged = (
+                mirror_txn is not None
+                and not mirror_txn.rolled_back
+                and any(
+                    os.path.lexists(p) and p.resolve().is_relative_to(staged.resolve())
+                    for p in mirror_txn.retained_paths
+                )
+            )
+            if not retained_in_staged and os.path.lexists(staged):
+                shutil.rmtree(staged, ignore_errors=True)

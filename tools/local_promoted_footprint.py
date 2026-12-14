@@ -706,32 +706,59 @@ def promote_local(
                 deadline=effective_deadline,
             )
 
-            # Only touch target after staging is fully built and verified; hold exclusive rw lease during mirror.
+            # Only touch target after staging is fully built and verified; hold exclusive rw lease
+            # continuously across mirroring, selector flip, and any rollback/cleanup on failure.
             saved_backup: Path | None = None
             with _fs.hold_footprint_lease(target, exclusive=True, deadline=effective_deadline):
-                created_target = not os.path.lexists(target)
-                if created_target:
-                    preparation._private_output_directory(target)
-                owner_marker = target / _OWNER_MARKER_NAME
-                if not os.path.lexists(target / _MANIFEST_NAME):
-                    created_owner_marker = not os.path.lexists(owner_marker)
-                    _fs.write_owner_marker(target)
+                try:
+                    created_target = not os.path.lexists(target)
+                    if created_target:
+                        preparation._private_output_directory(target)
+                    owner_marker = target / _OWNER_MARKER_NAME
+                    if not os.path.lexists(target / _MANIFEST_NAME):
+                        created_owner_marker = not os.path.lexists(owner_marker)
+                        _fs.write_owner_marker(target)
 
-                mirror_txn = _publish_fp.begin_constant_target_mirror(
-                    target, staged, has_marketplace=marketplace_receipt is not None,
-                    deadline=effective_deadline,
-                )
-                validator.validate_local_manifest(manifest)
-                temp_manifest = _fs.write_selector_temp(target, manifest)
-                temp_stat = temp_manifest.lstat()
-                temp_manifest_identity = (temp_stat.st_dev, temp_stat.st_ino)
-                _replace_selector(temp_manifest, target / _MANIFEST_NAME)
-                temp_manifest = None
-                published = True
-                owner_marker.unlink(missing_ok=True)
-                saved_backup = mirror_txn.commit(save_backup=True)
-                mirror_txn = None
-                validator.validate_promoted_directory(target, deadline=effective_deadline)
+                    mirror_txn = _publish_fp.begin_constant_target_mirror(
+                        target, staged, has_marketplace=marketplace_receipt is not None,
+                        deadline=effective_deadline,
+                    )
+                    validator.validate_local_manifest(manifest)
+                    temp_manifest = _fs.write_selector_temp(target, manifest)
+                    temp_stat = temp_manifest.lstat()
+                    temp_manifest_identity = (temp_stat.st_dev, temp_stat.st_ino)
+                    _replace_selector(temp_manifest, target / _MANIFEST_NAME)
+                    temp_manifest = None
+                    published = True
+                    owner_marker.unlink(missing_ok=True)
+                    saved_backup = mirror_txn.commit(save_backup=True)
+                    mirror_txn = None
+                    validator.validate_promoted_directory(target, deadline=effective_deadline)
+                finally:
+                    if temp_manifest is not None:
+                        temp_manifest.unlink(missing_ok=True)
+                    if not published:
+                        definitely_unpublished = _selector_confirms_unpublished(
+                            target, temp_manifest_identity,
+                        )
+                        if definitely_unpublished and mirror_txn is not None:
+                            try:
+                                mirror_txn.rollback()
+                            except Exception:  # noqa: BLE001
+                                pass
+                        if (
+                            definitely_unpublished
+                            and created_owner_marker
+                            and os.path.lexists(target / _OWNER_MARKER_NAME)
+                        ):
+                            (target / _OWNER_MARKER_NAME).unlink(missing_ok=True)
+                        if (
+                            definitely_unpublished
+                            and created_target
+                            and not os.path.lexists(target / _MANIFEST_NAME)
+                            and os.path.lexists(target)
+                        ):
+                            shutil.rmtree(target, ignore_errors=True)
 
             _fs.prune_inactive_entries(
                 target, active_generation=None, retain_retired_seconds=retain_retired_seconds,
@@ -758,27 +785,16 @@ def promote_local(
         finally:
             if temp_manifest is not None:
                 temp_manifest.unlink(missing_ok=True)
-            _discard_staging(staged, error=failure)
-            if not published:
-                definitely_unpublished = _selector_confirms_unpublished(target, temp_manifest_identity)
-                if definitely_unpublished and mirror_txn is not None:
-                    try:
-                        mirror_txn.rollback()
-                    except Exception:  # noqa: BLE001
-                        pass
-                if (
-                    definitely_unpublished
-                    and created_owner_marker
-                    and os.path.lexists(target / _OWNER_MARKER_NAME)
-                ):
-                    (target / _OWNER_MARKER_NAME).unlink(missing_ok=True)
-                if (
-                    definitely_unpublished
-                    and created_target
-                    and not os.path.lexists(target / _MANIFEST_NAME)
-                    and os.path.lexists(target)
-                ):
-                    shutil.rmtree(target, ignore_errors=True)
+            retained_in_staged = (
+                mirror_txn is not None
+                and not mirror_txn.rolled_back
+                and any(
+                    os.path.lexists(p) and p.resolve().is_relative_to(staged.resolve())
+                    for p in mirror_txn.retained_paths
+                )
+            )
+            if not retained_in_staged:
+                _discard_staging(staged, error=failure)
 
 
 def restore_local(
@@ -787,69 +803,18 @@ def restore_local(
     *,
     deadline: float | None = None,
 ) -> dict[str, Any]:
-    """Transactionally restore constant-target ``output`` from a validated rollback backup."""
+    """Transactionally restore constant-target ``output`` from a verified rollback backup."""
     effective_deadline = time.monotonic() + 300.0 if deadline is None else deadline
-    preparation._remaining(effective_deadline)
-    target = output.absolute()
-    backup = backup_dir.absolute()
-    _fs.ordinary(target)
-    _fs.ordinary(backup)
-    if not backup.is_dir():
-        raise LocalPromotionError(f"Rollback backup directory does not exist: {backup}")
-    validator = _promoted_footprint()
-    validated = validator.validate_promoted_directory(backup, deadline=effective_deadline)
-    if validated.get("kind") != _LOCAL_KIND:
-        raise LocalPromotionError(f"Rollback backup is not a {_LOCAL_KIND} footprint: {backup}")
-    backup_manifest = validated.get("manifest")
-    if not isinstance(backup_manifest, dict) or backup_manifest.get("generation_dir") is not None:
-        raise LocalPromotionError(
-            f"Rollback backup must be a constant-target footprint without generation_dir: {backup}"
-        )
-
-    lock_path = target.parent / f".{target.name}.promote.lock"
-    with _fs.promotion_lock(lock_path, deadline=effective_deadline):
-        _fs.assert_safe_replace_target(target)
-        staged = target.parent / f".{target.name}.restore-{uuid.uuid4().hex[:12]}"
-        temp_manifest: Path | None = None
-        temp_manifest_identity: tuple[int, int] | None = None
-        mirror_txn: _publish_fp.ConstantTargetTransaction | None = None
-        published = False
-        try:
-            shutil.copytree(backup, staged, symlinks=False)
-            _fs.ordinary_tree(staged, deadline=effective_deadline)
-            has_marketplace = backup_manifest.get("marketplace_dir") is not None
-            with _fs.hold_footprint_lease(target, exclusive=True, deadline=effective_deadline):
-                if not os.path.lexists(target):
-                    preparation._private_output_directory(target)
-                mirror_txn = _publish_fp.begin_constant_target_mirror(
-                    target, staged, has_marketplace=has_marketplace, deadline=effective_deadline,
-                )
-                temp_manifest = _fs.write_selector_temp(target, backup_manifest)
-                temp_stat = temp_manifest.lstat()
-                temp_manifest_identity = (temp_stat.st_dev, temp_stat.st_ino)
-                _replace_selector(temp_manifest, target / _MANIFEST_NAME)
-                temp_manifest = None
-                published = True
-                mirror_txn.commit(save_backup=False)
-                mirror_txn = None
-                validator.validate_promoted_directory(target, deadline=effective_deadline)
-            return {
-                "action": "restored",
-                "output": str(target),
-                "backup": str(backup),
-                "manifest": backup_manifest,
-            }
-        finally:
-            if temp_manifest is not None:
-                temp_manifest.unlink(missing_ok=True)
-            if os.path.lexists(staged):
-                shutil.rmtree(staged, ignore_errors=True)
-            if not published and mirror_txn is not None:
-                if _selector_confirms_unpublished(target, temp_manifest_identity):
-                    try:
-                        mirror_txn.rollback()
-                    except Exception:  # noqa: BLE001
-                        pass
+    return _publish_fp.restore_constant_target(
+        output,
+        backup_dir,
+        validator=_promoted_footprint(),
+        verify_contents=_verify_generation_contents,
+        project_key_for_component=_project_key_for_component,
+        replace_selector=_replace_selector,
+        selector_confirms_unpublished=_selector_confirms_unpublished,
+        deadline=effective_deadline,
+    )
 
 
 def _find_cleanup_errors(error: BaseException) -> list[BaseException]:

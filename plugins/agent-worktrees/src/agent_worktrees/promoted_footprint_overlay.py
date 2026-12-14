@@ -26,12 +26,13 @@ edit preservation, and clean retirement when the machine override is removed.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 import stat
 import subprocess
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -345,7 +346,10 @@ def _is_healable_footprint_marketplace_entry(
 
 def _list_live_git_worktrees(anchor: Path) -> list[Path]:
     """Return every live, non-bare, non-prunable checkout reported by ``git worktree list``."""
-    if not os.path.lexists(anchor / ".git"):
+    is_git_root = os.path.lexists(anchor / ".git") or (
+        (anchor / "HEAD").is_file() and (anchor / "objects").is_dir()
+    )
+    if not is_git_root:
         return []
     try:
         result = git_ops.git(
@@ -850,6 +854,78 @@ def refresh_managed_overlays(
         "results": results,
         "errors": errors,
     }
+
+
+def materialize_acquisition_context(
+    context: Path | None,
+    *,
+    fallback: Path | None = None,
+    isolated_dir: Path | None = None,
+) -> Path | None:
+    """Ensure ``copilot`` payload acquisition in ``context`` sees the active local promoted override.
+
+    When a machine-local promoted-footprint override is active:
+    - Syncs ``<target>/.github/copilot/settings.local.json`` before acquisition (preserving
+      any external operator custom marketplace outside the promoted footprint) so the
+      Copilot subprocess consumes the local promoted directory instead of falling back to GitHub.
+    - When no checkout directory is available (or syncing the checkout is declined/unwritable),
+      writes a pure-schema ``.github/copilot/settings.local.json`` into ``isolated_dir`` and
+      returns ``isolated_dir`` so global payload acquisition still resolves locally.
+    """
+    override = resolve_promoted_marketplace_override()
+    if override is None:
+        return context
+    target = context if (context is not None and context.is_dir()) else (
+        fallback if (fallback is not None and fallback.is_dir()) else None
+    )
+    if target is not None:
+        try:
+            res = sync_checkout_overlay(target, override=override, ensure_trust=False)
+            if res.get("action") in {"stamped", "updated", "unchanged", "preserved_operator_edit"}:
+                return target
+        except (PromotedFootprintOverlayError, PromotedOverrideError, overlay.KnowledgePluginError, OSError):
+            pass
+    if isolated_dir is not None:
+        settings_file = isolated_dir / _SETTINGS_REL
+        settings_file.parent.mkdir(parents=True, exist_ok=True)
+        settings_file.write_text(
+            json.dumps(
+                {"extraKnownMarketplaces": {PROMOTED_MARKETPLACE_NAME: override.marketplace_definition()}},
+                indent=2,
+                sort_keys=True,
+            ) + "\n",
+            encoding="utf-8",
+        )
+        return isolated_dir
+    return target
+
+
+@contextmanager
+def promoted_acquisition_contexts(
+    contexts: Iterable[Path | None],
+    *,
+    fallback_resolver: Callable[[], Path | None],
+) -> Iterator[dict[Path | None, Path | None]]:
+    """Materialize local promoted marketplace overlays for every acquisition context."""
+    try:
+        override = resolve_promoted_marketplace_override()
+    except (PromotedOverrideError, OSError):
+        override = None
+    if override is None:
+        yield {}
+        return
+    try:
+        fallback = fallback_resolver()
+    except Exception:
+        fallback = None
+    with tempfile.TemporaryDirectory(prefix="ce-promoted-acq-") as temp_dir:
+        iso_path = Path(temp_dir)
+        mapping: dict[Path | None, Path | None] = {}
+        for raw_ctx in dict.fromkeys(contexts):
+            mapping[raw_ctx] = materialize_acquisition_context(
+                raw_ctx, fallback=fallback, isolated_dir=iso_path,
+            )
+        yield mapping
 
 
 def add_parsers(sub: Any) -> None:

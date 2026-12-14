@@ -388,6 +388,14 @@ def test_promote_local_constant_target_backup_restore_and_legacy_generation_prun
     retired_marker = output / "generations" / f".{legacy_gen_name}.retired"
     assert retired_marker.is_file()
 
+    # Restoring from a damaged backup (corrupted wheel) fails closed BEFORE modifying live target.
+    corrupt_backup = tmp_path / "corrupt-backup"
+    shutil.copytree(backup_v1, corrupt_backup)
+    (corrupt_backup / "wheels" / "demo-app" / "demo_app-0.1.0-py3-none-any.whl").write_bytes(b"corrupt")
+    with pytest.raises(producer.LocalPromotionError, match="digest mismatch"):
+        producer.restore_local(output, corrupt_backup)
+    assert promoted_footprint.validate_promoted_directory(output)["manifest"]["source_commit"] == dev2
+
     # Restoring from backup_v1 transactionally reverts the constant target back to dev1.
     restored = producer.restore_local(output, backup_v1)
     assert restored["action"] == "restored"
@@ -702,11 +710,27 @@ def test_promote_local_preserves_live_output_when_selector_replace_fails(
         assert (output / "promoted-footprint.json").is_file()
         raise OSError("simulated selector failure")
 
+    # Verify exclusive rw lease stays held throughout rollback (shared readers cannot observe mid-rollback).
+    import _local_promoted_footprint_publish as publish_fp
+
+    real_rollback = publish_fp.ConstantTargetTransaction.rollback
+    reader_blocked_during_rollback: list[bool] = []
+
+    def spy_rollback(self: publish_fp.ConstantTargetTransaction) -> None:
+        try:
+            with producer_fs.hold_footprint_lease(output, exclusive=False, deadline=time.monotonic() + 0.05):
+                reader_blocked_during_rollback.append(False)
+        except Exception:
+            reader_blocked_during_rollback.append(True)
+        real_rollback(self)
+
+    monkeypatch.setattr(publish_fp.ConstantTargetTransaction, "rollback", spy_rollback)
     monkeypatch.setattr(producer, "_replace_selector", fail_selector)
 
     with pytest.raises(OSError, match="simulated selector failure"):
         producer.promote_local(repo, output, commit=dev2, apps=("demo-app",), uv="/fake/uv")
 
+    assert reader_blocked_during_rollback == [True]
     # Output was rolled back cleanly; previous promoted footprint & wheels remain live.
     validated = promoted_footprint.validate_promoted_directory(output)
     assert validated["manifest"]["source_commit"] == dev1
@@ -714,6 +738,46 @@ def test_promote_local_preserves_live_output_when_selector_replace_fails(
         f"wheel:demo-app:{dev1}\n".encode("utf-8")
     )
     assert not any(p.name.endswith(".tmp") for p in output.iterdir())
+
+
+def test_exchange_backup_move_failure_still_rolls_back_exchanged_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import _local_promoted_footprint_publish as publish_fp
+    import _local_promoted_marketplace_publish as mp_publish
+
+    target = tmp_path / "target"
+    staged = tmp_path / "staged"
+    for root, label in ((target, "old"), (staged, "new")):
+        for d in ("apps", "wheels", "source"):
+            (root / d).mkdir(parents=True)
+            (root / d / "marker.txt").write_text(label, encoding="utf-8")
+        (root / "install-source.json").write_text(f'{{"label":"{label}"}}\n', encoding="utf-8")
+        (root / "promoted-footprint.json").write_text(f'{{"label":"{label}"}}\n', encoding="utf-8")
+
+    # Simulate an atomic exchange (swapping contents of src_dir and dst_dir) followed by rename failure.
+    def fake_exchange(first: Path, second: Path) -> bool:
+        tmp = tmp_path / f".swap-{first.name}"
+        os.rename(first, tmp)
+        os.rename(second, first)
+        os.rename(tmp, second)
+        return True
+
+    def fail_backup_move(src: Path, dst: Path, *, deadline: float | None = None) -> None:
+        raise OSError("simulated backup rename failure")
+
+    monkeypatch.setattr(mp_publish, "_exchange_directories", fake_exchange)
+    monkeypatch.setattr(producer_fs, "rename_directory", fail_backup_move)
+
+    with pytest.raises(OSError, match="simulated backup rename failure"):
+        publish_fp.begin_constant_target_mirror(
+            target, staged, has_marketplace=False, deadline=time.monotonic() + 30.0,
+        )
+
+    # Even though moving the exchanged-out old tree failed, rollback restored "old" back into target!
+    assert (target / "apps" / "marker.txt").read_text(encoding="utf-8") == "old"
+    assert (target / "wheels" / "marker.txt").read_text(encoding="utf-8") == "old"
+    assert (target / "source" / "marker.txt").read_text(encoding="utf-8") == "old"
 
 
 def test_promote_local_preserves_existing_output_on_validation_failure(

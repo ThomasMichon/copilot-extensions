@@ -198,27 +198,10 @@ def main(argv: list[str] | None = None) -> int:
     checkout: Path | None = None
     origin = ""
     local_promoted_folder: Path | None = None
-    local_generation_dir: str | None = None
     if args.local_promoted_footprint is not None:
         local_promoted_folder = promoted_footprint.parse_promoted_footprint_path(
             args.local_promoted_footprint, source="--local-promoted-footprint",
         )
-        metadata = promoted_footprint.validate_promoted_directory(
-            local_promoted_folder, deadline=deadline,
-        )
-        if metadata.get("kind") != "local-promotion":
-            raise ValueError(
-                f"Local promoted-footprint onboarding requires kind='local-promotion', "
-                f"got {metadata.get('kind')!r}"
-            )
-        if metadata["manifest"]["source_commit"] != commit:
-            raise ValueError(
-                f"Local promoted-footprint commit {metadata['manifest']['source_commit'][:12]} "
-                f"differs from incoming Manager commit {commit[:12]}"
-            )
-        raw_gen_dir = metadata["manifest"].get("generation_dir")
-        if isinstance(raw_gen_dir, str) and raw_gen_dir:
-            local_generation_dir = raw_gen_dir
     else:
         assert args.source_checkout is not None
         checkout = boot._anchor(args.source_checkout)
@@ -239,27 +222,44 @@ def main(argv: list[str] | None = None) -> int:
         active_local_folder = local_promoted_folder
         if local_promoted_folder is not None:
             local_fs = _asset(kit / "tools", "_local_promoted_footprint_fs")
-            if local_generation_dir is not None:
-                active_local_folder = lease_stack.enter_context(
-                    local_fs.hold_generation_lease(
-                        local_promoted_folder, local_generation_dir, deadline=deadline,
-                    )
-                )
-            elif hasattr(local_fs, "hold_footprint_lease"):
+            # Acquire the shared rw lease BEFORE initial content validation so a concurrent
+            # constant-target mirror cannot cause a torn validation failure.
+            if hasattr(local_fs, "hold_footprint_lease"):
                 active_local_folder = lease_stack.enter_context(
                     local_fs.hold_footprint_lease(
                         local_promoted_folder, exclusive=False, deadline=deadline,
                     )
                 )
             assert active_local_folder is not None
-            gen_meta = promoted_footprint.validate_promoted_directory(
+            metadata = promoted_footprint.validate_promoted_directory(
                 active_local_folder, deadline=deadline,
             )
-            if (
-                gen_meta.get("kind") != "local-promotion"
-                or gen_meta["manifest"]["source_commit"] != commit
-            ):
-                raise ValueError("Leased local promoted-footprint generation differs from incoming Manager commit")
+            if metadata.get("kind") != "local-promotion":
+                raise ValueError(
+                    f"Local promoted-footprint onboarding requires kind='local-promotion', "
+                    f"got {metadata.get('kind')!r}"
+                )
+            if metadata["manifest"]["source_commit"] != commit:
+                raise ValueError(
+                    f"Local promoted-footprint commit {metadata['manifest']['source_commit'][:12]} "
+                    f"differs from incoming Manager commit {commit[:12]}"
+                )
+            raw_gen_dir = metadata["manifest"].get("generation_dir")
+            if isinstance(raw_gen_dir, str) and raw_gen_dir:
+                active_local_folder = lease_stack.enter_context(
+                    local_fs.hold_generation_lease(
+                        local_promoted_folder, raw_gen_dir, deadline=deadline,
+                    )
+                )
+                assert active_local_folder is not None
+                gen_meta = promoted_footprint.validate_promoted_directory(
+                    active_local_folder, deadline=deadline,
+                )
+                if (
+                    gen_meta.get("kind") != "local-promotion"
+                    or gen_meta["manifest"]["source_commit"] != commit
+                ):
+                    raise ValueError("Leased local promoted-footprint generation differs from incoming Manager commit")
 
         def produce(output: Path, *options: str) -> None:
             script = (kit / "tools/bootstrap_manager_release.py").resolve(strict=True)

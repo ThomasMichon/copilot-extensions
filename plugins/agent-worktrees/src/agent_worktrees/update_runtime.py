@@ -184,8 +184,6 @@ def _update_registered_plugins(
     allow_project_fallback: bool = True,
 ) -> bool:
     """Acquire required payloads first; stop before advisory work on failure."""
-    from . import reconcile
-
     targets = dict(
         _core_helper("_registered_plugin_targets", _registered_plugin_targets)()
         if targets is None
@@ -195,23 +193,27 @@ def _update_registered_plugins(
         output.info("No registered copilot-extensions plugins found")
         return True
 
-    # When a machine-local promoted-footprint override is active, user-global targets
-    # (context=None) should still run inside a project context carrying the stamped
-    # local directory marketplace overlay rather than falling back to remote GitHub.
-    promoted_fallback_context: Path | None = None
-    if any(target.context is None for target in targets.values()):
-        try:
-            from plugin_resolve import resolve_promoted_marketplace_override
+    from . import promoted_footprint_overlay
 
-            if resolve_promoted_marketplace_override() is not None:
-                candidate = _core_helper("_project_update_context", _project_update_context)()
-                if candidate is not None and candidate.is_dir():
-                    promoted_fallback_context = candidate
-        except Exception:
-            promoted_fallback_context = None
+    with promoted_footprint_overlay.promoted_acquisition_contexts(
+        (target.context for target in targets.values()),
+        fallback_resolver=_core_helper("_project_update_context", _project_update_context),
+    ) as effective_contexts:
+        return _update_registered_plugins_with_contexts(
+            targets, effective_contexts, allow_project_fallback=allow_project_fallback,
+        )
+
+
+def _update_registered_plugins_with_contexts(
+    targets: dict[str, _RegisteredPluginTarget],
+    effective_contexts: Mapping[Path | None, Path | None],
+    *,
+    allow_project_fallback: bool,
+) -> bool:
+    from . import reconcile
 
     def _effective_context(target: _RegisteredPluginTarget) -> Path | None:
-        return target.context if target.context is not None else promoted_fallback_context
+        return effective_contexts.get(target.context, target.context)
 
     refreshed_contexts: set[Path | None] = set()
     browse_contexts: list[Path | None] = []

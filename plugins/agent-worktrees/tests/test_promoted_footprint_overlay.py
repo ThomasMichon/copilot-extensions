@@ -899,6 +899,14 @@ def test_discovery_includes_live_git_worktree_list_checkouts_unindexed_and_detac
     )
     assert set(wt_only) == {unindexed_wt.resolve(), detached_wt.resolve()}
 
+    # Pure bare anchors (HEAD + objects/, no .git directory) also discover linked worktrees.
+    bare_anchor = tmp_path / "bare-anchor.git"
+    _git(anchor, "clone", "--bare", str(anchor), str(bare_anchor))
+    bare_wt = tmp_path / "bare-linked-wt"
+    _git(bare_anchor, "worktree", "add", "--detach", str(bare_wt))
+    assert not (bare_anchor / ".git").exists()
+    assert [p.resolve() for p in pfo._list_live_git_worktrees(bare_anchor)] == [bare_wt.resolve()]
+
 
 def test_surgically_reconciles_stale_or_repaired_footprint_entry_preserving_enabled_plugins(
     tmp_path: Path,
@@ -1010,15 +1018,21 @@ def test_promoted_marketplace_override_skips_github_auth_probe_and_routes_global
     }
     assert sources.marketplaces(None) == []
 
-    # And _update_registered_plugins routes context=None targets through the project anchor context.
-    anchor = tmp_path / "project-anchor"
-    anchor.mkdir()
+    # And _update_registered_plugins materializes the local overlay on anchor BEFORE acquisition
+    # and routes context=None targets through that materialized context (never falling back to GitHub).
+    suite_root = tmp_path / "suite-state"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    anchor = _init_git_repo(tmp_path / "project-anchor")
     seen_cwds: list[Path | None] = []
+    seen_overlay_paths: list[str] = []
     monkeypatch.setattr(update_runtime, "_core_helper", lambda _name, local: local)
     monkeypatch.setattr(update_runtime, "_project_update_context", lambda: anchor)
 
     def _fake_refresh(_mp_name: str, *, cwd: Path | None = None) -> bool:
         seen_cwds.append(cwd)
+        assert cwd is not None
+        doc = json.loads((cwd / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8"))
+        seen_overlay_paths.append(doc["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"])
         return True
 
     def _fake_browse(_mp_name: str, *, cwd: Path | None = None) -> set[str]:
@@ -1040,7 +1054,15 @@ def test_promoted_marketplace_override_skips_github_auth_probe_and_routes_global
         )
     }
     assert update_runtime._update_registered_plugins(targets=targets) is True
-    assert seen_cwds == [anchor, anchor]
+    assert seen_cwds == [anchor.resolve(), anchor.resolve()]
+    assert seen_overlay_paths == [mp.as_posix()]
+
+    # When no project anchor is available, promoted_acquisition_contexts falls back to an isolated temp dir.
+    with pfo.promoted_acquisition_contexts([None], fallback_resolver=lambda: None) as ctx_map:
+        iso_ctx = ctx_map[None]
+        assert iso_ctx is not None and iso_ctx.is_dir()
+        iso_doc = json.loads((iso_ctx / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8"))
+        assert iso_doc["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == mp.as_posix()
 
 
 

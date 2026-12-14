@@ -48,61 +48,51 @@ def _promoted_footprint() -> Any:
 def lease_local_generation(
     local_folder: str | Path, *, deadline: float, expected_commit: str | None = None,
 ) -> Iterator[tuple[Path, dict[str, Any]]]:
-    """Validate ``local_folder`` and hold a shared lease on its active generation."""
+    """Acquire the shared reader lease before validating ``local_folder``."""
     pf = _promoted_footprint()
     folder = pf.parse_promoted_footprint_path(local_folder, source="--local-promoted-footprint")
-    last_error: Exception | None = None
-    for attempt in range(2):
-        validated = pf.validate_promoted_directory(folder, deadline=deadline)
-        if validated.get("kind") != "local-promotion":
-            raise ValueError(
-                f"Local wheel preparation requires kind='local-promotion', got {validated.get('kind')!r}"
-            )
-        manifest = validated["manifest"]
-        if expected_commit is not None and manifest["source_commit"] != expected_commit:
-            raise ValueError(
-                f"Local promoted footprint commit {manifest['source_commit'][:12]} "
-                f"differs from requested {expected_commit[:12]}"
-            )
-        generation_dir = manifest.get("generation_dir")
-        if generation_dir is None:
-            if folder.parent.name == _local_fs.GENERATIONS_DIR:
-                owner_root = folder.parent.parent
-                if (
-                    os.path.lexists(owner_root / _local_fs.MANIFEST_NAME)
-                    or os.path.lexists(owner_root / _local_fs.OWNER_MARKER_NAME)
-                ):
-                    direct_rel = f"{_local_fs.GENERATIONS_DIR}/{folder.name}"
-                    with _local_fs.hold_generation_lease(owner_root, direct_rel, deadline=deadline) as gen_root:
-                        gen_validated = pf.validate_promoted_directory(gen_root, deadline=deadline)
-                        if gen_validated.get("kind") != "local-promotion":
-                            raise ValueError("Selected local promotion generation has unexpected manifest kind")
-                        gen_manifest = gen_validated["manifest"]
-                        if expected_commit is not None and gen_manifest["source_commit"] != expected_commit:
-                            raise ValueError(
-                                f"Local promoted footprint commit {gen_manifest['source_commit'][:12]} "
-                                f"differs from requested {expected_commit[:12]}"
-                            )
-                        yield gen_root, gen_manifest
-                        return
-            with _local_fs.hold_footprint_lease(folder, exclusive=False, deadline=deadline) as leased_root:
-                leased_validated = pf.validate_promoted_directory(leased_root, deadline=deadline)
-                if leased_validated.get("kind") != "local-promotion":
+    # Direct legacy generations/<id> subdir: lease its generation lock before validating.
+    if folder.parent.name == _local_fs.GENERATIONS_DIR:
+        owner_root = folder.parent.parent
+        if (
+            os.path.lexists(owner_root / _local_fs.MANIFEST_NAME)
+            or os.path.lexists(owner_root / _local_fs.OWNER_MARKER_NAME)
+        ):
+            direct_rel = f"{_local_fs.GENERATIONS_DIR}/{folder.name}"
+            with _local_fs.hold_generation_lease(owner_root, direct_rel, deadline=deadline) as gen_root:
+                gen_validated = pf.validate_promoted_directory(gen_root, deadline=deadline)
+                if gen_validated.get("kind") != "local-promotion":
+                    raise ValueError("Selected local promotion generation has unexpected manifest kind")
+                gen_manifest = gen_validated["manifest"]
+                if expected_commit is not None and gen_manifest["source_commit"] != expected_commit:
                     raise ValueError(
-                        f"Local wheel preparation requires kind='local-promotion', got {leased_validated.get('kind')!r}"
-                    )
-                leased_manifest = leased_validated["manifest"]
-                if leased_manifest.get("generation_dir") is not None:
-                    if attempt == 0:
-                        continue
-                    raise ValueError("Local promoted footprint transitioned layout during lease acquisition")
-                if expected_commit is not None and leased_manifest["source_commit"] != expected_commit:
-                    raise ValueError(
-                        f"Local promoted footprint commit {leased_manifest['source_commit'][:12]} "
+                        f"Local promoted footprint commit {gen_manifest['source_commit'][:12]} "
                         f"differs from requested {expected_commit[:12]}"
                     )
-                yield leased_root, leased_manifest
+                yield gen_root, gen_manifest
                 return
+
+    last_error: Exception | None = None
+    for attempt in range(2):
+        # Acquire the root shared rw lease BEFORE validating contents so concurrent
+        # constant-target mirrors never race with initial directory/manifest validation.
+        with _local_fs.hold_footprint_lease(folder, exclusive=False, deadline=deadline) as leased_root:
+            validated = pf.validate_promoted_directory(leased_root, deadline=deadline)
+            if validated.get("kind") != "local-promotion":
+                raise ValueError(
+                    f"Local wheel preparation requires kind='local-promotion', got {validated.get('kind')!r}"
+                )
+            manifest = validated["manifest"]
+            if expected_commit is not None and manifest["source_commit"] != expected_commit:
+                raise ValueError(
+                    f"Local promoted footprint commit {manifest['source_commit'][:12]} "
+                    f"differs from requested {expected_commit[:12]}"
+                )
+            generation_dir = manifest.get("generation_dir")
+            if generation_dir is None:
+                yield leased_root, manifest
+                return
+        # Legacy generation-backed layout: hold the per-generation lease.
         try:
             with _local_fs.hold_generation_lease(folder, generation_dir, deadline=deadline) as gen_root:
                 gen_validated = pf.validate_promoted_directory(gen_root, deadline=deadline)
