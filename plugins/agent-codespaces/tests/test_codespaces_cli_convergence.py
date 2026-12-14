@@ -142,6 +142,37 @@ def test_codespaces_cli_convergence_create_streaming_artifacts_help_and_dry_run_
     create_plan = json.loads(capsys.readouterr().out)
     assert create_plan["target"] == "acme/control"
     assert create_plan["tier"] == "MUTATE" and create_plan["reversible"] is True
+    assert create_plan["steps"][0]["display_name"] == "demo"
+    assert "branch" not in create_plan["steps"][0]
+    assert "force_create" not in create_plan["steps"][0]
+
+    assert (
+        cli.main(
+            [
+                "space",
+                "create",
+                "acme/control",
+                "--branch",
+                "feat/x",
+                "--force-create",
+                "--no-wait",
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    create_opts_plan = json.loads(capsys.readouterr().out)
+    assert create_opts_plan != create_plan
+    assert create_opts_plan["steps"][0]["branch"] == "feat/x"
+    assert create_opts_plan["steps"][0]["force_create"] is True
+    assert create_opts_plan["steps"][0]["no_wait"] is True
+
+    assert cli.main(["space", "delete", "cs-1", "--dry-run"]) == 0
+    del_sync_plan = json.loads(capsys.readouterr().out)
+    assert cli.main(["space", "delete", "cs-1", "--no-sync", "--dry-run"]) == 0
+    del_nosync_plan = json.loads(capsys.readouterr().out)
+    assert del_nosync_plan != del_sync_plan
+    assert del_nosync_plan["steps"][0]["no_sync"] is True
 
     # When `prunable` CodeSpaces exist, `create --dry-run` discloses destructive quota reclaim:
     monkeypatch.setattr(

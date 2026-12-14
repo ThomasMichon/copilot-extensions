@@ -238,8 +238,10 @@ def _handle_dry_run(verb: str, cleaned: list[str]) -> int:
     ns = _parse_validated(cleaned)
     from agent_cli_core import DryRunPlan, Tier
 
-    is_destructive = verb in ("rm", "remove") or (
-        verb == "up" and bool(getattr(ns, "recreate", False))
+    is_destructive = (
+        verb in ("rm", "remove")
+        or bool(getattr(ns, "recreate", False))
+        or bool(getattr(ns, "force_abandon", False))
     )
     tier = Tier.DESTRUCTIVE if is_destructive else Tier.MUTATE
     if verb in ("up", "down", "start", "rm"):
@@ -247,14 +249,23 @@ def _handle_dry_run(verb: str, cleaned: list[str]) -> int:
     elif verb in ("stop", "remove"):
         target = str(ns.name)
     elif verb == "borrow":
-        target = str(ns.effort)
+        target = str(ns.container or ns.fleet or ns.effort)
     else:
         target = str(ns.target)
     step: dict[str, object] = {"step": f"container-{verb}", "target": target}
-    if getattr(ns, "force", False):
-        step["force"] = True
-    if getattr(ns, "recreate", False):
-        step["recreate"] = True
+    if verb == "borrow":
+        step["effort"] = str(ns.effort)
+        if getattr(ns, "container", None) is not None:
+            step["container"] = str(ns.container)
+        if getattr(ns, "fleet", None) is not None:
+            step["fleet"] = str(ns.fleet)
+    if getattr(ns, "count", None) is not None:
+        step["count"] = int(ns.count)
+    for bool_opt in ("force", "recreate", "force_abandon", "no_grow"):
+        if getattr(ns, bool_opt, False):
+            step[bool_opt] = True
+    if getattr(ns, "fleet_repository", None) is not None:
+        step["fleet_repository"] = str(ns.fleet_repository)
     plan = DryRunPlan(
         action=f"agent-containers {verb}",
         tier=tier,

@@ -255,8 +255,22 @@ def _handle_dry_run(verb: str, cleaned: list[str]) -> int:
     step: dict[str, object] = {"step": f"codespace-{verb}", "target": target}
     if verb == "borrow":
         step["effort"] = str(ns.effort)
-    if getattr(ns, "force", False):
-        step["force"] = True
+    for str_opt in ("branch", "display_name", "devcontainer_path", "project"):
+        val = getattr(ns, str_opt, None)
+        if val is not None:
+            step[str_opt] = str(val)
+    for bool_opt in (
+        "force",
+        "force_create",
+        "no_wait",
+        "no_sync",
+        "delete",
+        "picker_progress",
+    ):
+        if getattr(ns, bool_opt, False):
+            step[bool_opt] = True
+    if verb in ("create", "finalize", "stop") and getattr(ns, "timeout", None) is not None:
+        step["timeout"] = float(ns.timeout)
     steps: list[dict[str, object]] = [step]
     if verb == "create":
         from . import status as status_mod

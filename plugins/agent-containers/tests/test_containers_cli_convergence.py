@@ -92,7 +92,11 @@ def test_containers_cli_convergence_ndjson_leases_dry_run_relearn_job_artifact_a
     assert cli.main(["fleet", "up", "workers", "--count", "3", "--dry-run"]) == 0
     up_plan = json.loads(capsys.readouterr().out)
     assert up_plan["tier"] == "MUTATE" and up_plan["reversible"] is True
-    assert up_plan["target"] == "workers"
+    assert up_plan["target"] == "workers" and up_plan["steps"][0]["count"] == 3
+
+    assert cli.main(["fleet", "up", "workers", "--count", "10", "--dry-run"]) == 0
+    up_10_plan = json.loads(capsys.readouterr().out)
+    assert up_10_plan != up_plan and up_10_plan["steps"][0]["count"] == 10
 
     assert (
         cli.main(["fleet", "up", "workers", "--recreate", "--force-abandon", "--dry-run"]) == 0
@@ -100,6 +104,39 @@ def test_containers_cli_convergence_ndjson_leases_dry_run_relearn_job_artifact_a
     rec_plan = json.loads(capsys.readouterr().out)
     assert rec_plan["tier"] == "DESTRUCTIVE" and rec_plan["reversible"] is False
     assert rec_plan["steps"][0]["recreate"] is True
+    assert rec_plan["steps"][0]["force_abandon"] is True
+
+    assert cli.main(["fleet", "down", "workers", "--dry-run"]) == 0
+    down_safe = json.loads(capsys.readouterr().out)
+    assert down_safe["tier"] == "MUTATE" and down_safe["reversible"] is True
+
+    assert cli.main(["fleet", "down", "workers", "--force-abandon", "--dry-run"]) == 0
+    down_abandon = json.loads(capsys.readouterr().out)
+    assert down_abandon["tier"] == "DESTRUCTIVE" and down_abandon["reversible"] is False
+    assert down_abandon["steps"][0]["force_abandon"] is True
+
+    assert (
+        cli.main(
+            [
+                "container",
+                "borrow",
+                "eff-1",
+                "--container",
+                "ctr-A",
+                "--fleet",
+                "workers",
+                "--no-grow",
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    borrow_plan = json.loads(capsys.readouterr().out)
+    assert borrow_plan["target"] == "ctr-A"
+    assert borrow_plan["steps"][0]["effort"] == "eff-1"
+    assert borrow_plan["steps"][0]["container"] == "ctr-A"
+    assert borrow_plan["steps"][0]["fleet"] == "workers"
+    assert borrow_plan["steps"][0]["no_grow"] is True
 
     # 5. `$CE_JOB_ID` records emergent `container` artifact on `container borrow` unbuffered:
     observed_live: list[str] = []
