@@ -304,8 +304,11 @@ def flush_deferred_core_v2_closeout(
     ).fetchone()
     if existing is not None:
         return None
+    completed_by_expr = (
+        "t.completed_by" if _column_exists(conn, "tasks", "completed_by") else "NULL AS completed_by"
+    )
     row = conn.execute(
-        "SELECT c.owner, s.sender, s.fields, t.status, t.completed_by "
+        f"SELECT c.owner, s.sender, s.fields, t.status, {completed_by_expr} "  # noqa: S608
         "FROM task_relevance_closeouts c "
         "JOIN tasks t ON t.id = c.task_id "
         "LEFT JOIN task_steer s ON s.id = c.steer_id "
@@ -324,7 +327,11 @@ def flush_deferred_core_v2_closeout(
     if isinstance(raw_fields, str) and raw_fields.strip():
         try:
             parsed = json.loads(raw_fields)
-            rel = parsed.get("relevance") if isinstance(parsed, dict) else None
+            rel = (
+                (parsed.get("task_relevance") or parsed.get("relevance"))
+                if isinstance(parsed, dict)
+                else None
+            )
             if isinstance(rel, dict):
                 if isinstance(rel.get("reason"), str) and rel["reason"].strip():
                     reason = rel["reason"].strip()
