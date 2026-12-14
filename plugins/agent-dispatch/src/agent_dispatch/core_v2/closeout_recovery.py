@@ -283,9 +283,31 @@ def _list_stalled_suspended_closeout_candidates(
     now: float,
     after_task_id: str = "",
 ) -> tuple[list[str], str]:
-    """Scan one bounded page of unacknowledged closeouts in PK order; return ``(ids, next_cursor)``."""
+    """Page raw ``task_relevance_closeouts`` PKs first so every cycle does strictly O(page) work."""
     if not has_table(conn, "task_relevance_closeouts") or not has_table(conn, "task_inbox"):
         return [], ""
+    raw_rows = conn.execute(
+        "SELECT task_id, created_at, acknowledgement "
+        "FROM task_relevance_closeouts "
+        "WHERE task_id > ? "
+        "ORDER BY task_id ASC "
+        "LIMIT ?",
+        (after_task_id, _CLOSEOUT_SCAN_PAGE_SIZE),
+    ).fetchall()
+    if not raw_rows:
+        return [], ""
+
+    raw_next_cursor = (
+        str(raw_rows[-1]["task_id"]) if len(raw_rows) >= _CLOSEOUT_SCAN_PAGE_SIZE else ""
+    )
+    unacked = {
+        str(r["task_id"]): float(r["created_at"] or 0.0)
+        for r in raw_rows
+        if r["acknowledgement"] is None
+    }
+    if not unacked:
+        return [], raw_next_cursor
+
     label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
     v2_sql = "AND COALESCE(tasks.core_v2_managed, 0) = 1 " if only_v2_managed else ""
     legacy_sql = no_active_legacy_reservation_sql(conn, "tasks")
@@ -296,28 +318,17 @@ def _list_stalled_suspended_closeout_candidates(
         fence_sql = (
             "AND NOT EXISTS ("
             "  SELECT 1 FROM task_relevance_finalize_first f "
-            "  WHERE f.task_id = c.task_id "
+            "  WHERE f.task_id = tasks.id "
             "    AND (f.state = 'unknown' OR (f.state = 'fenced' AND f.expires_at > ?))"
             ") "
         )
         fence_params = (now,)
-    max_sql = ""
-    max_params: tuple[Any, ...] = ()
-    if max_redeliveries is not None and has_table(conn, "task_events"):
-        max_sql = (
-            "AND (SELECT COUNT(*) FROM task_events te "
-            "     WHERE te.task_id = c.task_id AND te.note LIKE ?) < ? "
-        )
-        max_params = (f"{_CLOSEOUT_REARM_NOTE_PREFIX}%", int(max_redeliveries))
-
-    # Drive strictly from task_relevance_closeouts' PRIMARY KEY(task_id) via CROSS JOIN so
-    # empty-closeout cycles never scan tasks and pagination performs zero temp sorts.
+    placeholders = ",".join("?" for _ in unacked)
+    ordered_ids = sorted(unacked)
     rows = conn.execute(
-        "SELECT c.task_id AS id, tasks.target_machine, tasks.updated_at, c.created_at AS closeout_at "
-        "FROM task_relevance_closeouts c "
-        "CROSS JOIN tasks ON tasks.id = c.task_id "
-        "WHERE c.acknowledgement IS NULL "
-        "AND c.task_id > ? "
+        f"SELECT tasks.id, tasks.target_machine, tasks.updated_at "  # noqa: S608
+        f"FROM tasks "
+        f"WHERE tasks.id IN ({placeholders}) "
         "AND tasks.status = 'suspended' "
         "AND tasks.hold_reason IS NULL "
         "AND tasks.pending_closeout_delivery_key IS NULL "
@@ -328,34 +339,17 @@ def _list_stalled_suspended_closeout_candidates(
         f"{legacy_sql}"
         f"{cleanup_sql}"
         f"{fence_sql}"
-        f"{max_sql}"
         f"{label_sql} "
         "AND NOT EXISTS ("
         "  SELECT 1 FROM task_inbox ti "
-        "  WHERE ti.task_id = c.task_id AND ti.kind = 'closeout' AND ti.consumed_at IS NULL"
+        "  WHERE ti.task_id = tasks.id AND ti.kind = 'closeout' AND ti.consumed_at IS NULL"
         ") "
-        "ORDER BY c.task_id ASC "
-        "LIMIT ?",
-        (
-            after_task_id,
-            repo,
-            repo,
-            target,
-            target,
-            *fence_params,
-            *max_params,
-            *label_params,
-            _CLOSEOUT_SCAN_PAGE_SIZE,
-        ),
+        "ORDER BY tasks.id ASC",
+        (*ordered_ids, repo, repo, target, target, *fence_params, *label_params),
     ).fetchall()
-    if not rows:
-        # Wrap cursor back to start if we hit the tail from a nonzero cursor.
-        return [], ""
     selected: list[str] = []
-    last_seen = ""
     for row in rows:
         tid = str(row["id"])
-        last_seen = tid
         if not row_machine_matches(row["target_machine"], machine):
             continue
         if not is_core_v2_managed_task(conn, tid):
@@ -368,16 +362,15 @@ def _list_stalled_suspended_closeout_candidates(
             continue
         anchor_ts = max(
             last_inbox_ts,
-            float(row["closeout_at"] or 0.0),
+            unacked[tid],
             float(row["updated_at"] or 0.0),
         )
         if (now - anchor_ts) < _effective_closeout_cooldown(cooldown_seconds, prior_rearms):
             continue
         selected.append(tid)
         if len(selected) >= _MAX_CLOSEOUT_REARMS_PER_CYCLE:
-            return selected, last_seen
-    next_cursor = last_seen if len(rows) >= _CLOSEOUT_SCAN_PAGE_SIZE else ""
-    return selected, next_cursor
+            return selected, tid
+    return selected, raw_next_cursor
 
 
 def rearm_stalled_suspended_closeouts(
@@ -414,7 +407,9 @@ def rearm_stalled_suspended_closeouts(
             now=ts,
             after_task_id=start_cursor,
         )
-        if not eligible and start_cursor:
+        # Wrap back to the start only when we genuinely reached the end of the table
+        # (next_cursor == ""), never when more pages remain past the current page.
+        if not eligible and start_cursor and not next_cursor:
             eligible, next_cursor = _list_stalled_suspended_closeout_candidates(
                 store._conn,
                 repo=repo,

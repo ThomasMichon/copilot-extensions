@@ -548,14 +548,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                             report=report,
                             bridge_status=status,
                         ):
-                            fresh_after_closeout = self._store.get_task(task.id)
-                            if fresh_after_closeout is not None:
-                                task = fresh_after_closeout
-                            fresh_att = self._store.active_attachment(task.id)
-                            if fresh_att is not None:
-                                att = fresh_att
-                            pending_inbox = self._store.peek_unconsumed_inbox(task.id)
-                            bridge_state = "running"
+                            continue
 
                     if task.pending_delivery_key is not None or pending_inbox:
                         can_deliver = admitted_now or (

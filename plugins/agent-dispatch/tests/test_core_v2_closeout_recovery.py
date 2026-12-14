@@ -481,3 +481,59 @@ def test_legacy_reservation_prefix_does_not_starve_and_empty_closeouts_never_sca
         for lid in legacy_ids:
             assert store.get_task(lid).status is TaskStatusV2.SUSPENDED  # type: ignore[union-attr]
         store.close()
+
+
+def test_multipage_other_machine_and_acknowledged_history_advances_cursor_to_eligible_task(
+    tmp_path: Path,
+) -> None:
+    """140 other-machine/acknowledged closeouts across 3 raw 64-row pages must advance the
+    cursor across cycles without resetting, waking the eligible local task on page 3."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    with store._lock:
+        _ensure_relevance_tables(store._conn)
+        for i in range(140):
+            tid = f"000-skip-{i:04d}"
+            acked = '{"ok":true}' if i < 10 else None
+            store._conn.execute(
+                "INSERT INTO tasks (id, repo, dedup_key, status, prompt, payload, target_machine, "
+                " core_v2_managed, created_at, updated_at) "
+                "VALUES (?, 'org/repo', ?, 'suspended', 'p', '{}', 'other-host', 1, 10.0, 10.0)",
+                (tid, f"pr:skip:{i}"),
+            )
+            store._conn.execute(
+                "INSERT INTO task_relevance_closeouts "
+                "(task_id, request_id, generation, owner, owner_session_id, steer_id, created_at, acknowledgement) "
+                "VALUES (?, ?, 1, 'sup-other', 'v2-o', 0, 10.0, ?)",
+                (tid, f"req-{tid}", acked),
+            )
+        elig_id = "zzz-local-elig"
+        store._conn.execute(
+            "INSERT INTO tasks (id, repo, dedup_key, status, prompt, payload, target_machine, "
+            " core_v2_managed, created_at, updated_at) "
+            "VALUES (?, 'org/repo', 'pr:local', 'suspended', 'p', '{}', 'local-host', 1, 20.0, 20.0)",
+            (elig_id,),
+        )
+        store._conn.commit()
+    _seed_closeout(store, elig_id, created_at=20.0)
+
+    bridge = _CloseoutFakeBridge()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-local",
+        repo="org/repo",
+        target="reviewer",
+        machine="local-host",
+        closeout_retry_cooldown_seconds=60.0,
+    )
+    # Page 1 (rows 0..63) and page 2 (rows 64..127) advance the cursor without resetting;
+    # page 3 (rows 128..140) reaches and wakes zzz-local-elig!
+    r1 = sup.run_cycle(now=500.0)
+    assert r1.rearmed_closeouts == []
+    assert sup._closeout_scan_cursor == "000-skip-0063"
+    r2 = sup.run_cycle(now=505.0)
+    assert r2.rearmed_closeouts == []
+    assert sup._closeout_scan_cursor == "000-skip-0127"
+    r3 = sup.run_cycle(now=510.0)
+    assert r3.rearmed_closeouts == [elig_id]
+    store.close()
