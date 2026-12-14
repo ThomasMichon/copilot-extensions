@@ -16,7 +16,7 @@ using isolated synthetic or mock-provider fixtures.
   dormant agent status in one pipeline without per-PR subprocess loops.
 - **Prerequisites:** Mock PR provider fixture + 2 synthetic worktree claim
   ledgers (one active `agent-bridge` session, one dormant worktree).
-- **Assertions:** Single `agent-pr list --format jsonl | agent-worktrees space join-prs --stdin --format jsonl`
+- **Assertions:** Single `agent-pr list --repo <owner/repo> --format jsonl | agent-worktrees space join-prs --stdin --tracking-dir <ledgerA> --extra-tracking-dir <ledgerB> --format jsonl`
   pipeline emits exact structured rows in `<2s` with zero TUI launches or
   unattributed open PRs.
 
@@ -31,15 +31,15 @@ using isolated synthetic or mock-provider fixtures.
   outbound claim on the caller when `CE_PARENT_CLAIM_REF` is set;
   `agent-bridge session feed` streams structured turn events cleanly.
 
-## Drill 3 — Remote Host SSH Onboarding & Footprint Provisioning
-- **Goal:** Script the onboarding sequence for a fresh target host (`agent-ssh`
-  profile emission & probe -> new-footprint bootstrap `--dry-run` preview ->
-  `agent-machines` baseline package `--dry-run`).
+## Drill 3 — Remote Host SSH Onboarding & Footprint Migration Preview
+- **Goal:** Script the onboarding and footprint-migration preview sequence for a
+  target host (`agent-ssh` profile emission & probe -> `worktree-manager footprint migrate --plan`
+  read-only migration preview -> `agent-machines plan` baseline package preview).
 - **Prerequisites:** Disposable container or mock SSH fixture with isolated
-  `$HOME` / `$COPILOT_EXTENSIONS_HOME`.
-- **Assertions:** `--dry-run` emits a complete ordered mutation plan with zero
-  side effects; static `~/.ssh/config` remains usable when `agent-*` daemons are
-  stopped.
+  `$HOME` / `$COPILOT_EXTENSIONS_DURABLE_HOME`.
+- **Assertions:** `footprint migrate --plan` and `agent-machines plan` emit a
+  complete ordered mutation plan with zero side effects; static `~/.ssh/config`
+  remains usable when `agent-*` daemons are stopped.
 
 ## Drill 4 — Batch Worktree At-Rest Sweep & Dirty-Worktree Triage
 - **Goal:** Partition older worktrees deterministically via
