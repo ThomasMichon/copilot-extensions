@@ -510,3 +510,44 @@ def test_ssh_emit_profile_dry_run_validates_target_and_topology(
     assert upd_plan["dry_run"] is True and upd_plan["steps"][0]["target"] == "node-2"
 
 
+def test_ssh_status_table_escapes_terminal_controls_preserving_jsonl(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_ssh import driver
+
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    evil_detail = "status \x1b]52;c;ZXZpbA==\x07\x1b[31mred\x1b[0m\nnext"
+    evil_key = "k\x1b[2J"
+    evil_reason = "auth \x1b]0;spoof\x07needed"
+    sample = driver.make_result(
+        "operator-action-required",
+        evil_detail,
+        [
+            {
+                "key": evil_key,
+                "driver": "acme:direct",
+                "machine": "node-1",
+                "reason": evil_reason,
+                "command": ["echo", "ok"],
+            }
+        ],
+    )
+    monkeypatch.setattr(driver, "run", lambda _req: sample)
+
+    # `--format table` escapes ESC/OSC/BEL/LF so terminal controls are never emitted raw:
+    assert cli.main(["status", "--format", "table"]) == 2
+    tbl_out = capsys.readouterr().out
+    assert "\x1b" not in tbl_out and "\x07" not in tbl_out
+    assert "\\x1b" in tbl_out and "\\x07" in tbl_out and "\\x0a" in tbl_out
+    assert len(tbl_out.strip().splitlines()) == 2
+
+    # `--format jsonl` preserves the exact original values:
+    assert cli.main(["status", "--format", "jsonl"]) == 2
+    row = json.loads(capsys.readouterr().out.strip())
+    assert row["detail"] == evil_detail
+    assert row["auth_requests"][0]["key"] == evil_key
+    assert row["auth_requests"][0]["reason"] == evil_reason
+
+
+

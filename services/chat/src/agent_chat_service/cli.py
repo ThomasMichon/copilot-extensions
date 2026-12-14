@@ -139,7 +139,10 @@ def main(argv: list[str] | None = None) -> int:
             if text == "-":
                 text = sys.stdin.buffer.read(8193).decode("utf-8")
             result = client.post(args.channel, text, req_id)
-            maybe_record_chat_artifact(args.channel, req_id, result)
+            transport_id = str(getattr(getattr(client, "transport", None), "identity", "") or "")
+            maybe_record_chat_artifact(
+                args.channel, req_id, result, transport_identity=transport_id
+            )
         elif args.command == "collaborate":
             req_id = resolve_effective_request_id(args)
             fields = strict_json(sys.stdin.buffer.read(MAX_BODY_BYTES + 1))
@@ -148,7 +151,10 @@ def main(argv: list[str] | None = None) -> int:
             result = client.post(
                 args.channel, fields["text"], req_id, collaboration=fields["collaboration"],
             )
-            maybe_record_chat_artifact(args.channel, req_id, result)
+            transport_id = str(getattr(getattr(client, "transport", None), "identity", "") or "")
+            maybe_record_chat_artifact(
+                args.channel, req_id, result, transport_identity=transport_id
+            )
         elif args.command in {"thread", "inbox"}:
             fields = strict_json(sys.stdin.buffer.read(MAX_BODY_BYTES + 1)) if args.request_file else {}
             allowed = {"epoch", "head", "after", "max_bytes", "limit"}

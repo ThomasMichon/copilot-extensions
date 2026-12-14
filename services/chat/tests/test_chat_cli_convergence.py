@@ -578,4 +578,162 @@ def test_chat_members_formatting_preserves_pagination(
     assert p3_rows[0]["count"] == 0 and p3_rows[0]["more"] is False
 
 
+def test_chat_table_escapes_terminal_controls_preserving_jsonl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    epoch = "0123456789abcdef0123456789abcdef"
+    evil_text = "peer \x1b]52;c;ZXZpbA==\x07\x1b[31mred\x1b[0m\r\n\t\x9b2J"
+    event = {
+        "id": 1,
+        "channel": "ops-room",
+        "timestamp": "2026-12-13T20:00:00Z",
+        "author": {"codename": "peer-one"},
+        "text": evil_text,
+        "request_id": "req-ctrl",
+    }
+
+    # 1. `read` (`FormattedReadStream`):
+    read_page = json.dumps({"messages": [event]})
+    read_tbl = io.StringIO()
+    cli_convergence.FormattedReadStream(read_tbl, raw_fmt="table").write(read_page)
+    read_tbl_out = read_tbl.getvalue()
+    assert not any(ch in read_tbl_out for ch in ("\x1b", "\x07", "\r", "\t", "\x9b"))
+    assert "\\x1b" in read_tbl_out and "\\x07" in read_tbl_out and "\\x9b" in read_tbl_out
+    assert len(read_tbl_out.strip().splitlines()) == 2
+
+    read_jsonl = io.StringIO()
+    cli_convergence.FormattedReadStream(read_jsonl, raw_fmt="jsonl").write(read_page)
+    assert json.loads(read_jsonl.getvalue().strip())["text"] == evil_text
+
+    # 2. `inbox` and `thread`:
+    for view_name, extra in (
+        ("inbox", {"entries": [], "recent": [{"event": event, "collaboration": None, "thread_root": 1, "attention": None}]}),
+        ("thread", {"thread_root": 1, "entries": [{"event": event, "collaboration": None, "thread_root": 1, "attention": None}], "recent": []}),
+    ):
+        payload: dict[str, Any] = {
+            "schema": "agent-chat.collaboration-view",
+            "version": 1,
+            "view": view_name,
+            "channel": "ops-room",
+            "codename": "alpha-one",
+            "epoch": epoch,
+            "head": 1,
+            "count": 1,
+            "more": False,
+            "next": None,
+            **extra,
+        }
+        tbl_buf = io.StringIO()
+        cli_convergence.emit_chat_formatted(
+            view_name, payload, raw_fmt="table", default_emit=lambda _v, _s: None, stream=tbl_buf
+        )
+        tbl_text = tbl_buf.getvalue()
+        assert not any(ch in tbl_text for ch in ("\x1b", "\x07", "\r", "\t", "\x9b"))
+        assert "\\x1b" in tbl_text and "\\x07" in tbl_text
+
+        jsonl_buf = io.StringIO()
+        cli_convergence.emit_chat_formatted(
+            view_name, payload, raw_fmt="jsonl", default_emit=lambda _v, _s: None, stream=jsonl_buf
+        )
+        recs = [json.loads(ln) for ln in jsonl_buf.getvalue().strip().splitlines()]
+        assert recs[0]["event"]["text"] == evil_text
+
+
+def test_chat_artifact_ref_scopes_by_transport_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import sqlite3
+    import sys
+    import types
+
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    job_id = "job-dual-chat-1"
+    db_file = tmp_path / "jobs.sqlite3"
+    monkeypatch.setenv("CE_JOB_ID", job_id)
+    monkeypatch.setenv("CE_JOBS_DB_FILE", str(db_file))
+
+    repo_cli_core = Path(__file__).resolve().parents[3] / "libs" / "cli-core" / "src"
+    if repo_cli_core.is_dir():
+        monkeypatch.syspath_prepend(str(repo_cli_core))
+        sys.modules.pop("agent_cli_core", None)
+    else:
+        # Source-removed sdist/wheel fallback matching exact `job_artifacts` UNIQUE + INSERT OR IGNORE:
+        conn = sqlite3.connect(db_file)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS job_artifacts ("
+            "artifact_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "job_id TEXT NOT NULL, parent_claim_ref TEXT NOT NULL, "
+            "kind TEXT NOT NULL, ref TEXT NOT NULL, metadata_json TEXT NOT NULL, "
+            "created_at TEXT NOT NULL, UNIQUE(job_id, kind, ref))"
+        )
+        conn.commit()
+        conn.close()
+
+        stub = types.ModuleType("agent_cli_core")
+
+        def _rec(kind: str, ref: str, *, metadata: dict[str, object] | None = None) -> bool:
+            c = sqlite3.connect(db_file)
+            c.execute(
+                "INSERT OR IGNORE INTO job_artifacts "
+                "(job_id, parent_claim_ref, kind, ref, metadata_json, created_at) "
+                "VALUES (?, '', ?, ?, ?, '2026-12-13T20:00:00Z')",
+                (job_id, kind, ref, json.dumps(metadata or {}, sort_keys=True)),
+            )
+            c.commit()
+            c.close()
+            return True
+
+        stub.record_emergent_artifact = _rec  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "agent_cli_core", stub)
+
+    state_a = tmp_path / "state-a"
+    state_b = tmp_path / "state-b"
+    state_a.mkdir()
+    state_b.mkdir()
+    cfg_a = tmp_path / "cfg-a.json"
+    cfg_b = tmp_path / "cfg-b.json"
+    cfg_a.write_text("{}", encoding="utf-8")
+    cfg_b.write_text("{}", encoding="utf-8")
+
+    class _NamedServiceTransport(_FakeTransport):
+        def __init__(self, identity: str) -> None:
+            super().__init__()
+            self.identity = identity
+
+    clients = {
+        str(cfg_a): Client(_NamedServiceTransport("https://chat-a.example"), {"codename": "alpha-one"}, str(state_a)),
+        str(cfg_b): Client(_NamedServiceTransport("https://chat-b.example"), {"codename": "alpha-one"}, str(state_b)),
+    }
+    monkeypatch.setattr(cli, "configured", lambda p: clients[str(p)])
+
+    # Both independent services return event id 1 for `ops-room` under the same CE_JOB_ID:
+    assert cli.main(["--config", str(cfg_a), "post", "ops-room", "from A", "--key", "k-a"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--config", str(cfg_b), "post", "ops-room", "from B", "--key", "k-b"]) == 0
+    capsys.readouterr()
+
+    conn = sqlite3.connect(db_file)
+    rows = conn.execute(
+        "SELECT kind, ref, metadata_json FROM job_artifacts WHERE job_id = ? ORDER BY ref",
+        (job_id,),
+    ).fetchall()
+    conn.close()
+    assert len(rows) == 2
+    assert [r[0] for r in rows] == ["chat_message", "chat_message"]
+    assert [r[1] for r in rows] == [
+        "https://chat-a.example#ops-room#1",
+        "https://chat-b.example#ops-room#1",
+    ]
+    metas = [json.loads(r[2]) for r in rows]
+    assert [m["transport_identity"] for m in metas] == [
+        "https://chat-a.example",
+        "https://chat-b.example",
+    ]
+    assert all(m["channel"] == "ops-room" and m["event_id"] == 1 for m in metas)
+
+
+
 

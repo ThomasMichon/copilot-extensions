@@ -547,6 +547,14 @@ def maybe_handle_chat_dry_run(
     }
 
 
+_TABLE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _sanitize_table_cell(text: str) -> str:
+    """Escape C0/DEL/C1 terminal control characters for ``--format table`` cells."""
+    return _TABLE_CONTROL_RE.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+
+
 def _render_rows(
     rows: Sequence[Mapping[str, object]],
     *,
@@ -573,9 +581,9 @@ def _render_rows(
             if raw_v is None:
                 vals.append("")
             elif isinstance(raw_v, (dict, list)):
-                vals.append(json.dumps(raw_v, sort_keys=True))
+                vals.append(_sanitize_table_cell(json.dumps(raw_v, sort_keys=True)))
             else:
-                vals.append(str(raw_v))
+                vals.append(_sanitize_table_cell(str(raw_v)))
         body_lines.append("  ".join(vals))
     rendered = "\n".join(body_lines) + "\n"
     if stream.write(rendered) != len(rendered):
@@ -624,6 +632,8 @@ def maybe_record_chat_artifact(
     channel: str,
     req_id: str,
     result: Mapping[str, Any],
+    *,
+    transport_identity: str = "",
 ) -> None:
     """Record a posted chat message under ``$CE_JOB_ID`` when ``agent-cli-core`` is present."""
     if not convergence_enabled():
@@ -632,12 +642,21 @@ def maybe_record_chat_artifact(
     event_id = event.get("id") if isinstance(event, Mapping) else None
     if event_id is None:
         return
+    identity = transport_identity.strip()
+    ref = f"{identity}#{channel}#{event_id}" if identity else f"{channel}#{event_id}"
+    metadata: dict[str, object] = {
+        "channel": channel,
+        "event_id": event_id,
+        "request_id": req_id,
+    }
+    if identity:
+        metadata["transport_identity"] = identity
     try:
         core = importlib.import_module("agent_cli_core")
         core.record_emergent_artifact(
             "chat_message",
-            f"{channel}#{event_id}",
-            metadata={"channel": channel, "request_id": req_id},
+            ref,
+            metadata=metadata,
         )
     except Exception:
         return

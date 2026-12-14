@@ -185,13 +185,33 @@ def _wrap_formatted_handler(
                 columns=("kind", "id", "disposition", "machine", "scope"),
             )
             return rc
-        if verb in ("discover", "doctor") and isinstance(parsed, Mapping):
-            cols = (
-                ("repo", "enabled", "path")
-                if verb == "discover"
-                else ("repo", "status", "ok", "path")
+        if verb == "discover" and isinstance(parsed, Mapping):
+            emit_machines_formatted(
+                parsed,
+                raw_fmt=eff_fmt,
+                list_key="repos",
+                columns=("repo", "enabled", "path"),
             )
-            emit_machines_formatted(parsed, raw_fmt=eff_fmt, list_key="repos", columns=cols)
+            return rc
+        if verb == "doctor" and isinstance(parsed, Mapping):
+            if eff_fmt == "json":
+                emit_machines_formatted(parsed, raw_fmt="json")
+                return rc
+            emit_machines_formatted(
+                build_doctor_rows(parsed),
+                raw_fmt=eff_fmt,
+                columns=(
+                    "record_type",
+                    "repo",
+                    "status",
+                    "ok",
+                    "level",
+                    "code",
+                    "message",
+                    "remediation",
+                    "path",
+                ),
+            )
             return rc
         if verb == "validate" and isinstance(parsed, list):
             rows = [item for item in parsed if isinstance(item, Mapping)]
@@ -507,3 +527,81 @@ def build_plan_step_rows(plan_dict: Mapping[str, Any]) -> list[dict[str, object]
                 }
             )
     return rows
+
+
+def build_doctor_rows(payload: Mapping[str, Any]) -> list[dict[str, object]]:
+    """Flatten ``doctor`` repos, per-repo findings, and top-level advisories."""
+    rows: list[dict[str, object]] = []
+    for repo_item in payload.get("repos") or ():
+        if not isinstance(repo_item, Mapping):
+            continue
+        repo_name = str(repo_item.get("repo") or "")
+        repo_path = str(repo_item.get("path") or "")
+        repo_status = str(repo_item.get("status") or "")
+        repo_ok = bool(repo_item.get("ok", True))
+        pkg_count = repo_item.get("package_count", 0)
+        rows.append(
+            {
+                **dict(repo_item),
+                "record_type": "repo",
+                "repo": repo_name,
+                "status": repo_status,
+                "ok": repo_ok,
+                "level": "ok" if repo_ok else "error",
+                "code": repo_status,
+                "message": f"{pkg_count} applicable package(s)",
+                "remediation": "",
+                "path": repo_path,
+            }
+        )
+        for finding in repo_item.get("findings") or ():
+            if not isinstance(finding, Mapping):
+                continue
+            level = str(finding.get("level") or "")
+            rows.append(
+                {
+                    **dict(finding),
+                    "record_type": "finding",
+                    "repo": repo_name,
+                    "status": repo_status,
+                    "ok": False if level == "error" else repo_ok,
+                    "level": level,
+                    "code": str(finding.get("code") or ""),
+                    "message": str(finding.get("message") or ""),
+                    "remediation": str(finding.get("remediation") or ""),
+                    "path": repo_path,
+                }
+            )
+    for warning in payload.get("machine_identity_warnings") or ():
+        rows.append(
+            {
+                "record_type": "advisory",
+                "repo": "",
+                "status": "advisory",
+                "ok": True,
+                "level": "advisory",
+                "code": "machine-topology",
+                "message": str(warning),
+                "remediation": "",
+                "path": "",
+            }
+        )
+    for advisory in payload.get("storage_advisories") or ():
+        if not isinstance(advisory, Mapping):
+            continue
+        rows.append(
+            {
+                **dict(advisory),
+                "record_type": "storage_advisory",
+                "repo": "",
+                "status": "advisory",
+                "ok": True,
+                "level": "advisory",
+                "code": str(advisory.get("code") or ""),
+                "message": str(advisory.get("message") or ""),
+                "remediation": str(advisory.get("remediation") or ""),
+                "path": str(advisory.get("path") or ""),
+            }
+        )
+    return rows
+

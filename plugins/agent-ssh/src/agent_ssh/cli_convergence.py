@@ -413,19 +413,24 @@ def _plan_driver_dependencies_dry_run(args: argparse.Namespace) -> int:
 def emit_driver_result_payload(result: Mapping[str, Any], *, raw_fmt: str) -> int | None:
     """Format an ``agent-ssh.driver-result`` payload in ``json``, ``jsonl``, or ``table``."""
     if raw_fmt == "table":
+        from . import driver
+
+        def _table_safe(value: object) -> str:
+            return driver.safe_text(str(value)).replace("\n", "\\x0a")
+
         raw_reqs = result.get("auth_requests")
         reqs = raw_reqs if isinstance(raw_reqs, list) else []
         if reqs:
             summary = "; ".join(
-                f"[{r.get('key', '')}] {r.get('reason', '')}".strip()
+                f"[{_table_safe(r.get('key', ''))}] {_table_safe(r.get('reason', ''))}".strip()
                 for r in reqs
                 if isinstance(r, Mapping)
             )
         else:
             summary = "none"
         row: dict[str, object] = {
-            "state": result.get("state", ""),
-            "detail": result.get("detail", ""),
+            "state": _table_safe(result.get("state", "")),
+            "detail": _table_safe(result.get("detail", "")),
             "auth_requests": summary,
         }
         return emit_formatted_payload(

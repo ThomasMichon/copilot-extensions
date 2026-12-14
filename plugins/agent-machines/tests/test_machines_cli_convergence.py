@@ -497,3 +497,95 @@ def test_machines_installation_repair_dry_run_validates_and_plans(
     assert dry_plan["steps"][0]["planDigest"] == expected.plan_digest
 
 
+def test_machines_doctor_format_preserves_findings_and_storage_advisories(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_machines import layout as layout_mod
+    from agent_machines import storage_advice
+
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setenv("COPILOT_HOME", str(fake_home / ".copilot"))
+
+    # 1. Malformed repo with findings (code, message, remediation) + storage advisory:
+    bad_repo = tmp_path / "broken-repo"
+    bad_repo.mkdir()
+    (bad_repo / ".copilot-extensions").mkdir()
+    # Non-directory canonical root triggers real `invalid-layout` malformed finding:
+    (bad_repo / ".copilot-extensions" / "agent-machines").write_text("not-a-dir", encoding="utf-8")
+    advisory = {
+        "code": "copilot-home-not-dev-drive",
+        "env_var": "COPILOT_HOME",
+        "path": str(fake_home / ".copilot"),
+        "filesystem": "NTFS",
+        "message": "COPILOT_HOME is on NTFS, not a Windows Dev Drive (ReFS).",
+    }
+    monkeypatch.setattr(storage_advice, "inspect_windows_storage", lambda: [advisory])
+
+    assert (
+        cli.main(["doctor", "--repo", str(bad_repo), "--machine", "node-1", "--format", "jsonl"])
+        == 1
+    )
+    jsonl_rows = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines()]
+    assert [r["record_type"] for r in jsonl_rows] == ["repo", "finding", "storage_advisory"]
+    assert jsonl_rows[0]["status"] == "malformed" and jsonl_rows[0]["ok"] is False
+    assert jsonl_rows[1]["code"] == "invalid-layout"
+    assert "canonical package path is not a directory" in str(jsonl_rows[1]["message"])
+    assert jsonl_rows[2]["code"] == "copilot-home-not-dev-drive"
+    assert "Dev Drive" in str(jsonl_rows[2]["message"])
+
+    assert (
+        cli.main(["doctor", "--repo", str(bad_repo), "--machine", "node-1", "--format", "table"])
+        == 1
+    )
+    tbl_out = capsys.readouterr().out
+    assert "RECORD_TYPE" in tbl_out and "CODE" in tbl_out and "REMEDIATION" in tbl_out
+    assert "invalid-layout" in tbl_out
+    assert "canonical package path is not a directory" in tbl_out
+    assert "copilot-home-not-dev-drive" in tbl_out
+
+    # Direct check preserving an explicit `remediation` field on a finding:
+    rem_rows = cli_convergence.build_doctor_rows(
+        {
+            "ok": False,
+            "repos": [
+                {
+                    "repo": "demo",
+                    "path": "/srv/demo",
+                    "status": "malformed",
+                    "ok": False,
+                    "package_count": 0,
+                    "findings": [
+                        {
+                            "level": "error",
+                            "code": "bad-manifest",
+                            "message": "broken yaml",
+                            "remediation": "fix demo.yaml syntax",
+                        }
+                    ],
+                }
+            ],
+            "storage_advisories": [],
+        }
+    )
+    assert rem_rows[1]["remediation"] == "fix demo.yaml syntax"
+
+    # 2. Zero repos with top-level `storage_advisories` still emits advisory in jsonl and table:
+    monkeypatch.setattr(layout_mod, "inspect_layouts", lambda *_a, **_kw: [])
+    assert cli.main(["doctor", "--machine", "node-1", "--format", "jsonl"]) == 0
+    adv_only_jsonl = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines()]
+    assert len(adv_only_jsonl) == 1
+    assert adv_only_jsonl[0]["record_type"] == "storage_advisory"
+    assert adv_only_jsonl[0]["code"] == "copilot-home-not-dev-drive"
+
+    assert cli.main(["doctor", "--machine", "node-1", "--format", "table"]) == 0
+    adv_only_tbl = capsys.readouterr().out
+    assert "storage_advisory" in adv_only_tbl and "copilot-home-not-dev-drive" in adv_only_tbl
+
+
+
