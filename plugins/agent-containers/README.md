@@ -1500,3 +1500,14 @@ CLI exposes:
   absolute binstub.
 - `agent-containers config-migrate` — stamps/migrates only the machine-local
   `~/.agent-containers/containers.yaml`; repo/cwd configs are read-only.
+
+## CLI Convergence (`agent-cli-core`)
+
+`agent-containers` supports `[DATA]` `--format {table,json,jsonl}` on query verbs
+(`fleet`, `leases`, `namespace-list`, `status-summary`), `[PROC]` `--dry-run`
+plans on lifecycle/lease mutations (`up`, `down`, `rebuild`, `claim`, `release`,
+`renew`, `lifecycle-clear`), `container`/`lease` noun-verb routing,
+`MIGRATION_MAP` `[CLI-RELEARN]` forwarding, and `$CE_JOB_ID` emergent lease
+artifact recording, gated behind KillSwitch GUID
+`2e8b5c41-6d19-4a73-9b04-8f3c1e7a5d29`.
+

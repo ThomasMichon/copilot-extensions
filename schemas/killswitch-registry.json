@@ -100,5 +100,6 @@
       "bake_days": 14,
       "summary": "Enable budget-guidance [DATA] --format streaming, noun-verb routing, and MIGRATION_MAP re-learning"
     }
-  ]
+  ],
+  "switches": []
 }
