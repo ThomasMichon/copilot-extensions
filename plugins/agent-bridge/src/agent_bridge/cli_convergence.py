@@ -270,6 +270,7 @@ def effective_send_key(args: argparse.Namespace) -> str | None:
 
 def _effective_send_routing(args: argparse.Namespace, core: Any) -> dict[str, object]:
     from .bridge_send_cli import selected as bridge_selected
+    from .install_paths import effective_config_dir, normalized_path
 
     bridge_enabled = bridge_selected(args)
     all_projects = bool(
@@ -288,14 +289,26 @@ def _effective_send_routing(args: argparse.Namespace, core: Any) -> dict[str, ob
                     resolved_proj = sender_repo()
                     if resolved_proj:
                         inferred_project = str(resolved_proj)
-    endpoint = os.environ.get("AGENT_BRIDGE_URL", "").strip()
-    get_client = getattr(core, "_get_client", None)
-    if callable(get_client):
-        with contextlib.suppress(Exception):
-            probe_client = get_client(ensure=False)
-            base = getattr(probe_client, "_base", None)
-            if isinstance(base, str) and base:
-                endpoint = base
+    explicit_url = (
+        str(getattr(args, "url", None) or "").strip()
+        or os.environ.get("AGENT_BRIDGE_BASE_URL", "").strip()
+        or os.environ.get("AGENT_BRIDGE_URL", "").strip()
+    )
+    if explicit_url:
+        endpoint = f"url:{explicit_url.rstrip('/')}"
+    else:
+        endpoint = f"service:{normalized_path(effective_config_dir())}"
+        if os.environ.get("AGENT_BRIDGE_NO_ROUTING_TABLE", "").strip().lower() in {
+            "1",
+            "true",
+        }:
+            get_client = getattr(core, "_get_client", None)
+            if callable(get_client):
+                with contextlib.suppress(Exception):
+                    probe_client = get_client(ensure=False)
+                    base = getattr(probe_client, "_base", None)
+                    if isinstance(base, str) and base:
+                        endpoint = f"url:{base.rstrip('/')}"
     return {
         "bridge_enabled": bridge_enabled,
         "endpoint": endpoint,

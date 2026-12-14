@@ -103,18 +103,11 @@ def register(
                 if rec is not None:
                     bound_tid = str(rec["task_id"])
                     stored_fp = str(rec["client_fingerprint"] or "")
-                    if bound_tid != body.task_id or (
-                        stored_fp
-                        and body.request_fingerprint
-                        and stored_fp != body.request_fingerprint
-                    ):
+                    if bound_tid != body.task_id:
                         conn.execute("ROLLBACK")
                         raise HTTPException(
                             status_code=409,
-                            detail={
-                                "error": "idempotency_key_conflict",
-                                "task_id": bound_tid,
-                            },
+                            detail={"error": "idempotency_key_conflict", "task_id": bound_tid},
                         )
                     t_row = conn.execute(
                         f"SELECT {_TASK_SELECT} FROM tasks WHERE id=?",  # noqa: S608
@@ -126,11 +119,45 @@ def register(
                             status_code=409,
                             detail={"error": "idempotency_key_conflict", "task_id": bound_tid},
                         )
-                    conn.execute("COMMIT")
                     task_obj = Task._from_row(t_row)
-                    return _attach_bound_fingerprint(
-                        bulk([task_obj])[0], bound_tid, stored_fp or body.request_fingerprint
+                    ci = (
+                        task_obj.creation_intent
+                        if isinstance(task_obj.creation_intent, Mapping)
+                        else {}
                     )
+                    task_fp = str(ci.get("request_fingerprint") or "")
+                    if stored_fp and task_fp and stored_fp != task_fp:
+                        conn.execute("ROLLBACK")
+                        raise HTTPException(
+                            status_code=409,
+                            detail={"error": "idempotency_key_conflict", "task_id": bound_tid},
+                        )
+                    auth_fp = stored_fp or task_fp
+                    if (
+                        auth_fp
+                        and body.request_fingerprint
+                        and auth_fp != body.request_fingerprint
+                    ):
+                        conn.execute("ROLLBACK")
+                        raise HTTPException(
+                            status_code=409,
+                            detail={"error": "idempotency_key_conflict", "task_id": bound_tid},
+                        )
+                    eff_fp = auth_fp or body.request_fingerprint
+                    if eff_fp and not stored_fp:
+                        conn.execute(
+                            "UPDATE keyed_create_requests SET client_fingerprint=? "
+                            "WHERE repo=? AND idem_key=?",
+                            (eff_fp, lane, key),
+                        )
+                    if eff_fp and not task_fp:
+                        updated_ci = {**dict(ci), "request_fingerprint": eff_fp}
+                        conn.execute(
+                            "UPDATE tasks SET creation_intent=? WHERE id=?",
+                            (json.dumps(updated_ci, sort_keys=True), bound_tid),
+                        )
+                    conn.execute("COMMIT")
+                    return _attach_bound_fingerprint(bulk([task_obj])[0], bound_tid, eff_fp)
                 t_row = conn.execute(
                     f"SELECT {_TASK_SELECT} FROM tasks WHERE id=? AND repo=? AND dedup_key=?",  # noqa: S608
                     (body.task_id, lane, key),

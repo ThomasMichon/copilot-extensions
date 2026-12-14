@@ -705,3 +705,72 @@ def test_bridge_round10_persisted_admission_identity_prevents_handle_retargeting
     trans_ok = json.loads(capsys.readouterr().out)
     assert trans_ok["session_id"] == "wt-trans"
     assert unpinned_deliveries == ["wt-trans"]
+
+    # Round 13: Dynamic-port daemon restart / cutover (`_base` port changes) + handle rollover
+    # retains the saved admission identity via stable `effective_config_dir()` service scope,
+    # while explicit `AGENT_BRIDGE_BASE_URL` authorities remain isolated:
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path / "bridge-cfg-r13"))
+    cutover_bridge = {
+        "session_id": "nat-cut-A",
+        "managed_session_id": "mgd-cut-A",
+        "registered_session_id": None,
+    }
+    cutover_deliveries: list[str] = []
+    cutover_store: dict[tuple[str, str], dict[str, Any]] = {}
+    cutover_drop_first = True
+
+    class _DynamicPortBridgeClient(_FakeBridgeClient):
+        def __init__(self, base: str) -> None:
+            super().__init__()
+            self._base = base
+
+        def resolve_bridge(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"bridge": dict(cutover_bridge)}
+
+        def submit_managed_message(
+            self,
+            session_id: str,
+            prompt: str,
+            *,
+            idempotency_key: str,
+            expected_native_session_id: str,
+            caller_id: str | None = None,
+        ) -> dict[str, Any]:
+            nonlocal cutover_drop_first
+            del prompt, caller_id
+            cutover_deliveries.append(session_id)
+            pair = (session_id, idempotency_key)
+            is_dup = pair in cutover_store
+            if not is_dup:
+                cutover_store[pair] = {
+                    "queue_id": "q-cut-1",
+                    "session_id": session_id,
+                    "native_session_id": expected_native_session_id,
+                    "idempotency_key": idempotency_key,
+                }
+            if cutover_drop_first:
+                cutover_drop_first = False
+                raise RuntimeError("lost response right before ZDD port cutover")
+            return {**cutover_store[pair], "duplicate": is_dup}
+
+    active_port = ["http://127.0.0.1:51001"]
+    monkeypatch.setattr(cli, "_get_client", lambda **_k: _DynamicPortBridgeClient(active_port[0]))
+    with pytest.raises(RuntimeError, match="before ZDD port cutover"):
+        cli.main(["--json", "send", "wt-cutover", "Ship", "--key", "cut-k1"])
+    capsys.readouterr()
+
+    # Simulate both dynamic-port daemon restart AND workspace handle rollover to session B:
+    active_port[0] = "http://127.0.0.1:59002"
+    cutover_bridge.update({"session_id": "nat-cut-B", "managed_session_id": "mgd-cut-B"})
+
+    cli.main(["--json", "send", "wt-cutover", "Ship", "--key", "cut-k1"])
+    cut_retry = json.loads(capsys.readouterr().out)
+    assert cut_retry["duplicate"] is True and cut_retry["session_id"] == "mgd-cut-A"
+    assert cutover_deliveries == ["mgd-cut-A", "mgd-cut-A"]
+
+    # Explicit `AGENT_BRIDGE_BASE_URL` remains isolated from the discovered local service:
+    monkeypatch.setenv("AGENT_BRIDGE_BASE_URL", "http://127.0.0.1:61999")
+    cli.main(["--json", "send", "wt-cutover", "Ship", "--key", "cut-k1"])
+    exp_out = json.loads(capsys.readouterr().out)
+    assert exp_out["session_id"] == "mgd-cut-B"
+    monkeypatch.delenv("AGENT_BRIDGE_BASE_URL", raising=False)

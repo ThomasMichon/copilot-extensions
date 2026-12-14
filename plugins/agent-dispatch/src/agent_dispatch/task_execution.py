@@ -262,16 +262,22 @@ def resolve_keyed_create_in_txn(
         stored_coord = str(rec["coord_fingerprint"] or "")
         stored_client = str(rec["client_fingerprint"] or "")
         tid = str(rec["task_id"])
-        client_mismatch = bool(stored_client and client_fp and stored_client != client_fp)
-        if stored_coord != coord_fp or client_mismatch:
-            raise KeyedCreateConflictError(repo, dedup_key, tid)
         t_row = conn.execute(
             f"SELECT {_TASK_SELECT} FROM tasks WHERE id = ?",  # noqa: S608
             (tid,),
         ).fetchone()
         if t_row is None:
             raise KeyedCreateConflictError(repo, dedup_key, tid)
-        return Task._from_row(t_row), True
+        bound_task = Task._from_row(t_row)
+        bound_ci = bound_task.creation_intent if isinstance(bound_task.creation_intent, Mapping) else {}
+        task_client = str(bound_ci.get("request_fingerprint") or "")
+        if stored_client and task_client and stored_client != task_client:
+            raise KeyedCreateConflictError(repo, dedup_key, tid)
+        eff_stored_client = stored_client or task_client
+        client_mismatch = bool(eff_stored_client and client_fp and eff_stored_client != client_fp)
+        if stored_coord != coord_fp or client_mismatch:
+            raise KeyedCreateConflictError(repo, dedup_key, tid)
+        return bound_task, True
 
     any_row = conn.execute(
         f"SELECT {_TASK_SELECT} FROM tasks "  # noqa: S608
@@ -313,6 +319,11 @@ def record_keyed_create_in_txn(
         (repo, dedup_key, coord_fp, client_fp, task_id, ts),
     )
     if client_fp:
+        conn.execute(
+            "UPDATE keyed_create_requests SET client_fingerprint = ? "
+            "WHERE repo = ? AND idem_key = ? AND task_id = ? AND client_fingerprint = ''",
+            (client_fp, repo, dedup_key, task_id),
+        )
         row = conn.execute("SELECT creation_intent FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if row is not None and row[0]:
             with contextlib.suppress(ValueError, TypeError):

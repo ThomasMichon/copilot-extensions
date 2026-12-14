@@ -1406,3 +1406,68 @@ def test_dispatch_round9_mixed_keyed_unkeyed_dedup_history_and_deferred_spawn_re
     assert qs_rec["replayed"] is True
     assert qs_rec["task_authority"] == "central"
     assert qs_rec["claim_ref"] == f"dispatch-central-task:{qs_tid}"
+    monkeypatch.delenv("AGENT_DISPATCH_SHARED_URL", raising=False)
+
+    # 6. Round 13: Keyed task created without `request_fingerprint` (`client_fingerprint == ''`)
+    #    persists the first accepted binding's fingerprint into BOTH `keyed_create_requests`
+    #    and `tasks.creation_intent`, rejects subsequent conflicting bindings, and survives
+    #    task mutations (`excludes` on yield):
+    no_fp_task = q.create_outcome(
+        "Unfingerprinted keyed",
+        repo="https://github.com/acme/control.git",
+        prompt="Initial prompt",
+        dedup_key="nofp-bind-k1",
+        creation_intent={"keyed": True, "proposed": False, "claim": False, "spawn": False},
+    ).task
+    for db_file in durable.rglob("*.sqlite3*"):
+        db_file.unlink()
+
+    # First CLI replay binds and persists `request_fingerprint` into both tables:
+    assert (
+        cli.main(
+            [
+                "create",
+                "Unfingerprinted keyed",
+                "--prompt",
+                "Initial prompt",
+                "--key",
+                "nofp-bind-k1",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    # Second `/tasks/keyed-bind` with a conflicting `request_fingerprint` is rejected (409):
+    bad_bind = http_client.post(
+        "/tasks/keyed-bind",
+        json={
+            "repo": "https://github.com/acme/control.git",
+            "dedup_key": "nofp-bind-k1",
+            "task_id": no_fp_task.id,
+            "request_fingerprint": "deadbeef" * 8,
+        },
+    )
+    assert bad_bind.status_code == 409
+
+    # Mutate task fields via `yield_task` (`excludes` changes) and verify another host still
+    # replays `no_fp_task` via the persisted `request_fingerprint`:
+    q.claim_one("host-a:wt-a", task_id=no_fp_task.id)
+    q.yield_task(no_fp_task.id, worker_id="host-a:wt-a", note="env", exclude="worktree:wt-a")
+    for db_file in durable.rglob("*.sqlite3*"):
+        db_file.unlink()
+    assert (
+        cli.main(
+            [
+                "create",
+                "Unfingerprinted keyed",
+                "--prompt",
+                "Initial prompt",
+                "--key",
+                "nofp-bind-k1",
+            ]
+        )
+        == 0
+    )
+    nofp_rep = json.loads(capsys.readouterr().out)
+    assert nofp_rep["id"] == no_fp_task.id and nofp_rep["replayed"] is True
