@@ -45,7 +45,19 @@ def settings(context: Path | None) -> RepoPluginSettings:
     # When a machine-local promoted-footprint override is active, copilot-extensions
     # resolves from the local promoted marketplace directory (no GitHub credentials)
     # unless the checkout explicitly overrides it with an external local directory.
-    promoted = resolve_promoted_marketplace_override()
+    # Acquire the shared rw lease before validation so concurrent promotions never
+    # trigger spurious interrupted-mirror errors during auth inspection.
+    from plugin_resolve.promoted_override import (
+        configured_promoted_footprint_root,
+        hold_promoted_footprint_read_lease,
+    )
+
+    configured_root = configured_promoted_footprint_root()
+    if configured_root is not None:
+        with hold_promoted_footprint_read_lease(configured_root):
+            promoted = resolve_promoted_marketplace_override()
+    else:
+        promoted = resolve_promoted_marketplace_override()
     if promoted is not None:
         existing_local = local_marketplace_path(
             PROMOTED_MARKETPLACE_NAME,

@@ -907,12 +907,10 @@ def promoted_acquisition_contexts(
         yield {}
         return
     with ExitStack() as stack:
-        try:
-            stack.enter_context(hold_promoted_footprint_read_lease(configured_root))
-            override = resolve_promoted_marketplace_override()
-        except (PromotedOverrideError, OSError):
-            yield {}
-            return
+        # Fail closed when a promoted override IS configured so acquisition never silently
+        # reads a mutating target or falls back to GitHub on lease/validation failure.
+        stack.enter_context(hold_promoted_footprint_read_lease(configured_root))
+        override = resolve_promoted_marketplace_override()
         if override is None:
             yield {}
             return

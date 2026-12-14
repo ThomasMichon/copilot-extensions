@@ -470,9 +470,16 @@ def restore_constant_target(
             verify_staged_marketplace_for_restore(staged, backup_manifest, deadline=deadline)
             has_marketplace = backup_manifest.get("marketplace_dir") is not None
             with _fs.hold_footprint_lease(target, exclusive=True, deadline=deadline):
+                created_target = False
+                created_owner_marker = False
                 try:
-                    if not os.path.lexists(target):
+                    created_target = not os.path.lexists(target)
+                    if created_target:
                         preparation._private_output_directory(target)
+                    owner_marker = target / _fs.OWNER_MARKER_NAME
+                    if not os.path.lexists(target / _fs.MANIFEST_NAME):
+                        created_owner_marker = not os.path.lexists(owner_marker)
+                        _fs.write_owner_marker(target)
                     mirror_txn = begin_constant_target_mirror(
                         target, staged, has_marketplace=has_marketplace, deadline=deadline,
                         retained_out=retained_paths,
@@ -483,25 +490,44 @@ def restore_constant_target(
                     replace_selector(temp_manifest, target / _fs.MANIFEST_NAME)
                     temp_manifest = None
                     published = True
+                    owner_marker.unlink(missing_ok=True)
                     mirror_txn.commit(save_backup=False)
                     mirror_txn = None
                     validator.validate_promoted_directory(target, deadline=deadline)
                 finally:
                     if temp_manifest is not None:
                         temp_manifest.unlink(missing_ok=True)
-                    if not published and mirror_txn is not None:
-                        if selector_confirms_unpublished(target, temp_manifest_identity):
+                    if not published:
+                        definitely_unpublished = selector_confirms_unpublished(
+                            target, temp_manifest_identity,
+                        )
+                        if not definitely_unpublished:
+                            (target / _fs.OWNER_MARKER_NAME).unlink(missing_ok=True)
+                            if mirror_txn is not None:
+                                try:
+                                    mirror_txn.commit(save_backup=False)
+                                except Exception:  # noqa: BLE001
+                                    (target / _fs.IN_PROGRESS_MARKER_NAME).unlink(missing_ok=True)
+                        elif mirror_txn is not None:
                             try:
                                 mirror_txn.rollback()
                             except Exception:  # noqa: BLE001
                                 pass
                             if not mirror_txn.rolled_back:
                                 retained_paths.extend(mirror_txn.retained_paths)
-                        else:
-                            try:
-                                mirror_txn.commit(save_backup=False)
-                            except Exception:  # noqa: BLE001
-                                (target / _fs.IN_PROGRESS_MARKER_NAME).unlink(missing_ok=True)
+                        if (
+                            definitely_unpublished
+                            and created_owner_marker
+                            and os.path.lexists(target / _fs.OWNER_MARKER_NAME)
+                        ):
+                            (target / _fs.OWNER_MARKER_NAME).unlink(missing_ok=True)
+                        if (
+                            definitely_unpublished
+                            and created_target
+                            and not os.path.lexists(target / _fs.MANIFEST_NAME)
+                            and os.path.lexists(target)
+                        ):
+                            shutil.rmtree(target, ignore_errors=True)
             return {
                 "action": "restored",
                 "output": str(target),
