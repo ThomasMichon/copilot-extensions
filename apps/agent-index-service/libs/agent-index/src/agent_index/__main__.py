@@ -663,9 +663,14 @@ def _dispatch_to_server_venv(
         if key not in {"PYTHONPATH", "PYTHONHOME"}
     }
     windowless = os.name == "nt" and raw_args is not None and not sys.stdin.isatty()
+    capture = bool(getattr(args, "_capture_stdout", False))
+    popen_kwargs: dict[str, Any] = dict(no_window_kwargs() if windowless else {})
+    if capture:
+        popen_kwargs.update(
+            {"stdout": subprocess.PIPE, "text": True, "encoding": "utf-8", "errors": "replace"}
+        )
     process = subprocess.Popen(  # noqa: S603
-        cmd, cwd=str(install_dir().resolve()), env=env,
-        **(no_window_kwargs() if windowless else {}),
+        cmd, cwd=str(install_dir().resolve()), env=env, **popen_kwargs,
     )
 
     def _forward_sigterm(signum: int, _frame: Any) -> None:
@@ -676,6 +681,11 @@ def _dispatch_to_server_venv(
     try:
         while True:
             try:
+                if capture:
+                    out, _ = process.communicate()
+                    if out:
+                        sys.stdout.write(out)
+                    return int(process.returncode)
                 return process.wait()
             except KeyboardInterrupt:
                 if windowless:
@@ -1819,35 +1829,16 @@ def main(argv: list[str] | None = None) -> int:
     if not hasattr(args, "func"):
         args = parser.parse_args(["status"])
 
-    # Project-aware, role-routed transport: a client runs the read subcommands on
-    # the designated indexer host over SSH (see transport.py). The host (or a
-    # no-project fallback whose machine-global role is host) runs locally.
-    from . import transport
+    from . import cli_convergence, transport
 
-    sub = getattr(args, "command", None)
     raw = list(sys.argv[1:] if argv is None else argv)
-    if sub is None:
-        sub, raw = "status", ["status"]
-    if sub == "status":
-        role, _indexer = transport.plan_route()
-        if role == "unconfigured":
-            return int(args.func(args))
-    if sub in transport.DELEGABLE:
-        rc = transport.maybe_delegate(sub, raw)
-        if rc is not None:
-            return rc
-
-    if sub in {"index", "index-worker", "search", "similar", "clusters"}:
-        role, _indexer = transport.plan_route()
-        if role == "host":
-            try:
-                dispatched = _dispatch_to_server_venv(args, sub, raw_args=raw)
-            except (FileNotFoundError, RuntimeError) as exc:
-                return _emit_error(exc)
-            if dispatched is not None:
-                return dispatched
-
-    return int(args.func(args))
+    return cli_convergence.dispatch_converged_main(
+        args,
+        raw_argv=raw,
+        transport_mod=transport,
+        dispatch_server_venv=_dispatch_to_server_venv,
+        emit_error=_emit_error,
+    )
 
 
 if __name__ == "__main__":

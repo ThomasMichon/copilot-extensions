@@ -35,3 +35,6 @@ def add_version_argument(parser: argparse.ArgumentParser) -> None:
         "--version", action=LazyVersionAction,
         help="show program's version number and exit",
     )
+    from .cli_convergence import install_parser_convergence
+
+    install_parser_convergence(parser)

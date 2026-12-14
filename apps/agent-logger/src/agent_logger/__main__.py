@@ -115,8 +115,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             else "invalid"
         )
         print(f"aggregate configuration: {state}")
-        for finding in plan.as_dict()["findings"]:
-            print(f"- {finding['code']}: {finding['message']}")
+        findings = plan.as_dict().get("findings")
+        if isinstance(findings, list):
+            for finding in findings:
+                if isinstance(finding, dict):
+                    print(f"- {finding.get('code')}: {finding.get('message')}")
     return 0 if plan.authorized else 2
 
 
@@ -662,15 +665,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     t_sync.set_defaults(func=_cmd_tenants_sync)
 
+    from agent_logger.cli_convergence import augment_logger_parser
     from agent_logger.usage_cli import register_usage
 
     register_usage(sub)
+    augment_logger_parser(sub)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    from agent_logger.cli_convergence import dispatch_logger_command, rewrite_legacy_argv
+
+    effective = rewrite_legacy_argv(argv)
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(effective)
 
     if getattr(args, "version", False):
         return _cmd_version(args)
@@ -680,7 +688,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        return args.func(args)
+        return dispatch_logger_command(args)
     except RepositoryConfigError as exc:
         print(f"agent-logger: invalid repository configuration: {exc}", file=sys.stderr)
         return 2
