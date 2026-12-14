@@ -402,7 +402,16 @@ def _select_send_admission_identity(
                 if callable(resolve_live):
                     live = resolve_live(target_str)
                     if isinstance(live, Mapping) and isinstance(live.get("session_id"), str):
-                        return {"kind": "live_session", "session_id": live["session_id"]}
+                        caller_exp = getattr(args, "expected_session_id", None)
+                        return {
+                            "kind": "live_session",
+                            "session_id": live["session_id"],
+                            "expected_session_id": (
+                                str(caller_exp)
+                                if isinstance(caller_exp, str) and caller_exp
+                                else None
+                            ),
+                        }
     if target_str.startswith("live:"):
         return {"kind": "live_peer", "target": target_str}
     return None
@@ -420,9 +429,15 @@ def _bind_args_to_admission_identity(
         bound._pinned_bridge_row = dict(identity["bridge_row"])
     elif kind == "live_session" and isinstance(identity.get("session_id"), str):
         sid = identity["session_id"]
+        caller_exp = identity.get("expected_session_id")
         bound.target = sid
-        bound.expected_session_id = sid
-        bound.exact_session = True
+        if isinstance(caller_exp, str) and caller_exp:
+            bound.expected_session_id = caller_exp
+            if caller_exp == sid:
+                bound.exact_session = True
+        else:
+            bound.expected_session_id = sid
+            bound.exact_session = True
     elif kind == "live_exact":
         if isinstance(identity.get("target"), str) and identity["target"]:
             bound.target = identity["target"]
@@ -516,7 +531,9 @@ def run_converged_send(
         print(f"[FAIL] {key_err}", file=sys.stderr)
         sys.exit(2)
     clean_key = str(raw_key).strip()
-    if bool(getattr(args, "live_receipt_only", False)):
+    if bool(getattr(args, "live_receipt_only", False)) or bool(
+        getattr(args, "receipt_only", False)
+    ):
         args.idempotency_key = clean_key
         legacy_send(args)
         return
@@ -554,7 +571,32 @@ def run_converged_send(
         if had_persisted
         else _select_send_admission_identity(args, core, routing)
     )
-    if not had_persisted and active_identity is not None:
+    if active_identity is None:
+        ledger.release_uncommitted(scope, clean_key, token)
+        if bool(routing.get("bridge_enabled")):
+            legacy_send(args)
+            return
+        err_msg = (
+            f"send --key {clean_key!r} requires a receiver-deduplicated target "
+            "(bridge session, registered live inbox, live: peer address, or "
+            "--expected-native-session-id); legacy ACP fallback does not forward --key"
+        )
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "outcome": "refused_invalid",
+                        "target": str(getattr(args, "target", "") or ""),
+                        "retryable": False,
+                        "reason": "unkeyed_admission_target",
+                        "error": err_msg,
+                    }
+                )
+            )
+        else:
+            print(f"[FAIL] {err_msg}", file=sys.stderr)
+        sys.exit(2)
+    if not had_persisted:
         ledger.record_admission_identity(scope, clean_key, token, active_identity)
     exec_args = _bind_args_to_admission_identity(args, active_identity)
 

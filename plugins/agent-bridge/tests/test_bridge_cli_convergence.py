@@ -17,6 +17,16 @@ class _FakeBridgeClient:
     def __init__(self) -> None:
         self.sent_calls: list[tuple[str, str, str | None]] = []
 
+    def resolve_bridge(self, target: str, **_kwargs: Any) -> dict[str, Any]:
+        return {
+            "bridge": {
+                "session_id": f"nat-{target}",
+                "managed_session_id": str(target),
+                "registered_session_id": None,
+                "route": {"host": _kwargs["hosts"][0]} if _kwargs.get("hosts") else None,
+            }
+        }
+
     def list_sessions(self, status: str | None = None) -> list[dict[str, Any]]:
         rows = [
             {
@@ -568,3 +578,81 @@ def test_bridge_round10_persisted_admission_identity_prevents_handle_retargeting
         ("live-sess-A", "live-sess-A", True),
         ("live-sess-A", "live-sess-A", True),
     ]
+
+    # Round 11a: Caller-supplied `--expected-session-id` is preserved and never overwritten
+    # when `wt-live-handle` resolves to `live-sess-B`:
+    from agent_bridge.send_outcome import SendRefused
+
+    def enforce_expected_live(_c: Any, a: Any, session_id: str, _prompt: str, **_kw: Any) -> None:
+        exp = getattr(a, "expected_session_id", None)
+        if exp and exp != session_id:
+            raise SendRefused(
+                "refused_unavailable",
+                reason="expected_mismatch",
+                retryable=False,
+                target=session_id,
+                error=f"expected {exp}, got {session_id}",
+            )
+        from agent_bridge.send_outcome import emit
+
+        emit({"outcome": "steered", "target": session_id, "accepted": True})
+
+    monkeypatch.setattr(session_targeting_cli, "_deliver_to_live_session", enforce_expected_live)
+    with pytest.raises(SystemExit) as exp_mismatch:
+        cli.main(
+            [
+                "--json",
+                "send",
+                "--notify",
+                "wt-live-handle",
+                "Wrong session?",
+                "--expected-session-id",
+                "live-sess-A",
+                "--key",
+                "exp-mismatch-k1",
+            ]
+        )
+    assert exp_mismatch.value.code == 69
+    exp_err_out = json.loads(capsys.readouterr().out)
+    assert exp_err_out["reason"] == "expected_mismatch"
+
+    # Round 11b: Managed-session sends using `--legacy-selector` or `--queue` without a
+    # receiver-deduplicated admission identity are rejected before `submit_prompt` and
+    # release their reservation so the key is not poisoned:
+    acp_submissions: list[str] = []
+
+    class _ManagedOnlyNoLiveClient(_FakeBridgeClient):
+        _base = "http://127.0.0.1:4770"
+
+        def resolve_live_session(self, _handle: str, **_k: Any) -> dict[str, Any] | None:
+            return None
+
+        def submit_prompt(self, session_id: str, *_a: Any, **_k: Any) -> dict[str, Any]:
+            acp_submissions.append(session_id)
+            return {"turn_index": 1}
+
+    monkeypatch.setattr(cli, "_get_client", lambda **_k: _ManagedOnlyNoLiveClient())
+    for unsupported_flag in ("--legacy-selector", "--queue"):
+        with pytest.raises(SystemExit) as unsup_exc:
+            cli.main(
+                [
+                    "--json",
+                    "send",
+                    "wt-managed-only",
+                    "Prompt",
+                    unsupported_flag,
+                    "--key",
+                    "unkeyed-acp-k1",
+                ]
+            )
+        assert unsup_exc.value.code == 2
+        unsup_out = json.loads(capsys.readouterr().out)
+        assert unsup_out["outcome"] == "refused_invalid"
+        assert unsup_out["reason"] == "unkeyed_admission_target"
+    assert acp_submissions == []
+
+    # Because the reservation was released on refusal, a valid `--bridge` send with the
+    # same `--key` on a different mode/scope or valid target is never left stuck in `uncertain`:
+    from agent_bridge._bridge_key_ledger import BridgeKeyLedger
+
+    assert BridgeKeyLedger().get_admission_identity("any", "unkeyed-acp-k1") is None
