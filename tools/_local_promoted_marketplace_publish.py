@@ -1,0 +1,405 @@
+"""Transactional publication for the constant persistent ``<root>/marketplace`` directory.
+
+Upgrade & rollback contract (mixed-version safety):
+    Root ``promoted-footprint.json`` continues publishing ``marketplace_dir`` at
+    ``generations/<id>/marketplace`` so incumbent Managers and older bridge/CLI
+    readers (which require ``marketplace_dir`` under ``generation_dir``) validate
+    and upgrade from this footprint without failure. Simultaneously, this module
+    publishes the constant ordinary directory ``<root>/marketplace`` and root
+    ``promoted-footprint.json`` declares ``"persistent_marketplace_dir": "marketplace"``,
+    which upgraded readers prefer so worktree ``settings.local.json`` overlays
+    never go stale across generation pruning. Rolling back to an older footprint
+    without ``persistent_marketplace_dir`` falls back cleanly to ``marketplace_dir``.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import errno
+import os
+import platform
+import shutil
+import stat
+import sys
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+_TOOLS_DIR = Path(__file__).resolve().parent
+if str(_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TOOLS_DIR))
+
+import _local_promoted_footprint_fs as _fs
+import prepare_runtime_source as preparation
+
+LocalPromotionError = _fs.LocalPromotionError
+
+MARKETPLACE_DIR = "marketplace"
+MARKETPLACE_MANIFEST_NAME = "marketplace-manifest.json"
+_MARKETPLACE_JSON_REL = (
+    ".github/plugin/marketplace.json",
+    ".claude-plugin/marketplace.json",
+)
+_AT_FDCWD = -100
+_RENAME_EXCHANGE = 2
+_RENAMEAT2_SYSCALLS: dict[str, int] = {
+    "x86_64": 316,
+    "aarch64": 276,
+    "arm64": 276,
+    "i686": 353,
+    "i386": 353,
+    "armv7l": 382,
+    "riscv64": 276,
+    "ppc64le": 357,
+    "s390x": 349,
+}
+_EXCHANGE_FALLBACK_ERRNOS = frozenset({
+    errno.ENOSYS,
+    errno.EINVAL,
+    errno.ENOTSUP,
+    getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+    errno.EXDEV,
+})
+_LIBC: ctypes.CDLL | None = None
+_LIBC_LOADED = False
+
+
+def _load_libc() -> ctypes.CDLL | None:
+    global _LIBC, _LIBC_LOADED
+    if not _LIBC_LOADED:
+        _LIBC_LOADED = True
+        try:
+            _LIBC = ctypes.CDLL("libc.so.6", use_errno=True)
+        except OSError:
+            _LIBC = None
+    return _LIBC
+
+
+def _exchange_directories(first: Path, second: Path) -> bool:
+    """Atomically exchange two existing directories on Linux via ``renameat2(RENAME_EXCHANGE)``.
+
+    Returns ``True`` when the atomic kernel exchange succeeded, or ``False`` when
+    the platform/filesystem does not support ``RENAME_EXCHANGE`` and the caller
+    should use the in-place sync fallback.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    sys_no = _RENAMEAT2_SYSCALLS.get(platform.machine())
+    if sys_no is None:
+        return False
+    libc = _load_libc()
+    if libc is None:
+        return False
+    ctypes.set_errno(0)
+    rc = libc.syscall(
+        sys_no,
+        _AT_FDCWD,
+        os.fsencode(first),
+        _AT_FDCWD,
+        os.fsencode(second),
+        _RENAME_EXCHANGE,
+    )
+    if rc == 0:
+        return True
+    err = ctypes.get_errno()
+    if err in _EXCHANGE_FALLBACK_ERRNOS:
+        return False
+    raise OSError(err, os.strerror(err), str(first), None, str(second))
+
+
+def _write_temp_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, mode)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            fd = -1
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _write_file_atomic(target: Path, data: bytes, *, mode: int = 0o600) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{uuid.uuid4().hex[:12]}.tmp"
+    _write_temp_bytes(tmp, data, mode=0o600)
+    try:
+        if os.name != "nt":
+            os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _sync_directory_in_place(src: Path, dst: Path, *, deadline: float) -> None:
+    """Sync ``src`` into existing directory ``dst`` without ever removing ``dst``.
+
+    Writes non-manifest files first via per-file atomic ``os.replace``, updates
+    ``marketplace.json`` last, and prunes obsolete files/directories afterward so
+    concurrent readers always see an existing directory and a complete manifest.
+    """
+    dst.mkdir(parents=True, exist_ok=True)
+    regular_files: list[str] = []
+    manifest_files: list[str] = []
+    src_dirs: set[str] = set()
+    for root_str, dirnames, filenames in os.walk(src, followlinks=False):
+        preparation._remaining(deadline)
+        current = Path(root_str)
+        for dirname in dirnames:
+            src_dirs.add((current / dirname).relative_to(src).as_posix())
+        for filename in filenames:
+            rel = (current / filename).relative_to(src).as_posix()
+            if rel in _MARKETPLACE_JSON_REL:
+                manifest_files.append(rel)
+            else:
+                regular_files.append(rel)
+
+    expected_files = set(regular_files) | set(manifest_files)
+    for rel in (*sorted(regular_files), *sorted(manifest_files)):
+        preparation._remaining(deadline)
+        src_file = src / rel
+        dst_file = dst / rel
+        mode = stat.S_IMODE(src_file.lstat().st_mode) if os.name != "nt" else 0o600
+        _write_file_atomic(dst_file, src_file.read_bytes(), mode=mode)
+
+    for root_str, dirnames, filenames in os.walk(dst, topdown=False, followlinks=False):
+        preparation._remaining(deadline)
+        current = Path(root_str)
+        for filename in filenames:
+            path = current / filename
+            rel = path.relative_to(dst).as_posix()
+            if rel not in expected_files:
+                path.unlink(missing_ok=True)
+        for dirname in dirnames:
+            path = current / dirname
+            rel = path.relative_to(dst).as_posix()
+            if rel not in src_dirs:
+                try:
+                    path.rmdir()
+                except OSError:
+                    pass
+
+
+@dataclass
+class PersistentMarketplaceTransaction:
+    """Retains the prior persistent marketplace and receipt until selector commit."""
+
+    live_market: Path
+    live_receipt: Path
+    had_prior_market: bool
+    had_prior_receipt: bool
+    backup_market: Path | None
+    backup_receipt: Path | None
+    used_exchange: bool
+    deadline: float
+    receipt_replaced: bool = False
+    committed: bool = False
+    rolled_back: bool = False
+
+    def commit(self) -> None:
+        """Discard rollback backups after the root selector has committed."""
+        if self.committed or self.rolled_back:
+            return
+        self.committed = True
+        if self.backup_receipt is not None and os.path.lexists(self.backup_receipt):
+            try:
+                self.backup_receipt.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if self.backup_market is not None and os.path.lexists(self.backup_market):
+            shutil.rmtree(self.backup_market, ignore_errors=True)
+
+    def rollback(self) -> None:
+        """Restore the prior marketplace and receipt; retain backups if restoration fails."""
+        if self.committed or self.rolled_back:
+            return
+        market_error: OSError | None = None
+        receipt_error: OSError | None = None
+
+        try:
+            if not self.had_prior_market:
+                if os.path.lexists(self.live_market):
+                    shutil.rmtree(self.live_market)
+            else:
+                if self.backup_market is None or not os.path.lexists(self.backup_market):
+                    raise OSError(f"Missing persistent marketplace directory backup: {self.backup_market}")
+                if os.path.lexists(self.live_market):
+                    if not (self.used_exchange and _exchange_directories(self.backup_market, self.live_market)):
+                        _sync_directory_in_place(self.backup_market, self.live_market, deadline=self.deadline)
+                else:
+                    _fs.rename_directory(self.backup_market, self.live_market, deadline=self.deadline)
+        except OSError as exc:
+            market_error = exc
+
+        if self.receipt_replaced:
+            try:
+                if self.had_prior_receipt:
+                    if self.backup_receipt is None or not os.path.lexists(self.backup_receipt):
+                        raise OSError(f"Missing persistent marketplace receipt backup: {self.backup_receipt}")
+                    _write_file_atomic(self.live_receipt, self.backup_receipt.read_bytes(), mode=0o600)
+                elif os.path.lexists(self.live_receipt):
+                    self.live_receipt.unlink()
+            except OSError as exc:
+                receipt_error = exc
+
+        if market_error is not None:
+            raise market_error
+        if receipt_error is not None:
+            raise receipt_error
+
+        # Only clean up backups once restoration has fully succeeded.
+        self.rolled_back = True
+        if self.backup_receipt is not None and os.path.lexists(self.backup_receipt):
+            try:
+                self.backup_receipt.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if self.backup_market is not None and os.path.lexists(self.backup_market):
+            shutil.rmtree(self.backup_market, ignore_errors=True)
+
+
+def begin_persistent_marketplace_update(
+    target: Path,
+    generation_root: Path,
+    *,
+    deadline: float,
+) -> PersistentMarketplaceTransaction:
+    """Publish ``generation_root/marketplace`` into constant ``target/marketplace`` transactionally.
+
+    Keeps ``target/marketplace`` continuously present throughout publication (atomic
+    Linux ``renameat2(RENAME_EXCHANGE)`` or in-place per-file atomic sync fallback,
+    zero symlinks) and returns a transaction handle that retains backups until
+    ``commit()`` is called after root selector publication or restores them on
+    ``rollback()``.
+    """
+    preparation._remaining(deadline)
+    src_market = generation_root / MARKETPLACE_DIR
+    src_receipt = generation_root / MARKETPLACE_MANIFEST_NAME
+    _fs.ordinary(src_market)
+    _fs.ordinary(src_receipt)
+    if not src_market.is_dir() or not src_receipt.is_file():
+        raise LocalPromotionError(
+            f"Generation is missing marketplace artifacts to publish: {generation_root}"
+        )
+
+    nonce = uuid.uuid4().hex[:12]
+    staged_market: Path | None = target / f".{MARKETPLACE_DIR}-stage-{nonce}"
+    prev_market = target / f".{MARKETPLACE_DIR}-prev-{nonce}"
+    live_market = target / MARKETPLACE_DIR
+    live_receipt = target / MARKETPLACE_MANIFEST_NAME
+    temp_receipt: Path | None = target / f".{MARKETPLACE_MANIFEST_NAME}.{nonce}.tmp"
+    backup_receipt: Path | None = target / f".{MARKETPLACE_MANIFEST_NAME}.prev-{nonce}.tmp"
+
+    _fs.ordinary(live_market)
+    _fs.ordinary(live_receipt)
+    txn: PersistentMarketplaceTransaction | None = None
+    had_prior_receipt = os.path.lexists(live_receipt)
+    try:
+        assert staged_market is not None and temp_receipt is not None and backup_receipt is not None
+        shutil.copytree(src_market, staged_market, symlinks=False)
+        _fs.ordinary_tree(staged_market, deadline=deadline)
+        _write_temp_bytes(temp_receipt, src_receipt.read_bytes(), mode=0o600)
+        if had_prior_receipt:
+            _write_temp_bytes(backup_receipt, live_receipt.read_bytes(), mode=0o600)
+        else:
+            backup_receipt = None
+
+        if not os.path.lexists(live_market):
+            _fs.rename_directory(staged_market, live_market, deadline=deadline)
+            staged_market = None
+            txn = PersistentMarketplaceTransaction(
+                live_market=live_market,
+                live_receipt=live_receipt,
+                had_prior_market=False,
+                had_prior_receipt=had_prior_receipt,
+                backup_market=None,
+                backup_receipt=backup_receipt,
+                used_exchange=False,
+                deadline=deadline,
+            )
+        elif _exchange_directories(staged_market, live_market):
+            # staged_market now atomically holds the previous live marketplace.
+            exchanged_backup = staged_market
+            staged_market = None
+            txn = PersistentMarketplaceTransaction(
+                live_market=live_market,
+                live_receipt=live_receipt,
+                had_prior_market=True,
+                had_prior_receipt=had_prior_receipt,
+                backup_market=exchanged_backup,
+                backup_receipt=backup_receipt,
+                used_exchange=True,
+                deadline=deadline,
+            )
+        else:
+            shutil.copytree(live_market, prev_market, symlinks=False)
+            txn = PersistentMarketplaceTransaction(
+                live_market=live_market,
+                live_receipt=live_receipt,
+                had_prior_market=True,
+                had_prior_receipt=had_prior_receipt,
+                backup_market=prev_market,
+                backup_receipt=backup_receipt,
+                used_exchange=False,
+                deadline=deadline,
+            )
+            _sync_directory_in_place(staged_market, live_market, deadline=deadline)
+
+        os.replace(temp_receipt, live_receipt)
+        temp_receipt = None
+        txn.receipt_replaced = True
+        return txn
+    except BaseException:
+        if txn is not None:
+            try:
+                txn.rollback()
+            except OSError:
+                pass
+        elif backup_receipt is not None and os.path.lexists(backup_receipt):
+            try:
+                backup_receipt.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    finally:
+        if temp_receipt is not None and os.path.lexists(temp_receipt):
+            try:
+                temp_receipt.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if staged_market is not None and os.path.lexists(staged_market):
+            shutil.rmtree(staged_market, ignore_errors=True)
+
+
+def publish_persistent_marketplace(
+    target: Path,
+    generation_root: Path,
+    *,
+    deadline: float,
+) -> Path:
+    """Publish and immediately commit ``target/marketplace`` from ``generation_root``."""
+    txn = begin_persistent_marketplace_update(target, generation_root, deadline=deadline)
+    txn.commit()
+    return txn.live_market
+
+
+def remove_persistent_marketplace(target: Path) -> None:
+    """Remove any stale constant ``target/marketplace`` when a commit ships no marketplace."""
+    for candidate in (target / MARKETPLACE_DIR, target / MARKETPLACE_MANIFEST_NAME):
+        if os.path.lexists(candidate):
+            _fs.ordinary(candidate)
+            if candidate.is_dir():
+                shutil.rmtree(candidate, ignore_errors=True)
+            else:
+                candidate.unlink(missing_ok=True)

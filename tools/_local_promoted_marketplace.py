@@ -5,12 +5,10 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
-import shutil
 import stat
 import sys
 import tarfile
 from typing import Any
-import uuid
 
 _TOOLS_DIR = Path(__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
@@ -18,6 +16,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 import _local_promoted_footprint_fs as _fs
 from _local_promoted_footprint_fs import LocalPromotionError as LocalPromotionError
+import _local_promoted_marketplace_publish as _publish
 import prepare_runtime_source as preparation
 from source_preparation_process import procutil_module
 
@@ -532,88 +531,7 @@ def verify_marketplace(
             )
 
 
-def publish_persistent_marketplace(
-    target: Path,
-    generation_root: Path,
-    *,
-    deadline: float,
-) -> Path:
-    """Publish ``generation_root/marketplace`` into the constant ``target/marketplace`` directory.
-
-    Uses an ordinary sibling staging directory and atomic directory swap (zero symlinks)
-    so worktree ``settings.local.json`` overlays reference one constant, persistent path
-    that never goes stale when older generations are pruned.
-    """
-    preparation._remaining(deadline)
-    src_market = generation_root / MARKETPLACE_DIR
-    src_receipt = generation_root / MARKETPLACE_MANIFEST_NAME
-    _fs.ordinary(src_market)
-    _fs.ordinary(src_receipt)
-    if not src_market.is_dir() or not src_receipt.is_file():
-        raise LocalPromotionError(
-            f"Generation is missing marketplace artifacts to publish: {generation_root}"
-        )
-
-    nonce = uuid.uuid4().hex[:12]
-    staged_market = target / f".{MARKETPLACE_DIR}-stage-{nonce}"
-    prev_market = target / f".{MARKETPLACE_DIR}-prev-{nonce}"
-    live_market = target / MARKETPLACE_DIR
-    live_receipt = target / MARKETPLACE_MANIFEST_NAME
-    temp_receipt: Path | None = target / f".{MARKETPLACE_MANIFEST_NAME}.{nonce}.tmp"
-
-    _fs.ordinary(live_market)
-    _fs.ordinary(live_receipt)
-    swapped_out = False
-    try:
-        shutil.copytree(src_market, staged_market, symlinks=False)
-        _fs.ordinary_tree(staged_market, deadline=deadline)
-        receipt_bytes = src_receipt.read_bytes()
-        assert temp_receipt is not None
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(temp_receipt, flags, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                fd = -1
-                stream.write(receipt_bytes)
-                stream.flush()
-                os.fsync(stream.fileno())
-        finally:
-            if fd >= 0:
-                os.close(fd)
-
-        if os.path.lexists(live_market):
-            _fs.rename_directory(live_market, prev_market, deadline=deadline)
-            swapped_out = True
-        _fs.rename_directory(staged_market, live_market, deadline=deadline)
-        swapped_out = False
-        os.replace(temp_receipt, live_receipt)
-        temp_receipt = None
-    except BaseException:
-        if swapped_out and os.path.lexists(prev_market) and not os.path.lexists(live_market):
-            try:
-                os.replace(prev_market, live_market)
-            except OSError:
-                pass
-        raise
-    finally:
-        if temp_receipt is not None and os.path.lexists(temp_receipt):
-            try:
-                temp_receipt.unlink(missing_ok=True)
-            except OSError:
-                pass
-        if os.path.lexists(staged_market):
-            shutil.rmtree(staged_market, ignore_errors=True)
-        if os.path.lexists(prev_market):
-            shutil.rmtree(prev_market, ignore_errors=True)
-    return live_market
-
-
-def remove_persistent_marketplace(target: Path) -> None:
-    """Remove any stale constant ``target/marketplace`` when a commit ships no marketplace."""
-    for candidate in (target / MARKETPLACE_DIR, target / MARKETPLACE_MANIFEST_NAME):
-        if os.path.lexists(candidate):
-            _fs.ordinary(candidate)
-            if candidate.is_dir():
-                shutil.rmtree(candidate, ignore_errors=True)
-            else:
-                candidate.unlink(missing_ok=True)
+PersistentMarketplaceTransaction = _publish.PersistentMarketplaceTransaction
+begin_persistent_marketplace_update = _publish.begin_persistent_marketplace_update
+publish_persistent_marketplace = _publish.publish_persistent_marketplace
+remove_persistent_marketplace = _publish.remove_persistent_marketplace

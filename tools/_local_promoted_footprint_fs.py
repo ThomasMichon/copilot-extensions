@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import stat
 import sys
@@ -39,6 +40,10 @@ OWNER_MARKER_NAME = ".local-promotion-owner.json"
 OWNER_MARKER_SCHEMA = "copilot-extensions.local-promotion-owner"
 DEFAULT_RETAIN_SECONDS = 3600.0
 WIN_LOCK_OFFSET = 1 << 30
+_MARKETPLACE_TEMP_DIR_RE = re.compile(r"^\.marketplace-(?:stage|prev)-[0-9a-f]{12}$")
+_MARKETPLACE_TEMP_RECEIPT_RE = re.compile(
+    r"^\.marketplace-manifest\.json\.(?:prev-)?[0-9a-f]{12}\.tmp$"
+)
 
 
 class LocalPromotionError(RuntimeError):
@@ -377,10 +382,15 @@ def assert_safe_replace_target(output: Path) -> None:
     if not os.path.lexists(manifest_path):
         # Allow recovery only when our explicit ownership breadcrumb is present and no unrelated files exist.
         names = {entry.name for entry in entries}
-        allowed_recovery = {OWNER_MARKER_NAME, GENERATIONS_DIR, "marketplace", "marketplace-manifest.json"}
+        allowed_exact = {OWNER_MARKER_NAME, GENERATIONS_DIR, "marketplace", "marketplace-manifest.json"}
         if (
             OWNER_MARKER_NAME in names
-            and names <= allowed_recovery
+            and all(
+                name in allowed_exact
+                or _MARKETPLACE_TEMP_DIR_RE.fullmatch(name) is not None
+                or _MARKETPLACE_TEMP_RECEIPT_RE.fullmatch(name) is not None
+                for name in names
+            )
             and _is_valid_owner_marker(output / OWNER_MARKER_NAME)
             and (
                 GENERATIONS_DIR not in names

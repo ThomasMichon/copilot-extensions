@@ -127,19 +127,21 @@ def test_resolve_fails_closed_on_invalid_or_legacy_targets(tmp_path: Path) -> No
     cfg_root = tmp_path / "suite-root"
     cfg_root.mkdir()
 
-    # Constant top-level <root>/marketplace (no GUID/SHA path) resolves cleanly.
+    # Dual-field mixed-version manifest (marketplace_dir under generation_dir for legacy readers +
+    # persistent_marketplace_dir at constant <root>/marketplace) resolves to <root>/marketplace.
     const_root = tmp_path / "const-fp"
     const_gen = const_root / "generations" / "g-const"
     (const_gen / "wheels").mkdir(parents=True)
     (const_gen / "apps" / "agent-worktrees").mkdir(parents=True)
+    for mp_dir in (const_gen / "marketplace", const_root / "marketplace"):
+        (mp_dir / ".github" / "plugin").mkdir(parents=True)
+        (mp_dir / ".github" / "plugin" / "marketplace.json").write_text(
+            json.dumps({"name": "copilot-extensions", "plugins": [{"name": "efforts", "source": "./plugins/efforts"}]}),
+            encoding="utf-8",
+        )
+        (mp_dir / "plugins" / "efforts").mkdir(parents=True)
+        (mp_dir / "plugins" / "efforts" / "plugin.json").write_text('{"name":"efforts"}\n', encoding="utf-8")
     const_mp = const_root / "marketplace"
-    (const_mp / ".github" / "plugin").mkdir(parents=True)
-    (const_mp / ".github" / "plugin" / "marketplace.json").write_text(
-        json.dumps({"name": "copilot-extensions", "plugins": [{"name": "efforts", "source": "./plugins/efforts"}]}),
-        encoding="utf-8",
-    )
-    (const_mp / "plugins" / "efforts").mkdir(parents=True)
-    (const_mp / "plugins" / "efforts" / "plugin.json").write_text('{"name":"efforts"}\n', encoding="utf-8")
     (const_root / "promoted-footprint.json").write_text(
         json.dumps({
             "schema": "copilot-extensions.promoted-footprint",
@@ -150,7 +152,8 @@ def test_resolve_fails_closed_on_invalid_or_legacy_targets(tmp_path: Path) -> No
             "apps": ["agent-worktrees"],
             "generation_dir": "generations/g-const",
             "wheels_dir": "generations/g-const/wheels",
-            "marketplace_dir": "marketplace",
+            "marketplace_dir": "generations/g-const/marketplace",
+            "persistent_marketplace_dir": "marketplace",
         }),
         encoding="utf-8",
     )
