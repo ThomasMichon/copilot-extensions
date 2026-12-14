@@ -19,7 +19,8 @@ from . import application_footprints, promoted_footprint, runtime_identity
 from .runtime_source import SourceAcquisitionError, acquire
 from .runtime_source_config import RuntimeSource
 from .runtime_source_prepare import (
-    lease_local_footprint, prepare_footprint, prepare_local_footprint, preparer,
+    prepare_footprint, prepare_local_footprint, preparer,
+    resolve_leased_promoted_override,
 )
 
 if TYPE_CHECKING:
@@ -89,85 +90,87 @@ def update(root: Path, *, repo: str, ref: str, dry_run: bool) -> SelfUpdateResul
     base = root / "state"
     override_root = root.parent.parent if root.parent.name == "apps" else None
     try:
-        override = promoted_footprint.resolve_promoted_footprint_override(
-            root=override_root, deadline=deadline,
-        )
-        if override is None or override[1]["kind"] != "local-promotion":
-            if shutil.which("git") is None:
-                return self_install.SelfUpdateResult(
-                    action="skipped", previous=previous,
-                    reason="Manager application-footprint acquisition requires git; no legacy fallback",
-                )
-        base.mkdir(parents=True, exist_ok=True)
-        with _acquisition_root(base, disposable=True) as acquisition_root:
-            output = acquisition_root / "footprints" / uuid.uuid4().hex
-            output.parent.mkdir()
-            if override is not None and override[1]["kind"] == "local-promotion":
-                local_folder, metadata = override
-                expected_commit = metadata["manifest"]["source_commit"]
-                expected_tree = metadata["manifest"]["source_tree"]
-                tool = preparer()
-                with lease_local_footprint(
-                    tool, local_folder, metadata, deadline=deadline,
-                ) as leased_target:
+        tool_path: Path | None
+        try:
+            tool_path = preparer()
+        except ValueError:
+            tool_path = None
+        with resolve_leased_promoted_override(
+            tool_path, root=override_root, deadline=deadline,
+        ) as leased_override:
+            if leased_override is None or leased_override[1]["kind"] != "local-promotion":
+                if shutil.which("git") is None:
+                    return self_install.SelfUpdateResult(
+                        action="skipped", previous=previous,
+                        reason="Manager application-footprint acquisition requires git; no legacy fallback",
+                    )
+            base.mkdir(parents=True, exist_ok=True)
+            with _acquisition_root(base, disposable=True) as acquisition_root:
+                output = acquisition_root / "footprints" / uuid.uuid4().hex
+                output.parent.mkdir()
+                if leased_override is not None and leased_override[1]["kind"] == "local-promotion":
+                    _local_folder, metadata, leased_target = leased_override
+                    expected_commit = metadata["manifest"]["source_commit"]
+                    expected_tree = metadata["manifest"]["source_tree"]
+                    tool = tool_path if tool_path is not None else preparer()
                     footprint = prepare_local_footprint(
                         tool, leased_target, output,
                         commit=expected_commit, deadline=deadline,
                     )
-            else:
-                if override is not None:
-                    folder, metadata = override
-                    selection = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])
                 else:
-                    selection = _selection(source_config.absolute_local_source(repo), ref)
-                environment = update_auth.environment(selection.repo, cwd=base)
-                with acquire(
-                    selection, root=acquisition_root, environment=environment,
-                    deadline=deadline, compact=True,
-                ) as resolved:
-                    promoted_footprint.validate_promoted_commit(
-                        resolved.checkout, resolved.commit, deadline=deadline,
-                    )
-                    expected_commit = resolved.commit
-                    expected_tree = resolved.tree
-                    footprint = prepare_footprint(
-                        preparer(), resolved, output, deadline=deadline, environment=environment,
-                    )
-            applications = application_footprints.plan(
-                footprint, root.parent, selected=("worktree-manager",),
-            )
-            if len(applications) != 1 or applications[0].name != "worktree-manager":
-                raise ValueError("Manager footprint requires an unsupported IPC dependency")
-            application = replace(applications[0], root=root)
-            declaration = json.loads(application.declaration)
-            construction_identity = declaration["construction"].get("identity")
-            identity = (
-                construction_identity.get("runtime_source")
-                if isinstance(construction_identity, dict) else None
-            )
-            if (
-                not isinstance(identity, dict)
-                or identity.get("source_commit") != expected_commit
-                or identity.get("source_tree") != expected_tree
-            ):
-                raise ValueError("Manager footprint differs from its independent source selection")
-            application = application_footprints.select_generation(
-                application, previous, qualify=self_install._expected_frontdoor_contents,
-                deadline=deadline,
-            )
-            version = application.version
-            if dry_run:
-                return self_install.SelfUpdateResult(
-                    action="updated", previous=previous, version=version,
-                    reason="planned complete application setup; no selection changed",
+                    if leased_override is not None:
+                        folder, metadata, _target = leased_override
+                        selection = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])
+                    else:
+                        selection = _selection(source_config.absolute_local_source(repo), ref)
+                    environment = update_auth.environment(selection.repo, cwd=base)
+                    with acquire(
+                        selection, root=acquisition_root, environment=environment,
+                        deadline=deadline, compact=True,
+                    ) as resolved:
+                        promoted_footprint.validate_promoted_commit(
+                            resolved.checkout, resolved.commit, deadline=deadline,
+                        )
+                        expected_commit = resolved.commit
+                        expected_tree = resolved.tree
+                        footprint = prepare_footprint(
+                            preparer(), resolved, output, deadline=deadline, environment=environment,
+                        )
+                applications = application_footprints.plan(
+                    footprint, root.parent, selected=("worktree-manager",),
                 )
-            application_footprints.install((application,), stage=False, deadline=deadline)
-            if self_install.current_version(root) != version:
-                raise ValueError("Manager application setup did not select the incoming generation")
-            return self_install.SelfUpdateResult(
-                action="already-current" if previous == version else "updated",
-                previous=previous, version=version,
-            )
+                if len(applications) != 1 or applications[0].name != "worktree-manager":
+                    raise ValueError("Manager footprint requires an unsupported IPC dependency")
+                application = replace(applications[0], root=root)
+                declaration = json.loads(application.declaration)
+                construction_identity = declaration["construction"].get("identity")
+                identity = (
+                    construction_identity.get("runtime_source")
+                    if isinstance(construction_identity, dict) else None
+                )
+                if (
+                    not isinstance(identity, dict)
+                    or identity.get("source_commit") != expected_commit
+                    or identity.get("source_tree") != expected_tree
+                ):
+                    raise ValueError("Manager footprint differs from its independent source selection")
+                application = application_footprints.select_generation(
+                    application, previous, qualify=self_install._expected_frontdoor_contents,
+                    deadline=deadline,
+                )
+                version = application.version
+                if dry_run:
+                    return self_install.SelfUpdateResult(
+                        action="updated", previous=previous, version=version,
+                        reason="planned complete application setup; no selection changed",
+                    )
+                application_footprints.install((application,), stage=False, deadline=deadline)
+                if self_install.current_version(root) != version:
+                    raise ValueError("Manager application setup did not select the incoming generation")
+                return self_install.SelfUpdateResult(
+                    action="already-current" if previous == version else "updated",
+                    previous=previous, version=version,
+                )
     except update_auth.AuthRequired as error:
         return self_install.SelfUpdateResult(
             action="auth_required", previous=previous, reason=str(error),

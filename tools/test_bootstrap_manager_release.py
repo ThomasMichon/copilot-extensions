@@ -641,3 +641,51 @@ def test_direct_generation_lease_blocks_concurrent_pruning(tmp_path: Path) -> No
     local_fs.prune_inactive_entries(folder, active_generation="gen-other", retain_retired_seconds=0.0)
     assert not gen.exists()
 
+
+def test_constant_target_lease_allows_concurrent_readers_and_blocks_exclusive_writer(tmp_path: Path) -> None:
+    import _local_promoted_footprint_fs as local_fs
+
+    commit = "8" * 40
+    folder = tmp_path / "constant-promoted"
+    (folder / "apps" / "worktree-manager").mkdir(parents=True)
+    (folder / "wheels" / "worktree-manager").mkdir(parents=True)
+    (folder / "source").mkdir(parents=True)
+    (folder / "install-source.json").write_text(
+        json.dumps({"source_commit": commit, "source_tree": "9" * 40, "projects": {}}),
+        encoding="utf-8",
+    )
+    (folder / "promoted-footprint.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.promoted-footprint",
+            "version": 1,
+            "kind": "local-promotion",
+            "source_commit": commit,
+            "source_tree": "9" * 40,
+            "apps": ["worktree-manager"],
+            "wheels_dir": "wheels",
+            "source_dir": "source",
+            "install_source": "install-source.json",
+        }),
+        encoding="utf-8",
+    )
+
+    with release.lease_local_generation(folder, deadline=time.monotonic() + 60, expected_commit=commit) as (
+        leased_root, manifest,
+    ):
+        assert leased_root == folder
+        assert manifest["source_commit"] == commit
+        # Second concurrent shared reader succeeds without deadlocking.
+        with release.lease_local_generation(folder, deadline=time.monotonic() + 60, expected_commit=commit) as (
+            nested_root, _,
+        ):
+            assert nested_root == folder
+        # Exclusive writer cannot acquire the rw lease while a shared reader holds it.
+        with pytest.raises(Exception):
+            with local_fs.hold_footprint_lease(folder, exclusive=True, deadline=time.monotonic() + 0.15):
+                pass
+
+    # Once released, exclusive writer acquires cleanly.
+    with local_fs.hold_footprint_lease(folder, exclusive=True, deadline=time.monotonic() + 5.0) as exclusive_root:
+        assert exclusive_root == folder
+
+

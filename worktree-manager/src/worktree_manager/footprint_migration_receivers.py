@@ -155,44 +155,48 @@ class RealFootprints:
         from .runtime_source import acquire
         from .runtime_source_config import RuntimeSource
         from .runtime_source_prepare import (
-            lease_local_footprint, prepare_footprint, prepare_local_footprint, preparer,
+            prepare_footprint, prepare_local_footprint, preparer,
+            resolve_leased_promoted_override,
         )
 
         output.parent.mkdir(parents=True, exist_ok=True)
-        override = promoted_footprint.resolve_promoted_footprint_override(
-            root=home / ".copilot-extensions", deadline=deadline,
-        )
         apps = footprint_applications(home)
         extras = lifecycle.footprint_extras(home, apps, running_apps=running_apps) or None
-        if override is not None and override[1]["kind"] == "local-promotion":
-            folder, metadata = override
-            tool = preparer()
-            with lease_local_footprint(tool, folder, metadata, deadline=deadline) as leased_target:
+        tool = preparer()
+        with resolve_leased_promoted_override(
+            tool, root=home / ".copilot-extensions", deadline=deadline,
+        ) as leased_override:
+            if leased_override is not None and leased_override[1]["kind"] == "local-promotion":
+                _folder, metadata, leased_target = leased_override
+                commit = metadata["manifest"]["source_commit"]
+                if extras:
+                    return prepare_local_footprint(
+                        tool, leased_target, output, commit=commit, deadline=deadline,
+                        applications=apps, extras=extras,
+                    )
                 return prepare_local_footprint(
-                    tool, leased_target, output,
-                    commit=metadata["manifest"]["source_commit"], deadline=deadline,
+                    tool, leased_target, output, commit=commit, deadline=deadline, applications=apps,
+                )
+            if leased_override is not None:
+                folder, metadata, _target = leased_override
+                selection = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])
+            else:
+                manager = home / ".worktree-manager"
+                repo = self.repo or source_config.resolved_repo(manager)
+                selection = _selection(
+                    source_config.absolute_local_source(repo), self.ref or source_config.resolved_ref(manager),
+                )
+            environment = update_auth.environment(selection.repo, cwd=output.parent)
+            with _acquisition_root(output.parent, disposable=True) as root, acquire(
+                selection, root=root, environment=environment, deadline=deadline, compact=True,
+            ) as resolved:
+                promoted_footprint.validate_promoted_commit(
+                    resolved.checkout, resolved.commit, deadline=deadline,
+                )
+                return prepare_footprint(
+                    tool, resolved, output, deadline=deadline, environment=environment,
                     applications=apps, extras=extras,
                 )
-        if override is not None:
-            folder, metadata = override
-            selection = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])
-        else:
-            manager = home / ".worktree-manager"
-            repo = self.repo or source_config.resolved_repo(manager)
-            selection = _selection(
-                source_config.absolute_local_source(repo), self.ref or source_config.resolved_ref(manager),
-            )
-        environment = update_auth.environment(selection.repo, cwd=output.parent)
-        with _acquisition_root(output.parent, disposable=True) as root, acquire(
-            selection, root=root, environment=environment, deadline=deadline, compact=True,
-        ) as resolved:
-            promoted_footprint.validate_promoted_commit(
-                resolved.checkout, resolved.commit, deadline=deadline,
-            )
-            return prepare_footprint(
-                preparer(), resolved, output, deadline=deadline, environment=environment,
-                applications=apps, extras=extras,
-            )
 
     def plan(self, footprint: Path, apps_root: Path, selected: tuple[str, ...]) -> list[AppPlan]:
         from . import application_footprints

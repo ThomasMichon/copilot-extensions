@@ -396,20 +396,40 @@ class WezTermCliBackend:
             ) from exc
 
     @staticmethod
-    def _is_socket_connection_error(detail: str) -> bool:
+    def _is_pre_connect_refusal(detail: str) -> bool:
+        """True only when socket connect itself failed pre-RPC (never pipe or spawn ENOENT errors)."""
         lower = detail.lower()
-        return any(
+        if "broken pipe" in lower or "pipe is being closed" in lower or re.search(r"\bos error 232\b", lower):
+            return False
+        if any(
             marker in lower
             for marker in (
                 "connection refused",
                 "failed to connect",
                 "unable to connect",
+            )
+        ):
+            return True
+        if re.search(r"\bos error 111\b", lower):
+            return True
+        # Missing-file errors only count as pre-connect socket refusal when the diagnostic
+        # explicitly names a socket/connect target (not a missing spawn executable or --cwd).
+        if ("socket" in lower or "connect" in lower) and (
+            "no such file or directory" in lower
+            or "cannot find the file" in lower
+            or re.search(r"\bos error 2\b", lower) is not None
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _is_socket_connection_error(detail: str) -> bool:
+        lower = detail.lower()
+        return WezTermCliBackend._is_pre_connect_refusal(lower) or any(
+            marker in lower
+            for marker in (
                 "connect to",
-                "no such file or directory",
-                "cannot find the file",
                 "broken pipe",
-                "os error 111",
-                "os error 2",
             )
         )
 
@@ -458,19 +478,29 @@ class WezTermCliBackend:
             if (
                 active_key is not None
                 and expected_incarnation is None
-                and os.environ.get("WEZTERM_UNIX_SOCKET", "").strip()
                 and self._is_socket_connection_error(detail)
             ):
-                # Inherited WEZTERM_UNIX_SOCKET points at a dead socket left behind
-                # after the original GUI/mux exited. Only retry on a newly discovered
-                # mux when the operation is read-only and budget remains.
+                # Inherited WEZTERM_UNIX_SOCKET or a discovered leftover gui-sock-*
+                # points at a dead socket left behind after a GUI/mux exited.
+                # Only retry on a newly discovered mux when read-only and budget remains.
                 self._dead_sockets.add(active_key)
                 if allow_socket_rediscovery:
                     retry_timeout = call_deadline - time.monotonic()
                     retry_env, retry_key = self._build_subprocess_env()
-                    if retry_key != active_key and retry_env is not None and retry_timeout >= 0.05:
-                        proc = self._invoke_cli_once(argv, effective_timeout=retry_timeout, env=retry_env)
+                    if (
+                        retry_key is not None
+                        and retry_key != active_key
+                        and retry_env is not None
+                        and retry_timeout >= 0.05
+                    ):
+                        try:
+                            proc = self._invoke_cli_once(argv, effective_timeout=retry_timeout, env=retry_env)
+                        except TerminalControlError:
+                            self._dead_sockets.discard(active_key)
+                            raise
                         serving_inc = retry_key
+                        if proc.returncode != 0:
+                            self._dead_sockets.discard(active_key)
                     else:
                         self._dead_sockets.discard(active_key)
         if proc.returncode != 0:
@@ -618,14 +648,58 @@ class WezTermCliBackend:
             pinned_env = dict(os.environ)
             pinned_env.pop("WEZTERM_UNIX_SOCKET", None)
 
-        raw_out = self._run_cli(
-            subargs,
-            no_auto_start=False,
-            timeout_s=max(0.1, deadline - time.monotonic()),
-            allow_socket_rediscovery=False,
-            pinned_env=pinned_env,
-            use_pinned_env=True,
-        ).strip()
+        try:
+            raw_out = self._run_cli(
+                subargs,
+                no_auto_start=False,
+                timeout_s=max(0.1, deadline - time.monotonic()),
+                allow_socket_rediscovery=False,
+                pinned_env=pinned_env,
+                use_pinned_env=True,
+            ).strip()
+        except TerminalControlError as exc:
+            # Only retry an auto-discovered leftover gui-sock-* that refused connection
+            # pre-RPC (never on broken pipe, caller-pinned WEZTERM_UNIX_SOCKET, or
+            # window_id-targeted spawns where switching mux could duplicate/misroute).
+            if (
+                creating_inc is None
+                or window_id is not None
+                or os.environ.get("WEZTERM_UNIX_SOCKET", "").strip()
+                or exc.code != "command-failed"
+                or not self._is_pre_connect_refusal(str(exc))
+            ):
+                raise
+            failed_inc = creating_inc
+            self._dead_sockets.add(failed_inc)
+            retry_timeout = deadline - time.monotonic()
+            if retry_timeout < 0.05:
+                self._dead_sockets.discard(failed_inc)
+                raise
+            retry_sock, retry_inc, _ = self._select_socket()
+            retry_env = dict(os.environ)
+            if retry_sock is not None:
+                retry_env["WEZTERM_UNIX_SOCKET"] = str(retry_sock.resolve())
+            else:
+                retry_env.pop("WEZTERM_UNIX_SOCKET", None)
+            try:
+                raw_out = self._run_cli(
+                    subargs,
+                    no_auto_start=False,
+                    timeout_s=retry_timeout,
+                    allow_socket_rediscovery=False,
+                    pinned_env=retry_env,
+                    use_pinned_env=True,
+                ).strip()
+            except TerminalControlError:
+                self._dead_sockets.discard(failed_inc)
+                raise
+            # If the unpinned retry succeeded with no replacement socket observable,
+            # the original socket may have recovered transiently; clear its exclusion
+            # while keeping this spawn receipt safely unpinned.
+            if retry_inc is None and not self._discover_candidate_sockets():
+                self._dead_sockets.discard(failed_inc)
+            creating_inc = retry_inc
+            pinned_env = retry_env
         try:
             pane_id = int(raw_out.splitlines()[-1].strip())
         except (IndexError, ValueError) as exc:

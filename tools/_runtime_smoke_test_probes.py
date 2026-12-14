@@ -188,7 +188,7 @@ def check_promoted_overlay(home: Path, anchor: Path | None, env: Mapping[str, st
         return {"active": True, "ok": False, "source": source, "error": f"invalid manifest: {exc}"}
     if not isinstance(manifest, dict):
         return {"active": True, "ok": False, "source": source, "error": "promoted-footprint.json must be a JSON object"}
-    mp_rel = manifest.get("marketplace_dir")
+    mp_rel = manifest.get("persistent_marketplace_dir") or manifest.get("marketplace_dir")
     if not isinstance(mp_rel, str) or not mp_rel.strip() or not (fp_root / mp_rel).is_dir():
         return {"active": True, "ok": False, "source": source, "error": "missing active marketplace_dir"}
     expected_mp = (fp_root / mp_rel).resolve()

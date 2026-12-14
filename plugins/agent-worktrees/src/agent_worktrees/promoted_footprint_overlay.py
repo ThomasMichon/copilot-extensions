@@ -26,12 +26,13 @@ edit preservation, and clean retirement when the machine override is removed.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 import stat
 import subprocess
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -307,6 +308,77 @@ def _ensure_git_ignored(checkout: Path) -> None:
         )
 
 
+def _is_healable_footprint_marketplace_entry(
+    current: Any, override: PromotedMarketplaceOverride, *, had_prior_ledger: bool = False,
+) -> bool:
+    """True when ``current`` is a local-promotion path under ``override.footprint_root`` to reconcile."""
+    if not isinstance(current, dict) or set(current) != {"source"}:
+        return False
+    source = current.get("source")
+    if not isinstance(source, dict) or source.get("source") != "directory":
+        return False
+    raw_path = source.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return False
+    try:
+        current_path = Path(raw_path.strip()).expanduser().resolve(strict=False)
+        footprint_root = override.footprint_root.resolve(strict=False)
+        desired_market = override.marketplace_dir.resolve(strict=False)
+    except OSError:
+        return False
+    if not current_path.is_relative_to(footprint_root):
+        return False
+    if had_prior_ledger or not current_path.is_dir():
+        return True
+    return not desired_market.is_relative_to(footprint_root / "generations")
+
+
+def _list_live_git_worktrees(anchor: Path) -> list[Path]:
+    """Return every live, non-bare, non-prunable checkout reported by ``git worktree list``."""
+    is_git_root = os.path.lexists(anchor / ".git") or (
+        (anchor / "HEAD").is_file() and (anchor / "objects").is_dir()
+    )
+    if not is_git_root:
+        return []
+    try:
+        result = git_ops.git(
+            "worktree", "list", "--porcelain", "-z",
+            cwd=anchor, isolated_repository=True, input_data=b"",
+            timeout=10, kill_tree=True, check=False,
+        )
+    except (git_ops.GitError, subprocess.TimeoutExpired, OSError):
+        return []
+    if result.returncode != 0:
+        return []
+    tokens = os.fsdecode(result.stdout).split("\0")
+    discovered: list[Path] = []
+    wt_path: str | None = None
+    is_bare = False
+    is_prunable = False
+
+    def _flush() -> None:
+        nonlocal wt_path, is_bare, is_prunable
+        if wt_path and not is_bare and not is_prunable:
+            candidate = Path(wt_path)
+            if candidate.is_dir():
+                discovered.append(candidate)
+        wt_path = None
+        is_bare = False
+        is_prunable = False
+
+    for token in tokens:
+        if token == "":
+            _flush()
+        elif token.startswith("worktree "):
+            wt_path = token[len("worktree "):]
+        elif token == "bare":
+            is_bare = True
+        elif token == "prunable" or token.startswith("prunable "):
+            is_prunable = True
+    _flush()
+    return discovered
+
+
 def _read_ledger_entry(ledger_file: Path, entry_key: str) -> dict[str, Any] | None:
     try:
         ledger_file.lstat()
@@ -460,7 +532,9 @@ def sync_checkout_overlay(
                     and overlay.same_json_value(knowledge_mps[PROMOTED_MARKETPLACE_NAME], current)
                 ):
                     transfer_from_knowledge = True
-                else:
+                elif not _is_healable_footprint_marketplace_entry(
+                    current, resolved_override, had_prior_ledger=prior is not None,
+                ):
                     # Never claim an unowned operator-authored entry (even if its value
                     # happens to match desired) -- equality does not establish ownership.
                     if prior is not None:
@@ -586,19 +660,54 @@ def _collect_managed_checkouts(
     except Exception:
         project_entries = {}
 
-    if anchors:
-        for project_name, meta in project_entries.items():
-            anchor = meta.get("anchor") if isinstance(meta, dict) else None
-            if isinstance(anchor, str) and anchor:
-                _add(anchor)
-                continue
+    project_anchors: dict[str, Path] = {}
+
+    def _record_anchor(raw: str | Path | None) -> None:
+        if not raw:
+            return
+        try:
+            resolved = Path(raw).expanduser().resolve()
+        except OSError:
+            return
+        project_anchors.setdefault(_normalize_key(resolved), resolved)
+
+    for project_name, meta in project_entries.items():
+        anchor = meta.get("anchor") if isinstance(meta, dict) else None
+        if isinstance(anchor, str) and anchor:
+            _record_anchor(anchor)
+        else:
             try:
                 _entry, root = repos.resolve_registered_repo(project_name)
-                _add(root)
+                _record_anchor(root)
             except Exception:
-                continue
+                pass
+        # Also include any paired companion knowledge repo anchor configured for this project.
+        try:
+            project_config = cfg.load_config(
+                cfg.project_dir(project_name) / "config.yaml", project=project_name,
+            )
+            knowledge_name = getattr(project_config, "knowledge_repo", None)
+            if isinstance(knowledge_name, str) and knowledge_name:
+                _k_entry, k_root = repos.resolve_registered_repo(knowledge_name)
+                _record_anchor(k_root)
+        except Exception:
+            pass
+
+    if anchors:
+        for anchor_path in project_anchors.values():
+            _add(anchor_path)
 
     if worktrees:
+        # Discover every live checkout reported by `git worktree list` (including unindexed,
+        # detached, or manually created worktrees) for each registered project/companion anchor.
+        for anchor_key, anchor_path in project_anchors.items():
+            if not anchor_path.is_dir():
+                continue
+            for wt_path in _list_live_git_worktrees(anchor_path):
+                if not anchors and _normalize_key(wt_path) == anchor_key:
+                    continue
+                _add(wt_path)
+
         for project_name in project_entries:
             try:
                 project_config = cfg.load_config(
@@ -734,6 +843,88 @@ def refresh_managed_overlays(
         "results": results,
         "errors": errors,
     }
+
+
+def materialize_acquisition_context(
+    context: Path | None,
+    *,
+    override: PromotedMarketplaceOverride | None = None,
+    fallback: Path | None = None,
+    isolated_dir: Path | None = None,
+) -> Path | None:
+    """Ensure ``copilot`` payload acquisition sees a local promoted directory, never silent remote fallback."""
+    active = override if override is not None else resolve_promoted_marketplace_override()
+    if active is None:
+        return context
+    target = context if (context is not None and context.is_dir()) else (
+        fallback if (fallback is not None and fallback.is_dir()) else None
+    )
+    if target is not None:
+        try:
+            res = sync_checkout_overlay(target, override=active, ensure_trust=False)
+            action = res.get("action")
+            if action in {"stamped", "updated", "unchanged"}:
+                return target
+            if action == "preserved_operator_edit":
+                from plugin_resolve import local_marketplace_path, read_repo_settings
+
+                if local_marketplace_path(
+                    PROMOTED_MARKETPLACE_NAME, read_repo_settings(target), repo_dir=target,
+                ) is not None:
+                    return target
+        except (PromotedFootprintOverlayError, PromotedOverrideError, overlay.KnowledgePluginError, OSError):
+            pass
+    if isolated_dir is not None:
+        settings_file = isolated_dir / _SETTINGS_REL
+        settings_file.parent.mkdir(parents=True, exist_ok=True)
+        settings_file.write_text(
+            json.dumps(
+                {"extraKnownMarketplaces": {PROMOTED_MARKETPLACE_NAME: active.marketplace_definition()}},
+                indent=2,
+                sort_keys=True,
+            ) + "\n",
+            encoding="utf-8",
+        )
+        return isolated_dir
+    return target
+
+
+@contextmanager
+def promoted_acquisition_contexts(
+    contexts: Iterable[Path | None],
+    *,
+    fallback_resolver: Callable[[], Path | None],
+) -> Iterator[dict[Path | None, Path | None]]:
+    """Hold the shared promoted-footprint read lease and materialize acquisition contexts."""
+    from contextlib import ExitStack
+    from plugin_resolve.promoted_override import (
+        configured_promoted_footprint_root,
+        hold_promoted_footprint_read_lease,
+    )
+
+    configured_root = configured_promoted_footprint_root()
+    if configured_root is None:
+        yield {}
+        return
+    with ExitStack() as stack:
+        # Fail closed when a promoted override IS configured so acquisition never silently
+        # reads a mutating target or falls back to GitHub on lease/validation failure.
+        stack.enter_context(hold_promoted_footprint_read_lease(configured_root))
+        override = resolve_promoted_marketplace_override()
+        if override is None:
+            yield {}
+            return
+        try:
+            fallback = fallback_resolver()
+        except Exception:
+            fallback = None
+        iso_path = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ce-promoted-acq-")))
+        mapping: dict[Path | None, Path | None] = {}
+        for raw_ctx in dict.fromkeys(contexts):
+            mapping[raw_ctx] = materialize_acquisition_context(
+                raw_ctx, override=override, fallback=fallback, isolated_dir=iso_path,
+            )
+        yield mapping
 
 
 def add_parsers(sub: Any) -> None:

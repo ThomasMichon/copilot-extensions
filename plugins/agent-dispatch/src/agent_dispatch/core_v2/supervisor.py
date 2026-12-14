@@ -34,6 +34,10 @@ from .store import (
     TaskStatusV2,
     TaskStoreV2,
 )
+from .closeout_recovery import (
+    maybe_rearm_started_idle_closeout,
+    run_closeout_recovery_pass,
+)
 from .dead_letter_recovery import (
     reconcile_superseded_dead_letters,
     run_dead_letter_recovery_pass,
@@ -97,6 +101,8 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
         uncertain_cleanup_settle_seconds: float = 60.0,
         dead_letter_recovery_cooldown_seconds: float | None = 300.0,
         max_dead_letter_recoveries: int | None = 5,
+        closeout_retry_cooldown_seconds: float | None = 120.0,
+        max_closeout_redeliveries: int | None = 5,
     ) -> None:
         if max_concurrent < 1:
             raise ValueError("max_concurrent must be >= 1")
@@ -149,8 +155,17 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
         self._max_dead_letter_recoveries = (
             int(max_dead_letter_recoveries) if max_dead_letter_recoveries is not None else None
         )
+        self._closeout_retry_cooldown_seconds = (
+            float(closeout_retry_cooldown_seconds)
+            if closeout_retry_cooldown_seconds is not None
+            else None
+        )
+        self._max_closeout_redeliveries = (
+            int(max_closeout_redeliveries) if max_closeout_redeliveries is not None else None
+        )
         self._dead_letter_health_next_probe: float = 0.0
         self._dead_letter_health_failures: int = 0
+        self._closeout_scan_cursor: str = ""
         self._idle_nudge_cooldown_seconds = 180.0
         self._max_idle_nudges = 3
         self._idle_nudge_last: dict[str, float] = {}
@@ -533,13 +548,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                             report=report,
                             bridge_status=status,
                         ):
-                            fresh_after_closeout = self._store.get_task(task.id)
-                            if fresh_after_closeout is not None:
-                                task = fresh_after_closeout
-                            fresh_att = self._store.active_attachment(task.id)
-                            if fresh_att is not None:
-                                att = fresh_att
-                            pending_inbox = self._store.peek_unconsumed_inbox(task.id)
+                            continue
 
                     if task.pending_delivery_key is not None or pending_inbox:
                         can_deliver = admitted_now or (
@@ -660,6 +669,9 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                             or (ts - task.round_started_at) >= self._idle_suspend_grace_seconds
                         )
                         and self._has_pending_receiver_work(att.bridge_session_id, status) is False
+                        and not maybe_rearm_started_idle_closeout(
+                            self, task, ts=ts, report=report
+                        )
                     ):
                         try:
                             self._store.suspend_task(
@@ -740,8 +752,9 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
             report.paused = True
             return report
 
-        # 4-pre. Self-heal eligible unsuperseded dead_letter tasks after cooldown when Bridge is healthy.
+        # 4-pre. Self-heal eligible unsuperseded dead_letter tasks and stalled relevance closeouts.
         run_dead_letter_recovery_pass(self, ts=ts, report=report)
+        run_closeout_recovery_pass(self, ts=ts, report=report)
 
         # 4a. Retry due unresolved launches first (they already hold a concurrency slot),
         # then resume capacity-gated rejected submissions, then dispatch fresh queued tasks.
