@@ -34,6 +34,10 @@ from .store import (
     TaskStatusV2,
     TaskStoreV2,
 )
+from .dead_letter_recovery import (
+    reconcile_superseded_dead_letters,
+    run_dead_letter_recovery_pass,
+)
 from .supervisor_rounds import _SupervisorRoundsMixin
 from .supervisor_submitted import _SupervisorSubmittedMixin
 from .supervisor_types import (
@@ -91,6 +95,8 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
         park_retry_base_seconds: float = 15.0,
         steer_retry_base_seconds: float = 15.0,
         uncertain_cleanup_settle_seconds: float = 60.0,
+        dead_letter_recovery_cooldown_seconds: float | None = 300.0,
+        max_dead_letter_recoveries: int | None = 5,
     ) -> None:
         if max_concurrent < 1:
             raise ValueError("max_concurrent must be >= 1")
@@ -135,6 +141,16 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
         self._steer_next_retry: dict[str, float] = {}
         self._steer_failures: dict[str, int] = {}
         self._uncertain_cleanup_misses: dict[str, int] = {}
+        self._dead_letter_recovery_cooldown_seconds = (
+            float(dead_letter_recovery_cooldown_seconds)
+            if dead_letter_recovery_cooldown_seconds is not None
+            else None
+        )
+        self._max_dead_letter_recoveries = (
+            int(max_dead_letter_recoveries) if max_dead_letter_recoveries is not None else None
+        )
+        self._dead_letter_health_next_probe: float = 0.0
+        self._dead_letter_health_failures: int = 0
         self._idle_nudge_cooldown_seconds = 180.0
         self._max_idle_nudges = 3
         self._idle_nudge_last: dict[str, float] = {}
@@ -692,6 +708,19 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
         # 2a/2b. Reconcile unattached obsolete submissions and timed-out/exhausted launches.
         self._reconcile_unattached_submitted_and_launches(ts=ts, report=report)
 
+        # 2c. Reconcile historical dead_letter rows superseded by a newer active/completed sibling.
+        report.superseded_dead_letters.extend(
+            reconcile_superseded_dead_letters(
+                self._store,
+                repo=self._repo,
+                target=self._scope_target,
+                machine=self._machine,
+                labels=self._labels,
+                only_v2_managed=self._only_v2_managed,
+                now=ts,
+            )
+        )
+
         # 3. Reclaim remaining unattached expired local leases in scope (attached tasks
         # are already reconciled in step 2, so an inconclusive probe never duplicates them).
         report.expired_leases.extend(
@@ -710,6 +739,9 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
         if self._is_paused() or not self._governance_ready("pre-mutation:admit"):
             report.paused = True
             return report
+
+        # 4-pre. Self-heal eligible unsuperseded dead_letter tasks after cooldown when Bridge is healthy.
+        run_dead_letter_recovery_pass(self, ts=ts, report=report)
 
         # 4a. Retry due unresolved launches first (they already hold a concurrency slot),
         # then resume capacity-gated rejected submissions, then dispatch fresh queued tasks.
