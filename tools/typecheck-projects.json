@@ -531,7 +531,11 @@
       ],
       "exclude": [],
       "level": "pending",
-      "requirements": "tools/typecheck-machines-requirements.txt"
+      "requirements": "tools/typecheck-machines-requirements.txt",
+      "import_roots": [
+        "libs/cli-core/src",
+        "libs/killswitch/src"
+      ]
     },
     {
       "name": "agent-mcp",
@@ -581,7 +585,11 @@
       "include": [
         "plugins/agent-ssh"
       ],
-      "import_roots": ["tools"],
+      "import_roots": [
+        "tools",
+        "libs/cli-core/src",
+        "libs/killswitch/src"
+      ],
       "exclude": [],
       "level": "pending",
       "requirements": "tools/typecheck-runner-requirements.txt"

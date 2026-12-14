@@ -1,0 +1,13 @@
+{
+  "comment": "Converge agent-ssh, agent-machines, and agent-chat CLIs onto libs/cli-core with NDJSON --format streaming, --dry-run plans, --key idempotency, noun-verb routing, MIGRATION_MAP re-learning, and standalone KillSwitch parity",
+  "changes": [
+    {
+      "plugin": "agent-ssh",
+      "type": "minor"
+    },
+    {
+      "plugin": "agent-machines",
+      "type": "minor"
+    }
+  ]
+}

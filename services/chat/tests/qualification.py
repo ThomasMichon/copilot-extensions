@@ -226,6 +226,9 @@ test_membership_is_exact_and_full_retains_every_parameter
 test_membership_refuses_missing_unassigned_or_duplicate_nodes
 test_artifact_helper_preserves_cwd_stdin_and_environment
 """,
+    "test_chat_cli_convergence.py": """
+test_chat_cli_convergence_dry_run_key_read_ndjson_relearn_and_killswitch
+""",
 }
 
 FULL_ONLY = {

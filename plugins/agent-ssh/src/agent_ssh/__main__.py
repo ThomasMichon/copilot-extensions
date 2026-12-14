@@ -43,6 +43,12 @@ def _cmd_driver(args: argparse.Namespace) -> int:
             module=args.module,
         )
     )
+    raw_fmt = getattr(args, "out_format", None)
+    if raw_fmt is not None:
+        from .cli_convergence import emit_formatted_payload
+
+        emit_formatted_payload(result, raw_fmt=raw_fmt, columns=("status", "driver", "machine"))
+        return driver.exit_code(result)
     if args.json:
         print(json.dumps(result, indent=2))
     else:
@@ -146,6 +152,7 @@ def _cmd_fleet_targets(args: argparse.Namespace) -> int:
 
 
 def _cmd_explore(args: argparse.Namespace) -> int:
+    raw_fmt = getattr(args, "out_format", None)
     report = fragment_registry.FragmentRegistry(args.config_d).refresh()
     if not report.permits_probe(args.target):
         result = explore_mod.ExploreResult(
@@ -156,12 +163,26 @@ def _cmd_explore(args: argparse.Namespace) -> int:
                 "run `agent-ssh doctor`"
             ),
         )
+        if raw_fmt is not None:
+            from .cli_convergence import emit_formatted_payload
+
+            emit_formatted_payload(
+                result.to_dict(), raw_fmt=raw_fmt, columns=("target", "reachable", "error")
+            )
+            return 1
         if args.json:
             print(json.dumps(result.to_dict(), indent=2))
         else:
             print(explore_mod.format_report(result))
         return 1
     result = explore_mod.explore(args.target, timeout=args.timeout)
+    if raw_fmt is not None:
+        from .cli_convergence import emit_formatted_payload
+
+        emit_formatted_payload(
+            result.to_dict(), raw_fmt=raw_fmt, columns=("target", "reachable", "os", "repos")
+        )
+        return 0 if result.reachable else 1
     if args.json:
         print(json.dumps(result.to_dict(), indent=2))
     else:
@@ -170,6 +191,7 @@ def _cmd_explore(args: argparse.Namespace) -> int:
 
 
 def _cmd_mesh_status(args: argparse.Namespace) -> int:
+    raw_fmt = getattr(args, "out_format", None)
     fragment_registry.FragmentRegistry(args.config_d).refresh()
     path = args.path
     try:
@@ -181,19 +203,39 @@ def _cmd_mesh_status(args: argparse.Namespace) -> int:
             )
     except (OSError, UnicodeError, ValueError) as exc:
         msg = f"cannot load mesh source: {exc}"
-        if args.json:
+        if args.json or raw_fmt == "json":
             print(json.dumps({"error": msg, "source": str(path) if path is not None else ""}))
         else:
             print(f"agent-ssh mesh-status: {msg}", file=sys.stderr)
         return 1
     if path is None:
         msg = "no machines.yaml found for this repo"
+        if raw_fmt is not None:
+            from .cli_convergence import emit_formatted_payload
+
+            emit_formatted_payload(
+                {"project": "", "source": "", "machines": []},
+                raw_fmt=raw_fmt,
+                list_key="machines",
+                columns=("key", "role", "hostname", "ssh_ready"),
+            )
+            return 0
         if args.json:
             print(json.dumps({"project": "", "source": "", "machines": []}))
         elif args.summary:
             print(msg)
         else:
             print(f"agent-ssh mesh-status: {msg}")
+        return 0
+    if raw_fmt is not None:
+        from .cli_convergence import emit_formatted_payload
+
+        emit_formatted_payload(
+            mesh.to_dict(),
+            raw_fmt=raw_fmt,
+            list_key="machines",
+            columns=("key", "role", "hostname", "ssh_ready"),
+        )
         return 0
     if args.json:
         print(json.dumps(mesh.to_dict(), indent=2))
@@ -221,8 +263,22 @@ def _cmd_refresh_mesh(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
+    raw_fmt = getattr(args, "out_format", None)
     report = fragment_registry.scan_fragment_registry(args.config_d)
     shadow_findings = fragment_registry.find_shadowed_aliases(report, args.ssh_config)
+    if raw_fmt is not None:
+        from .cli_convergence import emit_formatted_payload
+
+        doc_payload = fragment_registry.doctor_payload(
+            report, args.config_d, ssh_config=args.ssh_config
+        )
+        emit_formatted_payload(
+            doc_payload,
+            raw_fmt=raw_fmt,
+            list_key="findings",
+            columns=("level", "code", "path", "message"),
+        )
+        return 1 if (report.findings or shadow_findings) else 0
     if args.json:
         print(
             json.dumps(
@@ -531,12 +587,18 @@ def build_parser() -> argparse.ArgumentParser:
         driver_parser.set_defaults(func=_cmd_driver)
 
     sub.add_parser("version", help="Show version")
+    from .cli_convergence import augment_ssh_parser
+
+    augment_ssh_parser(sub)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     if (sys.argv[1:] if argv is None else argv) == ["emit-profile", "--describe-contract"]:
         return ssh_profile.describe_contract()
+    from .cli_convergence import maybe_handle_dry_run, rewrite_legacy_argv
+
+    argv = rewrite_legacy_argv(argv)
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.version or args.command == "version":
@@ -544,6 +606,9 @@ def main(argv: list[str] | None = None) -> int:
 
         print(f"agent-ssh {__version__}")
         return 0
+    dry_rc = maybe_handle_dry_run(args)
+    if dry_rc is not None:
+        return dry_rc
     if not hasattr(args, "func"):
         parser.print_help()
         return 1

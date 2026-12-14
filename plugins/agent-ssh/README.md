@@ -258,6 +258,11 @@ An independently acquired payload can also prepare
 [portable Windows OpenSSH prerequisites](docs/gateway-transport.md#windows-native-executable-prerequisites)
 without installing or activating dtssh or the broader suite.
 
+### `[DATA]` / `[PROC]` CLI convergence
+
+Read commands (`mesh-status`, `doctor`, `status`, `explore`) accept `--format {table,json,jsonl}` for line-oriented NDJSON pipelines. Mutating commands (`emit-profile`, `refresh-mesh`, `setup`, `driver-dependencies`, `copilot-config set`) accept `--dry-run` to validate inputs and emit a structured `DryRunPlan` without host writes. Noun-verb forms (`profile emit`, `mesh status`, `host verify`, `host explore`, `host restore`) and `MIGRATION_MAP` aliases (`check`, `probe`, `list-hosts`, `audit`) remain KillSwitch-gated under `4a8b2e71-9c35-4f10-b6d4-1e7a9c2f5b80`.
+
+
 The optional `fleet` extra adds the
 [Fleet policy/public-directory provider](../../fleet-manager/docs/gateway-ssh-provider.md).
 `gateway-provider` previews independent-direction filtering; `--apply` uses

@@ -114,5 +114,6 @@
       "bake_days": 14,
       "summary": "Enable agent-containers [DATA] --format NDJSON streaming, [PROC] --dry-run plans, container/fleet/lease noun-verb routing, MIGRATION_MAP re-learning, and $CE_JOB_ID emergent artifact recording"
     }
-  ]
+  ],
+  "switches": []
 }
