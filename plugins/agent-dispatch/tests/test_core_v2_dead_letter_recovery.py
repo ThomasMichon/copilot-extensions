@@ -1,0 +1,317 @@
+"""Tests for pre-admission refusal handling and self-healing dead-letter recovery in ``core_v2``."""
+
+from __future__ import annotations
+
+import io
+import json
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_dispatch.core_v2 import (
+    BridgeAdapterError,
+    BridgePreAdmissionError,
+    BridgeSessionRef,
+    BridgeSessionStatus,
+    HttpKeyedBridgeClient,
+    SupervisorV2,
+    TaskStatusV2,
+    TaskStoreV2,
+)
+
+
+class _FakeHttpResponse:
+    def __init__(self, status: int, body: bytes) -> None:
+        self.status = status
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body
+
+    def close(self) -> None:
+        return None
+
+
+class _RecoverableFakeBridge:
+    def __init__(self) -> None:
+        self.healthy = True
+        self.fail_ensure_with: Exception | None = None
+        self.sessions: dict[str, str] = {}
+        self.ensure_calls = 0
+
+    def check_health(self) -> bool:
+        return self.healthy
+
+    def ensure_session(
+        self,
+        *,
+        dedup_key: str,
+        target: str | None,
+        worktree_id: str | None,
+        prompt: str,
+        task_id: str,
+    ) -> BridgeSessionRef:
+        self.ensure_calls += 1
+        if self.fail_ensure_with is not None:
+            raise self.fail_ensure_with
+        sid = f"v2-sess-{self.ensure_calls}"
+        self.sessions[sid] = "running"
+        return BridgeSessionRef(session_id=sid, worktree_id=worktree_id)
+
+    def get_session_status(self, bridge_session_id: str) -> BridgeSessionStatus | None:
+        st = self.sessions.get(bridge_session_id)
+        if st is None:
+            return None
+        return BridgeSessionStatus(session_id=bridge_session_id, state=st)
+
+    def stop_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+        self.sessions[bridge_session_id] = "ended"
+
+    def stop_session_by_dedup_key(self, dedup_key: str, *, stop_dedup_key: str) -> bool:
+        return True
+
+
+@pytest.mark.parametrize(
+    ("code", "payload"),
+    [
+        (422, {"detail": {"code": "local_launch_preparation_failed", "effect": "not_started"}}),
+        (409, {"detail": {"code": "creation_preparation_failed", "effect": "not_started"}}),
+        (503, {"detail": "agent-bridge is draining"}),
+    ],
+)
+def test_http_bridge_client_classifies_pre_admission_errors(
+    code: int, payload: dict[str, Any]
+) -> None:
+    def opener(req: urllib.request.Request, _timeout: float) -> _FakeHttpResponse:
+        if req.full_url.endswith("/health"):
+            return _FakeHttpResponse(
+                200,
+                json.dumps({"protocol_version": 40, "min_protocol_version": 1}).encode(),
+            )
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            "Refused",
+            {},  # type: ignore[arg-type]
+            io.BytesIO(json.dumps(payload).encode()),
+        )
+
+    client = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:45865",
+        token="tok",
+        http_opener=opener,
+    )
+    with pytest.raises(BridgePreAdmissionError):
+        client.ensure_session(
+            dedup_key="dispatch:t1:attempt:1",
+            target="reviewer",
+            worktree_id="wt-1",
+            prompt="review",
+            task_id="t1",
+        )
+
+
+def test_pre_admission_failures_release_slot_cleanly_and_self_heal(tmp_path: Path) -> None:
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _RecoverableFakeBridge()
+    bridge.fail_ensure_with = BridgePreAdmissionError("422 local_launch_preparation_failed")
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        target="reviewer",
+        max_attempts=2,
+        dead_letter_recovery_cooldown_seconds=300.0,
+    )
+    t = store.create_task(repo="org/repo", dedup_key="pr:10233", prompt="review", now=100.0).task
+
+    # Attempt 1 backs off with pending_launch_attempted cleared (no wedged slot).
+    sup.run_cycle(now=100.0)
+    r1 = store.get_task(t.id)
+    assert r1 is not None and r1.status is TaskStatusV2.QUEUED and r1.pending_launch_attempted is False
+
+    # Attempt 2 hits max_attempts=2 -> dead_letter with ZERO blocking session cleanups.
+    sup.run_cycle(now=120.0)
+    r2 = store.get_task(t.id)
+    assert r2 is not None and r2.status is TaskStatusV2.DEAD_LETTER
+    assert store.list_session_cleanups(repo="org/repo") == []
+
+    # Once Bridge recovers and cooldown elapses, the task self-heals out of dead_letter and starts!
+    bridge.fail_ensure_with = None
+    rep = sup.run_cycle(now=425.0)
+    assert rep.recovered_dead_letters == [t.id]
+    assert rep.dispatched == [t.id]
+    final = store.get_task(t.id)
+    assert final is not None and final.status is TaskStatusV2.STARTED
+    store.close()
+
+
+def test_superseded_dead_letter_reconciles_to_abandoned(tmp_path: Path) -> None:
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _RecoverableFakeBridge()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        target="reviewer",
+        labels=("intelligence-dampener-review",),
+        max_attempts=2,
+    )
+    t_old = store.create_task(
+        repo="org/repo",
+        dedup_key="review-dispatch:org/repo:10184",
+        prompt="old",
+        labels=("intelligence-dampener-review",),
+        now=100.0,
+    ).task
+    with store._lock:
+        store._conn.execute(
+            "UPDATE tasks SET status = 'dead_letter', updated_at = 120.0 WHERE id = ?",
+            (t_old.id,),
+        )
+        store._conn.commit()
+
+    # A newer task for the same PR completes -> old dead_letter auto-reconciles to abandoned.
+    t_new = store.create_task(
+        repo="org/repo",
+        dedup_key="review-dispatch:org/repo:10184",
+        prompt="new",
+        labels=("intelligence-dampener-review",),
+        now=200.0,
+    ).task
+    store.claim_next("sup-1", repo="org/repo", labels=("intelligence-dampener-review",), now=201.0)
+    store.complete_task(t_new.id, worker="sup-1", now=210.0)
+
+    rep = sup.run_cycle(now=220.0)
+    assert rep.superseded_dead_letters == [t_old.id]
+    old_rec = store.get_task(t_old.id)
+    assert old_rec is not None and old_rec.status is TaskStatusV2.ABANDONED
+    store.close()
+
+
+def test_dead_letter_self_heals_after_cooldown_when_bridge_healthy(tmp_path: Path) -> None:
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _RecoverableFakeBridge()
+    bridge.fail_ensure_with = BridgeAdapterError("500 transient boom")
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        target="reviewer",
+        max_attempts=2,
+        dead_letter_recovery_cooldown_seconds=300.0,
+        max_dead_letter_recoveries=2,
+    )
+    t = store.create_task(repo="org/repo", dedup_key="pr:50", prompt="review", now=1000.0).task
+
+    # Two non-pre-admission 500s exhaust max_attempts=2 and transition to dead_letter.
+    sup.run_cycle(now=1000.0)
+    sup.run_cycle(now=1030.0)
+    rec = store.get_task(t.id)
+    assert rec is not None and rec.status is TaskStatusV2.DEAD_LETTER
+
+    # Before cooldown elapses: stays dead_letter.
+    rep_early = sup.run_cycle(now=1200.0)
+    assert rep_early.recovered_dead_letters == []
+    assert store.get_task(t.id).status is TaskStatusV2.DEAD_LETTER  # type: ignore[union-attr]
+
+    # Past cooldown while Bridge is still unhealthy: defers recovery.
+    bridge.healthy = False
+    rep_unhealthy = sup.run_cycle(now=1400.0)
+    assert rep_unhealthy.recovered_dead_letters == []
+    assert store.get_task(t.id).status is TaskStatusV2.DEAD_LETTER  # type: ignore[union-attr]
+
+    # Once Bridge is healthy again past cooldown: self-heals to queued and dispatches!
+    bridge.healthy = True
+    bridge.fail_ensure_with = None
+    rep_heal = sup.run_cycle(now=1405.0)
+    assert rep_heal.recovered_dead_letters == [t.id]
+    assert rep_heal.dispatched == [t.id]
+    healed = store.get_task(t.id)
+    assert healed is not None
+    assert healed.status is TaskStatusV2.STARTED
+    assert healed.failure_count == 0
+    store.close()
+
+
+def test_dead_letter_self_heal_preserves_retained_rejection_and_holds(tmp_path: Path) -> None:
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _RecoverableFakeBridge()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        target="reviewer",
+        dead_letter_recovery_cooldown_seconds=60.0,
+    )
+    t_rej = store.create_task(repo="org/repo", dedup_key="pr:rej", prompt="p", now=100.0).task
+    t_hold = store.create_task(repo="org/repo", dedup_key="pr:hold", prompt="p", now=100.0).task
+    with store._lock:
+        store._conn.execute(
+            "UPDATE tasks SET status = 'dead_letter', updated_at = 110.0 WHERE id = ?",
+            (t_rej.id,),
+        )
+        store._conn.execute(
+            "INSERT INTO task_events (task_id, ts, from_status, to_status, worker, note) "
+            "VALUES (?, 110.0, 'submitted', 'dead_letter', 'sup-1', "
+            "'review_timeout:rejected_submission_preserved:retained_worktree=wt-keep')",
+            (t_rej.id,),
+        )
+        store._conn.execute(
+            "UPDATE tasks SET status = 'dead_letter', hold_reason = 'operator_hold', updated_at = 110.0 "
+            "WHERE id = ?",
+            (t_hold.id,),
+        )
+        store._conn.commit()
+
+    rep = sup.run_cycle(now=500.0)
+    assert rep.recovered_dead_letters == []
+    assert store.get_task(t_rej.id).status is TaskStatusV2.DEAD_LETTER  # type: ignore[union-attr]
+    assert store.get_task(t_hold.id).status is TaskStatusV2.DEAD_LETTER  # type: ignore[union-attr]
+    store.close()
+
+
+def test_http_bridge_client_retries_workspace_creation_on_dynamic_port_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ConnectionRefusedError on a stale discovered dynamic port rediscovers active.json and retries once."""
+    (tmp_path / "auth.yaml").write_text("token: tok-1\n", encoding="utf-8")
+    active_port = [45001]
+    seen_urls: list[str] = []
+
+    def fake_discover(_cfg_dir: Path, **_kwargs: Any) -> tuple[str, str]:
+        return f"http://127.0.0.1:{active_port[0]}", "tok-1"
+
+    monkeypatch.setattr(
+        "agent_dispatch.core_v2.bridge_adapter._discover_bridge_connection", fake_discover
+    )
+
+    def opener(req: urllib.request.Request, _timeout: float) -> _FakeHttpResponse:
+        seen_urls.append(req.full_url)
+        if req.full_url.endswith("/health"):
+            return _FakeHttpResponse(
+                200, json.dumps({"protocol_version": 40, "min_protocol_version": 1}).encode()
+            )
+        if ":45001/" in req.full_url:
+            active_port[0] = 45002
+            raise urllib.error.URLError(ConnectionRefusedError("old port closed"))
+        return _FakeHttpResponse(201, json.dumps({"session_id": "v2-after-restart"}).encode())
+
+    client = HttpKeyedBridgeClient(config_dir=tmp_path, http_opener=opener)
+    ref = client.ensure_session(
+        dedup_key="dispatch:t-dyn:attempt:1",
+        target="reviewer",
+        worktree_id="wt-dyn",
+        prompt="review",
+        task_id="t-dyn",
+    )
+    assert ref.session_id == "v2-after-restart"
+    assert any(":45001/api/v1/sessions/workspace-creations" in u for u in seen_urls)
+    assert any(":45002/api/v1/sessions/workspace-creations" in u for u in seen_urls)

@@ -341,10 +341,15 @@ class HttpKeyedBridgeClient:
             if code in allow_statuses:
                 return code, _decode_json_optional(raw_err)
             detail = _extract_error_detail(raw_err) or str(exc)
-            if method == "POST" and path == "/api/v1/sessions/workspace-creations" and code in {400, 401, 403, 422}:
-                raise BridgePreAdmissionError(
-                    f"agent-bridge {method} {path} rejected before admission ({code}): {detail}"
-                ) from exc
+            if method == "POST" and path == "/api/v1/sessions/workspace-creations":
+                parsed_err = _decode_json_optional(raw_err)
+                err_det = parsed_err.get("detail") if isinstance(parsed_err, dict) else None
+                if code in {400, 401, 403, 422, 503} or (
+                    code == 409 and isinstance(err_det, dict) and err_det.get("effect") == "not_started"
+                ):
+                    raise BridgePreAdmissionError(
+                        f"agent-bridge {method} {path} rejected before admission ({code}): {detail}"
+                    ) from exc
             raise BridgeAdapterError(f"agent-bridge {method} {path} failed ({code}): {detail}") from exc
         except (OSError, urllib.error.URLError) as exc:
             self._invalidate_connection()
@@ -362,6 +367,12 @@ class HttpKeyedBridgeClient:
                 and isinstance(getattr(exc, "reason", None), ConnectionRefusedError)
             )
             if conn_refused and method == "POST" and path == "/api/v1/sessions/workspace-creations":
+                if retry_on_conn_refresh and conn.config_dir is not None and self._explicit_base_url is None:
+                    if self._connection().base_url != conn.base_url:
+                        return self._request_json(
+                            method, path, body=body, allow_statuses=allow_statuses,
+                            retry_on_conn_refresh=False, settle_404_on_discovered=settle_404_on_discovered,
+                        )
                 raise BridgePreAdmissionError(
                     f"agent-bridge {method} {path} connection refused before admission: {exc}"
                 ) from exc
