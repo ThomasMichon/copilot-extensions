@@ -1504,10 +1504,9 @@ CLI exposes:
 ## CLI Convergence (`agent-cli-core`)
 
 `agent-containers` supports `[DATA]` `--format {table,json,jsonl}` on query verbs
-(`fleet`, `leases`, `namespace-list`, `status-summary`), `[PROC]` `--dry-run`
-plans on lifecycle/lease mutations (`up`, `down`, `rebuild`, `claim`, `release`,
-`renew`, `lifecycle-clear`), `container`/`lease` noun-verb routing,
-`MIGRATION_MAP` `[CLI-RELEARN]` forwarding, and `$CE_JOB_ID` emergent lease
-artifact recording, gated behind KillSwitch GUID
-`2e8b5c41-6d19-4a73-9b04-8f3c1e7a5d29`.
+(`fleet`, `leases`, `drivers`), `[PROC]` `--dry-run` plans on lifecycle/lease
+mutations (`up`, `down`, `start`, `rm`, `stop`, `remove`, `borrow`, `release`),
+`container`/`fleet`/`lease` noun-verb routing, `MIGRATION_MAP` `[CLI-RELEARN]`
+forwarding, and `$CE_JOB_ID` emergent lease artifact recording, gated behind
+KillSwitch GUID `2e8b5c41-6d19-4a73-9b04-8f3c1e7a5d29`.
 

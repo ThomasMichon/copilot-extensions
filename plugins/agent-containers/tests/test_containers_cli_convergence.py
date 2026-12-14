@@ -94,6 +94,13 @@ def test_containers_cli_convergence_ndjson_leases_dry_run_relearn_job_artifact_a
     assert up_plan["tier"] == "MUTATE" and up_plan["reversible"] is True
     assert up_plan["target"] == "workers"
 
+    assert (
+        cli.main(["fleet", "up", "workers", "--recreate", "--force-abandon", "--dry-run"]) == 0
+    )
+    rec_plan = json.loads(capsys.readouterr().out)
+    assert rec_plan["tier"] == "DESTRUCTIVE" and rec_plan["reversible"] is False
+    assert rec_plan["steps"][0]["recreate"] is True
+
     # 5. `$CE_JOB_ID` records emergent `container` artifact on `container borrow` unbuffered:
     observed_live: list[str] = []
 

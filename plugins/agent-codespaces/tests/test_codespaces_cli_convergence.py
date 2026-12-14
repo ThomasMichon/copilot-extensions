@@ -145,6 +145,11 @@ def test_codespaces_cli_convergence_create_streaming_artifacts_help_and_dry_run_
     assert unknown_flag.value.code == 2
     capsys.readouterr()
 
+    with pytest.raises(SystemExit) as start_dry_run:
+        cli.main(["start", "cs-1", "--dry-run"])
+    assert start_dry_run.value.code == 2
+    capsys.readouterr()
+
     # `--format ... --help` and `create/borrow --help` flush help and exit 0:
     for argv in (
         ["list", "--format", "jsonl", "--help"],
@@ -260,7 +265,29 @@ def test_codespaces_cli_convergence_create_streaming_artifacts_help_and_dry_run_
     assert cli.main(["space", "create", "acme/control"]) == 0
     assert capsys.readouterr().out.strip() == "cs-reused-03"
 
+    # Allocated CodeSpace is recorded immediately even if `wait_for_available` times out:
+    monkeypatch.setattr(
+        allocation,
+        "plan_creation",
+        lambda *_a, **_k: type("_D", (), {"action": pool_mod.ALLOC_CREATE})(),
+    )
+    monkeypatch.setattr(
+        cli,
+        "create_codespace",
+        lambda *_a, **_k: type("_Info", (), {"name": "cs-timeout-04"})(),
+    )
+    monkeypatch.setattr(cli, "wait_for_available", lambda *_a, **_k: False)
+    assert cli.main(["space", "create", "acme/control"]) == 1
+    capsys.readouterr()
+
     ledger = JobLedger(db_path=default_jobs_db_path())
     refs = {a.ref for a in ledger.list_artifacts(job_id="job-cs-create") if a.kind == "codespace"}
-    assert {"cs-nowait-01", "cs-full-02", "cs-reused-03"} <= refs
+    assert {"cs-nowait-01", "cs-full-02", "cs-reused-03", "cs-timeout-04"} <= refs
     monkeypatch.delenv(CE_JOB_ID, raising=False)
+
+    from agent_killswitch import load_registry
+
+    reg_path = Path(__file__).resolve().parents[3] / "schemas" / "killswitch-registry.json"
+    reg_guids = {entry["guid"] for entry in load_registry(reg_path)}
+    assert cli_convergence.AGENT_CODESPACES_CONVERGENCE_GUID in reg_guids
+    assert "2e8b5c41-6d19-4a73-9b04-8f3c1e7a5d29" in reg_guids

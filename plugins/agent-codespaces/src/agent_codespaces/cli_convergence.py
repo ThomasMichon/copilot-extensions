@@ -51,7 +51,7 @@ PROC_EXAMPLES: tuple[str, ...] = (
 _TOP_VALUE_FLAGS: frozenset[str] = frozenset({"-p", "--project"})
 _DATA_COMMANDS: frozenset[str] = frozenset({"list", "pool", "leases", "in-use", "doctor"})
 _DRY_RUN_COMMANDS: frozenset[str] = frozenset(
-    {"create", "delete", "finalize", "borrow", "release", "start", "stop"}
+    {"create", "delete", "finalize", "borrow", "release", "stop"}
 )
 
 
@@ -222,9 +222,6 @@ def _build_dry_run_parser() -> argparse.ArgumentParser:
     release_p = sub.add_parser("release", help="Release a CodeSpace lease")
     release_p.add_argument("target", help="CodeSpace name or effort name")
 
-    start_p = sub.add_parser("start", help="Activate an existing CodeSpace")
-    start_p.add_argument("name", help="Exact CodeSpace name")
-
     stop_p = sub.add_parser("stop", help="Gracefully stop a CodeSpace")
     stop_p.add_argument("name", help="CodeSpace name")
     stop_p.add_argument(
@@ -366,12 +363,9 @@ def invoke_converged_main(
         return rc
 
     if verb == "create" and convergence_enabled():
-        captured_create: list[str] = []
-
-        def _capture_name(value: object) -> None:
+        def _record_if_valid(value: object) -> None:
             if isinstance(value, str) and value and " " not in value:
-                captured_create.clear()
-                captured_create.append(value)
+                _record_codespace_artifact("create", value)
 
         main_mod: Any = sys.modules.get(orig_main.__module__)
         if main_mod is None or not hasattr(main_mod, "create_codespace"):
@@ -381,7 +375,7 @@ def invoke_converged_main(
         def _make_create_wrapper(orig: Callable[..., Any]) -> Callable[..., Any]:
             def _wrapped(*c_args: Any, **c_kwargs: Any) -> Any:
                 info = orig(*c_args, **c_kwargs)
-                _capture_name(getattr(info, "name", None))
+                _record_if_valid(getattr(info, "name", None))
                 return info
 
             return _wrapped
@@ -390,7 +384,7 @@ def invoke_converged_main(
             def _wrapped(decision: Any, *r_args: Any, **r_kwargs: Any) -> Any:
                 res = orig(decision, *r_args, **r_kwargs)
                 if res == 0:
-                    _capture_name(getattr(decision, "codespace", None))
+                    _record_if_valid(getattr(decision, "codespace", None))
                 return res
 
             return _wrapped
@@ -399,10 +393,7 @@ def invoke_converged_main(
             _wrap_callable(main_mod, "create_codespace", _make_create_wrapper),
             _wrap_callable(reuse_mod, "reuse_for_create", _make_reuse_wrapper),
         ):
-            rc = _call_orig(orig_main, cleaned, args, kwargs)
-        if rc in (0, None) and captured_create:
-            _record_codespace_artifact("create", captured_create[0])
-        return rc
+            return _call_orig(orig_main, cleaned, args, kwargs)
 
     if verb == "borrow" and convergence_enabled():
         captured_borrow: list[str] = []

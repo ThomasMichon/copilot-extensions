@@ -238,7 +238,10 @@ def _handle_dry_run(verb: str, cleaned: list[str]) -> int:
     ns = _parse_validated(cleaned)
     from agent_cli_core import DryRunPlan, Tier
 
-    tier = Tier.DESTRUCTIVE if verb in ("rm", "remove") else Tier.MUTATE
+    is_destructive = verb in ("rm", "remove") or (
+        verb == "up" and bool(getattr(ns, "recreate", False))
+    )
+    tier = Tier.DESTRUCTIVE if is_destructive else Tier.MUTATE
     if verb in ("up", "down", "start", "rm"):
         target = str(ns.fleet)
     elif verb in ("stop", "remove"):
@@ -250,12 +253,14 @@ def _handle_dry_run(verb: str, cleaned: list[str]) -> int:
     step: dict[str, object] = {"step": f"container-{verb}", "target": target}
     if getattr(ns, "force", False):
         step["force"] = True
+    if getattr(ns, "recreate", False):
+        step["recreate"] = True
     plan = DryRunPlan(
         action=f"agent-containers {verb}",
         tier=tier,
         target=target,
         steps=(step,),
-        reversible=tier != Tier.DESTRUCTIVE,
+        reversible=not is_destructive,
     )
     print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
     return 0
