@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import io
 import json
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -167,28 +168,74 @@ def _extract_convergence_flags(
     return cleaned, raw_fmt, dry_run, None
 
 
-def _positional_args_after_verb(tokens: Sequence[str], verb_idx: int) -> list[str]:
-    pos: list[str] = []
-    i = verb_idx + 1
-    n = len(tokens)
-    valued = {"--repo", "-r", "--branch", "-b", "--machine", "-m", "--timeout", "--owner"}
-    while i < n:
-        tok = tokens[i]
-        if tok == "--":
-            pos.extend(tokens[i + 1 :])
-            break
-        if tok in valued:
-            i += 2
-            continue
-        if tok.startswith("-"):
-            i += 1
-            continue
-        pos.append(tok)
-        i += 1
-    return pos
+def _build_dry_run_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="agent-codespaces",
+        description="GitHub Codespaces lifecycle, SSH, and credential relay",
+    )
+    parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
+    parser.add_argument(
+        "--project", "-p", dest="project", default=None, metavar="REPO",
+        help="Resolve as if the cwd were inside REPO's checkout",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    create_p = sub.add_parser("create", help="Create a CodeSpace and run post-create provisioning")
+    create_p.add_argument("repo", help="Repository (owner/name)")
+    create_p.add_argument("--branch", default=None, help="Branch to create the CodeSpace on")
+    create_p.add_argument(
+        "--display-name", dest="display_name", default=None, help="Display name for the CodeSpace",
+    )
+    create_p.add_argument(
+        "--devcontainer-path", dest="devcontainer_path", default=None,
+        help="Devcontainer config to build from",
+    )
+    create_p.add_argument("--no-wait", action="store_true", help="Don't wait for Available")
+    create_p.add_argument("--timeout", type=float, default=300.0, help="Seconds to wait")
+    create_p.add_argument(
+        "--force-create", dest="force_create", action="store_true",
+        help="Skip the reuse-before-create / budget guard",
+    )
+
+    delete_p = sub.add_parser("delete", help="Delete a CodeSpace")
+    delete_p.add_argument("name", help="CodeSpace name")
+    delete_p.add_argument("--force", action="store_true", help="Force deletion")
+    delete_p.add_argument(
+        "--no-sync", action="store_true", help="Skip pre-delete Copilot session recovery",
+    )
+
+    finalize_p = sub.add_parser("finalize", help="Gracefully close out a CodeSpace")
+    finalize_p.add_argument("name", help="CodeSpace name")
+    finalize_p.add_argument("--delete", action="store_true", help="Delete after recovery")
+    finalize_p.add_argument("--force", action="store_true", help="Force finalize/deletion")
+    finalize_p.add_argument("--timeout", type=float, default=300.0, help="Session pull timeout")
+    finalize_p.add_argument(
+        "--picker-progress", dest="picker_progress", action="store_true",
+        help="Emit NDJSON progress envelope",
+    )
+
+    borrow_p = sub.add_parser("borrow", help="Advisory-lease a CodeSpace to an effort")
+    borrow_p.add_argument("effort", help="Effort/worktree name (lease holder)")
+    borrow_p.add_argument("codespace", help="CodeSpace name to borrow")
+    borrow_p.add_argument("--force", action="store_true", help="Force takeover")
+
+    release_p = sub.add_parser("release", help="Release a CodeSpace lease")
+    release_p.add_argument("target", help="CodeSpace name or effort name")
+
+    start_p = sub.add_parser("start", help="Activate an existing CodeSpace")
+    start_p.add_argument("name", help="Exact CodeSpace name")
+
+    stop_p = sub.add_parser("stop", help="Gracefully stop a CodeSpace")
+    stop_p.add_argument("name", help="CodeSpace name")
+    stop_p.add_argument(
+        "--no-sync", action="store_true", help="Skip pre-stop Copilot session recovery",
+    )
+    stop_p.add_argument("--force", action="store_true", help="Force stop")
+    stop_p.add_argument("--timeout", type=float, default=300.0, help="Session pull timeout")
+    return parser
 
 
-def _handle_dry_run(verb: str, cleaned: list[str], verb_idx: int) -> int:
+def _handle_dry_run(verb: str, cleaned: list[str]) -> int:
     if not convergence_enabled():
         print(
             f"[FAIL] agent-codespaces {verb}: --dry-run is disabled by killswitch; "
@@ -196,31 +243,30 @@ def _handle_dry_run(verb: str, cleaned: list[str], verb_idx: int) -> int:
             file=sys.stderr,
         )
         return 2
-    pos = _positional_args_after_verb(cleaned, verb_idx)
-    if verb in ("delete", "finalize", "release", "start", "stop") and not pos:
-        print(f"[FAIL] agent-codespaces {verb}: target name is required", file=sys.stderr)
-        return 2
-    if verb == "borrow" and len(pos) < 2:
-        print(
-            "[FAIL] agent-codespaces borrow: <effort> and <codespace> are required",
-            file=sys.stderr,
-        )
-        return 2
+    ns = _build_dry_run_parser().parse_args(cleaned)
     from agent_cli_core import DryRunPlan, Tier
 
-    is_destructive = verb == "delete" or (verb == "finalize" and "--delete" in cleaned)
+    is_destructive = verb == "delete" or (verb == "finalize" and bool(ns.delete))
     tier = Tier.DESTRUCTIVE if is_destructive else Tier.MUTATE
-    target = pos[1] if verb == "borrow" else (pos[0] if pos else "codespace")
+    if verb == "create":
+        target = str(ns.repo)
+    elif verb == "borrow":
+        target = str(ns.codespace)
+    elif verb == "release":
+        target = str(ns.target)
+    else:
+        target = str(ns.name)
     step: dict[str, object] = {"step": f"codespace-{verb}", "target": target}
     if verb == "borrow":
-        step["effort"] = pos[0]
-    if "--force" in cleaned:
+        step["effort"] = str(ns.effort)
+    if getattr(ns, "force", False):
         step["force"] = True
     plan = DryRunPlan(
         action=f"agent-codespaces {verb}",
         tier=tier,
         target=target,
         steps=(step,),
+        reversible=not is_destructive,
     )
     print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
     return 0
@@ -255,20 +301,22 @@ def _emit_formatted(verb: str, raw_text: str, raw_fmt: str) -> None:
     emit_records(rows, fmt=fmt, columns=cols_by_verb.get(verb))
 
 
-def _record_codespace_artifact(verb: str, captured_out: str) -> None:
-    if not convergence_enabled():
-        return
-    lines = [ln.strip() for ln in captured_out.splitlines() if ln.strip()]
-    if not lines:
-        return
-    last = lines[-1]
-    cs_name = last
-    if last.startswith("{"):
-        with contextlib.suppress(ValueError):
-            obj = json.loads(last)
-            if isinstance(obj, Mapping) and isinstance(obj.get("name"), str):
-                cs_name = obj["name"]
-    if not cs_name or " " in cs_name:
+@contextlib.contextmanager
+def _wrap_callable(
+    target: Any,
+    attr: str,
+    wrapper_factory: Callable[[Callable[..., Any]], Callable[..., Any]],
+) -> Iterator[None]:
+    orig: Callable[..., Any] = getattr(target, attr)
+    setattr(target, attr, wrapper_factory(orig))
+    try:
+        yield
+    finally:
+        setattr(target, attr, orig)
+
+
+def _record_codespace_artifact(verb: str, cs_name: str) -> None:
+    if not convergence_enabled() or not cs_name or " " in cs_name:
         return
     with contextlib.suppress(Exception):
         from agent_cli_core import record_emergent_artifact
@@ -293,7 +341,7 @@ def invoke_converged_main(
         return 2
     verb = cleaned[verb_idx]
     if dry_run:
-        return _handle_dry_run(verb, cleaned, verb_idx)
+        return _handle_dry_run(verb, cleaned)
     if raw_fmt is not None:
         if not convergence_enabled():
             print("[FAIL] --format is disabled by killswitch.", file=sys.stderr)
@@ -301,8 +349,14 @@ def invoke_converged_main(
         if "--json" not in cleaned[verb_idx + 1 :]:
             cleaned = [*cleaned[: verb_idx + 1], "--json", *cleaned[verb_idx + 1 :]]
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc = _call_orig(orig_main, cleaned, args, kwargs)
+        try:
+            with contextlib.redirect_stdout(buf):
+                rc = _call_orig(orig_main, cleaned, args, kwargs)
+        except BaseException:
+            captured_out = buf.getvalue()
+            if captured_out:
+                sys.stdout.write(captured_out)
+            raise
         out_text = buf.getvalue().strip()
         if out_text:
             try:
@@ -311,14 +365,64 @@ def invoke_converged_main(
                 sys.stdout.write(buf.getvalue())
         return rc
 
-    if verb in ("create", "borrow") and convergence_enabled():
-        cap_buf = io.StringIO()
-        with contextlib.redirect_stdout(cap_buf):
+    if verb == "create" and convergence_enabled():
+        captured_create: list[str] = []
+
+        def _capture_name(value: object) -> None:
+            if isinstance(value, str) and value and " " not in value:
+                captured_create.clear()
+                captured_create.append(value)
+
+        main_mod: Any = sys.modules.get(orig_main.__module__)
+        if main_mod is None or not hasattr(main_mod, "create_codespace"):
+            from . import __main__ as main_mod
+        from . import reuse as reuse_mod
+
+        def _make_create_wrapper(orig: Callable[..., Any]) -> Callable[..., Any]:
+            def _wrapped(*c_args: Any, **c_kwargs: Any) -> Any:
+                info = orig(*c_args, **c_kwargs)
+                _capture_name(getattr(info, "name", None))
+                return info
+
+            return _wrapped
+
+        def _make_reuse_wrapper(orig: Callable[..., Any]) -> Callable[..., Any]:
+            def _wrapped(decision: Any, *r_args: Any, **r_kwargs: Any) -> Any:
+                res = orig(decision, *r_args, **r_kwargs)
+                if res == 0:
+                    _capture_name(getattr(decision, "codespace", None))
+                return res
+
+            return _wrapped
+
+        with (
+            _wrap_callable(main_mod, "create_codespace", _make_create_wrapper),
+            _wrap_callable(reuse_mod, "reuse_for_create", _make_reuse_wrapper),
+        ):
             rc = _call_orig(orig_main, cleaned, args, kwargs)
-        rendered = cap_buf.getvalue()
-        sys.stdout.write(rendered)
-        if rc in (0, None):
-            _record_codespace_artifact(verb, rendered)
+        if rc in (0, None) and captured_create:
+            _record_codespace_artifact("create", captured_create[0])
+        return rc
+
+    if verb == "borrow" and convergence_enabled():
+        captured_borrow: list[str] = []
+        from . import lease as lease_mod
+
+        def _make_borrow_wrapper(orig: Callable[..., Any]) -> Callable[..., Any]:
+            def _wrapped(*b_args: Any, **b_kwargs: Any) -> Any:
+                lease_obj = orig(*b_args, **b_kwargs)
+                name = getattr(lease_obj, "codespace", None)
+                if isinstance(name, str) and name and " " not in name:
+                    captured_borrow.clear()
+                    captured_borrow.append(name)
+                return lease_obj
+
+            return _wrapped
+
+        with _wrap_callable(lease_mod, "borrow", _make_borrow_wrapper):
+            rc = _call_orig(orig_main, cleaned, args, kwargs)
+        if rc in (0, None) and captured_borrow:
+            _record_codespace_artifact("borrow", captured_borrow[0])
         return rc
 
     if using_sys_argv and cleaned != sys.argv[1:]:

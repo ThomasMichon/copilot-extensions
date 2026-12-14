@@ -68,18 +68,29 @@ def test_codespaces_cli_convergence_ndjson_dry_run_relearn_job_artifact_and_kill
     assert "[CLI-RELEARN]" in ls_cap.err
     assert len(ls_cap.out.strip().splitlines()) == 2
 
-    # 3. `[PROC]` `--dry-run` on `space delete` emits `DESTRUCTIVE` plan without calling `gh`:
+    # 3. `[PROC]` `--dry-run` on destructive verbs emits `reversible: False`;
+    #    non-destructive verbs emit `MUTATE` with `reversible: True`:
     deleted: list[str] = []
     monkeypatch.setattr(cli, "delete_codespace", lambda n, **_k: deleted.append(n))
     assert cli.main(["space", "delete", "cs-alpha-01", "--dry-run"]) == 0
     del_plan = json.loads(capsys.readouterr().out)
     assert del_plan["dry_run"] is True and del_plan["tier"] == "DESTRUCTIVE"
+    assert del_plan["reversible"] is False
     assert del_plan["target"] == "cs-alpha-01" and deleted == []
 
-    # `space borrow <effort> <cs> --dry-run` emits `MUTATE` plan:
+    assert cli.main(["space", "finalize", "cs-alpha-01", "--delete", "--dry-run"]) == 0
+    fin_del_plan = json.loads(capsys.readouterr().out)
+    assert fin_del_plan["tier"] == "DESTRUCTIVE" and fin_del_plan["reversible"] is False
+
+    assert cli.main(["space", "finalize", "cs-alpha-01", "--dry-run"]) == 0
+    fin_plan = json.loads(capsys.readouterr().out)
+    assert fin_plan["tier"] == "MUTATE" and fin_plan["reversible"] is True
+
+    # `space borrow <effort> <cs> --dry-run` emits `MUTATE` + `reversible: True`:
     assert cli.main(["space", "borrow", "eff-1", "cs-alpha-01", "--dry-run"]) == 0
     bor_plan = json.loads(capsys.readouterr().out)
-    assert bor_plan["tier"] == "MUTATE" and bor_plan["steps"][0]["effort"] == "eff-1"
+    assert bor_plan["tier"] == "MUTATE" and bor_plan["reversible"] is True
+    assert bor_plan["steps"][0]["effort"] == "eff-1"
 
     # 4. `$CE_JOB_ID` records emergent `codespace` artifact on `space borrow`:
     from agent_codespaces import lease as lease_mod
@@ -103,3 +114,153 @@ def test_codespaces_cli_convergence_ndjson_dry_run_relearn_job_artifact_and_kill
     assert cli.main(["delete", "cs-alpha-01", "--dry-run"]) == 2
     assert cli.main(["list", "--format", "jsonl"]) == 2
     assert deleted == []
+
+
+def test_codespaces_cli_convergence_create_streaming_artifacts_help_and_dry_run_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    durable = tmp_path / "durable"
+    durable.mkdir()
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DURABLE_HOME", str(durable))
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    monkeypatch.setattr(cli, "_gh_binary_available", lambda: True)
+
+    # Dry-run parser validation matches execution grammar:
+    with pytest.raises(SystemExit) as missing_repo:
+        cli.main(["space", "create", "--dry-run"])
+    assert missing_repo.value.code == 2
+    capsys.readouterr()
+
+    assert (
+        cli.main(["space", "create", "--display-name", "demo", "acme/control", "--dry-run"]) == 0
+    )
+    create_plan = json.loads(capsys.readouterr().out)
+    assert create_plan["target"] == "acme/control"
+    assert create_plan["tier"] == "MUTATE" and create_plan["reversible"] is True
+
+    with pytest.raises(SystemExit) as unknown_flag:
+        cli.main(["delete", "cs-1", "--unknown", "--dry-run"])
+    assert unknown_flag.value.code == 2
+    capsys.readouterr()
+
+    # `--format ... --help` and `create/borrow --help` flush help and exit 0:
+    for argv in (
+        ["list", "--format", "jsonl", "--help"],
+        ["space", "create", "--help"],
+        ["space", "borrow", "--help"],
+    ):
+        with pytest.raises(SystemExit) as help_exit:
+            cli.main(argv)
+        assert help_exit.value.code == 0
+        help_out = capsys.readouterr().out
+        assert "usage:" in help_out
+
+    # Fresh `--no-wait` and full provisioned `space create` stream live stdout and record
+    # structured `codespace` artifacts under `$CE_JOB_ID`:
+    from agent_codespaces import allocation, relay_launch
+    from agent_codespaces import pool as pool_mod
+
+    monkeypatch.setattr(cli, "load_merged_config", lambda: object())
+    monkeypatch.setattr(
+        allocation,
+        "allocation_context",
+        lambda _repo: ("operator", {"GH_TOKEN": "tok-placeholder"}),
+    )
+    monkeypatch.setattr(
+        allocation,
+        "plan_creation",
+        lambda *_a, **_k: type("_D", (), {"action": pool_mod.ALLOC_CREATE})(),
+    )
+    monkeypatch.setattr(cli, "_require_codespace_scope", lambda *_a, **_k: None)
+
+    monkeypatch.setenv(CE_JOB_ID, "job-cs-create")
+    monkeypatch.setattr(
+        cli,
+        "create_codespace",
+        lambda *_a, **_k: type("_Info", (), {"name": "cs-nowait-01"})(),
+    )
+    assert cli.main(["space", "create", "acme/control", "--no-wait"]) == 0
+    nowait_out = capsys.readouterr().out
+    assert "Creating CodeSpace for acme/control..." in nowait_out
+    assert "Created: cs-nowait-01" in nowait_out
+
+    # Full provisioned create: confirm stdout is live (unbuffered) during wait_for_available:
+    observed_live_stdout: list[str] = []
+
+    def fake_wait(name: str, **_k: object) -> bool:
+        observed_live_stdout.append(capsys.readouterr().out)
+        assert name == "cs-full-02"
+        return True
+
+    class _FakeRelay:
+        async def stop(self) -> None:
+            return None
+
+    class _FakeConnMgr:
+        async def ensure_connected(self, *_a: object, **_k: object) -> object:
+            return type("_Conn", (), {"config": object()})()
+
+        async def disconnect(self, *_a: object, **_k: object) -> None:
+            return None
+
+    async def _noop_async(*_a: object, **_k: object) -> None:
+        return None
+
+    async def _fake_start_relay(*_a: object, **_k: object) -> _FakeRelay:
+        return _FakeRelay()
+
+    import ssh_manager
+
+    monkeypatch.setattr(
+        cli,
+        "create_codespace",
+        lambda *_a, **_k: type("_Info", (), {"name": "cs-full-02"})(),
+    )
+    monkeypatch.setattr(cli, "wait_for_available", fake_wait)
+    monkeypatch.setattr(relay_launch, "effective_relay_port", lambda _cfg: 9999)
+    monkeypatch.setattr(relay_launch, "build_relay_launch_env", lambda _n, _p: ({}, 9999))
+    monkeypatch.setattr(cli, "CodespaceSource", lambda *_a, **_k: object())
+    monkeypatch.setattr(ssh_manager, "ConnectionManager", _FakeConnMgr)
+    monkeypatch.setattr(cli, "_start_supervised_relay", _fake_start_relay)
+    monkeypatch.setattr(cli, "_provision_relay_helpers", _noop_async)
+    monkeypatch.setattr(cli, "_provision_dotfiles", _noop_async)
+    monkeypatch.setattr(cli, "_provision_harness", _noop_async)
+    monkeypatch.setattr(cli, "_provision_repo_hooks", _noop_async)
+
+    assert cli.main(["space", "create", "acme/control"]) == 0
+    post_wait_out = capsys.readouterr().out
+    assert observed_live_stdout and "Created: cs-full-02" in observed_live_stdout[0]
+    assert "Waiting for CodeSpace to become Available..." in observed_live_stdout[0]
+    assert "[OK] cs-full-02 created and provisioned" in post_wait_out
+
+    # Reuse path (`ALLOC_REUSE`) also records the structured reused CodeSpace name:
+    from agent_codespaces import reuse as reuse_mod
+
+    monkeypatch.setattr(
+        allocation,
+        "plan_creation",
+        lambda *_a, **_k: type(
+            "_D",
+            (),
+            {
+                "action": pool_mod.ALLOC_REUSE,
+                "codespace": "cs-reused-03",
+                "requires_reservation": False,
+                "reason": "existing box",
+            },
+        )(),
+    )
+    monkeypatch.setattr(
+        reuse_mod,
+        "reuse_for_create",
+        lambda d, *_a, **_k: (print(d.codespace), 0)[1],
+    )
+    assert cli.main(["space", "create", "acme/control"]) == 0
+    assert capsys.readouterr().out.strip() == "cs-reused-03"
+
+    ledger = JobLedger(db_path=default_jobs_db_path())
+    refs = {a.ref for a in ledger.list_artifacts(job_id="job-cs-create") if a.kind == "codespace"}
+    assert {"cs-nowait-01", "cs-full-02", "cs-reused-03"} <= refs
+    monkeypatch.delenv(CE_JOB_ID, raising=False)

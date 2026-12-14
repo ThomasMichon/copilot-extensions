@@ -3,11 +3,11 @@
   "changes": [
     {
       "plugin": "agent-codespaces",
-      "type": "minor"
+      "type": "patch"
     },
     {
       "plugin": "agent-containers",
-      "type": "minor"
+      "type": "patch"
     }
   ]
 }

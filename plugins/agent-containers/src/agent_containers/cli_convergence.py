@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import io
 import json
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -152,28 +154,80 @@ def _extract_convergence_flags(
     return cleaned, raw_fmt, dry_run, None
 
 
-def _positional_args_after_verb(tokens: Sequence[str], verb_idx: int) -> list[str]:
-    pos: list[str] = []
-    i = verb_idx + 1
-    n = len(tokens)
-    valued = {"--count", "--container", "--fleet"}
-    while i < n:
-        tok = tokens[i]
-        if tok == "--":
-            pos.extend(tokens[i + 1 :])
-            break
-        if tok in valued:
-            i += 2
-            continue
-        if tok.startswith("-"):
-            i += 1
-            continue
-        pos.append(tok)
-        i += 1
-    return pos
+def _build_validation_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="agent-containers",
+        description="Local Docker dev-container fleet + lease broker",
+    )
+    parser.add_argument("--verbose", "-v", action="store_true", help="Debug logging")
+    parser.add_argument(
+        "--fleet-repository", type=Path, default=None,
+        help="Checkout supplying fleet configuration",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    up_p = sub.add_parser("up", help="Provision/top-up a fleet")
+    up_p.add_argument("fleet", help="Fleet name (from containers.yaml)")
+    up_p.add_argument("--count", type=int, default=None, help="Target size")
+    up_p.add_argument("--json", action="store_true", help="Emit operation result JSON")
+    up_p.add_argument("--recreate", action="store_true", help="Recreate drifted members")
+    up_p.add_argument("--force-abandon", action="store_true", help="Allow forced recreation")
+
+    for name, helptext, argname in (
+        ("down", "Stop (keep warm) all containers in a fleet", "fleet"),
+        ("start", "Start all stopped containers in a fleet", "fleet"),
+        ("rm", "Remove all containers in a fleet (destructive)", "fleet"),
+        ("stop", "Stop a single running container", "name"),
+        ("remove", "Remove a single (stopped) container", "name"),
+    ):
+        p = sub.add_parser(name, help=helptext)
+        p.add_argument(argname, help="Fleet name" if argname == "fleet" else "Container name")
+        if name in {"down", "rm"}:
+            p.add_argument("--json", action="store_true", help="Emit operation result JSON")
+            p.add_argument("--force-abandon", action="store_true", help="Allow forced abandon")
+        if name in {"rm", "remove"}:
+            p.add_argument("--force", action="store_true", help="Force removal")
+
+    borrow_p = sub.add_parser("borrow", help="Lease a free container to an effort")
+    borrow_p.add_argument("effort", help="Effort name (lease holder)")
+    borrow_p.add_argument("--container", default=None, help="Borrow a specific container")
+    borrow_p.add_argument("--fleet", default=None, help="Restrict to a fleet")
+    borrow_p.add_argument("--force", action="store_true", help="Force takeover")
+    borrow_p.add_argument("--no-grow", action="store_true", help="Never grow a fleet on demand")
+
+    release_p = sub.add_parser("release", help="Release a lease")
+    release_p.add_argument("target", help="Container name or effort name")
+
+    sub.add_parser("leases", help="Show active leases")
+    return parser
 
 
-def _handle_dry_run(verb: str, cleaned: list[str], verb_idx: int) -> int:
+def _parse_validated(cleaned: Sequence[str]) -> argparse.Namespace:
+    parser = _build_validation_parser()
+    ns = parser.parse_args(cleaned)
+    repository: Path | None = ns.fleet_repository
+    if repository is not None and (
+        not repository.is_absolute() or not (repository / ".git").exists()
+    ):
+        parser.error("--fleet-repository requires an absolute checkout root")
+    return ns
+
+
+@contextlib.contextmanager
+def _wrap_callable(
+    target: Any,
+    attr: str,
+    wrapper_factory: Callable[[Callable[..., Any]], Callable[..., Any]],
+) -> Iterator[None]:
+    orig: Callable[..., Any] = getattr(target, attr)
+    setattr(target, attr, wrapper_factory(orig))
+    try:
+        yield
+    finally:
+        setattr(target, attr, orig)
+
+
+def _handle_dry_run(verb: str, cleaned: list[str]) -> int:
     if not convergence_enabled():
         print(
             f"[FAIL] agent-containers {verb}: --dry-run is disabled by killswitch; "
@@ -181,22 +235,27 @@ def _handle_dry_run(verb: str, cleaned: list[str], verb_idx: int) -> int:
             file=sys.stderr,
         )
         return 2
-    pos = _positional_args_after_verb(cleaned, verb_idx)
-    if not pos:
-        print(f"[FAIL] agent-containers {verb}: target argument is required", file=sys.stderr)
-        return 2
+    ns = _parse_validated(cleaned)
     from agent_cli_core import DryRunPlan, Tier
 
     tier = Tier.DESTRUCTIVE if verb in ("rm", "remove") else Tier.MUTATE
-    target = pos[0]
+    if verb in ("up", "down", "start", "rm"):
+        target = str(ns.fleet)
+    elif verb in ("stop", "remove"):
+        target = str(ns.name)
+    elif verb == "borrow":
+        target = str(ns.effort)
+    else:
+        target = str(ns.target)
     step: dict[str, object] = {"step": f"container-{verb}", "target": target}
-    if "--force" in cleaned:
+    if getattr(ns, "force", False):
         step["force"] = True
     plan = DryRunPlan(
         action=f"agent-containers {verb}",
         tier=tier,
         target=target,
         steps=(step,),
+        reversible=tier != Tier.DESTRUCTIVE,
     )
     print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
     return 0
@@ -234,14 +293,23 @@ def invoke_converged_main(
         return 2
     verb = cleaned[verb_idx]
     if dry_run:
-        return _handle_dry_run(verb, cleaned, verb_idx)
+        return _handle_dry_run(verb, cleaned)
     if raw_fmt is not None:
         if not convergence_enabled():
             print("[FAIL] --format is disabled by killswitch.", file=sys.stderr)
             return 2
         if verb == "leases":
+            ns = _parse_validated(cleaned)
+            from ._invoke import fleet_repository
             from .lease import list_leases
 
+            repository: Path | None = ns.fleet_repository
+            token = fleet_repository.set(repository) if repository is not None else None
+            try:
+                leases = list_leases()
+            finally:
+                if token is not None:
+                    fleet_repository.reset(token)
             lease_rows: list[dict[str, object]] = [
                 {
                     "container": entry.container,
@@ -249,7 +317,7 @@ def invoke_converged_main(
                     "host": entry.host,
                     "pid": entry.pid,
                 }
-                for entry in list_leases()
+                for entry in leases
             ]
             _emit_formatted_rows(
                 lease_rows,
@@ -260,8 +328,14 @@ def invoke_converged_main(
         if "--json" not in cleaned[verb_idx + 1 :]:
             cleaned = [*cleaned[: verb_idx + 1], "--json", *cleaned[verb_idx + 1 :]]
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc = _call_orig(orig_main, cleaned, args, kwargs)
+        try:
+            with contextlib.redirect_stdout(buf):
+                rc = _call_orig(orig_main, cleaned, args, kwargs)
+        except BaseException:
+            captured_out = buf.getvalue()
+            if captured_out:
+                sys.stdout.write(captured_out)
+            raise
         out_text = buf.getvalue().strip()
         if out_text:
             try:
@@ -269,7 +343,7 @@ def invoke_converged_main(
                 if raw_fmt == "json":
                     print(json.dumps(parsed, indent=2, sort_keys=True))
                 else:
-                    cols = ("name", "fleet", "state", "leased_to") if verb == "fleet" else None
+                    cols = ("name", "fleet", "state", "lease") if verb == "fleet" else None
                     items = parsed if isinstance(parsed, list) else [parsed]
                     rows = [x for x in items if isinstance(x, Mapping)]
                     _emit_formatted_rows(rows, raw_fmt=raw_fmt, columns=cols)
@@ -278,18 +352,29 @@ def invoke_converged_main(
         return rc
 
     if verb == "borrow" and convergence_enabled():
-        cap_buf = io.StringIO()
-        with contextlib.redirect_stdout(cap_buf):
-            rc = _call_orig(orig_main, cleaned, args, kwargs)
-        rendered = cap_buf.getvalue()
-        sys.stdout.write(rendered)
-        if rc in (0, None):
-            cname = rendered.strip().splitlines()[-1].strip() if rendered.strip() else ""
-            if cname and " " not in cname:
-                with contextlib.suppress(Exception):
-                    from agent_cli_core import record_emergent_artifact
+        captured_borrow: list[str] = []
+        from . import lease as lease_mod
 
-                    record_emergent_artifact("container", cname, metadata={"verb": "borrow"})
+        def _make_borrow_wrapper(orig: Callable[..., Any]) -> Callable[..., Any]:
+            def _wrapped(*b_args: Any, **b_kwargs: Any) -> Any:
+                lease_obj = orig(*b_args, **b_kwargs)
+                name = getattr(lease_obj, "container", None)
+                if isinstance(name, str) and name and " " not in name:
+                    captured_borrow.clear()
+                    captured_borrow.append(name)
+                return lease_obj
+
+            return _wrapped
+
+        with _wrap_callable(lease_mod, "borrow", _make_borrow_wrapper):
+            rc = _call_orig(orig_main, cleaned, args, kwargs)
+        if rc in (0, None) and captured_borrow:
+            with contextlib.suppress(Exception):
+                from agent_cli_core import record_emergent_artifact
+
+                record_emergent_artifact(
+                    "container", captured_borrow[0], metadata={"verb": "borrow"}
+                )
         return rc
 
     if using_sys_argv and cleaned != sys.argv[1:]:
