@@ -21,7 +21,7 @@ from ..task_relevance_contract import emitter_spec_revision
 from . import emitter
 
 
-def validate_config(spec: dict) -> None:
+def validate_config(spec: dict[str, Any]) -> None:
     config = spec["relevance"]
     if not isinstance(config, dict):
         raise emitter.EmitterError("relevance requires a mapping configuration")
@@ -58,7 +58,7 @@ def validate_config(spec: dict) -> None:
         raise emitter.EmitterError("relevance.timeout_seconds must be finite and at most 300")
 
 
-def _load(path: Path) -> dict:
+def _load(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {"version": 1, "cursor": 0, "pending": {}, "recovery_cursor": "", "sweep": []}
     state = json.loads(path.read_text(encoding="utf-8"))
@@ -81,11 +81,11 @@ def _load(path: Path) -> dict:
     return state
 
 
-def _save(path: Path, state: dict) -> None:
+def _save(path: Path, state: dict[str, Any]) -> None:
     emitter._write_receipt_lines(path, [json.dumps(state, sort_keys=True, allow_nan=False)])
 
 
-def _observations(stdout: str, tasks: list[dict]) -> dict[str, dict]:
+def _observations(stdout: str, tasks: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     result = json.loads(stdout)
     if (
         not isinstance(result, dict) or set(result) != {"version", "observations"}
@@ -118,7 +118,7 @@ def _observations(stdout: str, tasks: list[dict]) -> dict[str, dict]:
 
 
 def reconcile_receipts(
-    client: DispatchClient, spec: dict, *, registration_id: str | None,
+    client: DispatchClient, spec: dict[str, Any], *, registration_id: str | None,
     runner: Callable[..., Any] = subprocess.run,
 ) -> dict[str, Any]:
     """Check a bounded rotating batch; never infer closure or retry an uncertain POST."""
