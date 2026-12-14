@@ -978,6 +978,71 @@ def test_surgically_reconciles_stale_or_repaired_footprint_entry_preserving_enab
     assert kept3["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == "/custom/operator/fork"
 
 
+def test_promoted_marketplace_override_skips_github_auth_probe_and_routes_global_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import update_auth_sources as sources, update_events, update_runtime
+
+    copilot_home = tmp_path / "copilot-home"
+    copilot_home.mkdir()
+    (copilot_home / "settings.json").write_text(
+        json.dumps({
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "github", "repo": "example-org/copilot-extensions"}
+                }
+            },
+            "enabledPlugins": {"agent-vault@copilot-extensions": True},
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cfg, "copilot_home", lambda **_kw: copilot_home)
+
+    fp = tmp_path / "local-promoted"
+    mp = _make_constant_promoted_footprint(fp, commit="e" * 40, plugins=("agent-vault",))
+    monkeypatch.setenv(OVERRIDE_ENV, str(fp))
+
+    # Even with context=None (user-global target), copilot-extensions resolves as local directory -> no GitHub auth source.
+    effective = sources.settings(None)
+    assert effective.marketplaces["copilot-extensions"]["source"] == {
+        "source": "directory",
+        "path": mp.as_posix(),
+    }
+    assert sources.marketplaces(None) == []
+
+    # And _update_registered_plugins routes context=None targets through the project anchor context.
+    anchor = tmp_path / "project-anchor"
+    anchor.mkdir()
+    seen_cwds: list[Path | None] = []
+    monkeypatch.setattr(update_runtime, "_core_helper", lambda _name, local: local)
+    monkeypatch.setattr(update_runtime, "_project_update_context", lambda: anchor)
+
+    def _fake_refresh(_mp_name: str, *, cwd: Path | None = None) -> bool:
+        seen_cwds.append(cwd)
+        return True
+
+    def _fake_browse(_mp_name: str, *, cwd: Path | None = None) -> set[str]:
+        return {"agent-vault"}
+
+    def _fake_update(_name: str, _mp_name: str, *, cwd: Path | None = None) -> str:
+        seen_cwds.append(cwd)
+        return "OK"
+
+    monkeypatch.setattr(update_runtime, "_refresh_marketplace", _fake_refresh)
+    monkeypatch.setattr(update_runtime, "_browse_marketplace_plugins", _fake_browse)
+    monkeypatch.setattr(update_runtime, "_update_one_plugin_payload", _fake_update)
+    monkeypatch.setattr(update_events, "enter", lambda *_a, **_kw: None)
+    monkeypatch.setattr(update_events, "record", lambda *_a, **_kw: None)
+
+    targets = {
+        "agent-vault": update_runtime._RegisteredPluginTarget(
+            None, update_runtime._PluginActivation.ACTIVE, (),
+        )
+    }
+    assert update_runtime._update_registered_plugins(targets=targets) is True
+    assert seen_cwds == [anchor, anchor]
+
+
 
 def test_cli_json_handles_permission_error_during_override_resolution(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
