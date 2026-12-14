@@ -692,11 +692,6 @@ def watch_title_cache(
     target = out_path if out_path is not None else default_title_cache_path(project, home_dir=home_dir)
     reader = snapshot_reader if snapshot_reader is not None else terminal_bridge.read_warm_snapshot
     sleeper = sleep_fn if sleep_fn is not None else _bounded_sleep
-    t_caller = (
-        terminal_caller
-        if terminal_caller is not None
-        else (lambda payload: terminal_bridge.call_resident_terminal_control(payload, timeout=5.0))
-    )
     writes = 0
     auto_opened = 0
     iterations = 0
@@ -739,6 +734,7 @@ def watch_title_cache(
                     else {"ok": False, "entries": []}
                 )
             else:
+                effective_home = runtime_home
                 snap = reader(project, runtime_home=runtime_home)
             read_ok = bool(snap.get("ok"))
             write_failed = False
@@ -752,6 +748,16 @@ def watch_title_cache(
                     else:
                         write_failed = True
                 if auto_open:
+                    bound_home = effective_home
+                    t_caller = (
+                        terminal_caller
+                        if terminal_caller is not None
+                        else (
+                            lambda payload, _home=bound_home: terminal_bridge.call_resident_terminal_control(
+                                payload, runtime_home=_home, timeout=5.0,
+                            )
+                        )
+                    )
                     auto_opened += _sync_auto_open_tabs(
                         project,
                         snap,

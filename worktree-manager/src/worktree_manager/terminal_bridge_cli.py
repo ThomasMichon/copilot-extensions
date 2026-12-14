@@ -200,6 +200,29 @@ def _is_unsupported_op(resp: Any) -> bool:
     return isinstance(err, dict) and err.get("code") == "unsupported-op"
 
 
+def _filter_close_eligible_final_tabs(
+    snap: dict[str, Any],
+    stale_tabs: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Exclude remote FINAL tabs belonging to disconnected/stale mirror peers from close eligibility."""
+    disconnected_origins: set[str] = set()
+    raw_peers = snap.get("peers")
+    if isinstance(raw_peers, list):
+        for peer in raw_peers:
+            if not isinstance(peer, dict):
+                continue
+            origin = str(peer.get("origin_env_id") or "").strip().lower()
+            conn_state = str(peer.get("conn_state") or "").strip().lower()
+            if origin and conn_state and conn_state != "live":
+                disconnected_origins.add(origin)
+    if not disconnected_origins:
+        return list(stale_tabs)
+    return [
+        tab for tab in stale_tabs
+        if str(tab.get("origin_env_id") or "").strip().lower() not in disconnected_origins
+    ]
+
+
 def _is_definite_terminal_not_running(resp: Any) -> bool:
     """True only when ``terminal list`` returned a definite not-running / pre-connect error."""
     if not isinstance(resp, dict) or resp.get("ok") is not False:
@@ -559,7 +582,8 @@ def main(argv: list[str]) -> int:
             _emit({"ok": True, "project": args.project, "stale_final_tabs": stale_tabs}, as_json=as_json)
             return 0
 
-        # close-final
+        # close-final: exclude remote tabs backed by disconnected/stale peers from close eligibility.
+        eligible_tabs = _filter_close_eligible_final_tabs(snap, stale_tabs)
         requested_ids: list[int] = [int(pid) for pid in (getattr(args, "pane_id", None) or ())]
         if requested_ids and bool(getattr(args, "close_all", False)):
             _emit(
@@ -567,7 +591,7 @@ def main(argv: list[str]) -> int:
                 as_json=as_json,
             )
             return 2
-        if not stale_tabs and not requested_ids:
+        if not eligible_tabs and not requested_ids:
             payload_empty: dict[str, Any] = {
                 "ok": True,
                 "project": args.project,
@@ -580,7 +604,7 @@ def main(argv: list[str]) -> int:
                 payload_empty["would_close"] = []
             _emit(payload_empty, as_json=as_json)
             return 0
-        by_pane = {int(t["pane_id"]): t for t in stale_tabs if type(t.get("pane_id")) is int}
+        by_pane = {int(t["pane_id"]): t for t in eligible_tabs if type(t.get("pane_id")) is int}
         if requested_ids:
             non_final = [pid for pid in requested_ids if pid not in by_pane]
             if non_final:
@@ -589,7 +613,7 @@ def main(argv: list[str]) -> int:
                         "ok": False,
                         "error": {
                             "code": "not-final",
-                            "message": f"pane(s) {non_final} do not belong to a FINAL worktree tab",
+                            "message": f"pane(s) {non_final} do not belong to a live-confirmed FINAL worktree tab",
                         },
                     },
                     as_json=as_json,
@@ -597,7 +621,7 @@ def main(argv: list[str]) -> int:
                 return 1
             targets = [by_pane[pid] for pid in dict.fromkeys(requested_ids)]
         else:
-            targets = stale_tabs
+            targets = eligible_tabs
 
         if bool(getattr(args, "dry_run", False)):
             _emit(
@@ -672,8 +696,9 @@ def main(argv: list[str]) -> int:
                 fresh_panes_resp["panes"],
                 include_remote=bool(args.include_remote),
             )
+            fresh_eligible = _filter_close_eligible_final_tabs(fresh_snap, list(fresh_plan.stale_final_tabs))
             fresh_by_pane = {
-                int(t["pane_id"]): t for t in fresh_plan.stale_final_tabs if type(t.get("pane_id")) is int
+                int(t["pane_id"]): t for t in fresh_eligible if type(t.get("pane_id")) is int
             }
             verified_targets = []
             for tab in targets:

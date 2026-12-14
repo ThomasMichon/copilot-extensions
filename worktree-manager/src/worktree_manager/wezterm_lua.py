@@ -532,6 +532,7 @@ function M.apply_to_config(config, opts)
         window:toast_notification("Worktree Manager", "No FINAL worktree tabs open", nil, 3000)
         return
       end
+      local captured_ids = {{}}
       local choices = {{
         {{
           id = "__ALL__",
@@ -539,8 +540,10 @@ function M.apply_to_config(config, opts)
         }},
       }}
       for _, tab in ipairs(stale) do
+        local pid = tostring(tab.pane_id)
+        table.insert(captured_ids, pid)
         table.insert(choices, {{
-          id = tostring(tab.pane_id),
+          id = pid,
           label = tostring(tab.tab_title or tab.worktree_id) .. "  [" .. tostring(tab.status or "final") .. "]",
         }})
       end
@@ -561,7 +564,10 @@ function M.apply_to_config(config, opts)
               table.insert(close_cmd, "--include-remote")
             end
             if id == "__ALL__" then
-              table.insert(close_cmd, "--all")
+              for _, pid in ipairs(captured_ids) do
+                table.insert(close_cmd, "--pane-id")
+                table.insert(close_cmd, pid)
+              end
             else
               table.insert(close_cmd, "--pane-id")
               table.insert(close_cmd, id)

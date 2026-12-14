@@ -2110,6 +2110,65 @@ def test_final_tab_detection_badges_stale_tabs_and_close_final_safety(
     assert [c["pane_id"] for c in close_out["closed"]] == [11]
     assert closed_panes == [11]
 
+    # Disconnected remote peer's cached FINAL tab stays visible in stale-tabs,
+    # but is excluded from close-final eligibility (neither --all nor --pane-id closes it).
+    remote_final_entry = {
+        "origin_env_id": "node-b:linux",
+        "worktree_id": "remote-done-88ff",
+        "machine": "node-b",
+        "env": "linux",
+        "is_local": False,
+        "status": "finalized",
+        "state": "completed",
+        "mux_live": False,
+        "tab_title": f"[node-b/lin] remote-done-88ff {terminal_bridge.GLYPH_CLEAN} FINAL",
+        "attach_argv": [],
+    }
+    remote_pane = {
+        "pane_id": 14,
+        "worktree_id": "remote-done-88ff",
+        "origin_env_id": "node-b:linux",
+        "tab_title": f"[node-b/lin] remote-done-88ff {terminal_bridge.GLYPH_CLEAN} FINAL",
+    }
+    monkeypatch.setattr(
+        terminal_bridge,
+        "read_warm_snapshot",
+        lambda _p, **_kw: {
+            "ok": True,
+            "peers": [{"origin_env_id": "node-b:linux", "conn_state": "disconnected"}],
+            "entries": [remote_final_entry],
+        },
+    )
+    def _disc_ctrl(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if payload["op"] == "list":
+            return {"ok": True, "panes": [remote_pane]}
+        if payload["op"] == "close":
+            closed_panes.append(int(payload["pane_id"]))
+            return {"ok": True}
+        return {"ok": True}
+
+    monkeypatch.setattr(terminal_bridge, "call_resident_terminal_control", _disc_ctrl)
+    closed_panes.clear()
+    rc_stale_disc = terminal_bridge_cli.main([
+        "--json", "stale-tabs", "--project", "demo-proj", "--include-remote",
+    ])
+    assert rc_stale_disc == 0
+    assert [t["pane_id"] for t in json.loads(capsys.readouterr().out)["stale_final_tabs"]] == [14]
+
+    rc_close_disc = terminal_bridge_cli.main([
+        "--json", "close-final", "--project", "demo-proj", "--include-remote", "--all", "--yes",
+    ])
+    assert rc_close_disc == 0
+    assert json.loads(capsys.readouterr().out)["closed"] == []
+    assert closed_panes == []
+
+    rc_close_disc_id = terminal_bridge_cli.main([
+        "--json", "close-final", "--project", "demo-proj", "--include-remote", "--pane-id", "14", "--yes",
+    ])
+    assert rc_close_disc_id == 1
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "not-final"
+    assert closed_panes == []
+
     # compact_title_cache_payload derives is_final from either status or state (matching planner).
     from worktree_manager import terminal_bridge_cache
 
@@ -2315,6 +2374,31 @@ def test_watch_title_cache_auto_open_respects_user_closed_tabs_and_dual_feed(
     assert res_cold["auto_opened"] == 0
     assert cold_opens == []
 
+    # Default terminal_caller in watch_title_cache forwards explicit runtime_home to terminal control.
+    custom_home = tmp_path / "isolated-rt-home"
+    seen_term_homes: list[Path | None] = []
+
+    def _capture_term_home(
+        payload: dict[str, Any], *, runtime_home: Path | None = None, **_kw: Any,
+    ) -> dict[str, Any]:
+        seen_term_homes.append(runtime_home)
+        if payload["op"] == "list":
+            return {"ok": True, "panes": []}
+        return {"ok": True, "pane_id": 88}
+
+    monkeypatch.setattr(terminal_bridge, "call_resident_terminal_control", _capture_term_home)
+    res_home = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "titles3.json",
+        runtime_home=custom_home,
+        once=True,
+        snapshot_reader=lambda _p, **_kw: {"ok": True, "entries": [live_entry]},
+        auto_open=True,
+        include_remote=True,
+    )
+    assert res_home["ok"] is True
+    assert seen_term_homes and all(h == custom_home for h in seen_term_homes)
+
 
 def test_wait_any_feed_wakes_immediately_on_mirror_snapshot_socketpair() -> None:
     """Real unpatched _PersistentFeedClient + _wait_any_feed wakes on fleet-mirror-feed snapshot."""
@@ -2416,6 +2500,8 @@ def test_reconcile_launch_cold_starts_terminal_and_lua_wires_close_final(
     assert 'close_final_key = "X"' in lua
     assert '"stale-tabs"' in lua
     assert '"close-final"' in lua
+    assert "captured_ids" in lua
+    assert '"--all"' not in lua
     assert "notify_new_final_tabs" in lua
     update_block = lua.split('wezterm.on("update-status"', 1)[1].split("end)", 1)[0]
     assert "run_child_process" not in update_block
