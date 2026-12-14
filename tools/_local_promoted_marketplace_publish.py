@@ -351,6 +351,11 @@ def begin_persistent_marketplace_update(
     _fs.ordinary(live_receipt)
     txn: PersistentMarketplaceTransaction | None = None
     had_prior_receipt = os.path.lexists(live_receipt)
+    had_prior_market = os.path.lexists(live_market)
+    live_identity_before: tuple[int, int] | None = None
+    if had_prior_market:
+        live_stat = live_market.lstat()
+        live_identity_before = (live_stat.st_dev, live_stat.st_ino)
     try:
         assert staged_market is not None and temp_receipt is not None and backup_receipt is not None
         shutil.copytree(src_market, staged_market, symlinks=False)
@@ -361,7 +366,7 @@ def begin_persistent_marketplace_update(
         else:
             backup_receipt = None
 
-        if not os.path.lexists(live_market):
+        if not had_prior_market:
             _fs.rename_directory(staged_market, live_market, deadline=deadline)
             staged_market = None
             txn = PersistentMarketplaceTransaction(
@@ -407,6 +412,38 @@ def begin_persistent_marketplace_update(
         txn.receipt_replaced = True
         return txn
     except BaseException:
+        if txn is None:
+            if (
+                live_identity_before is not None
+                and staged_market is not None
+                and os.path.lexists(staged_market)
+            ):
+                staged_stat = staged_market.lstat()
+                if (staged_stat.st_dev, staged_stat.st_ino) == live_identity_before:
+                    # Exchange completed before interruption; staged_market holds the old live tree.
+                    exchanged_backup = staged_market
+                    staged_market = None
+                    txn = PersistentMarketplaceTransaction(
+                        live_market=live_market,
+                        live_receipt=live_receipt,
+                        had_prior_market=True,
+                        had_prior_receipt=had_prior_receipt,
+                        backup_market=exchanged_backup,
+                        backup_receipt=backup_receipt,
+                        used_exchange=True,
+                        deadline=deadline,
+                    )
+            elif not had_prior_market and os.path.lexists(live_market):
+                txn = PersistentMarketplaceTransaction(
+                    live_market=live_market,
+                    live_receipt=live_receipt,
+                    had_prior_market=False,
+                    had_prior_receipt=had_prior_receipt,
+                    backup_market=None,
+                    backup_receipt=backup_receipt,
+                    used_exchange=False,
+                    deadline=deadline,
+                )
         if txn is not None:
             try:
                 txn.rollback()

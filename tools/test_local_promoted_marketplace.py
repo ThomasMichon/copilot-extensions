@@ -675,6 +675,34 @@ def test_receipt_replacement_failure_rolls_back_and_rollback_failure_retains_bac
         for p in output.iterdir()
     )
 
+    # Case D: KeyboardInterrupt right after _exchange_directories() succeeds (before txn assignment)
+    # reconciles the completed exchange and restores v1 marketplace without losing the backup.
+    monkeypatch.undo()
+    base_tests._install_fake_pipeline(monkeypatch)
+    _publish.publish_persistent_marketplace(output, gen1, deadline=time.monotonic() + 30.0)
+    exchange_interrupted = False
+
+    def exchange_then_interrupt(first: Path, second: Path) -> bool:
+        nonlocal exchange_interrupted
+        exchanged = real_exchange(first, second)
+        if exchanged and not exchange_interrupted:
+            exchange_interrupted = True
+            raise KeyboardInterrupt("simulated interrupt after directory exchange")
+        return exchanged
+
+    monkeypatch.setattr(_publish, "_exchange_directories", exchange_then_interrupt)
+    if sys.platform.startswith("linux"):
+        with pytest.raises(KeyboardInterrupt, match="after directory exchange"):
+            _publish.begin_persistent_marketplace_update(output, gen2, deadline=time.monotonic() + 30.0)
+        assert (output / "marketplace-manifest.json").read_text(encoding="utf-8") == v1_receipt
+        assert (
+            output / "marketplace" / "plugins" / "efforts" / "skills" / "planning-efforts" / "SKILL.md"
+        ).read_text(encoding="utf-8") == v1_skill
+        assert not any(
+            p.name.startswith((".marketplace-stage-", ".marketplace-prev-", ".marketplace-manifest.json."))
+            for p in output.iterdir()
+        )
+
 
 def test_inplace_fallback_handles_timeout_rollback_and_file_dir_transitions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
