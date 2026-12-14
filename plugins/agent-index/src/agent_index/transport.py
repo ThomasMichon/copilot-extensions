@@ -75,7 +75,7 @@ def _ssh_connect_timeout() -> int:
     return val if val > 0 else DEFAULT_SSH_CONNECT_TIMEOUT_S
 
 
-def plan_route() -> tuple[str, dict | None]:
+def plan_route() -> tuple[str, dict[str, Any] | None]:
     """Return ``(role, indexer)`` for the current directory.
 
     ``role`` is ``"host"``, ``"client"``, or ``"unconfigured"``; ``indexer`` is
@@ -128,7 +128,7 @@ def _pwsh_remote(inner: str) -> str:
     return f"pwsh -NoProfile -WindowStyle Hidden -EncodedCommand {enc}"
 
 
-def _forwarded_routing(indexer: dict) -> str:
+def _forwarded_routing(indexer: dict[str, Any]) -> str:
     machine = str(indexer.get("machine") or "").strip()
     if not machine or len(machine) > 256 or any(
         ord(character) < 32 for character in machine
@@ -147,7 +147,7 @@ def _forwarded_routing(indexer: dict) -> str:
 
 
 def _build_inner(
-    shell: str, argv: list[str], indexer: dict | None = None
+    shell: str, argv: list[str], indexer: dict[str, Any] | None = None
 ) -> str:
     """Build the remote command that runs ``agent-index <argv>`` on the host.
 
@@ -174,7 +174,7 @@ def _build_inner(
     )
 
 
-def build_ssh_argv(indexer: dict, argv: list[str]) -> list[str]:
+def build_ssh_argv(indexer: dict[str, Any], argv: list[str]) -> list[str]:
     """Build the local ``ssh`` argv that runs ``agent-index <argv>`` on the host.
 
     Every hop carries ``BatchMode=yes`` (never block on an interactive auth
@@ -295,7 +295,7 @@ def maybe_delegate(sub: str, raw_argv: list[str]) -> int | None:
     return None
 
 
-def _delegate_over_ssh(sub: str, raw_argv: list[str], candidates: list[dict]) -> int:
+def _delegate_over_ssh(sub: str, raw_argv: list[str], candidates: list[dict[str, Any]]) -> int:
     """Run the read subcommand on the first reachable indexer in *candidates*.
 
     Iterates the ordered indexers (primary first); a hop that fails at the SSH
@@ -306,19 +306,31 @@ def _delegate_over_ssh(sub: str, raw_argv: list[str], candidates: list[dict]) ->
     indexer's 255 is its authoritative result, preserving single-indexer
     back-compat). When every candidate fails to connect, one aggregated error is
     emitted."""
+    from .cli_convergence import should_capture_transport_stdout
+
+    capture = should_capture_transport_stdout()
     fwd = _forward_argv(sub, raw_argv)
     multi = len(candidates) > 1
     failures: list[str] = []
     for ix in candidates:
         argv = build_ssh_argv(ix, fwd)
         try:
-            proc = subprocess.run(argv, check=False)  # noqa: S603 - argv built from config
+            proc: subprocess.CompletedProcess[Any]
+            if capture:
+                proc = subprocess.run(  # noqa: S603 - argv built from config
+                    argv, check=False, stdout=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace",
+                )
+            else:
+                proc = subprocess.run(argv, check=False)  # noqa: S603 - argv built from config
         except OSError as exc:
             failures.append(f"{ix.get('ssh')}: {exc}")
             continue
         if proc.returncode == SSH_TRANSPORT_RC and multi:
             failures.append(f"{ix.get('ssh')}: ssh connection failed (exit 255)")
             continue
+        if capture and isinstance(proc.stdout, str) and proc.stdout:
+            sys.stdout.write(proc.stdout)
         return proc.returncode
     return _emit_error(
         {
