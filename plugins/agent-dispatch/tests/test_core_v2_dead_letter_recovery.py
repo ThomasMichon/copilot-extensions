@@ -446,3 +446,134 @@ def test_recovery_rechecks_cooldown_inside_transaction_after_health_probe(tmp_pa
     assert rep.recovered_dead_letters == []
     assert store.get_task(t.id).status is TaskStatusV2.DEAD_LETTER  # type: ignore[union-attr]
     store.close()
+
+
+def test_http_bridge_client_revalidates_successor_capabilities_after_port_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After port rotation, an unsupported successor daemon is refused BEFORE replaying POST."""
+    (tmp_path / "auth.yaml").write_text("token: tok-1\n", encoding="utf-8")
+    active_port = [45021]
+    posts_on_new_port: list[str] = []
+
+    def fake_discover(_cfg_dir: Path, **_kwargs: Any) -> tuple[str, str]:
+        return f"http://127.0.0.1:{active_port[0]}", "tok-1"
+
+    monkeypatch.setattr(
+        "agent_dispatch.core_v2.bridge_adapter._discover_bridge_connection", fake_discover
+    )
+
+    def opener(req: urllib.request.Request, _timeout: float) -> _FakeHttpResponse:
+        if req.full_url.endswith("/health"):
+            if ":45021/" in req.full_url:
+                return _FakeHttpResponse(
+                    200,
+                    json.dumps({
+                        "protocol_version": 40,
+                        "min_protocol_version": 1,
+                        "capabilities": {"directory_keyed_creation": 1},
+                    }).encode(),
+                )
+            # Rolled-back successor lacks protocol 34!
+            return _FakeHttpResponse(
+                200,
+                json.dumps({"protocol_version": 30, "min_protocol_version": 1}).encode(),
+            )
+        if ":45021/" in req.full_url:
+            active_port[0] = 45022
+            raise urllib.error.URLError(ConnectionRefusedError("old port closed"))
+        posts_on_new_port.append(req.full_url)
+        return _FakeHttpResponse(201, json.dumps({"session_id": "should-never-post"}).encode())
+
+    client = HttpKeyedBridgeClient(config_dir=tmp_path, http_opener=opener)
+    with pytest.raises(BridgeAdapterError, match="protocol 34"):
+        client.ensure_session(
+            dedup_key="dispatch:t-rot:attempt:1",
+            target="reviewer",
+            worktree_id="wt-rot",
+            prompt="review",
+            task_id="t-rot",
+        )
+    assert posts_on_new_port == []
+
+
+def test_ineligible_backlog_prefix_does_not_starve_supersession_or_recovery(
+    tmp_path: Path,
+) -> None:
+    """40 retained/exhausted dead-letters ahead of eligible rows must never starve them."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _RecoverableFakeBridge()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        target="reviewer",
+        dead_letter_recovery_cooldown_seconds=60.0,
+        max_dead_letter_recoveries=1,
+    )
+
+    # Create 40 older ineligible dead-letters (20 retained-rejection with newer siblings +
+    # 20 recovery-exhausted) so they exceed both the 32-row supersession and 32-row recovery slices.
+    for i in range(40):
+        t_in = store.create_task(
+            repo="org/repo", dedup_key=f"inelig:{i}", prompt="old", now=10.0 + i
+        ).task
+        with store._lock:
+            store._conn.execute(
+                "UPDATE tasks SET status = 'dead_letter', updated_at = ? WHERE id = ?",
+                (20.0 + i, t_in.id),
+            )
+            if i < 20:
+                store._conn.execute(
+                    "INSERT INTO task_events (task_id, ts, from_status, to_status, worker, note) "
+                    "VALUES (?, ?, 'submitted', 'dead_letter', 'sup-1', "
+                    "'review_timeout:rejected_submission_preserved:retained_worktree=wt-keep')",
+                    (t_in.id, 20.0 + i),
+                )
+            else:
+                store._conn.execute(
+                    "INSERT INTO task_events (task_id, ts, from_status, to_status, worker, note) "
+                    "VALUES (?, ?, 'dead_letter', 'queued', 'sup-1', 'self_heal_dead_letter:recovery=1')",
+                    (t_in.id, 15.0 + i),
+                )
+            store._conn.commit()
+        if i < 20:
+            t_sib = store.create_task(
+                repo="org/repo", dedup_key=f"inelig:{i}", prompt="sib", now=100.0 + i
+            ).task
+            store.claim_next("sup-1", repo="org/repo", now=101.0 + i)
+            store.complete_task(t_sib.id, worker="sup-1", now=102.0 + i)
+
+    # Add 1 eligible superseded dead-letter and 1 eligible recoverable dead-letter AFTER the 40.
+    t_sup_elig = store.create_task(
+        repo="org/repo", dedup_key="elig:sup", prompt="old", now=200.0
+    ).task
+    with store._lock:
+        store._conn.execute(
+            "UPDATE tasks SET status = 'dead_letter', updated_at = 210.0 WHERE id = ?",
+            (t_sup_elig.id,),
+        )
+        store._conn.commit()
+    t_sup_new = store.create_task(
+        repo="org/repo", dedup_key="elig:sup", prompt="new", now=220.0
+    ).task
+    store.claim_next("sup-1", repo="org/repo", now=221.0)
+    store.complete_task(t_sup_new.id, worker="sup-1", now=222.0)
+
+    t_rec_elig = store.create_task(
+        repo="org/repo", dedup_key="elig:rec", prompt="recover-me", now=230.0
+    ).task
+    with store._lock:
+        store._conn.execute(
+            "UPDATE tasks SET status = 'dead_letter', updated_at = 240.0 WHERE id = ?",
+            (t_rec_elig.id,),
+        )
+        store._conn.commit()
+
+    rep = sup.run_cycle(now=500.0)
+    assert t_sup_elig.id in rep.superseded_dead_letters
+    assert store.get_task(t_sup_elig.id).status is TaskStatusV2.ABANDONED  # type: ignore[union-attr]
+    assert t_rec_elig.id in rep.recovered_dead_letters
+    assert t_rec_elig.id in rep.dispatched
+    store.close()

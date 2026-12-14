@@ -138,6 +138,40 @@ def _prior_self_heal_count(conn: sqlite3.Connection, task_id: str) -> int:
     return int(row["n"]) if row is not None else 0
 
 
+def _retained_exclusion_sql(conn: sqlite3.Connection, alias: str = "tasks") -> str:
+    clauses: list[str] = []
+    if has_table(conn, "task_events"):
+        clauses.append(
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM task_events te "
+            f"  WHERE te.task_id = {alias}.id AND ("
+            "    te.note LIKE '%retained_worktree=%' "
+            "    OR te.note LIKE '%rejected_submission%' "
+            "    OR te.note LIKE '%obsolete_submitted%'"
+            "  )"
+            ") "
+        )
+    if has_table(conn, "task_steer"):
+        clauses.append(
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM task_steer ts "
+            f"  WHERE ts.task_id = {alias}.id AND ts.sender = 'evaluator' "
+            "    AND ts.fields LIKE '%verification_rejection%'"
+            ") "
+        )
+    return "".join(clauses)
+
+
+def _pending_cleanup_exclusion_sql(conn: sqlite3.Connection, alias: str = "tasks") -> str:
+    clauses: list[str] = []
+    for table in ("v2_session_cleanups", "v2_workspace_cleanups", "v2_workspace_key_cleanups"):
+        if has_table(conn, table):
+            clauses.append(
+                f"AND NOT EXISTS (SELECT 1 FROM {table} c WHERE c.task_id = {alias}.id) "
+            )
+    return "".join(clauses)
+
+
 def _list_superseded_dead_letter_candidates(
     conn: sqlite3.Connection,
     *,
@@ -147,35 +181,61 @@ def _list_superseded_dead_letter_candidates(
     labels: Sequence[str] | None,
     only_v2_managed: bool,
 ) -> list[sqlite3.Row]:
-    """Preselect only dead_letter rows that already have a newer superseding sibling."""
+    """Preselect eligible superseded dead_letter rows with keyset pagination past skipped rows."""
     label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
     v2_sql = "AND COALESCE(tasks.core_v2_managed, 0) = 1 " if only_v2_managed else ""
-    rows = conn.execute(
-        "SELECT tasks.id, tasks.repo, tasks.dedup_key, tasks.target_machine, "
-        "tasks.created_at, tasks.updated_at "
-        "FROM tasks "
-        "WHERE tasks.status = 'dead_letter' "
-        "AND tasks.dedup_key IS NOT NULL AND tasks.dedup_key != '' "
-        "AND (? IS NULL OR tasks.repo = ?) "
-        "AND (? IS NULL OR tasks.target = ? OR tasks.target IS NULL) "
-        f"{v2_sql}"
-        f"{label_sql} "
-        "AND EXISTS ("
-        "  SELECT 1 FROM tasks newer "
-        "  WHERE newer.repo = tasks.repo "
-        "    AND newer.dedup_key = tasks.dedup_key "
-        "    AND newer.id != tasks.id "
-        f"    AND newer.status IN {_SUPERSEDING_STATUSES_SQL} "  # noqa: S608
-        "    AND (newer.created_at > tasks.created_at "
-        "         OR (newer.created_at = tasks.created_at AND newer.id > tasks.id))"
-        ") "
-        "ORDER BY tasks.updated_at ASC, tasks.id ASC "
-        "LIMIT ?",
-        (repo, repo, target, target, *label_params, _MAX_SUPERSESSIONS_PER_CYCLE * 2),
-    ).fetchall()
-    return [r for r in rows if row_machine_matches(r["target_machine"], machine)][
-        :_MAX_SUPERSESSIONS_PER_CYCLE
-    ]
+    retained_sql = _retained_exclusion_sql(conn, "tasks")
+    page_size = _MAX_SUPERSESSIONS_PER_CYCLE * 2
+    selected: list[sqlite3.Row] = []
+    cursor_ts: float | None = None
+    cursor_id = ""
+    while len(selected) < _MAX_SUPERSESSIONS_PER_CYCLE:
+        cursor_sql = (
+            "AND (COALESCE(tasks.updated_at, 0.0) > ? "
+            "     OR (COALESCE(tasks.updated_at, 0.0) = ? AND tasks.id > ?)) "
+            if cursor_ts is not None
+            else ""
+        )
+        cursor_params: tuple[Any, ...] = (
+            (cursor_ts, cursor_ts, cursor_id) if cursor_ts is not None else ()
+        )
+        rows = conn.execute(
+            "SELECT tasks.id, tasks.repo, tasks.dedup_key, tasks.target_machine, "
+            "tasks.created_at, tasks.updated_at "
+            "FROM tasks "
+            "WHERE tasks.status = 'dead_letter' "
+            "AND tasks.dedup_key IS NOT NULL AND tasks.dedup_key != '' "
+            "AND (? IS NULL OR tasks.repo = ?) "
+            "AND (? IS NULL OR tasks.target = ? OR tasks.target IS NULL) "
+            f"{v2_sql}"
+            f"{retained_sql}"
+            f"{label_sql} "
+            f"{cursor_sql}"
+            "AND EXISTS ("
+            "  SELECT 1 FROM tasks newer "
+            "  WHERE newer.repo = tasks.repo "
+            "    AND newer.dedup_key = tasks.dedup_key "
+            "    AND newer.id != tasks.id "
+            f"    AND newer.status IN {_SUPERSEDING_STATUSES_SQL} "  # noqa: S608
+            "    AND (newer.created_at > tasks.created_at "
+            "         OR (newer.created_at = tasks.created_at AND newer.id > tasks.id))"
+            ") "
+            "ORDER BY COALESCE(tasks.updated_at, 0.0) ASC, tasks.id ASC "
+            "LIMIT ?",
+            (repo, repo, target, target, *label_params, *cursor_params, page_size),
+        ).fetchall()
+        if not rows:
+            break
+        for row in rows:
+            if row_machine_matches(row["target_machine"], machine):
+                selected.append(row)
+                if len(selected) >= _MAX_SUPERSESSIONS_PER_CYCLE:
+                    break
+        if len(rows) < page_size:
+            break
+        cursor_ts = float(rows[-1]["updated_at"] or 0.0)
+        cursor_id = str(rows[-1]["id"])
+    return selected
 
 
 def _list_recoverable_dead_letter_candidates(
@@ -186,42 +246,102 @@ def _list_recoverable_dead_letter_candidates(
     machine: str | None,
     labels: Sequence[str] | None,
     only_v2_managed: bool,
-    min_updated_before: float,
-) -> list[sqlite3.Row]:
-    """Preselect unheld dead_letter rows past the base cooldown with no active/newer sibling."""
+    cooldown_seconds: float,
+    max_recoveries: int | None,
+    now: float,
+) -> list[str]:
+    """Preselect eligible recoverable dead_letter IDs with SQL exclusions and keyset pagination."""
     label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
     v2_sql = "AND COALESCE(tasks.core_v2_managed, 0) = 1 " if only_v2_managed else ""
+    retained_sql = _retained_exclusion_sql(conn, "tasks")
+    cleanup_sql = _pending_cleanup_exclusion_sql(conn, "tasks")
+    max_rec_sql = ""
+    max_rec_params: tuple[Any, ...] = ()
+    if max_recoveries is not None and has_table(conn, "task_events"):
+        max_rec_sql = (
+            "AND (SELECT COUNT(*) FROM task_events te "
+            "     WHERE te.task_id = tasks.id AND te.note LIKE ?) < ? "
+        )
+        max_rec_params = (f"{_SELF_HEAL_NOTE_PREFIX}%", int(max_recoveries))
     occ_sql = _ACTIVE_OCCUPANT_PREDICATE_SQL.replace("status", "sib.status").replace(
         "require_verification", "sib.require_verification"
     )
-    rows = conn.execute(
-        "SELECT tasks.id, tasks.repo, tasks.dedup_key, tasks.target_machine, "
-        "tasks.hold_reason, tasks.created_at, tasks.updated_at "
-        "FROM tasks "
-        "WHERE tasks.status = 'dead_letter' "
-        "AND tasks.hold_reason IS NULL "
-        "AND COALESCE(tasks.updated_at, tasks.created_at, 0.0) <= ? "
-        "AND (? IS NULL OR tasks.repo = ?) "
-        "AND (? IS NULL OR tasks.target = ? OR tasks.target IS NULL) "
-        f"{v2_sql}"
-        f"{label_sql} "
-        "AND NOT EXISTS ("
-        "  SELECT 1 FROM tasks sib "
-        "  WHERE tasks.dedup_key IS NOT NULL AND tasks.dedup_key != '' "
-        "    AND sib.repo = tasks.repo "
-        "    AND sib.dedup_key = tasks.dedup_key "
-        "    AND sib.id != tasks.id "
-        f"    AND ({occ_sql} OR ("  # noqa: S608
-        f"      sib.status IN {_SUPERSEDING_STATUSES_SQL} "
-        "      AND (sib.created_at > tasks.created_at "
-        "           OR (sib.created_at = tasks.created_at AND sib.id > tasks.id))"
-        "    ))"
-        ") "
-        "ORDER BY tasks.updated_at ASC, tasks.id ASC "
-        "LIMIT ?",
-        (min_updated_before, repo, repo, target, target, *label_params, _MAX_RECOVERIES_PER_CYCLE * 4),
-    ).fetchall()
-    return [r for r in rows if row_machine_matches(r["target_machine"], machine)]
+    min_updated_before = now - float(cooldown_seconds)
+    page_size = _MAX_RECOVERIES_PER_CYCLE * 4
+    selected: list[str] = []
+    cursor_ts: float | None = None
+    cursor_id = ""
+    while len(selected) < _MAX_RECOVERIES_PER_CYCLE:
+        cursor_sql = (
+            "AND (COALESCE(tasks.updated_at, 0.0) > ? "
+            "     OR (COALESCE(tasks.updated_at, 0.0) = ? AND tasks.id > ?)) "
+            if cursor_ts is not None
+            else ""
+        )
+        cursor_params: tuple[Any, ...] = (
+            (cursor_ts, cursor_ts, cursor_id) if cursor_ts is not None else ()
+        )
+        rows = conn.execute(
+            "SELECT tasks.id, tasks.target_machine, tasks.created_at, tasks.updated_at "
+            "FROM tasks "
+            "WHERE tasks.status = 'dead_letter' "
+            "AND tasks.hold_reason IS NULL "
+            "AND COALESCE(tasks.updated_at, tasks.created_at, 0.0) <= ? "
+            "AND (? IS NULL OR tasks.repo = ?) "
+            "AND (? IS NULL OR tasks.target = ? OR tasks.target IS NULL) "
+            f"{v2_sql}"
+            f"{retained_sql}"
+            f"{cleanup_sql}"
+            f"{max_rec_sql}"
+            f"{label_sql} "
+            f"{cursor_sql}"
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM tasks sib "
+            "  WHERE tasks.dedup_key IS NOT NULL AND tasks.dedup_key != '' "
+            "    AND sib.repo = tasks.repo "
+            "    AND sib.dedup_key = tasks.dedup_key "
+            "    AND sib.id != tasks.id "
+            f"    AND ({occ_sql} OR ("  # noqa: S608
+            f"      sib.status IN {_SUPERSEDING_STATUSES_SQL} "
+            "      AND (sib.created_at > tasks.created_at "
+            "           OR (sib.created_at = tasks.created_at AND sib.id > tasks.id))"
+            "    ))"
+            ") "
+            "ORDER BY COALESCE(tasks.updated_at, 0.0) ASC, tasks.id ASC "
+            "LIMIT ?",
+            (
+                min_updated_before,
+                repo,
+                repo,
+                target,
+                target,
+                *max_rec_params,
+                *label_params,
+                *cursor_params,
+                page_size,
+            ),
+        ).fetchall()
+        if not rows:
+            break
+        for row in rows:
+            if not row_machine_matches(row["target_machine"], machine):
+                continue
+            tid = str(row["id"])
+            prior = _prior_self_heal_count(conn, tid)
+            if max_recoveries is not None and prior >= max_recoveries:
+                continue
+            eff_cooldown = min(_MAX_RECOVERY_COOLDOWN_S, float(cooldown_seconds) * (2 ** min(prior, 4)))
+            updated_at = float(row["updated_at"] or row["created_at"] or 0.0)
+            if (now - updated_at) < eff_cooldown:
+                continue
+            selected.append(tid)
+            if len(selected) >= _MAX_RECOVERIES_PER_CYCLE:
+                break
+        if len(rows) < page_size:
+            break
+        cursor_ts = float(rows[-1]["updated_at"] or 0.0)
+        cursor_id = str(rows[-1]["id"])
+    return selected
 
 
 def reconcile_superseded_dead_letters(
@@ -323,33 +443,18 @@ def recover_dead_letter_tasks(
     if cooldown_seconds is None or cooldown_seconds < 0.0:
         return []
     ts = time.time() if now is None else float(now)
-    eligible: list[str] = []
     with store._lock:
-        rows = _list_recoverable_dead_letter_candidates(
+        eligible = _list_recoverable_dead_letter_candidates(
             store._conn,
             repo=repo,
             target=target,
             machine=machine,
             labels=labels,
             only_v2_managed=only_v2_managed,
-            min_updated_before=ts - float(cooldown_seconds),
+            cooldown_seconds=float(cooldown_seconds),
+            max_recoveries=max_recoveries,
+            now=ts,
         )
-        for row in rows:
-            tid = str(row["id"])
-            prior = _prior_self_heal_count(store._conn, tid)
-            if max_recoveries is not None and prior >= max_recoveries:
-                continue
-            eff_cooldown = min(_MAX_RECOVERY_COOLDOWN_S, float(cooldown_seconds) * (2 ** min(prior, 4)))
-            updated_at = float(row["updated_at"] or row["created_at"] or 0.0)
-            if (ts - updated_at) < eff_cooldown:
-                continue
-            if _has_retained_workspace_or_rejection(store._conn, tid):
-                continue
-            if _has_pending_cleanup(store._conn, tid):
-                continue
-            eligible.append(tid)
-            if len(eligible) >= _MAX_RECOVERIES_PER_CYCLE:
-                break
 
     if not eligible:
         return []
