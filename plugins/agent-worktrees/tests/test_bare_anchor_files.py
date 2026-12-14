@@ -232,20 +232,89 @@ def test_refresh_failure_leaves_ref_moved_and_reports(
     assert _read(anchor / "README.md") == "v1\n"
 
 
-def test_stale_index(upstream: Path, tmp_path: Path) -> None:
+def test_clean_behind_index_recovers_on_ff(upstream: Path, tmp_path: Path) -> None:
+    """A clean index matching an ancestor of HEAD (for example from an earlier
+    ref-only sync) advances safely alongside the ref on fast-forward."""
     anchor = _make_anchor(upstream, tmp_path / "anchor")
-    middle = _commit(upstream, "second", {"README.md": "v2\n"})
-    _commit(upstream, "third", {"README.md": "v3\n"})
-    # A ref-only advance (as earlier syncs did) leaves the index behind HEAD.
+    middle = _commit(upstream, "second", {"README.md": "v2\n", "docs/MID.md": "mid\n"})
+    latest = _commit(upstream, "third", {"README.md": "v3\n", "docs/NEW.md": "new\n"})
     _git(anchor, "fetch", "--quiet", "origin")
     _git(anchor, "update-ref", "refs/heads/main", middle)
 
     state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
 
+    assert (state, detail) == ("synced", "main; files=refreshed")
+    assert _ref(anchor) == latest
+    assert _read(anchor / "README.md") == "v3\n"
+    assert _read(anchor / "docs" / "MID.md") == "mid\n"
+    assert _read(anchor / "docs" / "NEW.md") == "new\n"
+    assert _anchor_git(anchor, "status", "--porcelain") == ""
+
+
+def test_clean_behind_index_recovers_when_ref_already_current(
+    upstream: Path, tmp_path: Path,
+) -> None:
+    """When an earlier ref-only sync already reached origin/main, the next sync
+    still catches the clean materialized files up to HEAD."""
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    latest = _commit(upstream, "second", {"README.md": "v2\n", "docs/NEW.md": "new\n"})
+    _git(anchor, "fetch", "--quiet", "origin")
+    _git(anchor, "update-ref", "refs/heads/main", latest)
+
+    state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+
+    assert (state, detail) == ("synced", "main; files=refreshed")
+    assert _ref(anchor) == latest
+    assert _read(anchor / "README.md") == "v2\n"
+    assert _read(anchor / "docs" / "NEW.md") == "new\n"
+    assert _anchor_git(anchor, "status", "--porcelain") == ""
+
+
+def test_behind_index_with_dirty_worktree_refuses(upstream: Path, tmp_path: Path) -> None:
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    middle = _commit(upstream, "second", {"README.md": "v2\n"})
+    _commit(upstream, "third", {"README.md": "v3\n"})
+    _git(anchor, "fetch", "--quiet", "origin")
+    _git(anchor, "update-ref", "refs/heads/main", middle)
+    (anchor / "README.md").write_text("local edit\n", encoding="utf-8")
+
+    state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+
+    assert (state, _ref(anchor)) == ("skipped", middle)
+    assert detail.endswith("files=dirty")
+    assert _read(anchor / "README.md") == "local edit\n"
+
+
+def test_behind_index_with_collision_refuses(upstream: Path, tmp_path: Path) -> None:
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    middle = _commit(upstream, "second", {"build.log": "upstream\n"}, force=True)
+    _commit(upstream, "third", {"README.md": "v3\n"})
+    _git(anchor, "fetch", "--quiet", "origin")
+    _git(anchor, "update-ref", "refs/heads/main", middle)
+    (anchor / "build.log").write_text("local ignored\n", encoding="utf-8")
+
+    state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+
+    assert (state, _ref(anchor)) == ("skipped", middle)
+    assert detail.endswith("files=collision")
+    assert _read(anchor / "build.log") == "local ignored\n"
+
+
+def test_stale_index(upstream: Path, tmp_path: Path) -> None:
+    """Staged edits in the anchor's index match no ancestor of HEAD and fail
+    closed as stale-index."""
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    old = _ref(anchor)
+    _commit(upstream, "second", {"README.md": "v2\n"})
+    (anchor / "README.md").write_text("staged local edit\n", encoding="utf-8")
+    _anchor_git(anchor, "add", "README.md")
+
+    state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+
     assert state == "skipped"
     assert detail.endswith("files=stale-index")
-    assert _ref(anchor) == middle
-    assert _read(anchor / "README.md") == "v1\n"
+    assert _ref(anchor) == old
+    assert _read(anchor / "README.md") == "staged local edit\n"
 
 
 def test_pure_bare_none(upstream: Path, tmp_path: Path) -> None:

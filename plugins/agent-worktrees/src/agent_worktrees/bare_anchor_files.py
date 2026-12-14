@@ -31,6 +31,10 @@ REFRESH_FAILED = "refresh-failed"
 #: Statuses that need no operator attention; anything else is a warning.
 QUIET_STATUSES = frozenset({REFRESHED, NONE, CURRENT})
 
+#: Bounded first-parent/history depth searched when recovering a clean index
+#: left behind by an earlier ref-only sync.
+_ANCESTOR_SEARCH_LIMIT = 500
+
 
 def _git(path: str, *args: str, no_hooks: bool = False):
     """Run git in the anchor, ignoring inherited repository selectors.
@@ -80,6 +84,46 @@ def current_status(path: str, head: str, *, no_hooks: bool = False) -> str:
     return CURRENT
 
 
+def _resolve_index_base(
+    path: str, git_dir: Path, head: str, *, no_hooks: bool = False,
+) -> str | None:
+    """Return the commit matching the anchor's index, or ``None``.
+
+    Fast path: the index matches ``head``. Otherwise, if the index has no
+    unmerged entries and its exact tree matches a recent ancestor commit of
+    ``head`` (for example after an earlier ref-only sync), return that
+    ancestor so the sync can safely advance files from it after running the
+    normal dirty and collision checks. Real staged edits match no ancestor
+    and return ``None`` (fail closed as ``stale-index``).
+    """
+    if _work(
+        path, git_dir, "diff-index", "--cached", "--quiet", head, no_hooks=no_hooks,
+    ).returncode == 0:
+        return head
+    unmerged = _work(path, git_dir, "ls-files", "--unmerged", no_hooks=no_hooks)
+    if unmerged.returncode != 0 or unmerged.stdout.strip():
+        return None
+    tree_out = _work(path, git_dir, "write-tree", no_hooks=no_hooks)
+    index_tree = tree_out.stdout.strip()
+    if tree_out.returncode != 0 or not index_tree:
+        return None
+    history = _git(
+        path, "log", f"--max-count={_ANCESTOR_SEARCH_LIMIT}", "--format=%H %T", head,
+        no_hooks=no_hooks,
+    )
+    if history.returncode != 0:
+        return None
+    for line in history.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == index_tree:
+            ancestor = parts[0]
+            if _work(
+                path, git_dir, "diff-index", "--cached", "--quiet", ancestor, no_hooks=no_hooks,
+            ).returncode == 0:
+                return ancestor
+    return None
+
+
 def precheck(path: str, old: str, new: str, *, no_hooks: bool = False) -> str | None:
     """Return a refusal status, or ``None`` when the files can advance safely.
 
@@ -92,9 +136,8 @@ def precheck(path: str, old: str, new: str, *, no_hooks: bool = False) -> str | 
     # Another git process owns the index; every check below would misreport.
     if (git_dir / "index.lock").exists():
         return INDEX_LOCKED
-    if _work(
-        path, git_dir, "diff-index", "--cached", "--quiet", old, no_hooks=no_hooks,
-    ).returncode != 0:
+    base = _resolve_index_base(path, git_dir, old, no_hooks=no_hooks)
+    if base is None:
         return STALE_INDEX
     # Re-stat the index first: plumbing diff-files and read-tree -u compare
     # cached stat data, so an untouched-but-restatted file would otherwise
@@ -107,19 +150,19 @@ def precheck(path: str, old: str, new: str, *, no_hooks: bool = False) -> str | 
         return DIRTY
     # No --exclude-per-directory: untracked paths in the way refuse here.
     if _work(
-        path, git_dir, "read-tree", "-m", "-u", "-n", old, new, no_hooks=no_hooks,
+        path, git_dir, "read-tree", "-m", "-u", "-n", base, new, no_hooks=no_hooks,
     ).returncode != 0:
         return COLLISION
     # Current git treats IGNORED files as expendable even without
     # --exclude-per-directory, so a local path that a newly tracked one would
     # overwrite or remove is refused explicitly.
     added = _git(
-        path, "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--diff-filter=A", old, new,
+        path, "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--diff-filter=A", base, new,
         no_hooks=no_hooks,
     )
     if added.returncode != 0:
         return COLLISION
-    tracked = _OldTracked(path, git_dir, old, no_hooks=no_hooks)
+    tracked = _OldTracked(path, git_dir, base, no_hooks=no_hooks)
     for rel in filter(None, added.stdout.split("\0")):
         if _in_the_way(path, rel, tracked):
             return COLLISION
@@ -183,11 +226,15 @@ def _in_the_way(path: str, rel: str, tracked: _OldTracked) -> bool:
 
 
 def refresh(path: str, old: str, new: str, *, no_hooks: bool = False) -> str:
-    """Advance the anchor's index and files from ``old`` to ``new``."""
+    """Advance the anchor's index and files from ``old`` (or its clean ancestor
+    matching the current index) to ``new``."""
     git_dir = _git_dir(path)
     if git_dir is None or not (git_dir / "index").is_file():
         return NONE
-    result = _work(path, git_dir, "read-tree", "-m", "-u", old, new, no_hooks=no_hooks)
+    base = _resolve_index_base(path, git_dir, old, no_hooks=no_hooks)
+    if base is None:
+        return f"{REFRESH_FAILED}:index does not match expected ancestor"
+    result = _work(path, git_dir, "read-tree", "-m", "-u", base, new, no_hooks=no_hooks)
     if result.returncode != 0:
         return f"{REFRESH_FAILED}:{_tail(result)}"
     return REFRESHED

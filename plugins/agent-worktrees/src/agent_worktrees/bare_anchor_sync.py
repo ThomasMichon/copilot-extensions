@@ -151,10 +151,13 @@ def sync_bare_anchor(
         return ("skipped", f"{remote}/{target} not found after fetch")
     if new_sha == old_sha:
         _cleanup_scratch()
-        return (
-            "synced",
-            f"{target}; files={bare_anchor_files.current_status(path, old_sha, no_hooks=no_hooks)}",
-        )
+        status = bare_anchor_files.current_status(path, old_sha, no_hooks=no_hooks)
+        if status == bare_anchor_files.STALE_INDEX:
+            refusal = bare_anchor_files.precheck(path, old_sha, old_sha, no_hooks=no_hooks)
+            if refusal:
+                return ("synced", f"{target}; files={refusal}")
+            status = bare_anchor_files.refresh(path, old_sha, old_sha, no_hooks=no_hooks)
+        return ("synced", f"{target}; files={status}")
     ancestry = _git("merge-base", "--is-ancestor", old_sha, new_sha)
     if ancestry.returncode != 0:
         _cleanup_scratch()
