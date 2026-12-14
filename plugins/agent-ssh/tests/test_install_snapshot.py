@@ -22,6 +22,7 @@ _RUNTIME_LIBS = (
     "agent-procutil", "ssh-manager", "venue-copilot", "zdd", "remote-login-shell",
     "fleet-contracts", "machine-transport", "plugin-resolve",
     "update-driver", "single-instance-lease", "configuration-layers",
+    "cli-core", "killswitch",
 )
 
 

@@ -16,7 +16,7 @@ from .client import ClientError
 
 MAX_RESOURCE_BYTES = 1024 * 1024
 PACKAGE_FILES = (
-    "__init__.py", "catalog.py", "cli.py",
+    "__init__.py", "catalog.py", "cli.py", "cli_convergence.py",
     "client.py", "store.py", "transport.py", "hosting.py", "workspace.py", "collaboration.py",
     "construction.py", "setup.py",
     "_versioned_runtime.py", "versioned_runtime_leases.py", "versioned_runtime_construction.py",

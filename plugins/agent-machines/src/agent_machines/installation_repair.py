@@ -523,6 +523,58 @@ def repair(
         raise RepairAdmissionError("installation repair state cannot be accessed or persisted") from error
 
 
+@dataclass(frozen=True)
+class RepairPlan:
+    """Validated, non-mutating installation-repair selection and plan digest."""
+
+    project_root: Path
+    platform: Platform
+    required: bool
+    selected: tuple[Module, ...]
+    available: tuple[str, ...]
+    refused_owners: dict[str, str]
+    discovery_findings: tuple[str, ...]
+    plan_digest: str
+    host: HostAdmission
+    owners: dict[str, OwnerBinding]
+
+
+def plan_repair(
+    project_root: Path,
+    *,
+    modules: Sequence[str] = (),
+    required: bool = False,
+    home: Path | None = None,
+    readiness_only: bool = False,
+) -> RepairPlan:
+    """Validate project admission, resolve selected closure, and compute ``planDigest``."""
+    if (
+        type(required) is not bool
+        or isinstance(modules, str)
+        or len(modules) > 256
+        or (required and modules)
+        or any(not isinstance(item, str) or not 1 <= len(item) <= 256 for item in modules)
+    ):
+        raise RepairAdmissionError("repair selection is invalid")
+    platform = current_platform()
+    host = admit_host(project_root, home=home, readiness_only=readiness_only)
+    effective_modules = _required_modules(host) if required else modules
+    selected = _closure(host, effective_modules, platform)
+    bound, owners = _binding_inputs(host, selected, platform)
+    return RepairPlan(
+        project_root=project_root.resolve(),
+        platform=platform,
+        required=required,
+        selected=selected,
+        available=tuple(sorted(module.qualified_id for module in host.report.modules)),
+        refused_owners=dict(host.refused),
+        discovery_findings=tuple(sorted({finding.code for finding in host.report.findings})),
+        plan_digest=digest(bound),
+        host=host,
+        owners=owners,
+    )
+
+
 def _repair(
     project_root: Path, *, modules: Sequence[str], apply: bool,
     required: bool,
@@ -544,13 +596,18 @@ def _repair(
         raise RepairAdmissionError("repair selection or timeout is invalid")
     if apply and (not (modules or required) or not expected_plan_digest):
         raise RepairAdmissionError("repair apply requires qualified modules and the expected plan digest")
-    platform = current_platform()
-    host = admit_host(project_root, home=home, readiness_only=readiness_only)
-    if required:
-        modules = _required_modules(host)
-    selected = _closure(host, modules, platform)
-    bound, owners = _binding_inputs(host, selected, platform)
-    plan_digest = digest(bound)
+    planned = plan_repair(
+        project_root,
+        modules=modules,
+        required=required,
+        home=home,
+        readiness_only=readiness_only,
+    )
+    platform = planned.platform
+    host = planned.host
+    selected = planned.selected
+    owners = planned.owners
+    plan_digest = planned.plan_digest
     if apply and expected_plan_digest != plan_digest:
         raise RepairAdmissionError("repair plan inputs changed; no installer was invoked")
     outcomes = {
