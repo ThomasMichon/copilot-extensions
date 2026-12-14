@@ -407,3 +407,36 @@ async def test_identical_custody_replay_never_reads_the_drift_killswitch(allocat
     monkeypatch.setattr(spawn_target, "creation_plugin_drift_killed", unexpected)
     owner.report_launch("native-1")
     assert owner.read_launch()["result"]["native_session_id"] == "native-1"
+
+
+def test_provider_handoff_uses_retained_target_when_automatic_plugins_drift(
+    tmp_db: Any, monkeypatch: Any, tmp_path: Any,
+) -> None:
+    import json
+    from agent_bridge.creation_custody import CreationRequest
+    from agent_bridge.spawn_target import REQUEST_OVERRIDES_KEY
+
+    monkeypatch.setenv("CE_KILLSWITCH_TABLE_FILE", str(tmp_path / "killswitch.json"))
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    installation, _producer, admission = enrolled(tmp_db)
+
+    def request(automatic: list[str]) -> CreationRequest:
+        return CreationRequest.capture("provider", "b" * 64, {"target": {
+            "type": "local", "project": "fixture", "copilot_args": ["--flag-a", *automatic],
+            "venue": {REQUEST_OVERRIDES_KEY: {"plugin_preparation": {
+                "static_plugin_args": {"base": ["--flag-a"], "automatic": automatic},
+                "local_plugin_preparation": False,
+            }}},
+        }, "options": {"model": "fixture-model"}})
+
+    original, drifted = request(["--plugin-dir", "/p1"]), request(["--plugin-dir", "/p2"])
+    journal = CreationJournal(tmp_db)
+    journal.claim(original, installation, admission)
+    # Untripped, drift is admitted, but the handoff retains the original provider target.
+    handoff = journal.prepare_launch(drifted, installation, admission, consumer_incarnation="consumer-a")
+    assert handoff["provider"] == json.loads(original.facts_json)["target"]
+    assert handoff["provider"] != json.loads(drifted.facts_json)["target"]
+    assert journal.read_launch(drifted)["handoff"] == handoff
+    assert journal.begin_launch(drifted, installation, admission, handoff["id"], now=10)
+    report = journal.report_launch(drifted, handoff["id"], native_session_id="native-p1", now=11)
+    assert report["result"]["native_session_id"] == "native-p1"

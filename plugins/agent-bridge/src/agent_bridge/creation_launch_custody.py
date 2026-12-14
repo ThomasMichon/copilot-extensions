@@ -167,7 +167,7 @@ class _CreationLaunchCustodyMixin:
                     "consumer_incarnation": consumer_incarnation,
                 },
                 "workspace" if workspace else "provider": (
-                    decode(row["worktree_json"]) if workspace else decode(request.facts_json)["target"]
+                    decode(row["worktree_json"]) if workspace else decode(row["creation_facts_json"])["target"]
                 ),
             }
             conn.execute(
@@ -296,7 +296,7 @@ class _CreationLaunchCustodyMixin:
             report = launch_observation(row, handoff_id)
             if report is None or report["binding_accepted_at"] is None:
                 raise RuntimeCustodyError("Creation completion has no original accepted binding")
-            prompt = decode(request.facts_json)["prompt"]
+            prompt = decode(row["creation_facts_json"])["prompt"]
             if prompt:
                 turns = conn.execute(
                     "SELECT session_id,turn_index,prompt,runtime_custody_json FROM turns "
