@@ -24,6 +24,7 @@ for _entry in (str(_TOOLS_DIR), str(_WM_SRC)):
         sys.path.insert(0, _entry)
 
 import _local_promoted_footprint_fs as producer_fs
+import _local_promoted_footprint_linux as producer_linux
 import _local_promoted_footprint_liveness as producer_liveness
 import local_install_source
 import local_promoted_footprint as producer
@@ -1868,24 +1869,90 @@ def test_updater_self_pid_container_reader_and_truncated_keyring_comm(
         output, candidates, proc_root=proc_ctr_err, self_pid=self_pid, uid=None,
     ) == frozenset()
 
-    # Case 4: readable container process referencing generation through a differently named bind mount.
-    proc_ctr_bind = tmp_path / "proc-ctr-bind"
-    (proc_ctr_bind / "self").mkdir(parents=True)
-    (proc_ctr_bind / "self" / "cgroup").write_text("0::/user.slice/user-1001.slice\n", encoding="utf-8")
-    p_bind = proc_ctr_bind / "62002"
-    p_bind.mkdir()
-    (p_bind / "cgroup").write_text("0::/system.slice/docker-bind1234.scope\n", encoding="utf-8")
-    (p_bind / "mountinfo").write_text(
+    # Case 4: readable container processes referencing generation through differently named bind mounts
+    # (covering both Docker and Podman libpod-<id>.scope cgroups).
+    for cgroup_line in (
+        "0::/system.slice/docker-bind1234.scope\n",
+        "0::/user.slice/user-1001.slice/user@1001.service/user.slice/libpod-deadbeef.scope\n",
+    ):
+        proc_ctr_bind = tmp_path / ("proc-ctr-bind-" + ("libpod" if "libpod" in cgroup_line else "docker"))
+        (proc_ctr_bind / "self").mkdir(parents=True)
+        (proc_ctr_bind / "self" / "cgroup").write_text("0::/user.slice/user-1001.slice\n", encoding="utf-8")
+        p_bind = proc_ctr_bind / "62002"
+        p_bind.mkdir()
+        (p_bind / "cgroup").write_text(cgroup_line, encoding="utf-8")
+        (p_bind / "mountinfo").write_text(
+            f"10 1 {dev_id} {output.resolve().as_posix()} /workspace/promoted rw - ext4 /dev/sda rw\n",
+            encoding="utf-8",
+        )
+        (p_bind / "environ").write_bytes(
+            b"COPILOT_PLUGIN_ROOT=/workspace/promoted/generations/gen-container/marketplace/plugins/agent-worktrees\0"
+        )
+        (p_bind / "cmdline").write_bytes(b"copilot\0")
+        assert producer_liveness._linux_process_generations(
+            output, candidates, proc_root=proc_ctr_bind, self_pid=self_pid, uid=None,
+        ) == frozenset({"gen-container"})
+
+    # Case 5: non-root updater (uid=1001) + root-owned Docker container (Uid: 0) with bind mount covering output.
+    proc_root_ctr = tmp_path / "proc-root-ctr"
+    (proc_root_ctr / "self").mkdir(parents=True)
+    (proc_root_ctr / "self" / "cgroup").write_text("0::/user.slice/user-1001.slice\n", encoding="utf-8")
+    p_root = proc_root_ctr / "62003"
+    p_root.mkdir()
+    (p_root / "cgroup").write_text("0::/system.slice/docker-root1234.scope\n", encoding="utf-8")
+    (p_root / "status").write_text("Name:\tcopilot\nUid:\t0\t0\t0\t0\n", encoding="utf-8")
+    (p_root / "mountinfo").write_text(
         f"10 1 {dev_id} {output.resolve().as_posix()} /workspace/promoted rw - ext4 /dev/sda rw\n",
         encoding="utf-8",
     )
-    (p_bind / "environ").write_bytes(
+    (p_root / "environ").write_bytes(
         b"COPILOT_PLUGIN_ROOT=/workspace/promoted/generations/gen-container/marketplace/plugins/agent-worktrees\0"
     )
-    (p_bind / "cmdline").write_bytes(b"copilot\0")
+    (p_root / "cmdline").write_bytes(b"copilot\0")
+    monkeypatch.setattr(
+        producer_linux, "linux_proc_matches_uid", lambda _e, _d, _u: False,
+    )
     assert producer_liveness._linux_process_generations(
-        output, candidates, proc_root=proc_ctr_bind, self_pid=self_pid, uid=None,
+        output, candidates, proc_root=proc_root_ctr, self_pid=self_pid, uid=1001,
     ) == frozenset({"gen-container"})
+
+    # Case 6: cross-PID-namespace session lease resolution (container-local PID/PPID mapped via ns/pid + NSpid).
+    proc_ns = tmp_path / "proc-pidns"
+    (proc_ns / "self" / "ns").mkdir(parents=True)
+    (proc_ns / "self" / "ns" / "pid").symlink_to("pid:[4026531836]")
+    (proc_ns / "self" / "cgroup").write_text("0::/user.slice/user-1001.slice\n", encoding="utf-8")
+    # Host PID 70001 is the surviving container parent (inner PID 1 in pid:[4026539999]).
+    p_host = proc_ns / "70001"
+    (p_host / "ns").mkdir(parents=True)
+    (p_host / "ns" / "pid").symlink_to("pid:[4026539999]")
+    (p_host / "stat").write_text("70001 (copilot) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 55555 0 0\n", encoding="utf-8")
+    (p_host / "status").write_text("Name:\tcopilot\nNSpid:\t70001\t1\n", encoding="utf-8")
+
+    ns_out = tmp_path / "promoted-ns"
+    ns_gen = "gen-pidns-001"
+    sdir = producer_liveness.session_leases_dir(ns_out, ns_gen)
+    sdir.mkdir(parents=True)
+    lease_file = sdir / "ext-agent-worktrees-42.json"
+    lease_file.write_text(
+        json.dumps({
+            "schema": producer_liveness.SESSION_LEASE_SCHEMA,
+            "version": producer_liveness.SESSION_LEASE_VERSION,
+            "generation": ns_gen,
+            "pid": 42,
+            "process_start_ticks": 66666,
+            "ppid": 1,
+            "ppid_start_ticks": 55555,
+            "pid_namespace": "pid:[4026539999]",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    # Surviving parent inside foreign PID namespace retains the lease even though extension PID 42 exited.
+    assert producer_liveness.has_live_session_leases(ns_out, ns_gen, proc_root=proc_ns) is True
+    assert lease_file.is_file()
+    # Once the container parent exits, foreign-namespace lease is cleaned up.
+    shutil.rmtree(p_host)
+    assert producer_liveness.has_live_session_leases(ns_out, ns_gen, proc_root=proc_ns) is False
+    assert not lease_file.exists()
 
 
 def test_prune_bounds_simultaneous_lease_fds_across_large_backlog(

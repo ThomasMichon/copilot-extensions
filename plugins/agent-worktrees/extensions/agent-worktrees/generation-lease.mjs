@@ -10,7 +10,7 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { unlinkSync } from "node:fs";
-import { lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readlink, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -127,16 +127,28 @@ async function readWindowsStartTicksMap(pids) {
   return result;
 }
 
+async function readLinuxPidNamespace() {
+  if (process.platform !== "linux") return null;
+  try {
+    const target = await readlink("/proc/self/ns/pid");
+    return typeof target === "string" && target.trim() ? target.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 async function collectCreationIdentities(pid, ppid) {
   const fields = {};
   const validPpid = Number.isInteger(ppid) && ppid > 0 ? ppid : null;
   if (process.platform === "linux") {
-    const [selfTicks, parentTicks] = await Promise.all([
+    const [selfTicks, parentTicks, pidNs] = await Promise.all([
       readLinuxStartTicks(pid),
       validPpid ? readLinuxStartTicks(validPpid) : Promise.resolve(null),
+      readLinuxPidNamespace(),
     ]);
     if (selfTicks !== null) fields.process_start_ticks = selfTicks;
     if (parentTicks !== null) fields.ppid_start_ticks = parentTicks;
+    if (pidNs !== null) fields.pid_namespace = pidNs;
   } else if (process.platform === "win32") {
     const map = await readWindowsStartTicksMap(validPpid ? [pid, validPpid] : [pid]);
     if (map.has(pid)) fields.process_start_ticks = map.get(pid);

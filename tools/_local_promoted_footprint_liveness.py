@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-import errno
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -17,6 +16,7 @@ _TOOLS_DIR = Path(__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
+import _local_promoted_footprint_linux as _linux
 import _local_promoted_footprint_winproc as _winproc
 
 GENERATIONS_DIR = "generations"
@@ -28,12 +28,6 @@ MAX_SESSION_LEASE_BYTES = 16384
 _MAX_PROC_READ_BYTES = 1 << 20
 _TEMP_LEASE_GRACE_SECONDS = 60.0
 _SEGMENT_DELIMITERS = frozenset(b"/\\\x00:;\t\r\n \"')]},=")
-_LINUX_SYSTEM_DAEMON_COMMS = frozenset({
-    "systemd", "(sd-pam)", "gpg-agent", "ssh-agent", "sshd",
-    "dbus-daemon", "polkitd", "gnome-keyring-d",
-    "sudo", "su", "passwd", "pkexec",
-})
-_CONTAINER_CGROUP_TOKENS = ("docker-", "/docker/", "containerd", "kubepods", "podman")
 
 
 def _is_linked_stat(info: os.stat_result) -> bool:
@@ -115,30 +109,7 @@ def normalize_protected_generations(names: Iterable[str] | None) -> frozenset[st
 
 
 def _read_linux_proc_stat(pid: int, *, proc_root: Path = Path("/proc")) -> tuple[str, int] | None:
-    """Return ``(state, start_ticks)`` from ``/proc/<pid>/stat``, or ``None`` if exited."""
-    stat_path = proc_root / str(pid) / "stat"
-    try:
-        raw = stat_path.read_text(encoding="utf-8", errors="replace")
-    except (FileNotFoundError, ProcessLookupError):
-        return None
-    except PermissionError:
-        return ("?", -1)
-    except OSError as error:
-        if error.errno in {errno.ENOENT, errno.ESRCH}:
-            return None
-        return ("?", -1)
-    rparen = raw.rfind(")")
-    if rparen < 0:
-        return ("?", -1)
-    fields = raw[rparen + 2:].split()
-    if len(fields) <= 19:
-        return ("?", -1)
-    state = fields[0]
-    try:
-        start_ticks = int(fields[19])
-    except ValueError:
-        start_ticks = -1
-    return (state, start_ticks)
+    return _linux.read_linux_proc_stat(pid, proc_root=proc_root)
 
 
 def current_process_start_ticks(pid: int, *, proc_root: Path = Path("/proc")) -> int | None:
@@ -348,9 +319,14 @@ def has_live_session_leases(
     except OSError:
         return True
 
-    parsed_leases: list[tuple[Path, int | None, int | None, str | None, int | None, int | None, str | None]] = []
+    parsed_leases: list[tuple[Path, int | None, int | None, str | None, int | None, int | None, str | None, str | None]] = []
     darwin_pids_needed: set[int] = set()
     cache = start_id_cache if start_id_cache is not None else {}
+    self_pid_ns = (
+        _linux.read_self_pid_namespace(proc_root)
+        if sys.platform != "win32" and sys.platform != "darwin" and proc_root.is_dir()
+        else None
+    )
 
     for entry in entries:
         if deadline is not None and time.monotonic() >= deadline:
@@ -398,7 +374,8 @@ def has_live_session_leases(
         ppid = _optional_int(parsed.get("ppid"))
         ppid_ticks = _optional_int(parsed.get("ppid_start_ticks"))
         ppid_start_id = _optional_str(parsed.get("ppid_start_id"))
-        parsed_leases.append((entry, pid, pid_ticks, pid_start_id, ppid, ppid_ticks, ppid_start_id))
+        pid_ns = _optional_str(parsed.get("pid_namespace"))
+        parsed_leases.append((entry, pid, pid_ticks, pid_start_id, ppid, ppid_ticks, ppid_start_id, pid_ns))
         if sys.platform == "darwin":
             if pid is not None and pid > 0 and pid_start_id is not None and pid not in cache:
                 darwin_pids_needed.add(pid)
@@ -411,27 +388,37 @@ def has_live_session_leases(
             return True
         cache.update(batched)
 
-    for entry, pid, pid_ticks, pid_start_id, ppid, ppid_ticks, ppid_start_id in parsed_leases:
+    for entry, pid, pid_ticks, pid_start_id, ppid, ppid_ticks, ppid_start_id, pid_ns in parsed_leases:
         if deadline is not None and time.monotonic() >= deadline:
             return True
-        lease_live = (
-            (
-                pid is not None
-                and pid > 0
-                and pid_is_alive(
-                    pid, start_ticks=pid_ticks, start_id=pid_start_id,
-                    proc_root=proc_root, deadline=deadline, start_id_cache=cache,
+        if pid_ns is not None and self_pid_ns is not None and pid_ns != self_pid_ns:
+            owners = tuple(
+                (owner_pid, owner_ticks)
+                for owner_pid, owner_ticks in ((pid, pid_ticks), (ppid, ppid_ticks))
+                if owner_pid is not None and owner_pid > 0
+            )
+            lease_live = _linux.foreign_pid_namespace_owner_alive(
+                pid_ns, owners, proc_root=proc_root, deadline=deadline,
+            )
+        else:
+            lease_live = (
+                (
+                    pid is not None
+                    and pid > 0
+                    and pid_is_alive(
+                        pid, start_ticks=pid_ticks, start_id=pid_start_id,
+                        proc_root=proc_root, deadline=deadline, start_id_cache=cache,
+                    )
+                )
+                or (
+                    ppid is not None
+                    and ppid > 0
+                    and pid_is_alive(
+                        ppid, start_ticks=ppid_ticks, start_id=ppid_start_id,
+                        proc_root=proc_root, deadline=deadline, start_id_cache=cache,
+                    )
                 )
             )
-            or (
-                ppid is not None
-                and ppid > 0
-                and pid_is_alive(
-                    ppid, start_ticks=ppid_ticks, start_id=ppid_start_id,
-                    proc_root=proc_root, deadline=deadline, start_id_cache=cache,
-                )
-            )
-        )
         if lease_live:
             any_live = True
         else:
@@ -492,6 +479,10 @@ def write_session_lease(
         payload["plugin"] = plugin
     if session_id:
         payload["session_id"] = session_id
+    if sys.platform != "win32" and proc_root.is_dir():
+        pid_ns = _linux.read_self_pid_namespace(proc_root)
+        if pid_ns is not None:
+            payload["pid_namespace"] = pid_ns
 
     safe_plugin = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in (plugin or "session"))[:48]
     final_path = sessions_dir / f"{safe_plugin}-{target_pid}-{uuid.uuid4().hex[:8]}.json"
@@ -559,203 +550,10 @@ def _extract_referenced_generations(
     return found
 
 
-def _is_exited_error(error: OSError) -> bool:
-    return isinstance(error, (FileNotFoundError, ProcessLookupError)) or error.errno in {
-        errno.ENOENT, errno.ESRCH,
-    }
-
-
-def _read_bounded_proc_file(path: Path) -> tuple[bool, bytes]:
-    """Read up to ``_MAX_PROC_READ_BYTES``; return ``(complete, data)``.
-
-    Missing/exited processes return ``(True, b"")``. Permission errors or reads truncated
-    at ``_MAX_PROC_READ_BYTES`` return ``(False, prefix)``.
-    """
-    try:
-        with path.open("rb") as stream:
-            data = stream.read(_MAX_PROC_READ_BYTES + 1)
-    except OSError as error:
-        if _is_exited_error(error):
-            return (True, b"")
-        return (False, b"")
-    if len(data) > _MAX_PROC_READ_BYTES:
-        return (False, data[:_MAX_PROC_READ_BYTES])
-    return (True, data)
-
-
-def _linux_proc_status_meta(proc_dir: Path) -> tuple[set[int], bool, str] | None:
-    """Parse ``(uids, has_effective_caps, name)`` from ``/proc/<pid>/status``, or None."""
-    try:
-        status_text = (proc_dir / "status").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    uids: set[int] = set()
-    has_caps = False
-    name = ""
-    for line in status_text.splitlines():
-        if line.startswith("Name:"):
-            name = line.split(":", 1)[1].strip()
-        elif line.startswith("Uid:"):
-            for part in line.split()[1:]:
-                try:
-                    uids.add(int(part))
-                except ValueError:
-                    return None
-        elif line.startswith("CapEff:"):
-            cap_hex = line.split(":", 1)[1].strip()
-            has_caps = bool(cap_hex) and any(ch != "0" for ch in cap_hex)
-    return (uids, has_caps, name)
-
-
-def _linux_in_foreign_container(proc_dir: Path, self_in_container: bool) -> bool:
-    if self_in_container:
-        return False
-    try:
-        cgroup = (proc_dir / "cgroup").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-    return any(token in cgroup for token in _CONTAINER_CGROUP_TOKENS)
-
-
-def _unescape_mountinfo_path(raw: str) -> str:
-    return (
-        raw.replace("\\040", " ")
-        .replace("\\011", "\t")
-        .replace("\\012", "\n")
-        .replace("\\134", "\\")
-    )
-
-
-def _paths_overlap_posix(left: str, right: str) -> bool:
-    norm_l = "/" if left == "/" else left.rstrip("/")
-    norm_r = "/" if right == "/" else right.rstrip("/")
-    if norm_l == "/" or norm_r == "/" or norm_l == norm_r:
-        return True
-    return norm_l.startswith(norm_r + "/") or norm_r.startswith(norm_l + "/")
-
-
-def _linux_footprint_mount_identity(
-    output: Path, proc_root: Path,
-) -> tuple[str, str] | None:
-    if sys.platform == "win32":
-        return None
-    try:
-        resolved = output.resolve()
-        st = resolved.stat()
-        target_dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
-    except (OSError, AttributeError):
-        return None
-    resolved_posix = resolved.as_posix()
-    best_mp = ""
-    best_root = "/"
-    try:
-        for line in (proc_root / "self" / "mountinfo").read_text(encoding="utf-8", errors="replace").splitlines():
-            parts = line.split(" - ", 1)[0].split()
-            if len(parts) < 5 or parts[2] != target_dev:
-                continue
-            mp = _unescape_mountinfo_path(parts[4])
-            if (resolved_posix == mp or mp == "/" or resolved_posix.startswith(mp.rstrip("/") + "/")) and len(mp) > len(best_mp):
-                best_mp = mp
-                best_root = _unescape_mountinfo_path(parts[3])
-    except OSError:
-        return (target_dev, resolved_posix)
-    if not best_mp:
-        return (target_dev, resolved_posix)
-    rel = "" if resolved_posix == best_mp else resolved_posix[len(best_mp.rstrip("/")):]
-    dev_path = ("/" + rel.lstrip("/")) if best_root == "/" else (best_root.rstrip("/") + rel)
-    return (target_dev, dev_path)
-
-
-def _linux_container_mount_prefixes(
-    proc_dir: Path,
-    footprint_mount: tuple[str, str] | None,
-) -> tuple[bool, tuple[bytes, ...], set[str]]:
-    """Inspect a foreign container's ``mountinfo`` for mounts overlapping the footprint.
-
-    Returns ``(ok, container_gen_prefixes, directly_mounted_gens)``. ``ok=False`` means
-    mountinfo was unreadable/unavailable (caller must treat container as inconclusive).
-    """
-    if footprint_mount is None:
-        return (False, (), set())
-    target_dev, target_dev_path = footprint_mount
-    gen_dev_path = (
-        f"/{GENERATIONS_DIR}"
-        if target_dev_path == "/"
-        else f"{target_dev_path.rstrip('/')}/{GENERATIONS_DIR}"
-    )
-    try:
-        lines = (proc_dir / "mountinfo").read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return (False, (), set())
-    if not lines:
-        return (False, (), set())
-
-    prefixes: list[bytes] = []
-    direct_gens: set[str] = set()
-    for line in lines:
-        parts = line.split(" - ", 1)[0].split()
-        if len(parts) < 5 or parts[2] != target_dev:
-            continue
-        root = _unescape_mountinfo_path(parts[3])
-        mp = _unescape_mountinfo_path(parts[4])
-        norm_root = "/" if root == "/" else root.rstrip("/")
-        norm_mp = "/" if mp == "/" else mp.rstrip("/")
-        if not _paths_overlap_posix(norm_root, target_dev_path):
-            continue
-        if norm_root == "/" or gen_dev_path == norm_root or gen_dev_path.startswith(norm_root + "/"):
-            rel = "" if gen_dev_path == norm_root else gen_dev_path[len(norm_root):].lstrip("/")
-            mapped = (f"/{rel}" if norm_mp == "/" else (f"{norm_mp}/{rel}" if rel else norm_mp)).rstrip("/") + "/"
-            encoded = os.fsencode(mapped)
-            if encoded not in prefixes:
-                prefixes.append(encoded)
-        elif norm_root.startswith(gen_dev_path + "/"):
-            seg = norm_root[len(gen_dev_path) + 1:].split("/", 1)[0]
-            if seg and not seg.startswith("."):
-                direct_gens.add(seg)
-    return (True, tuple(prefixes), direct_gens)
-
-
-def _linux_is_exempt_nondumpable(proc_dir: Path, status_meta: tuple[set[int], bool, str] | None) -> bool:
-    """True for Linux privileged/capability helpers and OS session daemons (systemd/gpg-agent/sshd)."""
-    if status_meta is not None:
-        _uids, has_caps, name = status_meta
-        if has_caps or name in _LINUX_SYSTEM_DAEMON_COMMS:
-            return True
-    try:
-        comm = (proc_dir / "comm").read_text(encoding="utf-8", errors="replace").strip()
-        if comm in _LINUX_SYSTEM_DAEMON_COMMS:
-            return True
-    except OSError:
-        pass
-    return False
-
-
 def _linux_proc_matches_uid(
-    entry: os.DirEntry[str],
-    proc_dir: Path,
-    target_uid: int,
-    *,
-    status_meta: tuple[set[int], bool, str] | None = None,
+    entry: os.DirEntry[str], proc_dir: Path, target_uid: int,
 ) -> bool | None:
-    """Return True if process belongs to ``target_uid`` (including non-dumpable root-owned /proc dirs).
-
-    Returns ``False`` when confirmed another user, ``None`` if exited or unreadable status.
-    """
-    try:
-        st_uid = entry.stat(follow_symlinks=False).st_uid
-    except OSError as error:
-        return False if _is_exited_error(error) else None
-    if st_uid == target_uid:
-        return True
-    if st_uid != 0:
-        return False
-    meta = _linux_proc_status_meta(proc_dir) if status_meta is None else status_meta
-    if meta is None:
-        return None
-    uids, _has_caps, _name = meta
-    if not uids:
-        return None
-    return target_uid in uids
+    return _linux.linux_proc_matches_uid(entry, proc_dir, target_uid)
 
 
 def _linux_process_generations(
@@ -767,115 +565,17 @@ def _linux_process_generations(
     uid: int | None = None,
     deadline: float | None = None,
 ) -> frozenset[str]:
-    if deadline is not None and time.monotonic() >= deadline:
-        return candidates
-    prefixes = _generation_prefixes_bytes(output)
-    candidates_bytes = {os.fsencode(name): name for name in candidates}
-    found: set[str] = set()
-    incomplete = False
-    del self_pid  # Inspect the updater's own PID too (cwd / COPILOT_PLUGIN_ROOT).
-    my_uid = os.getuid() if uid is None and hasattr(os, "getuid") else uid
-    self_in_container = False
-    try:
-        self_cgroup = (proc_root / "self" / "cgroup").read_text(encoding="utf-8", errors="replace")
-        self_in_container = any(token in self_cgroup for token in _CONTAINER_CGROUP_TOKENS)
-    except OSError:
-        pass
-    footprint_mount: tuple[str, str] | None = None
-    footprint_mount_loaded = False
-
-    try:
-        entries = list(os.scandir(proc_root))
-    except OSError:
-        return candidates
-
-    for entry in entries:
-        if deadline is not None and time.monotonic() >= deadline:
-            return candidates
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        proc_dir = Path(entry.path)
-        proc_stat = _read_linux_proc_stat(pid, proc_root=proc_root)
-        if proc_stat is not None and proc_stat[0] in {"Z", "X", "x"}:
-            continue
-        status_meta: tuple[set[int], bool, str] | None = None
-        if my_uid is not None:
-            uid_match = _linux_proc_matches_uid(entry, proc_dir, my_uid)
-            if uid_match is False:
-                continue
-            if uid_match is None:
-                incomplete = True
-                continue
-
-        # Always inspect readable references even for container processes (bind-mounted footprints);
-        # translate foreign-container bind mounts via mountinfo so differently named mount points match.
-        in_foreign_ctr = _linux_in_foreign_container(proc_dir, self_in_container)
-        proc_prefixes = prefixes
-        ctr_lacks_mount = False
-        if in_foreign_ctr:
-            if not footprint_mount_loaded:
-                footprint_mount = _linux_footprint_mount_identity(output, proc_root)
-                footprint_mount_loaded = True
-            mount_ok, ctr_prefixes, direct_gens = _linux_container_mount_prefixes(proc_dir, footprint_mount)
-            if direct_gens:
-                found.update(direct_gens & candidates)
-                if len(found) == len(candidates):
-                    return frozenset(found)
-            if ctr_prefixes:
-                proc_prefixes = tuple(dict.fromkeys((*prefixes, *ctr_prefixes)))
-            elif mount_ok and not direct_gens:
-                ctr_lacks_mount = True
-
-        proc_incomplete = False
-        for fname in ("environ", "cmdline"):
-            ok, blob = _read_bounded_proc_file(proc_dir / fname)
-            if blob:
-                found.update(_extract_referenced_generations(blob, proc_prefixes, candidates_bytes))
-                if len(found) == len(candidates):
-                    return frozenset(found)
-            if not ok:
-                # Truncation is always incomplete; EACCES is ignored only for exempt OS daemons/unmounted containers.
-                if len(blob) >= _MAX_PROC_READ_BYTES:
-                    incomplete = True
-                else:
-                    proc_incomplete = True
-
-        try:
-            cwd_target = os.readlink(os.fsencode(str(proc_dir / "cwd")))
-            found.update(_extract_referenced_generations(cwd_target, proc_prefixes, candidates_bytes))
-            if len(found) == len(candidates):
-                return frozenset(found)
-        except OSError as error:
-            if not _is_exited_error(error):
-                proc_incomplete = True
-
-        try:
-            with os.scandir(proc_dir / "fd") as fd_entries:
-                for fd_entry in fd_entries:
-                    if deadline is not None and time.monotonic() >= deadline:
-                        return candidates
-                    try:
-                        link_target = os.readlink(os.fsencode(fd_entry.path))
-                    except OSError as error:
-                        if not _is_exited_error(error):
-                            proc_incomplete = True
-                        continue
-                    found.update(_extract_referenced_generations(link_target, proc_prefixes, candidates_bytes))
-                    if len(found) == len(candidates):
-                        return frozenset(found)
-        except OSError as error:
-            if not _is_exited_error(error):
-                proc_incomplete = True
-
-        if proc_incomplete and not ctr_lacks_mount:
-            status_meta = _linux_proc_status_meta(proc_dir)
-            if not _linux_is_exempt_nondumpable(proc_dir, status_meta):
-                incomplete = True
-
-    if incomplete:
-        return candidates
-    return frozenset(found)
+    return _linux.linux_process_generations(
+        output,
+        candidates,
+        prefixes=_generation_prefixes_bytes(output),
+        generations_dir=GENERATIONS_DIR,
+        proc_root=proc_root,
+        self_pid=self_pid,
+        uid=uid,
+        deadline=deadline,
+        max_proc_read_bytes=_MAX_PROC_READ_BYTES,
+    )
 
 
 def _darwin_process_generations(
