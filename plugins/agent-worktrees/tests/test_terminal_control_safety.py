@@ -722,19 +722,70 @@ def test_wezterm_open_pane_cold_starts_past_dead_leftover_gui_sock(
     title_socks = [sock for argv, sock in calls if "set-tab-title" in argv]
     assert title_socks == [str(live_sock.resolve())]
 
-    # Broken pipe on an auto-discovered socket must NEVER replay spawn.
+    # Broken pipe, wrapped pipe, Windows os error 232, and spawn ENOENT must NEVER replay spawn.
     live_sock.unlink()
-    bp_calls: list[str | None] = []
+    for err_text in (
+        "broken pipe",
+        "failed to connect: broken pipe",
+        "write error: os error 232",
+        "cannot spawn 'missing-exe': no such file or directory (os error 2)",
+        "spawn failed: cannot find the file specified",
+    ):
+        bp_calls: list[str | None] = []
 
-    def bp_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        def bp_runner(argv: list[str], _err: str = err_text, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            env = kwargs.get("env")
+            bp_calls.append(env.get("WEZTERM_UNIX_SOCKET") if isinstance(env, dict) else None)
+            return subprocess.CompletedProcess(argv, 1, "", _err)
+
+        b_bp = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=bp_runner)
+        with pytest.raises(terminal_control.TerminalControlError):
+            b_bp.open_pane(argv=["echo", "hi"])
+        assert len(bp_calls) == 1, f"unexpected replay for {err_text!r}"
+
+    # Read-only rediscovery retry timeout/exception must clear dead mark so live mux recovers.
+    _make_mock_sock(live_sock)
+    monkeypatch.setenv("WEZTERM_UNIX_SOCKET", str(dead_sock))
+    attempt_no = 0
+
+    def timeout_then_recover_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal attempt_no
+        attempt_no += 1
+        if attempt_no == 1:
+            return subprocess.CompletedProcess(argv, 1, "", "connection refused")
+        if attempt_no == 2:
+            raise subprocess.TimeoutExpired(argv, 0.2)
+        return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+    b_to = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=timeout_then_recover_runner)
+    inc_before = b_to.incarnation()
+    with pytest.raises(terminal_control.TerminalControlError) as exc_to:
+        b_to.list_panes(timeout_s=1.0)
+    assert exc_to.value.code == "timeout"
+    assert b_to.incarnation() == inc_before
+    assert b_to.list_panes(timeout_s=1.0) == []
+
+    # Single auto-discovered socket hitting transient broken pipe must NOT run an unpinned retry
+    # or permanently blacklist its own incarnation.
+    live_sock.unlink()
+    monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
+    single_calls: list[str | None] = []
+
+    def single_transient_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         env = kwargs.get("env")
-        bp_calls.append(env.get("WEZTERM_UNIX_SOCKET") if isinstance(env, dict) else None)
-        return subprocess.CompletedProcess(argv, 1, "", "broken pipe")
+        single_calls.append(env.get("WEZTERM_UNIX_SOCKET") if isinstance(env, dict) else None)
+        if len(single_calls) == 1:
+            return subprocess.CompletedProcess(argv, 1, "", "broken pipe")
+        return subprocess.CompletedProcess(argv, 0, "[]", "")
 
-    b_bp = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=bp_runner)
+    b_single = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=single_transient_runner)
+    single_inc = b_single.incarnation()
+    assert single_inc is not None
     with pytest.raises(terminal_control.TerminalControlError):
-        b_bp.open_pane(argv=["echo", "hi"])
-    assert len(bp_calls) == 1
+        b_single.list_panes(timeout_s=1.0)
+    assert len(single_calls) == 1
+    assert b_single.incarnation() == single_inc
+    assert b_single.list_panes(timeout_s=1.0) == []
 
     # Explicit caller-pinned WEZTERM_UNIX_SOCKET must NOT replay spawn on connection refused.
     monkeypatch.setenv("WEZTERM_UNIX_SOCKET", str(dead_sock))

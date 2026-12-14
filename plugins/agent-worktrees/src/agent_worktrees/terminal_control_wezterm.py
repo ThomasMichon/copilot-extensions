@@ -397,20 +397,30 @@ class WezTermCliBackend:
 
     @staticmethod
     def _is_pre_connect_refusal(detail: str) -> bool:
-        """True only when connect itself failed before any RPC could reach a mux (never broken pipe)."""
+        """True only when socket connect itself failed pre-RPC (never pipe or spawn ENOENT errors)."""
         lower = detail.lower()
-        return any(
+        if "broken pipe" in lower or "pipe is being closed" in lower or re.search(r"\bos error 232\b", lower):
+            return False
+        if any(
             marker in lower
             for marker in (
                 "connection refused",
                 "failed to connect",
                 "unable to connect",
-                "no such file or directory",
-                "cannot find the file",
-                "os error 111",
-                "os error 2",
             )
-        )
+        ):
+            return True
+        if re.search(r"\bos error 111\b", lower):
+            return True
+        # Missing-file errors only count as pre-connect socket refusal when the diagnostic
+        # explicitly names a socket/connect target (not a missing spawn executable or --cwd).
+        if ("socket" in lower or "connect" in lower) and (
+            "no such file or directory" in lower
+            or "cannot find the file" in lower
+            or re.search(r"\bos error 2\b", lower) is not None
+        ):
+            return True
+        return False
 
     @staticmethod
     def _is_socket_connection_error(detail: str) -> bool:
@@ -477,8 +487,17 @@ class WezTermCliBackend:
                 if allow_socket_rediscovery:
                     retry_timeout = call_deadline - time.monotonic()
                     retry_env, retry_key = self._build_subprocess_env()
-                    if retry_key != active_key and retry_timeout >= 0.05:
-                        proc = self._invoke_cli_once(argv, effective_timeout=retry_timeout, env=retry_env)
+                    if (
+                        retry_key is not None
+                        and retry_key != active_key
+                        and retry_env is not None
+                        and retry_timeout >= 0.05
+                    ):
+                        try:
+                            proc = self._invoke_cli_once(argv, effective_timeout=retry_timeout, env=retry_env)
+                        except TerminalControlError:
+                            self._dead_sockets.discard(active_key)
+                            raise
                         serving_inc = retry_key
                         if proc.returncode != 0:
                             self._dead_sockets.discard(active_key)
