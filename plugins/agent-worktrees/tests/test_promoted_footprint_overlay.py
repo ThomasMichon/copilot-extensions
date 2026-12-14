@@ -824,6 +824,298 @@ def test_refresh_managed_overlays_skips_discovery_when_inactive(
     assert discovery_calls == 0
 
 
+def _make_constant_promoted_footprint(
+    root: Path, *, commit: str, plugins: tuple[str, ...] = ("agent-worktrees", "efforts"),
+) -> Path:
+    market = root / "marketplace"
+    (market / ".github" / "plugin").mkdir(parents=True, exist_ok=True)
+    (market / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({
+            "name": "copilot-extensions",
+            "plugins": [{"name": name, "source": f"plugins/{name}"} for name in plugins],
+        }),
+        encoding="utf-8",
+    )
+    for name in plugins:
+        pdir = market / "plugins" / name
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "plugin.json").write_text(json.dumps({"name": name}), encoding="utf-8")
+    (root / "wheels").mkdir(parents=True, exist_ok=True)
+    (root / "apps" / "agent-worktrees").mkdir(parents=True, exist_ok=True)
+    manifest: dict[str, Any] = {
+        "schema": LOCAL_MANIFEST_SCHEMA,
+        "version": LOCAL_MANIFEST_VERSION,
+        "kind": "local-promotion",
+        "source_commit": commit,
+        "source_tree": "b" * 40,
+        "marketplace_dir": "marketplace",
+        "wheels_dir": "wheels",
+        "apps": ["agent-worktrees"],
+    }
+    (root / LOCAL_MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+    return market.resolve()
+
+
+def test_discovery_includes_live_git_worktree_list_checkouts_unindexed_and_detached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    suite_root = tmp_path / "suite-state"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    footprint = tmp_path / "local-promoted"
+    const_market = _make_constant_promoted_footprint(footprint, commit="c" * 40)
+    _write_override_config(suite_root, footprint)
+
+    anchor = _init_git_repo(tmp_path / "demo-anchor")
+    unindexed_wt = tmp_path / "unindexed-wt"
+    detached_wt = tmp_path / "detached-wt"
+    _git(anchor, "worktree", "add", "-b", "feature/unindexed", str(unindexed_wt))
+    _git(anchor, "worktree", "add", "--detach", str(detached_wt))
+
+    monkeypatch.setattr(
+        installer,
+        "read_projects_registry",
+        lambda strict=False: {"projects": {"demo": {"anchor": str(anchor)}}},
+    )
+    monkeypatch.setattr(cfg, "load_config", lambda _path=None, *, project=None: cfg.Config(
+        machine="local-host", platform=cfg.detect_platform(), srcroot=str(tmp_path), repo_name=project or "demo",
+    ))
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: tmp_path / "empty-tracking")
+    monkeypatch.setattr(tracking, "list_records", lambda _path, copy_records=False: [])
+
+    # Both anchors and worktrees -> anchor + unindexed + detached all discovered and stamped.
+    report = pfo.refresh_managed_overlays(
+        anchors=True, worktrees=True, suite_root=suite_root, env={}, ensure_trust=False,
+    )
+    assert report["errors"] == []
+    discovered = {Path(item["checkout"]).resolve() for item in report["results"]}
+    assert discovered == {anchor.resolve(), unindexed_wt.resolve(), detached_wt.resolve()}
+    for wt in (anchor, unindexed_wt, detached_wt):
+        data = json.loads((wt / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8"))
+        assert data["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == const_market.as_posix()
+
+    # --no-anchors discovers only the linked worktrees (excluding the anchor itself).
+    wt_only, _ = pfo._collect_managed_checkouts(
+        anchors=False, worktrees=True, retiring=False, suite_root=suite_root,
+    )
+    assert set(wt_only) == {unindexed_wt.resolve(), detached_wt.resolve()}
+
+    # Pure bare anchors (HEAD + objects/, no .git directory) also discover linked worktrees.
+    bare_anchor = tmp_path / "bare-anchor.git"
+    _git(anchor, "clone", "--bare", str(anchor), str(bare_anchor))
+    bare_wt = tmp_path / "bare-linked-wt"
+    _git(bare_anchor, "worktree", "add", "--detach", str(bare_wt))
+    assert not (bare_anchor / ".git").exists()
+    assert [p.resolve() for p in pfo._list_live_git_worktrees(bare_anchor)] == [bare_wt.resolve()]
+
+
+def test_surgically_reconciles_stale_or_repaired_footprint_entry_preserving_enabled_plugins(
+    tmp_path: Path,
+) -> None:
+    suite_root = tmp_path / "suite-state"
+    footprint = tmp_path / "local-promoted"
+    const_market = _make_constant_promoted_footprint(footprint, commit="d" * 40)
+    _write_override_config(suite_root, footprint)
+
+    # Case 1: Unindexed checkout pointing at a PRUNED generations/<old>/marketplace alongside enabledPlugins.
+    pruned_checkout = _init_git_repo(tmp_path / "pruned-wt")
+    pruned_settings = pruned_checkout / ".github" / "copilot" / "settings.local.json"
+    pruned_settings.parent.mkdir(parents=True)
+    pruned_settings.write_text(
+        json.dumps({
+            "enabledPlugins": {"custom@other-mp": True, "efforts@copilot-extensions": True},
+            "extraKnownMarketplaces": {
+                "other-mp": {"source": {"source": "directory", "path": "/opt/other"}},
+                "copilot-extensions": {
+                    "source": {
+                        "source": "directory",
+                        "path": (footprint / "generations" / "pruned-deadbeef" / "marketplace").as_posix(),
+                    }
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    res1 = pfo.sync_checkout_overlay(pruned_checkout, suite_root=suite_root, env={}, ensure_trust=False)
+    assert res1["action"] == "stamped"
+    assert res1["changed"] is True
+    repaired1 = json.loads(pruned_settings.read_text(encoding="utf-8"))
+    assert repaired1["enabledPlugins"] == {"custom@other-mp": True, "efforts@copilot-extensions": True}
+    assert repaired1["extraKnownMarketplaces"]["other-mp"]["source"]["path"] == "/opt/other"
+    assert repaired1["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == const_market.as_posix()
+
+    # Case 2: Checkout manually repointed to constant <footprint>/marketplace with stale/missing ledger.
+    manual_checkout = _init_git_repo(tmp_path / "manual-wt")
+    manual_settings = manual_checkout / ".github" / "copilot" / "settings.local.json"
+    manual_settings.parent.mkdir(parents=True)
+    manual_settings.write_text(
+        json.dumps({
+            "enabledPlugins": {"my-plugin@custom": True},
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": const_market.as_posix()}
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    res2 = pfo.sync_checkout_overlay(manual_checkout, suite_root=suite_root, env={}, ensure_trust=False)
+    assert res2["action"] != "preserved_operator_edit"
+    repaired2 = json.loads(manual_settings.read_text(encoding="utf-8"))
+    assert repaired2["enabledPlugins"] == {"my-plugin@custom": True}
+    assert repaired2["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == const_market.as_posix()
+
+    # Case 3: Genuine operator override OUTSIDE footprint_root remains preserved untouched.
+    custom_checkout = _init_git_repo(tmp_path / "custom-wt")
+    custom_settings = custom_checkout / ".github" / "copilot" / "settings.local.json"
+    custom_settings.parent.mkdir(parents=True)
+    custom_settings.write_text(
+        json.dumps({
+            "enabledPlugins": {"my-plugin@custom": True},
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": "/custom/operator/fork"}
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    res3 = pfo.sync_checkout_overlay(custom_checkout, suite_root=suite_root, env={}, ensure_trust=False)
+    assert res3["action"] == "preserved_operator_edit"
+    assert res3["changed"] is False
+    kept3 = json.loads(custom_settings.read_text(encoding="utf-8"))
+    assert kept3["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == "/custom/operator/fork"
+
+
+def test_promoted_marketplace_override_skips_github_auth_probe_and_routes_global_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import update_auth_sources as sources, update_events, update_runtime
+
+    copilot_home = tmp_path / "copilot-home"
+    copilot_home.mkdir()
+    (copilot_home / "settings.json").write_text(
+        json.dumps({
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "github", "repo": "example-org/copilot-extensions"}
+                }
+            },
+            "enabledPlugins": {"agent-vault@copilot-extensions": True},
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cfg, "copilot_home", lambda **_kw: copilot_home)
+
+    fp = tmp_path / "local-promoted"
+    mp = _make_constant_promoted_footprint(fp, commit="e" * 40, plugins=("agent-vault",))
+    monkeypatch.setenv(OVERRIDE_ENV, str(fp))
+
+    # Even with context=None (user-global target), copilot-extensions resolves as local directory -> no GitHub auth source.
+    effective = sources.settings(None)
+    assert effective.marketplaces["copilot-extensions"]["source"] == {
+        "source": "directory",
+        "path": mp.as_posix(),
+    }
+    assert sources.marketplaces(None) == []
+
+    # And _update_registered_plugins materializes the local overlay on anchor BEFORE acquisition
+    # and routes context=None targets through that materialized context (never falling back to GitHub).
+    suite_root = tmp_path / "suite-state"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    anchor = _init_git_repo(tmp_path / "project-anchor")
+    seen_cwds: list[Path | None] = []
+    seen_overlay_paths: list[str] = []
+    monkeypatch.setattr(update_runtime, "_core_helper", lambda _name, local: local)
+    monkeypatch.setattr(update_runtime, "_project_update_context", lambda: anchor)
+
+    def _fake_refresh(_mp_name: str, *, cwd: Path | None = None) -> bool:
+        seen_cwds.append(cwd)
+        assert cwd is not None
+        doc = json.loads((cwd / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8"))
+        seen_overlay_paths.append(doc["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"])
+        return True
+
+    def _fake_browse(_mp_name: str, *, cwd: Path | None = None) -> set[str]:
+        return {"agent-vault"}
+
+    def _fake_update(_name: str, _mp_name: str, *, cwd: Path | None = None) -> str:
+        seen_cwds.append(cwd)
+        return "OK"
+
+    monkeypatch.setattr(update_runtime, "_refresh_marketplace", _fake_refresh)
+    monkeypatch.setattr(update_runtime, "_browse_marketplace_plugins", _fake_browse)
+    monkeypatch.setattr(update_runtime, "_update_one_plugin_payload", _fake_update)
+    monkeypatch.setattr(update_events, "enter", lambda *_a, **_kw: None)
+    monkeypatch.setattr(update_events, "record", lambda *_a, **_kw: None)
+
+    targets = {
+        "agent-vault": update_runtime._RegisteredPluginTarget(
+            None, update_runtime._PluginActivation.ACTIVE, (),
+        )
+    }
+    assert update_runtime._update_registered_plugins(targets=targets) is True
+    assert seen_cwds == [anchor.resolve(), anchor.resolve()]
+    assert seen_overlay_paths == [mp.as_posix()]
+
+    # When no project anchor is available, promoted_acquisition_contexts falls back to an isolated temp dir
+    # AND holds the shared .rw.lock for the duration of acquisition (blocking exclusive writers).
+    rw_lock_path = fp.parent / f".{fp.name}.rw.lock"
+
+    def _can_acquire_exclusive(lock_file: Path) -> bool:
+        fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                os.lseek(fd, 1 << 30, os.SEEK_SET)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    return False
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                return True
+            import fcntl
+
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return False
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return True
+        finally:
+            os.close(fd)
+
+    with pfo.promoted_acquisition_contexts([None], fallback_resolver=lambda: None) as ctx_map:
+        iso_ctx = ctx_map[None]
+        assert iso_ctx is not None and iso_ctx.is_dir()
+        iso_doc = json.loads((iso_ctx / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8"))
+        assert iso_doc["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == mp.as_posix()
+        assert rw_lock_path.is_file()
+        assert _can_acquire_exclusive(rw_lock_path) is False
+    assert _can_acquire_exclusive(rw_lock_path) is True
+
+    # Preserved remote (GitHub) operator override MUST NOT be used for local acquisition -> routes to isolated_dir
+    # without modifying the operator's settings.local.json.
+    remote_checkout = _init_git_repo(tmp_path / "remote-op-checkout")
+    remote_cfg = remote_checkout / ".github" / "copilot" / "settings.local.json"
+    remote_cfg.parent.mkdir(parents=True)
+    remote_doc = {
+        "extraKnownMarketplaces": {
+            "copilot-extensions": {
+                "source": {"source": "github", "repo": "custom-org/copilot-extensions"}
+            }
+        }
+    }
+    remote_cfg.write_text(json.dumps(remote_doc), encoding="utf-8")
+    with pfo.promoted_acquisition_contexts([remote_checkout], fallback_resolver=lambda: None) as rmap:
+        selected = rmap[remote_checkout]
+        assert selected is not None and selected.resolve() != remote_checkout.resolve()
+        sel_doc = json.loads((selected / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8"))
+        assert sel_doc["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == mp.as_posix()
+    assert json.loads(remote_cfg.read_text(encoding="utf-8")) == remote_doc
+
+
+
 def test_cli_json_handles_permission_error_during_override_resolution(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

@@ -143,22 +143,17 @@ def test_promote_local_exports_complete_materialized_marketplace_and_validates_m
     result = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
     assert result["action"] == "promoted"
     root_manifest = result["manifest"]
-    gen_rel = root_manifest["generation_dir"]
-    # Dual-field mixed-version contract: marketplace_dir stays under generation_dir for legacy
-    # validators while persistent_marketplace_dir exposes the constant `<output>/marketplace` path.
-    assert root_manifest["marketplace_dir"] == f"{gen_rel}/marketplace"
-    assert root_manifest["persistent_marketplace_dir"] == "marketplace"
+    # Constant-target contract: no volatile generations/<id> path appears anywhere in the active manifest.
+    assert "generation_dir" not in root_manifest
+    assert root_manifest["marketplace_dir"] == "marketplace"
+    assert "persistent_marketplace_dir" not in root_manifest
     assert root_manifest["composition_tree"] == comp_tree
-
-    gen_root = output / gen_rel
-    gen_manifest = json.loads((gen_root / "promoted-footprint.json").read_text(encoding="utf-8"))
-    assert gen_manifest["marketplace_dir"] == "marketplace"
+    assert not (output / "generations").exists()
 
     validated = promoted_footprint.validate_promoted_directory(output)
     market_dir = promoted_footprint.promoted_marketplace_dir(output, validated)
     assert market_dir == output / "marketplace"
     assert validated["marketplace_root"] == str(market_dir)
-    assert (gen_root / "marketplace" / ".github" / "plugin" / "marketplace.json").is_file()
 
     # Full payload for BOTH runtime and payload-only plugins is present, including
     # the generated asset that exists ONLY in composition_tree (not dev_commit).
@@ -187,7 +182,7 @@ def test_promote_local_exports_complete_materialized_marketplace_and_validates_m
     assert not (market_dir / "plugins" / "demo-app" / "libs" / "shared" / "tests").exists()
     assert not (market_dir / "plugins" / "efforts" / "tests").exists()
     assert not (market_dir / marketplace.MARKETPLACE_MANIFEST_NAME).exists()
-    assert (gen_root / marketplace.MARKETPLACE_MANIFEST_NAME).is_file()
+    assert (output / marketplace.MARKETPLACE_MANIFEST_NAME).is_file()
 
 
 def test_existing_matches_detects_marketplace_tampering_and_reuses_without_composition_tree(
@@ -214,8 +209,7 @@ def test_existing_matches_detects_marketplace_tampering_and_reuses_without_compo
 
     first = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
     assert first["action"] == "promoted"
-    first_gen = output / first["manifest"]["generation_dir"]
-    assert (first_gen / "marketplace" / "plugins" / "efforts" / "generated.txt").read_text(
+    assert (output / "marketplace" / "plugins" / "efforts" / "generated.txt").read_text(
         encoding="utf-8",
     ) == "materialized-only\n"
     assert len(calls) == 2
@@ -236,36 +230,28 @@ def test_existing_matches_detects_marketplace_tampering_and_reuses_without_compo
     finally:
         monkeypatch.setattr(preparation, "_git", real_git)
 
-    # 1. Modifying a single byte of a skill file invalidates reuse and publishes a fresh generation.
-    skill_file = first_gen / "marketplace" / "plugins" / "efforts" / "skills" / "planning-efforts" / "SKILL.md"
+    # 1. Modifying a single byte of a skill file invalidates reuse and repairs the constant target.
+    skill_file = output / "marketplace" / "plugins" / "efforts" / "skills" / "planning-efforts" / "SKILL.md"
     skill_file.write_text("# Tampered\n", encoding="utf-8")
     rebuilt_mod = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
     assert rebuilt_mod["action"] == "promoted"
-    assert rebuilt_mod["manifest"]["generation_dir"] != first["manifest"]["generation_dir"]
-    second_gen = output / rebuilt_mod["manifest"]["generation_dir"]
-    assert (second_gen / "marketplace" / "plugins" / "efforts" / "skills" / "planning-efforts" / "SKILL.md").read_text(
-        encoding="utf-8",
-    ) == "# Efforts\n"
+    assert skill_file.read_text(encoding="utf-8") == "# Efforts\n"
 
     # 2. Injecting an extra file inside marketplace/ also invalidates reuse.
-    (second_gen / "marketplace" / "plugins" / "efforts" / "rogue.txt").write_text("injected\n", encoding="utf-8")
+    rogue = output / "marketplace" / "plugins" / "efforts" / "rogue.txt"
+    rogue.write_text("injected\n", encoding="utf-8")
     rebuilt_extra = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
     assert rebuilt_extra["action"] == "promoted"
-    assert rebuilt_extra["manifest"]["generation_dir"] != rebuilt_mod["manifest"]["generation_dir"]
-    third_gen = output / rebuilt_extra["manifest"]["generation_dir"]
-    assert not (third_gen / "marketplace" / "plugins" / "efforts" / "rogue.txt").exists()
+    assert not rogue.exists()
 
     # 3. On POSIX, stripping execute bits without changing file bytes invalidates reuse and rebuilds.
     if os.name != "nt":
-        script_path = third_gen / "marketplace" / "plugins" / "demo-app" / "scripts" / "session-start.sh"
+        script_path = output / "marketplace" / "plugins" / "demo-app" / "scripts" / "session-start.sh"
         assert stat.S_IMODE(script_path.stat().st_mode) & 0o111
         script_path.chmod(0o644)
         rebuilt_chmod = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
         assert rebuilt_chmod["action"] == "promoted"
-        assert rebuilt_chmod["manifest"]["generation_dir"] != rebuilt_extra["manifest"]["generation_dir"]
-        fourth_gen = output / rebuilt_chmod["manifest"]["generation_dir"]
-        restored = fourth_gen / "marketplace" / "plugins" / "demo-app" / "scripts" / "session-start.sh"
-        assert stat.S_IMODE(restored.stat().st_mode) & 0o111
+        assert stat.S_IMODE(script_path.stat().st_mode) & 0o111
 
 
 def test_export_marketplace_fails_closed_on_missing_plugin_json_vendor_pointer_and_symlinks(
@@ -358,15 +344,12 @@ def test_persistent_marketplace_path_remains_constant_after_generation_pruning(
         repo, output, commit=dev_v1, apps=("demo-app",), uv="/fake/uv", retain_retired_seconds=0.0,
     )
     assert res1["action"] == "promoted"
-    gen1_rel = res1["manifest"]["generation_dir"]
-    # Dual-field mixed-version contract: marketplace_dir stays under generation_dir for legacy
-    # validators while persistent_marketplace_dir names the constant <output>/marketplace directory.
-    assert res1["manifest"]["marketplace_dir"] == f"{gen1_rel}/marketplace"
-    assert res1["manifest"]["persistent_marketplace_dir"] == "marketplace"
+    assert "generation_dir" not in res1["manifest"]
+    assert res1["manifest"]["marketplace_dir"] == "marketplace"
     constant_mp = output / "marketplace"
     assert (constant_mp / ".github" / "plugin" / "marketplace.json").is_file()
 
-    # Advance dev to v2 and promote with retain_retired_seconds=0 so gen1 is pruned immediately.
+    # Advance dev to v2 and promote with retain_retired_seconds=0 -> constant path serves v2!
     (repo / "plugins" / "efforts" / "skills" / "planning-efforts" / "SKILL.md").write_text(
         "# Planning v2\n", encoding="utf-8",
     )
@@ -375,10 +358,9 @@ def test_persistent_marketplace_path_remains_constant_after_generation_pruning(
         repo, output, commit=dev_v2, apps=("demo-app",), uv="/fake/uv", retain_retired_seconds=0.0,
     )
     assert res2["action"] == "promoted"
-    gen2_rel = res2["manifest"]["generation_dir"]
-    assert res2["manifest"]["marketplace_dir"] == f"{gen2_rel}/marketplace"
-    assert res2["manifest"]["persistent_marketplace_dir"] == "marketplace"
-    assert not (output / gen1_rel).exists(), "expected gen1 to be pruned"
+    assert "generation_dir" not in res2["manifest"]
+    assert res2["manifest"]["marketplace_dir"] == "marketplace"
+    assert not (output / "generations").exists()
     # Constant <output>/marketplace path NEVER changed and now serves v2!
     assert (constant_mp / "plugins" / "efforts" / "skills" / "planning-efforts" / "SKILL.md").read_text(
         encoding="utf-8"
@@ -465,7 +447,7 @@ def test_interrupted_first_marketplace_publication_recovers_cleanly(
     user_dir = output / ".marketplace-prev-user-backup"
     user_dir.mkdir()
     (user_dir / "notes.txt").write_text("keep", encoding="utf-8")
-    _fs.prune_inactive_entries(output, active_generation=res["manifest"]["generation_dir"].split("/")[-1])
+    _fs.prune_inactive_entries(output, active_generation=None)
     assert (user_dir / "notes.txt").read_text(encoding="utf-8") == "keep"
 
     # Unrelated files beside the ownership marker remain refused.
@@ -491,10 +473,14 @@ def test_persistent_marketplace_update_keeps_directory_present_for_interleaved_r
     base_tests._install_fake_pipeline(monkeypatch)
     output = tmp_path / "promoted"
 
+    import shutil
+
     res1 = producer.promote_local(
         repo, output, commit=dev_v1, apps=("demo-app",), uv="/fake/uv",
     )
-    gen1 = output / res1["manifest"]["generation_dir"]
+    assert res1["action"] == "promoted"
+    gen1 = tmp_path / "snap-v1"
+    shutil.copytree(output, gen1)
     (repo / "plugins" / "efforts" / "skills" / "planning-efforts" / "SKILL.md").write_text(
         "# Planning v2\n", encoding="utf-8",
     )
@@ -510,7 +496,9 @@ def test_persistent_marketplace_update_keeps_directory_present_for_interleaved_r
     res2 = producer.promote_local(
         repo, output, commit=dev_v2, apps=("demo-app",), uv="/fake/uv",
     )
-    gen2 = output / res2["manifest"]["generation_dir"]
+    assert res2["action"] == "promoted"
+    gen2 = tmp_path / "snap-v2"
+    shutil.copytree(output, gen2)
 
     if force_inplace:
         monkeypatch.setattr(_publish, "_exchange_directories", lambda a, b: False)
@@ -544,6 +532,14 @@ def test_persistent_marketplace_update_keeps_directory_present_for_interleaved_r
                         if not skill_path.exists():
                             errors.append(f"missing declared path {declared}")
                 reads += 1
+            except PermissionError as exc:
+                # On Windows, an uncoordinated reader opening a file at the exact instant
+                # MoveFileExW replaces it can observe transient EACCES / ERROR_SHARING_VIOLATION.
+                if os.name == "nt" and (
+                    exc.errno == 13 or getattr(exc, "winerror", None) in {5, 32}
+                ):
+                    continue
+                errors.append(f"{type(exc).__name__}: {exc}")
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{type(exc).__name__}: {exc}")
 
@@ -572,9 +568,14 @@ def test_receipt_replacement_failure_rolls_back_and_rollback_failure_retains_bac
     base_tests._install_fake_pipeline(monkeypatch)
     output = tmp_path / "promoted"
 
+    import shutil
+
     res1 = producer.promote_local(
         repo, output, commit=dev_v1, apps=("demo-app",), uv="/fake/uv",
     )
+    assert res1["action"] == "promoted"
+    gen1 = tmp_path / "snap-receipt-v1"
+    shutil.copytree(output, gen1)
     v1_receipt = (output / "marketplace-manifest.json").read_text(encoding="utf-8")
     v1_skill = (
         output / "marketplace" / "plugins" / "efforts" / "skills" / "planning-efforts" / "SKILL.md"
@@ -587,8 +588,9 @@ def test_receipt_replacement_failure_rolls_back_and_rollback_failure_retains_bac
     res2 = producer.promote_local(
         repo, output, commit=dev_v2, apps=("demo-app",), uv="/fake/uv",
     )
-    gen1 = output / res1["manifest"]["generation_dir"]
-    gen2 = output / res2["manifest"]["generation_dir"]
+    assert res2["action"] == "promoted"
+    gen2 = tmp_path / "snap-receipt-v2"
+    shutil.copytree(output, gen2)
 
     # Reset live marketplace back to v1 first so we can attempt a failing v1 -> v2 publish.
     _publish.publish_persistent_marketplace(output, gen1, deadline=time.monotonic() + 30.0)
@@ -731,21 +733,26 @@ def test_inplace_fallback_handles_timeout_rollback_and_file_dir_transitions(
     dev_v1 = base_tests._commit(repo, "Add file/dir morph fixtures v1")
 
     base_tests._install_fake_pipeline(monkeypatch)
+    import shutil
+
     output = tmp_path / "promoted"
     res1 = producer.promote_local(repo, output, commit=dev_v1, apps=("demo-app",), uv="/fake/uv")
-    gen1 = output / res1["manifest"]["generation_dir"]
+    assert res1["action"] == "promoted"
+    gen1 = tmp_path / "snap-morph-v1"
+    shutil.copytree(output, gen1)
     v1_receipt = (output / "marketplace-manifest.json").read_text(encoding="utf-8")
 
     # Flip file -> directory and directory -> file in v2.
     (repo / "plugins" / "efforts" / "morph_to_dir").unlink()
     (repo / "plugins" / "efforts" / "morph_to_dir").mkdir()
     (repo / "plugins" / "efforts" / "morph_to_dir" / "child.txt").write_text("now a dir\n", encoding="utf-8")
-    import shutil
     shutil.rmtree(repo / "plugins" / "efforts" / "morph_to_file")
     (repo / "plugins" / "efforts" / "morph_to_file").write_text("now a file\n", encoding="utf-8")
     dev_v2 = base_tests._commit(repo, "Flip file/dir morph fixtures v2")
     res2 = producer.promote_local(repo, output, commit=dev_v2, apps=("demo-app",), uv="/fake/uv")
-    gen2 = output / res2["manifest"]["generation_dir"]
+    assert res2["action"] == "promoted"
+    gen2 = tmp_path / "snap-morph-v2"
+    shutil.copytree(output, gen2)
 
     # Force in-place fallback (no renameat2 exchange).
     monkeypatch.setattr(_publish, "_exchange_directories", lambda a, b: False)
@@ -767,9 +774,11 @@ def test_inplace_fallback_handles_timeout_rollback_and_file_dir_transitions(
     pub_deadline = time.monotonic() + 10.0
     expired_after_write = False
 
-    def write_then_expire(target: Path, data: bytes, *, mode: int = 0o600) -> None:
+    def write_then_expire(
+        target: Path, data: bytes, *, mode: int = 0o600, deadline: float | None = None,
+    ) -> None:
         nonlocal expired_after_write
-        real_write_atomic(target, data, mode=mode)
+        real_write_atomic(target, data, mode=mode, deadline=deadline)
         if not expired_after_write:
             expired_after_write = True
 

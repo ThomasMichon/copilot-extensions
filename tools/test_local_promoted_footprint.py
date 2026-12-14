@@ -262,26 +262,26 @@ def test_promote_local_creates_validated_layout_and_cleans_build_tools(
     validated = promoted_footprint.validate_promoted_directory(output)
     assert validated["kind"] == "local-promotion"
     manifest = validated["manifest"]
-    gen_dir = manifest["generation_dir"]
-    gen_root = output / gen_dir
-    assert validated["generation_root"] == str(gen_root)
+    assert "generation_dir" not in manifest
+    assert "generation_root" not in validated
+    assert promoted_footprint.promoted_generation_root(output, validated) == output
     assert manifest["source_commit"] == dev_commit
     assert manifest["source_tree"] == _git(repo, "rev-parse", f"{dev_commit}^{{tree}}")
     assert manifest["main_seed"] == main_commit
     assert manifest["apps"] == ["beta-app", "demo-app"]
-    assert manifest["wheels_dir"] == f"{gen_dir}/wheels"
-    assert manifest["install_source"] == f"{gen_dir}/install-source.json"
-    assert manifest["source_dir"] == f"{gen_dir}/source"
-    assert manifest["applications"]["demo-app"]["app_dir"] == f"{gen_dir}/apps/demo-app"
-    assert manifest["applications"]["demo-app"]["wheels_dir"] == f"{gen_dir}/wheels/demo-app"
+    assert manifest["wheels_dir"] == "wheels"
+    assert manifest["install_source"] == "install-source.json"
+    assert manifest["source_dir"] == "source"
+    assert manifest["applications"]["demo-app"]["app_dir"] == "apps/demo-app"
+    assert manifest["applications"]["demo-app"]["wheels_dir"] == "wheels/demo-app"
 
-    assert (gen_root / "install-source.json").is_file()
-    assert (gen_root / "apps" / "demo-app" / "runtime-source.json").is_file()
-    assert (gen_root / "wheels" / "demo-app" / "demo_app-0.1.0-py3-none-any.whl").is_file()
-    assert not (gen_root / "build-tools").exists()
+    assert (output / "install-source.json").is_file()
+    assert (output / "apps" / "demo-app" / "runtime-source.json").is_file()
+    assert (output / "wheels" / "demo-app" / "demo_app-0.1.0-py3-none-any.whl").is_file()
+    assert not (output / "generations").exists()
+    assert not (output / "build-tools").exists()
     assert not (output / ".changefiles").exists()
-    assert not (gen_root / ".changefiles").exists()
-    assert not (gen_root / "source" / ".changefiles").exists()
+    assert not (output / "source" / ".changefiles").exists()
     assert tracked_toml.read_text(encoding="utf-8") == original_toml
 
 
@@ -311,7 +311,8 @@ def test_promote_local_idempotent_noop_and_force_rebuild(
     )
     assert forced["action"] == "promoted"
     assert len(calls) == 4
-    assert forced["manifest"]["generation_dir"] != first["manifest"]["generation_dir"]
+    assert "generation_dir" not in forced["manifest"]
+    assert Path(forced["previous_backup"]).is_dir()
 
 
 def test_promote_local_rebuilds_when_wheel_or_payload_damaged_or_missing(
@@ -323,40 +324,34 @@ def test_promote_local_rebuilds_when_wheel_or_payload_damaged_or_missing(
     output = tmp_path / "promoted"
 
     first = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert first["action"] == "promoted"
     assert len(calls) == 2
-    gen_root = output / first["manifest"]["generation_dir"]
 
-    # 1. Corrupting a wheel invalidates reuse and triggers repair.
-    wheel = gen_root / "wheels" / "demo-app" / "demo_app-0.1.0-py3-none-any.whl"
+    # 1. Corrupting a wheel invalidates reuse and triggers repair in constant target.
+    wheel = output / "wheels" / "demo-app" / "demo_app-0.1.0-py3-none-any.whl"
     wheel.write_bytes(b"corrupted")
     rebuilt = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
     assert rebuilt["action"] == "promoted"
     assert len(calls) == 4
-    gen_root = output / rebuilt["manifest"]["generation_dir"]
-    new_wheel = gen_root / "wheels" / "demo-app" / "demo_app-0.1.0-py3-none-any.whl"
-    assert new_wheel.read_bytes() == f"wheel:demo-app:{dev_commit}\n".encode("utf-8")
+    assert wheel.read_bytes() == f"wheel:demo-app:{dev_commit}\n".encode("utf-8")
 
     # 2. Modifying a file inside apps/<app>/ invalidates reuse via assembly-digest check.
-    app_init = gen_root / "apps" / "demo-app" / "src" / "demo_app" / "__init__.py"
+    app_init = output / "apps" / "demo-app" / "src" / "demo_app" / "__init__.py"
     app_init.write_text('COMMIT = "tampered"\n', encoding="utf-8")
     repaired_app = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
     assert repaired_app["action"] == "promoted"
     assert len(calls) == 6
-    gen_root = output / repaired_app["manifest"]["generation_dir"]
-    assert (gen_root / "apps" / "demo-app" / "src" / "demo_app" / "__init__.py").read_text(
-        encoding="utf-8",
-    ) == f'COMMIT = "{dev_commit}"\n'
+    assert app_init.read_text(encoding="utf-8") == f'COMMIT = "{dev_commit}"\n'
 
     # 3. Deleting source/ (or a project payload under source/) invalidates reuse and repairs.
-    shutil.rmtree(gen_root / "source")
+    shutil.rmtree(output / "source")
     repaired_source = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
     assert repaired_source["action"] == "promoted"
     assert len(calls) == 8
-    gen_root = output / repaired_source["manifest"]["generation_dir"]
-    assert (gen_root / "source" / "plugins" / "demo-app" / "src" / "demo_app" / "__init__.py").is_file()
+    assert (output / "source" / "plugins" / "demo-app" / "src" / "demo_app" / "__init__.py").is_file()
 
 
-def test_promote_local_retains_retired_generation_for_interleaved_reader_and_prunes_after_grace(
+def test_promote_local_constant_target_backup_restore_and_legacy_generation_pruning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo, _main_commit, dev1 = _make_repo(tmp_path)
@@ -366,12 +361,13 @@ def test_promote_local_retains_retired_generation_for_interleaved_reader_and_pru
     first = producer.promote_local(repo, output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
     assert first["action"] == "promoted"
     assert first["manifest"]["source_commit"] == dev1
-    first_gen = first["manifest"]["generation_dir"]
-    first_gen_name = Path(first_gen).name
+    assert "previous_backup" not in first
 
-    # Interleaved reader reads root manifest BEFORE dev2 is published.
-    reader_manifest = json.loads((output / "promoted-footprint.json").read_text(encoding="utf-8"))
-    assert reader_manifest["generation_dir"] == first_gen
+    # Simulate a legacy generation directory lingering from an earlier generation-backed layout.
+    legacy_gen_name = "legacy-old-1234"
+    legacy_gen_dir = output / "generations" / legacy_gen_name
+    legacy_gen_dir.mkdir(parents=True)
+    (legacy_gen_dir / "marker.txt").write_text("legacy\n", encoding="utf-8")
 
     _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 3\n")
     dev2 = _commit(repo, "Advance dev commit")
@@ -379,32 +375,42 @@ def test_promote_local_retains_retired_generation_for_interleaved_reader_and_pru
     second = producer.promote_local(repo, output, commit=dev2, apps=("demo-app",), uv="/fake/uv")
     assert second["action"] == "promoted"
     assert second["manifest"]["source_commit"] == dev2
-    second_gen = second["manifest"]["generation_dir"]
-    second_gen_name = Path(second_gen).name
-    assert second_gen != first_gen
+    backup_v1 = Path(second["previous_backup"])
+    assert backup_v1.is_dir()
+    assert promoted_footprint.validate_promoted_directory(backup_v1)["manifest"]["source_commit"] == dev1
 
-    # Active root points to dev2, while interleaved reader's dev1 generation remains intact during grace period.
+    # Active constant target serves dev2, while legacy generation stays during its grace window.
     validated = promoted_footprint.validate_promoted_directory(output)
     assert validated["manifest"]["source_commit"] == dev2
-    reader_gen_root = output / reader_manifest["generation_dir"]
-    assert promoted_footprint.validate_promoted_directory(reader_gen_root)["manifest"]["source_commit"] == dev1
-    assert (output / reader_manifest["wheels_dir"] / "demo-app" / "demo_app-0.1.0-py3-none-any.whl").is_file()
-    retired_marker = output / "generations" / f".{first_gen_name}.retired"
+    assert (output / "wheels" / "demo-app" / "demo_app-0.1.0-py3-none-any.whl").read_bytes() == (
+        f"wheel:demo-app:{dev2}\n".encode("utf-8")
+    )
+    retired_marker = output / "generations" / f".{legacy_gen_name}.retired"
     assert retired_marker.is_file()
 
-    # Once first_gen's retirement grace period expires, a subsequent promotion prunes first_gen
-    # while still retaining newly-retired second_gen.
+    # Restoring from a damaged backup (corrupted wheel) fails closed BEFORE modifying live target.
+    corrupt_backup = tmp_path / "corrupt-backup"
+    shutil.copytree(backup_v1, corrupt_backup)
+    (corrupt_backup / "wheels" / "demo-app" / "demo_app-0.1.0-py3-none-any.whl").write_bytes(b"corrupt")
+    with pytest.raises(producer.LocalPromotionError, match="digest mismatch"):
+        producer.restore_local(output, corrupt_backup)
+    assert promoted_footprint.validate_promoted_directory(output)["manifest"]["source_commit"] == dev2
+
+    # Restoring from backup_v1 transactionally reverts the constant target back to dev1.
+    restored = producer.restore_local(output, backup_v1)
+    assert restored["action"] == "restored"
+    assert promoted_footprint.validate_promoted_directory(output)["manifest"]["source_commit"] == dev1
+    assert (output / "wheels" / "demo-app" / "demo_app-0.1.0-py3-none-any.whl").read_bytes() == (
+        f"wheel:demo-app:{dev1}\n".encode("utf-8")
+    )
+
+    # Once legacy generation's grace window expires, a subsequent promotion prunes it and removes generations/.
     retired_marker.write_text(f"{time.time() - 7200.0:.6f}\n", encoding="utf-8")
     _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 30\n")
     dev3 = _commit(repo, "Third dev commit")
     third = producer.promote_local(repo, output, commit=dev3, apps=("demo-app",), uv="/fake/uv")
-    third_gen_name = Path(third["manifest"]["generation_dir"]).name
-    assert not (output / first_gen).exists()
-    assert not retired_marker.exists()
-    assert (output / second_gen).is_dir()
-    assert {p.name for p in (output / "generations").iterdir() if not p.name.startswith(".")} == {
-        second_gen_name, third_gen_name,
-    }
+    assert third["action"] == "promoted"
+    assert not (output / "generations").exists()
 
 
 def test_promote_local_preexisting_empty_output_remains_retryable_after_failure(
@@ -444,24 +450,22 @@ def test_promote_local_rebuilds_when_closure_project_and_artifacts_deleted(
     assert len(calls) == 2
 
     # Remove beta-app from install-source.json and delete its payload + wheels while keeping apps/beta-app.
-    gen_root = output / first["manifest"]["generation_dir"]
-    install_source_path = gen_root / "install-source.json"
+    install_source_path = output / "install-source.json"
     record = json.loads(install_source_path.read_text(encoding="utf-8"))
     del record["projects"]["beta-app"]
     install_source_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    shutil.rmtree(gen_root / "source" / "plugins" / "beta-app")
-    shutil.rmtree(gen_root / "wheels" / "beta-app")
-    assert (gen_root / "apps" / "beta-app").is_dir()
+    shutil.rmtree(output / "source" / "plugins" / "beta-app")
+    shutil.rmtree(output / "wheels" / "beta-app")
+    assert (output / "apps" / "beta-app").is_dir()
 
     repaired = producer.promote_local(
         repo, output, commit=dev_commit, apps=("demo-app", "beta-app"), uv="/fake/uv",
     )
     assert repaired["action"] == "promoted"
     assert len(calls) == 4
-    new_gen = output / repaired["manifest"]["generation_dir"]
-    new_record = json.loads((new_gen / "install-source.json").read_text(encoding="utf-8"))
+    new_record = json.loads((output / "install-source.json").read_text(encoding="utf-8"))
     assert set(new_record["projects"]) == {"beta-app", "demo-app"}
-    assert (new_gen / "wheels" / "beta-app" / "beta_app-0.1.0-py3-none-any.whl").is_file()
+    assert (output / "wheels" / "beta-app" / "beta_app-0.1.0-py3-none-any.whl").is_file()
 
 
 def test_promote_local_rebuilds_when_marketplace_metadata_is_incomplete(
@@ -485,25 +489,20 @@ def test_promote_local_rebuilds_when_marketplace_metadata_is_incomplete(
 
     first = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
     assert first["action"] == "promoted"
-    first_gen = output / first["manifest"]["generation_dir"]
-    assert (first_gen / "marketplace" / "plugins" / "efforts" / "plugin.json").is_file()
+    assert (output / "marketplace" / "plugins" / "efforts" / "plugin.json").is_file()
 
     # Complete marketplace passes reuse validation.
     unchanged = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
     assert unchanged["action"] == "unchanged"
 
-    # Removing an exported payload-only plugin manifest invalidates reuse and publishes a NEW generation
-    # without mutating the old generation in place.
-    (first_gen / "marketplace" / "plugins" / "efforts" / "plugin.json").unlink()
+    # Removing an exported payload-only plugin manifest invalidates reuse and repairs constant target.
+    (output / "marketplace" / "plugins" / "efforts" / "plugin.json").unlink()
     rebuilt = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
     assert rebuilt["action"] == "promoted"
-    assert rebuilt["manifest"]["generation_dir"] != first["manifest"]["generation_dir"]
-    second_gen = output / rebuilt["manifest"]["generation_dir"]
-    assert (second_gen / "marketplace" / "plugins" / "efforts" / "plugin.json").is_file()
-    assert not (first_gen / "marketplace" / "plugins" / "efforts" / "plugin.json").exists()
+    assert (output / "marketplace" / "plugins" / "efforts" / "plugin.json").is_file()
 
 
-def test_promote_local_reader_lease_blocks_pruning_even_with_zero_grace(
+def test_promote_local_reader_lease_blocks_mirror_until_released(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo, _main_commit, dev1 = _make_repo(tmp_path)
@@ -511,28 +510,42 @@ def test_promote_local_reader_lease_blocks_pruning_even_with_zero_grace(
     output = tmp_path / "promoted"
 
     first = producer.promote_local(repo, output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
-    first_gen = first["manifest"]["generation_dir"]
+    assert first["action"] == "promoted"
 
     _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 41\n")
-    dev2 = _commit(repo, "Second commit while reader holds lease")
+    dev2 = _commit(repo, "Second commit while reader holds shared footprint lease")
 
-    with producer.hold_generation_lease(output, first_gen) as leased_gen:
-        second = producer.promote_local(
-            repo, output, commit=dev2, apps=("demo-app",), uv="/fake/uv", retain_retired_seconds=0.0,
+    started_mirror = threading.Event()
+    finished_mirror = threading.Event()
+    mirror_result: dict[str, Any] = {}
+
+    def run_promote() -> None:
+        started_mirror.set()
+        mirror_result.update(
+            producer.promote_local(
+                repo, output, commit=dev2, apps=("demo-app",), uv="/fake/uv", retain_retired_seconds=0.0,
+            )
         )
-        assert second["action"] == "promoted"
-        assert leased_gen.is_dir()
-        assert promoted_footprint.validate_promoted_directory(leased_gen)["manifest"]["source_commit"] == dev1
-        assert (leased_gen / "wheels" / "demo-app" / "demo_app-0.1.0-py3-none-any.whl").is_file()
+        finished_mirror.set()
 
-    # Once the reader releases its lease, subsequent pruning removes the expired retired generation.
-    _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 42\n")
-    dev3 = _commit(repo, "Third commit after reader lease released")
-    third = producer.promote_local(
-        repo, output, commit=dev3, apps=("demo-app",), uv="/fake/uv", retain_retired_seconds=0.0,
-    )
-    assert third["action"] == "promoted"
-    assert not (output / first_gen).exists()
+    with producer.hold_footprint_lease(output, exclusive=False) as leased_root:
+        # Nested shared leases (parent + child process pattern) succeed without deadlocking.
+        with producer.hold_footprint_lease(output, exclusive=False):
+            worker = threading.Thread(target=run_promote, daemon=True)
+            worker.start()
+            assert started_mirror.wait(timeout=5.0)
+            time.sleep(0.25)
+            # Producer must wait until shared readers finish; active tree remains consistently dev1!
+            assert not finished_mirror.is_set()
+            assert promoted_footprint.validate_promoted_directory(leased_root)["manifest"]["source_commit"] == dev1
+            assert (leased_root / "wheels" / "demo-app" / "demo_app-0.1.0-py3-none-any.whl").read_bytes() == (
+                f"wheel:demo-app:{dev1}\n".encode("utf-8")
+            )
+
+    worker.join(timeout=15.0)
+    assert finished_mirror.is_set()
+    assert mirror_result["action"] == "promoted"
+    assert promoted_footprint.validate_promoted_directory(output)["manifest"]["source_commit"] == dev2
 
 
 def test_promote_local_recovers_after_abruptly_interrupted_first_build(
@@ -646,8 +659,7 @@ def test_promote_local_strips_posix_setuptools_residue_in_source_but_keeps_apps_
 
     first = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
     assert first["action"] == "promoted"
-    gen_root = output / first["manifest"]["generation_dir"]
-    retained_payload = gen_root / "source" / "plugins" / "demo-app"
+    retained_payload = output / "source" / "plugins" / "demo-app"
     assert not (retained_payload / "build").exists()
     assert not (retained_payload / "demo_app.egg-info").exists()
     assert not (retained_payload / "src" / "demo_app" / "__pycache__").exists()
@@ -657,7 +669,7 @@ def test_promote_local_strips_posix_setuptools_residue_in_source_but_keeps_apps_
     assert second["action"] == "unchanged"
 
     # Residue inside copied apps/<app>/ remains strictly rejected (triggers repair).
-    (gen_root / "apps" / "demo-app" / "demo_app.egg-info").mkdir()
+    (output / "apps" / "demo-app" / "demo_app.egg-info").mkdir()
     repaired = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
     assert repaired["action"] == "promoted"
 
@@ -689,8 +701,7 @@ def test_promote_local_preserves_live_output_when_selector_replace_fails(
     _install_fake_pipeline(monkeypatch)
     output = tmp_path / "promoted"
 
-    first = producer.promote_local(repo, output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
-    first_gen = Path(first["manifest"]["generation_dir"]).name
+    producer.promote_local(repo, output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
     _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 4\n")
     dev2 = _commit(repo, "Second commit whose selector flip fails")
 
@@ -699,16 +710,130 @@ def test_promote_local_preserves_live_output_when_selector_replace_fails(
         assert (output / "promoted-footprint.json").is_file()
         raise OSError("simulated selector failure")
 
+    # Verify exclusive rw lease stays held throughout rollback (shared readers cannot observe mid-rollback).
+    import _local_promoted_footprint_publish as publish_fp
+
+    real_rollback = publish_fp.ConstantTargetTransaction.rollback
+    reader_blocked_during_rollback: list[bool] = []
+
+    def spy_rollback(self: publish_fp.ConstantTargetTransaction) -> None:
+        try:
+            with producer_fs.hold_footprint_lease(output, exclusive=False, deadline=time.monotonic() + 0.05):
+                reader_blocked_during_rollback.append(False)
+        except Exception:
+            reader_blocked_during_rollback.append(True)
+        real_rollback(self)
+
+    monkeypatch.setattr(publish_fp.ConstantTargetTransaction, "rollback", spy_rollback)
     monkeypatch.setattr(producer, "_replace_selector", fail_selector)
 
     with pytest.raises(OSError, match="simulated selector failure"):
         producer.promote_local(repo, output, commit=dev2, apps=("demo-app",), uv="/fake/uv")
 
-    # Output was never moved/deleted; previous promoted footprint remains live and unpublished staging is cleaned.
+    assert reader_blocked_during_rollback == [True]
+    # Output was rolled back cleanly; previous promoted footprint & wheels remain live.
     validated = promoted_footprint.validate_promoted_directory(output)
     assert validated["manifest"]["source_commit"] == dev1
-    assert [p.name for p in (output / "generations").iterdir()] == [first_gen]
+    assert (output / "wheels" / "demo-app" / "demo_app-0.1.0-py3-none-any.whl").read_bytes() == (
+        f"wheel:demo-app:{dev1}\n".encode("utf-8")
+    )
     assert not any(p.name.endswith(".tmp") for p in output.iterdir())
+
+
+def test_exchange_backup_move_failure_still_rolls_back_exchanged_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import _local_promoted_footprint_publish as publish_fp
+    import _local_promoted_marketplace_publish as mp_publish
+
+    target = tmp_path / "target"
+    staged = tmp_path / "staged"
+    for root, label in ((target, "old"), (staged, "new")):
+        for d in ("apps", "wheels", "source"):
+            (root / d).mkdir(parents=True)
+            (root / d / "marker.txt").write_text(label, encoding="utf-8")
+        (root / "install-source.json").write_text(f'{{"label":"{label}"}}\n', encoding="utf-8")
+        (root / "promoted-footprint.json").write_text(f'{{"label":"{label}"}}\n', encoding="utf-8")
+
+    # Simulate an atomic exchange (swapping contents of src_dir and dst_dir) followed by rename failure.
+    def fake_exchange(first: Path, second: Path) -> bool:
+        tmp = tmp_path / f".swap-{first.name}"
+        os.rename(first, tmp)
+        os.rename(second, first)
+        os.rename(tmp, second)
+        return True
+
+    def fail_backup_move(src: Path, dst: Path, *, deadline: float | None = None) -> None:
+        raise OSError("simulated backup rename failure")
+
+    monkeypatch.setattr(mp_publish, "_exchange_directories", fake_exchange)
+    monkeypatch.setattr(producer_fs, "rename_directory", fail_backup_move)
+
+    with pytest.raises(OSError, match="simulated backup rename failure"):
+        publish_fp.begin_constant_target_mirror(
+            target, staged, has_marketplace=False, deadline=time.monotonic() + 30.0,
+        )
+
+    # Even though moving the exchanged-out old tree failed, rollback restored "old" back into target!
+    assert (target / "apps" / "marker.txt").read_text(encoding="utf-8") == "old"
+    assert (target / "wheels" / "marker.txt").read_text(encoding="utf-8") == "old"
+    assert (target / "source" / "marker.txt").read_text(encoding="utf-8") == "old"
+
+
+def test_combined_exchange_move_and_rollback_failure_retains_staging_and_in_progress_marker_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import _local_promoted_marketplace_publish as mp_publish
+
+    repo, _main_commit, dev1 = _make_repo(tmp_path)
+    _install_fake_pipeline(monkeypatch)
+    output = tmp_path / "promoted"
+    producer.promote_local(repo, output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
+    assert not (output / producer_fs.IN_PROGRESS_MARKER_NAME).exists()
+
+    # Simulated SIGKILL mid-mirror leaves .local-promotion-in-progress.json -> readers fail closed,
+    # and the next promote_local recovers and removes the marker.
+    (output / producer_fs.IN_PROGRESS_MARKER_NAME).write_text('{"nonce":"crash"}\n', encoding="utf-8")
+    with pytest.raises(promoted_footprint.PromotedFootprintError, match="interrupted mid-mirror"):
+        promoted_footprint.validate_promoted_directory(output)
+    repaired = producer.promote_local(repo, output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
+    assert repaired["action"] == "promoted"
+    assert not (output / producer_fs.IN_PROGRESS_MARKER_NAME).exists()
+
+    # Combined failure: exchange succeeds, moving old tree fails, AND rollback also fails ->
+    # promote_local's finalizer MUST retain staged rather than deleting the only recovery copy.
+    _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 77\n")
+    dev2 = _commit(repo, "Dev2 for double-failure retention test")
+    exchanged_once = False
+
+    def fake_exchange(first: Path, second: Path) -> bool:
+        nonlocal exchanged_once
+        if exchanged_once:
+            raise OSError("simulated rollback exchange failure")
+        exchanged_once = True
+        tmp = tmp_path / f".swap-{first.name}"
+        os.rename(first, tmp)
+        os.rename(second, first)
+        os.rename(tmp, second)
+        return True
+
+    def fail_sync(src: Path, dst: Path, *, deadline: float) -> None:
+        raise OSError("simulated rollback sync failure")
+
+    def fail_move(src: Path, dst: Path, *, deadline: float | None = None) -> None:
+        raise OSError("simulated backup rename failure")
+
+    monkeypatch.setattr(mp_publish, "_exchange_directories", fake_exchange)
+    monkeypatch.setattr(mp_publish, "_sync_directory_in_place", fail_sync)
+    monkeypatch.setattr(producer_fs, "rename_directory", fail_move)
+
+    with pytest.raises(OSError, match="simulated backup rename failure"):
+        producer.promote_local(repo, output, commit=dev2, apps=("demo-app",), uv="/fake/uv")
+
+    retained_stages = [p for p in output.parent.iterdir() if p.name.startswith(f".{output.name}.staging-")]
+    assert len(retained_stages) == 1, f"expected retained staging recovery copy, found {retained_stages}"
+    assert (retained_stages[0] / "apps" / "demo-app" / "runtime-source.json").is_file()
+    assert (output / producer_fs.IN_PROGRESS_MARKER_NAME).is_file()
 
 
 def test_promote_local_preserves_existing_output_on_validation_failure(
@@ -717,8 +842,7 @@ def test_promote_local_preserves_existing_output_on_validation_failure(
     repo, _main_commit, dev1 = _make_repo(tmp_path)
     _install_fake_pipeline(monkeypatch)
     output = tmp_path / "promoted"
-    first = producer.promote_local(repo, output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
-    first_gen = Path(first["manifest"]["generation_dir"]).name
+    producer.promote_local(repo, output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
 
     _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 5\n")
     dev2 = _commit(repo, "Commit with bad wheel digest")
@@ -729,7 +853,9 @@ def test_promote_local_preserves_existing_output_on_validation_failure(
 
     validated = promoted_footprint.validate_promoted_directory(output)
     assert validated["manifest"]["source_commit"] == dev1
-    assert [p.name for p in (output / "generations").iterdir()] == [first_gen]
+    assert (output / "wheels" / "demo-app" / "demo_app-0.1.0-py3-none-any.whl").read_bytes() == (
+        f"wheel:demo-app:{dev1}\n".encode("utf-8")
+    )
 
 
 def test_windows_lock_waits_without_initializing_empty_lockfile(tmp_path: Path) -> None:
@@ -796,6 +922,7 @@ def test_promote_local_refuses_unsafe_targets_and_invalid_inputs(
         trusted_out = tmp_path / "trusted-then-writable-gen"
         producer.promote_local(repo, trusted_out, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
         gen_dir = trusted_out / "generations"
+        gen_dir.mkdir(exist_ok=True)
         gen_dir.chmod(0o777)
         try:
             with pytest.raises(producer.LocalPromotionError, match="ownership/permission"):
