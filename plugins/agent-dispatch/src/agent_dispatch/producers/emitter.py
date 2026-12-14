@@ -58,18 +58,34 @@ def validate_spec(spec: dict[str, Any], *, resolve_resources: bool = False,
     builtin = spec.get("repository_issue_loop")
     effort_builtin = spec.get("effort_driver_loop")
     ci_builtin = spec.get("ci_repair")
+    pr_builtin = spec.get("pr_service_reviewer")
     if ci_builtin is not None:
         if spec.get("side_load") is not None:
             raise EmitterError("ci_repair does not permit ungated side_load")
-        if any(value is not None for value in (command, builtin, effort_builtin)):
+        if any(value is not None for value in (command, builtin, effort_builtin, pr_builtin)):
             raise EmitterError("ci_repair is mutually exclusive with other emitter types")
         from .ci_repair import validate_config
 
         validate_config(ci_builtin)
-    if command is None and builtin is None and effort_builtin is None and ci_builtin is None:
+    if pr_builtin is not None:
+        if any(value is not None for value in (command, builtin, effort_builtin, ci_builtin)):
+            raise EmitterError("pr_service_reviewer is mutually exclusive with other emitter types")
+        from .pr_service_reviewer import validate_emitter_config
+
+        try:
+            validate_emitter_config(pr_builtin)
+        except ValueError as exc:
+            raise EmitterError(str(exc)) from exc
+    if (
+        command is None
+        and builtin is None
+        and effort_builtin is None
+        and ci_builtin is None
+        and pr_builtin is None
+    ):
         raise EmitterError(
-            "emitter needs a 'command', 'repository_issue_loop', or "
-            "'effort_driver_loop', or 'ci_repair' configuration"
+            "emitter needs a 'command', 'repository_issue_loop', "
+            "'effort_driver_loop', 'ci_repair', or 'pr_service_reviewer' configuration"
         )
     if command is not None and (
         not isinstance(command, list)
@@ -505,34 +521,39 @@ def run_side_load(
         )
     spec = dict(registration.get("spec") or {})
     validate_spec(spec)
+    if spec.get("pr_service_reviewer") is not None:
+        from .pr_service_reviewer import run_side_load as run_pr_side_load
+
+        pr_result = run_pr_side_load(
+            client,
+            spec["pr_service_reviewer"],
+            change_ref,
+            emitter_id=spec["id"],
+            evaluator_ref=spec.get("evaluator_ref"),
+        )
+        created = pr_result.get("created", [])
+        _append_receipts(spec["id"], created, tick_id=f"side-load:{change_ref}")
+        return {
+            "registration_id": registration.get("id"),
+            "emitter_id": spec["id"],
+            "change_ref": change_ref,
+            "created": created,
+            "steered": pr_result.get("steered", []),
+        }
     side_load = spec.get("side_load")
     if not side_load:
         raise EmitterError(f"emitter {spec['id']!r} does not declare side_load")
     command, cwd = resolve_execution_resources(
         _render_command(side_load["command"], change_ref=change_ref), spec.get("cwd"), bind_relative_executable=True,
     )
-    side_load_env = {
-        **os.environ,
-        **(spec.get("env") or {}),
-        RECEIPTS_PATH_ENV: str(receipts_path(spec["id"])),
-    }
-    if spec.get("source") == "pr-service":
-        from ..pr_reviewer_loops import verify_pr_service_emitter_spec
-
-        try:
-            verify_pr_service_emitter_spec(
-                spec,
-                resolved_command=command,
-                resolved_cwd=cwd,
-                env=side_load_env,
-                cache_path=receipts_path(spec["id"]).with_suffix(".pr-service-caps.json"),
-            )
-        except Exception as exc:
-            raise EmitterError(str(exc)) from exc
     completed = runner(
         command,
         cwd=cwd,
-        env=side_load_env,
+        env={
+            **os.environ,
+            **(spec.get("env") or {}),
+            RECEIPTS_PATH_ENV: str(receipts_path(spec["id"])),
+        },
         timeout=spec.get("timeout_seconds"),
         check=False,
         capture_output=True,
@@ -644,6 +665,48 @@ def run_tick(
                 "result": result,
                 "duration_seconds": max(0.0, clock() - started_at),
             }
+        if spec.get("pr_service_reviewer") is not None:
+            from .pr_service_reviewer import run_tick as run_pr_tick
+
+            try:
+                pr_result = run_pr_tick(
+                    client,
+                    spec["pr_service_reviewer"],
+                    emitter_id=spec["id"],
+                    evaluator_ref=spec.get("evaluator_ref"),
+                    clock=clock,
+                )
+            except Exception as exc:
+                return {
+                    "held": True,
+                    "lease": lease.get("lease"),
+                    "scope": scope,
+                    "returncode": 1,
+                    "error": str(exc),
+                    "created": [],
+                    "duration_seconds": max(0.0, clock() - started_at),
+                    **relevance,
+                }
+            created = pr_result.get("created", [])
+            _append_receipts(
+                spec["id"], created, tick_id=f"{holder}:{started_at}", clock=clock,
+            )
+            rel_err = (
+                "emitter relevance reconciliation has unresolved errors"
+                if relevance and relevance["relevance"]["errors"]
+                else None
+            )
+            return {
+                "held": True,
+                "lease": lease.get("lease"),
+                "scope": scope,
+                "returncode": 0,
+                "error": rel_err,
+                "created": created,
+                "result": pr_result,
+                "duration_seconds": max(0.0, clock() - started_at),
+                **relevance,
+            }
         if spec.get("effort_driver_loop") is not None:
             from ..effort_driver_loops import run_tick as run_effort_tick
 
@@ -667,19 +730,6 @@ def run_tick(
         command, command_cwd = resolve_execution_resources(
             _render_command(spec["command"]), spec.get("cwd"), bind_relative_executable=True,
         )
-        if spec.get("source") == "pr-service":
-            from ..pr_reviewer_loops import verify_pr_service_emitter_spec
-
-            try:
-                verify_pr_service_emitter_spec(
-                    spec,
-                    resolved_command=command,
-                    resolved_cwd=command_cwd,
-                    env=env,
-                    cache_path=receipts_path(spec["id"]).with_suffix(".pr-service-caps.json"),
-                )
-            except Exception as exc:
-                raise EmitterError(str(exc)) from exc
         completed = runner(
             command,
             cwd=command_cwd,

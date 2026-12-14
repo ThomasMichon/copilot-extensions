@@ -155,7 +155,13 @@ def materialize_template(
                 raise RegistrarError("source-relative evaluator script cwd cannot yet be materialized safely")
         if declaration.kind == "emitter" and any(
             key in declaration.spec
-            for key in ("command", "repository_issue_loop", "effort_driver_loop", "ci_repair")
+            for key in (
+                "command",
+                "repository_issue_loop",
+                "effort_driver_loop",
+                "ci_repair",
+                "pr_service_reviewer",
+            )
         ):
             from .producers.emitter import validate_spec
 

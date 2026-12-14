@@ -23,19 +23,30 @@ from . import emitter
 
 def validate_config(spec: dict) -> None:
     config = spec["relevance"]
-    if (
-        not isinstance(config, dict)
-        or set(config) - {"command", "batch_size", "timeout_seconds"}
-        or not spec.get("command") or spec.get("task_output") != "json"
-    ):
-        raise emitter.EmitterError("relevance requires a task-authoring command emitter")
-    command = config.get("command")
-    if (
-        not isinstance(command, list) or not command
-        or any(not isinstance(part, str) or not part for part in command)
-    ):
-        raise emitter.EmitterError("relevance.command must be a nonempty argument list")
-    validate_resource_arguments(command)
+    if not isinstance(config, dict):
+        raise emitter.EmitterError("relevance requires a mapping configuration")
+    builtin = config.get("builtin")
+    if builtin == "pr_service_reviewer":
+        if (
+            set(config) - {"builtin", "batch_size", "timeout_seconds"}
+            or not spec.get("pr_service_reviewer")
+        ):
+            raise emitter.EmitterError(
+                "pr_service_reviewer relevance requires a pr_service_reviewer emitter"
+            )
+    else:
+        if (
+            set(config) - {"command", "batch_size", "timeout_seconds"}
+            or not spec.get("command") or spec.get("task_output") != "json"
+        ):
+            raise emitter.EmitterError("relevance requires a task-authoring command emitter")
+        command = config.get("command")
+        if (
+            not isinstance(command, list) or not command
+            or any(not isinstance(part, str) or not part for part in command)
+        ):
+            raise emitter.EmitterError("relevance.command must be a nonempty argument list")
+        validate_resource_arguments(command)
     size = config.get("batch_size", 25)
     if type(size) is not int or not 1 <= size <= 100:
         raise emitter.EmitterError("relevance.batch_size must be an integer from 1 to 100")
@@ -192,23 +203,28 @@ def reconcile_receipts(
         )
         if tasks:
             try:
-                command, cwd = resolve_execution_resources(
-                    emitter._render_command(config["command"]), spec.get("cwd"),
-                    bind_relative_executable=True,
-                )
-                completed = runner(
-                    command, cwd=cwd,
-                    env={
-                        **os.environ, **(spec.get("env") or {}),
-                        emitter.RECEIPTS_PATH_ENV: str(emitter.receipts_path(spec["id"])),
-                    },
-                    input=json.dumps({"version": 1, "tasks": tasks}),
-                    capture_output=True, text=True, check=False,
-                    timeout=config.get("timeout_seconds", 30), **no_window_kwargs(),
-                )
-                if completed.returncode != 0:
-                    raise emitter.EmitterError(f"source check exited {completed.returncode}")
-                observations = _observations(completed.stdout, tasks)
+                if config.get("builtin") == "pr_service_reviewer":
+                    from .pr_service_reviewer_evaluator import check_retained_tasks
+
+                    observations = check_retained_tasks(spec["pr_service_reviewer"], tasks)
+                else:
+                    command, cwd = resolve_execution_resources(
+                        emitter._render_command(config["command"]), spec.get("cwd"),
+                        bind_relative_executable=True,
+                    )
+                    completed = runner(
+                        command, cwd=cwd,
+                        env={
+                            **os.environ, **(spec.get("env") or {}),
+                            emitter.RECEIPTS_PATH_ENV: str(emitter.receipts_path(spec["id"])),
+                        },
+                        input=json.dumps({"version": 1, "tasks": tasks}),
+                        capture_output=True, text=True, check=False,
+                        timeout=config.get("timeout_seconds", 30), **no_window_kwargs(),
+                    )
+                    if completed.returncode != 0:
+                        raise emitter.EmitterError(f"source check exited {completed.returncode}")
+                    observations = _observations(completed.stdout, tasks)
             except Exception as exc:
                 result["errors"].append({"error": str(exc)})
             else:

@@ -27,7 +27,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
 import subprocess
 import string
 from collections.abc import Callable, Sequence
@@ -69,7 +68,7 @@ class Emit:
     title: str
     fields: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict:
         return {"decision": "emit", "title": self.title, "fields": dict(self.fields)}
 
 
@@ -79,7 +78,7 @@ class NoOp:
 
     reason: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict:
         return {"decision": "noop", "reason": self.reason}
 
 
@@ -94,7 +93,7 @@ class Confirm:
 
     reason: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict:
         return {"decision": "confirm", "reason": self.reason}
 
 
@@ -104,7 +103,7 @@ class Abandon:
 
     reason: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict:
         return {"decision": "abandon", "reason": self.reason}
 
 
@@ -142,7 +141,7 @@ class Reject:
         # Snapshot mutable feedback so later edits cannot bypass validation.
         object.__setattr__(self, "feedback", json.loads(encoded))
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict:
         return {"decision": "reject", "reason": self.reason, "feedback": self.feedback}
 
 
@@ -152,14 +151,14 @@ Decision = Emit | NoOp | Confirm | Abandon | Reject | RelevanceJudgment
 def _safe_fmt(template: str, values: dict[str, Any]) -> str:
     """``str.format``-style fill that leaves an unknown ``{placeholder}`` intact."""
 
-    class _Safe(dict[str, Any]):
+    class _Safe(dict):
         def __missing__(self, key: str) -> str:  # pragma: no cover - via format_map
             return "{" + key + "}"
 
     return string.Formatter().vformat(template, (), _Safe(values))
 
 
-def _event_context(event: dict[str, Any]) -> dict[str, Any]:
+def _event_context(event: dict) -> dict[str, Any]:
     """Flatten an event into a template/predicate context: the task's own fields,
     plus ``event_type`` and the task id under ``task_id``."""
     task = event.get("task") or {}
@@ -169,7 +168,7 @@ def _event_context(event: dict[str, Any]) -> dict[str, Any]:
     return ctx
 
 
-def _matches(when: dict[str, Any], event: dict[str, Any]) -> bool:
+def _matches(when: dict, event: dict) -> bool:
     """Evaluate a rule's ``when`` predicate against an event. All present clauses
     must hold (AND). Supported clauses: ``labels_any``, ``labels_all``,
     ``status``, ``source``."""
@@ -186,7 +185,7 @@ def _matches(when: dict[str, Any], event: dict[str, Any]) -> bool:
     return True
 
 
-def _emit_from_rule(rule: dict[str, Any], event: dict[str, Any]) -> Emit:
+def _emit_from_rule(rule: dict, event: dict) -> Emit:
     """Build an :class:`Emit` from a rule's ``emit`` block and the event context."""
     spec = rule.get("emit") or {}
     ctx = _event_context(event)
@@ -245,7 +244,7 @@ class SpecEvaluator:
     simply never matched to a decision.
     """
 
-    def __init__(self, spec: dict[str, Any]):
+    def __init__(self, spec: dict):
         if not isinstance(spec, dict):
             raise EvaluatorError("evaluator spec must be a JSON object")
         rules = spec.get("rules")
@@ -253,7 +252,7 @@ class SpecEvaluator:
             raise EvaluatorError("evaluator spec requires a 'rules' list")
         self.rules = rules
 
-    def evaluate(self, event: dict[str, Any]) -> list[Decision]:
+    def evaluate(self, event: dict) -> list[Decision]:
         etype = event.get("type")
         for rule in self.rules:
             on = rule.get("on")
@@ -300,10 +299,7 @@ def decision_from_dict(value: object) -> Decision:
         extra = sorted(set(value) - {"decision", "reason", "feedback"})
         if extra:
             raise EvaluatorError(f"reject decision has unknown key(s): {extra}")
-        reason = value.get("reason")
-        if not isinstance(reason, str):
-            raise EvaluatorError("reject decision needs a non-empty, NUL-free 'reason'")
-        return Reject(reason=reason, feedback=value.get("feedback"))
+        return Reject(reason=value.get("reason"), feedback=value.get("feedback"))
     if decision == "emit":
         extra = sorted(set(value) - {"decision", "title", "fields"})
         if extra:
@@ -354,17 +350,15 @@ class ScriptEvaluator:
         *,
         timeout_seconds: float = 30.0,
         cwd: str | None = None,
-        env: dict[str, str] | None = None,
         runner: Callable[..., Any] = subprocess.run,
     ):
         self.name = name
         self.argv = [str(part) for part in argv]
         self.timeout_seconds = float(timeout_seconds)
         self.cwd = cwd
-        self.env = dict(env) if env else None
         self._runner = runner
 
-    def evaluate(self, event: dict[str, Any]) -> list[Decision]:
+    def evaluate(self, event: dict) -> list[Decision]:
         payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
         try:
             argv, cwd = resolve_execution_resources(
@@ -373,7 +367,6 @@ class ScriptEvaluator:
         except RegistrarError as exc:
             log.warning("script evaluator %s resource resolution failed: %s", self.name, exc)
             raise EvaluatorRuntimeError(f"script evaluator resource resolution failed: {exc}") from exc
-        run_env = {**os.environ, **self.env} if self.env is not None else None
         try:
             completed = self._runner(
                 argv,
@@ -384,7 +377,6 @@ class ScriptEvaluator:
                 check=False,
                 shell=False,
                 **({"cwd": cwd} if cwd is not None else {}),
-                **({"env": run_env} if run_env is not None else {}),
                 **no_window_kwargs(),
             )
         except subprocess.TimeoutExpired:
@@ -416,12 +408,8 @@ class ScriptEvaluatorRegistry:
     """Trusted selector -> fixed argv mapping for script evaluators."""
 
     def __init__(
-        self,
-        scripts: dict[str, Sequence[str]],
-        *,
-        timeout_seconds: float = 30.0,
+        self, scripts: dict[str, Sequence[str]], *, timeout_seconds: float = 30.0,
         cwd: str | None = None,
-        env: dict[str, str] | None = None,
     ):
         if not scripts:
             raise EvaluatorError("script evaluator registry requires a non-empty 'scripts' object")
@@ -451,24 +439,12 @@ class ScriptEvaluatorRegistry:
         except ValueError as exc:
             raise EvaluatorError(str(exc)) from exc
         self.cwd = cwd
-        normalized_env: dict[str, str] | None = None
-        if env is not None:
-            if not isinstance(env, dict) or any(
-                not isinstance(k, str) or not k or "\0" in k
-                or not isinstance(v, str) or "\0" in v
-                for k, v in env.items()
-            ):
-                raise EvaluatorError(
-                    "script evaluator 'env' must map non-empty strings to NUL-free strings"
-                )
-            normalized_env = dict(env)
-        self.env = normalized_env
 
     @classmethod
     def from_spec(cls, spec: dict[str, Any]) -> ScriptEvaluatorRegistry:
         if "rules" in spec:
             raise EvaluatorError("script evaluator registry cannot also define declarative 'rules'")
-        extra = sorted(set(spec) - {"scripts", "timeout_seconds", "cwd", "env"})
+        extra = sorted(set(spec) - {"scripts", "timeout_seconds", "cwd"})
         if extra:
             raise EvaluatorError(f"unknown script evaluator key(s): {extra}")
         timeout = spec.get("timeout_seconds", 30.0)
@@ -485,12 +461,7 @@ class ScriptEvaluatorRegistry:
         scripts = spec.get("scripts")
         if not isinstance(scripts, dict):
             raise EvaluatorError("script evaluator registry requires a 'scripts' object")
-        return cls(
-            scripts,
-            timeout_seconds=timeout_seconds,
-            cwd=spec.get("cwd"),
-            env=spec.get("env"),
-        )
+        return cls(scripts, timeout_seconds=timeout_seconds, cwd=spec.get("cwd"))
 
     def evaluator_for(
         self,
@@ -506,7 +477,6 @@ class ScriptEvaluatorRegistry:
             argv,
             timeout_seconds=self.timeout_seconds,
             cwd=self.cwd,
-            env=self.env,
             runner=runner,
         )
 
@@ -517,11 +487,24 @@ def load_evaluator(
     evaluator_ref: str | None = None,
     runner: Callable[..., Any] = subprocess.run,
 ) -> Any:
-    """Load a declarative or trusted-script evaluator from JSON spec data."""
+    """Load a declarative, built-in PR-service, or trusted-script evaluator."""
     if "rules" in spec and "scripts" in spec:
         raise EvaluatorError("evaluator spec cannot define both 'rules' and 'scripts'")
+    if "pr_service_reviewer" in spec and ("rules" in spec or "scripts" in spec):
+        raise EvaluatorError(
+            "evaluator spec cannot combine 'pr_service_reviewer' with 'rules' or 'scripts'"
+        )
     if "rules" in spec:
         return SpecEvaluator(spec)
+    if "pr_service_reviewer" in spec:
+        if sorted(set(spec) - {"pr_service_reviewer"}):
+            raise EvaluatorError(
+                f"unknown pr_service_reviewer evaluator wrapper key(s): "
+                f"{sorted(set(spec) - {'pr_service_reviewer'})}"
+            )
+        from .pr_service_reviewer_evaluator import PRServiceReviewerEvaluator
+
+        return PRServiceReviewerEvaluator.from_spec(spec["pr_service_reviewer"])
     registry = ScriptEvaluatorRegistry.from_spec(spec)
     if evaluator_ref is None:
         raise EvaluatorError("script evaluator specs require an evaluator_ref selector")
@@ -554,12 +537,12 @@ def load_registration_evaluator(
 def apply_decisions(
     decisions: Sequence[Decision],
     *,
-    creator: Callable[..., dict[str, Any]],
+    creator: Callable[..., dict],
     repo: str | None = None,
     task_id: str | None = None,
-    confirmer: Callable[..., dict[str, Any]] | None = None,
-    abandoner: Callable[..., dict[str, Any]] | None = None,
-) -> list[dict[str, Any]]:
+    confirmer: Callable[..., dict] | None = None,
+    abandoner: Callable[..., dict] | None = None,
+) -> list[dict]:
     """Execute decisions. ``creator`` is ``client.create``-shaped
     ``(title, **fields) -> task``; an :class:`Emit` calls it (stamping ``repo``
     when given). ``confirmer`` is ``client.confirm``-shaped
@@ -574,7 +557,7 @@ def apply_decisions(
     for :class:`Abandon`. A :class:`NoOp` records the skip. Returns a
     per-decision report.
     """
-    results: list[dict[str, Any]] = []
+    results: list[dict] = []
     for d in decisions:
         if isinstance(d, Emit):
             fields = dict(d.fields)
@@ -619,14 +602,14 @@ def apply_decisions(
 
 def evaluate_and_apply(
     evaluator: Any,
-    event: dict[str, Any],
+    event: dict,
     *,
-    creator: Callable[..., dict[str, Any]],
+    creator: Callable[..., dict],
     repo: str | None = None,
-    confirmer: Callable[..., dict[str, Any]] | None = None,
-    abandoner: Callable[..., dict[str, Any]] | None = None,
+    confirmer: Callable[..., dict] | None = None,
+    abandoner: Callable[..., dict] | None = None,
     apply: bool = True,
-) -> dict[str, Any]:
+) -> dict:
     """Evaluate ``event`` and (optionally) apply the decisions. Returns a report
     with the decisions and, when applied, their results."""
     decisions = evaluator.evaluate(event)

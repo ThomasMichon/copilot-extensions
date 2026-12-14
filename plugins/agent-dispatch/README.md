@@ -2057,22 +2057,18 @@ remaining provider boundaries:
   merge-or-close action path are still GitHub-shaped, and no live Azure
   DevOps or Gitea trigger/poll producer is wired yet.
 - `global:pr-reviewer` pairs `reviewer-loop` with a `pr_service:` block that
-  synthesizes `agent-pull-requests master emit-reviewer` (discovery,
-  `--check-retained` relevance, `--change-ref` side-load, and optional
-  `--steer-retained` wake) plus `master evaluate-reviewer` lifecycle
-  verification for both GitHub and Gitea repositories, leaving
-  `pool.body.charter` free for the consuming repo's own role/charter overlay.
-  **Provider-first rollout & rollback:** upgrade `agent-pull-requests` first so
-  the selected executable advertises `agent-pull-requests.master-cli-capabilities`
-  v1 (`emit-reviewer/v1`, `emit-reviewer-check-retained/v1`,
-  `evaluate-reviewer/v1`, and `emit-reviewer-steer-retained/v1` when
-  `steer_retained: true`) via `agent-pull-requests master capabilities --json`;
-  `agent-dispatch` probes the selected executing runtime (in the emitter's
-  resolved `cwd`/`env` context, cached by resolved binary `(mtime_ns, size)`
-  and never inside a SQLite transaction) before running a `pr-service` emitter
-  and refuses with an actionable upgrade error if `agent-pull-requests` is older
-  or rolled back. To roll back `agent-pull-requests`, remove or pause
-  `pr_service:` declarations first.
+  synthesizes a built-in `pr_service_reviewer` emitter and companion
+  `PRServiceReviewerEvaluator` inside `agent-dispatch` for both GitHub and Gitea
+  repositories, leaving `pool.body.charter` free for the consuming repo's own
+  role/charter overlay. `agent-pull-requests` remains strictly unaware of
+  `agent-dispatch`: the emitter subscribes directly to the `agent-pull-requests`
+  HTTP master endpoint (`agent-pull-requests.repository-cache/v1`:
+  `capabilities`, `subscribe`, `events`, `acknowledge`, `next-actions`, and
+  `audit`) and owns all task creation, retained-task steering, retained
+  relevance observation, and whole-goal submission verification directly through
+  `DispatchClient`. When pointed at an older HTTP master that has not yet
+  enabled `subscriptions`, the emitter degrades gracefully to cursor-pinned
+  `next-actions` polling unless `require_subscription: true` is declared.
 - For `global:backlog-triager`, `global:issue-reproducer`,
   `global:effort-builder`, and `global:effort-driver`, the shared recipe stops
   at the reusable lifecycle contract. The consuming repo still supplies its own
