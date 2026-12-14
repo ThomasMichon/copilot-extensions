@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
-from .admission import has_table, row_machine_matches
+from .admission import has_table, no_active_legacy_reservation_sql, row_machine_matches
 from .bridge_sync import (
     enqueue_core_v2_inbox_and_wake,
     format_closeout_inbox_body,
@@ -26,6 +26,7 @@ log = logging.getLogger("agent-dispatch.core-v2.closeout")
 _CLOSEOUT_REARM_NOTE_PREFIX = "closeout_rearmed:"
 _MAX_CLOSEOUT_COOLDOWN_S = 1800.0
 _MAX_CLOSEOUT_REARMS_PER_CYCLE = 8
+_CLOSEOUT_SCAN_PAGE_SIZE = 64
 
 
 def _is_finalize_fenced(conn: sqlite3.Connection, task_id: str, ts: float) -> bool:
@@ -73,20 +74,30 @@ def has_unacknowledged_closeout(conn: sqlite3.Connection, task_id: str) -> bool:
     return row is not None
 
 
-def _closeout_history(conn: sqlite3.Connection, task_id: str) -> tuple[int, float, bool]:
-    """Return ``(total_closeout_msgs, latest_closeout_ts, has_unconsumed)`` from ``task_inbox``."""
-    if not has_table(conn, "task_inbox"):
-        return 0, 0.0, False
+def _prior_closeout_rearm_count(conn: sqlite3.Connection, task_id: str) -> int:
+    """Count prior recovery redeliveries (``closeout_rearmed:%``) via ``idx_task_events_task``."""
+    if not has_table(conn, "task_events"):
+        return 0
     row = conn.execute(
-        "SELECT COUNT(*) AS n, "
-        "MAX(COALESCE(consumed_at, created_at, 0.0)) AS last_ts, "
+        "SELECT COUNT(*) AS n FROM task_events WHERE task_id = ? AND note LIKE ?",
+        (task_id, f"{_CLOSEOUT_REARM_NOTE_PREFIX}%"),
+    ).fetchone()
+    return int(row["n"]) if row is not None else 0
+
+
+def _closeout_inbox_state(conn: sqlite3.Connection, task_id: str) -> tuple[float, bool]:
+    """Return ``(latest_closeout_ts, has_unconsumed)`` from ``task_inbox``."""
+    if not has_table(conn, "task_inbox"):
+        return 0.0, False
+    row = conn.execute(
+        "SELECT MAX(COALESCE(consumed_at, created_at, 0.0)) AS last_ts, "
         "SUM(CASE WHEN consumed_at IS NULL THEN 1 ELSE 0 END) AS unconsumed "
         "FROM task_inbox WHERE task_id = ? AND kind = 'closeout'",
         (task_id,),
     ).fetchone()
     if row is None:
-        return 0, 0.0, False
-    return int(row["n"] or 0), float(row["last_ts"] or 0.0), bool(row["unconsumed"] or 0)
+        return 0.0, False
+    return float(row["last_ts"] or 0.0), bool(row["unconsumed"] or 0)
 
 
 def _extract_closeout_details(
@@ -135,9 +146,9 @@ def _extract_closeout_details(
     return reason, obs_ref, sender, owner, float(row["created_at"] or 0.0)
 
 
-def _effective_closeout_cooldown(base_cooldown: float, prior_count: int) -> float:
-    exp = min(max(prior_count - 1, 0), 4)
-    return min(_MAX_CLOSEOUT_COOLDOWN_S, float(base_cooldown) * (2**exp))
+def _effective_closeout_cooldown(base_cooldown: float, prior_rearms: int) -> float:
+    exp = min(max(int(prior_rearms), 0), 4)
+    return float(min(_MAX_CLOSEOUT_COOLDOWN_S, float(base_cooldown) * float(1 << exp)))
 
 
 def maybe_rearm_started_idle_closeout(
@@ -149,10 +160,11 @@ def maybe_rearm_started_idle_closeout(
 ) -> bool:
     """Handle an idle ``started`` task that has an unacknowledged relevance closeout.
 
+    Preserves closeout delivery's exception from lane-pause and new-work admission
+    gates while still honoring task holds, finalize-first fences, and governance.
     Returns ``True`` when closeout ownership holds the task out of ``idle_turn``
-    auto-suspension (either waiting for the retry cooldown or after re-enqueuing
-    a fresh closeout prompt). Returns ``False`` when no unacknowledged closeout
-    applies or the retry cap has been exhausted, letting normal suspension proceed.
+    auto-suspension; returns ``False`` when no unacknowledged closeout applies or
+    the retry cap has been exhausted, letting normal suspension proceed.
     """
     cooldown = supervisor._closeout_retry_cooldown_seconds
     max_redeliveries = supervisor._max_closeout_redeliveries
@@ -166,24 +178,21 @@ def maybe_rearm_started_idle_closeout(
             return True
         if _is_finalize_fenced(store._conn, task.id, ts):
             return True
-        prior_count, last_inbox_ts, has_unconsumed = _closeout_history(store._conn, task.id)
+        last_inbox_ts, has_unconsumed = _closeout_inbox_state(store._conn, task.id)
         if has_unconsumed:
             return True
-        if max_redeliveries is not None and prior_count >= max_redeliveries:
+        prior_rearms = _prior_closeout_rearm_count(store._conn, task.id)
+        if max_redeliveries is not None and prior_rearms >= max_redeliveries:
             return False
         details = _extract_closeout_details(store._conn, task.id)
         if details is None:
             return False
         reason, obs_ref, sender, closeout_owner, closeout_created_at = details
         anchor_ts = max(last_inbox_ts, closeout_created_at, float(task.round_started_at or 0.0))
-        if (ts - anchor_ts) < _effective_closeout_cooldown(cooldown, prior_count):
+        if (ts - anchor_ts) < _effective_closeout_cooldown(cooldown, prior_rearms):
             return True
 
-    if (
-        supervisor._is_paused()
-        or not supervisor._can_admit_task(task)
-        or not supervisor._governance_ready("pre-mutation:rearm-closeout")
-    ):
+    if not supervisor._governance_ready("pre-mutation:rearm-closeout"):
         return True
 
     with store._lock:
@@ -205,16 +214,17 @@ def maybe_rearm_started_idle_closeout(
             if details is None:
                 store._conn.execute("COMMIT")
                 return False
-            prior_count, last_inbox_ts, has_unconsumed = _closeout_history(store._conn, task.id)
+            last_inbox_ts, has_unconsumed = _closeout_inbox_state(store._conn, task.id)
             if has_unconsumed:
                 store._conn.execute("COMMIT")
                 return True
-            if max_redeliveries is not None and prior_count >= max_redeliveries:
+            prior_rearms = _prior_closeout_rearm_count(store._conn, task.id)
+            if max_redeliveries is not None and prior_rearms >= max_redeliveries:
                 store._conn.execute("COMMIT")
                 return False
             reason, obs_ref, sender, closeout_owner, closeout_created_at = details
             anchor_ts = max(last_inbox_ts, closeout_created_at, float(cur.round_started_at or 0.0))
-            if (ts - anchor_ts) < _effective_closeout_cooldown(cooldown, prior_count):
+            if (ts - anchor_ts) < _effective_closeout_cooldown(cooldown, prior_rearms):
                 store._conn.execute("COMMIT")
                 return True
             body = format_closeout_inbox_body(
@@ -242,14 +252,14 @@ def maybe_rearm_started_idle_closeout(
                     from_status=cur.status.value,
                     to_status=cur.status.value,
                     worker=supervisor._supervisor_id,
-                    note=f"{_CLOSEOUT_REARM_NOTE_PREFIX}attempt={prior_count + 1}",
+                    note=f"{_CLOSEOUT_REARM_NOTE_PREFIX}attempt={prior_rearms + 1}",
                 )
                 store._conn.execute("COMMIT")
                 report.rearmed_closeouts.append(task.id)
                 log.info(
-                    "Re-enqueued stalled closeout for idle started task %s (attempt %d)",
+                    "Re-enqueued stalled closeout for idle started task %s (redelivery %d)",
                     task.id,
-                    prior_count + 1,
+                    prior_rearms + 1,
                 )
                 return True
             store._conn.execute("COMMIT")
@@ -271,12 +281,14 @@ def _list_stalled_suspended_closeout_candidates(
     cooldown_seconds: float,
     max_redeliveries: int | None,
     now: float,
-) -> list[str]:
-    """Preselect suspended V2 tasks with unacknowledged closeouts and no pending inbox closeout."""
+    after_task_id: str = "",
+) -> tuple[list[str], str]:
+    """Scan one bounded page of unacknowledged closeouts in PK order; return ``(ids, next_cursor)``."""
     if not has_table(conn, "task_relevance_closeouts") or not has_table(conn, "task_inbox"):
-        return []
+        return [], ""
     label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
     v2_sql = "AND COALESCE(tasks.core_v2_managed, 0) = 1 " if only_v2_managed else ""
+    legacy_sql = no_active_legacy_reservation_sql(conn, "tasks")
     cleanup_sql = _pending_cleanup_exclusion_sql(conn, "tasks")
     fence_sql = ""
     fence_params: tuple[Any, ...] = ()
@@ -284,94 +296,88 @@ def _list_stalled_suspended_closeout_candidates(
         fence_sql = (
             "AND NOT EXISTS ("
             "  SELECT 1 FROM task_relevance_finalize_first f "
-            "  WHERE f.task_id = tasks.id "
+            "  WHERE f.task_id = c.task_id "
             "    AND (f.state = 'unknown' OR (f.state = 'fenced' AND f.expires_at > ?))"
             ") "
         )
         fence_params = (now,)
     max_sql = ""
     max_params: tuple[Any, ...] = ()
-    if max_redeliveries is not None:
+    if max_redeliveries is not None and has_table(conn, "task_events"):
         max_sql = (
-            "AND (SELECT COUNT(*) FROM task_inbox ti "
-            "     WHERE ti.task_id = tasks.id AND ti.kind = 'closeout') < ? "
+            "AND (SELECT COUNT(*) FROM task_events te "
+            "     WHERE te.task_id = c.task_id AND te.note LIKE ?) < ? "
         )
-        max_params = (int(max_redeliveries),)
-    page_size = _MAX_CLOSEOUT_REARMS_PER_CYCLE * 4
+        max_params = (f"{_CLOSEOUT_REARM_NOTE_PREFIX}%", int(max_redeliveries))
+
+    # Drive strictly from task_relevance_closeouts' PRIMARY KEY(task_id) via CROSS JOIN so
+    # empty-closeout cycles never scan tasks and pagination performs zero temp sorts.
+    rows = conn.execute(
+        "SELECT c.task_id AS id, tasks.target_machine, tasks.updated_at, c.created_at AS closeout_at "
+        "FROM task_relevance_closeouts c "
+        "CROSS JOIN tasks ON tasks.id = c.task_id "
+        "WHERE c.acknowledgement IS NULL "
+        "AND c.task_id > ? "
+        "AND tasks.status = 'suspended' "
+        "AND tasks.hold_reason IS NULL "
+        "AND tasks.pending_closeout_delivery_key IS NULL "
+        "AND COALESCE(tasks.core_v2_managed, 0) = 1 "
+        "AND (? IS NULL OR tasks.repo = ?) "
+        "AND (? IS NULL OR tasks.target = ? OR tasks.target IS NULL) "
+        f"{v2_sql}"
+        f"{legacy_sql}"
+        f"{cleanup_sql}"
+        f"{fence_sql}"
+        f"{max_sql}"
+        f"{label_sql} "
+        "AND NOT EXISTS ("
+        "  SELECT 1 FROM task_inbox ti "
+        "  WHERE ti.task_id = c.task_id AND ti.kind = 'closeout' AND ti.consumed_at IS NULL"
+        ") "
+        "ORDER BY c.task_id ASC "
+        "LIMIT ?",
+        (
+            after_task_id,
+            repo,
+            repo,
+            target,
+            target,
+            *fence_params,
+            *max_params,
+            *label_params,
+            _CLOSEOUT_SCAN_PAGE_SIZE,
+        ),
+    ).fetchall()
+    if not rows:
+        # Wrap cursor back to start if we hit the tail from a nonzero cursor.
+        return [], ""
     selected: list[str] = []
-    cursor_ts: float | None = None
-    cursor_id = ""
-    while len(selected) < _MAX_CLOSEOUT_REARMS_PER_CYCLE:
-        cursor_sql = (
-            "AND (COALESCE(tasks.updated_at, 0.0) > ? "
-            "     OR (COALESCE(tasks.updated_at, 0.0) = ? AND tasks.id > ?)) "
-            if cursor_ts is not None
-            else ""
+    last_seen = ""
+    for row in rows:
+        tid = str(row["id"])
+        last_seen = tid
+        if not row_machine_matches(row["target_machine"], machine):
+            continue
+        if not is_core_v2_managed_task(conn, tid):
+            continue
+        last_inbox_ts, has_unconsumed = _closeout_inbox_state(conn, tid)
+        if has_unconsumed:
+            continue
+        prior_rearms = _prior_closeout_rearm_count(conn, tid)
+        if max_redeliveries is not None and prior_rearms >= max_redeliveries:
+            continue
+        anchor_ts = max(
+            last_inbox_ts,
+            float(row["closeout_at"] or 0.0),
+            float(row["updated_at"] or 0.0),
         )
-        cursor_params: tuple[Any, ...] = (
-            (cursor_ts, cursor_ts, cursor_id) if cursor_ts is not None else ()
-        )
-        rows = conn.execute(
-            "SELECT tasks.id, tasks.target_machine, tasks.updated_at, c.created_at AS closeout_at "
-            "FROM tasks "
-            "JOIN task_relevance_closeouts c ON c.task_id = tasks.id "
-            "WHERE tasks.status = 'suspended' "
-            "AND c.acknowledgement IS NULL "
-            "AND tasks.hold_reason IS NULL "
-            "AND tasks.pending_closeout_delivery_key IS NULL "
-            "AND COALESCE(tasks.core_v2_managed, 0) = 1 "
-            "AND (? IS NULL OR tasks.repo = ?) "
-            "AND (? IS NULL OR tasks.target = ? OR tasks.target IS NULL) "
-            f"{v2_sql}"
-            f"{cleanup_sql}"
-            f"{fence_sql}"
-            f"{max_sql}"
-            f"{label_sql} "
-            f"{cursor_sql}"
-            "AND NOT EXISTS ("
-            "  SELECT 1 FROM task_inbox ti "
-            "  WHERE ti.task_id = tasks.id AND ti.kind = 'closeout' AND ti.consumed_at IS NULL"
-            ") "
-            "ORDER BY COALESCE(tasks.updated_at, 0.0) ASC, tasks.id ASC "
-            "LIMIT ?",
-            (
-                repo,
-                repo,
-                target,
-                target,
-                *fence_params,
-                *max_params,
-                *label_params,
-                *cursor_params,
-                page_size,
-            ),
-        ).fetchall()
-        if not rows:
-            break
-        for row in rows:
-            if not row_machine_matches(row["target_machine"], machine):
-                continue
-            tid = str(row["id"])
-            prior_count, last_inbox_ts, has_unconsumed = _closeout_history(conn, tid)
-            if has_unconsumed:
-                continue
-            if max_redeliveries is not None and prior_count >= max_redeliveries:
-                continue
-            anchor_ts = max(
-                last_inbox_ts,
-                float(row["closeout_at"] or 0.0),
-                float(row["updated_at"] or 0.0),
-            )
-            if (now - anchor_ts) < _effective_closeout_cooldown(cooldown_seconds, prior_count):
-                continue
-            selected.append(tid)
-            if len(selected) >= _MAX_CLOSEOUT_REARMS_PER_CYCLE:
-                break
-        if len(rows) < page_size:
-            break
-        cursor_ts = float(rows[-1]["updated_at"] or 0.0)
-        cursor_id = str(rows[-1]["id"])
-    return selected
+        if (now - anchor_ts) < _effective_closeout_cooldown(cooldown_seconds, prior_rearms):
+            continue
+        selected.append(tid)
+        if len(selected) >= _MAX_CLOSEOUT_REARMS_PER_CYCLE:
+            return selected, last_seen
+    next_cursor = last_seen if len(rows) >= _CLOSEOUT_SCAN_PAGE_SIZE else ""
+    return selected, next_cursor
 
 
 def rearm_stalled_suspended_closeouts(
@@ -387,14 +393,16 @@ def rearm_stalled_suspended_closeouts(
     max_redeliveries: int | None = 5,
     cli_authority_flag: str | None = None,
     bridge_ready_fn: Callable[[], bool] | None = None,
+    scan_cursor: list[str] | None = None,
     now: float | None = None,
 ) -> list[str]:
     """Wake suspended V2 tasks whose relevance closeout went unacknowledged after cooldown."""
     if cooldown_seconds is None or cooldown_seconds < 0.0:
         return []
     ts = time.time() if now is None else float(now)
+    start_cursor = scan_cursor[0] if scan_cursor else ""
     with store._lock:
-        eligible = _list_stalled_suspended_closeout_candidates(
+        eligible, next_cursor = _list_stalled_suspended_closeout_candidates(
             store._conn,
             repo=repo,
             target=target,
@@ -404,7 +412,23 @@ def rearm_stalled_suspended_closeouts(
             cooldown_seconds=float(cooldown_seconds),
             max_redeliveries=max_redeliveries,
             now=ts,
+            after_task_id=start_cursor,
         )
+        if not eligible and start_cursor:
+            eligible, next_cursor = _list_stalled_suspended_closeout_candidates(
+                store._conn,
+                repo=repo,
+                target=target,
+                machine=machine,
+                labels=labels,
+                only_v2_managed=only_v2_managed,
+                cooldown_seconds=float(cooldown_seconds),
+                max_redeliveries=max_redeliveries,
+                now=ts,
+                after_task_id="",
+            )
+    if scan_cursor is not None:
+        scan_cursor[0] = next_cursor
     if not eligible:
         return []
     if bridge_ready_fn is not None:
@@ -436,16 +460,17 @@ def rearm_stalled_suspended_closeouts(
                 if details is None:
                     store._conn.execute("COMMIT")
                     continue
-                prior_count, last_inbox_ts, has_unconsumed = _closeout_history(store._conn, tid)
+                last_inbox_ts, has_unconsumed = _closeout_inbox_state(store._conn, tid)
                 if has_unconsumed:
                     store._conn.execute("COMMIT")
                     continue
-                if max_redeliveries is not None and prior_count >= max_redeliveries:
+                prior_rearms = _prior_closeout_rearm_count(store._conn, tid)
+                if max_redeliveries is not None and prior_rearms >= max_redeliveries:
                     store._conn.execute("COMMIT")
                     continue
                 reason, obs_ref, sender, closeout_owner, closeout_created_at = details
                 anchor_ts = max(last_inbox_ts, closeout_created_at, float(cur.updated_at or 0.0))
-                if (ts - anchor_ts) < _effective_closeout_cooldown(float(cooldown_seconds), prior_count):
+                if (ts - anchor_ts) < _effective_closeout_cooldown(float(cooldown_seconds), prior_rearms):
                     store._conn.execute("COMMIT")
                     continue
                 body = format_closeout_inbox_body(
@@ -473,7 +498,7 @@ def rearm_stalled_suspended_closeouts(
                         from_status=TaskStatusV2.SUSPENDED.value,
                         to_status=TaskStatusV2.QUEUED.value,
                         worker=supervisor_id,
-                        note=f"{_CLOSEOUT_REARM_NOTE_PREFIX}attempt={prior_count + 1}",
+                        note=f"{_CLOSEOUT_REARM_NOTE_PREFIX}attempt={prior_rearms + 1}",
                     )
                     store._conn.execute("COMMIT")
                     rearmed.append(tid)
@@ -504,6 +529,7 @@ def run_closeout_recovery_pass(supervisor: Any, *, ts: float, report: Any) -> No
         supervisor._dead_letter_health_next_probe = ts + min(300.0, 15.0 * (2 ** min(fails - 1, 5)))
         return False
 
+    cursor_box = [str(getattr(supervisor, "_closeout_scan_cursor", ""))]
     report.rearmed_closeouts.extend(
         rearm_stalled_suspended_closeouts(
             supervisor._store,
@@ -517,6 +543,8 @@ def run_closeout_recovery_pass(supervisor: Any, *, ts: float, report: Any) -> No
             max_redeliveries=supervisor._max_closeout_redeliveries,
             cli_authority_flag=supervisor._cli_authority_flag,
             bridge_ready_fn=_probe_bridge_health,
+            scan_cursor=cursor_box,
             now=ts,
         )
     )
+    supervisor._closeout_scan_cursor = cursor_box[0]

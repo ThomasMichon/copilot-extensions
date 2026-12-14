@@ -165,6 +165,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
         )
         self._dead_letter_health_next_probe: float = 0.0
         self._dead_letter_health_failures: int = 0
+        self._closeout_scan_cursor: str = ""
         self._idle_nudge_cooldown_seconds = 180.0
         self._max_idle_nudges = 3
         self._idle_nudge_last: dict[str, float] = {}
@@ -554,6 +555,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                             if fresh_att is not None:
                                 att = fresh_att
                             pending_inbox = self._store.peek_unconsumed_inbox(task.id)
+                            bridge_state = "running"
 
                     if task.pending_delivery_key is not None or pending_inbox:
                         can_deliver = admitted_now or (

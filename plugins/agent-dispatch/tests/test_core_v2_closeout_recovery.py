@@ -301,9 +301,9 @@ def test_closeout_rearm_respects_holds_fences_acks_and_backlog_pagination_and_in
             if i < 20:
                 for k in range(2):
                     store._conn.execute(
-                        "INSERT INTO task_inbox (task_id, kind, sender, body, created_at, consumed_at) "
-                        "VALUES (?, 'closeout', 'rel', 'old', ?, ?)",
-                        (ti.id, 16.0 + k, 17.0 + k),
+                        "INSERT INTO task_events (task_id, ts, from_status, to_status, worker, note) "
+                        "VALUES (?, ?, 'suspended', 'queued', 'sup-1', ?)",
+                        (ti.id, 16.0 + k, f"closeout_rearmed:attempt={k + 1}"),
                     )
             elif 28 <= i < 32:
                 store._conn.execute(
@@ -345,3 +345,139 @@ def test_flush_deferred_core_v2_closeout_reads_task_relevance_key(tmp_path: Path
         assert "The authoritative PR is merged" in row["body"]
         assert "gitea-pr:org/repo#99:sha" in row["body"]
     store.close()
+
+
+def test_closeout_redelivery_budget_excludes_initial_delivery_and_bypasses_pause_for_started_worker(
+        tmp_path: Path,
+) -> None:
+        """max_closeout_redeliveries=1 permits one recovery redelivery after the initial delivery,
+        and attached started workers still re-arm closeout while the lane is paused or admission-closed."""
+        store = TaskStoreV2(tmp_path / "tasks.db")
+        bridge = _CloseoutFakeBridge()
+        paused_flag = [False]
+        admit_flag = [True]
+        sup = SupervisorV2(
+            store=store,
+            bridge=bridge,
+            supervisor_id="sup-1",
+            repo="org/repo",
+            target="reviewer",
+            auto_suspend_on_idle=True,
+            idle_suspend_grace_seconds=5.0,
+            paused=lambda: paused_flag[0],
+            task_admission_check=lambda _t: admit_flag[0],
+            closeout_retry_cooldown_seconds=60.0,
+            max_closeout_redeliveries=1,
+        )
+        t = store.create_task(repo="org/repo", dedup_key="pr:paused", prompt="review", now=100.0).task
+        sup.run_cycle(now=100.0)
+        att = store.active_attachment(t.id)
+        assert att is not None
+
+        # Seed initial closeout delivery (NOT a recovery re-arm).
+        _seed_closeout(store, t.id, created_at=120.0)
+        with store._lock:
+            store._conn.execute(
+                "INSERT INTO task_inbox (task_id, kind, sender, body, created_at, consumed_at, consumed_by) "
+                "VALUES (?, 'closeout', 'rel', 'initial', 120.0, 125.0, 'sup-1')",
+                (t.id,),
+            )
+            store._conn.commit()
+
+        # Pause lane AND close new-work admission while the worker goes idle past cooldown.
+        paused_flag[0] = True
+        admit_flag[0] = False
+        bridge.sessions[att.bridge_session_id] = "idle"
+        r1 = sup.run_cycle(now=200.0)
+        assert r1.rearmed_closeouts == [t.id]
+        assert r1.auto_suspended == []
+        # Next cycle delivers closeout-only inbox even while paused, without auto-suspending!
+        r2 = sup.run_cycle(now=205.0)
+        assert r2.delivered_steers == [t.id]
+        assert r2.auto_suspended == []
+
+        # Once the 1 recovery redelivery budget is spent, going idle again lets auto-suspend release the slot.
+        bridge.sessions[att.bridge_session_id] = "idle"
+        r3 = sup.run_cycle(now=400.0)
+        assert r3.rearmed_closeouts == []
+        assert r3.auto_suspended == [t.id]
+        store.close()
+
+
+def test_legacy_reservation_prefix_does_not_starve_and_empty_closeouts_never_scan_tasks(
+        tmp_path: Path,
+) -> None:
+        """Active legacy spawn_reservations on core_v2_managed=1 rows never starve later closeouts,
+        and candidate selection drives from task_relevance_closeouts without scanning tasks or sorting."""
+        store = TaskStoreV2(tmp_path / "tasks.db")
+        with store._lock:
+            _ensure_relevance_tables(store._conn)
+            store._conn.execute(
+                "CREATE TABLE IF NOT EXISTS spawn_reservations ("
+                "task_id TEXT NOT NULL, state TEXT NOT NULL, native_release_pending INTEGER DEFAULT 0)"
+            )
+            # Verify query plan drives from task_relevance_closeouts PK without SCAN tasks or temp sort.
+            plan = " ".join(
+                str(r["detail"])
+                for r in store._conn.execute(
+                    "EXPLAIN QUERY PLAN "
+                    "SELECT c.task_id FROM task_relevance_closeouts c "
+                    "CROSS JOIN tasks ON tasks.id = c.task_id "
+                    "WHERE c.acknowledgement IS NULL AND c.task_id > '' AND tasks.status = 'suspended' "
+                    "ORDER BY c.task_id ASC LIMIT 64"
+                ).fetchall()
+            )
+            assert "SCAN tasks" not in plan
+            assert "USE TEMP B-TREE" not in plan
+
+        bridge = _CloseoutFakeBridge()
+        sup = SupervisorV2(
+            store=store,
+            bridge=bridge,
+            supervisor_id="sup-1",
+            repo="org/repo",
+            target="reviewer",
+            closeout_retry_cooldown_seconds=60.0,
+        )
+
+        # Empty closeouts table with suspended backlog -> fast no-op.
+        t_plain = store.create_task(repo="org/repo", dedup_key="pr:plain", prompt="p", now=10.0).task
+        with store._lock:
+            store._conn.execute("UPDATE tasks SET status='suspended', updated_at=10.0 WHERE id=?", (t_plain.id,))
+            store._conn.commit()
+        assert sup.run_cycle(now=500.0).rearmed_closeouts == []
+
+        # Create 10 older core_v2_managed=1 rows with active legacy spawn_reservations ahead of 1 eligible task.
+        legacy_ids: list[str] = []
+        for i in range(10):
+            tid = f"000-legacy-{i:02d}"
+            legacy_ids.append(tid)
+            with store._lock:
+                store._conn.execute(
+                    "INSERT INTO tasks (id, repo, dedup_key, status, prompt, payload, core_v2_managed, "
+                    " created_at, updated_at) VALUES (?, 'org/repo', ?, 'suspended', 'p', '{}', 1, 10.0, 10.0)",
+                    (tid, f"pr:leg:{i}"),
+                )
+                store._conn.execute(
+                    "INSERT INTO spawn_reservations (task_id, state, native_release_pending) "
+                    "VALUES (?, 'cold', 0)",
+                    (tid,),
+                )
+                store._conn.commit()
+            _seed_closeout(store, tid, created_at=10.0)
+
+        elig_id = "zzz-eligible-01"
+        with store._lock:
+            store._conn.execute(
+                "INSERT INTO tasks (id, repo, dedup_key, status, prompt, payload, core_v2_managed, "
+                " created_at, updated_at) VALUES (?, 'org/repo', 'pr:elig', 'suspended', 'p', '{}', 1, 20.0, 20.0)",
+                (elig_id,),
+            )
+            store._conn.commit()
+        _seed_closeout(store, elig_id, created_at=20.0)
+
+        rep = sup.run_cycle(now=500.0)
+        assert rep.rearmed_closeouts == [elig_id]
+        for lid in legacy_ids:
+            assert store.get_task(lid).status is TaskStatusV2.SUSPENDED  # type: ignore[union-attr]
+        store.close()
