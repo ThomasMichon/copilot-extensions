@@ -62,6 +62,7 @@ from .task_authority import (
 )
 from .queue_dedup import DedupConflictError
 from .steering import SteeringError, steer_request_fingerprint, steer_wake_message
+from .task_execution import KeyedCreateConflictError
 
 # Heartbeats and activity still wake subscribers but are not state transitions.
 _NO_TELEMETRY_EVENT_TYPES = frozenset({"task.heartbeat", "task.activity_updated"})
@@ -277,7 +278,7 @@ def register_task_routes(
             raise HTTPException(
                 status_code=status, detail=exc.detail(operation="create")
             ) from exc
-        except DedupConflictError as exc:
+        except (DedupConflictError, KeyedCreateConflictError) as exc:
             raise HTTPException(status_code=409, detail=exc.detail()) from exc
         except WorkerAdmissionInhibited as exc:
             raise HTTPException(status_code=409, detail=exc.detail()) from exc

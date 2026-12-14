@@ -813,59 +813,24 @@ def test_dispatch_round2_scope_completed_dedup_spawn_deferred_claims_and_peer_bo
 
     monkeypatch.setattr(cli, "_do_spawn", fake_do_spawn)
     # Attempt 1: task is created, then `reserve_spawn` raises DispatchError(503) -> SystemExit(1)
+    sp_argv = [
+        "create", "Retryable spawn", "--prompt", "Start worker",
+        "--spawn", "--async", "--key", "sp-retry-k1",
+    ]
     with pytest.raises(SystemExit) as sp_fail:
-        cli.main(
-            [
-                "create",
-                "Retryable spawn",
-                "--prompt",
-                "Start worker",
-                "--spawn",
-                "--async",
-                "--key",
-                "sp-retry-k1",
-            ]
-        )
+        cli.main(sp_argv)
     assert sp_fail.value.code == 1
     capsys.readouterr()
     assert q_client.reserve_attempts == 1 and do_spawn_calls == []
 
     # Attempt 2: preserves created task identity AND retries `_spawn_worker_for` to completion:
-    assert (
-        cli.main(
-            [
-                "create",
-                "Retryable spawn",
-                "--prompt",
-                "Start worker",
-                "--spawn",
-                "--async",
-                "--key",
-                "sp-retry-k1",
-            ]
-        )
-        == 0
-    )
+    assert cli.main(sp_argv) == 0
     sp_retry_out = json.loads(capsys.readouterr().out)
     assert sp_retry_out["replayed"] is True
     assert q_client.reserve_attempts == 2 and do_spawn_calls == [sp_retry_out["id"]]
 
     # Attempt 3: receipt is completed, so cached replay returns immediately without re-spawning:
-    assert (
-        cli.main(
-            [
-                "create",
-                "Retryable spawn",
-                "--prompt",
-                "Start worker",
-                "--spawn",
-                "--async",
-                "--key",
-                "sp-retry-k1",
-            ]
-        )
-        == 0
-    )
+    assert cli.main(sp_argv) == 0
     capsys.readouterr()
     assert q_client.reserve_attempts == 2 and len(do_spawn_calls) == 1
 
@@ -906,7 +871,8 @@ def test_dispatch_round2_scope_completed_dedup_spawn_deferred_claims_and_peer_bo
             return res
 
     no_disp_store: dict[str, dict[str, Any]] = {}
-    monkeypatch.setattr(cli, "_client", lambda *_a, **_k: _NoDispositionHeaderClient(no_disp_store))
+    no_disp_client = _NoDispositionHeaderClient(no_disp_store)
+    monkeypatch.setattr(cli, "_client", lambda *_a, **_k: no_disp_client)
     monkeypatch.setenv(CE_JOB_ID, "job-nodisp-1")
     assert cli.main(["create", "Unknown disp", "--prompt", "Run", "--key", "nodisp-k1"]) == 0
     nodisp_out = json.loads(capsys.readouterr().out)
@@ -914,5 +880,103 @@ def test_dispatch_round2_scope_completed_dedup_spawn_deferred_claims_and_peer_bo
     job_ledger = JobLedger(db_path=default_jobs_db_path())
     assert [a for a in job_ledger.list_artifacts(job_id="job-nodisp-1")] == []
     monkeypatch.delenv(CE_JOB_ID, raising=False)
+
+    # 12. Two-host interleaving where Host A creates + completes before Host B's POST:
+    #     coordinator's `BEGIN IMMEDIATE` `keyed_create_requests` replays identical `--key`
+    #     across terminal states, rejects conflicting `--key` with HTTP 409 (exit 2), and
+    #     preserves live-only reuse for ordinary unkeyed `--dedup-key`:
+    from agent_dispatch.task_execution import KeyedCreateConflictError
+
+    class _InterleavedHostBClient(_RealQueueBackedClient):
+        def __init__(self, q: TaskQueue) -> None:
+            super().__init__(q)
+            self._preflight_done = False
+
+        def lookup_dedup(self, dedup_key: str, *, repo: str | None) -> list[dict[str, Any]]:
+            del dedup_key, repo
+            self._preflight_done = True
+            return []
+
+        def list(self, **_kw: Any) -> builtins.list[dict[str, Any]]:
+            return []
+
+        def create(self, title: str, **kwargs: Any) -> dict[str, Any]:
+            live_miss = self._q.lookup_dedup("race-fin-k1", repo=kwargs.get("repo")) is None
+            if self._preflight_done and live_miss:
+                # Simulate Host A creating and completing `race-fin-k1` after Host B's preflight!
+                existing_rows = self._q.list(repo=kwargs.get("repo"), status="completed")
+                if not any(r.dedup_key == "race-fin-k1" for r in existing_rows):
+                    host_a_ci = {
+                        "keyed": True,
+                        "proposed": False,
+                        "claim": False,
+                        "claim_as": None,
+                        "supersede_exclusive_key": False,
+                        "spawn": False,
+                    }
+                    t_a = self._q.create_outcome(
+                        "Interleaved task",
+                        repo=kwargs.get("repo"),
+                        prompt="Same prompt",
+                        dedup_key="race-fin-k1",
+                        creation_intent=host_a_ci,
+                    ).task
+                    self._q.claim_one("host-a:wt-a", task_id=t_a.id)
+                    self._q.start(t_a.id, worker_id="host-a:wt-a")
+                    self._q.complete(t_a.id, worker_id="host-a:wt-a", result={"summary": "done"})
+            try:
+                return super().create(title, **kwargs)
+            except KeyedCreateConflictError as exc:
+                raise DispatchError(409, json.dumps(exc.detail())) from exc
+
+    inter_client = _InterleavedHostBClient(real_q)
+    monkeypatch.setattr(cli, "_client", lambda *_a, **_k: inter_client)
+    for db_file in durable.rglob("*.sqlite3*"):
+        db_file.unlink()
+
+    # Identical parameters replay `t_a` (`replayed: true`, `created: false`) without duplicate row:
+    assert (
+        cli.main(["create", "Interleaved task", "--prompt", "Same prompt", "--key", "race-fin-k1"])
+        == 0
+    )
+    inter_out = json.loads(capsys.readouterr().out)
+    assert inter_out["replayed"] is True and inter_out["created"] is False
+    all_fin = [
+        r
+        for st in ("completed", "queued")
+        for r in real_q.list(repo="https://github.com/acme/control.git", status=st)
+        if r.dedup_key == "race-fin-k1"
+    ]
+    assert len(all_fin) == 1
+
+    # Conflicting parameters on Host C after preflight miss fail closed via 409 (exit 2):
+    for db_file in durable.rglob("*.sqlite3*"):
+        db_file.unlink()
+    assert (
+        cli.main(
+            ["create", "Interleaved task", "--prompt", "CHANGED PROMPT", "--key", "race-fin-k1"]
+        )
+        == 2
+    )
+    capsys.readouterr()
+
+    # Ordinary unkeyed `--dedup-key` preserves live-only reuse once prior task is completed:
+    d1 = real_q.create_outcome(
+        "Live-only dedup",
+        repo="https://github.com/acme/control.git",
+        prompt="v1",
+        dedup_key="live-only-d1",
+    ).task
+    real_q.claim_one("host-a:wt-a", task_id=d1.id)
+    real_q.start(d1.id, worker_id="host-a:wt-a")
+    real_q.complete(d1.id, worker_id="host-a:wt-a", result={"summary": "done"})
+    d2 = real_q.create_outcome(
+        "Live-only dedup",
+        repo="https://github.com/acme/control.git",
+        prompt="v2",
+        dedup_key="live-only-d1",
+    ).task
+    assert d2.id != d1.id and d2.status == "queued"
+
 
 

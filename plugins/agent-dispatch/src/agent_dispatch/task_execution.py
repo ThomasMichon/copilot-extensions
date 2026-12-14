@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from .queue_records import Status, TaskError
@@ -66,12 +67,138 @@ def creation_contract_fields(
     return fields
 
 
+def validate_create_scalars(
+    *,
+    status: str,
+    standing_parent_id: str | None,
+    category: str,
+    execution_mode_val: str,
+    require_verification: bool,
+    exclusive_key: str | None,
+    supersede_exclusive_key: bool,
+) -> str | None:
+    if status not in (Status.QUEUED, Status.PROPOSED):
+        raise TaskError(f"new task must be 'queued' or 'proposed', not {status!r}")
+    if standing_parent_id is not None and (
+        not isinstance(standing_parent_id, str)
+        or not standing_parent_id
+        or standing_parent_id != standing_parent_id.strip()
+        or len(standing_parent_id) > 1024
+    ):
+        raise TaskError("standing_parent_id must be a bounded task id")
+    from .task_categories import category_value
+
+    category_value(category)
+    execution_mode(execution_mode_val)
+    if not isinstance(require_verification, bool):
+        raise TaskError("require_verification must be true/false")
+    if exclusive_key is not None:
+        exclusive_key = exclusive_key.strip() or None
+    if supersede_exclusive_key and exclusive_key is None:
+        raise TaskError("supersede_exclusive_key requires a non-empty exclusive_key")
+    return exclusive_key
+
+
+class KeyedCreateConflictError(TaskError):
+    """A ``--key`` create collided with an existing task having different parameters."""
+
+    def __init__(self, repo: str, idem_key: str, task_id: str) -> None:
+        self.repo = repo
+        self.idem_key = idem_key
+        self.task_id = task_id
+        super().__init__(
+            f"idempotency key {idem_key!r} in repo {repo!r} was already used "
+            f"with different parameters (task {task_id!r})"
+        )
+
+    def detail(self) -> dict[str, object]:
+        return {
+            "code": "idempotency_key_conflict",
+            "message": str(self),
+            "repo": self.repo,
+            "idem_key": self.idem_key,
+            "task_id": self.task_id,
+        }
+
+
+def build_keyed_fingerprint(
+    *,
+    repo: str,
+    title: str,
+    prompt: str,
+    category: str,
+    execution_mode: str,
+    status: str,
+    requires: Sequence[str],
+    excludes: Sequence[str],
+    affinity: Mapping[str, str] | None,
+    labels: Sequence[str] | None,
+    payload_ref: str | None,
+    payload_inline: str | None,
+    target_machine: str | None,
+    target_worktree: str | None,
+    target_repo: str | None,
+    source: str | None,
+    origin_ref: str | None,
+    evaluator_ref: str | None,
+    exclusive_key: str | None,
+    supersede_exclusive_key: bool,
+    goal: str | None,
+    done_criteria: str | None,
+    require_verification: bool,
+    standing_parent_id: str | None,
+    not_before: float,
+    claim_as: str | None,
+    creation_intent: Mapping[str, object] | None,
+) -> str:
+    payload_digest = (
+        hashlib.sha256(payload_inline.encode("utf-8")).hexdigest()
+        if payload_inline is not None
+        else None
+    )
+    basis = {
+        "repo": repo,
+        "title": title,
+        "prompt": prompt,
+        "category": category,
+        "execution_mode": execution_mode,
+        "proposed": status == Status.PROPOSED,
+        "requires": list(requires),
+        "excludes": list(excludes),
+        "affinity": dict(affinity or {}),
+        "labels": list(labels or ()),
+        "payload_ref": payload_ref,
+        "payload_sha256": payload_digest,
+        "target_machine": target_machine,
+        "target_worktree": target_worktree,
+        "target_repo": target_repo,
+        "source": source,
+        "origin_ref": origin_ref,
+        "evaluator_ref": evaluator_ref,
+        "exclusive_key": exclusive_key,
+        "supersede_exclusive_key": bool(supersede_exclusive_key),
+        "goal": goal,
+        "done_criteria": done_criteria,
+        "require_verification": bool(require_verification),
+        "standing_parent_id": standing_parent_id,
+        "not_before": round(float(not_before or 0.0), 6),
+        "claim": bool(claim_as and status == Status.QUEUED),
+        "claim_as": claim_as if (claim_as and status == Status.QUEUED) else None,
+        "spawn": bool(creation_intent.get("spawn", False))
+        if isinstance(creation_intent, Mapping)
+        else False,
+    }
+    encoded = json.dumps(basis, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def encode_creation_intent(
     *,
     status: str,
     claim_as: str | None,
     supersede_exclusive_key: bool,
     extra: Mapping[str, object] | None = None,
+    coord_fingerprint: str | None = None,
 ) -> str:
     """Serialize normalized creation-mode options for cross-machine reconciliation."""
     stored: dict[str, object] = {
@@ -81,6 +208,8 @@ def encode_creation_intent(
         "supersede_exclusive_key": bool(supersede_exclusive_key),
         "spawn": bool(extra.get("spawn", False)) if isinstance(extra, Mapping) else False,
     }
+    if coord_fingerprint:
+        stored["coordinator_fingerprint"] = coord_fingerprint
     if isinstance(extra, Mapping):
         req_fp = extra.get("request_fingerprint")
         if isinstance(req_fp, str) and req_fp:
@@ -88,7 +217,91 @@ def encode_creation_intent(
     return json.dumps(stored, sort_keys=True)
 
 
+def resolve_keyed_create_in_txn(
+    conn: sqlite3.Connection,
+    *,
+    repo: str,
+    dedup_key: str | None,
+    creation_intent: Mapping[str, object] | None,
+    coord_fp: str,
+) -> tuple[Task | None, bool]:
+    """Enforce all-state keyed identity and parameter matching inside ``BEGIN IMMEDIATE``."""
+    from .queue_common import _TASK_SELECT, Task
+
+    if not isinstance(creation_intent, Mapping) or not bool(creation_intent.get("keyed", False)):
+        return None, False
+    if not dedup_key:
+        raise TaskError("keyed create requires a non-empty dedup_key")
+    client_fp = str(creation_intent.get("request_fingerprint") or "")
+    rec = conn.execute(
+        "SELECT coord_fingerprint, client_fingerprint, task_id "
+        "FROM keyed_create_requests WHERE repo = ? AND idem_key = ?",
+        (repo, dedup_key),
+    ).fetchone()
+    if rec is not None:
+        stored_coord = str(rec["coord_fingerprint"] or "")
+        stored_client = str(rec["client_fingerprint"] or "")
+        tid = str(rec["task_id"])
+        client_mismatch = bool(stored_client and client_fp and stored_client != client_fp)
+        if stored_coord != coord_fp or client_mismatch:
+            raise KeyedCreateConflictError(repo, dedup_key, tid)
+        t_row = conn.execute(
+            f"SELECT {_TASK_SELECT} FROM tasks WHERE id = ?",  # noqa: S608
+            (tid,),
+        ).fetchone()
+        if t_row is None:
+            raise KeyedCreateConflictError(repo, dedup_key, tid)
+        return Task._from_row(t_row), True
+
+    any_row = conn.execute(
+        f"SELECT {_TASK_SELECT} FROM tasks "  # noqa: S608
+        "WHERE repo = ? AND dedup_key = ? ORDER BY created_at DESC LIMIT 1",
+        (repo, dedup_key),
+    ).fetchone()
+    if any_row is not None:
+        existing = Task._from_row(any_row)
+        ex_ci = existing.creation_intent
+        ex_coord = ex_ci.get("coordinator_fingerprint") if isinstance(ex_ci, Mapping) else None
+        ex_client = ex_ci.get("request_fingerprint") if isinstance(ex_ci, Mapping) else None
+        if ex_coord != coord_fp or (
+            isinstance(ex_client, str) and ex_client and client_fp and ex_client != client_fp
+        ):
+            raise KeyedCreateConflictError(repo, dedup_key, existing.id)
+        return existing, True
+    return None, False
+
+
+def record_keyed_create_in_txn(
+    conn: sqlite3.Connection,
+    *,
+    repo: str,
+    dedup_key: str | None,
+    creation_intent: Mapping[str, object] | None,
+    coord_fp: str,
+    task_id: str,
+    ts: float,
+) -> None:
+    if not isinstance(creation_intent, Mapping) or not bool(creation_intent.get("keyed", False)):
+        return
+    if not dedup_key:
+        return
+    client_fp = str(creation_intent.get("request_fingerprint") or "")
+    conn.execute(
+        "INSERT OR IGNORE INTO keyed_create_requests "
+        "(repo, idem_key, coord_fingerprint, client_fingerprint, task_id, accepted_at) "
+        "VALUES (?,?,?,?,?,?)",
+        (repo, dedup_key, coord_fp, client_fp, task_id, ts),
+    )
+
+
 def migrate_execution_intent(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS keyed_create_requests ("
+        "repo TEXT NOT NULL, idem_key TEXT NOT NULL,"
+        " coord_fingerprint TEXT NOT NULL, client_fingerprint TEXT NOT NULL DEFAULT '',"
+        " task_id TEXT NOT NULL, accepted_at REAL NOT NULL,"
+        " PRIMARY KEY (repo, idem_key))"
+    )
     # These row-scoped fences survive rollback to a provider that omits the
     # new field. Manual ownership/lifecycle writes remain available there.
     conn.execute(

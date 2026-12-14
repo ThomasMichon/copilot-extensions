@@ -41,10 +41,13 @@ from .queue_execution_handoff import require_execution_admission
 from .queue_records import Status, TaskError
 from .queue_dedup import find_live_dedup_task
 from .task_execution import (
+    build_keyed_fingerprint,
     creation_contract_fields,
     encode_creation_intent,
-    execution_mode as validate_execution_mode,
+    record_keyed_create_in_txn,
     require_matching_execution_intent,
+    resolve_keyed_create_in_txn,
+    validate_create_scalars,
 )
 
 log = logging.getLogger("agent-dispatch.queue")
@@ -344,24 +347,11 @@ class QueueStorageMixin(StorageOwner):
         the child keeps its own claim, verification, completion and exclusive key,
         and neither its conclusion nor the parent's retirement changes the other.
         """
-        if status not in (Status.QUEUED, Status.PROPOSED):
-            raise TaskError(f"new task must be 'queued' or 'proposed', not {status!r}")
-        if standing_parent_id is not None and (
-            not isinstance(standing_parent_id, str)
-            or not standing_parent_id
-            or standing_parent_id != standing_parent_id.strip()
-            or len(standing_parent_id) > 1024
-        ):
-            raise TaskError("standing_parent_id must be a bounded task id")
-        from .task_categories import category_value
-        category_value(category)
-        validate_execution_mode(execution_mode)
-        if not isinstance(require_verification, bool):
-            raise TaskError("require_verification must be true/false")
-        if exclusive_key is not None:
-            exclusive_key = exclusive_key.strip() or None
-        if supersede_exclusive_key and exclusive_key is None:
-            raise TaskError("supersede_exclusive_key requires a non-empty exclusive_key")
+        exclusive_key = validate_create_scalars(
+            status=status, standing_parent_id=standing_parent_id, category=category,
+            execution_mode_val=execution_mode, require_verification=require_verification,
+            exclusive_key=exclusive_key, supersede_exclusive_key=supersede_exclusive_key,
+        )
         canonical_repo = self._canonical_repo(repo)
         if not canonical_repo:
             raise TaskError(
@@ -479,11 +469,28 @@ class QueueStorageMixin(StorageOwner):
         spill_content = (
             payload_inline if self._payload_needs_spill(payload_ref, payload_inline) else None
         )
+        coord_fp = build_keyed_fingerprint(
+            repo=canonical_repo, title=title, prompt=prompt, category=category,
+            execution_mode=execution_mode, status=status, requires=normalized_requires,
+            excludes=normalized_excludes, affinity=affinity, labels=labels,
+            payload_ref=payload_ref, payload_inline=payload_inline,
+            target_machine=target_machine, target_worktree=target_worktree,
+            target_repo=target_repo, source=source, origin_ref=origin_ref,
+            evaluator_ref=evaluator_ref, exclusive_key=exclusive_key,
+            supersede_exclusive_key=supersede_exclusive_key, goal=goal,
+            done_criteria=done_criteria, require_verification=require_verification,
+            standing_parent_id=standing_parent_id, not_before=not_before,
+            claim_as=claim_as, creation_intent=creation_intent,
+        )
         accepted: Task | None = None
         request_already_recorded = False
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                accepted, request_already_recorded = resolve_keyed_create_in_txn(
+                    conn, repo=canonical_repo, dedup_key=dedup_key,
+                    creation_intent=creation_intent, coord_fp=coord_fp,
+                )
                 managed = self._producer_scope_row(conn, repo=canonical_repo, source=source)
                 label_scopes = self._required_label_scope_rows(
                     conn,
@@ -821,10 +828,9 @@ class QueueStorageMixin(StorageOwner):
                                 note=f"superseded by exclusive task {task_id}",
                             )
                     intent_json = encode_creation_intent(
-                        status=status,
-                        claim_as=claim_as,
+                        status=status, claim_as=claim_as,
                         supersede_exclusive_key=supersede_exclusive_key,
-                        extra=creation_intent,
+                        extra=creation_intent, coord_fingerprint=coord_fp,
                     )
                     conn.execute(
                         "INSERT INTO tasks (id, title, prompt, status, repo, requires, excludes,"
@@ -910,6 +916,11 @@ class QueueStorageMixin(StorageOwner):
                     ).fetchone()
                     assert row is not None
                     accepted = Task._from_row(row)
+                record_keyed_create_in_txn(
+                    conn, repo=canonical_repo, dedup_key=dedup_key,
+                    creation_intent=creation_intent, coord_fp=coord_fp,
+                    task_id=accepted.id, ts=ts,
+                )
                 if fence is not None and not request_already_recorded:
                     scope = fence["scope"]
                     assert isinstance(scope, dict)

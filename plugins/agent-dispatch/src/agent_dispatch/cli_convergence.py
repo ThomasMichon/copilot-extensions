@@ -527,6 +527,7 @@ def run_keyed_or_tracked_create(
     fp = DispatchKeyLedger.fingerprint(normalized_req)
     spawn_requested = bool(normalized_req.get("spawn", False))
     args._creation_intent = {
+        "keyed": True,
         "proposed": bool(normalized_req.get("proposed", False)),
         "claim": bool(normalized_req.get("claim", False)),
         "claim_as": normalized_req.get("claim_as"),
@@ -706,9 +707,22 @@ def run_keyed_or_tracked_create(
         print(f"agent-dispatch create: {exc}", file=sys.stderr)
         return 2
     except BaseException as exc:
+        err_status = getattr(exc, "status_code", getattr(exc, "status", None))
+        if (
+            not settled
+            and pending_completion is None
+            and err_status == 409
+            and "idempotency_key_conflict" in str(exc)
+        ):
+            ledger.release_uncommitted(scope, clean_key, token)
+            print(
+                f"agent-dispatch create: idempotency --key {clean_key!r} was already "
+                "used with different parameters",
+                file=sys.stderr,
+            )
+            return 2
         if not settled:
-            status = getattr(exc, "status", None)
-            if pending_completion is not None or not dispatched or status in (
+            if pending_completion is not None or not dispatched or err_status in (
                 400,
                 403,
                 404,
