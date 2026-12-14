@@ -1868,6 +1868,25 @@ def test_updater_self_pid_container_reader_and_truncated_keyring_comm(
         output, candidates, proc_root=proc_ctr_err, self_pid=self_pid, uid=None,
     ) == frozenset()
 
+    # Case 4: readable container process referencing generation through a differently named bind mount.
+    proc_ctr_bind = tmp_path / "proc-ctr-bind"
+    (proc_ctr_bind / "self").mkdir(parents=True)
+    (proc_ctr_bind / "self" / "cgroup").write_text("0::/user.slice/user-1001.slice\n", encoding="utf-8")
+    p_bind = proc_ctr_bind / "62002"
+    p_bind.mkdir()
+    (p_bind / "cgroup").write_text("0::/system.slice/docker-bind1234.scope\n", encoding="utf-8")
+    (p_bind / "mountinfo").write_text(
+        f"10 1 {dev_id} {output.resolve().as_posix()} /workspace/promoted rw - ext4 /dev/sda rw\n",
+        encoding="utf-8",
+    )
+    (p_bind / "environ").write_bytes(
+        b"COPILOT_PLUGIN_ROOT=/workspace/promoted/generations/gen-container/marketplace/plugins/agent-worktrees\0"
+    )
+    (p_bind / "cmdline").write_bytes(b"copilot\0")
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=proc_ctr_bind, self_pid=self_pid, uid=None,
+    ) == frozenset({"gen-container"})
+
 
 def test_prune_bounds_simultaneous_lease_fds_across_large_backlog(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

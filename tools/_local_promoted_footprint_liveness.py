@@ -666,28 +666,53 @@ def _linux_footprint_mount_identity(
     return (target_dev, dev_path)
 
 
-def _linux_container_lacks_footprint_mount(
+def _linux_container_mount_prefixes(
     proc_dir: Path,
-    self_in_container: bool,
     footprint_mount: tuple[str, str] | None,
-) -> bool:
-    """True only when ``proc_dir`` is in a foreign container AND mountinfo proves no mount covers output."""
-    if not _linux_in_foreign_container(proc_dir, self_in_container) or footprint_mount is None:
-        return False
+) -> tuple[bool, tuple[bytes, ...], set[str]]:
+    """Inspect a foreign container's ``mountinfo`` for mounts overlapping the footprint.
+
+    Returns ``(ok, container_gen_prefixes, directly_mounted_gens)``. ``ok=False`` means
+    mountinfo was unreadable/unavailable (caller must treat container as inconclusive).
+    """
+    if footprint_mount is None:
+        return (False, (), set())
     target_dev, target_dev_path = footprint_mount
+    gen_dev_path = (
+        f"/{GENERATIONS_DIR}"
+        if target_dev_path == "/"
+        else f"{target_dev_path.rstrip('/')}/{GENERATIONS_DIR}"
+    )
     try:
         lines = (proc_dir / "mountinfo").read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return False
+        return (False, (), set())
     if not lines:
-        return False
+        return (False, (), set())
+
+    prefixes: list[bytes] = []
+    direct_gens: set[str] = set()
     for line in lines:
         parts = line.split(" - ", 1)[0].split()
         if len(parts) < 5 or parts[2] != target_dev:
             continue
-        if _paths_overlap_posix(_unescape_mountinfo_path(parts[3]), target_dev_path):
-            return False
-    return True
+        root = _unescape_mountinfo_path(parts[3])
+        mp = _unescape_mountinfo_path(parts[4])
+        norm_root = "/" if root == "/" else root.rstrip("/")
+        norm_mp = "/" if mp == "/" else mp.rstrip("/")
+        if not _paths_overlap_posix(norm_root, target_dev_path):
+            continue
+        if norm_root == "/" or gen_dev_path == norm_root or gen_dev_path.startswith(norm_root + "/"):
+            rel = "" if gen_dev_path == norm_root else gen_dev_path[len(norm_root):].lstrip("/")
+            mapped = (f"/{rel}" if norm_mp == "/" else (f"{norm_mp}/{rel}" if rel else norm_mp)).rstrip("/") + "/"
+            encoded = os.fsencode(mapped)
+            if encoded not in prefixes:
+                prefixes.append(encoded)
+        elif norm_root.startswith(gen_dev_path + "/"):
+            seg = norm_root[len(gen_dev_path) + 1:].split("/", 1)[0]
+            if seg and not seg.startswith("."):
+                direct_gens.add(seg)
+    return (True, tuple(prefixes), direct_gens)
 
 
 def _linux_is_exempt_nondumpable(proc_dir: Path, status_meta: tuple[set[int], bool, str] | None) -> bool:
@@ -784,16 +809,33 @@ def _linux_process_generations(
                 continue
 
         # Always inspect readable references even for container processes (bind-mounted footprints);
-        # only use container membership to avoid EACCES false-positives on isolated containers.
+        # translate foreign-container bind mounts via mountinfo so differently named mount points match.
+        in_foreign_ctr = _linux_in_foreign_container(proc_dir, self_in_container)
+        proc_prefixes = prefixes
+        ctr_lacks_mount = False
+        if in_foreign_ctr:
+            if not footprint_mount_loaded:
+                footprint_mount = _linux_footprint_mount_identity(output, proc_root)
+                footprint_mount_loaded = True
+            mount_ok, ctr_prefixes, direct_gens = _linux_container_mount_prefixes(proc_dir, footprint_mount)
+            if direct_gens:
+                found.update(direct_gens & candidates)
+                if len(found) == len(candidates):
+                    return frozenset(found)
+            if ctr_prefixes:
+                proc_prefixes = tuple(dict.fromkeys((*prefixes, *ctr_prefixes)))
+            elif mount_ok and not direct_gens:
+                ctr_lacks_mount = True
+
         proc_incomplete = False
         for fname in ("environ", "cmdline"):
             ok, blob = _read_bounded_proc_file(proc_dir / fname)
             if blob:
-                found.update(_extract_referenced_generations(blob, prefixes, candidates_bytes))
+                found.update(_extract_referenced_generations(blob, proc_prefixes, candidates_bytes))
                 if len(found) == len(candidates):
                     return frozenset(found)
             if not ok:
-                # Truncation is always incomplete; EACCES is ignored only for exempt OS daemons/containers.
+                # Truncation is always incomplete; EACCES is ignored only for exempt OS daemons/unmounted containers.
                 if len(blob) >= _MAX_PROC_READ_BYTES:
                     incomplete = True
                 else:
@@ -801,7 +843,7 @@ def _linux_process_generations(
 
         try:
             cwd_target = os.readlink(os.fsencode(str(proc_dir / "cwd")))
-            found.update(_extract_referenced_generations(cwd_target, prefixes, candidates_bytes))
+            found.update(_extract_referenced_generations(cwd_target, proc_prefixes, candidates_bytes))
             if len(found) == len(candidates):
                 return frozenset(found)
         except OSError as error:
@@ -819,21 +861,17 @@ def _linux_process_generations(
                         if not _is_exited_error(error):
                             proc_incomplete = True
                         continue
-                    found.update(_extract_referenced_generations(link_target, prefixes, candidates_bytes))
+                    found.update(_extract_referenced_generations(link_target, proc_prefixes, candidates_bytes))
                     if len(found) == len(candidates):
                         return frozenset(found)
         except OSError as error:
             if not _is_exited_error(error):
                 proc_incomplete = True
 
-        if proc_incomplete:
-            if not footprint_mount_loaded:
-                footprint_mount = _linux_footprint_mount_identity(output, proc_root)
-                footprint_mount_loaded = True
-            if not _linux_container_lacks_footprint_mount(proc_dir, self_in_container, footprint_mount):
-                status_meta = _linux_proc_status_meta(proc_dir)
-                if not _linux_is_exempt_nondumpable(proc_dir, status_meta):
-                    incomplete = True
+        if proc_incomplete and not ctr_lacks_mount:
+            status_meta = _linux_proc_status_meta(proc_dir)
+            if not _linux_is_exempt_nondumpable(proc_dir, status_meta):
+                incomplete = True
 
     if incomplete:
         return candidates
