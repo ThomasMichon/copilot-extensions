@@ -749,15 +749,13 @@ def watch_title_cache(
                         write_failed = True
                 if auto_open:
                     bound_home = effective_home
-                    t_caller = (
-                        terminal_caller
-                        if terminal_caller is not None
-                        else (
-                            lambda payload, _home=bound_home: terminal_bridge.call_resident_terminal_control(
-                                payload, runtime_home=_home, timeout=5.0,
-                            )
+
+                    def _default_term_caller(payload: dict[str, Any]) -> dict[str, Any]:
+                        return terminal_bridge.call_resident_terminal_control(
+                            payload, runtime_home=bound_home, timeout=5.0,
                         )
-                    )
+
+                    t_caller = terminal_caller if terminal_caller is not None else _default_term_caller
                     auto_opened += _sync_auto_open_tabs(
                         project,
                         snap,

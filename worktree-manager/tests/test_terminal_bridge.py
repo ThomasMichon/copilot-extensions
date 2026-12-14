@@ -2153,7 +2153,8 @@ def test_final_tab_detection_badges_stale_tabs_and_close_final_safety(
         "--json", "stale-tabs", "--project", "demo-proj", "--include-remote",
     ])
     assert rc_stale_disc == 0
-    assert [t["pane_id"] for t in json.loads(capsys.readouterr().out)["stale_final_tabs"]] == [14]
+    disc_tabs = json.loads(capsys.readouterr().out)["stale_final_tabs"]
+    assert [(t["pane_id"], t["close_eligible"]) for t in disc_tabs] == [(14, False)]
 
     rc_close_disc = terminal_bridge_cli.main([
         "--json", "close-final", "--project", "demo-proj", "--include-remote", "--all", "--yes",
@@ -2500,6 +2501,7 @@ def test_reconcile_launch_cold_starts_terminal_and_lua_wires_close_final(
     assert 'close_final_key = "X"' in lua
     assert '"stale-tabs"' in lua
     assert '"close-final"' in lua
+    assert "close_eligible" in lua
     assert "captured_ids" in lua
     assert '"--all"' not in lua
     assert "notify_new_final_tabs" in lua

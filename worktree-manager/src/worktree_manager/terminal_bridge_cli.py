@@ -578,12 +578,17 @@ def main(argv: list[str]) -> int:
             include_remote=bool(args.include_remote),
         )
         stale_tabs = list(plan.stale_final_tabs)
+        eligible_tabs = _filter_close_eligible_final_tabs(snap, stale_tabs)
         if cmd == "stale-tabs":
-            _emit({"ok": True, "project": args.project, "stale_final_tabs": stale_tabs}, as_json=as_json)
+            eligible_ids = {int(t["pane_id"]) for t in eligible_tabs if type(t.get("pane_id")) is int}
+            annotated = [
+                {**t, "close_eligible": type(t.get("pane_id")) is int and int(t["pane_id"]) in eligible_ids}
+                for t in stale_tabs
+            ]
+            _emit({"ok": True, "project": args.project, "stale_final_tabs": annotated}, as_json=as_json)
             return 0
 
         # close-final: exclude remote tabs backed by disconnected/stale peers from close eligibility.
-        eligible_tabs = _filter_close_eligible_final_tabs(snap, stale_tabs)
         requested_ids: list[int] = [int(pid) for pid in (getattr(args, "pane_id", None) or ())]
         if requested_ids and bool(getattr(args, "close_all", False)):
             _emit(

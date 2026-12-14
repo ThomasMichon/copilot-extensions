@@ -532,14 +532,24 @@ function M.apply_to_config(config, opts)
         window:toast_notification("Worktree Manager", "No FINAL worktree tabs open", nil, 3000)
         return
       end
+      local eligible = {{}}
+      for _, tab in ipairs(stale) do
+        if tab.close_eligible ~= false then
+          table.insert(eligible, tab)
+        end
+      end
+      if #eligible == 0 then
+        window:toast_notification("Worktree Manager", "No live-confirmed FINAL tabs eligible to close", nil, 3000)
+        return
+      end
       local captured_ids = {{}}
       local choices = {{
         {{
           id = "__ALL__",
-          label = "Close ALL " .. tostring(#stale) .. " FINAL worktree tabs",
+          label = "Close ALL " .. tostring(#eligible) .. " FINAL worktree tabs",
         }},
       }}
-      for _, tab in ipairs(stale) do
+      for _, tab in ipairs(eligible) do
         local pid = tostring(tab.pane_id)
         table.insert(captured_ids, pid)
         table.insert(choices, {{
