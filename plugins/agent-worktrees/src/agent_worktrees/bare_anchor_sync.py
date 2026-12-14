@@ -153,16 +153,26 @@ def sync_bare_anchor(
         _cleanup_scratch()
         status = bare_anchor_files.current_status(path, old_sha, no_hooks=no_hooks)
         if status == bare_anchor_files.STALE_INDEX:
-            refusal = bare_anchor_files.precheck(path, old_sha, old_sha, no_hooks=no_hooks)
+            refusal = bare_anchor_files.precheck(
+                path, old_sha, old_sha, branch=target, no_hooks=no_hooks,
+            )
             if refusal:
                 return ("synced", f"{target}; files={refusal}")
-            status = bare_anchor_files.refresh(path, old_sha, old_sha, no_hooks=no_hooks)
+            status = bare_anchor_files.refresh(
+                path, old_sha, old_sha, branch=target, no_hooks=no_hooks,
+            )
         return ("synced", f"{target}; files={status}")
     ancestry = _git("merge-base", "--is-ancestor", old_sha, new_sha)
     if ancestry.returncode != 0:
         _cleanup_scratch()
         return ("skipped", "not fast-forwardable (diverged)")
-    refusal = bare_anchor_files.precheck(path, old_sha, new_sha, no_hooks=no_hooks)
+    base_sha = (
+        bare_anchor_files.resolved_base(path, old_sha, branch=target, no_hooks=no_hooks)
+        or old_sha
+    )
+    refusal = bare_anchor_files.precheck(
+        path, old_sha, new_sha, branch=target, no_hooks=no_hooks,
+    )
     if refusal:
         _cleanup_scratch()
         return (
@@ -173,12 +183,13 @@ def sync_bare_anchor(
     _cleanup_scratch()
     if updated.returncode != 0:
         return ("error", updated.stderr.strip() or "git update-ref failed")
-    files = bare_anchor_files.refresh(path, old_sha, new_sha, no_hooks=no_hooks)
+    files = bare_anchor_files.refresh(path, base_sha, new_sha, no_hooks=no_hooks)
     if files.startswith(bare_anchor_files.REFRESH_FAILED):
-        # The ref already moved; the CLI reports the stale files as a warning.
+        # The ref already moved; report the resolved index base so the
+        # documented `read-tree -m -u <from> <branch>` command matches the index.
         return (
             "synced",
-            f"{target} ref advanced from {old_sha[:12]} but anchor files were not refreshed; "
+            f"{target} ref advanced from {base_sha[:12]} but anchor files were not refreshed; "
             f"files={files}",
         )
     return ("synced", f"{target}; files={files}")

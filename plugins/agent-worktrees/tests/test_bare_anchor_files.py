@@ -188,9 +188,9 @@ def _lock_index_after_precheck(monkeypatch: pytest.MonkeyPatch, anchor: Path) ->
     real = bare_anchor_files.precheck
 
     def precheck_then_lock(
-        path: str, old: str, new: str, *, no_hooks: bool = False,
+        path: str, old: str, new: str, *, branch: str | None = None, no_hooks: bool = False,
     ) -> str | None:
-        result = real(path, old, new, no_hooks=no_hooks)
+        result = real(path, old, new, branch=branch, no_hooks=no_hooks)
         if Path(path).resolve() == anchor.resolve():
             lock.write_text("", encoding="utf-8")
         return result
@@ -317,6 +317,95 @@ def test_stale_index(upstream: Path, tmp_path: Path) -> None:
     assert detail.endswith("files=stale-index")
     assert _ref(anchor) == old
     assert _read(anchor / "README.md") == "staged local edit\n"
+
+
+def test_staged_revert_to_parent_refuses_as_stale_index(
+    upstream: Path, tmp_path: Path,
+) -> None:
+    """An intentional staged revert of HEAD back to its parent commit leaves
+    index and files matching that parent, but must NOT be overwritten -- even
+    when upstream is already current or when HEAD previously arrived via
+    update-ref."""
+    parent = _git(upstream, "rev-parse", "HEAD")
+    head_b = _commit(upstream, "second", {"README.md": "v2\n"})
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    # Case 1: cloned at B (no ref-only sync), then staged revert to parent A.
+    _anchor_git(anchor, "checkout", parent, "--", "README.md")
+
+    # Upstream already current at B: must report stale-index and keep revert.
+    state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+    assert (state, detail) == ("synced", "main; files=stale-index")
+    assert _ref(anchor) == head_b
+    assert _read(anchor / "README.md") == "v1\n"
+
+    # Fast-forward available to C: must refuse and keep revert.
+    _commit(upstream, "third", {"README.md": "v3\n"})
+    state2, detail2 = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+    assert (state2, _ref(anchor)) == ("skipped", head_b)
+    assert detail2.endswith("files=stale-index")
+    assert _read(anchor / "README.md") == "v1\n"
+
+
+def test_staged_revert_after_ref_only_advance_refuses_via_mtime(
+    upstream: Path, tmp_path: Path,
+) -> None:
+    """Even after an earlier plumbing update-ref from A to B, rewriting
+    working-tree files back to A AFTER the reflog move fails closed."""
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    parent = _ref(anchor)
+    head_b = _commit(upstream, "second", {"README.md": "v2\n"})
+    _git(anchor, "fetch", "--quiet", "origin")
+    _git(anchor, "update-ref", "refs/heads/main", head_b)
+    log_path = anchor / ".git" / "logs" / "refs" / "heads" / "main"
+    ref_ns = log_path.lstat().st_mtime_ns
+    # Advance the reverted file's mtime past the reflog move so the test does
+    # not depend on filesystem timestamp granularity.
+    _anchor_git(anchor, "checkout", parent, "--", "README.md")
+    future_ns = ref_ns + 5_000_000_000
+    os.utime(anchor / "README.md", ns=(future_ns, future_ns))
+
+    state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+
+    assert (state, detail) == ("synced", "main; files=stale-index")
+    assert _ref(anchor) == head_b
+    assert _read(anchor / "README.md") == "v1\n"
+
+
+def test_ancestor_refresh_failure_reports_resolved_base_and_recovers(
+    upstream: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When recovery from ancestor A fails after advancing the ref from B to C,
+    the diagnostic names A (not B) so the documented read-tree recovery works."""
+    anchor = _make_anchor(upstream, tmp_path / "anchor")
+    base_a = _ref(anchor)
+    head_b = _commit(upstream, "second", {"README.md": "v2\n", "docs/MID.md": "mid\n"})
+    head_c = _commit(upstream, "third", {"README.md": "v3\n", "docs/NEW.md": "new\n"})
+    _git(anchor, "fetch", "--quiet", "origin")
+    _git(anchor, "update-ref", "refs/heads/main", head_b)
+
+    lock = _lock_index_after_precheck(monkeypatch, anchor)
+    try:
+        state, detail = bare_anchor_sync.sync_bare_anchor(str(anchor), "main")
+    finally:
+        lock.unlink(missing_ok=True)
+
+    assert state == "synced"
+    assert _ref(anchor) == head_c
+    assert f"advanced from {base_a[:12]}" in detail
+    assert bare_anchor_files.status_of(detail) == "refresh-failed"
+
+    # Follow the documented command using the reported `<from>` (base_a).
+    ran = subprocess.run(
+        [
+            "git", "--git-dir", str(anchor / ".git"), "-c", "core.bare=false",
+            "--work-tree", str(anchor), "read-tree", "-m", "-u", base_a[:12], "main",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert ran.returncode == 0, ran.stderr
+    assert _read(anchor / "README.md") == "v3\n"
+    assert _read(anchor / "docs" / "NEW.md") == "new\n"
+    assert _anchor_git(anchor, "status", "--porcelain") == ""
 
 
 def test_pure_bare_none(upstream: Path, tmp_path: Path) -> None:

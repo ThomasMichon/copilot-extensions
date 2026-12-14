@@ -2548,7 +2548,7 @@ files untouched and carry no `files=` token:
 | `refreshed` | Ref and files advanced together |
 | `current` | Already up to date; the index matches the ref |
 | `none` | A bare repo with no index or checked-out files; nothing to refresh |
-| `stale-index` | The index does not match the ref or any recent ancestor commit (for example, staged local edits or an unmerged index); ref left unmoved. A clean index matching a recent ancestor commit (for example after an earlier ref-only sync) is refreshed automatically once dirty and collision checks pass. |
+| `stale-index` | The index does not match the ref, and no verified prior ref-only sync chain in the branch reflog explains it (for example, staged local edits, an intentional staged revert, or an unmerged index); ref left unmoved. A clean index whose exact tree matches a commit from an unbroken trailing plumbing `update-ref` chain in the branch reflog, with no affected working-tree files modified after that advance, is refreshed automatically once dirty and collision checks pass. |
 | `dirty` | The checked-out files have local edits; ref left unmoved |
 | `collision` | An untracked or ignored local path is in the way of a newly tracked one; ref left unmoved |
 | `index-locked` | Another git process holds the anchor's `index.lock`; ref left unmoved |
