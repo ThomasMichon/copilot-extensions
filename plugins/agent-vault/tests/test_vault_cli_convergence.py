@@ -254,6 +254,58 @@ def test_vault_real_cli_list_search_ping_json_and_help(
     assert exc_info2.value.code == 0
     assert "usage: agent-vault list" in capsys.readouterr().out
 
+    # `--` separator: `--json` is inserted BEFORE `--`, and table mode preserves `-- --json`:
+    seen_paths: list[str] = []
+
+    def fake_send_with_path(
+        request: dict[str, object], *_a: object, **_k: object
+    ) -> dict[str, object]:
+        action = request.get("action")
+        if action == "ping":
+            return {
+                "ok": True,
+                "accepting_work": True,
+                "pid": 4321,
+                "cli": "unlocked",
+                "cached": 2,
+            }
+        if action == "list":
+            seen_paths.append(str(request.get("path")))
+            return {"ok": True, "entries": ["Aperture/DashEntry"]}
+        raise AssertionError(f"unexpected action: {action!r}")
+
+    monkeypatch.setattr(cli, "send_command", fake_send_with_path)
+    assert cli.main(["list", "--format", "jsonl", "--", "--dash"]) == 0
+    dash_rows = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines()]
+    assert [r["path"] for r in dash_rows] == ["Aperture/DashEntry"]
+    assert seen_paths[-1] == "--dash"
+
+    assert cli.main(["list", "--format", "table", "--", "--json"]) == 0
+    assert capsys.readouterr().out.strip() == "Aperture/DashEntry"
+    assert seen_paths[-1] == "--json"
+
+
+def test_wave4f2_guids_registered_in_killswitch_registry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+
+    repo_root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(repo_root / "libs" / "killswitch" / "src"))
+    ks = importlib.import_module("agent_killswitch")
+    reg_path = repo_root / "schemas" / "killswitch-registry.json"
+    raw = json.loads(reg_path.read_text(encoding="utf-8"))
+    assert "switches" not in raw
+    registered = {str(entry["guid"]) for entry in ks.load_registry(reg_path)}
+    expected = {
+        "a4d82f61-5b39-4e17-8c93-2f7b6e1d4a82",
+        "6e2d8b47-9a14-4c58-b306-7d4f1a8e5c20",
+        "3c7a9f15-4d82-4e63-8b20-5f1d8e4a6c93",
+        "8a5f1c39-2e74-4b91-9d42-1c6e7b3a9f58",
+        "1b6d4e92-8c35-4a70-9f14-3e8a2c5d7b01",
+    }
+    assert expected <= registered
+
 
 def test_vault_standalone_killswitch_yaml_parity(
     tmp_path: Path,

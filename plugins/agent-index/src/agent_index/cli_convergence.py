@@ -507,7 +507,14 @@ def _render_formatted_output(raw_out: str, out_fmt: str, rc: int) -> None:
                 else:
                     print(item)
             return
-        print(json.dumps(doc, indent=2, sort_keys=True))
+        if isinstance(doc, Mapping):
+            for k, v in sorted(doc.items()):
+                rendered_val = (
+                    json.dumps(v, sort_keys=True) if isinstance(v, (Mapping, list)) else str(v)
+                )
+                print(f"{k}: {rendered_val}")
+            return
+        print(doc)
         return
     # jsonl (NDJSON): preserve error envelopes before unpacking hits/clusters.
     if is_error_envelope:
@@ -576,8 +583,7 @@ def _wrap_parsed_namespace(ns: argparse.Namespace) -> argparse.Namespace:
         if out_fmt == "table":
             if hasattr(parsed_args, "json"):
                 parsed_args.json = False
-            return int(orig_func(parsed_args))
-        if hasattr(parsed_args, "json"):
+        elif hasattr(parsed_args, "json"):
             parsed_args.json = True
         if out_fmt == "json":
             return int(orig_func(parsed_args))
@@ -664,7 +670,19 @@ def dispatch_converged_main(
             try:
                 dispatched = _run_transport(_invoke_venv)
             except (FileNotFoundError, RuntimeError) as exc:
-                return emit_error(exc)
+                if out_fmt is None:
+                    return emit_error(exc)
+                err_buf = io.StringIO()
+                try:
+                    with contextlib.redirect_stdout(err_buf):
+                        err_rc = emit_error(exc)
+                except BaseException:
+                    captured = err_buf.getvalue()
+                    if captured:
+                        sys.stdout.write(captured)
+                    raise
+                _render_formatted_output(err_buf.getvalue(), str(out_fmt), int(err_rc))
+                return int(err_rc)
             if dispatched is not None:
                 return dispatched
 

@@ -168,3 +168,65 @@ def test_index_standalone_killswitch_yaml_parity(
     )
     assert cli_convergence.convergence_enabled() is False
 
+
+def test_index_local_similar_and_clusters_format_table(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DURABLE_HOME", str(tmp_path / "durable"))
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    monkeypatch.setattr(transport, "plan_route", lambda: ("unconfigured", None))
+    monkeypatch.setattr(transport, "maybe_delegate", lambda *_a, **_k: None)
+
+    monkeypatch.setattr(
+        cli,
+        "cmd_similar",
+        lambda _a: cli._emit([{"chunk_id": "c-9", "path": "docs/z.md", "score": 0.91}]),
+    )
+    monkeypatch.setattr(
+        cli,
+        "cmd_clusters",
+        lambda _a: cli._emit([{"bucket": "git", "cluster_id": "cl-1", "size": 3}]),
+    )
+
+    assert cli.main(["similar", "c-1", "--format", "table"]) == 0
+    sim_out = capsys.readouterr().out.strip()
+    assert not sim_out.startswith(("[", "{"))
+    assert "chunk_id=c-9" in sim_out and "path=docs/z.md" in sim_out
+
+    assert cli.main(["clusters", "--format", "table"]) == 0
+    cl_out = capsys.readouterr().out.strip()
+    assert not cl_out.startswith(("[", "{"))
+    assert "cluster_id=cl-1" in cl_out and "size=3" in cl_out
+
+
+def test_index_missing_server_venv_error_honors_format(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DURABLE_HOME", str(tmp_path / "durable"))
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    monkeypatch.setattr(transport, "plan_route", lambda: ("host", None))
+    monkeypatch.setattr(transport, "maybe_delegate", lambda *_a, **_k: None)
+
+    def missing_server_venv(*_a: Any, **_k: Any) -> int:
+        raise FileNotFoundError("server runtime python missing")
+
+    monkeypatch.setattr(cli, "_dispatch_to_server_venv", missing_server_venv)
+
+    assert cli.main(["search", "killswitch", "--format", "jsonl"]) == 1
+    jsonl_lines = capsys.readouterr().out.strip().splitlines()
+    assert len(jsonl_lines) == 1
+    err_doc = json.loads(jsonl_lines[0])
+    assert "server runtime python missing" in err_doc["error"]
+    assert err_doc["hits"] == []
+
+    assert cli.main(["search", "killswitch", "--format", "table"]) == 1
+    table_out = capsys.readouterr().out.strip()
+    assert not table_out.startswith("{")
+    assert "error:" in table_out
+    assert "server runtime python missing" in table_out
+
+

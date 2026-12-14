@@ -510,26 +510,64 @@ def _extract_format_option(tokens: list[str]) -> tuple[str | None, list[str], bo
     return out_fmt, cleaned, True
 
 
-def _parse_vault_args(tokens: list[str], *, include_dry_run: bool = False) -> argparse.Namespace:
-    """Parse ``agent-vault`` argv through the real CLI parser without executing handlers."""
-    from .cli import build_parser
+def _build_vault_validation_parser(*, include_dry_run: bool = False) -> argparse.ArgumentParser:
+    """Build a non-executing parser matching ``agent-vault`` mutating/artifact subcommands."""
+    parser = argparse.ArgumentParser(prog="agent-vault")
+    sub = parser.add_subparsers(dest="command")
 
-    parser, _ = build_parser()
+    p_add = sub.add_parser("add", help="Create a new vault entry")
+    p_add.add_argument("entry", help="Entry path")
+    p_add.add_argument("-u", "--username", help="Username")
+    p_add.add_argument("--url", help="URL")
+    p_add.add_argument("--password", help="Password (prompted if not given and -g not set)")
+    p_add.add_argument("-g", "--generate", action="store_true", help="Generate a random password")
+
+    p_rm = sub.add_parser("remove", aliases=["rm"], help="Remove an entry")
+    p_rm.add_argument("entry", help="Entry path")
+    p_rm.add_argument("-f", "--force", action="store_true")
+
+    p_mv = sub.add_parser("move", aliases=["mv"], help="Move an entry to another group")
+    p_mv.add_argument("entry", help="Entry path")
+    p_mv.add_argument("dest", help="Destination group")
+    p_mv.add_argument("-f", "--force", action="store_true")
+
+    sub.add_parser("lock", help="Lock vault and keep service running")
+    sub.add_parser("stop", help="Stop the vault service")
+    sub.add_parser("cache-clear", help="Wipe the persistent on-disk credential cache")
+
+    p_pop = sub.add_parser("cache-populate", help="Pre-warm the cache for a set of entries")
+    p_pop.add_argument("--entry", action="append", metavar="PATH[:FIELD]")
+    p_pop.add_argument("--manifest")
+    p_pop.add_argument("--machine")
+    p_pop.add_argument("--prompt", action="store_true")
+    p_pop.add_argument("--verify", action="store_true")
+
+    p_ssh = sub.add_parser("ssh-key", help="Prepare a create-only Vault-backed SSH key")
+    ssh_sub = p_ssh.add_subparsers(dest="ssh_key_command", required=True)
+    p_prep = ssh_sub.add_parser("prepare", help="Reuse a validated SSH pair")
+    p_prep.add_argument("--entry", required=True)
+    p_prep.add_argument("--initialize", action="store_true")
+    p_prep.add_argument("--confirm-initialization", action="store_true")
+    p_prep.add_argument("--prompt", action="store_true")
+    p_prep.add_argument("--require-running", action="store_true")
+    p_prep.add_argument("--json", action="store_true")
+
     if include_dry_run:
-        sub_action = next(
-            (a for a in parser._actions if isinstance(a, argparse._SubParsersAction)),
-            None,
-        )
-        if sub_action is not None:
-            for verb in _PROC_TIERS:
-                sp = sub_action.choices.get(verb)
-                if sp is not None and "--dry-run" not in sp._option_string_actions:
-                    sp.add_argument(
-                        "--dry-run",
-                        action="store_true",
-                        default=False,
-                        help="[PROC] preview mutation plan as JSON without side effects",
-                    )
+        for verb in _PROC_TIERS:
+            sp = sub.choices.get(verb)
+            if sp is not None and "--dry-run" not in sp._option_string_actions:
+                sp.add_argument(
+                    "--dry-run",
+                    action="store_true",
+                    default=False,
+                    help="[PROC] preview mutation plan as JSON without side effects",
+                )
+    return parser
+
+
+def _parse_vault_args(tokens: list[str], *, include_dry_run: bool = False) -> argparse.Namespace:
+    """Parse ``agent-vault`` argv without executing handlers or exposing secret values."""
+    parser = _build_vault_validation_parser(include_dry_run=include_dry_run)
     return parser.parse_args(tokens)
 
 
@@ -625,10 +663,15 @@ def run_converged_vault_invocation(
             if not convergence_enabled():
                 print("agent-vault: --format is disabled by killswitch", file=sys.stderr)
                 return 2
+            sep_idx = stripped.index("--") if "--" in stripped else len(stripped)
+            opts_part = stripped[:sep_idx]
+            tail_part = stripped[sep_idx:]
             if out_fmt == "table":
-                no_json = [t for t in stripped if t != "--json"]
+                no_json = [t for t in opts_part if t != "--json"] + tail_part
                 return command(no_json)
-            with_json = stripped if "--json" in stripped else [*stripped, "--json"]
+            with_json = (
+                stripped if "--json" in opts_part else [*opts_part, "--json", *tail_part]
+            )
             if out_fmt == "json":
                 return command(with_json)
             buf = io.StringIO()

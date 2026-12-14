@@ -102,3 +102,42 @@ def test_logger_standalone_killswitch_yaml_parity(
     )
     assert cli_convergence.convergence_enabled() is False
 
+
+def test_logger_format_table_renders_structured_commands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DURABLE_HOME", str(tmp_path / "durable"))
+    monkeypatch.setenv("AGENT_LOGGER_HOME", str(tmp_path / "logger-home"))
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+
+    assert cli.main(["config", "--format", "table"]) == 0
+    cfg_out = capsys.readouterr().out.strip()
+    assert not cfg_out.startswith("{")
+    assert "store_dir:" in cfg_out
+
+    assert cli.main(["chronicle", "status", "--format", "table"]) == 0
+    chron_out = capsys.readouterr().out.strip()
+    assert not chron_out.startswith("{")
+    assert "enabled:" in chron_out
+
+    def fake_tenants_list(_args: object) -> int:
+        print(
+            json.dumps(
+                {
+                    "machine": "test-host",
+                    "tenants": [{"enabled": True, "id": "t-1", "repo": "demo/repo"}],
+                }
+            )
+        )
+        return 0
+
+    monkeypatch.setattr(cli, "_cmd_tenants_list", fake_tenants_list)
+    assert cli.main(["tenants", "list", "--format", "table"]) == 0
+    tenants_out = capsys.readouterr().out.strip()
+    assert not tenants_out.startswith("{")
+    assert "machine: test-host" in tenants_out
+    assert "id=t-1" in tenants_out and "repo=demo/repo" in tenants_out
+
+

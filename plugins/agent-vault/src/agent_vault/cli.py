@@ -40,7 +40,6 @@ from .vault_registry_cli import cmd_vault_add as cmd_vault_add, register as regi
 from .winpipe import pipe_send
 
 if TYPE_CHECKING:
-    import argparse
     from .command_transport import CommandRoute
 
 _read_cache_manifest = read_cache_manifest
@@ -1160,7 +1159,7 @@ def main(argv: list[str] | None = None) -> int | None:
     return invoke_cli(_main, sys.argv[1:] if argv is None else argv)
 
 
-def build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
+def _main(argv: list[str] | None = None) -> int | None:
     import argparse
 
     class _LazyVersionAction(argparse.Action):
@@ -1415,17 +1414,13 @@ def build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
 
     from .extensions import get_registry
     get_registry().apply_cli_commands(sub)
-    return parser, p
 
-
-def _main(argv: list[str] | None = None) -> int | None:
-    parser, vault_parser = build_parser()
     args = parser.parse_args(argv)
     if not args.command:
         parser.print_help()
         return 1
     if args.command == "vault" and not getattr(args, "vault_command", None):
-        vault_parser.print_help()
+        p.print_help()
         return 1
 
     from configuration_context import RepositoryContextRequired

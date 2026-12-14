@@ -64,7 +64,41 @@
       "introduced_on": "2026-12-13",
       "bake_days": 14,
       "summary": "Enable agent-bridge [DATA] --format streaming, session feed NDJSON streaming, [PROC] --dry-run plans, receiver-reconciled --key idempotency, session noun-verb routing, MIGRATION_MAP re-learning, and $CE_JOB_ID artifact capture"
+    },
+    {
+      "guid": "a4d82f61-5b39-4e17-8c93-2f7b6e1d4a82",
+      "component": "agent-vault",
+      "introduced_on": "2026-12-14",
+      "bake_days": 14,
+      "summary": "Enable agent-vault metadata-only [DATA] --format streaming, [PROC] --dry-run plans, noun-verb routing, MIGRATION_MAP re-learning, and $CE_JOB_ID artifact capture"
+    },
+    {
+      "guid": "6e2d8b47-9a14-4c58-b306-7d4f1a8e5c20",
+      "component": "agent-mcp",
+      "introduced_on": "2026-12-14",
+      "bake_days": 14,
+      "summary": "Enable agent-mcp non-stdio [DATA] --format streaming, [PROC] --dry-run plans, noun-verb routing, and MIGRATION_MAP re-learning"
+    },
+    {
+      "guid": "3c7a9f15-4d82-4e63-8b20-5f1d8e4a6c93",
+      "component": "agent-logger",
+      "introduced_on": "2026-12-14",
+      "bake_days": 14,
+      "summary": "Enable agent-logger [DATA] --format streaming, [PROC] --dry-run plans, noun-verb routing, and MIGRATION_MAP re-learning"
+    },
+    {
+      "guid": "8a5f1c39-2e74-4b91-9d42-1c6e7b3a9f58",
+      "component": "agent-index",
+      "introduced_on": "2026-12-14",
+      "bake_days": 14,
+      "summary": "Enable agent-index [DATA] --format streaming, [PROC] --dry-run plans, noun-verb routing, and MIGRATION_MAP re-learning"
+    },
+    {
+      "guid": "1b6d4e92-8c35-4a70-9f14-3e8a2c5d7b01",
+      "component": "budget-guidance",
+      "introduced_on": "2026-12-14",
+      "bake_days": 14,
+      "summary": "Enable budget-guidance [DATA] --format streaming, noun-verb routing, and MIGRATION_MAP re-learning"
     }
-  ],
-  "switches": []
+  ]
 }

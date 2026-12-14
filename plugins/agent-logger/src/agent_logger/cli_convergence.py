@@ -444,6 +444,36 @@ def augment_logger_parser(sub: argparse._SubParsersAction[argparse.ArgumentParse
             )
 
 
+def _render_logger_table(doc: Any) -> None:
+    """Render structured JSON results as readable human table rows."""
+    if isinstance(doc, list):
+        for item in doc:
+            if isinstance(item, Mapping):
+                print("  ".join(f"{k}={v}" for k, v in sorted(item.items())))
+            else:
+                print(item)
+        return
+    if isinstance(doc, Mapping):
+        tenants = doc.get("tenants")
+        if isinstance(tenants, list):
+            if "machine" in doc:
+                print(f"machine: {doc['machine']}")
+            if not tenants:
+                print("tenants: (none)")
+                return
+            for item in tenants:
+                if isinstance(item, Mapping):
+                    print("  ".join(f"{k}={v}" for k, v in sorted(item.items())))
+                else:
+                    print(item)
+            return
+        for k, v in sorted(doc.items()):
+            val_str = json.dumps(v, sort_keys=True) if isinstance(v, (Mapping, list)) else str(v)
+            print(f"{k}: {val_str}")
+        return
+    print(doc)
+
+
 def dispatch_logger_command(args: argparse.Namespace) -> int:
     """Execute ``args.func(args)`` honoring ``--dry-run``, ``--format``, and KillSwitch."""
     cmd = str(getattr(args, "command", "") or "")
@@ -483,7 +513,22 @@ def dispatch_logger_command(args: argparse.Namespace) -> int:
     if out_fmt == "table":
         if hasattr(args, "json"):
             args.json = False
-        return int(func(args))
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                rc = int(func(args))
+        except BaseException:
+            captured = buf.getvalue()
+            if captured:
+                sys.stdout.write(captured)
+            raise
+        raw_out = buf.getvalue().strip()
+        if raw_out:
+            try:
+                _render_logger_table(json.loads(raw_out))
+            except ValueError:
+                print(raw_out)
+        return rc
     if hasattr(args, "json"):
         args.json = True
     if out_fmt == "json":
