@@ -57,15 +57,18 @@ A full repository census measured 71 components (1.27M non-test LOC), 459 guard/
 
 ### Phase 4 — `libs/cli-core`, `wt job` & Component Convergence (Request 6)
 - [x] Land `libs/cli-core` (`#16296`: `[DATA]`/`[PROC]`/`[TTY]` planes, `[READ]`/`[SAFE]`/`[MUTATE]`/`[DESTRUCTIVE]` tiers, `--dry-run`, `--stdin` NDJSON, `[TTY]` agent refusal) and `wt job` (`#16328`: `$CE_JOB_ID` / `$CE_PARENT_CLAIM_REF` artifact capture + `space` NDJSON pipelines + 5 Scenario Drills; static `PATH`-first skill/agent sweep `#16307`).
-- [ ] Converge component CLIs and SQLite-WAL local IPC in GUID-gated waves (`agent-remote-driver` + `agent-worktrees` (`#16328`) -> `agent-pull-requests` (Wave 4C) -> `agent-bridge` + `agent-chat` + `agent-dispatch` -> remaining plugins & managers), qualified against the 5 orchestration drills in [`scenarios.md`](scenarios.md).
+- [ ] Converge component CLIs and SQLite-WAL local IPC in GUID-gated waves (`agent-remote-driver` + `agent-worktrees` (`#16328`) -> `agent-pull-requests` (`#16338`) -> `agent-dispatch` + `agent-bridge` (Wave 4D) -> remaining plugins & managers), qualified against the 5 orchestration drills in [`scenarios.md`](scenarios.md).
 
 ## Validation Plan
 
 - [x] `tools/check-skills.py`, `tools/check-plugin-rules.py`, `tools/check-effort-vision-structure.py`, `tools/check-docs-consistency.py`, and `tools/check-promotion-release-scope.py` pass with zero errors.
 - [x] `tools/run-tests efforts` passes cleanly after meta-skill updates.
-- [ ] Every subsequent runtime phase proves `<1s` GUID KillSwitch revert to prior behavior and passes the 5 scripted orchestration drills defined in [`scenarios.md`](scenarios.md) without stranding live sessions (`#16296` + `#16328` promoted to `main` via `validate-and-promote.yml` run `49146143604`).
+- [ ] Every subsequent runtime phase proves `<1s` GUID KillSwitch revert to prior behavior and passes the 5 scripted orchestration drills defined in [`scenarios.md`](scenarios.md) without stranding live sessions (`#16296` + `#16328` + `#16295` promoted to `main` via `validate-and-promote.yml` runs `49146143604` and `49153662455`; `#16338` merged).
 
 ## Journal
+
+### 2026-12-13 — Wave 4C `#16338` Merged & `#16295` Promoted (`49153662455`); Wave 4D (`agent-dispatch` + `agent-bridge`)
+- Merged Wave 4C [`#16338`](https://github.com/ThomasMichon/copilot-extensions/pull/16338) (`agent-pull-requests` `[DATA]`/`[PROC]` convergence) and confirmed `Validate and promote dev to main` (`49153662455`) promoted [`#16295`](https://github.com/ThomasMichon/copilot-extensions/pull/16295) cleanly onto `main`. Converging `agent-dispatch` (`3f7a1c84-5e29-4b10-9d63-8a4e2f7c1b50`) and `agent-bridge` (`6c2e94b1-8d37-4f52-a190-3e7b5c8d2a14`) onto `libs/cli-core` with `--format {table,json,jsonl}`, `--dry-run` plans, OS-locked SQLite-WAL `--key` idempotency, `task <verb>` / `session <verb>` noun-verb routing (`task bind --allocate` and `session feed` for Drill 2), `MIGRATION_MAP` `[CLI-RELEARN]` forwarding, and `$CE_JOB_ID` emergent artifact capture.
 
 ### 2026-12-13 — Waves 3C (`#16323`), 4A1 (`#16296`), 4B (`#16307`), & 4A2 (`#16328`) Merged & Promoted; Wave 4C (`agent-pull-requests`)
 - Merged [`#16307`](https://github.com/ThomasMichon/copilot-extensions/pull/16307) (`PATH`-first static placeholders across 829 references), [`#16323`](https://github.com/ThomasMichon/copilot-extensions/pull/16323) (3 completed efforts archived), [`#16296`](https://github.com/ThomasMichon/copilot-extensions/pull/16296) (`libs/cli-core`), and [`#16328`](https://github.com/ThomasMichon/copilot-extensions/pull/16328) (`agent-worktrees job` + `space` NDJSON pipelines + all 5 Scenario Drills, promoted to `main` in run `49146143604`). Converging `agent-pull-requests` (`8d4c62f9-1b73-4e85-9a24-7c0f5e3b6190`) onto `libs/cli-core` with `list`/`checks`/`status --format jsonl`, `--dry-run`, SQLite-WAL `--key` idempotency, outbound `@mention` sanitization, `MIGRATION_MAP` `[CLI-RELEARN]`, and `$CE_JOB_ID` emergent-PR capture.

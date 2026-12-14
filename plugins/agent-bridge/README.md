@@ -2,6 +2,23 @@
 
 [Configuration reference](docs/configuration.md)
 
+### `[DATA]` / `[PROC]` CLI Convergence (`agent-cli-core`)
+
+Behind KillSwitch GUID `6c2e94b1-8d37-4f52-a190-3e7b5c8d2a14` (and subsystem
+`agent-bridge`):
+- **`[DATA]` streaming (`--format {table,json,jsonl}` & `feed`):** `sessions`
+  supports `--format {table,json,jsonl}`, and `feed <session_id> [--after <id>]
+  [--limit <n>] [--follow]` (or `session feed ...`) streams structured turn
+  events as NDJSON/JSON/table.
+- **`[PROC]` previews, idempotency, & `$CE_JOB_ID` capture:** `create`, `send`,
+  `stop`, and `end` support `--dry-run` plans; `send --key <k>` enforces
+  OS-locked SQLite-WAL receipt replay and parameter-mismatch rejection; and
+  `create` records `$CE_JOB_ID` emergent `bridge-session` artifacts.
+- **Noun-verb & `MIGRATION_MAP` re-learning:** `session <verb>` routes to
+  canonical session commands, while legacy aliases (`list-sessions`,
+  `session-list`, `session-peek`, `session-send`, `session-stop`) emit
+  `[CLI-RELEARN]` on `stderr` and forward automatically.
+
 The payload's required-context dispatcher retains terminal entry failures through
 the [shared native command evidence owner](../../libs/process-telemetry/README.md#native-error-only-support).
 The payload-local five-resource closure is loaded only after failure, in the

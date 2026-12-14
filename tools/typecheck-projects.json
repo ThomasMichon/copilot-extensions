@@ -452,6 +452,7 @@
         "tools",
         "plugins/agent-remote-driver/tests/native",
         "plugins/agent-remote-driver/tests",
+        "libs/cli-core/src",
         "libs/killswitch/src"
       ]
     },
@@ -491,7 +492,11 @@
       ],
       "exclude": [],
       "level": "pending",
-      "requirements": "tools/typecheck-dispatch-requirements.txt"
+      "requirements": "tools/typecheck-dispatch-requirements.txt",
+      "import_roots": [
+        "libs/cli-core/src",
+        "libs/killswitch/src"
+      ]
     },
     {
       "name": "agent-index",
