@@ -168,16 +168,14 @@ class RealFootprints:
         ) as leased_override:
             if leased_override is not None and leased_override[1]["kind"] == "local-promotion":
                 _folder, metadata, leased_target = leased_override
+                commit = metadata["manifest"]["source_commit"]
                 if extras:
                     return prepare_local_footprint(
-                        tool, leased_target, output,
-                        commit=metadata["manifest"]["source_commit"], deadline=deadline,
+                        tool, leased_target, output, commit=commit, deadline=deadline,
                         applications=apps, extras=extras,
                     )
                 return prepare_local_footprint(
-                    tool, leased_target, output,
-                    commit=metadata["manifest"]["source_commit"], deadline=deadline,
-                    applications=apps,
+                    tool, leased_target, output, commit=commit, deadline=deadline, applications=apps,
                 )
             if leased_override is not None:
                 folder, metadata, _target = leased_override
