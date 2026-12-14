@@ -656,3 +656,52 @@ def test_bridge_round10_persisted_admission_identity_prevents_handle_retargeting
     from agent_bridge._bridge_key_ledger import BridgeKeyLedger
 
     assert BridgeKeyLedger().get_admission_identity("any", "unkeyed-acp-k1") is None
+
+    # Round 12: Transient `resolve_bridge` failure during preliminary identity lookup
+    # refuses with `bridge_selection_unavailable` (69) BEFORE invoking `legacy_send`,
+    # never bypassing the ledger to deliver unpinned:
+    transient_calls = 0
+    unpinned_deliveries: list[str] = []
+
+    class _TransientResolveClient(_FakeBridgeClient):
+        _base = "http://127.0.0.1:4770"
+
+        def resolve_bridge(self, target: str, **_kw: Any) -> dict[str, Any]:
+            nonlocal transient_calls
+            transient_calls += 1
+            if transient_calls == 1:
+                raise RuntimeError("transient lookup blip")
+            return super().resolve_bridge(target, **_kw)
+
+        def submit_managed_message(
+            self,
+            session_id: str,
+            prompt: str,
+            *,
+            idempotency_key: str,
+            expected_native_session_id: str,
+            caller_id: str | None = None,
+        ) -> dict[str, Any]:
+            del prompt, caller_id
+            unpinned_deliveries.append(session_id)
+            return {
+                "queue_id": "q-trans-1",
+                "session_id": session_id,
+                "native_session_id": expected_native_session_id,
+                "idempotency_key": idempotency_key,
+                "duplicate": False,
+            }
+
+    monkeypatch.setattr(cli, "_get_client", lambda **_k: _TransientResolveClient())
+    with pytest.raises(SystemExit) as trans_refused:
+        cli.main(["--json", "send", "wt-trans", "Hello", "--key", "trans-k1"])
+    assert trans_refused.value.code == 69
+    trans_err = json.loads(capsys.readouterr().out)
+    assert trans_err["reason"] == "bridge_selection_unavailable"
+    assert unpinned_deliveries == []
+
+    # Subsequent retry once lookup recovers pins identity and delivers exactly once:
+    cli.main(["--json", "send", "wt-trans", "Hello", "--key", "trans-k1"])
+    trans_ok = json.loads(capsys.readouterr().out)
+    assert trans_ok["session_id"] == "wt-trans"
+    assert unpinned_deliveries == ["wt-trans"]

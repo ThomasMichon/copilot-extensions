@@ -574,28 +574,39 @@ def run_converged_send(
     if active_identity is None:
         ledger.release_uncommitted(scope, clean_key, token)
         if bool(routing.get("bridge_enabled")):
-            legacy_send(args)
-            return
-        err_msg = (
-            f"send --key {clean_key!r} requires a receiver-deduplicated target "
-            "(bridge session, registered live inbox, live: peer address, or "
-            "--expected-native-session-id); legacy ACP fallback does not forward --key"
-        )
+            outcome = "refused_unavailable"
+            reason = "bridge_selection_unavailable"
+            retryable = True
+            exit_code = 69
+            err_msg = (
+                f"send --key {clean_key!r} could not pin a bridge admission identity "
+                f"for target {getattr(args, 'target', '')!r}; refusing before delivery"
+            )
+        else:
+            outcome = "refused_invalid"
+            reason = "unkeyed_admission_target"
+            retryable = False
+            exit_code = 2
+            err_msg = (
+                f"send --key {clean_key!r} requires a receiver-deduplicated target "
+                "(bridge session, registered live inbox, live: peer address, or "
+                "--expected-native-session-id); legacy ACP fallback does not forward --key"
+            )
         if getattr(args, "json", False):
             print(
                 json.dumps(
                     {
-                        "outcome": "refused_invalid",
+                        "outcome": outcome,
                         "target": str(getattr(args, "target", "") or ""),
-                        "retryable": False,
-                        "reason": "unkeyed_admission_target",
+                        "retryable": retryable,
+                        "reason": reason,
                         "error": err_msg,
                     }
                 )
             )
         else:
             print(f"[FAIL] {err_msg}", file=sys.stderr)
-        sys.exit(2)
+        sys.exit(exit_code)
     if not had_persisted:
         ledger.record_admission_identity(scope, clean_key, token, active_identity)
     exec_args = _bind_args_to_admission_identity(args, active_identity)
