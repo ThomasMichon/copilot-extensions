@@ -723,8 +723,16 @@ async def test_keyed_creation_writer_replays_automatic_plugin_drift_but_not_call
     first, receipt = await start(["--flag-a"], ["--plugin-dir", "/p1"])
     replay, replay_receipt = await start(["--flag-a"], ["--plugin-dir", "/p1", "--plugin-dir", "/p2"])
     assert replay is first and replay_receipt["native_session_id"] == receipt["native_session_id"]
-    with pytest.raises(AcquisitionRefused, match="another writer or embodiment"):
+    with pytest.raises(AcquisitionRefused, match="another writer or embodiment") as refused:
         await start(["--flag-b"], ["--plugin-dir", "/p1"])
+    assert refused.value.code == "creation_conflict"
+    # A different writer requirement stays a non-terminal writer refusal.
+    with pytest.raises(AcquisitionRefused, match="another writer or embodiment") as refused:
+        await workspace_creation.start(
+            rig.manager, target(["--flag-a"], ["--plugin-dir", "/p1"]), key="original-key",
+            worktree_writer=fixture.requirement.model_copy(update={"creation_nonce": "another-nonce"}),
+        )
+    assert refused.value.code == "worktree_writer_unconfirmed"
     assert len(rig.db.execute_read("SELECT * FROM workspace_embodiments")) == 1
 
 
@@ -750,8 +758,9 @@ async def test_keyed_creation_writer_exact_replay_survives_drift_killswitch_trip
     monkeypatch.setenv("CE_KILLSWITCH", CREATION_PLUGIN_DRIFT_KILLSWITCH_GUID)
     replay, replay_receipt = await start(["--plugin-dir", "/p1"])
     assert replay is first and replay_receipt["native_session_id"] == receipt["native_session_id"]
-    with pytest.raises(AcquisitionRefused):
+    with pytest.raises(AcquisitionRefused) as refused:
         await start(["--plugin-dir", "/p1", "--plugin-dir", "/p2"])
+    assert refused.value.code == "creation_conflict"
     assert len(rig.db.execute_read("SELECT * FROM workspace_embodiments")) == 1
 
 

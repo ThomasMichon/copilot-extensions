@@ -173,11 +173,13 @@ def creation_writer(method: Callable[..., Awaitable[Any]]) -> Callable[..., Awai
             if original is None:
                 raise _refuse("original keyed creation journal is unavailable")
             scope, _writer = _binding(original)
-            if (
-                scope.worktree_writer != requirement
-                or not creation_facts_match(json.loads(original["creation_writer_json"])["facts"], facts)
-            ):
+            if scope.worktree_writer != requirement:
                 raise _refuse("creation key is bound to another writer or embodiment")
+            if not creation_facts_match(json.loads(original["creation_writer_json"])["facts"], facts):
+                # A permanent fact mismatch is terminal, unlike transient writer refusals.
+                raise AcquisitionRefused(
+                    "creation_conflict", "creation key is bound to another writer or embodiment",
+                )
             async with retained(manager.db, original):
                 return await method(
                     manager, target, key=key, prompt=prompt,
