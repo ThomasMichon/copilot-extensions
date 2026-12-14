@@ -38,6 +38,7 @@ SOURCE_DIR = "source"
 GENERATIONS_DIR = "generations"
 OWNER_MARKER_NAME = ".local-promotion-owner.json"
 OWNER_MARKER_SCHEMA = "copilot-extensions.local-promotion-owner"
+IN_PROGRESS_MARKER_NAME = ".local-promotion-in-progress.json"
 DEFAULT_RETAIN_SECONDS = 3600.0
 WIN_LOCK_OFFSET = 1 << 30
 _MARKETPLACE_TEMP_DIR_RE = re.compile(r"^\.marketplace-(?:stage|prev)-[0-9a-f]{12}$")
@@ -438,6 +439,7 @@ def assert_safe_replace_target(output: Path) -> None:
         names = {entry.name for entry in entries}
         allowed_exact = {
             OWNER_MARKER_NAME,
+            IN_PROGRESS_MARKER_NAME,
             GENERATIONS_DIR,
             "apps",
             WHEELS_DIR,

@@ -618,6 +618,7 @@ def promote_local(
         temp_manifest: Path | None = None
         temp_manifest_identity: tuple[int, int] | None = None
         mirror_txn: _publish_fp.ConstantTargetTransaction | None = None
+        retained_paths: list[Path] = []
         published = False
         failure: BaseException | None = None
         try:
@@ -721,7 +722,7 @@ def promote_local(
 
                     mirror_txn = _publish_fp.begin_constant_target_mirror(
                         target, staged, has_marketplace=marketplace_receipt is not None,
-                        deadline=effective_deadline,
+                        deadline=effective_deadline, retained_out=retained_paths,
                     )
                     validator.validate_local_manifest(manifest)
                     temp_manifest = _fs.write_selector_temp(target, manifest)
@@ -741,11 +742,21 @@ def promote_local(
                         definitely_unpublished = _selector_confirms_unpublished(
                             target, temp_manifest_identity,
                         )
-                        if definitely_unpublished and mirror_txn is not None:
+                        if not definitely_unpublished:
+                            # Selector commit succeeded before interruption; finalize marker cleanup cleanly.
+                            (target / _OWNER_MARKER_NAME).unlink(missing_ok=True)
+                            if mirror_txn is not None:
+                                try:
+                                    mirror_txn.commit(save_backup=True)
+                                except Exception:  # noqa: BLE001
+                                    (target / _fs.IN_PROGRESS_MARKER_NAME).unlink(missing_ok=True)
+                        elif mirror_txn is not None:
                             try:
                                 mirror_txn.rollback()
                             except Exception:  # noqa: BLE001
                                 pass
+                            if not mirror_txn.rolled_back:
+                                retained_paths.extend(mirror_txn.retained_paths)
                         if (
                             definitely_unpublished
                             and created_owner_marker
@@ -785,13 +796,9 @@ def promote_local(
         finally:
             if temp_manifest is not None:
                 temp_manifest.unlink(missing_ok=True)
-            retained_in_staged = (
-                mirror_txn is not None
-                and not mirror_txn.rolled_back
-                and any(
-                    os.path.lexists(p) and p.resolve().is_relative_to(staged.resolve())
-                    for p in mirror_txn.retained_paths
-                )
+            retained_in_staged = any(
+                os.path.lexists(p) and p.resolve().is_relative_to(staged.resolve())
+                for p in retained_paths
             )
             if not retained_in_staged:
                 _discard_staging(staged, error=failure)

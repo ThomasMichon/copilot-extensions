@@ -1057,12 +1057,62 @@ def test_promoted_marketplace_override_skips_github_auth_probe_and_routes_global
     assert seen_cwds == [anchor.resolve(), anchor.resolve()]
     assert seen_overlay_paths == [mp.as_posix()]
 
-    # When no project anchor is available, promoted_acquisition_contexts falls back to an isolated temp dir.
+    # When no project anchor is available, promoted_acquisition_contexts falls back to an isolated temp dir
+    # AND holds the shared .rw.lock for the duration of acquisition (blocking exclusive writers).
+    rw_lock_path = fp.parent / f".{fp.name}.rw.lock"
+
+    def _can_acquire_exclusive(lock_file: Path) -> bool:
+        fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                os.lseek(fd, 1 << 30, os.SEEK_SET)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    return False
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                return True
+            import fcntl
+
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return False
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return True
+        finally:
+            os.close(fd)
+
     with pfo.promoted_acquisition_contexts([None], fallback_resolver=lambda: None) as ctx_map:
         iso_ctx = ctx_map[None]
         assert iso_ctx is not None and iso_ctx.is_dir()
         iso_doc = json.loads((iso_ctx / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8"))
         assert iso_doc["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == mp.as_posix()
+        assert rw_lock_path.is_file()
+        assert _can_acquire_exclusive(rw_lock_path) is False
+    assert _can_acquire_exclusive(rw_lock_path) is True
+
+    # Preserved remote (GitHub) operator override MUST NOT be used for local acquisition -> routes to isolated_dir
+    # without modifying the operator's settings.local.json.
+    remote_checkout = _init_git_repo(tmp_path / "remote-op-checkout")
+    remote_cfg = remote_checkout / ".github" / "copilot" / "settings.local.json"
+    remote_cfg.parent.mkdir(parents=True)
+    remote_doc = {
+        "extraKnownMarketplaces": {
+            "copilot-extensions": {
+                "source": {"source": "github", "repo": "custom-org/copilot-extensions"}
+            }
+        }
+    }
+    remote_cfg.write_text(json.dumps(remote_doc), encoding="utf-8")
+    with pfo.promoted_acquisition_contexts([remote_checkout], fallback_resolver=lambda: None) as rmap:
+        selected = rmap[remote_checkout]
+        assert selected is not None and selected.resolve() != remote_checkout.resolve()
+        sel_doc = json.loads((selected / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8"))
+        assert sel_doc["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == mp.as_posix()
+    assert json.loads(remote_cfg.read_text(encoding="utf-8")) == remote_doc
 
 
 

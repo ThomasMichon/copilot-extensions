@@ -81,6 +81,10 @@ class ConstantTargetTransaction:
         self.committed = True
         if self.remove_stale_marketplace:
             _publish.remove_persistent_marketplace(self.target)
+        try:
+            (self.target / _fs.IN_PROGRESS_MARKER_NAME).unlink(missing_ok=True)
+        except OSError:
+            pass
         saved_backup: Path | None = None
         if (
             save_backup
@@ -174,6 +178,10 @@ class ConstantTargetTransaction:
             raise errors[0]
 
         self.rolled_back = True
+        try:
+            (self.target / _fs.IN_PROGRESS_MARKER_NAME).unlink(missing_ok=True)
+        except OSError:
+            pass
         if os.path.lexists(self.backup_staging):
             shutil.rmtree(self.backup_staging, ignore_errors=True)
 
@@ -208,6 +216,7 @@ def begin_constant_target_mirror(
     *,
     has_marketplace: bool,
     deadline: float,
+    retained_out: list[Path] | None = None,
 ) -> ConstantTargetTransaction:
     """Mirror verified ``staged`` directories and receipts into constant ``target`` transactionally."""
     preparation._remaining(deadline)
@@ -218,6 +227,15 @@ def begin_constant_target_mirror(
     had_prior_manifest, prior_was_flat, prior_commit, prior_manifest_bytes = _inspect_prior_manifest(target)
     if prior_manifest_bytes is not None:
         _publish._write_temp_bytes(backup_staging / _fs.MANIFEST_NAME, prior_manifest_bytes, mode=0o600)
+
+    # Persist crash-detectable transaction marker BEFORE mutating any live directory so a
+    # hard termination (SIGKILL/power loss) mid-mirror fails closed for all readers.
+    marker_payload = (
+        json.dumps({"nonce": nonce, "backup": str(backup_staging)}, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    _publish._write_file_atomic(
+        target / _fs.IN_PROGRESS_MARKER_NAME, marker_payload, mode=0o600, deadline=deadline,
+    )
 
     dir_names = [*_REQUIRED_DIRS]
     file_names = [*_REQUIRED_FILES]
@@ -330,6 +348,8 @@ def begin_constant_target_mirror(
                     and dir_rec.backup_path not in txn.retained_paths
                 ):
                     txn.retained_paths.append(dir_rec.backup_path)
+            if retained_out is not None:
+                retained_out.extend(txn.retained_paths)
         raise
 
 
@@ -434,6 +454,7 @@ def restore_constant_target(
         temp_manifest: Path | None = None
         temp_manifest_identity: tuple[int, int] | None = None
         mirror_txn: ConstantTargetTransaction | None = None
+        retained_paths: list[Path] = []
         published = False
         try:
             shutil.copytree(backup, staged, symlinks=False)
@@ -454,6 +475,7 @@ def restore_constant_target(
                         preparation._private_output_directory(target)
                     mirror_txn = begin_constant_target_mirror(
                         target, staged, has_marketplace=has_marketplace, deadline=deadline,
+                        retained_out=retained_paths,
                     )
                     temp_manifest = _fs.write_selector_temp(target, backup_manifest)
                     temp_stat = temp_manifest.lstat()
@@ -473,6 +495,13 @@ def restore_constant_target(
                                 mirror_txn.rollback()
                             except Exception:  # noqa: BLE001
                                 pass
+                            if not mirror_txn.rolled_back:
+                                retained_paths.extend(mirror_txn.retained_paths)
+                        else:
+                            try:
+                                mirror_txn.commit(save_backup=False)
+                            except Exception:  # noqa: BLE001
+                                (target / _fs.IN_PROGRESS_MARKER_NAME).unlink(missing_ok=True)
             return {
                 "action": "restored",
                 "output": str(target),
@@ -482,13 +511,9 @@ def restore_constant_target(
         finally:
             if temp_manifest is not None:
                 temp_manifest.unlink(missing_ok=True)
-            retained_in_staged = (
-                mirror_txn is not None
-                and not mirror_txn.rolled_back
-                and any(
-                    os.path.lexists(p) and p.resolve().is_relative_to(staged.resolve())
-                    for p in mirror_txn.retained_paths
-                )
+            retained_in_staged = any(
+                os.path.lexists(p) and p.resolve().is_relative_to(staged.resolve())
+                for p in retained_paths
             )
             if not retained_in_staged and os.path.lexists(staged):
                 shutil.rmtree(staged, ignore_errors=True)

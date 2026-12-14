@@ -859,6 +859,7 @@ def refresh_managed_overlays(
 def materialize_acquisition_context(
     context: Path | None,
     *,
+    override: PromotedMarketplaceOverride | None = None,
     fallback: Path | None = None,
     isolated_dir: Path | None = None,
 ) -> Path | None:
@@ -866,23 +867,31 @@ def materialize_acquisition_context(
 
     When a machine-local promoted-footprint override is active:
     - Syncs ``<target>/.github/copilot/settings.local.json`` before acquisition (preserving
-      any external operator custom marketplace outside the promoted footprint) so the
-      Copilot subprocess consumes the local promoted directory instead of falling back to GitHub.
-    - When no checkout directory is available (or syncing the checkout is declined/unwritable),
-      writes a pure-schema ``.github/copilot/settings.local.json`` into ``isolated_dir`` and
-      returns ``isolated_dir`` so global payload acquisition still resolves locally.
+      any external operator custom directory marketplace outside the promoted footprint) so the
+      Copilot subprocess consumes a local directory instead of falling back to GitHub.
+    - When a preserved operator edit declares a remote marketplace (or no writable checkout is
+      available), writes a pure-schema ``.github/copilot/settings.local.json`` into
+      ``isolated_dir`` and returns ``isolated_dir`` without mutating the operator's settings.
     """
-    override = resolve_promoted_marketplace_override()
-    if override is None:
+    active = override if override is not None else resolve_promoted_marketplace_override()
+    if active is None:
         return context
     target = context if (context is not None and context.is_dir()) else (
         fallback if (fallback is not None and fallback.is_dir()) else None
     )
     if target is not None:
         try:
-            res = sync_checkout_overlay(target, override=override, ensure_trust=False)
-            if res.get("action") in {"stamped", "updated", "unchanged", "preserved_operator_edit"}:
+            res = sync_checkout_overlay(target, override=active, ensure_trust=False)
+            action = res.get("action")
+            if action in {"stamped", "updated", "unchanged"}:
                 return target
+            if action == "preserved_operator_edit":
+                from plugin_resolve import local_marketplace_path, read_repo_settings
+
+                if local_marketplace_path(
+                    PROMOTED_MARKETPLACE_NAME, read_repo_settings(target), repo_dir=target,
+                ) is not None:
+                    return target
         except (PromotedFootprintOverlayError, PromotedOverrideError, overlay.KnowledgePluginError, OSError):
             pass
     if isolated_dir is not None:
@@ -890,7 +899,7 @@ def materialize_acquisition_context(
         settings_file.parent.mkdir(parents=True, exist_ok=True)
         settings_file.write_text(
             json.dumps(
-                {"extraKnownMarketplaces": {PROMOTED_MARKETPLACE_NAME: override.marketplace_definition()}},
+                {"extraKnownMarketplaces": {PROMOTED_MARKETPLACE_NAME: active.marketplace_definition()}},
                 indent=2,
                 sort_keys=True,
             ) + "\n",
@@ -906,24 +915,36 @@ def promoted_acquisition_contexts(
     *,
     fallback_resolver: Callable[[], Path | None],
 ) -> Iterator[dict[Path | None, Path | None]]:
-    """Materialize local promoted marketplace overlays for every acquisition context."""
-    try:
-        override = resolve_promoted_marketplace_override()
-    except (PromotedOverrideError, OSError):
-        override = None
-    if override is None:
+    """Hold the shared promoted-footprint read lease and materialize acquisition contexts."""
+    from contextlib import ExitStack
+    from plugin_resolve.promoted_override import (
+        configured_promoted_footprint_root,
+        hold_promoted_footprint_read_lease,
+    )
+
+    configured_root = configured_promoted_footprint_root()
+    if configured_root is None:
         yield {}
         return
-    try:
-        fallback = fallback_resolver()
-    except Exception:
-        fallback = None
-    with tempfile.TemporaryDirectory(prefix="ce-promoted-acq-") as temp_dir:
-        iso_path = Path(temp_dir)
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(hold_promoted_footprint_read_lease(configured_root))
+            override = resolve_promoted_marketplace_override()
+        except (PromotedOverrideError, OSError):
+            yield {}
+            return
+        if override is None:
+            yield {}
+            return
+        try:
+            fallback = fallback_resolver()
+        except Exception:
+            fallback = None
+        iso_path = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ce-promoted-acq-")))
         mapping: dict[Path | None, Path | None] = {}
         for raw_ctx in dict.fromkeys(contexts):
             mapping[raw_ctx] = materialize_acquisition_context(
-                raw_ctx, fallback=fallback, isolated_dir=iso_path,
+                raw_ctx, override=override, fallback=fallback, isolated_dir=iso_path,
             )
         yield mapping
 

@@ -780,6 +780,62 @@ def test_exchange_backup_move_failure_still_rolls_back_exchanged_directory(
     assert (target / "source" / "marker.txt").read_text(encoding="utf-8") == "old"
 
 
+def test_combined_exchange_move_and_rollback_failure_retains_staging_and_in_progress_marker_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import _local_promoted_marketplace_publish as mp_publish
+
+    repo, _main_commit, dev1 = _make_repo(tmp_path)
+    _install_fake_pipeline(monkeypatch)
+    output = tmp_path / "promoted"
+    producer.promote_local(repo, output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
+    assert not (output / producer_fs.IN_PROGRESS_MARKER_NAME).exists()
+
+    # Simulated SIGKILL mid-mirror leaves .local-promotion-in-progress.json -> readers fail closed,
+    # and the next promote_local recovers and removes the marker.
+    (output / producer_fs.IN_PROGRESS_MARKER_NAME).write_text('{"nonce":"crash"}\n', encoding="utf-8")
+    with pytest.raises(promoted_footprint.PromotedFootprintError, match="interrupted mid-mirror"):
+        promoted_footprint.validate_promoted_directory(output)
+    repaired = producer.promote_local(repo, output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
+    assert repaired["action"] == "promoted"
+    assert not (output / producer_fs.IN_PROGRESS_MARKER_NAME).exists()
+
+    # Combined failure: exchange succeeds, moving old tree fails, AND rollback also fails ->
+    # promote_local's finalizer MUST retain staged rather than deleting the only recovery copy.
+    _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 77\n")
+    dev2 = _commit(repo, "Dev2 for double-failure retention test")
+    exchanged_once = False
+
+    def fake_exchange(first: Path, second: Path) -> bool:
+        nonlocal exchanged_once
+        if exchanged_once:
+            raise OSError("simulated rollback exchange failure")
+        exchanged_once = True
+        tmp = tmp_path / f".swap-{first.name}"
+        os.rename(first, tmp)
+        os.rename(second, first)
+        os.rename(tmp, second)
+        return True
+
+    def fail_sync(src: Path, dst: Path, *, deadline: float) -> None:
+        raise OSError("simulated rollback sync failure")
+
+    def fail_move(src: Path, dst: Path, *, deadline: float | None = None) -> None:
+        raise OSError("simulated backup rename failure")
+
+    monkeypatch.setattr(mp_publish, "_exchange_directories", fake_exchange)
+    monkeypatch.setattr(mp_publish, "_sync_directory_in_place", fail_sync)
+    monkeypatch.setattr(producer_fs, "rename_directory", fail_move)
+
+    with pytest.raises(OSError, match="simulated backup rename failure"):
+        producer.promote_local(repo, output, commit=dev2, apps=("demo-app",), uv="/fake/uv")
+
+    retained_stages = [p for p in output.parent.iterdir() if p.name.startswith(f".{output.name}.staging-")]
+    assert len(retained_stages) == 1, f"expected retained staging recovery copy, found {retained_stages}"
+    assert (retained_stages[0] / "apps" / "demo-app" / "runtime-source.json").is_file()
+    assert (output / producer_fs.IN_PROGRESS_MARKER_NAME).is_file()
+
+
 def test_promote_local_preserves_existing_output_on_validation_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
