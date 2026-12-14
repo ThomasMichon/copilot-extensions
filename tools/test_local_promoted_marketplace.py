@@ -491,7 +491,15 @@ def test_persistent_marketplace_update_keeps_directory_present_for_interleaved_r
     (repo / "plugins" / "efforts" / "skills" / "planning-efforts" / "SKILL.md").write_text(
         "# Planning v2\n", encoding="utf-8",
     )
-    dev_v2 = base_tests._commit(repo, "Update efforts skill to v2")
+    (repo / "plugins" / "efforts" / "skills" / "new-skill").mkdir(parents=True, exist_ok=True)
+    (repo / "plugins" / "efforts" / "skills" / "new-skill" / "SKILL.md").write_text(
+        "# New skill v2\n", encoding="utf-8",
+    )
+    (repo / "plugins" / "efforts" / "plugin.json").write_text(
+        json.dumps({"name": "efforts", "version": "0.1.0", "skills": ["./skills/planning-efforts", "./skills/new-skill"]}),
+        encoding="utf-8",
+    )
+    dev_v2 = base_tests._commit(repo, "Update efforts skill and add new skill in v2")
     res2 = producer.promote_local(
         repo, output, commit=dev_v2, apps=("demo-app",), uv="/fake/uv",
     )
@@ -500,6 +508,8 @@ def test_persistent_marketplace_update_keeps_directory_present_for_interleaved_r
     if force_inplace:
         monkeypatch.setattr(_publish, "_exchange_directories", lambda a, b: False)
 
+    # Reset to v1 before starting reader, then publish v1 -> v2 (which adds new-skill to plugin.json).
+    _publish.publish_persistent_marketplace(output, gen1, deadline=time.monotonic() + 30.0)
     catalog = output / "marketplace" / ".github" / "plugin" / "marketplace.json"
     stop = threading.Event()
     errors: list[str] = []
@@ -507,24 +517,39 @@ def test_persistent_marketplace_update_keeps_directory_present_for_interleaved_r
 
     def reader() -> None:
         nonlocal reads
+        market_root = output / "marketplace"
         while not stop.is_set():
             try:
                 parsed = json.loads(catalog.read_text(encoding="utf-8"))
-                if not isinstance(parsed.get("plugins"), list):
+                plugins = parsed.get("plugins")
+                if not isinstance(plugins, list) or not plugins:
                     errors.append("malformed plugins")
+                    continue
+                for entry in plugins:
+                    src_rel = entry["source"].lstrip("./")
+                    plugin_root = market_root / src_rel
+                    pj_path = plugin_root / "plugin.json"
+                    pj = json.loads(pj_path.read_text(encoding="utf-8"))
+                    if pj.get("name") != entry["name"]:
+                        errors.append(f"mismatched plugin name for {entry['name']}")
+                    for declared in pj.get("skills", []):
+                        skill_path = plugin_root / declared.lstrip("./")
+                        if not skill_path.exists():
+                            errors.append(f"missing declared path {declared}")
                 reads += 1
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{type(exc).__name__}: {exc}")
 
-    thread = threading.Thread(target=reader, daemon=True)
-    thread.start()
-    try:
-        for _ in range(8):
-            _publish.publish_persistent_marketplace(output, gen1, deadline=time.monotonic() + 30.0)
+    for _ in range(6):
+        _publish.publish_persistent_marketplace(output, gen1, deadline=time.monotonic() + 30.0)
+        stop.clear()
+        thread = threading.Thread(target=reader, daemon=True)
+        thread.start()
+        try:
             _publish.publish_persistent_marketplace(output, gen2, deadline=time.monotonic() + 30.0)
-    finally:
-        stop.set()
-        thread.join(timeout=5.0)
+        finally:
+            stop.set()
+            thread.join(timeout=5.0)
 
     assert reads > 0
     assert errors == [], f"Interleaved reader observed missing/corrupt marketplace: {errors[:5]}"
@@ -612,6 +637,43 @@ def test_receipt_replacement_failure_rolls_back_and_rollback_failure_retains_bac
     assert (
         retained_backups[0] / "plugins" / "efforts" / "skills" / "planning-efforts" / "SKILL.md"
     ).read_text(encoding="utf-8") == v1_skill
+
+
+    # Case C: KeyboardInterrupt right after os.replace(temp_receipt, live_receipt) takes effect
+    # (before receipt_replaced is set) still restores BOTH v1 marketplace AND v1 receipt.
+    import shutil
+    monkeypatch.undo()
+    base_tests._install_fake_pipeline(monkeypatch)
+    for leftover in list(output.iterdir()):
+        if leftover.name.startswith((".marketplace-stage-", ".marketplace-prev-", ".marketplace-manifest.json.")):
+            if leftover.is_dir():
+                shutil.rmtree(leftover)
+            else:
+                leftover.unlink()
+    _publish.publish_persistent_marketplace(output, gen1, deadline=time.monotonic() + 30.0)
+    interrupted = False
+
+    def replace_then_interrupt(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str],
+    ) -> None:
+        nonlocal interrupted
+        real_replace(src, dst)
+        if not interrupted and Path(os.fspath(dst)) == live_receipt:
+            interrupted = True
+            raise KeyboardInterrupt("simulated interrupt after receipt replace")
+
+    monkeypatch.setattr(os, "replace", replace_then_interrupt)
+    with pytest.raises(KeyboardInterrupt, match="after receipt replace"):
+        _publish.begin_persistent_marketplace_update(output, gen2, deadline=time.monotonic() + 30.0)
+
+    assert (output / "marketplace-manifest.json").read_text(encoding="utf-8") == v1_receipt
+    assert (
+        output / "marketplace" / "plugins" / "efforts" / "skills" / "planning-efforts" / "SKILL.md"
+    ).read_text(encoding="utf-8") == v1_skill
+    assert not any(
+        p.name.startswith((".marketplace-stage-", ".marketplace-prev-", ".marketplace-manifest.json."))
+        for p in output.iterdir()
+    )
 
 
 def test_inplace_fallback_handles_timeout_rollback_and_file_dir_transitions(

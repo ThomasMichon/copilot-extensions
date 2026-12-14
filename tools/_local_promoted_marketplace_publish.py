@@ -163,16 +163,29 @@ def _reconcile_entry_type(dst_root: Path, rel_posix: str) -> None:
             shutil.rmtree(target)
 
 
+_PLUGIN_MANIFEST_SUFFIXES = (
+    "/plugin.json",
+    "/.github/plugin/plugin.json",
+    "/.claude-plugin/plugin.json",
+)
+
+
+def _is_plugin_manifest(rel_posix: str) -> bool:
+    return rel_posix == "plugin.json" or rel_posix.endswith(_PLUGIN_MANIFEST_SUFFIXES)
+
+
 def _sync_directory_in_place(src: Path, dst: Path, *, deadline: float) -> None:
     """Sync ``src`` into existing directory ``dst`` without ever removing ``dst``.
 
-    Writes non-manifest files first via per-file atomic ``os.replace``, updates
-    ``marketplace.json`` last, and prunes obsolete files/directories afterward so
-    concurrent readers always see an existing directory and a complete manifest.
+    Writes plugin payload files first via per-file atomic ``os.replace``, updates
+    ``plugin.json`` manifests second, updates ``marketplace.json`` catalogs last,
+    and prunes obsolete files/directories afterward so concurrent readers always
+    see an existing directory, complete manifests, and all referenced payloads.
     """
     dst.mkdir(parents=True, exist_ok=True)
-    regular_files: list[str] = []
-    manifest_files: list[str] = []
+    payload_files: list[str] = []
+    plugin_manifests: list[str] = []
+    catalog_files: list[str] = []
     src_dirs: set[str] = set()
     for root_str, dirnames, filenames in os.walk(src, followlinks=False):
         preparation._remaining(deadline)
@@ -182,12 +195,14 @@ def _sync_directory_in_place(src: Path, dst: Path, *, deadline: float) -> None:
         for filename in filenames:
             rel = (current / filename).relative_to(src).as_posix()
             if rel in _MARKETPLACE_JSON_REL:
-                manifest_files.append(rel)
+                catalog_files.append(rel)
+            elif _is_plugin_manifest(rel):
+                plugin_manifests.append(rel)
             else:
-                regular_files.append(rel)
+                payload_files.append(rel)
 
-    expected_files = set(regular_files) | set(manifest_files)
-    for rel in (*sorted(regular_files), *sorted(manifest_files)):
+    expected_files = set(payload_files) | set(plugin_manifests) | set(catalog_files)
+    for rel in (*sorted(payload_files), *sorted(plugin_manifests), *sorted(catalog_files)):
         preparation._remaining(deadline)
         src_file = src / rel
         dst_file = dst / rel
@@ -268,16 +283,21 @@ class PersistentMarketplaceTransaction:
         except Exception as exc:  # noqa: BLE001
             market_error = exc
 
-        if self.receipt_replaced:
-            try:
-                if self.had_prior_receipt:
-                    if self.backup_receipt is None or not os.path.lexists(self.backup_receipt):
-                        raise OSError(f"Missing persistent marketplace receipt backup: {self.backup_receipt}")
-                    _write_file_atomic(self.live_receipt, self.backup_receipt.read_bytes(), mode=0o600)
-                elif os.path.lexists(self.live_receipt):
-                    self.live_receipt.unlink()
-            except Exception as exc:  # noqa: BLE001
-                receipt_error = exc
+        try:
+            if self.had_prior_receipt:
+                if self.backup_receipt is None or not os.path.lexists(self.backup_receipt):
+                    raise OSError(f"Missing persistent marketplace receipt backup: {self.backup_receipt}")
+                backup_bytes = self.backup_receipt.read_bytes()
+                live_matches = (
+                    os.path.lexists(self.live_receipt)
+                    and self.live_receipt.read_bytes() == backup_bytes
+                )
+                if not live_matches:
+                    _write_file_atomic(self.live_receipt, backup_bytes, mode=0o600)
+            elif os.path.lexists(self.live_receipt):
+                self.live_receipt.unlink()
+        except Exception as exc:  # noqa: BLE001
+            receipt_error = exc
 
         if market_error is not None:
             raise market_error
