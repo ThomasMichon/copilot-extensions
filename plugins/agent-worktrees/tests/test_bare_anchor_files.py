@@ -453,7 +453,11 @@ def test_mode_only_staged_revert_refuses_on_posix(
     monkeypatch.setattr(os, "lstat", fake_lstat)
 
     assert not bare_anchor_files._files_predate_advance(
-        str(anchor), commit_a, commit_b, ref_ns, False, old_ns,
+        str(anchor), commit_a, commit_b, ref_ns, old_ns,
+    )
+    # Equal timestamp (coarse-resolution filesystem ambiguity) also fails closed.
+    assert not bare_anchor_files._files_predate_advance(
+        str(anchor), commit_a, commit_b, ref_ns, ref_ns,
     )
 
 

@@ -120,16 +120,17 @@ def current_status(path: str, head: str, *, no_hooks: bool = False) -> str:
 
 def _plumbing_reflog_chain(
     git_dir: Path, branch: str, head: str,
-) -> list[tuple[str, int, bool]] | None:
-    """Return ``[(ancestor, cutoff_ns, strict), ...]`` from an unbroken trailing
+) -> list[tuple[str, int]] | None:
+    """Return ``[(ancestor, cutoff_ns), ...]`` from an unbroken trailing
     chain of plumbing ``update-ref`` entries (empty reflog message) ending at
     ``head``.
 
-    Each entry's cutoff is tied to the exact reflog step that moved the branch
-    *past* that ancestor: for the newest entry, the reflog file's nanosecond
-    mtime is exact (``strict=False``, ``<= cutoff_ns``); for earlier entries
-    only whole-second reflog timestamps survive, so ``strict=True`` requires
-    ``< entry_ts * 10**9`` to refuse same-second ambiguity.
+    Each entry's cutoff is strictly tied to the reflog step that moved the
+    branch *past* that ancestor: for the newest entry, the reflog file's
+    nanosecond mtime when it matches the entry's second; for earlier entries
+    (or mismatched mtime), ``entry_ts * 10**9``. Equal timestamps fail closed
+    (strict ``<``) so coarse-resolution filesystems cannot misclassify a
+    same-tick staged revert.
     """
     log_path = git_dir / "logs" / "refs" / "heads" / branch
     try:
@@ -140,7 +141,7 @@ def _plumbing_reflog_chain(
     except OSError:
         return None
     expected = head
-    entries: list[tuple[str, int, bool]] = []
+    entries: list[tuple[str, int]] = []
     zero = "0" * 40
     for idx, raw in enumerate(reversed(lines)):
         if len(entries) >= _ANCESTOR_SEARCH_LIMIT:
@@ -156,26 +157,22 @@ def _plumbing_reflog_chain(
         except ValueError:
             break
         if idx == 0 and st.st_mtime_ns // 1_000_000_000 == entry_ts:
-            cutoff_ns, strict = st.st_mtime_ns, False
+            cutoff_ns = st.st_mtime_ns
         else:
-            cutoff_ns, strict = entry_ts * 1_000_000_000, True
-        entries.append((parts[0], cutoff_ns, strict))
+            cutoff_ns = entry_ts * 1_000_000_000
+        entries.append((parts[0], cutoff_ns))
         expected = parts[0]
     return entries or None
 
 
-def _within_cutoff(ts_ns: int, cutoff_ns: int, strict: bool) -> bool:
-    return ts_ns < cutoff_ns if strict else ts_ns <= cutoff_ns
-
-
 def _files_predate_advance(
-    path: str, candidate: str, head: str, cutoff_ns: int, strict: bool,
+    path: str, candidate: str, head: str, cutoff_ns: int,
     index_stamp_ns: int | None, *, no_hooks: bool = False,
 ) -> bool:
-    """True when neither the index nor any file differing between ``candidate``
-    and ``head`` was rewritten or mode-changed after the ref-only advance past
+    """True when the index and every file differing between ``candidate`` and
+    ``head`` have timestamps strictly earlier than the ref-only advance past
     ``candidate``."""
-    if index_stamp_ns is None or not _within_cutoff(index_stamp_ns, cutoff_ns, strict):
+    if index_stamp_ns is None or index_stamp_ns >= cutoff_ns:
         return False
     diff = _git(
         path, "diff-tree", "-r", "-z", "--name-only", "--no-renames",
@@ -191,7 +188,7 @@ def _files_predate_advance(
             return False
         # On POSIX, chmod updates ctime without changing mtime; check both.
         file_ns = max(st.st_mtime_ns, st.st_ctime_ns) if _USE_CTIME else st.st_mtime_ns
-        if not _within_cutoff(file_ns, cutoff_ns, strict):
+        if file_ns >= cutoff_ns:
             return False
     return True
 
@@ -215,8 +212,8 @@ def _ancestor_trees(path: str, head: str, *, no_hooks: bool = False) -> dict[str
 
 def _match_index_base(
     path: str, git_dir: Path, head: str, *, branch: str | None = None, no_hooks: bool = False,
-) -> tuple[str, int | None, bool, int | None] | None:
-    """Return ``(commit, cutoff_ns, strict, index_stamp_ns)`` or ``None``.
+) -> tuple[str, int | None, int | None] | None:
+    """Return ``(commit, cutoff_ns, index_stamp_ns)`` or ``None``.
 
     ``cutoff_ns`` is ``None`` on the fast path (index already at ``head``).
     Otherwise ``index_stamp_ns`` is captured before any ``update-index`` probe
@@ -225,7 +222,7 @@ def _match_index_base(
     if _work(
         path, git_dir, "diff-index", "--cached", "--quiet", head, no_hooks=no_hooks,
     ).returncode == 0:
-        return (head, None, False, None)
+        return (head, None, None)
     if not branch:
         return None
     candidates = _plumbing_reflog_chain(git_dir, branch, head)
@@ -249,14 +246,14 @@ def _match_index_base(
     if tree_out.returncode != 0 or not index_tree:
         return None
     trees = _ancestor_trees(path, head, no_hooks=no_hooks)
-    for candidate, cutoff_ns, strict in candidates:
+    for candidate, cutoff_ns in candidates:
         if trees.get(candidate) != index_tree:
             continue
         if _work(
             path, git_dir, "diff-index", "--cached", "--quiet", candidate, no_hooks=no_hooks,
         ).returncode != 0:
             continue
-        return (candidate, cutoff_ns, strict, index_stamp_ns)
+        return (candidate, cutoff_ns, index_stamp_ns)
     return None
 
 
@@ -267,9 +264,9 @@ def _resolve_index_base(
     matched = _match_index_base(path, git_dir, head, branch=branch, no_hooks=no_hooks)
     if matched is None:
         return None
-    base, cutoff_ns, strict, index_stamp_ns = matched
+    base, cutoff_ns, index_stamp_ns = matched
     if cutoff_ns is not None and not _files_predate_advance(
-        path, base, head, cutoff_ns, strict, index_stamp_ns, no_hooks=no_hooks,
+        path, base, head, cutoff_ns, index_stamp_ns, no_hooks=no_hooks,
     ):
         return None
     return base
@@ -295,7 +292,7 @@ def precheck(
     matched = _match_index_base(path, git_dir, old, branch=branch, no_hooks=no_hooks)
     if matched is None:
         return STALE_INDEX
-    base, cutoff_ns, strict, index_stamp_ns = matched
+    base, cutoff_ns, index_stamp_ns = matched
     # Probe dirty and dry-run merge against a disposable copy of the index so
     # `update-index --refresh` never rewrites `.git/index` or alters its
     # recovery timestamp if a later check (such as a collision) refuses.
@@ -310,7 +307,7 @@ def precheck(
         ).returncode != 0:
             return DIRTY
         if cutoff_ns is not None and not _files_predate_advance(
-            path, base, old, cutoff_ns, strict, index_stamp_ns, no_hooks=no_hooks,
+            path, base, old, cutoff_ns, index_stamp_ns, no_hooks=no_hooks,
         ):
             return STALE_INDEX
         # No --exclude-per-directory: untracked paths in the way refuse here.
