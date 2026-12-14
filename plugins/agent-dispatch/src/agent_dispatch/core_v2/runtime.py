@@ -64,6 +64,8 @@ def create_supervisor_v2(
     allow_retired_cohort: bool = False,
     active_slots_fn: Callable[[], int] | None = None,
     execution_project_resolver: Callable[[str | None, str | None], str | None] | None = None,
+    dead_letter_recovery_cooldown_seconds: float | None = 300.0,
+    max_dead_letter_recoveries: int | None = 5,
     bridge: KeyedBridgeClient | None = None,
     workspaces: WorkspaceAuthority | None = None,
     with_workspaces: bool = True,
@@ -128,6 +130,8 @@ def create_supervisor_v2(
         allow_retired_cohort=allow_retired_cohort,
         active_slots_fn=active_slots_fn,
         execution_project_resolver=eff_project_resolver,
+        dead_letter_recovery_cooldown_seconds=dead_letter_recovery_cooldown_seconds,
+        max_dead_letter_recoveries=max_dead_letter_recoveries,
     )
     return store, supervisor
 

@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
 import json
 import math
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from typing import Any, cast
 
 from agent_procutil.owned_process import OwnedCleanupError
@@ -229,28 +229,62 @@ def run(
             if diagnostic and diagnostic != cancel_payload["error"]:
                 print(f"agent-pull-requests: {diagnostic}", file=sys.stderr)
         return int(cancel_code)
+    sanitized_cleanup: list[Any] = []
     try:
-        launch = prefix_factory() if prefix_factory is not None else [command_path(args.worktrees_command)]
-        if args.command in ("resolve-thread", "reopen-thread"):
+        launch = (
+            prefix_factory()
+            if prefix_factory is not None
+            else [command_path(args.worktrees_command)]
+        )
+        if (
+            getattr(args, "dry_run", False)
+            and args.command in (
+                "update", "push", "ready", "nudge", "comment", "review",
+                "resolve-thread", "reopen-thread", "close",
+            )
+        ):
+            from .cli_convergence import build_mutation_dry_run, convergence_enabled
+            from .native_author import claimant_run_kwargs
+
+            if convergence_enabled():
+                claimant_run_kwargs(args)
+                code, payload = 0, build_mutation_dry_run(args).to_dict()
+            else:
+                raise ValueError(f"--dry-run is disabled for {args.command}")
+        elif args.command in ("resolve-thread", "reopen-thread"):
             from .native_thread_resolution import run as resolution_run
             code, payload = resolution_run(args, launch)
         elif args.command in ("comment", "review"):
+            from .cli_convergence import prepare_sanitized_namespace
             from .native_feedback import run as feedback_run
-            code, payload = feedback_run(args, launch)
+
+            eff_args, sanitized_cleanup = prepare_sanitized_namespace(args)
+            code, payload = feedback_run(eff_args, launch)
         elif args.command == "close":
+            from .cli_convergence import prepare_sanitized_namespace
             from .native_close import run as close_run
-            code, payload = close_run(args, launch)
+
+            eff_args, sanitized_cleanup = prepare_sanitized_namespace(args)
+            code, payload = close_run(eff_args, launch)
         elif args.command == "nudge":
             from .native_reviewer_request import run as nudge_run
             code, payload = nudge_run(args, launch)
         elif args.command in ("author-capabilities", "update", "push", "ready"):
+            from .cli_convergence import prepare_sanitized_namespace
             from .native_author import run as author_run
-            code, payload = author_run(args, launch)
+
+            if args.command == "update":
+                eff_args, sanitized_cleanup = prepare_sanitized_namespace(args)
+            else:
+                eff_args = args
+            code, payload = author_run(eff_args, launch)
         else:
-            code, payload = (
-                _mutation(args, launch) if args.command in ("create", "merge")
-                else _read(args, launch)
-            )
+            if args.command in ("create", "merge"):
+                from .cli_idempotency import run_keyed_native_mutation
+
+                code, payload = run_keyed_native_mutation(args, launch, _mutation)
+            else:
+                code, payload = _read(args, launch)
     except OwnedCleanupError:
         raise
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
@@ -270,8 +304,16 @@ def run(
         elif args.command == "close":
             from .native_close import failure as close_failure
             payload = close_failure(args, str(exc))
-    if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+    finally:
+        for tmp in sanitized_cleanup:
+            tmp.unlink(missing_ok=True)
+    raw_fmt = getattr(args, "out_format", None)
+    if raw_fmt == "jsonl" and not payload.get("error"):
+        from agent_cli_core import emit_records
+
+        emit_records([payload], fmt="jsonl")
+    elif args.json or raw_fmt in {"json", "jsonl"}:
+        print(json.dumps(payload, indent=(None if raw_fmt == "jsonl" else 2), sort_keys=True))
     elif payload.get("error"):
         print(f"agent-pull-requests: {payload['error']}", file=sys.stderr)
     else:
