@@ -15,9 +15,10 @@ from typing import Any, cast
 
 from . import workspace_creation_cli
 from .cli_mode_provider import _cmd_create_cli, _portable_provider_run as _portable_provider_run
-from .client_protocol_floor import connection_refused, hold_protocol_floor as _hold_protocol_floor
+from .client_protocol_floor import connection_refused, hold_protocol_floor
 
 _connection_refused = connection_refused
+_hold_protocol_floor = hold_protocol_floor
 
 _COMPANION_SEED_HEADS_UP = (
     "Heads-up: you are an agent-bridge companion agent, not an agent-dispatch "
@@ -45,6 +46,10 @@ def _read_prompt_from_file(path: str) -> str:
 
 
 def _resolve_prompt(args: argparse.Namespace, *, required: bool) -> str | None:
+    if hasattr(args, "_resolved_prompt"):
+        cached = getattr(args, "_resolved_prompt")
+        if cached is not None or not required:
+            return cast(str | None, cached)
     positional = getattr(args, "prompt", None)
     prompt_file = getattr(args, "prompt_file", None)
     if positional is not None and prompt_file:
@@ -54,22 +59,24 @@ def _resolve_prompt(args: argparse.Namespace, *, required: bool) -> str | None:
             file=sys.stderr,
         )
         sys.exit(2)
+    resolved: str | None = None
     if prompt_file:
-        return _read_prompt_from_file(prompt_file)
-    if positional == "-":
+        resolved = _read_prompt_from_file(prompt_file)
+    elif positional == "-":
         # `send <target> -` is the conventional "read stdin"; sending a literal
         # "-" as the message is never what the caller meant.
-        return _read_prompt_from_file("-")
-    if positional is not None:
-        return cast(str, positional)
-    if required:
+        resolved = _read_prompt_from_file("-")
+    elif positional is not None:
+        resolved = cast(str, positional)
+    elif required:
         print(
             "[FAIL] No prompt given. Provide it as the positional argument or "
             "via --prompt-file <path> (or --prompt-file - to read stdin).",
             file=sys.stderr,
         )
         sys.exit(2)
-    return None
+    setattr(args, "_resolved_prompt", resolved)
+    return resolved
 
 
 def _companion_seed_prompt(prompt: str | None) -> str | None:
@@ -80,6 +87,15 @@ def _companion_seed_prompt(prompt: str | None) -> str | None:
 
 
 def _cmd_send(args: argparse.Namespace) -> None:
+    if getattr(args, "idem_key", None) is not None:
+        from .cli_convergence import run_converged_send
+
+        run_converged_send(args, _cmd_send_inner)
+        return
+    _cmd_send_inner(args)
+
+
+def _cmd_send_inner(args: argparse.Namespace) -> None:
     from .send_outcome import run_send
     from .startup_observation import observing_send
 
@@ -267,7 +283,12 @@ def _send(args: argparse.Namespace) -> None:
                 file=sys.stderr,
             )
             sys.exit(2)
-        _deliver_to_live_session(client, args, live["session_id"], prompt)
+        target_session_id = (
+            str(expected_session_id)
+            if getattr(args, "exact_session", False) and expected_session_id
+            else live["session_id"]
+        )
+        _deliver_to_live_session(client, args, target_session_id, prompt)
         return
     if address is not None:
         if getattr(args, "wait_delivery", False):
@@ -812,6 +833,10 @@ def _cmd_create(args: argparse.Namespace) -> None:
                 pass
             print(f"[FAIL] Could not write --session-id-file {session_id_file!r}: {exc}", file=sys.stderr)
             sys.exit(1)
+    if os.environ.get("CE_JOB_ID", "").strip():
+        from .cli_convergence import record_created_session_artifact
+
+        record_created_session_artifact(session_id, target=str(target))
 
     prompt = _resolve_prompt(args, required=False)
     if not prompt:

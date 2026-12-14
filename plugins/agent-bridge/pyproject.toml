@@ -16,6 +16,7 @@ authors = [
     { name = "Thomas Michon" }
 ]
 dependencies = [
+    "agent-cli-core",
     "agent-copilot-driver-core",
     "agent-configuration-layers",
     "agent-update-driver",
@@ -57,6 +58,7 @@ dependencies = [
 ]
 
 [tool.uv.sources]
+agent-cli-core = { path = "../../libs/cli-core", editable = true }
 agent-copilot-driver-core = { path = "../../libs/copilot-driver-core", editable = true }
 agent-configuration-layers = { path = "../../libs/configuration-layers", editable = true }
 agent-repository-policy = { path = "../../libs/repository-policy", editable = true }
@@ -171,3 +173,6 @@ markers = [
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "S", "B", "A", "RUF"]
 ignore = ["S104"]  # binding to 0.0.0.0 is intentional in some configs
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101"]

@@ -88,6 +88,7 @@ class CreateBody(BaseModel):
     not_before: FiniteFloat = 0.0
     claim_as: str | None = None
     standing_parent_id: str | None = None
+    creation_intent: dict[str, Any] | None = None
 
 
 class ProducerScopeHandoffBody(BaseModel):

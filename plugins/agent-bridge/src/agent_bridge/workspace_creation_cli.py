@@ -136,6 +136,12 @@ def create(
     session_id = result["session_id"]
     if path := getattr(args, "session_id_file", None):
         _write_session_id_file(path, session_id)
+    import os
+
+    if os.environ.get("CE_JOB_ID", "").strip():
+        from .cli_convergence import record_created_session_artifact
+
+        record_created_session_artifact(str(session_id), target=str(args.target))
     if prompt:
         core._submit_and_stream(
             client, args, session_id, prompt, caller_id=caller_id,

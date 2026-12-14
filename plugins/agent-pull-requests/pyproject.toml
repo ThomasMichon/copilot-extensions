@@ -16,16 +16,19 @@ authors = [
     { name = "Thomas Michon" }
 ]
 dependencies = [
+    "agent-cli-core",
+    "agent-killswitch",
     "agent-pr-filters",
     "agent-update-driver",
     "agent-work-coalescing-singleton",
     "agent-procutil",
     "agent-single-instance-lease",
     "agent-zdd",
-    "agent-update-driver",
 ]
 
 [tool.uv.sources]
+agent-cli-core = { path = "../../libs/cli-core", editable = true }
+agent-killswitch = { path = "../../libs/killswitch", editable = true }
 agent-pr-filters = { path = "../../libs/pr-filters", editable = true }
 agent-update-driver = { path = "../../libs/update-driver", editable = true }
 # Shared coalescing/rendezvous daemon primitive (module

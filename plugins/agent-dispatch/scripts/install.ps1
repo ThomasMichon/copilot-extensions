@@ -1606,10 +1606,11 @@ function Materialize-DispatchSnapshot {
         'agent-plugin-resolve' = 'plugin-resolve'
         'agent-single-instance-lease' = 'single-instance-lease'
         'agent-worktree-identity' = 'worktree-identity'
-        'agent-killswitch' = 'killswitch'
         'agent-process-telemetry' = 'process-telemetry'
         'agent-plugin-activation' = 'plugin-activation'
         'agent-repository-policy' = 'repository-policy'
+        'agent-cli-core' = 'cli-core'
+        'agent-killswitch' = 'killswitch'
     }
     $libsDir = Join-Path $SnapshotDir 'libs'
     New-Item -ItemType Directory -Path $libsDir -Force | Out-Null
@@ -2288,8 +2289,9 @@ function Install-Runtime {
         @{ Dir = 'agent-procutil'; Pkg = 'agent-procutil'; Display = 'agent-procutil' },
         @{ Dir = 'update-driver'; Pkg = 'agent-update-driver'; Display = 'update-driver' },
         @{ Dir = 'worktree-identity'; Pkg = 'agent-worktree-identity'; Display = 'worktree-identity' },
-        @{ Dir = 'killswitch'; Pkg = 'agent-killswitch'; Display = 'killswitch' },
         @{ Dir = 'process-telemetry'; Pkg = 'agent-process-telemetry'; Display = 'process-telemetry' },
+        @{ Dir = 'cli-core'; Pkg = 'agent-cli-core'; Display = 'cli-core' },
+        @{ Dir = 'killswitch'; Pkg = 'agent-killswitch'; Display = 'killswitch' },
         @{ Dir = 'plugin-activation'; Pkg = 'agent-plugin-activation'; Display = 'plugin-activation' }
     )) {
         $libDir = Resolve-VendoredLib -LibName $lib.Dir -LibRoot $BuildSrcDir
@@ -2346,8 +2348,9 @@ function Install-Runtime {
         'agent-plugin-resolve',
         'agent-single-instance-lease',
         'agent-worktree-identity',
-        'agent-killswitch',
-        'agent-process-telemetry'
+        'agent-process-telemetry',
+        'agent-cli-core',
+        'agent-killswitch'
     )
     $installPkg = {
         param([string]$Spec)

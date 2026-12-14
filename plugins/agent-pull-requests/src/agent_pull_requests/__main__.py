@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from agent_procutil.daemon_instances import DaemonInstanceSpec, daemon_entrypoint
-
 import argparse
 import json
 import os
@@ -11,32 +9,32 @@ import shutil
 import subprocess
 import sys
 import time
-from pathlib import Path
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from agent_procutil import no_window_kwargs
+from agent_procutil.daemon_instances import DaemonInstanceSpec, daemon_entrypoint
 
 from . import __version__
-from .cli_output import render_status as _untyped_render_status, version as _cmd_version
+from .cli_output import render_status as _untyped_render_status
+from .cli_output import version as _cmd_version
 from .github_contract import validate_repo_slug as _validate_repo_slug
-from .github_peer import (
-    STATUS_QUERY as _STATUS_QUERY,
-    WATCH_QUERY as _WATCH_QUERY,
-    claimant_subprocess_env as _claimant_subprocess_env,
-    clean_gh_text as _clean_gh_text,
-    create_pr_args as _create_pr_args,
-    create_result_from_output as _create_result_from_output,
-    graphql_pr_args as _graphql_pr_args,
-    merge_pr_args as _merge_pr_args,
-    merge_result_from_output as _merge_result_from_output,
-    parse_gh_json as _parse_gh_json,
-    reject_ambient_auth_diagnostic as _reject_ambient_auth_diagnostic,
-    resolve_strict_github_prefix as _resolve_strict_github_prefix,
-    status_from_payload as _status_from_payload,
-    validate_claimant_dir as _validate_claimant_dir,
-    watch_snapshot_from_payload as _watch_snapshot_from_payload,
-)
+from .github_peer import STATUS_QUERY as _STATUS_QUERY
+from .github_peer import WATCH_QUERY as _WATCH_QUERY
+from .github_peer import claimant_subprocess_env as _claimant_subprocess_env
+from .github_peer import clean_gh_text as _clean_gh_text
+from .github_peer import create_pr_args as _create_pr_args
+from .github_peer import create_result_from_output as _create_result_from_output
+from .github_peer import graphql_pr_args as _graphql_pr_args
+from .github_peer import merge_pr_args as _merge_pr_args
+from .github_peer import merge_result_from_output as _merge_result_from_output
+from .github_peer import parse_gh_json as _parse_gh_json
+from .github_peer import reject_ambient_auth_diagnostic as _reject_ambient_auth_diagnostic
+from .github_peer import resolve_strict_github_prefix as _resolve_strict_github_prefix
+from .github_peer import status_from_payload as _status_from_payload
+from .github_peer import validate_claimant_dir as _validate_claimant_dir
+from .github_peer import watch_snapshot_from_payload as _watch_snapshot_from_payload
 from .watch_contract import PRSnapshot
 
 if TYPE_CHECKING:
@@ -144,22 +142,37 @@ def _github_status(repo: str, number: int) -> dict[str, Any]:
 def _cmd_status(args: argparse.Namespace) -> int:
     if args.worktrees_command is not None:
         return _cmd_native(args)
+    raw_fmt = getattr(args, "out_format", None)
+    want_json = bool(args.json or raw_fmt in {"json", "jsonl"})
     try:
         from .master_cli import installation_state_root, status_from_args
         status = status_from_args(args, state_root=installation_state_root(_WATCH_INVOCATION))
         if status is None:
             status = _github_status(args.repo, args.number)
     except (RuntimeError, ValueError, OSError) as exc:
-        if args.json:
+        if want_json:
             print(json.dumps({"error": str(exc), "repo": args.repo, "number": args.number}))
         else:
             print(f"agent-pull-requests: {exc}", file=sys.stderr)
         return 1
-    if args.json:
-        print(json.dumps(status, indent=2, sort_keys=True))
-    else:
-        print(_render_status(status))
+    from .cli_convergence import emit_status_formatted
+
+    emit_status_formatted(
+        status, raw_fmt=raw_fmt, json_flag=bool(args.json), render_fn=_render_status
+    )
     return 0
+
+
+def _cmd_list(args: argparse.Namespace) -> int:
+    from .cli_convergence import run_list
+
+    return run_list(args, gh_runner=_run_agent_worktrees_gh)
+
+
+def _cmd_checks(args: argparse.Namespace) -> int:
+    from .cli_convergence import run_checks
+
+    return run_checks(args, gh_runner=_run_agent_worktrees_gh)
 
 
 def _cmd_native(args: argparse.Namespace) -> int:
@@ -257,70 +270,17 @@ def _github_create(
 
 
 def _cmd_create(args: argparse.Namespace) -> int:
-    raw_claimant_dir = getattr(args, "claimant_dir", None)
-    if args.worktrees_command is not None:
-        return _cmd_native(args)
-    if (
-        any(getattr(args, field, None) for field in ("source_workspace", "expected_head", "body_file"))
-        or getattr(args, "config", None) is not None
-    ):
-        message = "Delegated creation requires an explicit --worktrees-command; no GitHub fallback was attempted."
-        print(json.dumps({"error": message, "repo": args.repo})) if args.json else print(message, file=sys.stderr)
-        return 2
-    claimant_dir: Path | None = None
-    if raw_claimant_dir is not None:
-        try:
-            claimant_dir = _validate_claimant_dir(raw_claimant_dir)
-        except ValueError as exc:
-            if args.json:
-                print(json.dumps({"error": str(exc), "repo": args.repo}))
-            else:
-                print(f"agent-pull-requests: {exc}", file=sys.stderr)
-            return 2
-    worktree_id = (
-        _resolve_claimant_worktree_id(claimant_dir=claimant_dir)
-        if claimant_dir is not None
-        else _resolve_claimant_worktree_id()
+    from .cli_convergence import run_converged_create
+
+    return run_converged_create(
+        args,
+        native_runner=_cmd_native,
+        validate_claimant_dir=_validate_claimant_dir,
+        resolve_claimant=_resolve_claimant_worktree_id,
+        claimant_refusal=_CLAIMANT_REFUSAL,
+        github_create=_github_create,
+        journal_claim=_journal_pr_claim,
     )
-    if not worktree_id:
-        if args.json:
-            print(json.dumps({"error": _CLAIMANT_REFUSAL, "repo": args.repo}))
-        else:
-            print(_CLAIMANT_REFUSAL, file=sys.stderr)
-        return 2
-    try:
-        result = _github_create(args.repo, args.head, args.base, args.title, args.body, args.draft)
-    except RuntimeError as exc:
-        if args.json:
-            print(json.dumps({"error": str(exc), "repo": args.repo}))
-        else:
-            print(f"agent-pull-requests: {exc}", file=sys.stderr)
-        return 1
-    claim_note = f"PR #{result['number']} ({result['repo']})"
-    claim_error = (
-        _journal_pr_claim(worktree_id, result["url"], note=claim_note, claimant_dir=claimant_dir)
-        if claimant_dir is not None
-        else _journal_pr_claim(worktree_id, result["url"], note=claim_note)
-    )
-    result["claimed_by"] = worktree_id if claim_error is None else None
-    if claim_error:
-        result["claim_warning"] = (
-            f"PR opened, but claiming it onto worktree {worktree_id!r} failed: "
-            f"{claim_error}. Run `agent-worktrees claims add pr {result['url']} "
-            f"--worktree {worktree_id}` manually."
-        )
-    if args.json:
-        print(json.dumps(result, indent=2, sort_keys=True))
-    else:
-        print(f"created:  {result['url']}")
-        print(f"repo:     {result['repo']}")
-        print(f"number:   #{result['number']}")
-        print(f"head/base: {result['head']} -> {result['base'] or '(default)'}")
-        if result.get("claimed_by"):
-            print(f"claimed:  {result['claimed_by']}")
-        elif result.get("claim_warning"):
-            print(f"agent-pull-requests: {result['claim_warning']}", file=sys.stderr)
-    return 0
 
 
 def _github_merge(
@@ -338,39 +298,13 @@ def _github_merge(
 
 
 def _cmd_merge(args: argparse.Namespace) -> int:
-    if args.worktrees_command is not None:
-        return _cmd_native(args)
-    native_only: list[str] = []
-    if getattr(args, "claimant_dir", None) is not None:
-        native_only.append("--claimant-dir")
-    if getattr(args, "consent", False):
-        native_only.append("--consent")
-    if getattr(args, "dry_run", False):
-        native_only.append("--dry-run")
-    if native_only:
-        flags = ", ".join(native_only)
-        message = (
-            f"{flags} on merge requires --worktrees-command; "
-            "legacy GitHub merge does not support native claimant, consent, or dry-run modes"
-        )
-        if args.json:
-            print(json.dumps({"error": message, "repo": args.repo, "number": args.number}))
-        else:
-            print(f"agent-pull-requests: {message}", file=sys.stderr)
-        return 2
-    try:
-        result = _github_merge(args.repo, args.number, args.method, args.auto, args.delete_branch)
-    except RuntimeError as exc:
-        if args.json:
-            print(json.dumps({"error": str(exc), "repo": args.repo, "number": args.number}))
-        else:
-            print(f"agent-pull-requests: {exc}", file=sys.stderr)
-        return 1
-    if args.json:
-        print(json.dumps(result, indent=2, sort_keys=True))
-    else:
-        print(result["message"])
-    return 0
+    from .cli_convergence import run_converged_merge
+
+    return run_converged_merge(
+        args,
+        native_runner=_cmd_native,
+        github_merge=_github_merge,
+    )
 
 
 def _cmd_wait(args: argparse.Namespace) -> int:
@@ -432,9 +366,9 @@ def _watch_dial() -> tuple[str, int, str] | None:
         from .watch_entry import dial
 
         return dial(_WATCH_INVOCATION)
-    from .watch_daemon import endpoint_from_rendezvous, read_lock_data
-
     from single_instance_lease import pid_alive
+
+    from .watch_daemon import endpoint_from_rendezvous, read_lock_data
 
     data = read_lock_data()
     pid = data.get("pid") if isinstance(data, dict) else None
@@ -489,8 +423,9 @@ def _watch_request(
         from .watch_entry import call
 
         return call(_WATCH_INVOCATION, kind, payload, boot=boot)
-    from work_coalescing_singleton import call_with_fallback
     import uuid
+
+    from work_coalescing_singleton import call_with_fallback
 
     def _fallback() -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -880,6 +815,16 @@ def build_parser() -> argparse.ArgumentParser:
     for command in (status, wait):
         command.add_argument("--master-config", default=None, help="master federation JSON path")
 
+    from .cli_convergence import register_parsers as register_convergence_parsers
+    register_convergence_parsers(
+        subparsers,
+        status_parser=status,
+        create_parser=create,
+        merge_parser=merge,
+        list_handler=_cmd_list,
+        checks_handler=_cmd_checks,
+    )
+
     from .native_author import add_parsers as add_author_parsers
     add_author_parsers(subparsers, repo_type=_validate_repo_slug, handler=_cmd_native)
     from .native_creation_cancel import add_parser as add_cancellation_parser
@@ -962,6 +907,8 @@ def main(
     # Older Manager footprints invoke this callback even for the on-demand CLI.
     if (sys.argv[1:] if argv is None else argv) == ["__source-start"]:
         return 0
+    from .cli_convergence import rewrite_legacy_argv
+    argv = rewrite_legacy_argv(argv)
     args = build_parser().parse_args(argv)
     if args.command == "workspace":
         from .workspace_cli import run as run_workspace

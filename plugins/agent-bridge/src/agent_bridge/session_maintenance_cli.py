@@ -41,6 +41,28 @@ def _cmd_gc(args: argparse.Namespace) -> None:
 
 
 def _cmd_sessions(args: argparse.Namespace) -> None:
+    raw_fmt = getattr(args, "out_format", None)
+    if raw_fmt is not None:
+        from .cli_convergence import (
+            convergence_enabled,
+            emit_catalog_formatted,
+            emit_sessions_formatted,
+        )
+
+        if not convergence_enabled():
+            print("[FAIL] --format is disabled by killswitch.", file=sys.stderr)
+            sys.exit(2)
+        if not getattr(args, "owned_only", False) and (
+            not args.json or getattr(args, "all_sources", False)
+        ):
+            from .target_resolution_cli import collect_target_catalog
+
+            catalog = collect_target_catalog(args, include_local=True, ensure=True)
+            emit_catalog_formatted(catalog, raw_fmt)
+            return
+        sessions = _core()._get_client().list_sessions(status=args.status)
+        emit_sessions_formatted(sessions, raw_fmt)
+        return
     if not getattr(args, "owned_only", False) and (
         not args.json or getattr(args, "all_sources", False)
     ):

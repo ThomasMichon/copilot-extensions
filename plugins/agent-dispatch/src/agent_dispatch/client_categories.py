@@ -8,10 +8,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
-from .task_categories import category_value
 from .client_errors import DispatchError, DispatchUpgradeRequired
 from .client_standing import standing_support
 from .queue_standing_schema import LEGACY_CLAIM_FENCE, STANDING_KIND
+from .task_categories import category_value
 
 _STANDING_FENCE = json.loads(LEGACY_CLAIM_FENCE)
 Json = dict[str, Any]
@@ -20,11 +20,14 @@ TaskRows = list[Json]
 
 def _legacy_standing(task: Json) -> bool:
     """Older coordinators omit ``kind`` but still serialize the claim fence."""
-    return bool(task.get("kind", "finite") == STANDING_KIND or task.get("requires") == _STANDING_FENCE)
+    return bool(
+        task.get("kind", "finite") == STANDING_KIND or task.get("requires") == _STANDING_FENCE
+    )
 
 
 def require_endpoint_categories(endpoint: str, *, token: str | None = None) -> None:
     import os
+
     from .client import DispatchClient
 
     with DispatchClient(
@@ -57,15 +60,16 @@ class CategoryClientMixin:
                 and not (key == "sweep" and value is False)
             ]
             if conflicts:
-                raise DispatchError(
-                    400, f"dedup_key lookup cannot combine selectors: {conflicts}"
-                )
+                raise DispatchError(400, f"dedup_key lookup cannot combine selectors: {conflicts}")
             return self.lookup_dedup(params["dedup_key"], repo=params.get("repo"))
         if params.get("category") is not None:
             category_value(params["category"], selection=True)
             self.require_task_categories()
         legacy_finite = False
-        if params.get("standing_parent_id") is not None or params.get("kind") == "standing-charter":
+        if (
+            params.get("standing_parent_id") is not None
+            or params.get("kind") == "standing-charter"
+        ):
             # Older coordinators silently ignore unknown query parameters.
             self.require_standing_charters()
         elif params.get("kind") == "finite" and standing_support(self.health()) is None:
@@ -78,7 +82,11 @@ class CategoryClientMixin:
         if not legacy_finite:
             return tasks
         finite = [task for task in tasks if not _legacy_standing(task)]
-        if tasks and not finite and len(tasks) >= (200 if params.get("limit") is None else params["limit"]):
+        if (
+            tasks
+            and not finite
+            and len(tasks) >= (200 if params.get("limit") is None else params["limit"])
+        ):
             # Draining visible finite rows reveals older ones; a full page of
             # standing rows never drains and would hide finite work forever.
             raise DispatchUpgradeRequired(
@@ -94,9 +102,10 @@ class CategoryClientMixin:
             raise DispatchError(400, "dedup lookup requires a non-empty dedup_key")
         if self.health().get("exact_dedup_lookup") != 1:
             raise DispatchUpgradeRequired("coordinator lacks exact repo-scoped dedup lookup")
-        return cast(TaskRows, self._unwrap(
-            self._http.get("/tasks", params={"repo": repo, "dedup_key": dedup_key})
-        ))
+        return cast(
+            TaskRows,
+            self._unwrap(self._http.get("/tasks", params={"repo": repo, "dedup_key": dedup_key})),
+        )
 
     def find(
         self,
@@ -119,6 +128,7 @@ class CategoryClientMixin:
 
     def create(self, title: str, **kwargs: Any) -> Json:
         from .task_execution import execution_mode
+
         mode = execution_mode(kwargs.pop("execution_mode", "legacy"))
         if mode != "legacy":
             if self.health().get("task_execution_intent") != 1:
@@ -133,15 +143,29 @@ class CategoryClientMixin:
             kwargs.pop("standing_parent_id", None)
         else:
             self.require_standing_charters()
+        raw_ci = kwargs.pop("creation_intent", None)
+        if raw_ci is not None:
+            if self.health().get("task_creation_intent") != 1:
+                raise DispatchUpgradeRequired(
+                    "coordinator lacks durable task_creation_intent for keyed create"
+                )
+            kwargs["creation_intent"] = raw_ci
         # Omitted/work requests retain the old wire shape for older peers.
-        return cast(Json, self._unwrap(self._http.post("/tasks", json={"title": title, **kwargs})))
+        resp = self._http.post("/tasks", json={"title": title, **kwargs})
+        self.last_create_disposition: str | None = resp.headers.get(
+            "x-dispatch-create-disposition"
+        )
+        return cast(Json, self._unwrap(resp))
 
     def classify_maintenance(self, **body: Any) -> Json:
         self.require_task_categories()
-        return cast(Json, self._unwrap(
-            self._http.post(
-                "/task-categories/classify",
-                json=body,
-                headers=self._control_headers(),
-            ))
+        return cast(
+            Json,
+            self._unwrap(
+                self._http.post(
+                    "/task-categories/classify",
+                    json=body,
+                    headers=self._control_headers(),
+                )
+            ),
         )

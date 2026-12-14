@@ -24,7 +24,7 @@ This plugin is the extraction from `agent-worktrees`' worktree-bound PR
 commands into a separate, API-first surface:
 
 - `agent-worktrees` remains unchanged and fully supported.
-- `status`, `create`, `merge`, and `wait` are all implemented.
+- `list`, `status`, `checks`, `create`, `merge`, and `wait` are all implemented (`--format table|json|jsonl` on `[DATA]` reads; `--dry-run`, SQLite-WAL `--key` idempotency, outbound `@mention` neutralization, and `$CE_JOB_ID` emergent-PR capture on `[PROC]` mutations).
 - Native [on-demand thread reads](docs/cli-reference.md#native-threads)
   reuse the existing configured Worktrees provider owner without a target checkout.
 - Native [unified-diff reads](docs/cli-reference.md#native-diff) use that same
