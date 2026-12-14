@@ -31,6 +31,8 @@ dependencies = [
     "agent-dropin-registry",
     "agent-single-instance-lease",
     "agent-process-telemetry",
+    "agent-cli-core",
+    "agent-killswitch",
 ]
 
 [tool.uv.sources]
@@ -99,6 +101,8 @@ agent-session-liveness-probe = { path = "../../libs/session-liveness-probe", edi
 # Optional, content-free consumer-telemetry command route for finite CLI
 # runs (module ``process_telemetry``); inert without the local admission file.
 agent-process-telemetry = { path = "../../libs/process-telemetry", editable = true }
+agent-cli-core = { path = "../../libs/cli-core", editable = true }
+agent-killswitch = { path = "../../libs/killswitch", editable = true }
 
 [project.scripts]
 agent-containers = "agent_containers.__main__:main"

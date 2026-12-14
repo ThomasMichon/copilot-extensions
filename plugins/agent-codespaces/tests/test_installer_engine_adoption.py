@@ -72,6 +72,8 @@ PACKAGES = (
     "agent-remote-login-shell",
     "agent-update-driver",
     "agent-process-telemetry",
+    "agent-cli-core",
+    "agent-killswitch",
     "agent-codespaces",
 )
 REAL_ADMISSION_CASES = (
@@ -92,6 +94,8 @@ VARIABLES = (
     "REMOTE_LOGIN_SHELL_DIR",
     "UPDATE_DRIVER_DIR",
     "PROCESS_TELEMETRY_DIR",
+    "CLI_CORE_DIR",
+    "KILLSWITCH_DIR",
     "PLUGIN_DIR",
 )
 PS_VARIABLES = (
@@ -105,6 +109,8 @@ PS_VARIABLES = (
     "RemoteLoginShellDir",
     "UpdateDriverDir",
     "ProcessTelemetryDir",
+    "CliCoreDir",
+    "KillswitchDir",
     "PluginDir",
 )
 pytestmark = [pytest.mark.timeout(installer_functional_timeout(60)), pytest.mark.installer_only]

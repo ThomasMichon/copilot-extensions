@@ -463,7 +463,11 @@
         "plugins/agent-codespaces"
       ],
       "exclude": [],
-      "level": "pending"
+      "level": "pending",
+      "import_roots": [
+        "libs/cli-core/src",
+        "libs/killswitch/src"
+      ]
     },
     {
       "name": "agent-conduct-guidance",
@@ -483,7 +487,11 @@
         "plugins/agent-containers"
       ],
       "exclude": [],
-      "level": "pending"
+      "level": "pending",
+      "import_roots": [
+        "libs/cli-core/src",
+        "libs/killswitch/src"
+      ]
     },
     {
       "name": "agent-dispatch",

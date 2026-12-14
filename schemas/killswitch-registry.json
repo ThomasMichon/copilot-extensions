@@ -99,6 +99,20 @@
       "introduced_on": "2026-12-14",
       "bake_days": 14,
       "summary": "Enable budget-guidance [DATA] --format streaming, noun-verb routing, and MIGRATION_MAP re-learning"
+    },
+    {
+      "guid": "9a4c7e18-3b52-4d81-8f26-6e1a0c9d3b74",
+      "component": "agent-codespaces",
+      "introduced_on": "2026-12-14",
+      "bake_days": 14,
+      "summary": "Enable agent-codespaces [DATA] --format NDJSON streaming, [PROC] --dry-run plans, space/lease noun-verb routing, MIGRATION_MAP re-learning, and $CE_JOB_ID emergent artifact recording"
+    },
+    {
+      "guid": "2e8b5c41-6d19-4a73-9b04-8f3c1e7a5d29",
+      "component": "agent-containers",
+      "introduced_on": "2026-12-14",
+      "bake_days": 14,
+      "summary": "Enable agent-containers [DATA] --format NDJSON streaming, [PROC] --dry-run plans, container/fleet/lease noun-verb routing, MIGRATION_MAP re-learning, and $CE_JOB_ID emergent artifact recording"
     }
   ]
 }
