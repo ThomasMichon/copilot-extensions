@@ -521,7 +521,11 @@ def run_side_load(
 
         try:
             verify_pr_service_emitter_spec(
-                spec, resolved_command=command, resolved_cwd=cwd, env=side_load_env,
+                spec,
+                resolved_command=command,
+                resolved_cwd=cwd,
+                env=side_load_env,
+                cache_path=receipts_path(spec["id"]).with_suffix(".pr-service-caps.json"),
             )
         except Exception as exc:
             raise EmitterError(str(exc)) from exc
@@ -668,7 +672,11 @@ def run_tick(
 
             try:
                 verify_pr_service_emitter_spec(
-                    spec, resolved_command=command, resolved_cwd=command_cwd, env=env,
+                    spec,
+                    resolved_command=command,
+                    resolved_cwd=command_cwd,
+                    env=env,
+                    cache_path=receipts_path(spec["id"]).with_suffix(".pr-service-caps.json"),
                 )
             except Exception as exc:
                 raise EmitterError(str(exc)) from exc

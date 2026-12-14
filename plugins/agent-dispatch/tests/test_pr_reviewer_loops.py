@@ -231,6 +231,105 @@ def test_pr_service_runtime_probe_mixed_version_and_rollback(
     clear_pr_service_runtime_probe_cache()
 
 
+def test_pr_service_propagates_cwd_and_env_to_script_evaluator(tmp_path: Path) -> None:
+    work_dir = tmp_path / "repo"
+    bin_dir = work_dir / "bin"
+    bin_dir.mkdir(parents=True)
+    fake_bin = bin_dir / "agent-pull-requests"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    doc = _sample_declaration()
+    doc["pr_service"]["apr_command"] = "./bin/agent-pull-requests"
+    doc["emitter"] = {
+        "cwd": str(work_dir),
+        "env": {"PATH": str(bin_dir), "AGENT_PULL_REQUESTS_MASTER_CONFIG": "/tmp/custom-master.json"},
+    }
+    decls = {d.kind: d for d in expand_reviewer_loop(resolve_extends(doc, base_dir=tmp_path))}
+    ev_spec: dict[str, Any] = dict(decls["evaluator"].spec)
+    assert ev_spec["evaluator_spec"]["cwd"] == str(work_dir)
+    assert ev_spec["evaluator_spec"]["env"]["AGENT_PULL_REQUESTS_MASTER_CONFIG"] == "/tmp/custom-master.json"
+
+    seen: list[tuple[list[str], Any, dict[str, str]]] = []
+
+    def _eval_runner(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        seen.append((list(argv), kw.get("cwd"), dict(kw.get("env") or {})))
+        return subprocess.CompletedProcess(
+            argv, 0, json.dumps({"decision": "confirm", "reason": "merged"}), "",
+        )
+
+    loaded = evaluator_mod.load_evaluator(
+        ev_spec["evaluator_spec"],
+        evaluator_ref=str(ev_spec["evaluator_ref"]),
+        runner=_eval_runner,
+    )
+    decisions = loaded.evaluate({"type": "task.submitted", "task": {"id": "t-1"}})
+    assert len(decisions) == 1 and isinstance(decisions[0], evaluator_mod.Confirm)
+    assert len(seen) == 1
+    assert seen[0][0][0] == str(fake_bin.resolve())
+    assert seen[0][1] == str(work_dir)
+    assert seen[0][2]["PATH"] == str(bin_dir)
+    assert seen[0][2]["AGENT_PULL_REQUESTS_MASTER_CONFIG"] == "/tmp/custom-master.json"
+
+
+def test_pr_service_persisted_probe_reused_across_ticks_and_invalidates_on_current_version(
+    tmp_path: Path,
+) -> None:
+    clear_pr_service_runtime_probe_cache()
+    rt_root = tmp_path / "apr-runtime"
+    (rt_root / "versions" / "0.13.0-dev1").mkdir(parents=True)
+    (rt_root / "versions" / "0.12.0-dev1").mkdir(parents=True)
+    cur_ver = rt_root / "current-version"
+    cur_ver.write_text("0.13.0-dev1\n", encoding="utf-8")
+
+    launcher = tmp_path / "agent-pull-requests"
+    launcher.write_text(f"#!/usr/bin/env bash\n_root={rt_root}\nexec true\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    cache_file = tmp_path / "emitter.pr-service-caps.json"
+
+    doc = _sample_declaration()
+    doc["pr_service"]["apr_command"] = str(launcher)
+    em_spec: dict[str, Any] = dict(
+        next(d for d in expand_reviewer_loop(resolve_extends(doc, base_dir=tmp_path)) if d.kind == "emitter").spec
+    )
+    full_doc = json.dumps(
+        {
+            "schema": PR_SERVICE_CAPABILITIES_SCHEMA,
+            "version": 1,
+            "capabilities": sorted(BASE_PR_SERVICE_CAPABILITIES | {STEER_RETAINED_CAPABILITY}),
+        }
+    )
+    probe_count = 0
+
+    def _new_runner(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal probe_count
+        probe_count += 1
+        return subprocess.CompletedProcess(argv, 0, full_doc, "")
+
+    # Tick 1 (cold): runs 1 probe and persists evidence to cache_file.
+    assert verify_pr_service_emitter_spec(em_spec, runner=_new_runner, cache_path=cache_file) is not None
+    assert probe_count == 1 and cache_file.is_file()
+
+    # Tick 2 (fresh subprocess simulated by clearing in-memory cache): 0 extra probes!
+    clear_pr_service_runtime_probe_cache()
+    assert verify_pr_service_emitter_spec(em_spec, runner=_new_runner, cache_path=cache_file) is not None
+    assert probe_count == 1
+
+    # Roll back selected slot via current-version without touching the launcher file -> cache invalidates!
+    cur_ver.write_text("0.12.0-dev1\n", encoding="utf-8")
+    clear_pr_service_runtime_probe_cache()
+
+    def _rolled_back_runner(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal probe_count
+        probe_count += 1
+        return subprocess.CompletedProcess(argv, 2, "", "invalid choice: 'capabilities'")
+
+    with pytest.raises(RegistrarError, match="upgrade agent-pull-requests"):
+        verify_pr_service_emitter_spec(em_spec, runner=_rolled_back_runner, cache_path=cache_file)
+    assert probe_count == 2
+    clear_pr_service_runtime_probe_cache()
+
+
 def test_queue_relevance_snapshot_carries_payload_inline_for_pr_reviewer_checks(
     tmp_path: Path,
 ) -> None:

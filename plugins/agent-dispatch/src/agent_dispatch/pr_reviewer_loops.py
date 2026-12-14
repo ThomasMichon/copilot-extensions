@@ -269,13 +269,18 @@ def synthesize_pr_service_reviewer_loop(data: Mapping[str, Any]) -> dict[str, An
         else f"{name}-lifecycle"
     )
     if "evaluator_spec" not in evaluator:
+        eval_spec: dict[str, Any] = {
+            "scripts": {evaluator_ref: eval_command},
+            "timeout_seconds": timeout_seconds,
+        }
+        if isinstance(emitter.get("cwd"), str) and emitter["cwd"]:
+            eval_spec["cwd"] = emitter["cwd"]
+        if isinstance(emitter.get("env"), Mapping) and emitter["env"]:
+            eval_spec["env"] = dict(emitter["env"])
         evaluator = {
             "name": evaluator.get("name") or f"{name}-verification",
             "evaluator_ref": evaluator_ref,
-            "evaluator_spec": {
-                "scripts": {evaluator_ref: eval_command},
-                "timeout_seconds": timeout_seconds,
-            },
+            "evaluator_spec": eval_spec,
             "timeout_seconds": timeout_seconds,
             **evaluator,
         }
@@ -306,7 +311,8 @@ def synthesize_pr_service_reviewer_loop(data: Mapping[str, Any]) -> dict[str, An
 
 
 _PROBE_CACHE_LOCK = threading.Lock()
-_PROBE_CACHE: dict[tuple[str, int, int, str, str], frozenset[str]] = {}
+_Fingerprint = tuple[str, int, int, str, str, str, int, str, int, int]
+_PROBE_CACHE: dict[_Fingerprint, frozenset[str]] = {}
 _MAX_PROBE_CACHE = 32
 
 
@@ -316,14 +322,56 @@ def clear_pr_service_runtime_probe_cache() -> None:
         _PROBE_CACHE.clear()
 
 
+def _detect_runtime_root(launcher: Path, env: Mapping[str, str]) -> Path | None:
+    """Resolve the agent-pull-requests runtime root backing a binstub launcher."""
+    try:
+        head = launcher.read_bytes()[:4096]
+    except OSError:
+        head = b""
+    if head:
+        try:
+            text = head.decode("utf-8", errors="ignore")
+        except Exception:
+            text = ""
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("_root="):
+                raw_root = stripped[len("_root=") :].strip().strip('"').strip("'")
+                if raw_root:
+                    return Path(raw_root).expanduser()
+    home = env.get("HOME") or env.get("USERPROFILE")
+    if home:
+        candidate = Path(home) / ".agent-pull-requests"
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def _read_marker(path: Path) -> tuple[str, int]:
+    try:
+        st = path.stat()
+        text = path.read_text(encoding="utf-8", errors="replace").strip()[:256]
+        return text, st.st_mtime_ns
+    except OSError:
+        return "", 0
+
+
 def _runtime_fingerprint(
     apr_command: str,
     *,
     cwd: str | Path | None,
     env: Mapping[str, str] | None,
-) -> tuple[str, int, int, str, str] | None:
-    """Return a stat-backed cache key that invalidates when the runtime changes."""
-    env_path = str((env if env is not None else os.environ).get("PATH", ""))
+) -> _Fingerprint | None:
+    """Return an authoritative cache key covering launcher + selected runtime slot.
+
+    Tracks both the launcher binary ``(path, mtime_ns, size)`` and the
+    authoritative versioned runtime selection (``current-version``,
+    ``payload-dir``, and the selected ``versions/<current-version>`` slot's
+    ``mtime_ns``), so upgrades or rollbacks that switch ``current-version``
+    without touching the binstub launcher still invalidate cached capabilities.
+    """
+    eff_env: Mapping[str, str] = env if env is not None else os.environ
+    env_path = str(eff_env.get("PATH", ""))
     cwd_str = str(cwd) if cwd is not None else ""
     candidate = Path(apr_command)
     if candidate.is_absolute():
@@ -341,7 +389,75 @@ def _runtime_fingerprint(
         st = real.stat()
     except OSError:
         return None
-    return (str(real), st.st_mtime_ns, st.st_size, cwd_str, env_path)
+
+    cur_ver = ""
+    cur_ver_mtime = 0
+    payload_dir = ""
+    payload_dir_mtime = 0
+    slot_mtime = 0
+    runtime_root = _detect_runtime_root(real, eff_env)
+    if runtime_root is not None:
+        cur_ver, cur_ver_mtime = _read_marker(runtime_root / "current-version")
+        payload_dir, payload_dir_mtime = _read_marker(runtime_root / "payload-dir")
+        if cur_ver:
+            try:
+                slot_mtime = (runtime_root / "versions" / cur_ver).stat().st_mtime_ns
+            except OSError:
+                slot_mtime = 0
+
+    return (
+        str(real),
+        st.st_mtime_ns,
+        st.st_size,
+        cwd_str,
+        env_path,
+        cur_ver,
+        cur_ver_mtime,
+        payload_dir,
+        payload_dir_mtime,
+        slot_mtime,
+    )
+
+
+def _load_persisted_probe(
+    cache_path: Path, cache_key: _Fingerprint,
+) -> frozenset[str] | None:
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(raw, dict)
+        or raw.get("version") != 1
+        or raw.get("fingerprint") != list(cache_key)
+        or not isinstance(raw.get("capabilities"), list)
+        or any(not isinstance(item, str) for item in raw["capabilities"])
+    ):
+        return None
+    return frozenset(raw["capabilities"])
+
+
+def _save_persisted_probe(
+    cache_path: Path, cache_key: _Fingerprint, capabilities: frozenset[str],
+) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.tmp")
+        tmp.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "fingerprint": list(cache_key),
+                    "capabilities": sorted(capabilities),
+                },
+                sort_keys=True,
+                allow_nan=False,
+            ),
+            encoding="utf-8",
+        )
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass
 
 
 def probe_pr_service_runtime(
@@ -353,14 +469,16 @@ def probe_pr_service_runtime(
     runner: Callable[..., Any] | None = None,
     timeout: float = 10.0,
     use_cache: bool = True,
+    cache_path: Path | None = None,
 ) -> frozenset[str]:
     """Verify the selected executing ``agent-pull-requests`` runtime supports required flags.
 
     Probes ``<apr_command> master capabilities --json`` in the emitter's exact
     execution context (``cwd`` + ``env``) rather than trusting package-version
     strings or latest payload metadata. Reuses successful probes keyed by the
-    resolved executable's ``(path, mtime_ns, size, cwd, PATH)`` so runtime
-    upgrades/rollbacks invalidate automatically.
+    authoritative resolved runtime fingerprint (launcher + ``current-version`` +
+    ``payload-dir`` + selected version slot), persisted across tick subprocesses
+    when ``cache_path`` is provided.
     """
     required = set(BASE_PR_SERVICE_CAPABILITIES)
     if require_steer_retained:
@@ -368,12 +486,19 @@ def probe_pr_service_runtime(
 
     cache_key = (
         _runtime_fingerprint(apr_command, cwd=cwd, env=env)
-        if use_cache and runner is None
+        if use_cache and (runner is None or cache_path is not None)
         else None
     )
     if cache_key is not None:
         with _PROBE_CACHE_LOCK:
             cached = _PROBE_CACHE.get(cache_key)
+        if cached is None and cache_path is not None:
+            cached = _load_persisted_probe(cache_path, cache_key)
+            if cached is not None:
+                with _PROBE_CACHE_LOCK:
+                    if len(_PROBE_CACHE) >= _MAX_PROBE_CACHE:
+                        _PROBE_CACHE.clear()
+                    _PROBE_CACHE[cache_key] = cached
         if cached is not None:
             missing = sorted(required - cached)
             if missing:
@@ -439,6 +564,8 @@ def probe_pr_service_runtime(
             if len(_PROBE_CACHE) >= _MAX_PROBE_CACHE:
                 _PROBE_CACHE.clear()
             _PROBE_CACHE[cache_key] = advertised
+        if cache_path is not None:
+            _save_persisted_probe(cache_path, cache_key, advertised)
     missing = sorted(required - advertised)
     if missing:
         raise RegistrarError(
@@ -457,6 +584,7 @@ def verify_pr_service_emitter_spec(
     env: Mapping[str, str] | None = None,
     runner: Callable[..., Any] | None = None,
     use_cache: bool = True,
+    cache_path: Path | None = None,
 ) -> frozenset[str] | None:
     """Probe the selected runtime for any ``source: pr-service`` emitter spec.
 
@@ -496,4 +624,5 @@ def verify_pr_service_emitter_spec(
         env=merged_env,
         runner=runner,
         use_cache=use_cache,
+        cache_path=cache_path,
     )
