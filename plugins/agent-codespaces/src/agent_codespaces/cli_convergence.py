@@ -244,7 +244,6 @@ def _handle_dry_run(verb: str, cleaned: list[str]) -> int:
     from agent_cli_core import DryRunPlan, Tier
 
     is_destructive = verb == "delete" or (verb == "finalize" and bool(ns.delete))
-    tier = Tier.DESTRUCTIVE if is_destructive else Tier.MUTATE
     if verb == "create":
         target = str(ns.repo)
     elif verb == "borrow":
@@ -258,11 +257,57 @@ def _handle_dry_run(verb: str, cleaned: list[str]) -> int:
         step["effort"] = str(ns.effort)
     if getattr(ns, "force", False):
         step["force"] = True
+    steps: list[dict[str, object]] = [step]
+    if verb == "create":
+        from . import status as status_mod
+
+        try:
+            prunable = [
+                rec.codespace
+                for rec in sorted(
+                    status_mod.list_by_state(status_mod.STATE_PRUNABLE),
+                    key=lambda s: s.state_at,
+                )
+            ]
+            recovered = [
+                rec.codespace
+                for rec in sorted(
+                    status_mod.list_by_state(status_mod.STATE_RECOVERED),
+                    key=lambda s: s.state_at,
+                )
+            ]
+            reclaim_unknown = False
+        except Exception:
+            prunable = []
+            recovered = []
+            reclaim_unknown = True
+        if prunable or reclaim_unknown:
+            is_destructive = True
+            reclaim_step: dict[str, object] = {
+                "step": "codespace-quota-reclaim",
+                "conditional": "on_total_codespace_quota",
+                "effect": "delete",
+                "candidates": prunable,
+            }
+            if reclaim_unknown:
+                reclaim_step["status"] = "unknown_prunable_inventory"
+            steps.append(reclaim_step)
+        stop_candidates = [*prunable, *[c for c in recovered if c not in prunable]]
+        if stop_candidates:
+            steps.append(
+                {
+                    "step": "codespace-running-quota-reclaim",
+                    "conditional": "on_running_codespace_quota",
+                    "effect": "stop",
+                    "candidates": stop_candidates,
+                }
+            )
+    tier = Tier.DESTRUCTIVE if is_destructive else Tier.MUTATE
     plan = DryRunPlan(
         action=f"agent-codespaces {verb}",
         tier=tier,
         target=target,
-        steps=(step,),
+        steps=tuple(steps),
         reversible=not is_destructive,
     )
     print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))

@@ -133,12 +133,35 @@ def test_codespaces_cli_convergence_create_streaming_artifacts_help_and_dry_run_
     assert missing_repo.value.code == 2
     capsys.readouterr()
 
+    from agent_codespaces import status as status_mod
+
+    monkeypatch.setattr(status_mod, "list_by_state", lambda _st: [])
     assert (
         cli.main(["space", "create", "--display-name", "demo", "acme/control", "--dry-run"]) == 0
     )
     create_plan = json.loads(capsys.readouterr().out)
     assert create_plan["target"] == "acme/control"
     assert create_plan["tier"] == "MUTATE" and create_plan["reversible"] is True
+
+    # When `prunable` CodeSpaces exist, `create --dry-run` discloses destructive quota reclaim:
+    monkeypatch.setattr(
+        status_mod,
+        "list_by_state",
+        lambda st: (
+            [status_mod.CodespaceStatus("cs-stale-prunable-01", st, 1.0)]
+            if st == status_mod.STATE_PRUNABLE
+            else []
+        ),
+    )
+    assert cli.main(["space", "create", "acme/control", "--dry-run"]) == 0
+    reclaim_plan = json.loads(capsys.readouterr().out)
+    assert reclaim_plan["tier"] == "DESTRUCTIVE" and reclaim_plan["reversible"] is False
+    assert reclaim_plan["steps"][1] == {
+        "step": "codespace-quota-reclaim",
+        "conditional": "on_total_codespace_quota",
+        "effect": "delete",
+        "candidates": ["cs-stale-prunable-01"],
+    }
 
     with pytest.raises(SystemExit) as unknown_flag:
         cli.main(["delete", "cs-1", "--unknown", "--dry-run"])
@@ -280,9 +303,34 @@ def test_codespaces_cli_convergence_create_streaming_artifacts_help_and_dry_run_
     assert cli.main(["space", "create", "acme/control"]) == 1
     capsys.readouterr()
 
+    # Quota-reclaim retry path (`_reclaim_for_quota` -> retry `create_codespace`):
+    calls_quota: list[int] = []
+
+    def flaky_quota_create(*_a: object, **_k: object) -> object:
+        calls_quota.append(1)
+        if len(calls_quota) == 1:
+            raise RuntimeError("maximum number of codespaces reached")
+        return type("_Info", (), {"name": "cs-reclaimed-05"})()
+
+    monkeypatch.setattr(cli, "create_codespace", flaky_quota_create)
+    monkeypatch.setattr(
+        cli,
+        "_reclaim_for_quota",
+        lambda *_a, **_k: "pruned 'cs-stale-prunable-01' to free total-codespace quota",
+    )
+    assert cli.main(["space", "create", "acme/control", "--no-wait"]) == 0
+    quota_out = capsys.readouterr().out
+    assert "pruned 'cs-stale-prunable-01'" in quota_out
+
     ledger = JobLedger(db_path=default_jobs_db_path())
     refs = {a.ref for a in ledger.list_artifacts(job_id="job-cs-create") if a.kind == "codespace"}
-    assert {"cs-nowait-01", "cs-full-02", "cs-reused-03", "cs-timeout-04"} <= refs
+    assert {
+        "cs-nowait-01",
+        "cs-full-02",
+        "cs-reused-03",
+        "cs-timeout-04",
+        "cs-reclaimed-05",
+    } <= refs
     monkeypatch.delenv(CE_JOB_ID, raising=False)
 
     from agent_killswitch import load_registry
