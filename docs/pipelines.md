@@ -1484,10 +1484,8 @@ Each workflow's run-level concurrency group is keyed on the signal run's head,
 PR numbers and run-name hint, which is everything the shared selection reads,
 with `cancel-in-progress: false`. Duplicate signals leave one pending run that
 re-reads every fact, and a running evaluation is never cancelled. Promotion,
-dispatch and push runs keep unique groups, `maintainer-approval`'s completed-CI
-and scheduled catch-ups coalesce together in one catch-up lane, and
-`workflow-lockdown-guard` skips `pull_request_review` signals because reviews
-do not change PR files, commits, or source metadata.
+dispatch and push runs keep unique groups, and `maintainer-approval`'s
+completed-CI and scheduled catch-ups coalesce together in one catch-up lane.
 
 Source attribution runs from the same signal as the other trusted checks.
 The guard's `resolve` job re-reads the selected pull requests from the API:

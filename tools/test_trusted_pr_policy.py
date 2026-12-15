@@ -172,7 +172,6 @@ def test_one_trusted_entry_point_preserves_both_checks(workflow: dict[Any, Any])
     resolve = jobs["resolve"]
     assert resolve["name"] == "resolve-pull-requests"
     assert "github.event_name == 'workflow_run'" in resolve["if"]
-    assert "github.event.workflow_run.event != 'pull_request_review'" in resolve["if"]
     guard = jobs["workflow-lockdown-guard"]
     assert guard["name"] == "evaluate-workflow-lockdown (#${{ matrix.pr.number }})"
     assert guard["needs"] == "resolve"
