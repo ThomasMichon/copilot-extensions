@@ -191,21 +191,23 @@ def _related_config_source_anchors(
 def _requested_source_anchors(rest: list[str], anchor: str) -> list[str]:
     """Source anchors for ``anchor``; an explicit ``--repo`` scopes plugin contributions to it.
 
-    A caller naming the anchor (agent-bridge's layered view) keeps only the
-    contributions of plugins active for that checkout, so its own disable
-    overrides exclude a globally enabled contributor.
+    A caller naming the anchor (agent-bridge's layered view) reads only the
+    contributions of plugins active for that checkout: its own enables add a
+    contributor and its disables remove one. Like the unscoped discovery, a
+    failed activation read contributes no plugin layer.
     """
-    from . import related
-
     anchors = _related_config_source_anchors(anchor)
-    contributed = related._PluginContributionAnchor
-    if not _related_opt(rest, "--repo") or not any(isinstance(a, contributed) for a in anchors):
+    if not _related_opt(rest, "--repo"):
         return anchors
-    active = {
-        related._anchor_key(a)
-        for a in related.installed_plugin_related_anchors(project_root=Path(anchor))
-    }
-    return [a for a in anchors if not isinstance(a, contributed) or related._anchor_key(a) in active]
+    base = [a for a in anchors if not hasattr(a, "plugin_name")]
+    try:
+        from . import related
+
+        scoped = related.installed_plugin_related_anchors(project_root=Path(anchor))
+        existing = {related._anchor_key(a) for a in base}
+        return [*(a for a in scoped if related._anchor_key(a) not in existing), *base]
+    except Exception:
+        return base
 
 
 def _related_lookup_anchors(
