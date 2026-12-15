@@ -253,7 +253,7 @@ def capture_idle_continuation(
         or client._selected_preferences(client._verified_options) != client.confirmed_preferences
         or client._idle_operations or client._prompt_in_flight or client._prompt_lock.locked()
         or client._loading_session or client._out_of_turn_open
-        or client._subagent_attr.native_turn_active or client._activity.native_turn_active
+        or client._subagent_attr.native_turn_active
         or client._out_of_turn_settle_handle is not None
         or client._pending_permission_future is not None or client._pending_permission_id is not None
         or client._pending_permission_options or client._pending_elicitations
@@ -328,7 +328,7 @@ def require_prepared_continuation(
         or client._idle_transport is None or not client._idle_transport.inert or client._idle_operations
         or client._prompt_in_flight or client._prompt_lock.locked()
         or client._loading_session or client._out_of_turn_open
-        or client._subagent_attr.native_turn_active or client._activity.native_turn_active
+        or client._subagent_attr.native_turn_active
         or client._out_of_turn_settle_handle is not None
         or client._pending_permission_future is not None or client._pending_permission_id is not None
         or client._pending_permission_options or client._pending_elicitations

@@ -760,6 +760,10 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
 
     def _emit(self, event_type: str, data: dict[str, Any]) -> None:
         """Push event to the session's callback."""
+        if event_type == "native_turn_started":
+            self._activity.native_turn_active = True
+        elif event_type == "native_turn_ended":
+            self._activity.native_turn_active = False
         if self._on_event:
             try:
                 self._on_event(event_type, data)

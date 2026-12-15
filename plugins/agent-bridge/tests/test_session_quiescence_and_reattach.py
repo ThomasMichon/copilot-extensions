@@ -1179,6 +1179,7 @@ async def test_round7_reattach_unreachable_driver_swap_and_legacy_restore(
 @pytest.mark.asyncio
 async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idle(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Covers Round 8 findings: cross-turn tool starts, late rawInput, local/remote permissions,
     stale-stop-seq adoption race, and disconnected end_session_if_idle activity restoration."""
@@ -1490,19 +1491,27 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
     restore_client_activity_from_event_log(c_int2, ev_int)
     assert c_int2._subagent_attr.native_turn_active is False
 
-    # 16. capture_idle_continuation() refuses when native_turn_active is True!
+    # 16. Real connected+VerifiedHostReceipt continuation test: succeeds when idle, refuses after
+    # restoring native_turn_started, then succeeds again after live session.idle clears both flags!
     from agent_bridge.acp_continuation import capture_idle_continuation
+    from test_acp_idle_continuation import connected
     from zdd.private_protocol import Deadline, PrivateIPCError
 
-    c_cap = AcpClient()
-    c_cap._subagent_attr.native_turn_active = True
-    with pytest.raises(PrivateIPCError):
-        capture_idle_continuation(
-            c_cap,
-            types.SimpleNamespace(),  # type: ignore[arg-type]
-            ev_int,
-            Deadline(1.0),
-        )
+    async with connected(monkeypatch) as (cap_client, cap_events, cap_receipt, _cap_send, _cap_reader):
+        assert capture_idle_continuation(cap_client, cap_receipt(), cap_events, Deadline(2.0))["schema"] == 1
+        replay_nt = EventLog()
+        replay_nt.append("native_turn_started", {})
+        restore_client_activity_from_event_log(cap_client, replay_nt)
+        assert cap_client._subagent_attr.native_turn_active is True
+        assert cap_client._activity.native_turn_active is True
+        with pytest.raises(PrivateIPCError):
+            capture_idle_continuation(cap_client, cap_receipt(), cap_events, Deadline(2.0))
+        cap_client._subagent_attr.handle_raw_event({
+            "sessionId": cap_client.acp_session_id, "type": "session.idle", "data": {},
+        })
+        assert cap_client._subagent_attr.native_turn_active is False
+        assert cap_client._activity.native_turn_active is False
+        assert capture_idle_continuation(cap_client, cap_receipt(), cap_events, Deadline(2.0))["schema"] == 1
 
     # 17. handoff_session() refuses an idle predecessor holding a live shell BEFORE creating any successor!
     ho_dir = tmp_path / "ho"
