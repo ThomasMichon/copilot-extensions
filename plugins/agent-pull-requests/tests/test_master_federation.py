@@ -469,6 +469,53 @@ def test_real_shipped_repository_gateway_interoperability(
         audit_doc = client.audit("real-repo", {"number": 77, "reviewer": "reviewer-a"})
         assert audit_doc["pull"]["number"] == 77
 
+        # CLI query and subscription lifecycle with --exclude-author against real WatchGateway.
+        rc = cli_main.main(
+            ["master", "query", "--target", "real-repo", "--exclude-author", "AUTHOR-A",
+             "--master-config", str(cfg_path), "--json"]
+        )
+        assert rc == 0
+        assert json.loads(capsys.readouterr().out)["pulls"] == []
+
+        rc = cli_main.main(
+            ["master", "subscribe", "--target", "real-repo", "--request-id", "sub-cli-1",
+             "--ttl", "600", "--exclude-author", "maintainer-b",
+             "--master-config", str(cfg_path), "--json"]
+        )
+        assert rc == 0
+        sub_doc = json.loads(capsys.readouterr().out)
+        reg_id = sub_doc["subscription"]["registration_id"]
+        assert sub_doc["subscription"]["request"]["exclude_authors"] == ["maintainer-b"]
+        assert [p["number"] for p in sub_doc["baseline"]["pulls"]] == [77, 78]
+
+        rc = cli_main.main(
+            ["master", "inspect-request", "--target", "real-repo", "--request-id", "sub-cli-1",
+             "--master-config", str(cfg_path), "--json"]
+        )
+        assert rc == 0
+        assert json.loads(capsys.readouterr().out)["subscription"]["registration_id"] == reg_id
+
+        rc = cli_main.main(
+            ["master", "inspect", "--target", "real-repo", "--registration-id", reg_id,
+             "--master-config", str(cfg_path), "--json"]
+        )
+        assert rc == 0
+        assert json.loads(capsys.readouterr().out)["status"] == "active"
+
+        rc = cli_main.main(
+            ["master", "events", "--target", "real-repo", "--registration-id", reg_id,
+             "--master-config", str(cfg_path), "--json"]
+        )
+        assert rc == 0
+        assert json.loads(capsys.readouterr().out)["events"] == []
+
+        rc = cli_main.main(
+            ["master", "cancel", "--target", "real-repo", "--registration-id", reg_id,
+             "--master-config", str(cfg_path), "--json"]
+        )
+        assert rc == 0
+        assert json.loads(capsys.readouterr().out)["status"] == "cancelled"
+
         # CLI worklists (--role author and paginated --role reviewer with --cursor).
         rc = cli_main.main(
             ["master", "worklists", "--target", "real-repo", "--role", "author",

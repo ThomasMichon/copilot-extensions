@@ -736,6 +736,24 @@ class MasterClient:
     def audit(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
         return self._repository_operation(target, "audit", payload)
 
+    def subscribe(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._repository_operation(target, "subscribe", payload)
+
+    def inspect_request(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._repository_operation(target, "inspect-request", payload)
+
+    def inspect(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._repository_operation(target, "inspect", payload)
+
+    def events(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._repository_operation(target, "events", payload)
+
+    def acknowledge(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._repository_operation(target, "acknowledge", payload)
+
+    def cancel(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._repository_operation(target, "cancel", payload)
+
     def fetch_pr(
         self, repo: str, number: int, *, expected_provider: str | None = None,
     ) -> tuple[PRSnapshot, dict[str, Any]]:

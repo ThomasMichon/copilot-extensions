@@ -10,7 +10,7 @@ from typing import Any
 
 from . import attention
 from .repository_activity import review_evidence
-from .repository_contract import RepositoryIdentity
+from .repository_contract import RepositoryIdentity, normalize_exclude_authors
 from .repository_subscriptions import RESPONSE_BYTES, _integer
 
 PROTOCOL = "agent-pull-requests.reviewer-actions/v1"
@@ -91,6 +91,7 @@ def _activity(
 def projection(
     state: dict[str, Any], identity: RepositoryIdentity, consumer: str, *,
     reviewer: str, now: int, max_age_seconds: int = 1800,
+    exclude_authors: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Build the full ranked reviewer projection once; ``cursor`` names it."""
     suffix = r"(?:\[bot\])?" if identity.provider == "github" else ""
@@ -99,6 +100,11 @@ def projection(
     ):
         raise ValueError("explicit reviewer identity required")
     _integer(max_age_seconds, 1, 86400)
+    excluded = normalize_exclude_authors(
+        list(exclude_authors) if isinstance(exclude_authors, tuple) else exclude_authors,
+        identity.provider,
+    )
+    excluded_set = frozenset(excluded)
     repository = next((row for row in state["repositories"]
                        if RepositoryIdentity.parse(row["identity"]).key == identity.key), None)
     result: dict[str, Any] = {
@@ -140,7 +146,10 @@ def projection(
         # never supplies the reviewed base needed by attention.Handled.
         item = attention.project(
             selected, attention.Interest(
-                "maintainer", author_known and author.casefold() != reviewer.casefold(),
+                "maintainer",
+                author_known
+                and author.casefold() != reviewer.casefold()
+                and author.casefold() not in excluded_set,
                 consumer,
             ),
             now=now, max_age_seconds=max_age_seconds, review_activity=review,
@@ -174,13 +183,15 @@ def projection(
             "expires_at": item.expires_at, "priority": item.priority,
         }
         actions.append(row)
-    projection = {
+    projection_doc: dict[str, Any] = {
         key: value for key, value in result.items()
         if key not in {"now", "next_actions", "more", "next_after"}
     }
-    projection.update(next_actions=actions, max_age_seconds=max_age_seconds)
+    projection_doc.update(next_actions=actions, max_age_seconds=max_age_seconds)
+    if excluded:
+        projection_doc["exclude_authors"] = list(excluded)
     result["cursor"] = hashlib.sha256(json.dumps(
-        projection, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        projection_doc, sort_keys=True, separators=(",", ":"), allow_nan=False,
     ).encode()).hexdigest()
     return result, actions
 
@@ -189,6 +200,7 @@ def page(
     state: dict[str, Any], identity: RepositoryIdentity, consumer: str, *,
     reviewer: str, now: int, max_age_seconds: int = 1800,
     after: int = 0, limit: int = 16, cursor: str | None = None,
+    exclude_authors: list[str] | None = None,
 ) -> dict[str, Any]:
     """Rank one admitted scope; never acquire a provider, claim work or write handled state."""
     _integer(after, 0, 800)
@@ -199,6 +211,7 @@ def page(
         raise ValueError("reviewer continuation requires its projection cursor")
     result, actions = projection(
         state, identity, consumer, reviewer=reviewer, now=now, max_age_seconds=max_age_seconds,
+        exclude_authors=exclude_authors,
     )
     if cursor is not None and cursor != result["cursor"]:
         raise ValueError("reviewer page changed; restart from its current cursor")

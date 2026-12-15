@@ -8,7 +8,10 @@ import uuid
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from .repository_contract import MAX_EVENTS, MAX_PULLS, RepositoryBackpressure, RepositoryIdentity, endpoint_matches
+from .repository_contract import (
+    MAX_EVENTS, MAX_PULLS, RepositoryBackpressure, RepositoryIdentity,
+    endpoint_matches, normalize_exclude_authors,
+)
 from .watch_contract import PRSnapshot
 from .watch_replay import ObservationTarget
 
@@ -388,14 +391,18 @@ class RepositoryProjection:
 
     def query(
         self, key: str, *, after: int = 0, limit: int = 16, number: int | None = None,
-        **authority: Any,
+        exclude_authors: list[str] | None = None, **authority: Any,
     ) -> dict[str, Any]:
         """Read a bounded current-state page without triggering provider acquisition."""
         if key not in self.identities or type(after) is not int or after < 0 or (
             type(limit) is not int or not 1 <= limit <= 16
         ) or number is not None and (type(number) is not int or number < 1):
             raise ValueError("invalid bounded repository query")
+        excluded = normalize_exclude_authors(exclude_authors, self.identities[key].provider)
         def query(state: dict[str, Any]) -> dict[str, Any]:
             from .repository_subscriptions import _page
-            return _page(state, self.identities[key], after, limit, number, int(self.store.clock()))
+            return _page(
+                state, self.identities[key], after, limit, number, int(self.store.clock()),
+                exclude_authors=excluded,
+            )
         return self._transaction(query, **authority)

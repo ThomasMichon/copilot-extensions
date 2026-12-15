@@ -345,10 +345,12 @@ def add_commands(commands: Any) -> None:
                 parser.add_argument("--number", type=int)
             parser.add_argument("--after", type=int, default=0)
             parser.add_argument("--limit", type=int, default=16)
+            parser.add_argument("--exclude-author", action="append", default=None)
         elif name == "subscribe":
             parser.add_argument("--request-id", required=True)
             parser.add_argument("--ttl", type=int, default=3600)
             parser.add_argument("--after", type=int)
+            parser.add_argument("--exclude-author", action="append", default=None)
         else:
             parser.add_argument("--registration-id", required=True)
             if name in ("events", "follow", "stream"):
@@ -403,8 +405,12 @@ def run(args: argparse.Namespace) -> int:
                     payload["cursor"] = args.cursor
             elif args.number is not None:
                 payload["number"] = args.number
+            if args.exclude_author:
+                payload["exclude_authors"] = list(args.exclude_author)
         elif args.command == "subscribe":
             payload = {"request_id": args.request_id, "ttl": args.ttl, "after": args.after}
+            if args.exclude_author:
+                payload["exclude_authors"] = list(args.exclude_author)
         else:
             payload = {"registration_id": args.registration_id}
             if args.command in ("events", "follow"):

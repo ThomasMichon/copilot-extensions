@@ -564,3 +564,81 @@ def test_event_page_accounts_for_registration_id_before_admitting_delivery(
     })
     last = execute(selected, "reader", "events", registration)
     assert len(last["events"]) == 1 and not last["more"]
+
+
+def test_exclude_authors_filters_query_baseline_and_events_and_enforces_immutable_intent(
+    selected: Selection,
+) -> None:
+    _now, _store, identity, projection, _registry = selected
+
+    def snap(number: int, author: str | None, head: str = "a") -> Any:
+        payload: dict[str, Any] = {
+            "schema": "agent-worktrees.pr-snapshot", "version": 1,
+            "provider": identity.provider, "api_base": identity.endpoint, "repo": identity.repo,
+            "pr": number, "pr_state": "open", "merged": False, "head_sha": head, "base_ref": "dev",
+            "mergeable": None, "checks_state": "", "title": f"PR {number}", "draft": False,
+            "reviews": [],
+        }
+        if author is not None:
+            payload["author"] = author
+        return decode_snapshot(payload, identity.repo, number)
+
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": [7, 8, 9], "pages": 1, "error": ""}},
+        {
+            (identity.key, identity.repo, 7): snap(7, "Contributor-A"),
+            (identity.key, identity.repo, 8): snap(8, "Maintainer-B"),
+            (identity.key, identity.repo, 9): snap(9, None),
+        },
+        expires_at=10000,
+    )
+
+    queried = execute(selected, "reader", "query", {"exclude_authors": ["maintainer-b"]})
+    assert [pull["number"] for pull in queried["pulls"]] == [7, 9]
+
+    sub = execute(selected, "reader", "subscribe", {
+        "request_id": "maint-sub", "ttl": 3600,
+        "exclude_authors": ["Maintainer-B", "maintainer-c"],
+    })
+    assert sub["subscription"]["request"]["exclude_authors"] == ["maintainer-b", "maintainer-c"]
+    assert [pull["number"] for pull in sub["baseline"]["pulls"]] == [7, 9]
+    reg_id = sub["subscription"]["registration_id"]
+
+    # Case-insensitive/reordered retry reconciles the original registration idempotently.
+    same = execute(selected, "reader", "subscribe", {
+        "request_id": "maint-sub", "ttl": 3600,
+        "exclude_authors": ["MAINTAINER-C", "maintainer-b"],
+    })
+    assert same["subscription"]["registration_id"] == reg_id
+
+    # Changed exclude_authors under the same request_id conflicts.
+    with pytest.raises(RepositoryRequestConflict):
+        execute(selected, "reader", "subscribe", {
+            "request_id": "maint-sub", "ttl": 3600, "exclude_authors": ["maintainer-b"],
+        })
+
+    # Subsequent changes from excluded authors are filtered out; included and unknown authors deliver.
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": [7, 8, 9], "pages": 1, "error": ""}},
+        {
+            (identity.key, identity.repo, 8): snap(8, "Maintainer-B", head="b"),
+            (identity.key, identity.repo, 7): snap(7, "Contributor-A", head="b"),
+        },
+        expires_at=10000,
+    )
+    batch = execute(selected, "reader", "events", {"registration_id": reg_id})
+    assert [ev["number"] for ev in batch["events"]] == [7]
+    execute(selected, "reader", "acknowledge", {
+        "registration_id": reg_id, "event_id": batch["events"][-1]["event_id"],
+    })
+
+    # Persisted state reloads cleanly across ReplayStore restart.
+    restored = ReplayStore(
+        selected[1].root, "test", clock=selected[1].clock,
+        repository_cache=True, repository_continuing=True,
+    )
+    reloaded_proj = RepositoryProjection(restored, (identity,))
+    reloaded = (selected[0], restored, identity, reloaded_proj, RepositorySubscriptions(reloaded_proj))
+    inspected = execute(reloaded, "reader", "inspect", {"registration_id": reg_id})
+    assert inspected["subscription"]["request"]["exclude_authors"] == ["maintainer-b", "maintainer-c"]
+
