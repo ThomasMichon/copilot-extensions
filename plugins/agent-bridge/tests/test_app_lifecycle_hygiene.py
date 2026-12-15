@@ -56,3 +56,36 @@ def test_daemon_hygiene_loop_runs_on_startup_and_periodically(
 
     asyncio.run(exercise())
     assert calls[:2] == [tmp_path, tmp_path]
+
+
+def test_daemon_hygiene_loop_waits_for_in_flight_prune_on_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    completed = threading.Event()
+
+    def slow_prune(_root: Path) -> bool:
+        entered.set()
+        assert release.wait(2.0)
+        completed.set()
+        return False
+
+    monkeypatch.setattr(app_lifecycle, "_HYGIENE_STARTUP_DELAY_SECONDS", 0.0)
+    monkeypatch.setattr(app_lifecycle, "_run_daemon_hygiene_once", slow_prune)
+
+    async def exercise() -> None:
+        task = asyncio.create_task(app_lifecycle._daemon_hygiene_loop(tmp_path))
+        while not entered.is_set():
+            await asyncio.sleep(0.005)
+        task.cancel()
+        await asyncio.sleep(0.02)
+        assert not task.done(), "cancellation must wait for native prune thread to settle"
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert completed.is_set()
+
+    asyncio.run(exercise())

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import Literal
 
@@ -213,3 +214,206 @@ def test_prune_respects_batch_limit_and_reports_hit_limit(
     assert second.settled == 4
     assert second.hit_limit is False
     assert all(not r.record_path.exists() for r in records)
+
+
+def test_newer_running_records_do_not_inflate_cap_eviction(
+    instance_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, runtime = instance_env
+    now = 1_700_000_000.0
+    monkeypatch.setattr(store, "_wall_clock", lambda: now)
+    monkeypatch.setattr(store, "identity_state", lambda *_a: "dead")
+
+    recent_finished = _seed_record(root, runtime, 1, state="finished", updated=now - 60)
+    running = [
+        _seed_record(root, runtime, 10 + i, state="running", updated=now - 10 + i)
+        for i in range(6)
+    ]
+
+    result = prune_finished_instances(
+        registry_root=root,
+        max_retained_finished=2,
+        finished_ttl_seconds=3600.0,
+        batch_limit=64,
+        max_seconds=5.0,
+    )
+
+    assert result.settled == 0
+    assert result.live_skipped == 6
+    assert recent_finished.record_path.exists()
+    assert all(r.record_path.exists() for r in running)
+
+
+def test_cursor_advances_past_uncollectable_prefix_to_reach_later_expired(
+    instance_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, runtime = instance_env
+    now = 1_700_000_000.0
+    monkeypatch.setattr(store, "_wall_clock", lambda: now)
+    monkeypatch.setattr(store, "identity_state", lambda *_a: "dead")
+
+    uncollectable = [
+        _seed_record(root, runtime, i + 1, state="running", updated=now - 9000)
+        for i in range(3)
+    ]
+    later_expired = [
+        _seed_record(root, runtime, 10 + i, state="finished", updated=now - 9000)
+        for i in range(2)
+    ]
+
+    first = prune_finished_instances(
+        registry_root=root, max_retained_finished=0, finished_ttl_seconds=3600.0,
+        batch_limit=3, max_seconds=5.0,
+    )
+    assert first.settled == 0
+    assert first.live_skipped == 3
+    assert first.hit_limit is True
+
+    second = prune_finished_instances(
+        registry_root=root, max_retained_finished=0, finished_ttl_seconds=3600.0,
+        batch_limit=3, max_seconds=5.0,
+    )
+    assert second.settled == 2
+    assert all(not r.record_path.exists() for r in later_expired)
+    assert all(r.record_path.exists() for r in uncollectable)
+
+
+def test_oversized_inventory_bounds_stat_and_read_work_to_batch_limit(
+    instance_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, runtime = instance_env
+    now = 1_700_000_000.0
+    monkeypatch.setattr(store, "_wall_clock", lambda: now)
+    monkeypatch.setattr(store, "identity_state", lambda *_a: "dead")
+
+    for i in range(25):
+        _seed_record(root, runtime, i + 1, state="finished", updated=now - 7200)
+
+    reads: list[Path] = []
+    original_read = store._read
+
+    def counted_read(path: Path) -> dict[str, str]:
+        reads.append(path)
+        return original_read(path)
+
+    monkeypatch.setattr(store, "_read", counted_read)
+
+    result = prune_finished_instances(
+        registry_root=root, max_retained_finished=0, finished_ttl_seconds=3600.0,
+        batch_limit=5, max_seconds=5.0,
+    )
+
+    assert result.inspected == 5
+    assert result.settled == 5
+    assert result.hit_limit is True
+    # Only the 5 selected batch records are read (5 classification + 5 cleanup).
+    assert len({p.stem for p in reads}) == 5
+
+
+def test_missing_runtime_root_with_scope_filter_is_skipped_as_corrupt(
+    instance_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, runtime = instance_env
+    now = 1_700_000_000.0
+    monkeypatch.setattr(store, "_wall_clock", lambda: now)
+    monkeypatch.setattr(store, "identity_state", lambda *_a: "dead")
+
+    malformed = DaemonInstanceReceipt(f"{1:032x}", root)
+    store._write(malformed.record_path, {
+        "schema": "1", "instance_id": malformed.instance_id, "state": "finished",
+    })
+    valid_expired = _seed_record(root, runtime, 2, state="finished", updated=now - 7200)
+
+    result = prune_finished_instances(
+        registry_root=root,
+        runtime_root=runtime,
+        max_retained_finished=10,
+        finished_ttl_seconds=3600.0,
+        batch_limit=64,
+        max_seconds=5.0,
+    )
+
+    assert result.corrupt_skipped == 1
+    assert result.settled == 1
+    assert malformed.record_path.exists()
+    assert not valid_expired.record_path.exists()
+
+
+def test_reconcile_cleans_aged_orphan_locks_in_orphan_only_registry(
+    instance_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, _ = instance_env
+    now = 1_700_000_000.0
+    monkeypatch.setattr(store, "_wall_clock", lambda: now)
+
+    aged_orphan = root / f"{5:032x}.lock"
+    aged_orphan.write_bytes(b"")
+    os.utime(aged_orphan, (now - 1000, now - 1000))
+
+    assert store.reconcile(root, 128, 5) == []
+    assert not aged_orphan.exists()
+
+
+def test_prune_dry_run_previews_records_locks_and_artifacts_without_mutation(
+    instance_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil import _daemon_instance_identity as identity
+
+    root, runtime = instance_env
+    now = 1_700_000_000.0
+    monkeypatch.setattr(store, "_wall_clock", lambda: now)
+    monkeypatch.setattr(store, "identity_state", lambda *_a: "dead")
+    monkeypatch.setattr(identity, "identity_state", lambda *_a: "dead")
+
+    expired = _seed_record(root, runtime, 1, state="finished", updated=now - 7200)
+    artifact = runtime / "disposable.tmp"
+    artifact.write_text("temp", encoding="utf-8")
+    disposable = DaemonInstanceReceipt(f"{2:032x}", root)
+    disposable_row = {
+        "schema": "1",
+        "instance_id": disposable.instance_id,
+        "service": "svc",
+        "purpose": "unattended-test",
+        "lifecycle": "resident",
+        "state": "running",
+        "pid": "5432",
+        "birth": "dead-test",
+        "runtime_root": str(runtime),
+        "deadline": "1",
+        "hard_deadline": "2",
+        "ttl": "1",
+        "protected": "0",
+        "artifact_count": "1",
+        "artifact_0_path": str(artifact),
+        "updated": str(now - 7200),
+    }
+    if sys.platform.startswith("linux"):
+        from agent_procutil import _daemon_instance_clock as lease_clock
+
+        disposable_row.update(lease_clock.fields(1, 2, 0))
+    store._write(disposable.record_path, disposable_row)
+    aged_orphan = root / f"{3:032x}.lock"
+    aged_orphan.write_bytes(b"")
+    os.utime(aged_orphan, (now - 1000, now - 1000))
+
+    preview = prune_finished_instances(
+        registry_root=root,
+        max_retained_finished=10,
+        finished_ttl_seconds=3600.0,
+        orphan_lock_grace_seconds=300.0,
+        dry_run=True,
+    )
+
+    assert preview.dry_run is True
+    assert preview.settled == 0
+    assert preview.locks_removed == 0
+    assert set(preview.would_settle) == {expired.instance_id, disposable.instance_id}
+    assert preview.would_remove_locks == (aged_orphan.name,)
+    assert preview.would_remove_artifacts == (str(artifact),)
+    # Nothing was mutated or created during dry-run.
+    assert expired.record_path.exists()
+    assert disposable.record_path.exists()
+    assert artifact.exists()
+    assert aged_orphan.exists()
+    assert not (root / ".prune.instances.cursor").exists()
+    assert not (root / ".prune.locks.cursor").exists()

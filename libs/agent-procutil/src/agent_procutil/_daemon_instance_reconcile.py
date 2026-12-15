@@ -87,12 +87,28 @@ def reconcile(
     store._root(registry)
     paths = sorted(store._inventory_paths(registry))
     cursor = store._read_cursor(registry, runtime_root)
+    deadline = started + max_seconds
     if not paths:
+        from ._daemon_instance_prune import (
+            DEFAULT_ORPHAN_LOCK_GRACE_SECONDS, has_canonical_lock, prune_orphan_locks_bounded,
+        )
+
+        if has_canonical_lock(store, registry):
+            with store._file_lock(
+                registry / ".reconcile.lock", guard=store._cursor_guard, nonblocking=True,
+            ):
+                prune_orphan_locks_bounded(
+                    store,
+                    registry,
+                    grace_seconds=DEFAULT_ORPHAN_LOCK_GRACE_SECONDS,
+                    limit=limit,
+                    deadline=deadline,
+                    persist_cursor=False,
+                )
         return []
     if any(not store._ID.fullmatch(path.stem) for path in paths):
         raise ValueError("noncanonical inventory instance key")
     results = []
-    deadline = started + max_seconds
     with store._file_lock(
         registry / ".reconcile.lock", guard=store._cursor_guard, nonblocking=True,
     ):
@@ -143,21 +159,17 @@ def reconcile(
                 store._write_cursor(registry, visited, runtime_root, deadline=deadline)
         if deadline - store._monotonic_clock() > 0:
             from ._daemon_instance_prune import (
-                DEFAULT_ORPHAN_LOCK_GRACE_SECONDS, _scan_registry, prune_orphan_locks,
+                DEFAULT_ORPHAN_LOCK_GRACE_SECONDS, prune_orphan_locks_bounded,
             )
 
-            _, present_instances, present_settled, orphan_locks, _ = _scan_registry(store, registry)
-            if orphan_locks:
-                prune_orphan_locks(
-                    store,
-                    registry,
-                    present_instances=present_instances,
-                    present_settled=present_settled,
-                    orphan_locks=orphan_locks,
-                    grace_seconds=DEFAULT_ORPHAN_LOCK_GRACE_SECONDS,
-                    limit=limit,
-                    deadline=deadline,
-                )
+            prune_orphan_locks_bounded(
+                store,
+                registry,
+                grace_seconds=DEFAULT_ORPHAN_LOCK_GRACE_SECONDS,
+                limit=limit,
+                deadline=deadline,
+                persist_cursor=False,
+            )
     return results
 
 def confirm_tree_settled(

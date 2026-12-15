@@ -187,7 +187,7 @@ async def _daemon_hygiene_loop(registry_root: Path) -> None:
     delay = _HYGIENE_STARTUP_DELAY_SECONDS
     while True:
         await asyncio.sleep(delay)
-        hit_limit = await asyncio.to_thread(_run_daemon_hygiene_once, registry_root)
+        hit_limit = await settled_thread_call(_run_daemon_hygiene_once, registry_root)
         delay = (
             _HYGIENE_BACKLOG_INTERVAL_SECONDS
             if hit_limit
