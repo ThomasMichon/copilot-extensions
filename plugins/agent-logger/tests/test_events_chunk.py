@@ -19,8 +19,16 @@ from agent_logger.sync import engine, events_chunk
 from agent_logger.sync.events_chunk import (
     chunk_inactive_sessions,
     chunk_session,
+    repair_chunked_sessions,
+    repair_session_head,
     restore_events_backup,
 )
+from agent_logger.sync.events_chunk_recovery import (
+    count_head_window_events,
+    is_durable_root_compaction_complete,
+    is_durable_root_context_cleared,
+)
+from agent_logger.sync.events_chunk_schema import make_journal_link_line, mark_checkpoint
 from agent_logger.usage_progress import read_transcript_progress
 
 
@@ -993,3 +1001,823 @@ def test_cli_refuses_essential_sync_and_default_sync_preserves_chunked_history(
     synced_session = sync_dest / "test-machine" / "session-state" / sid
     reconstructed = "".join(journal_chain.iter_session_history(synced_session)).encode("utf-8")
     assert reconstructed == original_bytes
+
+
+def _write_recovery_checkpoint(
+    session_dir: Path,
+    agent_dir_name: str,
+    record: dict[str, Any],
+) -> Path:
+    cp_dir = session_dir / "recovery" / "agents" / agent_dir_name
+    cp_dir.mkdir(parents=True, exist_ok=True)
+    cp_path = cp_dir / "checkpoint.json"
+    cp_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    return cp_path
+
+
+def test_chunk_preserves_multi_rollover_window_ordinals_and_reduced_compactions(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "session-state"
+    backups = tmp_path / "backups"
+    sid = "sess-multi-rollover"
+    lines: list[bytes] = [
+        _ev("session.start", {"sessionId": sid, "version": 1, "producer": "copilot-agent"}),
+        _ev("session.model_change", {"newModel": "gpt-test", "source": "sdk"}),
+    ]
+    clear_ids: list[str] = []
+    compaction_ids: list[str] = []
+    for w in range(1, 7):
+        lines.append(_ev("user.message", {"content": f"window {w} work " + ("x" * 220)}))
+        if w in (2, 4, 5):
+            cid = f"comp-{w}"
+            compaction_ids.append(cid)
+            lines.append(
+                _ev(
+                    "session.compaction_complete",
+                    {
+                        "success": True,
+                        "outcome": "applied",
+                        "preCompactionTokens": 120_000,
+                        "postCompactionTokens": 25_000,
+                        "summaryContent": f"giant summary {w} " + ("S" * 600),
+                    },
+                    event_id=cid,
+                )
+            )
+        # Ephemeral and child-owned clears must NOT advance the durable root window ordinal.
+        if w == 3:
+            lines.append(
+                _ev(
+                    "session.context_cleared",
+                    {"reason": "ephemeral"},
+                    event_id="clear-ephemeral",
+                    ephemeral=True,
+                )
+            )
+            lines.append(
+                _ev(
+                    "session.context_cleared",
+                    {"reason": "child"},
+                    event_id="clear-child",
+                    agentId="sub-1",
+                )
+            )
+        clear_id = f"clear-{w}"
+        clear_ids.append(clear_id)
+        lines.append(
+            _ev(
+                "session.context_cleared",
+                {
+                    "reason": "new_context",
+                    "initialMessage": f"prompt body {w} " + ("P" * 500),
+                },
+                event_id=clear_id,
+            )
+        )
+    lines.append(_ev("user.message", {"content": "active window 6 turn"}))
+    lines.append(_ev("assistant.message", {"content": "active window 6 reply"}))
+
+    original_bytes = b"".join(lines)
+    sdir = _make_session(state, sid, lines)
+    _write_recovery_checkpoint(
+        sdir,
+        sid,
+        {
+            "agent_session_id": sid,
+            "writer_window": 5,
+            "binding": {"source_window": 5, "target_window": 6},
+        },
+    )
+    # Sub-agent recovery checkpoint with a higher window must not falsely block root chunking.
+    _write_recovery_checkpoint(
+        sdir,
+        "sub-agent-1",
+        {"agent_session_id": "sub-agent-1", "writer_window": 99},
+    )
+
+    res = chunk_session(
+        sdir,
+        threshold_bytes=500,
+        max_chunk_bytes=3000,
+        min_idle_seconds=60.0,
+        backup_root=backups,
+        verify=True,
+    )
+    assert res.status == "chunked"
+    assert res.verified_conservation is True
+    assert res.boundary_type == "session.context_cleared"
+
+    head_events = [json.loads(ln) for ln in (sdir / "events.jsonl").read_bytes().splitlines()[1:]]
+    assert all(ev.get("checkpoint") is True for ev in head_events)
+
+    head_clears = [ev for ev in head_events if is_durable_root_context_cleared(ev)]
+    assert [ev["id"] for ev in head_clears] == clear_ids
+    # Superseded clears (1..5) have large initialMessage stripped; latest boundary (6) kept verbatim.
+    for prior_clear in head_clears[:-1]:
+        assert "initialMessage" not in prior_clear["data"]
+        assert prior_clear["data"]["reason"] == "new_context"
+    assert "prompt body 6" in head_clears[-1]["data"]["initialMessage"]
+    # Ephemeral and child clears were excluded from header markers.
+    assert "clear-ephemeral" not in [ev.get("id") for ev in head_events]
+    assert "clear-child" not in [ev.get("id") for ev in head_events]
+
+    head_compactions = [ev for ev in head_events if is_durable_root_compaction_complete(ev)]
+    assert [ev["id"] for ev in head_compactions] == compaction_ids
+    for comp in head_compactions:
+        assert comp["data"]["success"] is True
+        assert comp["data"]["outcome"] == "applied"
+        assert comp["data"]["preCompactionTokens"] == 120_000
+        assert "summaryContent" not in comp["data"]
+
+    assert count_head_window_events(sdir / "events.jsonl") == (6, 3)
+    assert "".join(journal_chain.iter_session_history(sdir)).encode("utf-8") == original_bytes
+
+
+def test_chunk_post_clear_compaction_boundary_preserves_car_witnesses(tmp_path: Path) -> None:
+    state = tmp_path / "session-state"
+
+    # Case A: human-directed user message between last clear and compaction satisfies both invariants.
+    sid_a = "sess-witness-human"
+    asset_id = "witness-asset-1"
+    lines_a: list[bytes] = [
+        _ev("session.start", {"sessionId": sid_a, "version": 1, "producer": "copilot-agent"}),
+        _ev("session.binary_asset", {"assetId": asset_id, "mimeType": "image/png", "data": "AA=="}),
+        _ev("user.message", {"content": "window 0 filler " + ("a" * 500)}),
+        _ev(
+            "session.context_cleared",
+            {"reason": "new_context", "initialMessage": "Continue after rollover"},
+            event_id="clear-a-1",
+        ),
+        _ev(
+            "user.message",
+            {
+                "content": "human turn with attachment",
+                "attachments": [{"type": "blob", "assetId": asset_id}],
+            },
+            event_id="human-witness",
+        ),
+        _ev(
+            "session.compaction_complete",
+            {"success": True, "outcome": "applied", "summaryContent": "compacted"},
+            event_id="comp-a-1",
+        ),
+        _ev("assistant.message", {"content": "post-compaction assistant only"}),
+    ]
+    sdir_a = _make_session(state, sid_a, lines_a)
+    res_a = chunk_session(
+        sdir_a, threshold_bytes=400, max_chunk_bytes=2000, min_idle_seconds=0.0, backup_root=None
+    )
+    assert res_a.status == "chunked" and res_a.verified_conservation
+    assert res_a.boundary_type == "session.compaction_complete"
+    head_a = [json.loads(ln) for ln in (sdir_a / "events.jsonl").read_bytes().splitlines()[1:]]
+    ids_a = [ev.get("id") for ev in head_a]
+    assert ids_a.index("clear-a-1") < ids_a.index("human-witness") < ids_a.index("comp-a-1")
+    # Latest clear before compaction keeps initialMessage and witness binary asset is anchored.
+    clear_a = next(ev for ev in head_a if ev.get("id") == "clear-a-1")
+    assert clear_a["data"]["initialMessage"] == "Continue after rollover"
+    assert any(
+        ev["type"] == "session.binary_asset" and ev["data"]["assetId"] == asset_id for ev in head_a
+    )
+
+    # Case B: autopilot user.message (hint witness) + non-bookkeeping tool pair (progress witness),
+    # ignoring memory/recovery-pending messages and bookkeeping tools.
+    sid_b = "sess-witness-tool"
+    lines_b: list[bytes] = [
+        _ev("session.start", {"sessionId": sid_b, "version": 1, "producer": "copilot-agent"}),
+        _ev("user.message", {"content": "old filler " + ("b" * 500)}),
+        _ev(
+            "session.context_cleared",
+            {"reason": "new_context", "initialMessage": "Resume task"},
+            event_id="clear-b-1",
+        ),
+        _ev("user.message", {"content": "mem", "source": "memory"}, event_id="msg-memory"),
+        _ev(
+            "user.message",
+            {"content": "pending", "__copilotContextRecoveryPending": True},
+            event_id="msg-pending",
+        ),
+        _ev(
+            "user.message",
+            {"content": "autopilot step", "isAutopilotContinuation": True},
+            event_id="msg-autopilot",
+        ),
+        _ev(
+            "tool.execution_start",
+            {"toolCallId": "tc-book", "toolName": "session_artifacts"},
+            event_id="book-start",
+        ),
+        _ev(
+            "tool.execution_complete",
+            {"toolCallId": "tc-book", "success": True},
+            event_id="book-done",
+        ),
+        _ev(
+            "tool.execution_start",
+            {"toolCallId": "tc-real", "toolName": "bash"},
+            event_id="real-start",
+        ),
+        _ev(
+            "tool.execution_complete",
+            {"toolCallId": "tc-real", "success": True},
+            event_id="real-done",
+        ),
+        _ev(
+            "session.compaction_complete",
+            {"success": True, "outcome": "applied", "summaryContent": "compacted"},
+            event_id="comp-b-1",
+        ),
+        _ev("assistant.message", {"content": "assistant only after compaction"}),
+    ]
+    sdir_b = _make_session(state, sid_b, lines_b)
+    res_b = chunk_session(
+        sdir_b, threshold_bytes=400, max_chunk_bytes=2000, min_idle_seconds=0.0, backup_root=None
+    )
+    assert res_b.status == "chunked" and res_b.verified_conservation
+    head_b_ids = [
+        json.loads(ln).get("id") for ln in (sdir_b / "events.jsonl").read_bytes().splitlines()[1:]
+    ]
+    assert "msg-memory" not in head_b_ids
+    assert "msg-pending" not in head_b_ids
+    assert "book-start" not in head_b_ids
+    assert "book-done" not in head_b_ids
+    assert (
+        head_b_ids.index("clear-b-1")
+        < head_b_ids.index("msg-autopilot")
+        < head_b_ids.index("real-start")
+        < head_b_ids.index("real-done")
+        < head_b_ids.index("comp-b-1")
+    )
+
+    # Case C: active tail already has a human-directed user.message -> no pre-compaction witness added.
+    sid_c = "sess-witness-tail-present"
+    lines_c: list[bytes] = [
+        _ev("session.start", {"sessionId": sid_c, "version": 1, "producer": "copilot-agent"}),
+        _ev("user.message", {"content": "old filler " + ("c" * 500)}),
+        _ev(
+            "session.context_cleared",
+            {"reason": "new_context", "initialMessage": "Resume task"},
+            event_id="clear-c-1",
+        ),
+        _ev("user.message", {"content": "pre-compaction human"}, event_id="pre-human"),
+        _ev(
+            "session.compaction_complete",
+            {"success": True, "outcome": "applied", "summaryContent": "compacted"},
+            event_id="comp-c-1",
+        ),
+        _ev("user.message", {"content": "post-compaction human"}, event_id="post-human"),
+    ]
+    sdir_c = _make_session(state, sid_c, lines_c)
+    res_c = chunk_session(
+        sdir_c, threshold_bytes=400, max_chunk_bytes=2000, min_idle_seconds=0.0, backup_root=None
+    )
+    assert res_c.status == "chunked" and res_c.verified_conservation
+    head_c_ids = [
+        json.loads(ln).get("id") for ln in (sdir_c / "events.jsonl").read_bytes().splitlines()[1:]
+    ]
+    assert "clear-c-1" in head_c_ids
+    assert "pre-human" not in head_c_ids
+    assert "post-human" in head_c_ids
+
+
+def test_incremental_rechunk_preserves_cumulative_window_ordinals(tmp_path: Path) -> None:
+    state = tmp_path / "session-state"
+    backups = tmp_path / "backups"
+    sid = "sess-inc-windows"
+    lines: list[bytes] = [
+        _ev("session.start", {"sessionId": sid, "version": 1, "producer": "copilot-agent"}),
+    ]
+    for w in range(1, 5):
+        lines.append(_ev("user.message", {"content": f"w{w} " + ("x" * 250)}))
+        lines.append(_ev("session.context_cleared", {"reason": "new_context"}, event_id=f"c-{w}"))
+    lines.append(_ev("user.message", {"content": "tail 4"}))
+    sdir = _make_session(state, sid, lines)
+
+    r1 = chunk_session(
+        sdir, threshold_bytes=400, max_chunk_bytes=2000, min_idle_seconds=0.0, backup_root=backups
+    )
+    assert r1.status == "chunked" and r1.verified_conservation
+    assert count_head_window_events(sdir / "events.jsonl") == (4, 0)
+
+    # Append 3 more context clears + 1 compaction and update recovery checkpoint to window 7.
+    appended: list[bytes] = []
+    for w in range(5, 8):
+        appended.append(_ev("user.message", {"content": f"w{w} " + ("y" * 250)}))
+        if w == 6:
+            appended.append(
+                _ev(
+                    "session.compaction_complete",
+                    {"success": True, "outcome": "applied", "summaryContent": "s6"},
+                    event_id="comp-6",
+                )
+            )
+        appended.append(
+            _ev("session.context_cleared", {"reason": "new_context"}, event_id=f"c-{w}")
+        )
+    appended.append(_ev("user.message", {"content": "tail 7"}))
+    with open(sdir / "events.jsonl", "ab") as fh:
+        fh.writelines(appended)
+    _write_recovery_checkpoint(
+        sdir,
+        sid,
+        {"agent_session_id": sid, "writer_window": 7, "binding": {"source_window": 6}},
+    )
+
+    r2 = chunk_session(
+        sdir, threshold_bytes=100, max_chunk_bytes=2000, min_idle_seconds=0.0, backup_root=backups
+    )
+    assert r2.status == "chunked" and r2.verified_conservation
+    assert count_head_window_events(sdir / "events.jsonl") == (7, 1)
+    head_clear_ids = [
+        ev["id"]
+        for ev in (
+            json.loads(ln) for ln in (sdir / "events.jsonl").read_bytes().splitlines()[1:]
+        )
+        if is_durable_root_context_cleared(ev)
+    ]
+    assert head_clear_ids == [f"c-{w}" for w in range(1, 8)]
+    assert "".join(journal_chain.iter_session_history(sdir)).encode("utf-8") == (
+        b"".join(lines) + b"".join(appended)
+    )
+
+
+def test_chunk_fails_closed_against_incompatible_or_unsafe_recovery_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_logger.sync import events_chunk_recovery
+
+    state = tmp_path / "session-state"
+    backups = tmp_path / "backups"
+    sid = "sess-future-window"
+    raw_lines, _ = _sample_history(sid, filler_count=8)
+    original_bytes = b"".join(raw_lines)
+    sdir = _make_session(state, sid, raw_lines)
+
+    # 1. writer_window (5) > head durable clears (1) -> fails closed before backup/mutation.
+    cp_path = _write_recovery_checkpoint(
+        sdir, sid, {"agent_session_id": sid, "writer_window": 5}
+    )
+    res_w = chunk_session(
+        sdir, threshold_bytes=500, max_chunk_bytes=2500, min_idle_seconds=0.0, backup_root=backups
+    )
+    assert res_w.status == "failed"
+    assert "below recovery checkpoint required window (5)" in res_w.reason
+    assert (sdir / "events.jsonl").read_bytes() == original_bytes
+    assert list(sdir.glob("events.*.jsonl")) == []
+    assert not (backups / sid).exists()
+
+    # 2. binding.source_window (4) > head clears (1) even when writer_window <= 1.
+    cp_path.write_text(
+        json.dumps(
+            {"agent_session_id": sid, "writer_window": 1, "binding": {"source_window": 4}}
+        ),
+        encoding="utf-8",
+    )
+    res_b = chunk_session(
+        sdir, threshold_bytes=500, max_chunk_bytes=2500, min_idle_seconds=0.0, backup_root=backups
+    )
+    assert res_b.status == "failed"
+    assert "required window (4)" in res_b.reason
+
+    # 3. Malformed checkpoint.json fails closed.
+    cp_path.write_text("{not-json", encoding="utf-8")
+    res_bad = chunk_session(
+        sdir, threshold_bytes=500, max_chunk_bytes=2500, min_idle_seconds=0.0, backup_root=backups
+    )
+    assert res_bad.status == "failed"
+    assert "invalid JSON" in res_bad.reason
+
+    # 4. Symlink / reparse point checkpoint.json fails closed.
+    cp_path.write_text(
+        json.dumps({"agent_session_id": sid, "writer_window": 1}), encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        events_chunk_recovery, "is_link_or_reparse", lambda p, m: p == cp_path
+    )
+    res_sym = chunk_session(
+        sdir, threshold_bytes=500, max_chunk_bytes=2500, min_idle_seconds=0.0, backup_root=backups
+    )
+    assert res_sym.status == "failed"
+    assert "not a plain file" in res_sym.reason
+
+
+def test_repair_recovers_missing_markers_and_witness_preserving_post_chunk_bytes_and_idempotency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copilot_dir = tmp_path / "copilot"
+    state = copilot_dir / "session-state"
+    home = tmp_path / "logger-home"
+    home.mkdir()
+    sid = "sess-repair-1"
+    sdir = state / sid
+    sdir.mkdir(parents=True)
+
+    # Construct a legacy chunked session (events.1.jsonl + events.2.jsonl + head events.jsonl)
+    # where the old chunker dropped 5 prior durable root context_cleared events, 1 prior
+    # compaction_complete, and the post-clear witness before compaction_2, AND the resumed
+    # session already appended post-chunk turns that must survive byte-for-byte.
+    start_line = _ev("session.start", {"sessionId": sid, "version": 1, "producer": "copilot-agent"})
+    model_line = _ev("session.model_change", {"newModel": "gpt-test", "source": "sdk"})
+    seg1_orig = [
+        start_line,
+        model_line,
+        _ev("user.message", {"content": "turn 0"}),
+        _ev(
+            "session.context_cleared",
+            {"reason": "new_context", "initialMessage": "huge old prompt 1 " + ("A" * 400)},
+            event_id="clr-1",
+        ),
+        _ev("user.message", {"content": "turn 1"}),
+        _ev(
+            "session.compaction_complete",
+            {"success": True, "outcome": "applied", "summaryContent": "huge old summary " + ("B" * 400)},
+            event_id="cmp-1",
+        ),
+        _ev("session.context_cleared", {"reason": "new_context"}, event_id="clr-2"),
+        _ev("session.context_cleared", {"reason": "new_context"}, event_id="clr-3"),
+    ]
+    seg1_bytes = b"".join(seg1_orig)
+    (sdir / "events.1.jsonl").write_bytes(seg1_bytes)
+
+    seg2_link = make_journal_link_line(sid, "events.1.jsonl", "clr-3")
+    seg2_cp_start = mark_checkpoint(start_line)
+    comp2_line = _ev(
+        "session.compaction_complete",
+        {"success": True, "outcome": "applied", "summaryContent": "active summary"},
+        event_id="cmp-2",
+    )
+    tail_assist_line = _ev("assistant.message", {"content": "active tail reply"}, event_id="asst-tail")
+    seg2_orig = [
+        _ev("session.context_cleared", {"reason": "new_context"}, event_id="clr-4"),
+        _ev("user.message", {"content": "turn 4"}),
+        _ev(
+            "session.context_cleared",
+            {"reason": "new_context", "initialMessage": "Keep rollover prompt"},
+            event_id="clr-5",
+        ),
+        _ev("user.message", {"content": "post-clear human witness"}, event_id="witness-human"),
+        comp2_line,
+        tail_assist_line,
+    ]
+    (sdir / "events.2.jsonl").write_bytes(seg2_link + seg2_cp_start + b"".join(seg2_orig))
+
+    # Post-chunk turns appended verbatim after resume (deliberately non-canonical spacing + unicode).
+    post_chunk_raw = (
+        b'{"id": "post-1", "timestamp": "2026-01-02T00:00:00.000Z", "parentId": "asst-tail", '
+        b'"type": "session.resume", "data": {"resumeTime": "2026-01-02T00:00:00.000Z"}}\n'
+        b'{"id": "post-2", "timestamp": "2026-01-02T00:00:01.000Z", "parentId": "post-1", '
+        b'"type": "user.message", "data": {"content": "after resume \xc3\xa9\xf0\x9f\x9a\x80", '
+        b'"source": "memory"}}\n'
+        b'{"id": "post-3", "timestamp": "2026-01-02T00:00:02.000Z", "parentId": "post-2", '
+        b'"type": "assistant.message", "data": {"content": "preserved verbatim"}}\n'
+    )
+    head_link = make_journal_link_line(sid, "events.2.jsonl", "asst-tail")
+    broken_head = (
+        head_link
+        + mark_checkpoint(start_line)
+        + mark_checkpoint(model_line)
+        + mark_checkpoint(comp2_line)
+        + mark_checkpoint(tail_assist_line)
+        + post_chunk_raw
+    )
+    events_path = sdir / "events.jsonl"
+    events_path.write_bytes(broken_head)
+    old_ts = time.time() - 3600.0
+    os.utime(events_path, (old_ts, old_ts))
+    _write_recovery_checkpoint(
+        sdir,
+        sid,
+        {"agent_session_id": sid, "writer_window": 4, "binding": {"source_window": 5}},
+    )
+    expected_full_history = seg1_bytes + b"".join(seg2_orig) + post_chunk_raw
+    assert "".join(journal_chain.iter_session_history(sdir)).encode("utf-8") == expected_full_history
+
+    cfg = Config(data={"sync": {"source": str(copilot_dir)}}, home=home)
+    monkeypatch.setattr(engine, "load_config", lambda **_kw: cfg)
+
+    # 1. Dry-run reports exact missing counts without mutating or creating backups.
+    rc = engine.main(
+        [
+            "chunk-events",
+            "--repair",
+            "--session",
+            sid,
+            "--session-state-dir",
+            str(state),
+            "--min-idle-seconds",
+            "60",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert dry_payload["dry_run"] is True
+    assert dry_payload["candidates"] == 1
+    assert dry_payload["repaired"] == 0
+    dry_res = dry_payload["results"][0]
+    assert dry_res["status"] == "dry-run"
+    assert dry_res["missing_clears"] == 5
+    assert dry_res["missing_compactions"] == 1
+    assert dry_res["missing_witnesses"] == 1
+    assert dry_res["head_clears_before"] == 0
+    assert dry_res["head_clears_after"] == 5
+    assert events_path.read_bytes() == broken_head
+    assert not (home / "events-backups").exists()
+
+    # 2. Live/locked session is strictly refused.
+    lock_file = sdir / f"inuse.{os.getpid()}.lock"
+    lock_file.write_text("", encoding="utf-8")
+    locked = repair_session_head(
+        sdir, min_idle_seconds=60.0, backup_root=home / "events-backups", dry_run=False
+    )
+    lock_file.unlink()
+    assert locked.status == "skipped"
+    assert f"owner-alive:{os.getpid()}" in locked.reason
+    assert events_path.read_bytes() == broken_head
+
+    # 3. --repair --apply repairs head, creates verified backup, preserves post-chunk bytes verbatim.
+    rc = engine.main(
+        [
+            "chunk-events",
+            "--repair",
+            "--apply",
+            "--session",
+            sid,
+            "--session-state-dir",
+            str(state),
+            "--min-idle-seconds",
+            "60",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    apply_payload = json.loads(capsys.readouterr().out)
+    assert apply_payload["repaired"] == 1
+    rep = apply_payload["results"][0]
+    assert rep["status"] == "repaired"
+    assert rep["verified_conservation"] is True
+    assert rep["verified_recovery_parity"] is True
+    assert rep["head_clears_after"] == 5
+    assert rep["post_chunk_bytes_preserved"] == len(post_chunk_raw)
+    assert rep["backup"] is not None
+    backup_zip = Path(rep["backup"]["path"])
+    assert backup_zip.is_file()
+    with zipfile.ZipFile(backup_zip, "r") as zf:
+        assert zf.testzip() is None
+        assert zf.read("events.jsonl") == broken_head
+
+    repaired_bytes = events_path.read_bytes()
+    assert repaired_bytes.endswith(post_chunk_raw)
+    repaired_lines = repaired_bytes.splitlines()
+    assert json.loads(repaired_lines[0])["type"] == "session.journal_link"
+    assert json.loads(repaired_lines[1])["type"] == "session.start"
+    prefix_ev = [
+        json.loads(ln) for ln in repaired_lines[1 : len(repaired_lines) - 3]
+    ]
+    assert all(ev.get("checkpoint") is True for ev in prefix_ev)
+    prefix_ids = [ev.get("id") for ev in prefix_ev]
+    assert [ev["id"] for ev in prefix_ev if is_durable_root_context_cleared(ev)] == [
+        "clr-1",
+        "clr-2",
+        "clr-3",
+        "clr-4",
+        "clr-5",
+    ]
+    assert [ev["id"] for ev in prefix_ev if is_durable_root_compaction_complete(ev)] == [
+        "cmp-1",
+        "cmp-2",
+    ]
+    assert prefix_ids.index("clr-1") < prefix_ids.index("cmp-1") < prefix_ids.index("clr-2")
+    assert prefix_ids.index("clr-5") < prefix_ids.index("witness-human") < prefix_ids.index("cmp-2")
+    # Superseded clear/compaction stripped heavy bodies; clr-5 retains initialMessage.
+    clr1 = next(ev for ev in prefix_ev if ev.get("id") == "clr-1")
+    clr5 = next(ev for ev in prefix_ev if ev.get("id") == "clr-5")
+    cmp1 = next(ev for ev in prefix_ev if ev.get("id") == "cmp-1")
+    assert "initialMessage" not in clr1["data"]
+    assert clr5["data"]["initialMessage"] == "Keep rollover prompt"
+    assert "summaryContent" not in cmp1["data"]
+    assert "".join(journal_chain.iter_session_history(sdir)).encode("utf-8") == expected_full_history
+
+    # 4. Re-running --repair --apply is strictly idempotent (zero mutation, no extra backup).
+    os.utime(events_path, (old_ts, old_ts))
+    backups_before = sorted((home / "events-backups" / sid).glob("events-*.zip"))
+    rc = engine.main(
+        [
+            "chunk-events",
+            "--repair",
+            "--apply",
+            "--session-state-dir",
+            str(state),
+            "--min-idle-seconds",
+            "60",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    idem_payload = json.loads(capsys.readouterr().out)
+    assert idem_payload["repaired"] == 0
+    assert idem_payload["skipped_compatible"] == 1
+    assert idem_payload["results"][0]["status"] == "skipped"
+    assert idem_payload["results"][0]["reason"] == "already-compatible"
+    assert events_path.read_bytes() == repaired_bytes
+    assert sorted((home / "events-backups" / sid).glob("events-*.zip")) == backups_before
+
+    # 5. Combining --restore and --repair is rejected cleanly.
+    rc_bad = engine.main(
+        ["chunk-events", "--repair", "--restore", str(backup_zip), "--session", sid]
+    )
+    assert rc_bad == 2
+    _ = capsys.readouterr()
+
+    # 6. Repair fails closed if recovery checkpoint requires an unreachable window.
+    _write_recovery_checkpoint(sdir, sid, {"agent_session_id": sid, "writer_window": 99})
+    fail_summary = repair_chunked_sessions(
+        state, min_idle_seconds=0.0, backup_root=home / "events-backups", dry_run=False
+    )
+    assert fail_summary.repaired == 0
+    assert len(fail_summary.failed) == 1
+    assert "99" in fail_summary.failed[0]
+    assert events_path.read_bytes() == repaired_bytes
+
+
+def test_failed_tool_completions_do_not_saturate_post_clear_witness_tracking(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "session-state"
+    sid = "sess-failed-tools-saturation"
+    lines: list[bytes] = [
+        _ev("session.start", {"sessionId": sid, "version": 1, "producer": "copilot-agent"}),
+        _ev(
+            "session.context_cleared",
+            {"reason": "new_context", "initialMessage": "Resume after clear"},
+            event_id="clear-sat-1",
+        ),
+        _ev(
+            "user.message",
+            {"content": "autopilot continuation", "isAutopilotContinuation": True},
+            event_id="auto-sat-1",
+        ),
+    ]
+    # Emit >256 failed non-bookkeeping tool calls; their completions must evict
+    # their starts so the bounded open-tool maps never saturate.
+    for i in range(270):
+        cid = f"fail-call-{i}"
+        lines.append(
+            _ev(
+                "tool.execution_start",
+                {"toolCallId": cid, "toolName": "bash"},
+                event_id=f"fail-start-{i}",
+            )
+        )
+        lines.append(
+            _ev(
+                "tool.execution_complete",
+                {"toolCallId": cid, "success": False},
+                event_id=f"fail-done-{i}",
+            )
+        )
+    # 271st tool call succeeds and must still be captured as the rollover progress witness.
+    lines.append(
+        _ev(
+            "tool.execution_start",
+            {"toolCallId": "ok-call-271", "toolName": "bash"},
+            event_id="ok-start-271",
+        )
+    )
+    lines.append(
+        _ev(
+            "tool.execution_complete",
+            {"toolCallId": "ok-call-271", "success": True},
+            event_id="ok-done-271",
+        )
+    )
+    lines.append(
+        _ev(
+            "session.compaction_complete",
+            {"success": True, "outcome": "applied", "summaryContent": "compacted"},
+            event_id="comp-sat-1",
+        )
+    )
+    lines.append(_ev("assistant.message", {"content": "post-compaction reply"}))
+
+    sdir = _make_session(state, sid, lines)
+    res = chunk_session(
+        sdir,
+        threshold_bytes=500,
+        max_chunk_bytes=200_000,
+        min_idle_seconds=0.0,
+        backup_root=None,
+    )
+    assert res.status == "chunked" and res.verified_conservation
+    head_ids = [
+        json.loads(ln).get("id") for ln in (sdir / "events.jsonl").read_bytes().splitlines()[1:]
+    ]
+    assert (
+        head_ids.index("clear-sat-1")
+        < head_ids.index("auto-sat-1")
+        < head_ids.index("ok-start-271")
+        < head_ids.index("ok-done-271")
+        < head_ids.index("comp-sat-1")
+    )
+    assert "fail-start-0" not in head_ids
+    assert "fail-done-0" not in head_ids
+
+
+def test_straddling_tool_start_preserved_when_completion_survives_compaction(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "session-state"
+    sid = "sess-straddling-tool"
+    asset_id = "straddle-asset-1"
+    start_ev = _ev("session.start", {"sessionId": sid, "version": 1, "producer": "copilot-agent"})
+    asset_ev = _ev(
+        "session.binary_asset",
+        {"assetId": asset_id, "mimeType": "image/png", "data": "AA=="},
+        event_id="asset-def-1",
+    )
+    clear_ev = _ev(
+        "session.context_cleared",
+        {"reason": "new_context", "initialMessage": "Continue across compaction"},
+        event_id="clear-strad-1",
+    )
+    auto_ev = _ev(
+        "user.message",
+        {"content": "autopilot step", "isAutopilotContinuation": True},
+        event_id="auto-strad-1",
+    )
+    tool_start_ev = _ev(
+        "tool.execution_start",
+        {"toolCallId": "tc-straddle", "toolName": "bash", "assetId": asset_id},
+        event_id="strad-start",
+    )
+    comp_ev = _ev(
+        "session.compaction_complete",
+        {"success": True, "outcome": "applied", "summaryContent": "compacted"},
+        event_id="comp-strad-1",
+    )
+    tool_done_ev = _ev(
+        "tool.execution_complete",
+        {"toolCallId": "tc-straddle", "success": True},
+        event_id="strad-done",
+    )
+    lines: list[bytes] = [
+        start_ev,
+        asset_ev,
+        _ev("user.message", {"content": "old filler " + ("f" * 500)}),
+        clear_ev,
+        auto_ev,
+        tool_start_ev,
+        comp_ev,
+        tool_done_ev,
+        _ev("assistant.message", {"content": "finished after compaction"}),
+    ]
+    sdir = _make_session(state, sid, lines)
+
+    res = chunk_session(
+        sdir, threshold_bytes=400, max_chunk_bytes=2000, min_idle_seconds=0.0, backup_root=None
+    )
+    assert res.status == "chunked" and res.verified_conservation
+    head_events = [json.loads(ln) for ln in (sdir / "events.jsonl").read_bytes().splitlines()[1:]]
+    head_ids = [ev.get("id") for ev in head_events]
+    assert (
+        head_ids.index("asset-def-1")
+        < head_ids.index("clear-strad-1")
+        < head_ids.index("auto-strad-1")
+        < head_ids.index("strad-start")
+        < head_ids.index("comp-strad-1")
+        < head_ids.index("strad-done")
+    )
+    assert head_ids.count("strad-done") == 1
+
+    # Also verify offline repair recovers the missing straddling start without duplicating
+    # the surviving completion, and that a second repair run is idempotent.
+    sid_rep = "sess-straddling-repair"
+    sdir_rep = state / sid_rep
+    sdir_rep.mkdir(parents=True)
+    (sdir_rep / "events.1.jsonl").write_bytes(b"".join(lines))
+    broken_head = (
+        make_journal_link_line(sid_rep, "events.1.jsonl", "strad-done")
+        + mark_checkpoint(start_ev)
+        + mark_checkpoint(comp_ev)
+        + mark_checkpoint(tool_done_ev)
+    )
+    ep = sdir_rep / "events.jsonl"
+    ep.write_bytes(broken_head)
+    rep1 = repair_session_head(sdir_rep, min_idle_seconds=0.0, backup_root=None, dry_run=False)
+    assert rep1.status == "repaired" and rep1.verified_conservation
+    rep_ids = [json.loads(ln).get("id") for ln in ep.read_bytes().splitlines()[1:]]
+    assert (
+        rep_ids.index("asset-def-1")
+        < rep_ids.index("clear-strad-1")
+        < rep_ids.index("auto-strad-1")
+        < rep_ids.index("strad-start")
+        < rep_ids.index("comp-strad-1")
+        < rep_ids.index("strad-done")
+    )
+    assert rep_ids.count("strad-done") == 1
+
+    rep2 = repair_session_head(sdir_rep, min_idle_seconds=0.0, backup_root=None, dry_run=False)
+    assert rep2.status == "skipped" and rep2.reason == "already-compatible"
+
+
+
