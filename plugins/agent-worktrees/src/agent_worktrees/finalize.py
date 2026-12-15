@@ -1335,17 +1335,21 @@ def validate_and_finalize(
     _advise_other_live_sessions(record, current_session_ref)
     # pr-merge-obligation-gate defense 2: refresh the tracked PR(s) against
     # the provider right before the obligation gate reads the local ledger
-    # (the same shared `_reconcile_active_pr` create-pr/pr-ready/pr-status/
-    # the Picker's sweep/pr-reconcile all use), so an out-of-band `set-pr`
+    # (the same observation `_reconcile_active_pr` makes for create-pr/pr-ready/
+    # pr-status/the Picker's sweep/pr-reconcile), so an out-of-band `set-pr`
     # (no provider read) gets its first real confirmation here. Best-effort:
     # degrades to local state, never blocking on the reconcile itself.
     if record is not None and (repo.pr.enabled or record.prs):
-        from . import pr_ops as _pr_ops
+        from . import pr_provider_observation as _observation
+
+        # Git and provider reads stay outside the record lock; the fenced write
+        # only persists each answer against its PR's unchanged authority.
+        observed = _observation.observe_active_prs(record, config)
 
         def reconcile(fresh: tracking.WorktreeRecord) -> None:
             if record_guard is not None:
                 record_guard(fresh)
-            _pr_ops._reconcile_active_pr(fresh, config, best_effort=True)
+            _observation.persist_active_prs(fresh, observed, best_effort=True)
 
         fresh = _authority_fenced_write(yaml_path, config, reconcile)
         record = fresh if fresh is not None else record

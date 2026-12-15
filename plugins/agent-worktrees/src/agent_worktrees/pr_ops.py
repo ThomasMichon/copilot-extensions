@@ -26,6 +26,7 @@ from .pr_patch_ids import (
 )
 from .pr_bypass_note import self_merge_bypass_note
 from .pr_observation_persistence import persist_observation as _persist_pr_observation
+from .pr_provider_observation import Observation
 from .providers.base import PullResult
 from .tracking import PRRecord
 
@@ -1640,11 +1641,14 @@ def _reconcile_active_pr(
     """
     if record is None:
         return {}
+    from .pr_ado_read_binding import remote_snapshots
+
     observations: dict[Any, Any] = {}
-    for pr in list(record.prs):
-        pull = _reconcile_pr(record, pr, config, best_effort=best_effort)
-        if pull is not None:
-            observations[(pr.pr_id or (pr.provider, pr.repo), pr.number)] = pull
+    with remote_snapshots():
+        for pr in list(record.prs):
+            pull = _reconcile_pr(record, pr, config, best_effort=best_effort)
+            if pull is not None:
+                observations[(pr.pr_id or (pr.provider, pr.repo), pr.number)] = pull
     return observations
 
 
@@ -1663,58 +1667,19 @@ def _reconcile_pr(
     *, best_effort: bool = False,
 ) -> PullResult | None:
     """Persist one authority-matched provider observation and claim transition."""
-    if active is None or not _pr_needs_reconcile(record, active):
-        return None
-    from .pr_ado_read_binding import tracked_read_target
-    target = tracked_read_target(active, config.default_repo, record.repo or "")
-    if not target:
-        # Unresolvable, or not provably this PR at the configured provider and
-        # authority: keep the local state rather than confirm an unrelated PR.
-        return None
-    provider, target_repo, prcfg = target
-    api_base = getattr(prcfg, "api_base", "") or ""
-    try:
-        from . import providers
+    from .pr_provider_observation import observe_pr
 
-        token = providers.account_token_for_slug(target_repo, prcfg)
-        pull = provider.get_pull(
-            target_repo, active.number, api_base=api_base, token=token,
-        )
-    except Exception:
-        # Provider unconfigured/unreachable -- keep the local state rather than
-        # guessing.  (Conservative: an unverifiable open PR is still iterated.)
+    observed = observe_pr(record, active, config)
+    if active is None or observed is None:
         return None
-    state = (pull.state or "").strip().lower()
-    # ``merged`` is authoritative: a squash-merged PR reports state="closed" on
-    # some providers, so prefer it -- the record should say the work actually
-    # *landed* (not merely "closed"), which is what drives the post-merge
-    # pull-forward recommendation in :func:`pr_status`.
-    if pull.merged:
-        resolved = "merged"
-    elif state in ("merged", "closed"):
-        resolved = state
-    elif state == "open":
-        resolved = ""
-    else:
-        return None
+    return _persist_observed_pr(record, active, observed, best_effort=best_effort)
 
-    provider_terminal = resolved in ("merged", "closed")
-    # Zombie self-heal (#1375/#1703): the provider says non-terminal, but if the
-    # PR's head is already contained in the base branch its content has merged --
-    # heal to ``merged``. Definite-only: an unknown/False result leaves it open.
-    if not resolved and active.state != "closed" and pull.head_sha and pull.base_ref:
-        try:
-            contained = provider.head_contained_in_base(
-                target_repo, pull.base_ref, pull.head_sha,
-                api_base=api_base, token=token,
-            )
-        except Exception:
-            contained = None
-        if contained is True:
-            resolved = "merged"
 
-    if active.state == "merged" and not provider_terminal:
-        return None
+def _persist_observed_pr(
+    record: tracking.WorktreeRecord, active: PRRecord, observed: Observation, *, best_effort: bool = False,
+) -> PullResult | None:
+    """Persist *observed* for *active*; a busy publication authority is never waited for under a record lock."""
+    state, resolved, provider_terminal, pull, policy = observed
     try:
         _persist_pr_observation(record, active, state, resolved, provider_terminal, pull, best_effort=best_effort)
     except pr_authority.PublicationAuthorityBusy:
@@ -1724,9 +1689,9 @@ def _reconcile_pr(
             raise
         # Never wait for publication authority while holding a record lock.
         # Reload and revalidate the observation's authority after admission.
-        with pr_authority.guard(timeout=publication_deadline.lock_wait(publication_deadline.configured(prcfg))):
+        with pr_authority.guard(timeout=publication_deadline.lock_wait(publication_deadline.configured(policy))):
             _persist_pr_observation(record, active, state, resolved, provider_terminal, pull)
-    return pull  # type: ignore[no-any-return]
+    return pull
 
 
 def _live_pr_state(

@@ -3,6 +3,9 @@ direct-push repository, as a read-only Azure DevOps observation bound to its own
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+from collections.abc import Iterator
 from dataclasses import replace
 import re
 from typing import Any, Literal
@@ -16,6 +19,46 @@ from .tracking import PRRecord
 
 
 _PUBLICATION_SETTINGS = ("enabled", "required", "api_base", "repository", "token_env", "token_command")
+
+#: Within one reconciliation batch or decision (:func:`remote_snapshots`), each repository's
+#: Git remote is read once: ``{(anchor, remote name): URL, or None when it has none}``.
+_REMOTES: contextvars.ContextVar[dict[tuple[str, str], str | None] | None] = contextvars.ContextVar(
+    "direct_repo_remotes", default=None,
+)
+
+
+@contextlib.contextmanager
+def remote_snapshots() -> Iterator[None]:
+    """Read each repository's Git remote once within one batch or decision.
+
+    The snapshot ends with the scope, so the next decision reads the remote again and sees
+    any change to it."""
+    if _REMOTES.get() is not None:
+        yield
+        return
+    token = _REMOTES.set({})
+    try:
+        yield
+    finally:
+        _REMOTES.reset(token)
+
+
+def _origin_url(repo: RepoConfig) -> str | None:
+    """*repo*'s Git remote URL, or ``None`` when it has none; one read per open snapshot scope."""
+    key = (str(repo.anchor), repo.remote)
+    snapshots = _REMOTES.get()
+    if snapshots is not None and key in snapshots:
+        return snapshots[key]
+    try:
+        remote = git_ops.git(
+            "remote", "get-url", repo.remote, cwd=repo.anchor, check=False, isolated_repository=True,
+        )
+        url = None if remote.returncode else remote.stdout.strip()
+    except (ValueError, OSError):
+        url = None
+    if snapshots is not None:
+        snapshots[key] = url
+    return url
 
 
 def _direct_profile(policy: PRConfig) -> bool:
@@ -84,10 +127,8 @@ def observation_policy(pr: PRRecord, repo: RepoConfig) -> PRConfig | None:
         return None
     observed = replace(policy, provider="azure-devops", api_base=endpoint)
     try:
-        remote = git_ops.git(
-            "remote", "get-url", repo.remote, cwd=repo.anchor, check=False, isolated_repository=True,
-        )
-        if remote.returncode or not matches_remote(remote.stdout.strip(), slug, observed, repo.anchor):
+        origin = _origin_url(repo)
+        if origin is None or not matches_remote(origin, slug, observed, repo.anchor):
             return None
     except (ValueError, OSError):
         return None

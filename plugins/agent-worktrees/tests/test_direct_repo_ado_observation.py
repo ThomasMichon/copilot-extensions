@@ -8,15 +8,19 @@ from __future__ import annotations
 import json
 import socket
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from agent_worktrees import config as cfg, git_ops, pr_ops, tracking
-from agent_worktrees.finalize_open_pr_gate import assert_no_live_pr, pull_for
-from agent_worktrees.pr_ado_read_binding import observation_policy, tracked_read_target
+from agent_worktrees import config as cfg, git_ops, picker_reconcile_cli, pr_authority, pr_ops, reclaim, sessions, tracking
+from agent_worktrees.finalize_open_pr_gate import assert_no_live_pr, one_read_per_pr, pull_for
+from agent_worktrees.pr_ado_read_binding import observation_policy, remote_snapshots, tracked_read_target
+from agent_worktrees.pr_observation_persistence import persist_observation
+from agent_worktrees.pr_provider_observation import observe_active_prs, persist_active_prs
 from agent_worktrees.providers import azure_devops
 from pr_test_helpers import _git
 
@@ -55,9 +59,11 @@ class _Az:
     ) -> None:
         self.status, self.target, self.head = status, target, head
         self.reads: list[list[str]] = []
+        self.locked: list[bool] = []  # whether a record lock was held at each read
 
     def __call__(self, args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         self.reads.append(args)
+        self.locked.append(bool(tracking._thread_sidecar_counts()))
         payload: dict[str, Any] = {"status": self.status, "targetRefName": "refs/heads/master"}
         if self.head:
             payload["lastMergeSourceCommit"] = {"commitId": self.head}
@@ -340,3 +346,130 @@ def test_a_pr_that_completes_after_a_refused_finalize_lets_the_retry_succeed(
     az.status = "completed"
     assert checkout.finalize() is True
     assert checkout.record().status == "finalized"
+
+
+def test_finalize_reads_the_provider_outside_the_record_lock_and_persists_inside_it(
+    pr_repo: tuple[cfg.Config, str, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checkout = _checkout(pr_repo, tmp_path, monkeypatch, "Project/_git/repo")
+    az = _az(monkeypatch, _Az(head=checkout.head))
+    persisted: list[bool] = []
+
+    def recording(*args: Any, **kwargs: Any) -> None:
+        persisted.append(bool(tracking._thread_sidecar_counts()))
+        persist_observation(*args, **kwargs)
+
+    monkeypatch.setattr(pr_ops, "_persist_pr_observation", recording)
+    assert checkout.finalize() is True
+    assert az.locked and not any(az.locked)
+    assert persisted == [True]
+
+
+def test_a_busy_publication_authority_is_never_waited_for_under_a_record_lock(
+    pr_repo: tuple[cfg.Config, str, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checkout = _checkout(pr_repo, tmp_path, monkeypatch, "Project/_git/repo")
+    _az(monkeypatch, _Az(head=checkout.head))
+    attempts: list[tuple[float | None, bool]] = []
+
+    @contextmanager
+    def busy(*, timeout: float | None = None) -> Iterator[None]:
+        attempts.append((timeout, bool(tracking._thread_sidecar_counts())))
+        raise pr_authority.PublicationAuthorityBusy()
+        yield
+
+    monkeypatch.setattr(pr_authority, "guard", busy)
+    assert checkout.finalize() is False
+    assert checkout.record().status != "finalized"
+    assert any(locked for _, locked in attempts)
+    assert all(timeout == 0 for timeout, locked in attempts if locked)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_an_observation_is_persisted_only_against_the_authority_it_was_read_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: bool,
+) -> None:
+    record = _tracked(tmp_path, monkeypatch, "wt-authority", [_pr()])
+    _az(monkeypatch)
+    observed = observe_active_prs(record, _config(_repo(tmp_path)))
+    assert len(observed) == 1
+    if changed:  # the tracked PR was updated after it was read
+        moved = tracking.load_record(record.yaml_path)
+        moved.prs[0].head_sha = "b" * 40
+        tracking.save_record(moved)
+    persist_active_prs(tracking.load_record(record.yaml_path), observed)
+    stored = tracking.load_record(record.yaml_path).prs[0]
+    assert (stored.state, stored.head_sha) == (("open", "b" * 40) if changed else ("merged", ""))
+
+
+def _remote_reads(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
+    """Every ``git remote get-url`` launched from now on."""
+    launched: list[tuple[str, ...]] = []
+    git = git_ops.git
+
+    def counting(*args: str, **kwargs: Any) -> Any:
+        if args[:2] == ("remote", "get-url"):
+            launched.append(args)
+        return git(*args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "git", counting)
+    return launched
+
+
+def test_a_batch_reads_the_remote_once_and_the_next_decision_reads_it_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    launched = _remote_reads(monkeypatch)
+    with remote_snapshots():
+        assert all(observation_policy(_pr(), repo) is not None for _ in range(3))
+    assert len(launched) == 1
+    assert observation_policy(_pr(), repo) is not None and len(launched) == 2
+    git_ops.git(
+        "remote", "set-url", "origin", "https://example@dev.azure.com/example/Other/_git/repo", cwd=repo.anchor,
+    )
+    assert observation_policy(_pr(), repo) is None
+
+
+def test_a_decision_reads_the_remote_once_even_when_its_provider_answer_is_cached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    az, launched = _az(monkeypatch), _remote_reads(monkeypatch)
+    with one_read_per_pr():
+        assert pull_for(_pr(), repo) and pull_for(_pr(), repo)
+    assert len(az.reads) == 1 and len(launched) == 1
+
+
+def test_every_pr_of_a_record_is_reconciled_with_one_remote_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prs = [_pr(f"{_ORG}/Project/_git/repo/pullrequest/{number}", number=number) for number in (7, 8)]
+    record = _tracked(tmp_path, monkeypatch, "wt-two", prs)
+    az, launched = _az(monkeypatch), _remote_reads(monkeypatch)
+    pr_ops._reconcile_active_pr(record, _config(_repo(tmp_path)))
+    assert len(az.reads) == 2 and len(launched) == 1
+    assert [pr.state for pr in tracking.load_record(record.yaml_path).prs] == ["merged", "merged"]
+
+
+def test_the_picker_batch_reads_the_remote_once_for_every_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records = [
+        _tracked(
+            tmp_path, monkeypatch, f"wt-picker-{number}",
+            [_pr(f"{_ORG}/Project/_git/repo/pullrequest/{number}", number=number)],
+        )
+        for number in (7, 8)
+    ]
+    config = _config(_repo(tmp_path))
+    monkeypatch.setattr(cfg, "detect_platform", lambda: "linux")
+    monkeypatch.setattr(cfg, "load_config", lambda: config)
+    monkeypatch.setattr(tracking, "list_records", lambda *a, **k: records)
+    monkeypatch.setattr(reclaim, "resolve_bound_copilots", lambda: [])
+    monkeypatch.setattr(sessions, "mux_status_many", lambda ids: {})
+    monkeypatch.setattr(sessions, "worktree_session_lock_state", lambda rec: (False, []))
+    az, launched = _az(monkeypatch), _remote_reads(monkeypatch)
+    payload = picker_reconcile_cli.build_payload()
+    assert payload["summary"]["pr_terminal_count"] == 2
+    assert len(az.reads) == 2 and len(launched) == 1

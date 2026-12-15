@@ -396,12 +396,15 @@ _READS: contextvars.ContextVar[dict[Any, Any] | None] = contextvars.ContextVar("
 
 @contextlib.contextmanager
 def one_read_per_pr() -> Iterator[None]:
+    from .pr_ado_read_binding import remote_snapshots
+
     if _READS.get() is not None:
         yield
         return
     token = _READS.set({})
     try:
-        yield
+        with remote_snapshots():
+            yield
     finally:
         _READS.reset(token)
 
