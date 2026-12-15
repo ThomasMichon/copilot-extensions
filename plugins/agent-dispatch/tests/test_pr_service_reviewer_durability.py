@@ -639,6 +639,30 @@ def test_local_mcp_side_load_adapter_supports_pr_service_reviewer(
         out2 = tool.fn(registration_id=reg.id, change_ref="owner/project#42")
         assert "error" not in out2
         assert len(out2["steered"]) == 1
+
+        # Verify steering_revision CAS & TaskError->409 normalization clears stale pending steers:
+        # take prior steer, re-suspend, then race suspended->started between get() and submit_steer().
+        q.take_steer(tid, "w-1")
+        q.suspend(tid, "w-1", reason="awaiting-next-head")
+        server.actions[0]["candidate"]["head"] = "3" * 40
+        server.actions[0]["cause"]["event_id"] = "evt-103"
+        orig_submit = q.submit_steer
+        raced = {"done": False}
+
+        def racing_submit_steer(task_id: str, **kwargs: Any) -> Any:
+            assert kwargs.get("expected_revision") is not None
+            if not raced["done"]:
+                raced["done"] = True
+                q.resume(task_id, "w-1")
+            return orig_submit(task_id, **kwargs)
+
+        monkeypatch.setattr(q, "submit_steer", racing_submit_steer)
+        out_conflict = tool.fn(registration_id=reg.id, change_ref="owner/project#42")
+        assert "error" in out_conflict
+        # Next side-load rebuilds with fresh started status/revision instead of replaying stale request!
+        out_recovered = tool.fn(registration_id=reg.id, change_ref="owner/project#42")
+        assert "error" not in out_recovered
+        assert len(out_recovered["steered"]) == 1
     finally:
         server.close()
 

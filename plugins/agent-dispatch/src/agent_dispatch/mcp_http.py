@@ -557,16 +557,22 @@ def build_coordinator_mcp(
             except ValueError as exc:
                 return {"error": f"remote side-load returned invalid JSON: {exc}"}
 
+        from .client_errors import DispatchError
+
         class _QueueClient:
             def lookup_dedup(self, dedup_key: str, *, repo: str | None) -> list[dict[str, Any]]:
                 found = queue.lookup_dedup(dedup_key, repo=repo)
-                return [asdict(found)] if found is not None else []
+                return (
+                    [{**asdict(found), "steering_revision": found.steering_revision}]
+                    if found is not None
+                    else []
+                )
 
             def get(self, task_id: str) -> dict[str, Any]:
                 found = queue.get(task_id)
                 if found is None:
-                    raise EmitterError(f"task {task_id!r} not found")
-                return asdict(found)
+                    raise DispatchError(404, f"no such task {task_id!r}")
+                return {**asdict(found), "steering_revision": found.steering_revision}
 
             def steer_receipt(self, task_id: str, request_id: str) -> dict[str, Any] | None:
                 return queue.steer_receipt(task_id, request_id)
@@ -583,28 +589,34 @@ def build_coordinator_mcp(
                 expected_revision: str | None = None,
                 idempotency_key: str | None = None,
             ) -> dict[str, Any]:
-                updated = queue.submit_steer(
-                    task_id,
-                    fields=fields,
-                    sender=sender,
-                    wake_requested=wake,
-                    wake_message=message,
-                    expected_status=expected_status,
-                    expected_revision=expected_revision,
-                    idempotency_key=idempotency_key,
-                )
-                result = asdict(updated)
+                try:
+                    updated = queue.submit_steer(
+                        task_id,
+                        fields=fields,
+                        sender=sender,
+                        wake_requested=wake,
+                        wake_message=message,
+                        expected_status=expected_status,
+                        expected_revision=expected_revision,
+                        idempotency_key=idempotency_key,
+                    )
+                except TaskError as exc:
+                    msg = str(exc)
+                    status = 404 if msg.startswith("no such task") else 409
+                    raise DispatchError(status, msg) from exc
+                result = {**asdict(updated), "steering_revision": updated.steering_revision}
                 _emit("task.steered", result)
                 return {"task": result, "accepted": True}
 
             def create(self, title: str, **fields: Any) -> dict[str, Any]:
                 proposed = bool(fields.pop("proposed", False))
-                task = (
+                raw = (
                     queue.propose(title, **fields)
                     if proposed
                     else queue.create(title, **fields)
                 )
-                result = asdict(task)
+                task = raw.task if hasattr(raw, "task") else raw
+                result = {**asdict(task), "steering_revision": task.steering_revision}
                 _emit("task.proposed" if proposed else "task.created", result)
                 return result
 
@@ -616,7 +628,7 @@ def build_coordinator_mcp(
                 current_machine=remote_dispatch.local_machine(),
                 current_env=registration.env,
             )
-        except EmitterError as exc:
+        except (EmitterError, DispatchError) as exc:
             return {"error": str(exc)}
 
     @mcp.tool(name="dispatch_list")
