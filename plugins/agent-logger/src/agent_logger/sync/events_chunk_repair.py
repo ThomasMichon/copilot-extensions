@@ -35,6 +35,7 @@ from agent_logger.sync.events_chunk_recovery import (
     PostClearWitnessTracker,
     RecoveryParityError,
     count_head_window_events,
+    durable_root_tool_complete,
     event_dedup_key,
     extract_asset_ids,
     has_non_empty_initial_message,
@@ -47,7 +48,6 @@ from agent_logger.sync.events_chunk_recovery import (
     non_bookkeeping_tool_call_id,
     reduce_prior_compaction_complete,
     reduce_prior_context_cleared,
-    successful_tool_complete_call_id,
     verify_head_recovery_parity,
 )
 from agent_logger.sync.events_chunk_schema import (
@@ -313,10 +313,12 @@ def _inspect_head_for_repair(events_path: Path, prefix_lines: int) -> _HeadInspe
                     if start_cid is not None and len(post_chunk_open_tools) < 256:
                         post_chunk_open_tools[start_cid] = True
                     else:
-                        done_cid = successful_tool_complete_call_id(parsed)
-                        if done_cid is not None and post_chunk_open_tools.pop(done_cid, False):
-                            post_chunk_has_rollover_progress = True
-                            post_chunk_open_tools.clear()
+                        done = durable_root_tool_complete(parsed)
+                        if done is not None:
+                            matched = post_chunk_open_tools.pop(done[0], False)
+                            if matched and done[1]:
+                                post_chunk_has_rollover_progress = True
+                                post_chunk_open_tools.clear()
 
     if post_chunk_byte_offset == 0:
         post_chunk_byte_offset = offset
@@ -353,10 +355,12 @@ def _inspect_head_for_repair(events_path: Path, prefix_lines: int) -> _HeadInspe
             if start_cid is not None and len(prefix_open_tools) < 256:
                 prefix_open_tools[start_cid] = True
             else:
-                done_cid = successful_tool_complete_call_id(ev)
-                if done_cid is not None and prefix_open_tools.pop(done_cid, False):
-                    head_has_rollover_progress = True
-                    prefix_open_tools.clear()
+                done = durable_root_tool_complete(ev)
+                if done is not None:
+                    matched = prefix_open_tools.pop(done[0], False)
+                    if matched and done[1]:
+                        head_has_rollover_progress = True
+                        prefix_open_tools.clear()
 
     return _HeadInspection(
         link_raw=link_raw,
@@ -516,16 +520,17 @@ def repair_session_head(
     result.head_clears_before = head_clears_before
     result.post_chunk_bytes_preserved = size - head.post_chunk_byte_offset
 
-    # Walk archived segments oldest-first to collect durable root clears,
-    # compactions, and post-clear CAR witnesses.
-    archived_clears: list[tuple[int, dict[str, Any]]] = []
-    archived_compactions: list[tuple[int, dict[str, Any]]] = []
+    # Walk archived segments oldest-first to collect ONLY missing reduced markers
+    # and bounded post-clear CAR witnesses (never retaining full historical bodies).
+    archived_missing_clears: list[tuple[int, dict[str, Any]]] = []
+    archived_missing_compactions: list[tuple[int, dict[str, Any]]] = []
     seen_clear_keys: set[tuple[str, ...]] = set()
     seen_compaction_keys: set[tuple[str, ...]] = set()
     archive_key_to_seq: dict[tuple[str, ...], int] = {}
     witness_tracker = PostClearWitnessTracker()
     archived_witness_events: dict[int, dict[str, Any]] = {}
     last_archived_clear_seq: int | None = None
+    last_archived_clear_key: tuple[str, ...] | None = None
     last_archived_applied_compaction_seq: int | None = None
 
     try:
@@ -555,9 +560,24 @@ def repair_session_head(
             if is_durable_root_context_cleared(ev):
                 if key not in seen_clear_keys:
                     seen_clear_keys.add(key)
-                    archived_clears.append((seq, ev))
+                    # Immediately strip initialMessage from any previous latest clear
+                    # as soon as a newer clear supersedes it.
+                    if (
+                        archived_missing_clears
+                        and archived_missing_clears[-1][0] == last_archived_clear_seq
+                    ):
+                        prev_seq, prev_ev = archived_missing_clears[-1]
+                        archived_missing_clears[-1] = (
+                            prev_seq,
+                            reduce_prior_context_cleared(prev_ev, strip_initial_message=True),
+                        )
                     archive_key_to_seq[key] = seq
                     last_archived_clear_seq = seq
+                    last_archived_clear_key = key
+                    if key not in head.head_clear_keys:
+                        archived_missing_clears.append(
+                            (seq, reduce_prior_context_cleared(ev, strip_initial_message=False))
+                        )
                     witness_tracker.on_context_cleared(
                         has_initial_message=has_non_empty_initial_message(ev)
                     )
@@ -565,10 +585,13 @@ def repair_session_head(
             elif is_durable_root_compaction_complete(ev):
                 if key not in seen_compaction_keys:
                     seen_compaction_keys.add(key)
-                    archived_compactions.append((seq, ev))
                     archive_key_to_seq[key] = seq
                     if _is_applied_compaction(ev):
                         last_archived_applied_compaction_seq = seq
+                    if key not in head.head_compaction_keys:
+                        archived_missing_compactions.append(
+                            (seq, reduce_prior_compaction_complete(ev))
+                        )
             elif witness_tracker.has_clear and is_checkpoint_eligible_event(ev, drop_noise=True):
                 if ev.get("type") in (
                     "user.message",
@@ -579,7 +602,8 @@ def repair_session_head(
                     witness_tracker.observe_event(seq, ev, len(raw), extract_asset_ids(raw))
                     after_tokens = _tracker_candidate_tokens(witness_tracker)
                     if after_tokens != before_tokens:
-                        archived_witness_events[seq] = ev
+                        if seq in after_tokens:
+                            archived_witness_events[seq] = ev
                         # Prune discarded candidates to keep memory strictly O(1).
                         for old_tok in list(archived_witness_events):
                             if old_tok not in after_tokens:
@@ -596,34 +620,25 @@ def repair_session_head(
 
     has_later_boundary_after_last_clear = (
         last_archived_clear_seq is not None
+        and last_archived_clear_key is not None
         and head.post_chunk_clear_count == 0
         and (
             (
                 last_archived_applied_compaction_seq is not None
                 and last_archived_applied_compaction_seq > last_archived_clear_seq
             )
-            or event_dedup_key(archived_clears[-1][1]) not in head.head_clear_keys
+            or last_archived_clear_key not in head.head_clear_keys
         )
     )
 
-    for seq, ev in archived_clears:
-        key = event_dedup_key(ev)
-        if key in head.head_clear_keys:
-            continue
-        is_latest_clear = seq == last_archived_clear_seq
-        reduced = reduce_prior_context_cleared(
-            ev,
-            strip_initial_message=not (is_latest_clear and has_later_boundary_after_last_clear),
-        )
-        missing_items.append((seq, _encode_checkpoint_event(reduced)))
+    for seq, reduced_ev in archived_missing_clears:
+        if seq == last_archived_clear_seq and not has_later_boundary_after_last_clear:
+            reduced_ev = reduce_prior_context_cleared(reduced_ev, strip_initial_message=True)
+        missing_items.append((seq, _encode_checkpoint_event(reduced_ev)))
         missing_clears += 1
 
-    for seq, ev in archived_compactions:
-        key = event_dedup_key(ev)
-        if key in head.head_compaction_keys:
-            continue
-        reduced = reduce_prior_compaction_complete(ev)
-        missing_items.append((seq, _encode_checkpoint_event(reduced)))
+    for seq, reduced_ev in archived_missing_compactions:
+        missing_items.append((seq, _encode_checkpoint_event(reduced_ev)))
         missing_compactions += 1
 
     if has_later_boundary_after_last_clear and witness_tracker.has_clear:

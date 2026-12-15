@@ -1639,3 +1639,87 @@ def test_repair_recovers_missing_markers_and_witness_preserving_post_chunk_bytes
     assert "99" in fail_summary.failed[0]
     assert events_path.read_bytes() == repaired_bytes
 
+
+def test_failed_tool_completions_do_not_saturate_post_clear_witness_tracking(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "session-state"
+    sid = "sess-failed-tools-saturation"
+    lines: list[bytes] = [
+        _ev("session.start", {"sessionId": sid, "version": 1, "producer": "copilot-agent"}),
+        _ev(
+            "session.context_cleared",
+            {"reason": "new_context", "initialMessage": "Resume after clear"},
+            event_id="clear-sat-1",
+        ),
+        _ev(
+            "user.message",
+            {"content": "autopilot continuation", "isAutopilotContinuation": True},
+            event_id="auto-sat-1",
+        ),
+    ]
+    # Emit >256 failed non-bookkeeping tool calls; their completions must evict
+    # their starts so the bounded open-tool maps never saturate.
+    for i in range(270):
+        cid = f"fail-call-{i}"
+        lines.append(
+            _ev(
+                "tool.execution_start",
+                {"toolCallId": cid, "toolName": "bash"},
+                event_id=f"fail-start-{i}",
+            )
+        )
+        lines.append(
+            _ev(
+                "tool.execution_complete",
+                {"toolCallId": cid, "success": False},
+                event_id=f"fail-done-{i}",
+            )
+        )
+    # 271st tool call succeeds and must still be captured as the rollover progress witness.
+    lines.append(
+        _ev(
+            "tool.execution_start",
+            {"toolCallId": "ok-call-271", "toolName": "bash"},
+            event_id="ok-start-271",
+        )
+    )
+    lines.append(
+        _ev(
+            "tool.execution_complete",
+            {"toolCallId": "ok-call-271", "success": True},
+            event_id="ok-done-271",
+        )
+    )
+    lines.append(
+        _ev(
+            "session.compaction_complete",
+            {"success": True, "outcome": "applied", "summaryContent": "compacted"},
+            event_id="comp-sat-1",
+        )
+    )
+    lines.append(_ev("assistant.message", {"content": "post-compaction reply"}))
+
+    sdir = _make_session(state, sid, lines)
+    res = chunk_session(
+        sdir,
+        threshold_bytes=500,
+        max_chunk_bytes=200_000,
+        min_idle_seconds=0.0,
+        backup_root=None,
+    )
+    assert res.status == "chunked" and res.verified_conservation
+    head_ids = [
+        json.loads(ln).get("id") for ln in (sdir / "events.jsonl").read_bytes().splitlines()[1:]
+    ]
+    assert (
+        head_ids.index("clear-sat-1")
+        < head_ids.index("auto-sat-1")
+        < head_ids.index("ok-start-271")
+        < head_ids.index("ok-done-271")
+        < head_ids.index("comp-sat-1")
+    )
+    assert "fail-start-0" not in head_ids
+    assert "fail-done-0" not in head_ids
+
+

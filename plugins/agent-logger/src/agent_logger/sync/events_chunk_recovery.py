@@ -269,8 +269,8 @@ def non_bookkeeping_tool_call_id(ev: dict[str, Any]) -> str | None:
     return call_id
 
 
-def successful_tool_complete_call_id(ev: dict[str, Any]) -> str | None:
-    """Return ``toolCallId`` if ``ev`` is a successful root ``tool.execution_complete``."""
+def durable_root_tool_complete(ev: dict[str, Any]) -> tuple[str, bool] | None:
+    """Return ``(toolCallId, succeeded)`` for a durable root ``tool.execution_complete``."""
     if (
         ev.get("type") != "tool.execution_complete"
         or _event_is_child_owned(ev)
@@ -280,12 +280,18 @@ def successful_tool_complete_call_id(ev: dict[str, Any]) -> str | None:
     data = ev.get("data")
     if not isinstance(data, dict):
         return None
-    if data.get("success") is not True:
-        return None
     call_id = data.get("toolCallId")
     if not isinstance(call_id, str) or not call_id:
         return None
-    return call_id
+    return call_id, data.get("success") is True
+
+
+def successful_tool_complete_call_id(ev: dict[str, Any]) -> str | None:
+    """Return ``toolCallId`` if ``ev`` is a successful root ``tool.execution_complete``."""
+    done = durable_root_tool_complete(ev)
+    if done is None or not done[1]:
+        return None
+    return done[0]
 
 
 def extract_asset_ids(raw: bytes) -> tuple[str, ...]:
@@ -408,13 +414,19 @@ class PostClearWitnessTracker:
             ):
                 self._tail_open_tools[call_id] = True
         elif t == "tool.execution_complete":
-            call_id = successful_tool_complete_call_id(ev)
-            if call_id is None:
+            done = durable_root_tool_complete(ev)
+            if done is None:
                 return
-            if self._tail_open_tools.pop(call_id, False):
+            call_id, succeeded = done
+            # Always evict matching starts on every durable root completion so
+            # failed tool calls cannot saturate the bounded open-tool maps.
+            tail_matched = self._tail_open_tools.pop(call_id, False)
+            start = self._current_open_tools.pop(call_id, None)
+            if not succeeded:
+                return
+            if tail_matched:
                 self.tail_has_rollover_progress = True
                 self._tail_open_tools.clear()
-            start = self._current_open_tools.pop(call_id, None)
             if start is not None:
                 total_len = start.raw_len + raw_len
                 if (
