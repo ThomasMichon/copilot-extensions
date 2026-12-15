@@ -175,15 +175,30 @@ def run_update_steps(
         import os
         from pathlib import Path
 
-        from . import application_footprints, footprint_migration_shims
+        from . import application_footprints, footprint_migration_shims, legacy_runtime_prune
 
         context_bound = (
             (environment or {}).get("COPILOT_EXTENSIONS_CONTEXT")
             or os.environ.get("COPILOT_EXTENSIONS_CONTEXT")
             or ""
         ).strip()
-        if not context_bound and application_footprints.install_footprint() == "new":
-            footprint_migration_shims.install(Path.home())
+        if not context_bound:
+            home = Path.home()
+            footprint = application_footprints.install_footprint()
+            if footprint == "new":
+                footprint_migration_shims.install(home)
+            try:
+                pruned = legacy_runtime_prune.prune_disposable_legacy_runtimes(
+                    home, selector=footprint,
+                )
+                if pruned.removed:
+                    suffix = " (deferred remainder to next run)" if pruned.budget_exhausted else ""
+                    run.say(
+                        f"Pruned {len(pruned.removed)} disposable legacy runtime "
+                        f"artifact(s){suffix}"
+                    )
+            except Exception as error:  # noqa: BLE001 - post-update pruning never fails an update
+                run.say(f"Legacy runtime pruning skipped: {error}")
     if su.action == "auth_required" and rc in (0, 3, 5):
         return 4
     return rc
