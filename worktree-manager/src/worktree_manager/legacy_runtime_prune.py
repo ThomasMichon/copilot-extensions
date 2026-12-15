@@ -23,6 +23,7 @@ from typing import Any
 
 from .footprint_follow import _selector as read_footprint_selector
 from .footprint_migration_copy import classify, indirect
+from .footprint_migration_processes import Enumerator, enumerate_processes
 from .footprint_migration_state import (
     APPLICATIONS,
     SHARED_ROOTS,
@@ -36,10 +37,12 @@ from .legacy_runtime_prune_io import (
     _default_group_exists,
     _default_process_alive,
     _default_process_domain,
+    _has_live_process_referencing_path,
     _IndirectPathError,
     _is_contained_ordinary,
     _iter_scandir_bounded,
     _latest_mtime,
+    _path_referenced_by_launchers,
     _prune_unused_tool_dir,
     _read_selector_text,
     _remove_if_empty_dir,
@@ -281,7 +284,18 @@ def _prune_legacy_venvs(
         latest = _latest_mtime(candidate, state)
         if latest is None or state.now - latest < state.min_age_seconds:
             continue
-        _safe_remove_tree(app_root, candidate, state, allow_posix_venv_links=True)
+        if _has_live_process_referencing_path(candidate, state):
+            state.skip(candidate, "active-process-consumer")
+            continue
+        if _path_referenced_by_launchers(app_root, candidate, (candidate.name,), state):
+            if not state.budget_exhausted:
+                state.skip(candidate, "referenced-by-launcher")
+            continue
+        with _try_hold_file_lock(app_root / ".install.lock", create=False) as install_ok:
+            if not install_ok:
+                state.skip(candidate, "active-install-lock")
+                continue
+            _safe_remove_tree(app_root, candidate, state, allow_posix_venv_links=True)
 
 
 
@@ -850,6 +864,7 @@ def prune_disposable_legacy_runtimes(
     process_alive: Callable[[int], bool] | None = None,
     group_exists: Callable[[int], bool] | None = None,
     domain_source: Callable[[], str | None] | None = None,
+    process_enumerator: Enumerator | None = None,
 ) -> PruneSummary:
     """Safely prune disposable legacy runtime/installer artifacts within a bounded budget."""
     home = home.expanduser().absolute()
@@ -871,6 +886,9 @@ def prune_disposable_legacy_runtimes(
         process_alive=process_alive if process_alive is not None else _default_process_alive,
         group_exists=group_exists if group_exists is not None else _default_group_exists,
         domain_source=domain_source if domain_source is not None else _default_process_domain,
+        process_enumerator=(
+            process_enumerator if process_enumerator is not None else enumerate_processes
+        ),
         removed=[],
         skipped=[],
         errors=[],

@@ -308,11 +308,12 @@ def _collect_protection_snapshot(
                         return None
                     protected.update(rollback_cells)
                 receipt_dir = scope.get("receipt_dir")
-                if isinstance(receipt_dir, str) and receipt_dir:
-                    receipt_path = Path(receipt_dir)
-                    all_receipt_dirs.add(receipt_path)
-                    if scope.get("domain") == get_local_domain():
-                        local_receipt_dirs.add(receipt_path)
+                if not isinstance(receipt_dir, str) or not receipt_dir.strip():
+                    return None
+                receipt_path = Path(receipt_dir)
+                all_receipt_dirs.add(receipt_path)
+                if scope.get("domain") == get_local_domain():
+                    local_receipt_dirs.add(receipt_path)
             if state.budget_exhausted:
                 return None
         except OSError:
@@ -340,11 +341,10 @@ def _collect_protection_snapshot(
                 if not isinstance(domain, str) or not domain or type(pid) is not int or pid <= 0:
                     return None
                 receipt_dir = scope.get("receipt_dir")
-                lease_receipt_path = (
-                    Path(receipt_dir) if isinstance(receipt_dir, str) and receipt_dir else None
-                )
-                if lease_receipt_path is not None:
-                    all_receipt_dirs.add(lease_receipt_path)
+                if not isinstance(receipt_dir, str) or not receipt_dir.strip():
+                    return None
+                lease_receipt_path = Path(receipt_dir)
+                all_receipt_dirs.add(lease_receipt_path)
                 current_domain = get_local_domain()
                 foreign = not current_domain or domain != current_domain
                 if foreign:
@@ -362,8 +362,7 @@ def _collect_protection_snapshot(
                         if lease_cells is None:
                             return None
                         protected.update(lease_cells)
-                    if lease_receipt_path is not None:
-                        local_receipt_dirs.add(lease_receipt_path)
+                    local_receipt_dirs.add(lease_receipt_path)
             if state.budget_exhausted:
                 return None
         except OSError:

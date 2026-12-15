@@ -16,6 +16,7 @@ import pytest
 from worktree_manager import (
     application_footprints,
     engine_client,
+    footprint_migration_processes,
     footprint_migration_shims,
     legacy_runtime_prune,
     legacy_runtime_prune_io,
@@ -228,14 +229,17 @@ def test_preserves_tool_dir_without_external_uv_or_with_unexpected_files(tmp_pat
     (app_b / "tool" / "custom-note.txt").write_text("keep", encoding="utf-8")
     _backdate(app_b / "tool", old)
 
-    # Launcher referencing <app>/tool/uv must protect tool/ even when external uv is on PATH.
-    app_c = home / ".agent-index"
-    (app_c / "tool").mkdir(parents=True)
-    (app_c / "tool" / "uv").write_bytes(b"uv")
-    (app_c / "service.sh").write_text(
-        f'#!/usr/bin/env bash\nexec "{app_c / "tool" / "uv"}" run service\n', encoding="utf-8"
+    # Engine launcher referencing parent's <app>/tool/uv must also protect tool/ even when
+    # the service launcher itself has switched to external uv.
+    app_d = home / ".agent-index"
+    (app_d / "tool").mkdir(parents=True, exist_ok=True)
+    (app_d / "tool" / "uv").write_bytes(b"uv")
+    (app_d / "service.sh").write_text("#!/usr/bin/env bash\nexec uv run service\n", encoding="utf-8")
+    (app_d / "engine").mkdir(parents=True, exist_ok=True)
+    (app_d / "engine" / "engine.sh").write_text(
+        f'#!/usr/bin/env bash\nexec "{app_d / "tool" / "uv"}" run engine\n', encoding="utf-8"
     )
-    _backdate(app_c / "tool", old)
+    _backdate(app_d / "tool", old)
 
     summary_no_uv = prune_disposable_legacy_runtimes(
         home, selector="legacy", clock=lambda: now, uv_on_path=lambda: None
@@ -251,8 +255,53 @@ def test_preserves_tool_dir_without_external_uv_or_with_unexpected_files(tmp_pat
     assert summary.removed == (app_a / "tool",)
     assert not (app_a / "tool").exists()
     assert (app_b / "tool" / "custom-note.txt").read_text(encoding="utf-8") == "keep"
-    assert (app_c / "tool" / "uv").exists()
+    assert (app_d / "tool" / "uv").exists()
     assert any(item["reason"] == "referenced-by-launcher" for item in summary.skipped)
+
+
+def test_preserves_legacy_venv_when_live_process_or_unavailable_census(tmp_path: Path) -> None:
+    """Moved-aside legacy venvs with live consumers or failed process census are never pruned."""
+    home = tmp_path / "home"
+    home.mkdir()
+    now = time.time()
+    old = now - (DEFAULT_MIN_AGE_SECONDS + 600)
+
+    app = home / ".agent-dispatch"
+    (app / "versions" / "1.0.0").mkdir(parents=True)
+    venv = app / ".venv.legacy-1700000000"
+    (venv / "Scripts").mkdir(parents=True)
+    py = venv / "Scripts" / "python.exe"
+    py.write_bytes(b"py")
+    _backdate(venv, old)
+
+    # Active process executing from venv preserves it.
+    live_proc = footprint_migration_processes.ProcessInfo(
+        pid=5555, parent=1, exe=str(py), cmdline=f'"{py}" -m agent_dispatch'
+    )
+    summary_live = prune_disposable_legacy_runtimes(
+        home,
+        selector="legacy",
+        clock=lambda: now,
+        process_enumerator=lambda: [live_proc],
+    )
+    assert venv.exists()
+    assert any(item["reason"] == "active-process-consumer" for item in summary_live.skipped)
+
+    # Failed process census also fails closed and preserves venv.
+    def broken_census() -> list[footprint_migration_processes.ProcessInfo]:
+        raise OSError("process enumeration unavailable")
+
+    prune_disposable_legacy_runtimes(
+        home, selector="legacy", clock=lambda: now, process_enumerator=broken_census
+    )
+    assert venv.exists()
+
+    # Once no live process references it, it is pruned cleanly.
+    summary_clean = prune_disposable_legacy_runtimes(
+        home, selector="legacy", clock=lambda: now, process_enumerator=lambda: []
+    )
+    assert venv in summary_clean.removed
+    assert not venv.exists()
 
 
 def test_prunes_manager_caches_while_preserving_persistent_construction_leases(
@@ -534,6 +583,29 @@ def test_legacy_managed_runtimes_respects_selections_launches_groups_locks_and_l
     # Malformed selection metadata fails closed and preserves even unreferenced cells.
     cell_extra = make_cell("8" * 40)
     sel_file.write_text("{corrupt", encoding="utf-8")
+    prune_disposable_legacy_runtimes(
+        home,
+        selector="new",
+        clock=lambda: t1,
+        process_alive=lambda _pid: False,
+        group_exists=lambda _pid: False,
+        domain_source=lambda: local_domain,
+    )
+    assert cell_extra.exists()
+
+    # Empty or missing scope.receipt_dir in selection or lease also fails closed!
+    sel_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "root": str(mr),
+                "scope": {"domain": local_domain, "receipt_dir": "", "registration_id": "reg1"},
+                "selected": {"cells": [{"cell": str(cell_selected)}]},
+                "rollback": None,
+            }
+        ),
+        encoding="utf-8",
+    )
     prune_disposable_legacy_runtimes(
         home,
         selector="new",

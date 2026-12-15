@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .footprint_migration_copy import classify, first_indirect, indirect
+from .footprint_migration_processes import Enumerator, ProcessInfo
 from .footprint_migration_state import suite_root
 
 _SCAN_CHECK_INTERVAL = 64
@@ -49,10 +50,25 @@ class _RunState:
     process_alive: Callable[[int], bool]
     group_exists: Callable[[int], bool]
     domain_source: Callable[[], str | None]
+    process_enumerator: Enumerator
     removed: list[Path]
     skipped: list[dict[str, str]]
     errors: list[dict[str, str]]
     budget_exhausted: bool = False
+    _processes_cache: list[ProcessInfo] | None = None
+    _processes_failed: bool = False
+
+    def processes(self) -> list[ProcessInfo] | None:
+        """Lazily snapshot running processes once per pass; returns None on error."""
+        if self._processes_failed:
+            return None
+        if self._processes_cache is None:
+            try:
+                self._processes_cache = list(self.process_enumerator())
+            except (OSError, RuntimeError, ValueError):
+                self._processes_failed = True
+                return None
+        return self._processes_cache
 
     def expired(self) -> bool:
         if self.monotonic() >= self.deadline:
@@ -514,22 +530,62 @@ def _has_external_uv(tool_dir: Path, state: _RunState) -> bool:
     return False
 
 
-def _tool_dir_referenced_by_launchers(
-    app_root: Path, tool_dir: Path, state: _RunState
+def _has_live_process_referencing_path(target: Path, state: _RunState) -> bool:
+    """Fail-closed check whether any live process executes from or references ``target``."""
+    processes = state.processes()
+    if processes is None:
+        return True
+    target_norm = os.path.normcase(os.path.abspath(str(target)))
+    target_slash = target_norm.replace("\\", "/")
+    prefixes = (
+        target_norm + os.sep,
+        target_slash + "/",
+    )
+    for proc in processes:
+        candidates: list[str] = []
+        if proc.exe:
+            candidates.append(proc.exe)
+        if proc.cmdline:
+            candidates.append(proc.cmdline)
+        if proc.argv:
+            candidates.extend(proc.argv)
+        for text in candidates:
+            folded = os.path.normcase(text)
+            folded_slash = folded.replace("\\", "/")
+            if (
+                folded == target_norm
+                or folded_slash == target_slash
+                or any(p in folded or p in folded_slash for p in prefixes)
+                or target_norm in folded
+                or target_slash in folded_slash
+            ):
+                return True
+    return False
+
+
+def _path_referenced_by_launchers(
+    app_root: Path,
+    target: Path,
+    extra_needles: tuple[str, ...],
+    state: _RunState,
 ) -> bool:
-    """Fail-closed check for launchers/scripts embedding ``<app_root>/tool/uv`` paths."""
+    """Fail-closed check for launchers/scripts referencing ``target`` (including engine launchers)."""
     needles = (
-        str(tool_dir).casefold(),
-        str(tool_dir).replace("\\", "/").casefold(),
-        "tool/uv",
-        "tool\\uv",
+        str(target).casefold(),
+        str(target).replace("\\", "/").casefold(),
+        *(needle.casefold() for needle in extra_needles),
     )
     scan_dirs = [
         app_root,
         app_root / "bin",
         app_root / "scripts",
+        app_root / "engine",
+        app_root / "engine" / "bin",
+        app_root / "engine" / "scripts",
         suite_root(state.home) / "footprint-migration" / "legacy-shims-backups",
+        state.home / ".local" / "bin",
     ]
+    top_level_filtered = {app_root, app_root / "engine"}
     for directory in scan_dirs:
         if state.expired():
             return True
@@ -543,7 +599,7 @@ def _tool_dir_referenced_by_launchers(
                 if indirect(path) or not entry.is_file(follow_symlinks=False):
                     continue
                 folded = entry.name.casefold()
-                if directory == app_root and not folded.endswith(_LAUNCHER_SUFFIXES):
+                if directory in top_level_filtered and not folded.endswith(_LAUNCHER_SUFFIXES):
                     continue
                 try:
                     info = path.lstat()
@@ -559,6 +615,15 @@ def _tool_dir_referenced_by_launchers(
         except OSError:
             return True
     return False
+
+
+def _tool_dir_referenced_by_launchers(
+    app_root: Path, tool_dir: Path, state: _RunState
+) -> bool:
+    """Fail-closed check for launchers/scripts embedding ``<app_root>/tool/uv`` paths."""
+    return _path_referenced_by_launchers(
+        app_root, tool_dir, ("tool/uv", "tool\\uv"), state
+    )
 
 
 def _prune_unused_tool_dir(app_root: Path, state: _RunState) -> None:
