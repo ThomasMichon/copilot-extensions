@@ -1283,6 +1283,19 @@ async def test_reclaim_input_does_not_block_a_proven_dormant_native_head(boundar
     assert result.durable_session_id == "native-original"
 
 
+@pytest.mark.asyncio
+async def test_strict_cli_resume_succeeds_under_migrated_application_footprint(
+    boundary: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app_root = tmp_path / ".copilot-extensions" / "apps" / "agent-bridge"
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setenv("AGENT_BRIDGE_INSTALL_DIR", str(app_root))
+    result = await _resume("wt-example", boundary.request, "cli", strict=True)
+    assert result.durable_session_id == "native-original"
+    assert result.mode == "cli"
+    assert result.worktree_id == "wt-example"
+
+
 def _dead_local_host(
     boundary: SimpleNamespace, session: Session, monkeypatch: pytest.MonkeyPatch, connected: bool | None,
 ) -> SimpleNamespace | None:
