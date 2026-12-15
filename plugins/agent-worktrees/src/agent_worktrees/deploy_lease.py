@@ -40,7 +40,6 @@ from plugin_resolve import (
     promoted_lease_lock,
     read_promoted_footprint_lease,
     remove_promoted_footprint_lease,
-    resolve_promoted_marketplace_override,
     restore_promoted_footprint_lease,
     validate_promoted_lease_ttl,
     write_promoted_footprint_lease,
@@ -351,9 +350,9 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
         else default_promoted_staging_dir(wt_id, root=suite_root)
     )
     standing_root = _ops.read_standing_override_path(suite_root)
-    if standing_root is not None and staging_dir.resolve(strict=False) == standing_root:
+    if standing_root is not None and _ops.paths_overlap(staging_dir, standing_root):
         raise DeployLeaseError(
-            f"Staging directory {staging_dir} resolves to the host's standing override; "
+            f"Staging directory {staging_dir} overlaps the host's standing override ({standing_root}); "
             "use an isolated alternate folder so release/expiry restores the standing source"
         )
     reason = getattr(args, "reason", None)
@@ -397,9 +396,7 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
 
     if dry_run:
         if not do_promote:
-            validated_pre = resolve_promoted_marketplace_override(explicit=staging_dir)
-            if validated_pre is None:
-                raise DeployLeaseError(f"Staging directory {staging_dir} is not a valid promoted footprint")
+            validated_pre = _ops.validate_complete_promoted_footprint(staging_dir, error_type=DeployLeaseError)
             if source_commit is None:
                 source_commit = validated_pre.source_commit
         plan = {
@@ -456,9 +453,7 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
                 f"Deploy lease is already held by {prior.owner_ref} "
                 f"(lease_id={prior.lease_id}, expires {prior.expires_at}); pass --force to take over"
             )
-        validated = resolve_promoted_marketplace_override(explicit=staging_dir)
-        if validated is None:
-            raise DeployLeaseError(f"Staging directory {staging_dir} is not a valid promoted footprint")
+        validated = _ops.validate_complete_promoted_footprint(staging_dir, error_type=DeployLeaseError)
         if source_commit is None:
             source_commit = validated.source_commit
         if prior is not None and same_owner and prior.is_expired():
@@ -558,7 +553,7 @@ def _cmd_renew(args: argparse.Namespace) -> int:
             raise DeployLeaseError(
                 f"Deploy lease {prior.lease_id} is held by {prior.owner_ref}, not {owner_ref}"
             )
-        resolve_promoted_marketplace_override(explicit=prior.path)
+        _ops.validate_complete_promoted_footprint(prior.path, error_type=DeployLeaseError)
         plan = {
             "ok": True,
             "dry_run": True,
@@ -595,7 +590,7 @@ def _cmd_renew(args: argparse.Namespace) -> int:
             raise DeployLeaseError(
                 f"Deploy lease {prior.lease_id} is held by {prior.owner_ref}, not {owner_ref}"
             )
-        resolve_promoted_marketplace_override(explicit=prior.path)
+        _ops.validate_complete_promoted_footprint(prior.path, error_type=DeployLeaseError)
         if not same_owner:
             displaced_prior = prior
         renewed = write_promoted_footprint_lease(

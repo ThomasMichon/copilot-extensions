@@ -20,8 +20,10 @@ from plugin_resolve import (
     PROMOTED_OVERRIDE_ENV,
     PROMOTED_OVERRIDE_FILE_NAME,
     PROMOTED_WORKTREE_FOOTPRINTS_DIR,
+    PromotedMarketplaceOverride,
     active_promoted_footprint_lease,
     promoted_lease_lock,
+    resolve_promoted_marketplace_override,
 )
 
 from . import promoted_footprint_overlay as pfo
@@ -94,6 +96,65 @@ def read_standing_override_path(suite_root: Path) -> Path | None:
         return None
     candidate = Path(raw.strip()).expanduser()
     return candidate.resolve(strict=False) if candidate.is_absolute() else None
+
+
+def paths_overlap(left: Path, right: Path) -> bool:
+    """Return True if ``left`` and ``right`` are equal or one is a descendant of the other."""
+    rl = left.resolve(strict=False)
+    rr = right.resolve(strict=False)
+    return rl == rr or rl.is_relative_to(rr) or rr.is_relative_to(rl)
+
+
+def _is_ordinary_dir(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and not (
+        stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0) & 0x400)
+    )
+
+
+def validate_complete_promoted_footprint(
+    staging_dir: Path,
+    *,
+    error_type: type[RuntimeError] = RuntimeError,
+) -> PromotedMarketplaceOverride:
+    """Validate both marketplace AND Manager application/wheel completeness before leasing."""
+    validated = resolve_promoted_marketplace_override(explicit=staging_dir)
+    if validated is None:
+        raise error_type(f"Staging directory {staging_dir} is not a valid promoted footprint")
+    manifest_path = validated.footprint_root / "promoted-footprint.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise error_type(f"Cannot read promoted-footprint.json in {staging_dir}: {exc}") from exc
+        content_root = validated.generation_root
+        wheels_rel = manifest.get("wheels_dir")
+        if not isinstance(wheels_rel, str) or not wheels_rel.strip():
+            raise error_type(
+                f"Staging footprint {staging_dir} is missing required wheels_dir for Manager updates"
+            )
+        wheels_path = validated.footprint_root / wheels_rel
+        if not _is_ordinary_dir(wheels_path) or not wheels_path.resolve().is_relative_to(content_root.resolve()):
+            raise error_type(
+                f"Staging footprint {staging_dir} wheels_dir is missing or outside footprint: {wheels_path}"
+            )
+        apps = manifest.get("apps")
+        if not isinstance(apps, list) or not apps:
+            raise error_type(
+                f"Staging footprint {staging_dir} must declare a non-empty apps list for Manager updates"
+            )
+        for app in apps:
+            if not isinstance(app, str) or not app.strip() or "/" in app or "\\" in app or app in {".", ".."}:
+                raise error_type(f"Staging footprint {staging_dir} declares invalid app name: {app!r}")
+            candidates = (content_root / "apps" / app, content_root / "footprint" / "apps" / app)
+            if not any(_is_ordinary_dir(cand) and cand.resolve().is_relative_to(content_root.resolve()) for cand in candidates):
+                raise error_type(
+                    f"Staging footprint {staging_dir} is missing declared application directory for {app!r}"
+                )
+    return validated
 
 
 def resolve_git_head(checkout: Path, error_type: type[RuntimeError]) -> str:
@@ -305,15 +366,15 @@ def safe_prune_staging_dir(
         if not resolved_target.exists():
             return {"pruned": False, "reason": "already_absent", "path": str(resolved_target)}
         active_lease = active_promoted_footprint_lease(suite_root)
-        if active_lease is not None and active_lease.path.resolve(strict=False) == resolved_target:
+        if active_lease is not None and paths_overlap(active_lease.path, resolved_target):
             return {"pruned": False, "reason": "reacquired_by_active_lease", "path": str(resolved_target)}
         standing_root = read_standing_override_path(suite_root)
-        if standing_root is not None and standing_root == resolved_target:
+        if standing_root is not None and paths_overlap(standing_root, resolved_target):
             return {"pruned": False, "reason": "selected_as_standing_override", "path": str(resolved_target)}
         raw_env = os.environ.get(PROMOTED_OVERRIDE_ENV, "").strip()
         if raw_env:
             try:
-                if Path(raw_env).expanduser().resolve(strict=False) == resolved_target:
+                if paths_overlap(Path(raw_env).expanduser(), resolved_target):
                     return {"pruned": False, "reason": "selected_by_env_override", "path": str(resolved_target)}
             except OSError:
                 pass

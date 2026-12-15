@@ -27,7 +27,7 @@ from plugin_resolve import (
 )
 
 
-def _make_footprint(root: Path, *, commit: str = "a" * 40) -> Path:
+def _make_footprint(root: Path, *, commit: str = "a" * 40, include_apps_and_wheels: bool = True) -> Path:
     mp = root / "marketplace"
     (mp / ".github" / "plugin").mkdir(parents=True)
     (mp / "plugins" / "agent-worktrees").mkdir(parents=True)
@@ -41,18 +41,20 @@ def _make_footprint(root: Path, *, commit: str = "a" * 40) -> Path:
         }),
         encoding="utf-8",
     )
-    (root / "promoted-footprint.json").write_text(
-        json.dumps({
-            "schema": "copilot-extensions.promoted-footprint",
-            "version": 1,
-            "kind": "local-promotion",
-            "source_commit": commit,
-            "source_tree": "b" * 40,
-            "apps": ["agent-worktrees"],
-            "marketplace_dir": "marketplace",
-        }),
-        encoding="utf-8",
-    )
+    manifest: dict[str, Any] = {
+        "schema": "copilot-extensions.promoted-footprint",
+        "version": 1,
+        "kind": "local-promotion",
+        "source_commit": commit,
+        "source_tree": "b" * 40,
+        "apps": ["agent-worktrees"],
+        "marketplace_dir": "marketplace",
+    }
+    if include_apps_and_wheels:
+        (root / "apps" / "agent-worktrees").mkdir(parents=True)
+        (root / "wheels").mkdir(parents=True)
+        manifest["wheels_dir"] = "wheels"
+    (root / "promoted-footprint.json").write_text(json.dumps(manifest), encoding="utf-8")
     return root
 
 
@@ -437,5 +439,27 @@ def test_standing_override_protection_nested_prune_windows_argv_and_interleaving
     assert rc_vanish == 1 and "does not exist" in res_vanish["error"]
     current = read_promoted_footprint_lease(suite_root)
     assert current is not None and current.path.resolve() == other.resolve()
+
+    # 6. Marketplace-only footprint (missing wheels_dir / apps/) MUST be rejected before acquisition.
+    mp_only = _make_footprint(
+        suite_root / "worktree-footprints" / "mp-only", commit="5" * 40, include_apps_and_wheels=False,
+    )
+    rc_mp, res_mp = _run_cli(
+        ["acquire", "--worktree", "wt-a", "--staging-dir", str(mp_only), "--force", "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc_mp == 1 and "wheels_dir" in res_mp["error"]
+
+    # 7. Pruning refuses a staging directory containing a selected descendant footprint (standing/lease/env).
+    parent_slot = suite_root / "worktree-footprints" / "parent-slot"
+    descendant_standing = _make_footprint(parent_slot / "nested-standing", commit="6" * 40)
+    (suite_root / PROMOTED_OVERRIDE_FILE_NAME).write_text(
+        json.dumps({"schema": "copilot-extensions.promoted-footprint-override", "version": 1, "path": str(descendant_standing)}),
+        encoding="utf-8",
+    )
+    prune_desc = deploy_lease._safe_prune_staging_dir(parent_slot, suite_root)
+    assert prune_desc["pruned"] is False and prune_desc["reason"] == "selected_as_standing_override"
+    assert descendant_standing.is_dir()
+
 
 

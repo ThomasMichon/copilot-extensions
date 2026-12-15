@@ -59,6 +59,7 @@ from .promoted_override import (
     PromotedMarketplaceOverride,
     PromotedOverrideError,
     configured_promoted_footprint_root,
+    resolve_leased_promoted_marketplace_override,
     resolve_promoted_marketplace_override,
 )
 from .resolve import ResolvedPlugins, resolve_repo_plugins
@@ -108,6 +109,7 @@ __all__ = [
     "read_promoted_footprint_lease",
     "read_repo_settings",
     "remove_promoted_footprint_lease",
+    "resolve_leased_promoted_marketplace_override",
     "resolve_promoted_marketplace_override",
     "resolve_repo_plugins",
     "restore_promoted_footprint_lease",

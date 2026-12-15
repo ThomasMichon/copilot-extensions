@@ -370,3 +370,57 @@ def test_worktree_lease_precedence_expiry_and_bounds(tmp_path: Path) -> None:
     assert not (cfg_root / PROMOTED_LEASE_FILE_NAME).exists()
     assert written.lease_id != ""
 
+
+def test_resolve_leased_promoted_marketplace_override_rechecks_on_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Iterator
+    from contextlib import contextmanager
+    from plugin_resolve import (
+        PROMOTED_LEASE_FILE_NAME,
+        promoted_override as po,
+        resolve_leased_promoted_marketplace_override,
+        write_promoted_footprint_lease,
+    )
+
+    cfg_root = tmp_path / "suite"
+    cfg_root.mkdir()
+    standing = _make_footprint(tmp_path / "standing")
+    leased = _make_footprint(tmp_path / "leased")
+    (cfg_root / PROMOTED_OVERRIDE_FILE_NAME).write_text(
+        json.dumps({"schema": OVERRIDE_SCHEMA, "version": OVERRIDE_VERSION, "path": str(standing)}),
+        encoding="utf-8",
+    )
+    write_promoted_footprint_lease(
+        path=leased, owner_ref="host/repo/wt-1", worktree_id="wt-1", ttl_seconds=600.0, root=cfg_root,
+    )
+
+    events: list[tuple[str, Path]] = []
+    real_validate = po._validate_footprint
+
+    @contextmanager
+    def _sim_read_lease(footprint_root: Path, *, timeout: float = 30.0) -> Iterator[Path]:
+        del timeout
+        resolved = Path(footprint_root).resolve()
+        events.append(("lock", resolved))
+        if resolved == leased.resolve():
+            # Simulate lease expiry/release between discovery and lock acquisition.
+            (cfg_root / PROMOTED_LEASE_FILE_NAME).unlink(missing_ok=True)
+        yield resolved
+
+    def _sim_validate(directory: Path) -> po.PromotedMarketplaceOverride:
+        events.append(("validate", Path(directory).resolve()))
+        return real_validate(directory)
+
+    monkeypatch.setattr(po, "hold_promoted_footprint_read_lease", _sim_read_lease)
+    monkeypatch.setattr(po, "_validate_footprint", _sim_validate)
+
+    with resolve_leased_promoted_marketplace_override(root=cfg_root, env={}) as resolved:
+        assert resolved is not None
+        assert resolved.footprint_root == standing.resolve()
+    # Standing footprint MUST be locked BEFORE _validate_footprint is called on it.
+    first_standing_lock = next(i for i, e in enumerate(events) if e == ("lock", standing.resolve()))
+    first_standing_validate = next(i for i, e in enumerate(events) if e == ("validate", standing.resolve()))
+    assert first_standing_lock < first_standing_validate
+
+
