@@ -420,11 +420,25 @@ def _resolve_mcp_config_candidates(
             elif raw_path.drive or raw_path.root or cwd is None or not cwd.is_absolute() or not cwd.is_dir():
                 return [], [], []
             else:
-                base_cwd = _resolve_real_path(cwd) if ".." in raw_path.parts else cwd
-                if base_cwd is None or not base_cwd.is_dir():
-                    return [], [], []
-                extra_watched.append(cwd)
-                expanded = Path(os.path.abspath(str(base_cwd / raw_path)))
+                if os.name != "nt":
+                    # POSIX resolves intermediate symlinks before '..'; preserve joined path.
+                    real_joined = _resolve_real_path(cwd / raw_path)
+                    if real_joined is None:
+                        return [], [], []
+                    # Watch intermediate symlink components along cwd / raw_path too.
+                    cur = cwd
+                    for part in raw_path.parts[:-1]:
+                        cur = cur / part
+                        if part != ".." and cur.is_symlink():
+                            extra_watched.append(cur)
+                    extra_watched.append(cwd)
+                    expanded = real_joined
+                else:
+                    base_cwd = _resolve_real_path(cwd) if ".." in raw_path.parts else cwd
+                    if base_cwd is None or not base_cwd.is_dir():
+                        return [], [], []
+                    extra_watched.append(cwd)
+                    expanded = Path(os.path.abspath(str(base_cwd / raw_path)))
         candidate = _select_repository_bridge(expanded)
         if not candidate.is_absolute() or not candidate.is_file():
             return [], ([*extra_watched, candidate.parent] if candidate.is_absolute() else extra_watched), []
@@ -678,36 +692,75 @@ class HostedSessionCache:
                 process, home=home, migrated_roots=frozen_roots, cache=self,
             )
 
-        setattr(_match, "trampoline_parent", is_mcp_trampoline_parent)
+        setattr(
+            _match,
+            "trampoline_parent",
+            lambda parent, child: is_mcp_trampoline_parent(parent, child, cache=self),
+        )
         return _match
 
 
-def is_mcp_trampoline_parent(parent: ProcessInfo, child: ProcessInfo) -> bool:
-    """Whether ``parent`` is a Python venv trampoline waiting on its verified MCP ``child``.
+_WIN_VENV_TRAMPOLINE = re.compile(r"/scripts/pythonw?(?:\d+(?:\.\d+)*)?\.exe$", re.IGNORECASE)
 
-    On Windows, ``uv`` venv ``Scripts\\python.exe`` trampolines spawn the real
-    interpreter with the original CWD and then chdir themselves to ``%TEMP%``.
-    When ``child`` has already passed every statelessness check under its real
-    CWD, an outer Python trampoline running the exact same ``agent-mcp``
-    ``bridge``/``forward`` target does no I/O of its own and follows the move.
+
+def _same_trampoline_env(
+    parent: ProcessInfo, child: ProcessInfo, *, cache: HostedSessionCache | None,
+) -> bool:
+    active = cache if cache is not None else HostedSessionCache()
+    p_ctx = active.read_context(parent)
+    c_ctx = active.read_context(child)
+    if p_ctx is None or c_ctx is None:
+        return False
+    p_env, c_env = p_ctx[0], c_ctx[0]
+    for key in ("AGENT_MCP_HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "HOME"):
+        if _env_get(p_env, key) != _env_get(c_env, key):
+            return False
+    return True
+
+
+def is_mcp_trampoline_parent(
+    parent: ProcessInfo, child: ProcessInfo, *, cache: HostedSessionCache | None = None,
+) -> bool:
+    """Whether ``parent`` is a native Windows venv trampoline waiting on its verified MCP ``child``.
+
+    On Windows, ``uv`` venv ``Scripts\\python.exe`` trampolines spawn the base
+    interpreter with the exact verbatim command line and environment, then
+    chdir themselves to ``%TEMP%``. Restricting promotion to verified Windows
+    venv trampolines (``Scripts\\python*.exe`` backed by ``pyvenv.cfg``, base
+    interpreter ``child.exe`` outside that venv, identical ``cmdline``, and
+    identical ``AGENT_MCP_HOME``/profile env) ensures a real Python bridge
+    parent spawning a child bridge with a different ``AGENT_MCP_HOME`` stays
+    held in ``drain``.
     """
     from .footprint_migration_processes import _INTERPRETER
 
+    if not parent.exe or not child.exe or not parent.cmdline or parent.cmdline != child.cmdline:
+        return False
+    parent_exe_norm = parent.exe.replace("\\", "/")
+    if _WIN_VENV_TRAMPOLINE.search(parent_exe_norm) is None:
+        return False
+    venv_dir = Path(parent.exe).parent.parent
+    if not (venv_dir / "pyvenv.cfg").is_file():
+        return False
+    if not _INTERPRETER.fullmatch(_stem(child.exe)):
+        return False
+    if _norm_path(Path(child.exe)) == _norm_path(Path(parent.exe)) or _contains(
+        Path(child.exe), venv_dir,
+    ):
+        return False
     p_launch = _launch(parent)
     c_launch = _launch(child)
     if p_launch is None or c_launch is None or p_launch.inline or c_launch.inline:
         return False
-    if not _INTERPRETER.fullmatch(_stem(p_launch.argv0)):
-        return False
     p_mcp = _mcp_bridge_verb_and_args(parent, p_launch)
     c_mcp = _mcp_bridge_verb_and_args(child, c_launch)
-    if p_mcp is None or c_mcp is None or p_mcp[2] or c_mcp[2]:
-        return False
-    if p_mcp[0] != c_mcp[0]:
+    if p_mcp is None or c_mcp is None or p_mcp[2] or c_mcp[2] or p_mcp[0] != c_mcp[0]:
         return False
     p_target = _extract_mcp_target(p_mcp[0], p_mcp[1])
     c_target = _extract_mcp_target(c_mcp[0], c_mcp[1])
-    return p_target is not None and p_target == c_target
+    if p_target is None or p_target != c_target:
+        return False
+    return _same_trampoline_env(parent, child, cache=cache)
 
 
 def _resolved_paths_unchanged(resolved_paths: Sequence[tuple[Path, str]]) -> bool:
@@ -809,14 +862,16 @@ def _evaluate_mcp_bridge(
     if not _default_cache_dirs_are_stateless(mcp_homes, migrated_roots, link_deps):
         return False, watched, True, sys.maxsize, link_deps
     max_mtime = -1
-    if cwd is not None and cwd in watched_dirs:
-        real_cwd = _resolve_real_path(cwd)
-        if real_cwd is None:
+    for watched_dir in watched_dirs:
+        if not os.path.lexists(watched_dir):
+            continue
+        real_dir = _resolve_real_path(watched_dir)
+        if real_dir is None:
             return False, watched, True, sys.maxsize, link_deps
-        if _norm_path(real_cwd) != _norm_path(cwd):
-            cwd_mtime, cwd_extra = _file_declaration_mtime(cwd, link_deps)
-            max_mtime = max(max_mtime, cwd_mtime)
-            watched.extend(p for p in cwd_extra if p not in watched)
+        if _norm_path(real_dir) != _norm_path(watched_dir):
+            dir_mtime, dir_extra = _file_declaration_mtime(watched_dir, link_deps)
+            max_mtime = max(max_mtime, dir_mtime)
+            watched.extend(p for p in dir_extra if p not in watched)
     for dir_path in (*startup_dirs, *override_dirs):
         mtime, extra = _declaration_mtime_and_watch(dir_path, observed_dirs=observed_dirs)
         max_mtime = max(max_mtime, mtime)

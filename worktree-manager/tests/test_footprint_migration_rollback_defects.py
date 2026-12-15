@@ -2737,8 +2737,11 @@ def test_e36b_relative_config_resolves_against_process_cwd_and_fails_closed(
         )
         assert services.hosted_session(drive_rel, home=home) is False
 
-    # End-to-end apply succeeds with a Windows uv venv trampoline parent (whose CWD moved to %TEMP%)
-    # plus its real Python child (with CWD = ws_stateless) both running.
+    # End-to-end apply succeeds with a native Windows uv venv trampoline parent (backed by
+    # pyvenv.cfg, whose CWD moved to %TEMP%) plus its real base-Python child (CWD = ws_stateless),
+    # while a stateful Python bridge parent spawning a stateless child bridge with a different
+    # AGENT_MCP_HOME stays HELD in drain.
+    write(mcp_root / "versions" / "0.5.0-dev1" / ".venv" / "pyvenv.cfg", "home = C:\\Python312\n")
     temp_cwd = home / "trampoline-temp"
     temp_cwd.mkdir(parents=True, exist_ok=True)
     trampoline_parent = ProcessInfo(
@@ -2757,23 +2760,65 @@ def test_e36b_relative_config_resolves_against_process_cwd_and_fails_closed(
         pid=36013, parent=36012, exe=str(home / "uv-python" / "python.exe"), started=105,
         cmdline=f'"{mcp_win_py}" -m agent_mcp "bridge" "--config" "{rel_cfg}"',
     )
+    # Stateful real Python parent (override enables storage via AGENT_MCP_HOME) launching a
+    # stateless child bridge with the same target under a different AGENT_MCP_HOME: parent stays HELD!
+    stateful_parent_home = mcp_root / "parent-tenant"
+    write(stateful_parent_home / "overrides" / "server.yaml", "decorators:\n  - type: storage\n")
+    stateful_parent_bridge = ProcessInfo(
+        pid=36014, parent=1, exe=str(home / "uv-python" / "python.exe"), started=100,
+        cmdline=f'"{mcp_win_py}" -m agent_mcp "bridge" "--config" "{rel_cfg}"',
+    )
+    stateless_nested_child = ProcessInfo(
+        pid=36015, parent=36014, exe=str(home / "uv-python" / "python.exe"), started=105,
+        cmdline=f'"{mcp_win_py}" -m agent_mcp "bridge" "--config" "{rel_cfg}"',
+    )
     contexts[36010] = (base_env, steady_start_ns, temp_cwd)
     contexts[36011] = (base_env, steady_start_ns, ws_stateless)
     contexts[36012] = (base_env, steady_start_ns, temp_cwd)
     contexts[36013] = (base_env, steady_start_ns, ws_stateful)
+    contexts[36014] = ({**base_env, "AGENT_MCP_HOME": str(stateful_parent_home)}, steady_start_ns, ws_stateless)
+    contexts[36015] = (base_env, steady_start_ns, ws_stateless)
 
     from worktree_manager import footprint_migration_processes as processes
 
     tramp_census = processes.census(
         [mcp_root],
-        enumerator=lambda: [trampoline_parent, real_child, stateful_trampoline, stateful_child],
+        enumerator=lambda: [
+            trampoline_parent, real_child,
+            stateful_trampoline, stateful_child,
+            stateful_parent_bridge, stateless_nested_child,
+        ],
         self_pid=99999,
         hosted=hosted_mod.HostedSessionCache().matcher(home, [mcp_root]),
     )
     tramp_excluded = {proc.pid: reason for reason, proc in tramp_census.excluded}
     assert tramp_excluded[36011] == "hosted-session"
     assert tramp_excluded[36010] == "hosted-session"
-    assert {proc.pid for proc in tramp_census.holders} == {36012, 36013}
+    assert tramp_excluded[36015] == "hosted-session"
+    assert {proc.pid for proc in tramp_census.holders} == {36012, 36013, 36014}
+
+    # On POSIX, intermediate symlinks before '..' (link/../server.mcp.yaml where link -> elsewhere/sub)
+    # resolve via elsewhere/server.mcp.yaml (matching kernel open()), not lexical cwd/server.mcp.yaml.
+    if os.name != "nt":
+        posix_ws = home / "workspaces" / "posix-link-ws"
+        posix_elsewhere = home / "posix-elsewhere"
+        (posix_elsewhere / "sub").mkdir(parents=True, exist_ok=True)
+        write(
+            posix_ws / "server.mcp.yaml",
+            'server:\n  type: http\n  url: "https://example.invalid/mcp/"\n',
+        )
+        write(
+            posix_elsewhere / "server.mcp.yaml",
+            'server:\n  type: http\n  url: "https://example.invalid/mcp/"\n'
+            "decorators:\n  - type: storage\n",
+        )
+        link_directory(posix_ws / "link", posix_elsewhere / "sub")
+        contexts[36016] = (base_env, steady_start_ns, posix_ws)
+        posix_link_proc = ProcessInfo(
+            pid=36016, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp "bridge" "--config" "link/../server.mcp.yaml"',
+        )
+        assert services.hosted_session(posix_link_proc, home=home) is False
 
     ok_world = World(home)
     ok_world.running["live-rel-trampoline"] = trampoline_parent
