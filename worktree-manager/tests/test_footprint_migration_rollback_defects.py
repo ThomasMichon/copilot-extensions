@@ -1641,3 +1641,972 @@ def test_e31_normalized_backend_classifies_as_hosted_session_and_does_not_block_
     applied = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
     assert applied["outcome"] == "applied", applied
     assert "live-copilot-wrapper" in world.running
+
+
+def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E36: stateless agent-mcp bridge/forward stdio MCP servers follow the move."""
+    from _footprint_migration_fixtures import link_directory
+    from worktree_manager import footprint_migration_hosted as hosted_mod
+    from worktree_manager import footprint_migration_processes as processes
+
+    dispatch_profile(home)
+    mcp_root = home / ".agent-mcp"
+    index_root = home / ".agent-index"
+    stateless_cfg = mcp_root / "bridges" / "example.mcp.yaml"
+    write(
+        stateless_cfg,
+        "name: example\nserver:\n  type: http\n  url: https://example.invalid/mcp\n",
+    )
+    http_storage_cfg = home / "configs" / "http-storage.mcp.yaml"
+    write(
+        http_storage_cfg,
+        "name: http-storage\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        "decorators:\n  - type: storage\n    backend: http\n    url: https://example.invalid/s\n",
+    )
+    external_dir = home / "external-mcp-storage"
+    external_storage_cfg = home / "configs" / "external-storage.mcp.yaml"
+    write(
+        external_storage_cfg,
+        "name: external-storage\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        f"decorators:\n  - type: storage\n    backend: file\n    dir: {str(external_dir)!r}\n",
+    )
+    # Symlink / Windows junction pointing from an external path into ~/.agent-mcp/storage.
+    real_storage_target = mcp_root / "storage"
+    real_storage_target.mkdir(parents=True, exist_ok=True)
+    linked_storage_dir = home / "linked-mcp-storage"
+    link_directory(linked_storage_dir, real_storage_target)
+    linked_storage_cfg = home / "configs" / "linked-storage.mcp.yaml"
+    write(
+        linked_storage_cfg,
+        "name: linked-storage\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        f"decorators:\n  - type: storage\n    backend: file\n    dir: {str(linked_storage_dir)!r}\n",
+    )
+    # Cross-application (~/.agent-vault) and registered project (~/.demo) storage dirs.
+    cross_app_storage_cfg = home / "configs" / "cross-app-storage.mcp.yaml"
+    write(
+        cross_app_storage_cfg,
+        "name: cross-app\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        "decorators:\n  - type: storage\n    backend: file\n    dir: ~/.agent-vault/mcp-streams\n",
+    )
+    project_storage_cfg = home / "configs" / "project-storage.mcp.yaml"
+    write(
+        project_storage_cfg,
+        "name: project-store\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        "decorators:\n  - type: storage\n    backend: file\n    dir: ~/.demo/mcp-streams\n",
+    )
+    # Conflicting canonical (.copilot-extensions/agent-mcp/agents) vs legacy (.github/agents).
+    repo_dir = home / "sample-repo"
+    legacy_repo_cfg = repo_dir / ".github" / "agents" / "demo.json"
+    canonical_repo_cfg = repo_dir / ".copilot-extensions" / "agent-mcp" / "agents" / "demo.json"
+    write(legacy_repo_cfg, '{"server": {"type": "http", "url": "https://example.invalid/mcp"}}\n')
+    write(
+        canonical_repo_cfg,
+        '{"server": {"type": "http", "url": "https://example.invalid/mcp"}, '
+        '"decorators": [{"type": "storage"}]}\n',
+    )
+    # Bare name that only exists in installed-plugins (NOT user-space bridges/): must fail closed.
+    write(
+        home / ".copilot" / "installed-plugins" / "mkt" / "plug" / "mcp" / "plugin-only.yaml",
+        "name: plugin-only\nserver:\n  type: http\n  url: https://example.invalid/mcp\n",
+    )
+    file_storage_cfg = home / "configs" / "file-storage.mcp.yaml"
+    write(
+        file_storage_cfg,
+        "name: file-storage\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        "decorators:\n  - type: storage\n",
+    )
+    in_root_storage_cfg = home / "configs" / "in-root-storage.mcp.yaml"
+    write(
+        in_root_storage_cfg,
+        "name: in-root-storage\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        "decorators:\n  - type: storage\n    backend: file\n    dir: ~/.agent-mcp/custom-store\n",
+    )
+    override_target_cfg = home / "configs" / "overridden.mcp.yaml"
+    write(
+        override_target_cfg,
+        "name: overridden\nserver:\n  type: http\n  url: https://example.invalid/mcp\n",
+    )
+    write(
+        mcp_root / "overrides" / "overridden.yaml",
+        "decorators:\n  - type: storage\n",
+    )
+    # Relative catalog_cache.path in an override resolves against the original bridge config, not the override.
+    nested_cfg = mcp_root / "bridges" / "nested" / "nested-demo.yaml"
+    write(nested_cfg, "name: nested-demo\nserver:\n  type: stdio\n  command: [echo]\n")
+    write(
+        mcp_root / "overrides" / "nested-demo.yaml",
+        "server:\n  catalog_cache:\n    enabled: true\n    path: ../../snapshot.json\n",
+    )
+    # Custom AGENT_MCP_HOME tenant override enabling storage (also exercised via '/link/../tenant'
+    # lexical abspath normalization where 'link' points outside mcp_root).
+    tenant_home = mcp_root / "tenant"
+    write(
+        tenant_home / "overrides" / "example.yaml",
+        "decorators:\n  - type: storage\n",
+    )
+    elsewhere = home / "elsewhere"
+    elsewhere.mkdir(parents=True, exist_ok=True)
+    link_directory(mcp_root / "link", elsewhere)
+    # Alternate process profile whose own ~/.agent-mcp/overrides/example.yaml enables storage.
+    other_profile = home / "other-profile"
+    write(
+        other_profile / ".agent-mcp" / "overrides" / "example.yaml",
+        "decorators:\n  - type: storage\n",
+    )
+    # Default catalog_cache: true and mapping omitting 'enabled' (defaults to True in resilience_config)
+    # redirected via symlink/junction into ~/.agent-mcp/bridges.
+    redirected_cache_home = home / "redirected-cache-home"
+    redirected_cache_home.mkdir(parents=True, exist_ok=True)
+    link_directory(redirected_cache_home / "catalog-cache", mcp_root / "bridges")
+    default_cache_cfg = home / "configs" / "default-cache.mcp.yaml"
+    write(
+        default_cache_cfg,
+        "name: default-cache\nserver:\n  type: stdio\n  command: [echo]\n  catalog_cache: true\n",
+    )
+    omitted_enabled_cache_cfg = home / "configs" / "omitted-enabled-cache.mcp.yaml"
+    write(
+        omitted_enabled_cache_cfg,
+        "name: omitted-enabled-cache\nserver:\n  type: stdio\n  command: [echo]\n"
+        "  catalog_cache:\n    ttl: 600\n",
+    )
+    # Shared token-cache redirected via symlink/junction into another migrated root (~/.agent-vault).
+    redirected_token_home = home / "redirected-token-home"
+    redirected_token_home.mkdir(parents=True, exist_ok=True)
+    vault_auth_dir = home / ".agent-vault" / "mcp-auth"
+    vault_auth_dir.mkdir(parents=True, exist_ok=True)
+    link_directory(redirected_token_home / "token-cache", vault_auth_dir)
+    shared_token_cfg = home / "configs" / "shared-token.mcp.yaml"
+    write(
+        shared_token_cfg,
+        "name: shared-token\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        "auth:\n  kind: entra\n  resource: https://example.invalid\n"
+        "  cache:\n    scope: shared\n",
+    )
+    # String cache policy (cache: memory) is valid and stateless.
+    str_cache_cfg = home / "configs" / "string-cache.mcp.yaml"
+    write(
+        str_cache_cfg,
+        "name: string-cache\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        "auth:\n  kind: entra\n  resource: https://example.invalid\n  cache: memory\n",
+    )
+    # server.url_secrets with redirected token-cache must fail closed.
+    url_secret_cfg = home / "configs" / "url-secret.mcp.yaml"
+    write(
+        url_secret_cfg,
+        "name: url-secret\nserver:\n  type: http\n  url: https://example.invalid/{tok}\n"
+        "  url_secrets:\n    tok:\n      kind: entra\n      cache: shared\n",
+    )
+    bad_cache_cfg = home / "configs" / "custom-cache.mcp.yaml"
+    write(
+        bad_cache_cfg,
+        "name: custom-cache\nserver:\n  type: stdio\n  command: [echo]\n"
+        "  catalog_cache:\n    enabled: true\n    path: ~/.agent-mcp/bridges/snap.json\n",
+    )
+    named_cfg = mcp_root / "bridges" / "named.yaml"
+    write(named_cfg, "name: named\nserver:\n  type: http\n  url: https://example.invalid/mcp\n")
+
+    # Synthetic PIDs have no real OS process: default synthetic env carries the owner's profile
+    # with a start time after config setup (steady state), while specific PIDs exercise custom
+    # AGENT_MCP_HOME, '~/tenant' literal refusal, '/link/../tenant' abspath normalization,
+    # alternate process profile, redirected default catalog-cache, post-startup edits, and
+    # unreadable/profileless env fail-closed behavior.
+    base_env = {"HOME": str(home), "USERPROFILE": str(home)}
+    steady_start_ns = time.time_ns() + 10_000_000_000
+    pre_edit_start_ns = stateless_cfg.stat().st_mtime_ns - 10_000_000_000
+    custom_contexts: dict[int, tuple[dict[str, str], int] | None] = {
+        32028: ({**base_env, "AGENT_MCP_HOME": str(tenant_home)}, steady_start_ns),
+        32029: None,  # unreadable process environment -> fail closed
+        32030: ({**base_env, "AGENT_MCP_HOME": "relative-home"}, steady_start_ns),
+        32037: ({**base_env, "AGENT_MCP_HOME": "~/tenant"}, steady_start_ns),
+        32038: (base_env, pre_edit_start_ns),  # config edited after process started -> fail closed
+        32040: ({**base_env, "AGENT_MCP_HOME": str(mcp_root / "link" / ".." / "tenant")}, steady_start_ns),
+        32041: ({"HOME": str(other_profile), "USERPROFILE": str(other_profile)}, steady_start_ns),
+        32042: ({}, steady_start_ns),  # missing HOME/USERPROFILE -> fail closed
+        32043: ({**base_env, "AGENT_MCP_HOME": str(redirected_cache_home)}, steady_start_ns),
+        32044: ({**base_env, "AGENT_MCP_HOME": str(redirected_cache_home)}, steady_start_ns),
+        32045: ({**base_env, "AGENT_MCP_HOME": str(redirected_token_home)}, steady_start_ns),
+        32046: ({**base_env, "AGENT_MCP_HOME": str(redirected_token_home)}, steady_start_ns),
+    }
+    monkeypatch.setattr(
+        hosted_mod,
+        "read_process_context",
+        lambda proc: (
+            custom_contexts[proc.pid] if proc.pid in custom_contexts else (base_env, steady_start_ns)
+        ),
+    )
+
+    mcp_win_py = str(mcp_root / "versions" / "0.5.0-dev1" / ".venv" / "Scripts" / "python.exe")
+    mcp_posix_py = str(mcp_root / "versions" / "0.5.0-dev1" / ".venv" / "bin" / "python")
+    mcp_bootstrap = (
+        mcp_root / "versions" / "0.5.0-dev1" / ".runtime-bootstrap" / "runtime_launcher.py"
+    )
+    mcp_cmd_errors = str(mcp_root / "bin" / "command-errors.pyz")
+    mcp_win_exe = str(mcp_root / "versions" / "0.5.0-dev1" / ".venv" / "Scripts" / "agent-mcp.exe")
+    mcp_posix_bin = str(mcp_root / "versions" / "0.5.0-dev1" / ".venv" / "bin" / "agent-mcp")
+    mcp_script_py = str(
+        mcp_root / "versions" / "0.5.0-dev1" / ".venv" / "Scripts" / "agent-mcp-script.py"
+    )
+    mcp_main_py = str(
+        mcp_root / "versions" / "0.5.0-dev1" / ".venv" / "Lib" / "site-packages"
+        / "agent_mcp" / "__main__.py"
+    )
+    mcp_ps1 = str(mcp_root / "bin" / "agent-mcp.ps1")
+    mcp_cmd = str(mcp_root / "bin" / "agent-mcp.cmd")
+    mcp_sh = str(mcp_root / "bin" / "agent-mcp")
+    idx_win_py = str(index_root / "versions" / "0.4.0" / ".venv" / "Scripts" / "python.exe")
+    uv_exe = str(home / ".local" / "bin" / "uv.exe")
+    mcp_slot = home / ".copilot-extensions" / "apps" / "agent-mcp" / "versions" / "0.5.0-dev1"
+    cfg_str = str(stateless_cfg)
+
+    hosted_cases = [
+        ProcessInfo(
+            pid=31001, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp "bridge" "--config" "{cfg_str}"',
+        ),
+        ProcessInfo(
+            pid=31002, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cfg_str}"',
+        ),
+        ProcessInfo(
+            pid=31003, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp.__main__ --log-level warning bridge named',
+        ),
+        ProcessInfo(
+            pid=31004, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp --log-level=debug forward --config "{cfg_str}"',
+        ),
+        ProcessInfo(
+            pid=31005, parent=1, exe=mcp_posix_py,
+            cmdline=f"{mcp_posix_py} -m agent_mcp bridge --config {cfg_str}",
+            argv=(mcp_posix_py, "-m", "agent_mcp", "bridge", "--config", cfg_str),
+        ),
+        ProcessInfo(
+            pid=31006, parent=1, exe=mcp_win_py,
+            cmdline=(
+                f'"{mcp_win_py}" -I -S -B "{mcp_bootstrap}" -m agent_mcp '
+                f'bridge --config "{cfg_str}"'
+            ),
+        ),
+        ProcessInfo(
+            pid=31007, parent=1, exe=mcp_win_exe,
+            cmdline=f'"{mcp_win_exe}" bridge --config "{cfg_str}"',
+        ),
+        ProcessInfo(
+            pid=31008, parent=1, exe=mcp_posix_bin,
+            cmdline=f"{mcp_posix_bin} forward named",
+            argv=(mcp_posix_bin, "forward", "named"),
+        ),
+        ProcessInfo(
+            pid=31009, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" "{mcp_script_py}" bridge --config "{cfg_str}"',
+        ),
+        ProcessInfo(
+            pid=31010, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" "{mcp_main_py}" bridge --config "{cfg_str}"',
+        ),
+        ProcessInfo(
+            pid=31011, parent=1, exe=uv_exe,
+            cmdline=(
+                f'"{uv_exe}" run --no-sync --project "{mcp_slot}" python '
+                f'-m agent_mcp "bridge" "--config" "{cfg_str}"'
+            ),
+        ),
+        ProcessInfo(
+            pid=31012, parent=1, exe=uv_exe,
+            cmdline=(
+                f'"{uv_exe}" run --no-sync --project "{mcp_slot}" '
+                f'agent-mcp bridge --config "{cfg_str}"'
+            ),
+        ),
+        ProcessInfo(
+            pid=31013, parent=1, exe="pwsh.exe",
+            cmdline=(
+                f'pwsh.exe -NoProfile -ExecutionPolicy Bypass -File "{mcp_ps1}" '
+                f'bridge --config "{cfg_str}"'
+            ),
+        ),
+        ProcessInfo(
+            pid=31014, parent=1, exe="/bin/sh",
+            cmdline=f'/bin/sh "{mcp_sh}" forward --config "{cfg_str}"',
+            argv=("/bin/sh", mcp_sh, "forward", "--config", cfg_str),
+        ),
+        # Windows cmd.exe batch-launcher parent forms (bare, outer-quoted, explicit .cmd, double-quoted).
+        ProcessInfo(
+            pid=31015, parent=1, exe=r"C:\Windows\System32\cmd.exe",
+            cmdline=f'C:\\Windows\\System32\\cmd.exe /d /s /c agent-mcp bridge --config "{cfg_str}"',
+        ),
+        ProcessInfo(
+            pid=31016, parent=1, exe=r"C:\Windows\System32\cmd.exe",
+            cmdline=f'cmd.exe /d /s /c "agent-mcp bridge --config {cfg_str}"',
+        ),
+        ProcessInfo(
+            pid=31017, parent=1, exe=r"C:\Windows\System32\cmd.exe",
+            cmdline=f'cmd.exe /d /c "{mcp_cmd}" bridge --config "{cfg_str}"',
+        ),
+        ProcessInfo(
+            pid=31018, parent=1, exe=r"C:\Windows\System32\cmd.exe",
+            cmdline=f'cmd.exe /d /s /c ""{mcp_cmd}" bridge --config "{cfg_str}""',
+        ),
+        ProcessInfo(
+            pid=31019, parent=1, exe=r"C:\Windows\System32\cmd.exe",
+            cmdline=f'cmd.exe /d /s /c "agent-mcp bridge --config {cfg_str}"',
+            argv=("cmd.exe", "/d", "/s", "/c", f"agent-mcp bridge --config {cfg_str}"),
+        ),
+        # Storage decorator with HTTP backend or file dir genuinely outside all migrated roots.
+        ProcessInfo(
+            pid=31020, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{http_storage_cfg}"',
+        ),
+        ProcessInfo(
+            pid=31021, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{external_storage_cfg}"',
+        ),
+        # Shipped runtime-gate command-errors.pyz archive (direct and retained-bootstrap forms).
+        ProcessInfo(
+            pid=31022, parent=1, exe=mcp_win_py,
+            cmdline=(
+                f'"{mcp_win_py}" "{mcp_cmd_errors}" run agent-mcp agent-mcp-runtime '
+                f'agent_mcp -- bridge --config "{cfg_str}"'
+            ),
+        ),
+        ProcessInfo(
+            pid=31023, parent=1, exe=mcp_posix_py,
+            cmdline=(
+                f'{mcp_posix_py} -I -S -B "{mcp_bootstrap}" "{mcp_cmd_errors}" '
+                "run agent-mcp agent-mcp-runtime agent_mcp -- forward named"
+            ),
+            argv=(
+                mcp_posix_py, "-I", "-S", "-B", str(mcp_bootstrap), mcp_cmd_errors,
+                "run", "agent-mcp", "agent-mcp-runtime", "agent_mcp", "--", "forward", "named",
+            ),
+        ),
+        # String cache policy (cache: memory) is valid and stateless.
+        ProcessInfo(
+            pid=31024, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{str_cache_cfg}"',
+        ),
+    ]
+    for proc in hosted_cases:
+        assert services.hosted_session(proc, home=home) is True, proc.cmdline
+        record = services.classify(proc, home=home)
+        assert record["class"] == "hosted-session", record
+        assert record["advice"] == services.HOSTED_ADVICE
+
+    non_hosted_cases = [
+        ProcessInfo(
+            pid=32001, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp setup',
+        ),
+        ProcessInfo(
+            pid=32002, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp install',
+        ),
+        ProcessInfo(
+            pid=32003, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp config',
+        ),
+        ProcessInfo(
+            pid=32004, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp run -- python -m agent_mcp bridge --config "{cfg_str}"',
+        ),
+        ProcessInfo(
+            pid=32005, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp materialize named',
+        ),
+        ProcessInfo(
+            pid=32006, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp serve --socket "{mcp_root / "serve.sock"}"',
+        ),
+        ProcessInfo(
+            pid=32007, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -c "import agent_mcp; print(\'bridge\')"',
+        ),
+        ProcessInfo(
+            pid=32008, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp --log-level bridge',
+        ),
+        ProcessInfo(
+            pid=32009, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp --version bridge',
+        ),
+        ProcessInfo(
+            pid=32010, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp -- bridge',
+        ),
+        ProcessInfo(
+            pid=32011, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" "{mcp_root / "other" / "agent-mcp.py"}" bridge --config "{cfg_str}"',
+        ),
+        ProcessInfo(
+            pid=32012, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" "{mcp_root / "other" / "agent_mcp.py"}" bridge --config "{cfg_str}"',
+        ),
+        ProcessInfo(
+            pid=32013, parent=1, exe=uv_exe,
+            cmdline=(
+                f'"{uv_exe}" run --project "{mcp_slot}" python '
+                f'-m agent_mcp bridge --config "{cfg_str}"'
+            ),
+        ),
+        ProcessInfo(
+            pid=32014, parent=1, exe="pwsh.exe",
+            cmdline=f'pwsh.exe -Command "& \'{mcp_ps1}\' bridge --config \'{cfg_str}\'"',
+        ),
+        ProcessInfo(
+            pid=32015, parent=1, exe="/bin/bash",
+            cmdline=f'/bin/bash -c "{mcp_sh} bridge --config {cfg_str}"',
+        ),
+        # Compound / interactive / malformed cmd.exe invocations MUST NOT be exempted.
+        ProcessInfo(
+            pid=32016, parent=1, exe=r"C:\Windows\System32\cmd.exe",
+            cmdline=f'cmd.exe /d /s /c "agent-mcp bridge --config {cfg_str} && echo done"',
+        ),
+        ProcessInfo(
+            pid=32017, parent=1, exe=r"C:\Windows\System32\cmd.exe",
+            cmdline=f'cmd.exe /d /s /c "agent-mcp bridge --config {cfg_str} | more"',
+        ),
+        ProcessInfo(
+            pid=32018, parent=1, exe=r"C:\Windows\System32\cmd.exe",
+            cmdline=f'cmd.exe /d /s /c "agent-mcp bridge --config {cfg_str} > log.txt"',
+        ),
+        ProcessInfo(
+            pid=32019, parent=1, exe=r"C:\Windows\System32\cmd.exe",
+            cmdline=f'cmd.exe /d /k "agent-mcp bridge --config {cfg_str}"',
+        ),
+        ProcessInfo(
+            pid=32020, parent=1, exe=r"C:\Windows\System32\cmd.exe",
+            cmdline=f'cmd.exe /d /s /c "{mcp_cmd}" bridge --config %USERPROFILE%\\.agent-mcp\\bridges\\example.mcp.yaml',
+        ),
+        # Stateful FileBackend storage configs, overrides, custom cache paths, and unresolvable configs fail closed.
+        ProcessInfo(
+            pid=32021, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{file_storage_cfg}"',
+        ),
+        ProcessInfo(
+            pid=32022, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{in_root_storage_cfg}"',
+        ),
+        ProcessInfo(
+            pid=32023, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{override_target_cfg}"',
+        ),
+        ProcessInfo(
+            pid=32024, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{bad_cache_cfg}"',
+        ),
+        ProcessInfo(
+            pid=32025, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config relative.mcp.yaml',
+        ),
+        ProcessInfo(
+            pid=32026, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge missing-bridge',
+        ),
+        # agent-index mcp does not follow the footprint selector, so it stays non-hosted.
+        ProcessInfo(
+            pid=32027, parent=1, exe=idx_win_py,
+            cmdline=f'"{idx_win_py}" -m agent_index mcp',
+        ),
+        # Effective AGENT_MCP_HOME tenant override, unreadable env, and relative AGENT_MCP_HOME fail closed.
+        ProcessInfo(
+            pid=32028, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cfg_str}"',
+        ),
+        ProcessInfo(
+            pid=32029, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cfg_str}"',
+        ),
+        ProcessInfo(
+            pid=32030, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cfg_str}"',
+        ),
+        # Symlink/junction pointing into migrated storage root.
+        ProcessInfo(
+            pid=32031, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{linked_storage_cfg}"',
+        ),
+        # Cross-application (~/.agent-vault) and registered project (~/.demo) storage roots.
+        ProcessInfo(
+            pid=32032, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cross_app_storage_cfg}"',
+        ),
+        ProcessInfo(
+            pid=32033, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{project_storage_cfg}"',
+        ),
+        # Legacy .github/agents path shadowed by stateful canonical .copilot-extensions/agent-mcp/agents.
+        ProcessInfo(
+            pid=32034, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{legacy_repo_cfg}"',
+        ),
+        # Bare name present only in installed-plugins (no user-space bridge): fail closed.
+        ProcessInfo(
+            pid=32035, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge plugin-only',
+        ),
+        # Override relative catalog_cache.path resolved against original nested config lands in ~/.agent-mcp.
+        ProcessInfo(
+            pid=32036, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{nested_cfg}"',
+        ),
+        # Literal '~/tenant' AGENT_MCP_HOME is relative in agent_mcp.home.default_home_dir() -> fail closed.
+        ProcessInfo(
+            pid=32037, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cfg_str}"',
+        ),
+        # Stateful-at-start -> edited-to-stateless-on-disk after process started -> fail closed.
+        ProcessInfo(
+            pid=32038, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cfg_str}"',
+        ),
+        # Non-bridge command-errors.pyz invocations (setup verb / resolve picker) stay non-hosted.
+        ProcessInfo(
+            pid=32039, parent=1, exe=mcp_win_py,
+            cmdline=(
+                f'"{mcp_win_py}" "{mcp_cmd_errors}" run agent-mcp agent-mcp-runtime '
+                "agent_mcp -- setup"
+            ),
+        ),
+        # Lexical abspath normalization of AGENT_MCP_HOME='/.../link/../tenant' finds tenant override.
+        ProcessInfo(
+            pid=32040, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cfg_str}"',
+        ),
+        # Alternate process profile's own overrides enable storage -> fail closed.
+        ProcessInfo(
+            pid=32041, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cfg_str}"',
+        ),
+        # Process env missing HOME/USERPROFILE -> fail closed.
+        ProcessInfo(
+            pid=32042, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cfg_str}"',
+        ),
+        # Enabled default catalog_cache: true and omitted-enabled mapping redirected into ~/.agent-mcp/bridges.
+        ProcessInfo(
+            pid=32043, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{default_cache_cfg}"',
+        ),
+        ProcessInfo(
+            pid=32044, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{omitted_enabled_cache_cfg}"',
+        ),
+        # Shared token-cache symlinked/junctioned into ~/.agent-vault/mcp-auth -> fail closed.
+        ProcessInfo(
+            pid=32045, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{shared_token_cfg}"',
+        ),
+        # server.url_secrets with redirected token-cache -> fail closed.
+        ProcessInfo(
+            pid=32046, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{url_secret_cfg}"',
+        ),
+    ]
+    for proc in non_hosted_cases:
+        assert services.hosted_session(proc, home=home) is False, proc.cmdline
+        assert services.classify(proc, home=home)["class"] != "hosted-session", proc.cmdline
+
+    # Parent/child Windows launch chain (cmd.exe -> pwsh.exe -> python.exe) verified together in census.
+    cmd_parent = ProcessInfo(
+        pid=33001, parent=1, exe=r"C:\Windows\System32\cmd.exe",
+        cmdline=f'C:\\Windows\\System32\\cmd.exe /d /s /c "{mcp_cmd}" bridge --config "{cfg_str}"',
+    )
+    pwsh_mid = ProcessInfo(
+        pid=33002, parent=33001, exe="pwsh.exe",
+        cmdline=f'pwsh.exe -NoProfile -ExecutionPolicy Bypass -File "{mcp_ps1}" bridge --config "{cfg_str}"',
+    )
+    py_child = ProcessInfo(
+        pid=33003, parent=33002, exe=mcp_win_py,
+        cmdline=f'"{mcp_win_py}" -m agent_mcp "bridge" "--config" "{cfg_str}"',
+    )
+    all_hosted = [*hosted_cases, cmd_parent, pwsh_mid, py_child]
+
+    found = processes.census(
+        [mcp_root, mcp_slot.parent.parent, index_root],
+        enumerator=lambda: [*all_hosted, *non_hosted_cases],
+        self_pid=99999,
+        hosted=lambda proc: services.hosted_session(proc, home=home),
+    )
+    excluded_reasons = {proc.pid: reason for reason, proc in found.excluded}
+    holder_pids = {proc.pid for proc in found.holders}
+    for proc in all_hosted:
+        assert excluded_reasons[proc.pid] == "hosted-session", proc.cmdline
+        assert proc.pid not in holder_pids
+    assert holder_pids == {proc.pid for proc in non_hosted_cases}
+
+    # Storage-enabled bridge MUST block drain before copy (stopped-before-copy).
+    write(mcp_root / "catalog-cache" / "abc123.json", '{"schema_version": 1}\n')
+    storage_world = World(home)
+    storage_world.running["stateful-mcp-bridge"] = ProcessInfo(
+        pid=34001, parent=1, exe=mcp_win_py,
+        cmdline=f'"{mcp_win_py}" -m agent_mcp "bridge" "--config" "{file_storage_cfg}"',
+    )
+    blocked = run(
+        migration.apply, home,
+        storage_world.steps(FakeFootprints(home, DISPATCH)),
+        enumerator=storage_world.enumerate,
+    )
+    assert blocked["outcome"] == "stopped-before-copy", blocked
+
+    # End-to-end apply succeeds with the full stateless cmd -> pwsh -> python launch chain running,
+    # migrates durable bridge config, excludes catalog-cache, and subsequent rollback planning
+    # still recognizes the pre-copy outgoing launcher as hosted (no incoming-writers refusal).
+    pre_copy_start_ns = time.time_ns() - 10_000_000_000
+    os.utime(stateless_cfg, ns=(pre_copy_start_ns - 5_000_000_000, pre_copy_start_ns - 5_000_000_000))
+    os.utime(mcp_root / "overrides", ns=(pre_copy_start_ns - 5_000_000_000, pre_copy_start_ns - 5_000_000_000))
+    bare_cmd = ProcessInfo(
+        pid=33004, parent=1, exe=r"C:\Windows\System32\cmd.exe",
+        cmdline=f'cmd.exe /d /s /c "agent-mcp bridge --config {cfg_str}"',
+    )
+    custom_contexts[33004] = (base_env, pre_copy_start_ns)
+    world = World(home)
+    world.running["live-mcp-cmd"] = cmd_parent
+    world.running["live-mcp-bare-cmd"] = bare_cmd
+    world.running["live-mcp-pwsh"] = pwsh_mid
+    world.running["live-mcp-bridge"] = py_child
+    footprints = FakeFootprints(home, DISPATCH)
+    applied = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+    assert applied["outcome"] == "applied", applied
+    assert {"live-mcp-cmd", "live-mcp-bare-cmd", "live-mcp-pwsh", "live-mcp-bridge"} <= set(world.running)
+    apps = home / ".copilot-extensions" / "apps"
+    assert (apps / "agent-mcp" / "bridges" / "example.mcp.yaml").read_text(encoding="utf-8") == (
+        "name: example\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+    )
+    assert not (apps / "agent-mcp" / "catalog-cache").exists()
+    # Rollback plan after forward apply must not reject the pre-copy outgoing launcher.
+    rollback_plan = run(
+        migration.plan, home, world.steps(footprints), enumerator=world.enumerate,
+    )
+    assert rollback_plan["direction"] == "new-to-legacy", rollback_plan
+    assert not any(r.get("reason") == "incoming-writers-running" for r in rollback_plan.get("refusals", [])), rollback_plan
+
+
+def test_e36_hosted_session_cache_reuses_invalidates_and_backs_off(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E36: HostedSessionCache avoids repeated YAML parses across drain polls and invalidates on edits."""
+    from worktree_manager import footprint_migration_hosted as hosted_mod
+
+    mcp_root = home / ".agent-mcp"
+    cfg = mcp_root / "bridges" / "cached.mcp.yaml"
+    write(cfg, "name: cached\nserver:\n  type: http\n  url: https://example.invalid/mcp\n")
+    py = str(mcp_root / "versions" / "0.5.0-dev1" / ".venv" / "Scripts" / "python.exe")
+    proc = ProcessInfo(
+        pid=35001, parent=1, exe=py,
+        cmdline=f'"{py}" -m agent_mcp bridge --config "{cfg}"',
+    )
+    missing_proc = ProcessInfo(
+        pid=35002, parent=1, exe=py,
+        cmdline=f'"{py}" -m agent_mcp bridge --config "{mcp_root / "bridges" / "absent.yaml"}"',
+    )
+
+    clock = [100.0]
+    base_env = {"HOME": str(home), "USERPROFILE": str(home)}
+    steady_start_ns = cfg.stat().st_mtime_ns + 10_000_000_000
+    cache = hosted_mod.HostedSessionCache(
+        ttl_seconds=5.0, backoff_base=1.0, backoff_max=4.0,
+        monotonic=lambda: clock[0], context_reader=lambda _p: (base_env, steady_start_ns),
+    )
+    read_calls = 0
+    original_read = hosted_mod._read_mapping
+
+    def counting_read(path: Path) -> dict[str, Any] | None:
+        nonlocal read_calls
+        read_calls += 1
+        return original_read(path)
+
+    monkeypatch.setattr(hosted_mod, "_read_mapping", counting_read)
+
+    # 5 rapid drain polls within TTL parse the config only once.
+    for step in range(5):
+        clock[0] = 100.0 + step * 0.5
+        assert services.hosted_session(proc, home=home, cache=cache) is True
+    assert read_calls == 1
+
+    # Editing the config to add FileBackend storage invalidates immediately even within TTL.
+    write(
+        cfg,
+        "name: cached\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        "decorators:\n  - type: storage\n",
+    )
+    clock[0] = 102.5
+    assert services.hosted_session(proc, home=home, cache=cache) is False
+    assert read_calls == 2
+
+    # Deleting overrides/ after process startup leaves removal evidence on the parent root mtime,
+    # keeping the process non-hosted even when overrides/ no longer exists on disk.
+    removal_home = home / "removal-case"
+    removal_cfg = removal_home / ".agent-mcp" / "bridges" / "rm.mcp.yaml"
+    write(removal_cfg, "name: rm\nserver:\n  type: http\n  url: https://example.invalid/mcp\n")
+    ov_dir = removal_home / ".agent-mcp" / "overrides"
+    ov_dir.mkdir(parents=True, exist_ok=True)
+    # Process started after overrides/ existed, then overrides/ was removed afterwards.
+    parent_before_ns = (removal_home / ".agent-mcp").stat().st_mtime_ns
+    os.utime(removal_cfg, ns=(parent_before_ns - 5_000_000_000, parent_before_ns - 5_000_000_000))
+    os.utime(ov_dir, ns=(parent_before_ns - 5_000_000_000, parent_before_ns - 5_000_000_000))
+    os.utime(
+        removal_home / ".agent-mcp",
+        ns=(parent_before_ns - 5_000_000_000, parent_before_ns - 5_000_000_000),
+    )
+    started_before_delete_ns = parent_before_ns - 2_000_000_000
+    removal_env = {"HOME": str(removal_home), "USERPROFILE": str(removal_home)}
+    removal_proc = ProcessInfo(
+        pid=35003, parent=1, exe=py,
+        cmdline=f'"{py}" -m agent_mcp bridge --config "{removal_cfg}"',
+    )
+    removal_cache = hosted_mod.HostedSessionCache(
+        ttl_seconds=5.0, monotonic=lambda: clock[0],
+        context_reader=lambda _p: (removal_env, started_before_delete_ns),
+    )
+    assert services.hosted_session(removal_proc, home=removal_home, cache=removal_cache) is True
+    ov_dir.rmdir()
+    # Removing overrides/ updates ~/.agent-mcp mtime >= started_before_delete_ns -> fail closed.
+    assert services.hosted_session(removal_proc, home=removal_home, cache=removal_cache) is False
+
+    # Session that started BEFORE staging (with no overrides/ dir): staging the incoming
+    # apps/agent-mcp root must NOT reject the unchanged outgoing session.
+    pre_stage_home = home / "pre-stage-case"
+    pre_stage_root = pre_stage_home / ".agent-mcp"
+    pre_stage_cfg = pre_stage_root / "bridges" / "live.mcp.yaml"
+    write(pre_stage_cfg, "name: live\nserver:\n  type: http\n  url: https://example.invalid/mcp\n")
+    old_ts = pre_stage_cfg.stat().st_mtime_ns - 5_000_000_000
+    os.utime(pre_stage_cfg, ns=(old_ts, old_ts))
+    os.utime(pre_stage_root, ns=(old_ts, old_ts))
+    session_start_ns = old_ts + 1_000_000_000
+    # After session start: migration stages incoming apps/agent-mcp.
+    write(
+        pre_stage_home / ".copilot-extensions" / "apps" / "agent-mcp" / "current-version",
+        "0.5.0-dev1\n",
+    )
+    pre_stage_env = {"HOME": str(pre_stage_home), "USERPROFILE": str(pre_stage_home)}
+    pre_stage_cache = hosted_mod.HostedSessionCache(
+        ttl_seconds=5.0, monotonic=lambda: clock[0],
+        context_reader=lambda _p: (pre_stage_env, session_start_ns),
+    )
+    pre_stage_cmd = ProcessInfo(
+        pid=35004, parent=1, exe=r"C:\Windows\System32\cmd.exe",
+        cmdline=f'cmd.exe /d /s /c "agent-mcp bridge --config {pre_stage_cfg}"',
+    )
+    pre_stage_py = ProcessInfo(
+        pid=35005, parent=35004, exe=py,
+        cmdline=f'"{py}" -m agent_mcp bridge --config "{pre_stage_cfg}"',
+    )
+    assert services.hosted_session(pre_stage_cmd, home=pre_stage_home, cache=pre_stage_cache) is True
+    assert services.hosted_session(pre_stage_py, home=pre_stage_home, cache=pre_stage_cache) is True
+
+    # Deletion of overrides/ followed by a serve.log write BEFORE the cache's first observation
+    # MUST stay held (fail closed; serve.log never discards an ambiguous override deletion).
+    del_log_home = home / "del-then-log-case"
+    del_log_root = del_log_home / ".agent-mcp"
+    del_log_cfg = del_log_root / "bridges" / "demo.mcp.yaml"
+    write(del_log_cfg, "name: demo\nserver:\n  type: http\n  url: https://example.invalid/mcp\n")
+    del_log_ov = del_log_root / "overrides"
+    del_log_ov.mkdir(parents=True, exist_ok=True)
+    del_old_ts = del_log_cfg.stat().st_mtime_ns - 5_000_000_000
+    os.utime(del_log_cfg, ns=(del_old_ts, del_old_ts))
+    os.utime(del_log_ov, ns=(del_old_ts, del_old_ts))
+    os.utime(del_log_root, ns=(del_old_ts, del_old_ts))
+    del_start_ns = del_old_ts + 1_000_000_000
+    del_log_ov.rmdir()
+    write(del_log_root / "serve.log", "noise after override deletion\n")
+    del_log_env = {"HOME": str(del_log_home), "USERPROFILE": str(del_log_home)}
+    del_log_proc = ProcessInfo(
+        pid=35006, parent=1, exe=py,
+        cmdline=f'"{py}" -m agent_mcp bridge --config "{del_log_cfg}"',
+    )
+    del_log_cache = hosted_mod.HostedSessionCache(
+        ttl_seconds=5.0, monotonic=lambda: clock[0],
+        context_reader=lambda _p: (del_log_env, del_start_ns),
+    )
+    assert services.hosted_session(del_log_proc, home=del_log_home, cache=del_log_cache) is False
+
+    # Within-TTL retargeting of a storage symlink/junction into a migrated root invalidates cache immediately.
+    from _footprint_migration_fixtures import link_directory
+
+    retarget_home = home / "retarget-case"
+    retarget_root = retarget_home / ".agent-mcp"
+    retarget_safe_target = retarget_home / "safe-storage-target"
+    retarget_safe_target.mkdir(parents=True, exist_ok=True)
+    retarget_migrated_target = retarget_root / "storage"
+    retarget_migrated_target.mkdir(parents=True, exist_ok=True)
+    retarget_link = retarget_home / "storage-link"
+    link_directory(retarget_link, retarget_safe_target)
+    retarget_cfg = retarget_root / "bridges" / "retarget.mcp.yaml"
+    write(
+        retarget_cfg,
+        "name: retarget\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        f"decorators:\n  - type: storage\n    backend: file\n    dir: {str(retarget_link)!r}\n",
+    )
+    retarget_start_ns = time.time_ns() + 10_000_000_000
+    retarget_env = {"HOME": str(retarget_home), "USERPROFILE": str(retarget_home)}
+    retarget_proc = ProcessInfo(
+        pid=35007, parent=1, exe=py,
+        cmdline=f'"{py}" -m agent_mcp bridge --config "{retarget_cfg}"',
+    )
+    retarget_cache = hosted_mod.HostedSessionCache(
+        ttl_seconds=5.0, monotonic=lambda: clock[0],
+        context_reader=lambda _p: (retarget_env, retarget_start_ns),
+    )
+    clock[0] = 300.0
+    assert services.hosted_session(retarget_proc, home=retarget_home, cache=retarget_cache) is True
+    # Retarget symlink/junction into ~/.agent-mcp/storage without editing retarget_cfg.
+    if retarget_link.is_symlink():
+        retarget_link.unlink()
+    else:
+        os.rmdir(retarget_link)
+    link_directory(retarget_link, retarget_migrated_target)
+    clock[0] = 300.5  # still well within 5.0s TTL!
+    assert services.hosted_session(retarget_proc, home=retarget_home, cache=retarget_cache) is False
+
+    # Config symlink/linked-dir retargeted to an older stateless file after startup MUST fail closed.
+    cfg_retarget_home = home / "cfg-retarget-case"
+    old_stateless_dir = cfg_retarget_home / "old-stateless"
+    old_stateless_cfg = old_stateless_dir / "demo.mcp.yaml"
+    write(old_stateless_cfg, "name: demo\nserver:\n  type: http\n  url: https://example.invalid/mcp\n")
+    very_old_ts = old_stateless_cfg.stat().st_mtime_ns - 20_000_000_000
+    os.utime(old_stateless_cfg, ns=(very_old_ts, very_old_ts))
+    stateful_dir = cfg_retarget_home / "stateful-dir"
+    write(
+        stateful_dir / "demo.mcp.yaml",
+        "name: demo\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        "decorators:\n  - type: storage\n",
+    )
+    cfg_link_dir = cfg_retarget_home / "active-cfg"
+    link_directory(cfg_link_dir, stateful_dir)
+    (cfg_retarget_home / ".agent-mcp" / "overrides").mkdir(parents=True, exist_ok=True)
+    os.utime(
+        cfg_retarget_home / ".agent-mcp" / "overrides",
+        ns=(very_old_ts, very_old_ts),
+    )
+    cfg_start_ns = very_old_ts + 5_000_000_000
+    # After startup: retarget directory link from stateful_dir -> pre-existing older old_stateless_dir!
+    if cfg_link_dir.is_symlink():
+        cfg_link_dir.unlink()
+    else:
+        os.rmdir(cfg_link_dir)
+    link_directory(cfg_link_dir, old_stateless_dir)
+    cfg_retarget_env = {"HOME": str(cfg_retarget_home), "USERPROFILE": str(cfg_retarget_home)}
+    cfg_retarget_proc = ProcessInfo(
+        pid=35008, parent=1, exe=py,
+        cmdline=f'"{py}" -m agent_mcp bridge --config "{cfg_link_dir / "demo.mcp.yaml"}"',
+    )
+    cfg_retarget_cache = hosted_mod.HostedSessionCache(
+        ttl_seconds=5.0, monotonic=lambda: clock[0],
+        context_reader=lambda _p: (cfg_retarget_env, cfg_start_ns),
+    )
+    assert services.hosted_session(cfg_retarget_proc, home=cfg_retarget_home, cache=cfg_retarget_cache) is False
+
+    # On Windows, HOME alone without USERPROFILE or HOMEDRIVE+HOMEPATH must NOT resolve a profile.
+    if os.name == "nt":
+        assert hosted_mod._process_profile_home({"HOME": str(home)}) is None
+        assert hosted_mod._process_profile_home({"USERPROFILE": str(home)}) == Path(os.path.abspath(str(home)))
+
+    # Bare wrapper predating a selector switch caches startup-home journal inference across drain polls.
+    import json
+
+    wrap_home = home / "wrap-cache-case"
+    wrap_cfg = wrap_home / ".agent-mcp" / "bridges" / "w.mcp.yaml"
+    write(wrap_cfg, "name: w\nserver:\n  type: http\n  url: https://example.invalid/mcp\n")
+    wrap_old = wrap_cfg.stat().st_mtime_ns - 10_000_000_000
+    os.utime(wrap_cfg, ns=(wrap_old, wrap_old))
+    os.utime(wrap_home / ".agent-mcp", ns=(wrap_old, wrap_old))
+    wrap_start_ns = wrap_old + 2_000_000_000
+    write(wrap_home / ".copilot-extensions" / "install-footprint", "new\n")
+    write(
+        wrap_home / ".copilot-extensions" / "footprint-migration" / "m1" / "journal.json",
+        json.dumps({
+            "schema": "copilot-extensions.footprint-migration-journal",
+            "version": 1, "migrationId": "m1", "sequence": 1,
+            "direction": "legacy-to-new", "state": "applied",
+            "createdAt": "2099-01-01T00:00:00Z", "home": str(wrap_home), "entries": [],
+        }),
+    )
+    wrap_env = {"HOME": str(wrap_home), "USERPROFILE": str(wrap_home)}
+    wrap_proc = ProcessInfo(
+        pid=35009, parent=1, exe=r"C:\Windows\System32\cmd.exe",
+        cmdline=f'cmd.exe /d /s /c "agent-mcp bridge --config {wrap_cfg}"',
+    )
+    wrap_cache = hosted_mod.HostedSessionCache(
+        ttl_seconds=5.0, monotonic=lambda: clock[0],
+        context_reader=lambda _p: (wrap_env, wrap_start_ns),
+    )
+    journal_calls = 0
+    original_read_journals = hosted_mod.read_journals
+
+    def counting_journals(target_home: Path) -> list[dict[str, Any]]:
+        nonlocal journal_calls
+        journal_calls += 1
+        return original_read_journals(target_home)
+
+    monkeypatch.setattr(hosted_mod, "read_journals", counting_journals)
+    for step in range(5):
+        clock[0] = 400.0 + step * 0.5
+        assert services.hosted_session(wrap_proc, home=wrap_home, cache=wrap_cache) is True
+    assert journal_calls == 1
+
+    # Unresolved target backs off instead of hitting context_reader on every 0.5s poll.
+    env_calls = 0
+
+    def counting_context(_p: ProcessInfo) -> tuple[dict[str, str], int]:
+        nonlocal env_calls
+        env_calls += 1
+        return base_env, steady_start_ns
+
+    backoff_cache = hosted_mod.HostedSessionCache(
+        ttl_seconds=5.0, backoff_base=1.0, backoff_max=4.0,
+        monotonic=lambda: clock[0], context_reader=counting_context,
+    )
+    clock[0] = 200.0
+    assert services.hosted_session(missing_proc, home=home, cache=backoff_cache) is False
+    assert env_calls == 1
+    clock[0] = 200.5  # inside 1.0s backoff window -> skipped without re-reading env
+    assert services.hosted_session(missing_proc, home=home, cache=backoff_cache) is False
+    assert env_calls == 1
+    clock[0] = 201.1  # backoff expired -> retried
+    assert services.hosted_session(missing_proc, home=home, cache=backoff_cache) is False
+    assert env_calls == 1  # env itself is still cached within TTL; verdict backoff doubled to 2.0s
+
+
+def test_e36_live_process_environment_observation_reads_child_initial_environment() -> None:
+    """E36: read_process_context reads a live child's exec-time environment and start time."""
+    import subprocess
+
+    from worktree_manager import footprint_migration_hosted as hosted_mod
+
+    if os.name != "nt" and not sys.platform.startswith("linux"):
+        pytest.skip("native process environment reader is Windows/Linux only")
+    before_ns = time.time_ns() - 60_000_000_000
+    child_env = {**os.environ, "AGENT_MCP_HOME_E36_TEST": "observed-live"}
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdout.write('ready\\n'); sys.stdout.flush(); sys.stdin.read()"],
+        env=child_env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == "ready"
+        ctx = hosted_mod.read_process_context(
+            ProcessInfo(child.pid, os.getpid(), sys.executable, "python"),
+        )
+        assert ctx is not None
+        env, started_ns = ctx
+        assert env.get("AGENT_MCP_HOME_E36_TEST") == "observed-live"
+        after_ns = time.time_ns() + 60_000_000_000
+        assert before_ns <= started_ns <= after_ns
+    finally:
+        if child.stdin is not None:
+            child.stdin.close()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)

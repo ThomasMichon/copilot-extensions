@@ -24,12 +24,20 @@ from pathlib import Path
 from typing import Any
 
 from .footprint_migration_copy import write_json_private, write_private
+from .footprint_migration_hosted import (
+    HOSTED_ADVICE as HOSTED_ADVICE,
+    LAUNCHER_SUFFIXES as LAUNCHER_SUFFIXES,
+    EnvReader as EnvReader,
+    HostedSessionCache as HostedSessionCache,
+    _hosted_program as _hosted_program,
+    _shell_script as _shell_script,
+    hosted_session as hosted_session,
+)
 from .footprint_migration_lifecycle import configuration_prefix
-from .footprint_migration_processes import ProcessInfo, _Launch, _launch, _stem, _unwrap_uv_run
+from .footprint_migration_processes import ProcessInfo, _launch, _stem
 from .footprint_migration_state import APPLICATIONS, SSH_CARRIERS, suite_root
 
 SNAPSHOT_SCHEMA = "copilot-extensions.footprint-migration-launchers"
-LAUNCHER_SUFFIXES = ("", ".ps1", ".cmd", ".bat", ".sh", ".exe")
 _POSIX = os.name != "nt"
 
 
@@ -109,107 +117,6 @@ RETIRE_ADVICE = (
     "retired through its control surface's shutdown (terminated by process identity after "
     "the grace); without a process identity, end it before the drain timeout"
 )
-
-# Programs that end only with their hosted Copilot session, by file name. A
-# self-updated Copilot CLI keeps running from its renamed image.
-_HOSTED_PROGRAM = re.compile(
-    r"psmux(?:\.exe)?|session-host-[0-9a-f]+\.pyz|(?:pane-launch|launch-command)\.(?:ps1|sh)"
-    r"|copilot(?:\.exe)?(?:\.old-\d+-\d+)?",
-    re.IGNORECASE,
-)
-_PWSH_INLINE = frozenset({"-command", "-c", "-encodedcommand", "-ec", "-e", "-commandwithargs",
-                          "-cwa"})
-_PWSH_VALUED = frozenset({
-    "-executionpolicy", "-ep", "-ex", "-workingdirectory", "-wd", "-windowstyle", "-w",
-    "-configurationname", "-inputformat", "-outputformat", "-settingsfile", "-custompipename",
-    "-psconsolefile", "-version",
-})
-_SCRIPT_INLINE = {"sh": {"-c"}, "bash": {"-c"}, "dash": {"-c"}, "zsh": {"-c"},
-                  "node": {"-e", "--eval", "-p", "--print"}}
-_SCRIPT_VALUED = {"bash": {"-o", "-O", "--rcfile", "--init-file"}, "sh": {"-o"},
-                  "zsh": {"-o"}, "node": {"-r", "--require", "--import", "--loader"}}
-HOSTED_ADVICE = (
-    "a hosted Copilot session and its launch chain follow the move: the selected "
-    "footprint's entry points serve its next hook or command, so it keeps running"
-)
-
-
-def _shell_script(launch: _Launch) -> str | None:
-    """The script file a PowerShell, POSIX shell or Node launch runs; none for inline code."""
-    host = _stem(launch.argv0)
-    args = iter(launch.args)
-    if host in ("pwsh", "powershell"):
-        for token in args:
-            option = token.casefold()
-            if option in ("-file", "-f"):
-                return next(args, None)
-            if option in _PWSH_INLINE:
-                return None
-            if option in _PWSH_VALUED:
-                next(args, None)
-            elif not option.startswith("-"):
-                return token
-        return None
-    if host not in _SCRIPT_INLINE:
-        return None
-    for token in args:
-        if token in _SCRIPT_INLINE[host]:
-            return None
-        if token == "--":
-            return next(args, None)
-        if token in _SCRIPT_VALUED.get(host, ()):
-            next(args, None)
-        elif not token.startswith("-"):
-            return token
-    return None
-
-
-_HOSTED_MODULES = frozenset({"agent_worktrees.normalized_backend"})
-
-
-def _hosted_program(path: str) -> bool:
-    text = path.replace("\\", "/")
-    name = text.rsplit("/", 1)[-1]
-    return _HOSTED_PROGRAM.fullmatch(name) is not None or "/@github/copilot/" in text.casefold()
-
-
-def _hosted_module(launch: _Launch) -> bool:
-    """Whether ``launch`` directly executes a stateless hosted-session wrapper module."""
-    if launch.module is not None:
-        return launch.module in _HOSTED_MODULES
-    if launch.script is not None:
-        normalized = launch.script.replace("\\", "/").casefold()
-        return normalized.endswith("/agent_worktrees/normalized_backend.py")
-    return False
-
-
-def hosted_session(process: ProcessInfo) -> bool:
-    """Whether ``process`` belongs to a hosted Copilot session's launch chain.
-
-    The multiplexer server, the pane and launch-command shells, the session-host
-    archive, the ``agent_worktrees.normalized_backend`` session wrapper and the
-    Copilot CLI end only with the session. Only the program the process runs
-    counts (its image, invoked path, script or module; the Copilot CLI by the
-    name its command line invokes, since a self-updated CLI runs from a renamed
-    image), never its arguments: ``agent-worktrees run -- psmux ...`` or
-    ``agent-worktrees run -- ... normalized_backend`` is a state writer. The
-    session's hooks and commands resolve the selected footprint per call, so
-    the migration follows them rather than waiting for them.
-    """
-    launch = _launch(process)
-    if launch is not None and not launch.inline:
-        unwrapped = _unwrap_uv_run(launch)
-        if unwrapped is not None:
-            launch = unwrapped
-        if not launch.inline and _hosted_module(launch):
-            return True
-    programs = [process.exe]
-    if launch is not None and not launch.inline:
-        if launch.script is not None and launch.module is None:
-            programs.append(launch.script)
-        elif launch.script is None and launch.module is None:
-            programs += [launch.argv0, _shell_script(launch)]
-    return any(_hosted_program(program) for program in programs if program)
 
 
 # Holders with no stop verb: the drain waits for each, so the plan says how it ends.
@@ -324,11 +231,21 @@ def service_for(process: ProcessInfo) -> Service | None:
 
 def incoming_writer_blockers(
     holders: Sequence[ProcessInfo],
+    *,
+    home: Path | None = None,
+    migrated_roots: Sequence[Path] | None = None,
+    cache: HostedSessionCache | None = None,
+    env_reader: EnvReader | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """E12: classify incoming-side writers that quiesce/drain will not stop."""
     blockers = [
-        classify(process) for process in holders
-        if not hosted_session(process)
+        classify(
+            process, home=home, migrated_roots=migrated_roots, cache=cache, env_reader=env_reader,
+        )
+        for process in holders
+        if not hosted_session(
+            process, home=home, migrated_roots=migrated_roots, cache=cache, env_reader=env_reader,
+        )
     ]
     if not blockers:
         return [], None
@@ -343,7 +260,14 @@ def incoming_writer_blockers(
     }
 
 
-def classify(process: ProcessInfo) -> dict[str, Any]:
+def classify(
+    process: ProcessInfo,
+    *,
+    home: Path | None = None,
+    migrated_roots: Sequence[Path] | None = None,
+    cache: HostedSessionCache | None = None,
+    env_reader: EnvReader | None = None,
+) -> dict[str, Any]:
     """Name the receiver or the operator step that ends one holder."""
     record: dict[str, Any] = {"pid": process.pid, "exe": process.exe, "cmdline": process.cmdline}
     service = service_for(process)
@@ -361,7 +285,9 @@ def classify(process: ProcessInfo) -> dict[str, Any]:
         if service.note:
             record["note"] = service.note
         return record
-    if hosted_session(process):
+    if hosted_session(
+        process, home=home, migrated_roots=migrated_roots, cache=cache, env_reader=env_reader,
+    ):
         return {**record, "class": "hosted-session", "advice": HOSTED_ADVICE}
     text = _text(process)
     for name, matches, advice in OPERATOR_STEPS:
