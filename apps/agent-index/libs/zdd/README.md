@@ -908,6 +908,18 @@ so development stays DRY without weakening the self-contained release payload.
 
 ## Development
 
+`tests/test_routing_native_contention.py` exercises ordinary routing with a
+separate native lock-holder process. While that process holds `active.lock`,
+strict table reads retain the published endpoint, a bounded publication refuses
+without changing the table, and publication succeeds with the next generation
+after release. A separate bad-path control requires an ordinary filesystem error,
+not a contention timeout. Run this packet on native Windows to exercise mandatory
+byte locks; a Linux pass exercises `flock`, not the Windows boundary.
+
+This is library consumer qualification, not evidence of installed consumer
+adoption, daemon retirement, or the cause of an earlier unrecorded permission
+failure. It does not impose former-owner capture on ordinary installation.
+
 ```bash
 uv pip install -e ".[dev]"
 pytest

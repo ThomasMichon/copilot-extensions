@@ -52,6 +52,10 @@ commands with `tools/run-python [--with <pkg>] ...`. Both use uv-managed
 CPython of the version pinned in `.python-version` and fail with exit code 1
 when `uv` is missing; do not run a system `python`. `tools/check-pre-uv-tier`
 compiles the files listed in `tools/pre-uv-tier.txt` with Python 3.9.
+Required CI runs that compilation after its existing conservative code-impact
+decision: narrative-only diffs avoid provisioning Python 3.9, while executable,
+shared, unknown and manual inputs retain the three-minute required check.
+Missing or failed impact evidence cannot make the aggregate pass.
 
 Dispatch's `tests/test_managed_ready_ingress_ps1.py` exercises the actual payload
 and installed compatibility PowerShell command gates with inert CPython 3.10.20
