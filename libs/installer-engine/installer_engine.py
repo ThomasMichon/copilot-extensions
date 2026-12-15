@@ -517,7 +517,6 @@ def _construct(
         if runtime.fingerprint_source(tuple(copied)) != before:
             raise RuntimeError("Application inputs changed while copying the slot project")
         _verify_application_wheels(inputs, slot)
-        environment = _application_staging_environment(inputs.application, uv, base_python, slot=slot)
         command = (
             [
                 str(Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0"
@@ -525,9 +524,13 @@ def _construct(
                 "-NoProfile", "-NonInteractive", "-File", str(slot / "install.ps1"), "--stage",
             ] if os.name == "nt" else ["/bin/sh", str(slot / "install.sh"), "--stage"]
         )
+        staging_cwd = Path(Path(command[0]).resolve().anchor)
+        environment = _application_staging_environment(
+            inputs.application, uv, base_python, slot=slot, cwd=staging_cwd,
+        )
         _child(
             command, inputs=inputs, descriptor=descriptor, timeout=timeout, candidate=slot,
-            environment=environment,
+            environment=environment, cwd=staging_cwd,
         )
         if (
             _source_files((inputs.application,)) != files

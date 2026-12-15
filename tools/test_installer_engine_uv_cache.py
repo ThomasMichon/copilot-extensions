@@ -14,6 +14,7 @@ for _lib in ("installer-engine", "versioned-runtime"):
 from installer_engine_health import (
     application_staging_environment,
     clamp_same_volume_uv_cache,
+    resolve_uv_working_directory,
 )
 
 
@@ -102,3 +103,30 @@ def test_application_staging_environment_clamps_cross_drive_slot(
         pytest.skip("Windows-specific volume check inside application_staging_environment")
     env = application_staging_environment(app, uv, py, slot=slot)
     assert env["UV_CACHE_DIR"] == r"C:\Users\alice\.copilot-extensions\apps\agent-dispatch\cache\uv"
+
+
+def test_application_staging_environment_uses_child_cwd_over_parent_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if sys.platform != "win32":
+        pytest.skip("Windows-specific volume check inside application_staging_environment")
+    app = tmp_path / "app"
+    app.mkdir()
+    uv = tmp_path / "uv.exe"
+    py = tmp_path / "python.exe"
+    slot = Path(r"C:\Users\alice\.copilot-extensions\apps\agent-dispatch\versions\0.26.2")
+    monkeypatch.setenv("UV_CACHE_DIR", r"local\uv-cache")
+    # Even if parent cwd were on another drive, staging runs from C:\, so a
+    # relative UV_CACHE_DIR resolves onto C: and must be preserved.
+    monkeypatch.setattr("installer_engine_health.os.getcwd", lambda: r"Q:\src\work")
+    env = application_staging_environment(app, uv, py, slot=slot, cwd=r"C:\\")
+    assert env["UV_CACHE_DIR"] == r"local\uv-cache"
+
+
+def test_relative_uv_working_dir_resolves_against_plugin_root() -> None:
+    plugin_root = r"C:\src\copilot-extensions\plugins\agent-worktrees"
+    target = r"C:\Users\alice\.agent-worktrees\versions\1.46.2\Scripts\python.exe"
+    env = {"UV_WORKING_DIR": ".", "UV_CACHE_DIR": r"local\uv-cache"}
+    retention_cwd = resolve_uv_working_directory(plugin_root, env)
+    result = clamp_same_volume_uv_cache(env, target, is_windows=True, cwd=retention_cwd)
+    assert result["UV_CACHE_DIR"] == r"local\uv-cache"

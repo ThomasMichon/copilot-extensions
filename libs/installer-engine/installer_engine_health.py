@@ -158,8 +158,24 @@ def clamp_same_volume_uv_cache(
     return updated
 
 
+def resolve_uv_working_directory(base: Path | PureWindowsPath | str, env: dict[str, str]) -> str:
+    """Resolve UV_WORKING_DIR against base (matching installer_dependency_arguments)."""
+    raw_base = _strip_windows_extended_prefix(str(base))
+    directory = env.get("UV_WORKING_DIR")
+    if not directory:
+        return raw_base
+    if os.name == "nt" or _windows_volume_root(raw_base, cwd=""):
+        return str(PureWindowsPath(raw_base) / _strip_windows_extended_prefix(directory))
+    return str((Path(raw_base).resolve() / directory).resolve())
+
+
 def application_staging_environment(
-    application: Path, uv: Path, base_python: Path, *, slot: Path | None = None,
+    application: Path,
+    uv: Path,
+    base_python: Path,
+    *,
+    slot: Path | None = None,
+    cwd: Path | str | None = None,
 ) -> dict[str, str]:
     """Keep marked UV selection separate from ordinary legacy PATH lookup."""
     exact_uv = os.name != "nt" and application_uv_selection(application)
@@ -171,7 +187,10 @@ def application_staging_environment(
         ),
         "UV_PYTHON": str(base_python), "UV_PYTHON_DOWNLOADS": "never", "UV_OFFLINE": "1",
     }
-    return clamp_same_volume_uv_cache(env, slot if slot is not None else application)
+    return clamp_same_volume_uv_cache(
+        env, slot if slot is not None else application,
+        cwd=str(cwd) if cwd is not None else None,
+    )
 
 
 def verify_installed_inputs(
