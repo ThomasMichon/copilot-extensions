@@ -209,18 +209,23 @@ def test_translate_sdk_event_bounds_oversized_dict_keys_without_collision() -> N
     prefix = "k" * (MAX_RAW_INPUT_KEY_CHARS + 200)
     k1 = prefix + "-one"
     k2 = prefix + "-two"
+    # Pre-construct the exact truncated name k1 would take at idx=0 to verify
+    # a subsequent in-limit key cannot overwrite an earlier oversized key.
+    k1_truncated = k1[: MAX_RAW_INPUT_KEY_CHARS - len("~0\u2026")] + "~0\u2026"
     nested_k = "n" * (MAX_RAW_INPUT_KEY_CHARS + 300)
     events = translate_sdk_event(
         "tool.execution_start",
         {
             "toolCallId": "tc-keys",
             "toolName": "custom",
-            "arguments": {k1: 1, k2: {nested_k: "v"}},
+            "arguments": {k1: 1, k1_truncated: 2, k2: {nested_k: "v"}},
         },
     )
     assert len(events) == 1
     raw_input = events[0][1]["raw_input"]
-    assert len(raw_input) == 2
+    assert len(raw_input) == 3
+    assert raw_input[k1_truncated] == 2
+    assert 1 in raw_input.values()
     assert all(len(key) <= MAX_RAW_INPUT_KEY_CHARS for key in raw_input)
     nested = [val for val in raw_input.values() if isinstance(val, dict)]
     assert len(nested) == 1

@@ -39,17 +39,21 @@ def bound_raw_input(value: Any, *, depth: int = 0) -> Any:
     if depth >= 4:
         return "\u2026"
     if isinstance(value, dict):
+        items = list(value.items())[:MAX_RAW_INPUT_ITEMS]
+        # Reserve in-limit keys so a truncated oversized key never collides with
+        # a later normal key in the same mapping.
+        reserved = {
+            str(k) for k, _v in items if len(str(k)) <= MAX_RAW_INPUT_KEY_CHARS
+        }
         out: dict[str, Any] = {}
-        for idx, (k, v) in enumerate(value.items()):
-            if idx >= MAX_RAW_INPUT_ITEMS:
-                break
+        for idx, (k, v) in enumerate(items):
             raw_key = str(k)
-            if len(raw_key) > MAX_RAW_INPUT_KEY_CHARS:
+            if len(raw_key) > MAX_RAW_INPUT_KEY_CHARS or raw_key in out:
                 seq = idx
                 while True:
                     suffix = f"~{seq}\u2026"
                     key = raw_key[: MAX_RAW_INPUT_KEY_CHARS - len(suffix)] + suffix
-                    if key not in out:
+                    if key not in out and key not in reserved:
                         break
                     seq += 1
             else:
