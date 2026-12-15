@@ -47,6 +47,7 @@ for _s in (sys.stdout, sys.stderr):
 
 ROOT_INCLUDE = "Include ~/.ssh/config.d/*"
 METADATA_PREFIX = "# agent-ssh-metadata: "
+BUILTIN_MODULE_PREFIX = "builtin:"
 # Coordinates exclusive access to the single shared ~/.ssh/config[.d]; must
 # NOT be cell-scoped, so this is a namespacing prefix, not a runtime root.
 _LOCK_DIR_NAME = ".agent-ssh-locks"  # marketplace-isolation: allow shared-config-lock
@@ -299,12 +300,129 @@ def render_host_block(machine: dict[str, Any], module: dict[str, Any],
     return "\n".join(lines)
 
 
+def parse_builtin_module_ref(ref: str) -> str | None:
+    """Return the transport name for a ``builtin:<transport>`` module reference."""
+    if not isinstance(ref, str) or not ref.startswith(BUILTIN_MODULE_PREFIX):
+        return None
+    name = ref[len(BUILTIN_MODULE_PREFIX) :]
+    if not is_valid_transport(name):
+        raise ValueError(f"invalid built-in transport module reference: {ref!r}")
+    return name
+
+
+def resolve_builtin_module(ref: str, *, payload_root: Path | None = None) -> Path:
+    """Resolve ``builtin:<transport>`` to the active runtime's module.yaml path."""
+    name = parse_builtin_module_ref(ref)
+    if name is None:
+        raise ValueError(f"expected a '{BUILTIN_MODULE_PREFIX}<transport>' reference, got {ref!r}")
+    if payload_root is None:
+        from .host_restore import payload_root as active_payload_root
+
+        root = active_payload_root()
+    else:
+        root = payload_root.expanduser().resolve()
+    return root / "transports" / name / "module.yaml"
+
+
+def resolve_module_source(
+    module_ref: Path | str,
+    *,
+    payload_root: Path | None = None,
+) -> Path:
+    """Resolve either a ``builtin:<transport>`` ref or filesystem path to a file."""
+    if isinstance(module_ref, str) and module_ref.startswith(BUILTIN_MODULE_PREFIX):
+        return resolve_builtin_module(module_ref, payload_root=payload_root)
+    return Path(module_ref)
+
+
+def _is_agent_ssh_builtin_module_path(
+    path: Path,
+    transport: str,
+    *,
+    payload_root: Path | None = None,
+) -> bool:
+    """Return True when *path* is an in-box ``agent-ssh`` transport module.yaml."""
+    if (
+        path.name != "module.yaml"
+        or path.parent.name != transport
+        or path.parent.parent.name != "transports"
+        or len(path.parents) < 3
+    ):
+        return False
+    owner_root = path.parents[2]
+    try:
+        manifest = json.loads((owner_root / "plugin.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        manifest = None
+    if isinstance(manifest, dict):
+        return manifest.get("name") == "agent-ssh"
+    try:
+        if payload_root is None:
+            from .host_restore import payload_root as active_payload_root
+
+            active_root = active_payload_root()
+        else:
+            active_root = payload_root.expanduser().resolve()
+        try:
+            active_manifest = json.loads(
+                (active_root / "plugin.json").read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            active_manifest = None
+        if isinstance(active_manifest, dict) and active_manifest.get("name") != "agent-ssh":
+            return False
+        return os.path.normcase(str(owner_root.resolve())) == os.path.normcase(
+            str(active_root.resolve())
+        )
+    except (OSError, RuntimeError):
+        return False
+
+
+def normalize_module_reference(
+    module_path: Path | str,
+    *,
+    transport: str,
+    payload_root: Path | None = None,
+) -> str:
+    """Return a durable module reference for fragment metadata.
+
+    Built-in ``agent-ssh`` transports (including those emitted from versioned
+    snapshots) normalize to ``builtin:<transport>`` so fragments remain valid
+    across runtime upgrades and snapshot pruning. External transport modules
+    retain their canonical filesystem path.
+    """
+    if isinstance(module_path, str) and module_path.startswith(BUILTIN_MODULE_PREFIX):
+        name = parse_builtin_module_ref(module_path)
+        if name != transport:
+            raise ValueError(
+                f"built-in module reference {module_path!r} does not match transport {transport!r}"
+            )
+        return module_path
+    path = Path(module_path)
+    if _is_agent_ssh_builtin_module_path(path, transport, payload_root=payload_root):
+        return f"{BUILTIN_MODULE_PREFIX}{transport}"
+    return str(path)
+
+
+def resolve_module_arg(raw_module: Path | str) -> tuple[Path, Path | str]:
+    """Resolve a CLI ``--module`` argument to ``(file_path, stamped_ref)``."""
+    text = str(raw_module)
+    if text.startswith(BUILTIN_MODULE_PREFIX):
+        try:
+            return resolve_builtin_module(text), text
+        except RuntimeError as exc:
+            raise ValueError(str(exc)) from exc
+    resolved = Path(text).resolve(strict=True)
+    return resolved, resolved
+
+
 def render_fragment(
     cfg: dict[str, Any],
     module: dict[str, Any],
     *,
     registry_path: Path | None = None,
-    module_path: Path | None = None,
+    module_path: Path | str | None = None,
+    normalize_module: bool = True,
 ) -> str:
     validate_profile_inputs(cfg, module)
     raw_name = module["module"]
@@ -315,8 +433,13 @@ def render_fragment(
     if (registry_path is None) != (module_path is None):
         raise ValueError("registry_path and module_path must be provided together")
     if registry_path is not None and module_path is not None:
+        stamped_module = (
+            normalize_module_reference(module_path, transport=name)
+            if normalize_module
+            else str(module_path)
+        )
         metadata = {
-            "module": str(module_path),
+            "module": stamped_module,
             "registry": str(registry_path),
             "schema_version": 1,
             "transport": name,
@@ -477,7 +600,7 @@ def validate_publication_predecessor(
     *,
     target_frag: Path | None,
     registry_path: Path | None = None,
-    module_path: Path | None = None,
+    module_path: Path | str | None = None,
     target: str | None = None,
     previous_registry: Path | None = None,
 ) -> None:
@@ -518,13 +641,14 @@ def validate_publication_predecessor(
         raise ValueError("Targeted publication predecessor changed")
     stamped_registry = Path(meta.registry)
     prior = load_file(stamped_registry)
-    prior_module = load_file(Path(meta.module))
+    prior_module = load_file(resolve_module_source(meta.module))
     if not current.matches_document(
         render_fragment(
             prior,
             prior_module,
             registry_path=stamped_registry,
-            module_path=Path(meta.module),
+            module_path=meta.module,
+            normalize_module=False,
         )
     ):
         raise ValueError("Targeted publication predecessor changed after inspection")
@@ -559,7 +683,7 @@ def write_fragment(
     config_d: Path | None = None,
     ssh_config: Path | None = None,
     registry_path: Path | None = None,
-    module_path: Path | None = None,
+    module_path: Path | str | None = None,
     target: str | None = None,
     previous_registry: Path | None = None,
 ) -> Path:
@@ -698,7 +822,12 @@ def main(argv: list[str] | None = None) -> int:
         description="Emit an agent-ssh managed SSH fragment from a transport module + machine registry.",
     )
     ap.add_argument("config", type=Path, help="Normalized machine registry (YAML/JSON).")
-    ap.add_argument("--module", type=Path, required=True, help="Transport module.yaml (the recipe).")
+    ap.add_argument(
+        "--module",
+        type=str,
+        required=True,
+        help="Transport module.yaml path or durable builtin:<transport> ref.",
+    )
     ap.add_argument("--config-d", type=Path, default=None, help="Override ~/.ssh/config.d.")
     ap.add_argument("--ssh-config", type=Path, default=None, help="Override ~/.ssh/config.")
     ap.add_argument("--print", action="store_true", help="Print the fragment; do not write.")
@@ -709,10 +838,11 @@ def main(argv: list[str] | None = None) -> int:
         print("[FAIL] targeted predecessor checks apply only to targeted writes", file=sys.stderr)
         return 2
     try:
+        module_file, stamped_module = resolve_module_arg(args.module)
         cfg = load_file(args.config)
-        module = load_file(args.module)
+        module = load_file(module_file)
         validate_profile_inputs(cfg, module, require_transport_match=True)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"[FAIL] invalid profile sources: {exc}", file=sys.stderr)
         return 2
     assert isinstance(cfg, dict)
@@ -725,7 +855,7 @@ def main(argv: list[str] | None = None) -> int:
                     cfg,
                     module,
                     registry_path=args.config.resolve(strict=True),
-                    module_path=args.module.resolve(strict=True),
+                    module_path=stamped_module,
                 )
             )
             return 0
@@ -736,7 +866,7 @@ def main(argv: list[str] | None = None) -> int:
             config_d=args.config_d,
             ssh_config=args.ssh_config,
             registry_path=args.config.resolve(strict=True),
-            module_path=args.module.resolve(strict=True),
+            module_path=stamped_module,
             target=args.target,
             previous_registry=args.previous_registry,
         )
