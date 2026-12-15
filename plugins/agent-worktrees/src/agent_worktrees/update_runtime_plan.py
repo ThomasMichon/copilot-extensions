@@ -320,19 +320,27 @@ sys.exit(0 if ready else 1)
     return result.returncode == 0
 
 
+def _promoted_scope(repo_dir: Path | None) -> Any:
+    import contextlib
+
+    try:
+        from ._promoted_payload import promoted_marketplace_scope
+    except ImportError:
+        return contextlib.nullcontext()
+    return promoted_marketplace_scope(
+        home=reconcile._home(),
+        copilot_home=reconcile._copilot_home(),
+        repo_dir=repo_dir,
+    )
+
+
 def plan_registered(
     name: str, platform_name: str, *, force: bool, gate_context: Path | None = None,
     source: PreparedRuntimeSource | None = None,
     repository_contexts: tuple[Path, ...] | None = (),
     check_footprint: bool = True,
 ) -> RuntimeUpdateStep:
-    from ._promoted_payload import promoted_marketplace_scope
-
-    with promoted_marketplace_scope(
-        home=reconcile._home(),
-        copilot_home=reconcile._copilot_home(),
-        repo_dir=gate_context,
-    ):
+    with _promoted_scope(gate_context):
         return _plan_registered_scoped(
             name, platform_name, force=force, gate_context=gate_context,
             source=source, repository_contexts=repository_contexts,
@@ -599,13 +607,7 @@ def plan_modules(
                 name, "module_update", pdir, status="SKIPPED (inactive inventory)", required=False,
             )
         else:
-            from ._promoted_payload import promoted_marketplace_scope
-
-            with promoted_marketplace_scope(
-                home=reconcile._home(),
-                copilot_home=reconcile._copilot_home(),
-                repo_dir=target_ctx,
-            ):
+            with _promoted_scope(target_ctx):
                 if target_ctx is not None:
                     scoped_pdir = reconcile.core_installed_payload_dir(name)
                     if scoped_pdir is not None:
@@ -628,9 +630,7 @@ def plan_portfolio(
     isolated_engine: bool = False,
 ) -> tuple[RuntimeUpdateStep | None, tuple[RuntimeUpdateStep, ...], tuple[RuntimeUpdateStep, ...]]:
     """Collect the engine, module and remaining active registered runtime owners."""
-    from ._promoted_payload import promoted_marketplace_scope
-
-    with promoted_marketplace_scope(home=reconcile._home(), copilot_home=reconcile._copilot_home()):
+    with _promoted_scope(None):
         engine = plan_engine(
             plugin_dir, platform_name, force=force or "agent-worktrees" in force_runtimes,
             source=sources.get("agent-worktrees") if sources is not None else None,

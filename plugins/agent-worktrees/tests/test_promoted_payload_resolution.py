@@ -1152,3 +1152,27 @@ def test_two_repository_plan_portfolio_resolves_and_retains_target_repo_b_lease(
     assert observed_b_lock_after_plan == [False]
     if sys.platform != "win32":
         assert _b_lock_free() is True
+
+    # Reverse direction: when enclosing scope is repo B (selects B), a nested target repo C
+    # without a local marketplace must resolve machine-default A (NOT inherit B).
+    repo_c = tmp_path / "repo-c"
+    repo_c.mkdir()
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: repo_b)
+
+    def _standalone_b_enclosing_c() -> int:
+        # Enclosing scope resolves B
+        assert reconcile.core_installed_payload_dir("agent-worktrees") == (
+            footprint_b / "marketplace" / "plugins" / "agent-worktrees"
+        ).resolve()
+        # Nested target repo C (no local marketplace) resolves machine-default A!
+        step_c = update_runtime_plan.plan_registered(
+            "agent-dispatch", "linux", force=False, gate_context=repo_c
+        )
+        assert step_c.payload == (footprint_a / "marketplace" / "plugins" / "agent-dispatch").resolve()
+        assert step_c.target_version == "0.28.1-dev1"
+        return 0
+
+    rc2 = project_update_controller.dispatch_update(
+        argparse.Namespace(), lambda _a: 0, lambda _a: None, _standalone_b_enclosing_c
+    )
+    assert rc2 == 0

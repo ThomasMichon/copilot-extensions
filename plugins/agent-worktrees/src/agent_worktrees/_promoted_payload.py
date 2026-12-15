@@ -44,6 +44,7 @@ class _ScopeEntry:
     key: _ScopeKey
     active: bool
     override: PromotedMarketplaceOverride | None
+    machine_override: PromotedMarketplaceOverride | None = None
     leases: contextlib.ExitStack | None = None
     external_overrides: dict[str, PromotedMarketplaceOverride] = None  # type: ignore[assignment]
 
@@ -200,11 +201,12 @@ def promoted_marketplace_scope(
         lease_stack = parent_leases if parent_leases is not None else local_stack
         externals = parent_externals if parent_externals is not None else {}
         if existing is not None and parent_leases is not None:
-            override = existing.override
+            machine_override = existing.machine_override
         else:
-            override = lease_stack.enter_context(
+            machine_override = lease_stack.enter_context(
                 resolve_leased_promoted_marketplace_override(root=suite_root)
             )
+        override = machine_override
         if override is not None and repo_dir is not None:
             external = _external_repo_marketplace(repo_dir, override, suite_root=suite_root)
             if external is not None:
@@ -245,6 +247,7 @@ def promoted_marketplace_scope(
                 key=key,
                 active=override is not None,
                 override=override,
+                machine_override=machine_override,
                 leases=lease_stack,
                 external_overrides=externals,
             )
