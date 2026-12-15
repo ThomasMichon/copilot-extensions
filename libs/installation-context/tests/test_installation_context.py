@@ -744,6 +744,11 @@ def test_verified_promoted_overlay_reconciles_in_powershell(tmp_path: Path) -> N
         }),
         encoding="utf-8",
     )
+    (persistent_mp / "plugins" / "agent-worktrees").mkdir(parents=True, exist_ok=True)
+    (persistent_mp / "plugins" / "agent-worktrees" / "plugin.json").write_text(
+        json.dumps({"name": "agent-worktrees"}),
+        encoding="utf-8",
+    )
     (footprint / "promoted-footprint.json").write_text(
         json.dumps({
             "schema": "copilot-extensions.promoted-footprint",

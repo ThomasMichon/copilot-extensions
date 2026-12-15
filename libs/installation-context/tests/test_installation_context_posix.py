@@ -1510,6 +1510,10 @@ def test_verified_promoted_overlay_reconciles_across_python_and_posix(
         },
     )
     _write_json(
+        persistent_mp / "plugins" / "agent-worktrees" / "plugin.json",
+        {"name": "agent-worktrees"},
+    )
+    _write_json(
         footprint / "promoted-footprint.json",
         {
             "schema": "copilot-extensions.promoted-footprint",
@@ -1602,6 +1606,10 @@ def test_verified_promoted_overlay_reconciles_across_python_and_posix(
             "plugins": [{"name": "agent-worktrees", "source": "plugins/agent-worktrees"}],
         },
     )
+    _write_json(
+        prior_mp / "plugins" / "agent-worktrees" / "plugin.json",
+        {"name": "agent-worktrees"},
+    )
     settings_local = (project / ".github" / "copilot" / "settings.local.json").resolve()
     _write_json(
         settings_local,
@@ -1657,6 +1665,24 @@ def test_verified_promoted_overlay_reconciles_across_python_and_posix(
     )
     assert ledger_resolved["source"]["canonical"] == "github:example/copilot-extensions"
 
+    # Deleting the active marketplace's marketplace.json rejects the ledger prior gen too.
+    (persistent_mp / ".github" / "plugin" / "marketplace.json").unlink()
+    ledger_without_active = _run(
+        command,
+        "resolve",
+        "--copilot-home",
+        copilot,
+        "--payload-root",
+        payload,
+        "--durable-home",
+        durable,
+        "--project-root",
+        project,
+        check=False,
+    )
+    assert ledger_without_active.returncode != 0
+    assert "Conflicting declarations" in ledger_without_active.stderr
+
     # Removing marketplace.json (empty directory) fails closed across both runners.
     _write_json(
         settings_local,
@@ -1666,7 +1692,6 @@ def test_verified_promoted_overlay_reconciles_across_python_and_posix(
             }
         },
     )
-    (persistent_mp / ".github" / "plugin" / "marketplace.json").unlink()
     empty_failed = _run(
         command,
         "resolve",

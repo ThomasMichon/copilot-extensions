@@ -336,6 +336,10 @@ def _write_marketplace_manifest(mp_dir: Path) -> None:
             "plugins": [{"name": "agent-worktrees", "source": "plugins/agent-worktrees"}],
         },
     )
+    _write_json(
+        mp_dir / "plugins" / "agent-worktrees" / "plugin.json",
+        {"name": "agent-worktrees"},
+    )
 
 
 def _setup_promoted_overlay_case(
@@ -926,4 +930,86 @@ def test_empty_marketplace_linked_manifest_and_override_alias_fail_closed(
             copilot_home=copilot3,
             project_root=project3,
             environment=env3,
+        )
+
+
+def test_linked_plugin_dir_and_missing_active_marketplace_with_ledger_fail_closed(
+    tmp_path: Path, context_module: _PayloadModule,
+) -> None:
+    # 1. Symlinked/junctioned plugin directory pointing outside footprint fails closed.
+    copilot, payload, project, _durable, footprint, env = _setup_promoted_overlay_case(
+        tmp_path / "linked-plugin",
+    )
+    external_plugin = tmp_path / "external-plugin"
+    _write_json(external_plugin / "plugin.json", {"name": "agent-worktrees"})
+    plugin_path = footprint / "marketplace" / "plugins" / "agent-worktrees"
+    (plugin_path / "plugin.json").unlink()
+    plugin_path.rmdir()
+    linked = False
+    try:
+        plugin_path.symlink_to(external_plugin, target_is_directory=True)
+        linked = True
+    except OSError:
+        if os.name == "nt":
+            import subprocess
+
+            proc = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(plugin_path), str(external_plugin)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            linked = proc.returncode == 0
+    if linked:
+        with pytest.raises(
+            context_module.InstallationContextError, match="Conflicting declarations",
+        ):
+            context_module.resolve_payload_source(
+                payload_root=payload,
+                plugin_id="agent-worktrees",
+                copilot_home=copilot,
+                project_root=project,
+                environment=env,
+            )
+
+    # 2. Missing active marketplace.json rejects even a ledger-owned prior generation.
+    prior_mp = (
+        tmp_path
+        / "no-active"
+        / "home"
+        / ".copilot-extensions"
+        / "local-promoted-footprint"
+        / "generations"
+        / "gen-prior"
+        / "marketplace"
+    )
+    prior_mp.mkdir(parents=True)
+    _write_marketplace_manifest(prior_mp)
+    copilot2, payload2, project2, durable2, footprint2, env2 = _setup_promoted_overlay_case(
+        tmp_path / "no-active", overlay_target=prior_mp,
+    )
+    settings_local = (project2 / ".github" / "copilot" / "settings.local.json").resolve()
+    _write_json(
+        durable2 / "agent-worktrees" / "promoted-footprint-overlays.json",
+        {
+            "schema": "copilot-extensions.promoted-footprint-overlays",
+            "version": 1,
+            "entries": {
+                str(settings_local): {
+                    "marketplace": "copilot-extensions",
+                    "value": {"source": {"source": "directory", "path": prior_mp.as_posix()}},
+                }
+            },
+        },
+    )
+    (footprint2 / "marketplace" / ".github" / "plugin" / "marketplace.json").unlink()
+    active_gen_mp = footprint2 / "generations" / "gen-active" / "marketplace"
+    (active_gen_mp / ".github" / "plugin" / "marketplace.json").unlink()
+    with pytest.raises(context_module.InstallationContextError, match="Conflicting declarations"):
+        context_module.resolve_payload_source(
+            payload_root=payload2,
+            plugin_id="agent-worktrees",
+            copilot_home=copilot2,
+            project_root=project2,
+            environment=env2,
         )

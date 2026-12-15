@@ -287,6 +287,11 @@ _PROMOTED_MARKETPLACE_MANIFESTS = (
     (".github", "plugin", "marketplace.json"),
     (".claude-plugin", "marketplace.json"),
 )
+_PROMOTED_PLUGIN_MANIFESTS = (
+    ("plugin.json",),
+    (".github", "plugin", "plugin.json"),
+    (".claude-plugin", "plugin.json"),
+)
 
 
 def _is_ordinary_path_chain(path: Path) -> bool:
@@ -299,6 +304,22 @@ def _is_ordinary_path_chain(path: Path) -> bool:
         if cursor.parent == cursor:
             return True
         cursor = cursor.parent
+
+
+def _has_ordinary_plugin_json(plugin_dir: Path) -> bool:
+    for rel_parts in _PROMOTED_PLUGIN_MANIFESTS:
+        cursor = plugin_dir
+        linked = False
+        for part in rel_parts:
+            cursor = cursor / part
+            if _is_link_or_junction(cursor):
+                linked = True
+                break
+        if linked:
+            return False
+        if os.path.lexists(cursor):
+            return cursor.is_file()
+    return False
 
 
 def _has_valid_marketplace_manifest(mp_dir: Path) -> bool:
@@ -327,6 +348,7 @@ def _has_valid_marketplace_manifest(mp_dir: Path) -> bool:
         plugins = _property(doc, "plugins")
         if not isinstance(plugins, list) or not plugins:
             return False
+        seen_names: set[str] = set()
         for entry in plugins:
             if not isinstance(entry, Mapping):
                 return False
@@ -334,6 +356,7 @@ def _has_valid_marketplace_manifest(mp_dir: Path) -> bool:
             src = _string_property(entry, "source")
             if (
                 not name
+                or name in seen_names
                 or not src
                 or src != src.strip()
                 or src.startswith(("/", "\\"))
@@ -341,8 +364,20 @@ def _has_valid_marketplace_manifest(mp_dir: Path) -> bool:
                 or ":" in src
             ):
                 return False
+            seen_names.add(name)
             parts = tuple(p for p in PurePosixPath(src).parts if p != ".")
             if not parts or any(p == ".." for p in PurePosixPath(src).parts):
+                return False
+            pdir = mp_dir
+            for part in parts:
+                pdir = pdir / part
+                if _is_link_or_junction(pdir):
+                    return False
+            if (
+                not pdir.is_dir()
+                or not path_is_within(pdir, mp_dir)
+                or not _has_ordinary_plugin_json(pdir)
+            ):
                 return False
         return True
     return False
