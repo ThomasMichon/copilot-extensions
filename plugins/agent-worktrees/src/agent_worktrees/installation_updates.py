@@ -101,7 +101,12 @@ def _target(
             )
     target = targets.get(name)
     payload = _effective_payload(name, repo_dir=target.context if target is not None else None)
-    if target is None and payload is not None and _target_scope(payload) == "none":
+    if (
+        target is None
+        and reconcile.core_installed_payload_dir(name) is not None
+        and payload is not None
+        and _target_scope(payload) == "none"
+    ):
         return update_runtime._RegisteredPluginTarget(None, update_runtime._PluginActivation.INACTIVE)
     return target
 
@@ -238,6 +243,7 @@ def update_target(name: str) -> int:
         output.err("Invalid plugin target")
         return 1
     from plugin_resolve import PromotedOverrideError
+    from . import promoted_footprint_overlay
     from ._promoted_payload import effective_repo_context, promoted_marketplace_scope
 
     try:
@@ -248,48 +254,54 @@ def update_target(name: str) -> int:
         ):
             targets = update_runtime._registered_plugin_targets()
             target = _target(name, targets)
-            repo_ctx = target.context if target is not None else None
-            payload = _effective_payload(name, repo_dir=repo_ctx)
-            if target is None or (not target.required and (
-                payload is None or _target_scope(payload) != "none"
-            )):
+            if target is None:
                 raise ValueError(f"{name}: not enabled or not registered; use setup/enablement")
-            if payload is None:
-                raise ValueError(f"{name}: payload absent; use setup, not an implicit installation")
-            before = target_plan(name, target)
-            if not _can_update_payload(before):
-                raise ValueError(before.status)
-            if not cast(Any, update_runtime._refresh_marketplace)(reconcile.MARKETPLACE, cwd=target.context):
-                raise ValueError("Selected marketplace refresh failed; resolve its reported source/authentication failure and retry")
-            status = (
-                update_acquisition.acquire(
-                    name, reconcile.MARKETPLACE, reconcile.resolve_copilot() or "copilot",
-                    cwd=target.context, engine=True,
+            with promoted_footprint_overlay.promoted_acquisition_contexts(
+                [target.context],
+                fallback_resolver=update_runtime._project_update_context,
+            ) as effective_contexts:
+                acq_cwd = effective_contexts.get(target.context, target.context)
+                payload = _effective_payload(name, repo_dir=target.context)
+                if not target.required and (
+                    payload is None or _target_scope(payload) != "none"
+                ):
+                    raise ValueError(f"{name}: not enabled or not registered; use setup/enablement")
+                if payload is None:
+                    raise ValueError(f"{name}: payload absent; use setup, not an implicit installation")
+                before = target_plan(name, target)
+                if not _can_update_payload(before):
+                    raise ValueError(before.status)
+                if not cast(Any, update_runtime._refresh_marketplace)(reconcile.MARKETPLACE, cwd=acq_cwd):
+                    raise ValueError("Selected marketplace refresh failed; resolve its reported source/authentication failure and retry")
+                status = (
+                    update_acquisition.acquire(
+                        name, reconcile.MARKETPLACE, reconcile.resolve_copilot() or "copilot",
+                        cwd=acq_cwd, engine=True,
+                    )
+                    if name == reconcile.SELF_PLUGIN else
+                    cast(Any, update_runtime._update_one_plugin_payload)(name, reconcile.MARKETPLACE, cwd=acq_cwd)
                 )
-                if name == reconcile.SELF_PLUGIN else
-                cast(Any, update_runtime._update_one_plugin_payload)(name, reconcile.MARKETPLACE, cwd=target.context)
-            )
-            update_events.record("payload_refresh", f"{name}@{reconcile.MARKETPLACE}", status)
-            if not status.startswith("OK"):
-                return 1
-            acquired = _effective_payload(name, repo_dir=target.context)
-            if acquired is None:
-                raise ValueError("Acquired payload is unavailable; inspect acquisition and retry")
-            if not target.required and _target_scope(acquired) != "none":
-                raise ValueError("Acquired release now requires a runtime; enable through configuration before updating its runtime")
-            step = target_plan(name, target)
-            if not _can_update_payload(step):
-                raise ValueError(step.status)
-            if name == reconcile.SELF_PLUGIN and not step.status:
-                return update_runtime._run_engine_installer(
-                    list(step.argv), step.payload, step.deadline_s, step.environment,
-                    runtime_root=step.runtime_root, target_version=step.target_version,
-                )
-            status = update_runtime._execute_runtime_step(step)
-            ok = status.startswith(("OK", "SKIPPED")) or status == "payload-only"
-            update_events.record(step.phase, name, status, changed=status.startswith("OK"))
-            (output.ok if ok else output.err)(f"{name}: {status}")
-            return 0 if ok else 1
+                update_events.record("payload_refresh", f"{name}@{reconcile.MARKETPLACE}", status)
+                if not status.startswith("OK"):
+                    return 1
+                acquired = _effective_payload(name, repo_dir=target.context)
+                if acquired is None:
+                    raise ValueError("Acquired payload is unavailable; inspect acquisition and retry")
+                if not target.required and _target_scope(acquired) != "none":
+                    raise ValueError("Acquired release now requires a runtime; enable through configuration before updating its runtime")
+                step = target_plan(name, target)
+                if not _can_update_payload(step):
+                    raise ValueError(step.status)
+                if name == reconcile.SELF_PLUGIN and not step.status:
+                    return update_runtime._run_engine_installer(
+                        list(step.argv), step.payload, step.deadline_s, step.environment,
+                        runtime_root=step.runtime_root, target_version=step.target_version,
+                    )
+                status = update_runtime._execute_runtime_step(step)
+                ok = status.startswith(("OK", "SKIPPED")) or status == "payload-only"
+                update_events.record(step.phase, name, status, changed=status.startswith("OK"))
+                (output.ok if ok else output.err)(f"{name}: {status}")
+                return 0 if ok else 1
     except (OSError, ValueError, PromotedOverrideError) as error:
         output.err(f"Targeted update blocked: {error}")
         update_events.record("runtime_preflight", name, f"blocked: {error}")

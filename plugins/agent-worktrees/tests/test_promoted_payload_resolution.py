@@ -1192,3 +1192,145 @@ def test_update_target_blocks_disabled_payload_to_runtime_transition_and_updates
     assert executed[0].phase == "module_update"
     assert executed[0].payload == (footprint / "marketplace" / "plugins" / "agent-bridge").resolve()
     assert executed[0].target_version == "0.22.8-dev1"
+
+
+def test_pinned_prior_generation_unregistered_payload_only_admission_and_ab_global_update_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Covers gen-1 pin after gen-2 promotion, unregistered payload-only rejection, and A/B user-global update_target."""
+    from agent_worktrees import installation_updates
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    suite_root = home / ".copilot-extensions"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    monkeypatch.setattr(pfo, "_ensure_git_ignored", lambda _checkout: None)
+
+    # 1. Root has BOTH gen-1 and gen-2, with promoted-footprint.json pointing at gen-2.
+    #    An operator pin to generations/gen-1/marketplace must validate & resolve to gen-1 under the root lease!
+    gen_root = tmp_path / "gen-footprint"
+    _make_promoted_footprint(
+        gen_root,
+        plugins={"agent-dispatch": {"version": "0.28.1-dev1", "runtimeScope": "universal"}},
+        marketplace_rel="generations/gen-1/marketplace",
+    )
+    _make_promoted_footprint(
+        gen_root,
+        plugins={
+            "agent-dispatch": {"version": "0.28.2-dev1", "runtimeScope": "universal"},
+            "never-installed-docs": {"version": "0.1.0-dev1", "runtimeScope": "none"},
+        },
+        marketplace_rel="generations/gen-2/marketplace",
+    )
+    _write_override_file(home, gen_root)
+
+    pinned_gen1_repo = tmp_path / "pinned-gen1"
+    _write_json(
+        pinned_gen1_repo / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {
+                        "source": "directory",
+                        "path": (gen_root / "generations" / "gen-1" / "marketplace").as_posix(),
+                    }
+                }
+            }
+        },
+    )
+    step_gen1 = update_runtime_plan.plan_registered(
+        "agent-dispatch", "linux", force=False, gate_context=pinned_gen1_repo
+    )
+    assert step_gen1.payload == (
+        gen_root / "generations" / "gen-1" / "marketplace" / "plugins" / "agent-dispatch"
+    ).resolve()
+    assert step_gen1.target_version == "0.28.1-dev1"
+
+    # 2. Unregistered, never-installed payload-only plugin in promoted marketplace MUST NOT be admitted by update_target!
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: None)
+    monkeypatch.setattr(update_runtime, "_registered_plugin_targets", lambda: {})
+    refresh_cwds: list[Path | None] = []
+
+    def _record_refresh(_m: str, *, cwd: Path | None = None) -> bool:
+        refresh_cwds.append(cwd)
+        return True
+
+    monkeypatch.setattr(update_runtime, "_refresh_marketplace", _record_refresh)
+    rc_uninstalled = installation_updates.update_target("never-installed-docs")
+    assert rc_uninstalled == 1
+    assert refresh_cwds == []
+
+    # 3. User-global update_target(None context) invoked from checkout B (pinned to B) while machine override is A:
+    #    acquisition uses mapped context and planning matches the exact same footprint!
+    footprint_a = _make_promoted_footprint(
+        tmp_path / "fp-a",
+        plugins={
+            "agent-worktrees": {"version": "1.47.1-dev1", "runtimeScope": "universal"},
+            "agent-dispatch": {"version": "0.28.1-dev1", "runtimeScope": "universal"},
+        },
+    )
+    footprint_b = _make_promoted_footprint(
+        tmp_path / "fp-b",
+        plugins={
+            "agent-worktrees": {"version": "1.47.9-dev1", "runtimeScope": "universal"},
+            "agent-dispatch": {"version": "0.28.9-dev1", "runtimeScope": "universal"},
+        },
+    )
+    _write_override_file(home, footprint_a)
+    checkout_b = tmp_path / "checkout-b"
+    (checkout_b / ".git" / "info").mkdir(parents=True)
+    _write_json(
+        checkout_b / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {
+                        "source": "directory",
+                        "path": (footprint_b / "marketplace").as_posix(),
+                    }
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: checkout_b)
+    monkeypatch.setattr(update_runtime, "_project_update_context", lambda: checkout_b)
+    monkeypatch.setattr(
+        update_runtime,
+        "_registered_plugin_targets",
+        lambda: {
+            "agent-dispatch": update_runtime._RegisteredPluginTarget(
+                None, update_runtime._PluginActivation.ACTIVE
+            ),
+        },
+    )
+    acq_cwds: list[Path | None] = []
+    executed_steps: list[update_runtime_plan.RuntimeUpdateStep] = []
+
+    def _record_update_one(_n: str, _m: str, *, cwd: Path | None = None) -> str:
+        acq_cwds.append(cwd)
+        return "OK"
+
+    def _record_exec(step: update_runtime_plan.RuntimeUpdateStep) -> str:
+        executed_steps.append(step)
+        return "OK"
+
+    monkeypatch.setattr(update_runtime, "_update_one_plugin_payload", _record_update_one)
+    monkeypatch.setattr(update_runtime, "_execute_runtime_step", _record_exec)
+    rc_ab = project_update_controller.dispatch_update(
+        argparse.Namespace(target="agent-dispatch"),
+        lambda _a: 0,
+        lambda _a: None,
+        lambda: installation_updates.update_target("agent-dispatch"),
+    )
+    assert rc_ab == 0
+    assert acq_cwds == [checkout_b]
+    assert len(executed_steps) == 1
+    assert executed_steps[0].payload == (
+        footprint_b / "marketplace" / "plugins" / "agent-dispatch"
+    ).resolve()
+    assert executed_steps[0].target_version == "0.28.9-dev1"

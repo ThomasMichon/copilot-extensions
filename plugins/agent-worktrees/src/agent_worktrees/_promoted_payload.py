@@ -175,23 +175,53 @@ def _lease_repo_override(
         return machine_override
     machine_root = machine_override.footprint_root
     candidate_root = _external_promoted_root(external)
-    ext_key = _lexical_path(candidate_root)
-    resolved_external = externals.get(ext_key)
-    if resolved_external is None:
-        try:
-            resolved_external = lease_stack.enter_context(
-                resolve_leased_promoted_marketplace_override(
-                    explicit=candidate_root, root=suite_root
+    ext_key = _lexical_path(external)
+    cached = externals.get(ext_key)
+    if cached is not None:
+        return cached
+    root_key = _lexical_path(candidate_root)
+    if _same_path(candidate_root, machine_root):
+        resolved_external: PromotedMarketplaceOverride | None = machine_override
+    else:
+        resolved_external = externals.get(root_key)
+        if resolved_external is None:
+            try:
+                resolved_external = lease_stack.enter_context(
+                    resolve_leased_promoted_marketplace_override(
+                        explicit=candidate_root, root=suite_root
+                    )
                 )
+            except PromotedOverrideError as exc:
+                raise PromotedOverrideError(
+                    f"Repository {repo_dir} selects external local marketplace "
+                    f"{external} outside active promoted footprint "
+                    f"{machine_root}: {exc}"
+                ) from exc
+            if resolved_external is not None:
+                externals[root_key] = resolved_external
+    if resolved_external is not None and not _same_path(
+        resolved_external.marketplace_dir, external
+    ):
+        gen_root = external.parent
+        gens_dir = resolved_external.footprint_root / "generations"
+        if (
+            external.name == "marketplace"
+            and _same_path(gen_root.parent, gens_dir)
+            and external.is_dir()
+        ):
+            from plugin_resolve.promoted_override import _validate_marketplace_dir
+
+            pinned_plugins = _validate_marketplace_dir(external, content_root=gen_root)
+            resolved_external = PromotedMarketplaceOverride(
+                footprint_root=resolved_external.footprint_root,
+                generation_root=gen_root.resolve(),
+                marketplace_dir=external.resolve(),
+                source_commit=resolved_external.source_commit,
+                generation_dir=gen_root.resolve()
+                .relative_to(resolved_external.footprint_root.resolve())
+                .as_posix(),
+                plugins=pinned_plugins,
             )
-        except PromotedOverrideError as exc:
-            raise PromotedOverrideError(
-                f"Repository {repo_dir} selects external local marketplace "
-                f"{external} outside active promoted footprint "
-                f"{machine_root}: {exc}"
-            ) from exc
-        if resolved_external is not None:
-            externals[ext_key] = resolved_external
     if resolved_external is None or not _same_path(
         resolved_external.marketplace_dir, external
     ):
@@ -204,6 +234,7 @@ def _lease_repo_override(
             f"Repository {repo_dir} pins marketplace {external}, which does "
             f"not match resolved promoted marketplace {actual}"
         )
+    externals[ext_key] = resolved_external
     return resolved_external
 
 
