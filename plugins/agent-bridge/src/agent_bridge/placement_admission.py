@@ -134,11 +134,14 @@ def load_repo_worktree_capabilities() -> dict[str, bool]:
         import yaml
     except ImportError:
         return {}
-    from .agent_registry_common import _REPOS_YAML_DEFAULT
+    from .install_paths import worktrees_registry_dir
 
-    repos_path = Path(
-        os.environ.get("AGENT_WORKTREES_REPOS_YAML", _REPOS_YAML_DEFAULT)
-    ).expanduser()
+    override = os.environ.get("AGENT_WORKTREES_REPOS_YAML")
+    repos_path = (
+        Path(override).expanduser()
+        if override
+        else worktrees_registry_dir() / "repos.yaml"
+    )
     if not repos_path.exists():
         return {}
     try:
@@ -176,11 +179,10 @@ def resolve_repo_worktree_capability(
         import yaml
     except ImportError:
         return None
-    from .agent_registry_common import _PROJECTS_YAML_DEFAULT, parse_worktree_capability
+    from .agent_registry_common import parse_worktree_capability
+    from .agent_registry_topology import _projects_yaml_path
 
-    projects_path = Path(
-        os.environ.get("AGENT_WORKTREES_PROJECTS_YAML", _PROJECTS_YAML_DEFAULT)
-    ).expanduser()
+    projects_path = _projects_yaml_path()
     if projects_path.exists():
         try:
             proj_doc = yaml.safe_load(projects_path.read_text(encoding="utf-8")) or {}
@@ -859,6 +861,7 @@ def enforce_anchor_policy(
     mgr: SessionManager,
     *,
     agent_name: str | None = None,
+    head_cache: dict[str, Any] | None = None,
 ) -> tuple[bool, str | None]:
     """Enforce default worktree allocation and explicit scoped break-glass for anchor roots.
 
@@ -957,7 +960,11 @@ def enforce_anchor_policy(
         or (anchor_session_key(matched_repo) if matched_repo else None)
     )
     if anchor_key:
-        head = resolve_head(anchor_key)
+        cache = head_cache if head_cache is not None else {}
+        head = cache.get(anchor_key)
+        if head is None:
+            head = resolve_head(anchor_key)
+            cache[anchor_key] = head
         if head.pending_handoff:
             raise PlacementAdmissionError(
                 "worktree_head_pending",
@@ -971,5 +978,6 @@ def enforce_anchor_policy(
         target,
         placement_anchor_dir=anchor_dir,
         allow_additional_anchor=allow_additional,
+        head_cache=head_cache,
     )
     return allow_additional, anchor_dir

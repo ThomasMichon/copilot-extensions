@@ -908,7 +908,8 @@ class _SessionResumeMixin:
                 and session._prompt_task is not None and not session._prompt_task.done()
             ):
                 raise ValueError(f"Session {session_id} is running a live turn -- cannot resync")
-            with teardown_fence(session):
+            from .placement_admission import resume_placement_guard
+            with resume_placement_guard(self, session), teardown_fence(session):
                 if session.status == SessionStatus.RUNNING:
                     # Wedged RUNNING: no live turn to protect. Cancel any lingering
                     # (already-finished) task handle and heal the stuck state.

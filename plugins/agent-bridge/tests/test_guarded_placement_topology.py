@@ -1498,6 +1498,142 @@ def test_nested_repo_init_at_managed_execution_dir_blocks_cli_registration(
     ) == "reserved"
 
 
+def test_app_install_scoped_registries_classic_resync_and_offloop_anchor_head(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """App-footprint repos.yaml/projects.yaml resolution, classic resync placement guard, and off-loop anchor head reuse."""
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+    import yaml
+
+    from agent_bridge import install_paths
+    from agent_bridge.session_start_models import StartSessionRequest
+    from agent_bridge.placement_admission import (
+        load_repo_worktree_capabilities,
+        resolve_repo_worktree_capability,
+    )
+    from agent_bridge.placement_locality import enforce_anchor_policy_async
+    from agent_bridge.routes.sessions import _enforce_worktree_head_guard
+    from agent_bridge.session_status import SessionStatus
+    from agent_bridge.worktree_head import HeadInfo
+
+    # 1. Application-footprint registry directory (without env overrides) resolves both repos.yaml and projects.yaml!
+    app_install_dir = tmp_path / ".copilot-extensions" / "apps" / "agent-bridge"
+    reg_dir = tmp_path / ".copilot-extensions" / "registry"
+    app_install_dir.mkdir(parents=True)
+    reg_dir.mkdir(parents=True)
+    (reg_dir / "repos.yaml").write_text(
+        yaml.safe_dump({"repos": {"app-singleton": {"class": "singleton"}}}),
+        encoding="utf-8",
+    )
+    (reg_dir / "projects.yaml").write_text(
+        yaml.safe_dump({"projects": {"app-wt-proj": {"supports_worktrees": True}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("AGENT_WORKTREES_REPOS_YAML", raising=False)
+    monkeypatch.delenv("AGENT_WORKTREES_PROJECTS_YAML", raising=False)
+    monkeypatch.setattr(install_paths, "install_dir", lambda: app_install_dir)
+    monkeypatch.setattr(install_paths, "uses_application_install_dir", lambda _p: True)
+
+    caps = load_repo_worktree_capabilities()
+    assert caps.get("app-singleton") is False
+    assert resolve_repo_worktree_capability("app-singleton") is False
+    assert resolve_repo_worktree_capability("app-wt-proj") is True
+
+    # 2. Classic resync enforces placement admission in both registration orders.
+    host = local_machine_key()
+    now = time.time()
+
+    def _make_stopped_resync_mgr(sub: str, sid: str) -> tuple[SessionManager, Path]:
+        d = tmp_path / sub
+        d.mkdir()
+        target = SpawnTarget(type="local", cwd=str(d), project="example", explicit_cwd=True)
+        tmp_db.create_session(
+            sid, sid, "example", str(d), "local", "stopped", now,
+            target_json=target.to_json(),
+            placement_explicit_dir=norm_path(str(d)),
+        )
+        tmp_db.execute_write("UPDATE sessions SET acp_session_id=? WHERE id=?", (f"acp-{sid}", sid))
+        mgr = SessionManager(tmp_db)
+        monkeypatch.setattr(
+            "agent_bridge.hosting_policy.require_session_hosting",
+            AsyncMock(return_value=None),
+        )
+        return mgr, d
+
+    # Order A: CLI registered while stopped -> classic resync refuses placement_assigned BEFORE teardown/relaunch!
+    mgr_ra, dir_ra = _make_stopped_resync_mgr("resync-a", "sess-resync-a")
+    assert tmp_db.register_live_session(
+        session_id="cli-resync-a", machine=host, cwd=str(dir_ra),
+        worktree_id=None, repo="example", branch="main", pid=9971, role="worker", now=now + 1,
+    ) == "live"
+    with pytest.raises(PlacementAdmissionError) as ra_blocked:
+        asyncio.run(mgr_ra.resync_session("sess-resync-a"))
+    assert ra_blocked.value.code == "placement_assigned"
+
+    # Order B: Classic resync succeeds end-to-end -> restores placement ownership so subsequent CLI is refused reserved!
+    mgr_rb, dir_rb = _make_stopped_resync_mgr("resync-b", "sess-resync-b")
+    import agent_bridge.session_manager as sm_mod
+    import agent_bridge.session_resume as sr_mod
+
+    fake_client = SimpleNamespace(
+        load_session=AsyncMock(return_value=None),
+        shutdown=AsyncMock(return_value=None),
+        on_event=None,
+        is_running=True,
+        pid=None,
+    )
+    monkeypatch.setattr(sm_mod, "spawn", AsyncMock(return_value=SimpleNamespace(proc=object())))
+    monkeypatch.setattr(sm_mod, "AcpClient", lambda **_k: fake_client)
+    monkeypatch.setattr(sr_mod, "start_client", AsyncMock(return_value=None))
+    asyncio.run(mgr_rb.resync_session("sess-resync-b"))
+    assert mgr_rb._sessions["sess-resync-b"].status == SessionStatus.IDLE
+    assert tmp_db.register_live_session(
+        session_id="cli-resync-b", machine=host, cwd=str(dir_rb),
+        worktree_id=None, repo="example", branch="main", pid=9972, role="worker", now=now + 2,
+    ) == "reserved"
+
+    # 3. enforce_anchor_policy_async offloads resolve_head off the event loop and reuses route head_cache.
+    anchor_d = tmp_path / "anchor-offloop"
+    anchor_d.mkdir()
+    loop_tid = threading.get_ident()
+    head_tids: list[int] = []
+
+    def _rec_anchor_head(_wid: str) -> HeadInfo:
+        head_tids.append(threading.get_ident())
+        return HeadInfo(active=False, occupied=False, tracked=True)
+
+    monkeypatch.setattr("agent_bridge.worktree_head.resolve_head", _rec_anchor_head)
+    req_anc = StartSessionRequest(
+        agent="example", target_dir=str(anchor_d), worktree_id="example@anchor",
+        anchor_direct=True, anchor_break_glass="direct-anchor",
+    )
+    tgt_anc = SpawnTarget(
+        type="local", cwd=str(anchor_d), project="example",
+        worktree_id="example@anchor", explicit_cwd=True,
+    )
+    mgr_anc = SessionManager(tmp_db)
+    res_anc = SimpleNamespace(
+        agents={
+            "example": SimpleNamespace(
+                cwd=str(anchor_d), type="local", project="example",
+                supports_worktrees=True, host=None, codespace=None, container=None,
+            ),
+        },
+    )
+    cache_anc: dict[str, Any] = {}
+    asyncio.run(enforce_anchor_policy_async(req_anc, tgt_anc, res_anc, mgr_anc, agent_name="example", head_cache=cache_anc))
+    assert len(head_tids) == 1 and head_tids[0] != loop_tid
+    # Route head guard populating cache_anc avoids any duplicate resolve_head call in enforce_anchor_policy_async!
+    cache_reused: dict[str, Any] = {}
+    _enforce_worktree_head_guard("example@anchor", mgr_anc, head_cache=cache_reused)
+    assert len(head_tids) == 2
+    asyncio.run(enforce_anchor_policy_async(req_anc, tgt_anc, res_anc, mgr_anc, agent_name="example", head_cache=cache_reused))
+    assert len(head_tids) == 2
+
+
+
 
 
 

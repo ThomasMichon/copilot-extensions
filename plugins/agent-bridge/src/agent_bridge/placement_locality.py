@@ -723,5 +723,35 @@ def finalize_v2_local_placement_reservation(
             db.delete_session(reserved_sid, release_ownership=True)
 
 
+async def enforce_anchor_policy_async(
+    req: Any,
+    target: Any,
+    resolver: Any,
+    mgr: Any,
+    *,
+    agent_name: str | None = None,
+    head_cache: dict[str, Any] | None = None,
+) -> tuple[bool, str | None]:
+    """Run ``enforce_anchor_policy`` off the event loop when external head queries may run."""
+    import asyncio
+
+    from .placement_admission import enforce_anchor_policy
+
+    if getattr(req, "anchor_direct", False):
+        return await asyncio.to_thread(
+            enforce_anchor_policy,
+            req,
+            target,
+            resolver,
+            mgr,
+            agent_name=agent_name,
+            head_cache=head_cache,
+        )
+    return enforce_anchor_policy(
+        req, target, resolver, mgr, agent_name=agent_name, head_cache=head_cache,
+    )
+
+
+
 
 

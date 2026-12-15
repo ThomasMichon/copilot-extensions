@@ -470,11 +470,15 @@ def _session_info(s: Session, manager: SessionManager | None = None) -> SessionI
 # states are excluded -- reusing one would hand back a no-process session.
 def _enforce_worktree_head_guard(
     worktree_id: str, mgr: SessionManager | None = None, *, allow_active_anchor: bool = False,
+    head_cache: dict[str, Any] | None = None,
 ) -> None:
     """Refuse a create into a worktree with an active head or pending handoff."""
     from ..worktree_head import resolve_head
 
-    head = resolve_head(worktree_id)
+    head = head_cache.get(worktree_id) if head_cache is not None else None
+    if head is None:
+        head = resolve_head(worktree_id)
+        if head_cache is not None: head_cache[worktree_id] = head
     if not head.occupied and not head.pending_handoff:
         return
     pending = head.pending_handoff
@@ -642,15 +646,12 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
     # agent-bridge-cold-resume Phase 3). Head is *derived* from
     # agent-worktrees; fails open if unreadable. Sibling of
     # `resume_worktree`'s `live_cli_holds_worktree` liveness guard.
+    route_head_cache: dict[str, Any] = {}
     if req.worktree_id and req.creation_key is None:
         from ..singleton_anchor import repo_name_from_anchor_key
-
-        _enforce_worktree_head_guard(
-            req.worktree_id, mgr,
-            allow_active_anchor=bool(
-                req.anchor_direct and req.anchor_break_glass == "additional-anchor"
-                and repo_name_from_anchor_key(req.worktree_id)
-            ),
+        await asyncio.to_thread(
+            _enforce_worktree_head_guard, req.worktree_id, mgr, head_cache=route_head_cache,
+            allow_active_anchor=bool(req.anchor_direct and req.anchor_break_glass == "additional-anchor" and repo_name_from_anchor_key(req.worktree_id)),
         )
 
     if agent_name:
@@ -711,10 +712,13 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
             )
 
     request_env, source = apply_request_preferences(req, request.app.state, target)
-    from ..placement_admission import PlacementAdmissionError, enforce_anchor_policy
+    from ..placement_admission import PlacementAdmissionError
+    from ..placement_locality import enforce_anchor_policy_async
     from ..workspace_creation import start_request
     try:
-        allow_additional_anchor, placement_anchor_dir = enforce_anchor_policy(req, target, resolver, mgr, agent_name=agent_name)
+        allow_additional_anchor, placement_anchor_dir = await enforce_anchor_policy_async(
+            req, target, resolver, mgr, agent_name=agent_name, head_cache=route_head_cache,
+        )
     except PlacementAdmissionError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from exc
     creation = await start_request(
