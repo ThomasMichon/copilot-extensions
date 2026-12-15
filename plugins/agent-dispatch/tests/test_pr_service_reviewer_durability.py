@@ -1057,4 +1057,145 @@ def test_real_dispatch_client_bounded_by_shared_deadline_in_tick_and_side_load(
         server.close()
 
 
+def test_minimal_config_refuses_retargeted_repo_mismatch_against_dispatch_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent_dispatch.install_paths.install_dir", lambda: tmp_path)
+    now = int(time.time())
+    server = _MiniPRMaster(now=now)
+    # Server retargets 'project' to a different repo on the same host!
+    server.identity["repo"] = "owner/other-project"
+    server.actions = [
+        {
+            "pr": 55,
+            "action": "initial_verdict",
+            "reason": "author_create",
+            "actor": "reviewer-bot",
+            "actor_role": "reviewer",
+            "candidate": {"head": "5" * 40, "base": "b" * 40},
+            "cause": {"event_id": "ev-55", "since": now - 5},
+            "observed_at": now,
+            "expires_at": now + 200_000,
+        }
+    ]
+    try:
+        pr_client = PRServiceClient(
+            PRServiceConnectionConfig(url=server.url, timeout_seconds=5.0),
+            clock=lambda: float(now),
+        )
+        dispatch = _MiniDispatchClient()
+        # Minimal supported config: no expected_repo / endpoint / provider constraints!
+        cfg: dict[str, Any] = {
+            "target": "project",
+            "reviewer": "reviewer-bot",
+            "task_label": "pr-review:project",
+            "dispatch_repo": "gitea.example.test/owner/project",
+        }
+        with pytest.raises(PRServiceUnavailableError) as exc_tick:
+            run_tick(
+                dispatch, cfg, emitter_id="retarget-src",
+                clock=lambda: float(now), pr_client=pr_client,
+            )
+        assert exc_tick.value.code == "pr_service_identity_mismatch"
+        assert dispatch.tasks == {}
+
+        with pytest.raises(PRServiceUnavailableError) as exc_side:
+            run_side_load(
+                dispatch, cfg, "owner/other-project#55",
+                emitter_id="retarget-src",
+                clock=lambda: float(now), pr_client=pr_client,
+            )
+        assert exc_side.value.code == "pr_service_identity_mismatch"
+        assert dispatch.tasks == {}
+    finally:
+        server.close()
+
+
+def test_predecessor_draining_persists_prefix_progress_across_deadline_limited_ticks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent_dispatch.install_paths.install_dir", lambda: tmp_path)
+    now = int(time.time())
+    server = _MiniPRMaster(now=now)
+    server.events_page_size = 1
+    server.events_queue = [
+        {"sequence": 101, "event_id": "evt-101", "number": 1, "kind": "pr_opened"},
+        {"sequence": 102, "event_id": "evt-102", "number": 2, "kind": "pr_opened"},
+        {"sequence": 103, "event_id": "evt-103", "number": 3, "kind": "pr_opened"},
+    ]
+    try:
+        mono = [100.0]
+        pr_client = PRServiceClient(
+            PRServiceConnectionConfig(url=server.url, timeout_seconds=5.0),
+            clock=lambda: float(now),
+            monotonic=lambda: mono[0],
+        )
+        from agent_dispatch.producers.pr_service_subscription import (
+            load_state,
+            save_state,
+            settle_unsettled_predecessors,
+        )
+
+        state_path = tmp_path / "pr-service-state.json"
+        state: dict[str, Any] = {
+            "version": 1,
+            "steered": {},
+            "pending_steers": {},
+            "unsettled_predecessors": [{"registration_id": "reg-pred", "event_id": None}],
+        }
+        save_state(state_path, state)
+
+        # Advance fake monotonic clock by 0.25s on events() and 0.25s on acknowledge() so a
+        # 0.45s deadline allows 1 page + its prefix ack per tick, then expires before page 2!
+        orig_events = pr_client.events
+        orig_ack = pr_client.acknowledge
+        seen_afters: list[int | None] = []
+
+        def paced_events(target: str, **kwargs: Any) -> dict[str, Any]:
+            out = orig_events(target, **kwargs)
+            if kwargs.get("registration_id") == "reg-pred":
+                seen_afters.append(kwargs.get("after"))
+                mono[0] += 0.25
+            return out
+
+        def paced_ack(target: str, **kwargs: Any) -> dict[str, Any]:
+            out = orig_ack(target, **kwargs)
+            if kwargs.get("registration_id") == "reg-pred":
+                mono[0] += 0.25
+            return out
+
+        monkeypatch.setattr(pr_client, "events", paced_events)
+        monkeypatch.setattr(pr_client, "acknowledge", paced_ack)
+
+        # Tick 1: deadline allows page 1 (evt-101) + ack(evt-101), then expires before page 2!
+        settle_unsettled_predecessors(
+            pr_client, "project", state, state_path, deadline=mono[0] + 0.45,
+        )
+        persisted_1 = load_state(state_path)
+        assert server.acknowledged_seq == 101
+        assert len(persisted_1["unsettled_predecessors"]) == 1
+        assert persisted_1["unsettled_predecessors"][0]["after"] == 101
+        assert persisted_1["unsettled_predecessors"][0]["acked_event_id"] == "evt-101"
+
+        # Tick 2: resumes at after=101 -> drains evt-102 + ack(evt-102), expires before evt-103!
+        settle_unsettled_predecessors(
+            pr_client, "project", persisted_1, state_path, deadline=mono[0] + 0.45,
+        )
+        persisted_2 = load_state(state_path)
+        assert server.acknowledged_seq == 102
+        assert persisted_2["unsettled_predecessors"][0]["after"] == 102
+
+        # Tick 3: resumes at after=102 -> drains evt-103, verifies delivered<=acked, cancels reg-pred!
+        settle_unsettled_predecessors(
+            pr_client, "project", persisted_2, state_path, deadline=mono[0] + 5.0,
+        )
+        persisted_3 = load_state(state_path)
+        assert server.acknowledged_seq == 103
+        assert persisted_3["unsettled_predecessors"] == []
+        assert seen_afters == [None, 101, 102]
+        assert ("cancel", {"registration_id": "reg-pred"}) in server.calls
+    finally:
+        server.close()
+
+
 

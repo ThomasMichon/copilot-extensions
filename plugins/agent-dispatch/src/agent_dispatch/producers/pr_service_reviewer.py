@@ -228,6 +228,17 @@ def _parse_change_ref(change_ref: str, repo: str) -> int:
     return int(number)
 
 
+def _validate_emitter_identity(
+    raw_identity: object,
+    scope: PRServiceScope,
+    dispatch_repo: str,
+) -> dict[str, str]:
+    identity = validate_identity(raw_identity, scope)
+    if target_repo_for_identity(identity).casefold() != dispatch_repo.casefold():
+        raise PRServiceUnavailableError("pr_service_identity_mismatch")
+    return identity
+
+
 def _collect_actions(
     pr_client: PRServiceClient,
     cfg: Mapping[str, Any],
@@ -239,9 +250,10 @@ def _collect_actions(
 ) -> tuple[dict[str, str], list[dict[str, Any]]]:
     target = _req_str(cfg, "target")
     reviewer = _req_str(cfg, "reviewer")
+    dispatch_repo = _req_str(cfg, "dispatch_repo")
     max_age = _opt_int(cfg, "max_age_seconds", default=1800, minimum=1, maximum=86400)
     caps = pr_client.capabilities(target, deadline=deadline)
-    expected_identity = validate_identity(caps.identity, scope)
+    expected_identity = _validate_emitter_identity(caps.identity, scope, dispatch_repo)
 
     actions: list[dict[str, Any]] = []
     unavailable_total = 0
@@ -258,7 +270,7 @@ def _collect_actions(
         )
         if page.get("protocol") != REVIEWER_ACTIONS_PROTOCOL:
             raise PRServiceUnavailableError("unexpected_reviewer_actions_protocol")
-        identity = validate_identity(page.get("identity"), scope)
+        identity = _validate_emitter_identity(page.get("identity"), scope, dispatch_repo)
         if identity != expected_identity:
             raise PRServiceUnavailableError("feed_identity_changed")
         validate_inventory(page.get("inventory"), now=now, max_age_seconds=max_age)
@@ -752,7 +764,7 @@ def run_tick(
     deadline = svc._monotonic() + tick_budget
 
     caps = svc.capabilities(target, deadline=deadline)
-    validate_identity(caps.identity, scope)
+    _validate_emitter_identity(caps.identity, scope, _req_str(cfg, "dispatch_repo"))
 
     with _locked_state_path(
         emitter_id, deadline=deadline, monotonic=svc._monotonic,
@@ -938,7 +950,7 @@ def run_side_load(
     now = int(clock())
     deadline = svc._monotonic() + float(cfg.get("timeout_seconds") or svc.config.timeout_seconds)
     caps = svc.capabilities(_req_str(cfg, "target"), deadline=deadline)
-    identity = validate_identity(caps.identity, scope)
+    identity = _validate_emitter_identity(caps.identity, scope, _req_str(cfg, "dispatch_repo"))
     pr_num = _parse_change_ref(change_ref, identity["repo"])
     identity, actions = _collect_actions(
         svc, cfg, scope=scope, now=now, filter_pr=pr_num, deadline=deadline,

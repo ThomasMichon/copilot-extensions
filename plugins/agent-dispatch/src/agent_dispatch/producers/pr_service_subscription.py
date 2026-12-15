@@ -112,6 +112,20 @@ def retire_or_park_predecessor(
         pass
 
 
+def _predecessor_entry(
+    pred_id: str,
+    ev_id: str | None,
+    after: int | None,
+    acked_ev_id: str | None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {"registration_id": pred_id, "event_id": ev_id}
+    if after is not None:
+        entry["after"] = after
+    if acked_ev_id is not None:
+        entry["acked_event_id"] = acked_ev_id
+    return entry
+
+
 def settle_unsettled_predecessors(
     svc: PRServiceClient,
     target: str,
@@ -120,22 +134,61 @@ def settle_unsettled_predecessors(
     *,
     deadline: float | None = None,
 ) -> None:
-    """Always drain all outstanding deliveries, acknowledge, verify settled, then cancel."""
-    unsettled = state.get("unsettled_predecessors")
-    if not isinstance(unsettled, list) or not unsettled:
+    """Incrementally drain & acknowledge reconciled predecessor prefixes, verify settled, then cancel."""
+    raw_unsettled = state.get("unsettled_predecessors")
+    if not isinstance(raw_unsettled, list) or not raw_unsettled:
+        return
+    items = [dict(item) for item in raw_unsettled if isinstance(item, Mapping)]
+    if not items:
         return
     remaining: list[dict[str, Any]] = []
-    for item in unsettled:
-        if not isinstance(item, Mapping):
-            continue
+
+    def _persist_progress(
+        idx: int,
+        pred_id: str,
+        ev_id: str | None,
+        after: int | None,
+        acked_ev_id: str | None,
+    ) -> None:
+        state["unsettled_predecessors"] = [
+            *remaining,
+            _predecessor_entry(pred_id, ev_id, after, acked_ev_id),
+            *items[idx + 1 :],
+        ]
+        save_state(state_path, state)
+
+    for idx, item in enumerate(items):
         pred_id = item.get("registration_id")
-        ev_id = item.get("event_id") if isinstance(item.get("event_id"), str) else None
+        ev_id = item.get("event_id") if isinstance(item.get("event_id"), str) and item["event_id"] else None
+        page_cursor: int | None = item.get("after") if type(item.get("after")) is int else None
+        acked_ev_id = (
+            item.get("acked_event_id")
+            if isinstance(item.get("acked_event_id"), str) and item["acked_event_id"]
+            else None
+        )
         if not isinstance(pred_id, str) or not pred_id:
             continue
-        # Always drain delivered events even when an earlier page's event_id was saved,
-        # because a subsequent page may have delivered further events before its reply was lost.
+
+        # Flush any previously drained but unacknowledged prefix before fetching further pages.
+        if ev_id is not None and ev_id != acked_ev_id:
+            try:
+                svc.acknowledge(
+                    target, registration_id=pred_id, event_id=ev_id, deadline=deadline,
+                )
+                acked_ev_id = ev_id
+                _persist_progress(idx, pred_id, ev_id, page_cursor, acked_ev_id)
+            except PRServiceHttpError as exc:
+                if exc.code in {"repository_registration_not_found", "repository_history_gap"}:
+                    continue
+                remaining.append(_predecessor_entry(pred_id, ev_id, page_cursor, acked_ev_id))
+                continue
+            except PRServiceUnavailableError:
+                remaining.append(_predecessor_entry(pred_id, ev_id, page_cursor, acked_ev_id))
+                continue
+
+        # Drain pages from the persisted resumable cursor, acknowledging each reconciled prefix
+        # immediately so deadline- or page-limited ticks make monotonic forward progress.
         try:
-            page_cursor: int | None = None
             drained_complete = False
             for _ in range(MAX_PAGES):
                 ev_page = svc.events(
@@ -153,32 +206,33 @@ def settle_unsettled_predecessors(
                             ev_id = last_ev["event_id"]
                         if type(last_ev.get("sequence")) is int:
                             page_cursor = int(last_ev["sequence"])
+                    _persist_progress(idx, pred_id, ev_id, page_cursor, acked_ev_id)
+                    if ev_id is not None and ev_id != acked_ev_id:
+                        svc.acknowledge(
+                            target, registration_id=pred_id, event_id=ev_id, deadline=deadline,
+                        )
+                        acked_ev_id = ev_id
+                        _persist_progress(idx, pred_id, ev_id, page_cursor, acked_ev_id)
                 if not ev_page.get("more"):
                     drained_complete = True
                     break
             if not drained_complete:
-                remaining.append({"registration_id": pred_id, "event_id": ev_id})
+                remaining.append(_predecessor_entry(pred_id, ev_id, page_cursor, acked_ev_id))
                 continue
         except PRServiceHttpError as exc:
-            if exc.code in {"repository_registration_not_found", "repository_history_gap"}:
+            if exc.code == "repository_registration_not_found":
                 continue
-            remaining.append({"registration_id": pred_id, "event_id": ev_id})
+            if exc.code == "repository_history_gap":
+                if page_cursor is not None:
+                    # Persisted cursor fell behind retention; retry from server retained head.
+                    remaining.append(_predecessor_entry(pred_id, ev_id, None, acked_ev_id))
+                continue
+            remaining.append(_predecessor_entry(pred_id, ev_id, page_cursor, acked_ev_id))
             continue
         except PRServiceUnavailableError:
-            remaining.append({"registration_id": pred_id, "event_id": ev_id})
+            remaining.append(_predecessor_entry(pred_id, ev_id, page_cursor, acked_ev_id))
             continue
-        if isinstance(ev_id, str) and ev_id:
-            try:
-                svc.acknowledge(
-                    target, registration_id=pred_id, event_id=ev_id, deadline=deadline,
-                )
-            except PRServiceHttpError as exc:
-                if exc.code not in {"repository_registration_not_found", "repository_history_gap"}:
-                    remaining.append({"registration_id": pred_id, "event_id": ev_id})
-                    continue
-            except PRServiceUnavailableError:
-                remaining.append({"registration_id": pred_id, "event_id": ev_id})
-                continue
+
         # Confirm remotely that delivered <= acknowledged before cancelling and forgetting.
         try:
             inspected = svc.inspect(target, registration_id=pred_id, deadline=deadline)
@@ -189,15 +243,15 @@ def settle_unsettled_predecessors(
                 or type(sub_row.get("acknowledged")) is not int
                 or sub_row["delivered"] > sub_row["acknowledged"]
             ):
-                remaining.append({"registration_id": pred_id, "event_id": ev_id})
+                remaining.append(_predecessor_entry(pred_id, ev_id, page_cursor, acked_ev_id))
                 continue
         except PRServiceHttpError as exc:
             if exc.code == "repository_registration_not_found":
                 continue
-            remaining.append({"registration_id": pred_id, "event_id": ev_id})
+            remaining.append(_predecessor_entry(pred_id, ev_id, page_cursor, acked_ev_id))
             continue
         except PRServiceUnavailableError:
-            remaining.append({"registration_id": pred_id, "event_id": ev_id})
+            remaining.append(_predecessor_entry(pred_id, ev_id, page_cursor, acked_ev_id))
             continue
         try:
             svc.cancel(target, registration_id=pred_id, deadline=deadline)
