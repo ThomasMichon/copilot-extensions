@@ -8,6 +8,7 @@ import itertools
 import os
 import re
 import stat
+import sys
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -171,7 +172,7 @@ def stage_immutable_copy(source: Path, staging_dir: Path) -> FileSnapshotMeta:
 
 def capture_target_security(target: Path) -> int | bytes | None:
     """Capture POSIX mode or Windows DACL descriptor of *target* before mutation."""
-    if os.name != "nt":
+    if sys.platform != "win32":
         return stat.S_IMODE(target.lstat().st_mode)
     from ctypes import wintypes as w
 
@@ -217,7 +218,7 @@ def restore_file_preserving_security(
                     out_fh.write(chunk)
             out_fh.flush()
             os.fsync(out_fh.fileno())
-        if os.name != "nt":
+        if sys.platform != "win32":
             if isinstance(saved_security, int):
                 os.chmod(tmp, saved_security)
         elif isinstance(saved_security, bytes):
