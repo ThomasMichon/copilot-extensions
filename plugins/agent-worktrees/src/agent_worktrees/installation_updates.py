@@ -144,66 +144,82 @@ def _inventory_leased() -> dict[str, Any]:
     names.add(reconcile.SELF_PLUGIN)
     rows: list[dict[str, Any]] = []
     application_profiles: dict[str, dict[str, Any]] = {}
+    from ._promoted_payload import promoted_marketplace_scope
+
     for name in sorted(names):
         target = targets.get(name)
-        payload = reconcile.core_installed_payload_dir(name)
-        row: dict[str, Any] = {
-            "id": name, "title": name, "enabled": target.activation.value if target else "unknown",
-            "installed": payload is not None, "payload": "missing", "selected": "unknown",
-            "running": "unknown", "source": f"{name}@{reconcile.MARKETPLACE}",
-            "kind": "unknown", "updatable": False, "limitation": "",
-        }
-        if payload is None:
-            row["limitation"] = "Payload missing; use setup/enablement before updating"
-        else:
-            row["payload"] = "unknown"
-            try:
-                manifest = _target_manifest(payload)
-                version = manifest.get("version")
-                row["payload"] = version if isinstance(version, str) and version else "unknown"
-                scope = _target_scope(payload, manifest=manifest)
-                row["kind"] = scope
-                if scope == "none":
-                    row.update(selected="not applicable", running="not applicable")
-                else:
-                    resolved = reconcile.resolve_runtime_installation(name, payload)
-                    from .update_runtime_application import selected_version
+        row_repo = (
+            target.context
+            if target is not None and target.context is not None
+            else None
+        )
+        with (
+            promoted_marketplace_scope(
+                home=reconcile._home(),
+                copilot_home=reconcile._copilot_home(),
+                repo_dir=row_repo,
+            )
+            if row_repo is not None
+            else contextlib.nullcontext()
+        ):
+            payload = reconcile.core_installed_payload_dir(name)
+            row: dict[str, Any] = {
+                "id": name, "title": name, "enabled": target.activation.value if target else "unknown",
+                "installed": payload is not None, "payload": "missing", "selected": "unknown",
+                "running": "unknown", "source": f"{name}@{reconcile.MARKETPLACE}",
+                "kind": "unknown", "updatable": False, "limitation": "",
+            }
+            if payload is None:
+                row["limitation"] = "Payload missing; use setup/enablement before updating"
+            else:
+                row["payload"] = "unknown"
+                try:
+                    manifest = _target_manifest(payload)
+                    version = manifest.get("version")
+                    row["payload"] = version if isinstance(version, str) and version else "unknown"
+                    scope = _target_scope(payload, manifest=manifest)
+                    row["kind"] = scope
+                    if scope == "none":
+                        row.update(selected="not applicable", running="not applicable")
+                    else:
+                        resolved = reconcile.resolve_runtime_installation(name, payload)
+                        from .update_runtime_application import selected_version
 
-                    try:
-                        application = selected_version(resolved.runtime_root, name)
-                    except (OSError, ValueError):
-                        application = "unknown / invalid application selection"
-                    row["selected"] = application or (
-                        reconcile.runtime_deployed_version(name, root=resolved.runtime_root) or "missing"
-                    )
-                    row["running"] = reconcile.runtime_running_version(name, root=resolved.runtime_root) or "unknown / not observed"
-                    row["source"] += f"; {resolved.actual_mode}: {resolved.reason}"
-                selected_target = _target(name, targets)
-                if selected_target is None or (not selected_target.required and scope != "none"):
-                    raise ValueError("Not enabled; enable through configuration before updating its runtime")
-                # Inventory reports support, not runtime readiness. Updates
-                # revalidate the selected footprint before and after acquisition.
-                plan = target_plan(name, selected_target, check_footprint=False)
-                if not _can_update_payload(plan):
-                    raise ValueError(plan.status)
-                row["updatable"] = True
-                if scope != "none" and (
-                    name == "agent-containers"
-                    or (payload / "runtime-source-target.json").exists()
-                    or (payload / "runtime-source-target.json").is_symlink()
-                ):
-                    from .update_runtime_target import application_profile
+                        try:
+                            application = selected_version(resolved.runtime_root, name)
+                        except (OSError, ValueError):
+                            application = "unknown / invalid application selection"
+                        row["selected"] = application or (
+                            reconcile.runtime_deployed_version(name, root=resolved.runtime_root) or "missing"
+                        )
+                        row["running"] = reconcile.runtime_running_version(name, root=resolved.runtime_root) or "unknown / not observed"
+                        row["source"] += f"; {resolved.actual_mode}: {resolved.reason}"
+                    selected_target = _target(name, targets)
+                    if selected_target is None or (not selected_target.required and scope != "none"):
+                        raise ValueError("Not enabled; enable through configuration before updating its runtime")
+                    # Inventory reports support, not runtime readiness. Updates
+                    # revalidate the selected footprint before and after acquisition.
+                    plan = target_plan(name, selected_target, check_footprint=False)
+                    if not _can_update_payload(plan):
+                        raise ValueError(plan.status)
+                    row["updatable"] = True
+                    if scope != "none" and (
+                        name == "agent-containers"
+                        or (payload / "runtime-source-target.json").exists()
+                        or (payload / "runtime-source-target.json").is_symlink()
+                    ):
+                        from .update_runtime_target import application_profile
 
-                    try:
-                        environment, root = reconcile.runtime_installer_environment(name, payload)
-                        profile = application_profile(name, payload, root, environment)
-                        if profile is not None:
-                            application_profiles[name] = {"selection": profile}
-                    except (OSError, ValueError, subprocess.SubprocessError) as error:
-                        application_profiles[name] = {"error": str(error)}
-            except (OSError, ValueError) as error:
-                row["limitation"] = str(error)
-        rows.append(row)
+                        try:
+                            environment, root = reconcile.runtime_installer_environment(name, payload)
+                            profile = application_profile(name, payload, root, environment)
+                            if profile is not None:
+                                application_profiles[name] = {"selection": profile}
+                        except (OSError, ValueError, subprocess.SubprocessError) as error:
+                            application_profiles[name] = {"error": str(error)}
+                except (OSError, ValueError) as error:
+                    row["limitation"] = str(error)
+            rows.append(row)
     return {
         "contract": TARGET_CONTRACT, "entries": rows,
         "execution_source": str(config.install_dir().resolve()),

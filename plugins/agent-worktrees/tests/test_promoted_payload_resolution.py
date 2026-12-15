@@ -1305,3 +1305,9 @@ def test_update_target_uses_target_repo_b_and_missing_module_in_b_blocks_without
     assert steps_missing[0].name == "agent-bridge"
     assert steps_missing[0].status == "payload not installed"
     assert steps_missing[0].payload == Path()
+
+    # 3. inventory() with invocation repo A + target repo B reports B's payload/version for B's target row.
+    inv_ab = installation_updates.inventory()
+    rows_ab = {row["id"]: row for row in inv_ab["entries"]}
+    assert rows_ab["agent-worktrees"]["payload"] == "1.47.1-dev1"
+    assert rows_ab["agent-bridge"]["payload"] == "0.22.9-dev1"

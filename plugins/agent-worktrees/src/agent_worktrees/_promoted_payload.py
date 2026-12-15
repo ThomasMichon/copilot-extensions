@@ -260,13 +260,20 @@ def promoted_marketplace_scope(
 
 def effective_repo_context() -> Path | None:
     """Resolve the invocation/project repository directory for marketplace selection."""
-    from . import update_auth_context
+    from . import update_auth_context, update_cli
 
     try:
-        active_repo = update_auth_context._marketplace_context()
-        if active_repo is not None and active_repo.is_dir():
+        mc = update_auth_context._marketplace_context
+        if getattr(mc, "__module__", "") != update_auth_context.__name__:
+            active_repo: object = mc()
+        else:
+            active_repo = (
+                update_cli._invocation_update_context()
+                or update_cli._project_update_context()
+            )
+        if isinstance(active_repo, Path) and active_repo.is_dir():
             return active_repo
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return None
     return None
 

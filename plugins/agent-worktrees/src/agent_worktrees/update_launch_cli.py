@@ -107,15 +107,14 @@ def _log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
-def _apply(
-    update: dict[str, Any], *, staged: bool = False, repo_dir: Path | None = None,
-) -> dict[str, Any]:
+def _apply(update: dict[str, Any], *, staged: bool = False) -> dict[str, Any]:
     from ._promoted_payload import effective_repo_context, promoted_marketplace_scope
 
     service = update.get("service", "?")
-    context_repo = repo_dir if repo_dir is not None else effective_repo_context()
     with promoted_marketplace_scope(
-        home=reconcile._home(), copilot_home=reconcile._copilot_home(), repo_dir=context_repo,
+        home=reconcile._home(),
+        copilot_home=reconcile._copilot_home(),
+        repo_dir=effective_repo_context(),
     ):
         diagnostic = execution_diagnostic(update, staged=staged)
         if diagnostic:
@@ -220,7 +219,7 @@ def _execute_phase(args: argparse.Namespace) -> int:
                         continue
                     # Repository bootstrap services do not inherit runtime-only unsets.
                     update.setdefault("unset_environment", [])
-                    executed.append(_apply(update, repo_dir=repo_dir))
+                    executed.append(_apply(update))
                 remaining = update_cli._core_helper("plan_pre_launch", update_cli.plan_pre_launch)()
                 if remaining.get("action") == "self-update":
                     _log("launch: still stale after update; continuing with existing runtime")
@@ -260,7 +259,7 @@ def _execute_phase(args: argparse.Namespace) -> int:
                     "runtime_freshness": status.get("runtime_freshness"),
                     "environment": environment,
                     "unset_environment": list(reconcile._RUNTIME_ENV_UNSET), "argv": argv,
-                }, staged=True, repo_dir=repo_dir))
+                }, staged=True))
                 if executed[-1]["ok"] and stage_lock is not None:
                     update_stage.acknowledge_applied(
                         status, payload, root, applied_fingerprint, status=stage_path, lock=stage_lock,
