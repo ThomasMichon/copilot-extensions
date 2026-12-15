@@ -242,9 +242,41 @@ def reap_child(pid: int) -> None:
         os.waitpid(pid, os.WNOHANG)
 
 
+def has_exited_child() -> bool:
+    """Return whether any direct child has exited without consuming its status.
+
+    Uses ``waitid(P_ALL, 0, WEXITED | WNOHANG | WNOWAIT)`` so an idle
+    subreaper Host skips ``/proc`` scans while leaving every child's exit
+    status intact for asyncio's watcher or PID-specific reaping. Falls back
+    to True where ``waitid`` or ``WNOWAIT`` is unavailable.
+    """
+    if sys.platform == "win32":
+        return False
+    waitid: Callable[[int, int, int], Any] | None = getattr(os, "waitid", None)
+    p_all: int | None = getattr(os, "P_ALL", None)
+    wexited: int | None = getattr(os, "WEXITED", None)
+    wnohang: int | None = getattr(os, "WNOHANG", None)
+    wnowait: int | None = getattr(os, "WNOWAIT", None)
+    if (
+        waitid is None
+        or p_all is None
+        or wexited is None
+        or wnohang is None
+        or wnowait is None
+    ):
+        return True
+    try:
+        info = waitid(p_all, 0, wexited | wnohang | wnowait)
+    except ChildProcessError:
+        return False
+    except OSError:
+        return True
+    return info is not None and bool(getattr(info, "si_pid", 0))
+
+
 def reap_orphans(exclude: int | None) -> None:
     """Reap exited orphans by PID, leaving the asyncio-owned child alone."""
-    if not is_child_subreaper():
+    if not is_child_subreaper() or not has_exited_child():
         return
     for pid in list_children() or ():
         if pid != exclude:

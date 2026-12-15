@@ -63,43 +63,87 @@ def test_build_venue_transport_forwards_driver_exec_policy_and_copilot_args(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("agent_bridge.portable_policy.selected_context", lambda: "ctx-live-1")
-    reresolved: list[list[str]] = []
-
-    def _fake_reresolve(argv: list[str]) -> list[str]:
-        reresolved.append(list(argv))
-        return ["/resolved/agent-containers", *argv[1:]]
-
-    monkeypatch.setattr(
-        "agent_bridge.core_v2.transport_builder._reresolve_stale_interpreter",
-        _fake_reresolve,
-    )
     meta = {
         "cwd": "/tmp",
         "target": _driver_exec_target(
             copilot_args=["--agent", "worker"],
-            env={_POLICY_ENV: "forged-policy"},
+            env={_POLICY_ENV: "forged-policy", _COPILOT_ARGS_ENV: "not-json"},
         ),
         "copilot_args": ["--model", "m1"],
     }
     transport = build_venue_transport("v2-test-1", meta)
     assert isinstance(transport, LocalDriverVenueTransport)
-    assert transport._child_argv == ("/resolved/agent-containers", "exec", "--stdio", "demo-1")
-    assert reresolved == [["/opt/bin/agent-containers", "exec", "--stdio", "demo-1"]]
+    assert transport._child_argv == ("/opt/bin/agent-containers", "exec", "--stdio", "demo-1")
     env = transport._subprocess_env()
     assert env[_POLICY_ENV] == "ctx-live-1"
     assert json.loads(env[_COPILOT_ARGS_ENV]) == ["--agent", "worker", "--model", "m1"]
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="core_v2 command targets are Linux-only")
-def test_build_venue_transport_scrubs_policy_env_when_not_driver_exec(
+@pytest.mark.asyncio
+async def test_cached_transport_reresolves_stale_launcher_on_relaunch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent_bridge.portable_policy.selected_context", lambda: "ctx-relaunch")
+    versions = tmp_path / "versions"
+    old_bin = versions / "0.1.0" / "bin" / "python"
+    new_bin = versions / "0.2.0" / "bin" / "python"
+    old_bin.parent.mkdir(parents=True)
+    new_bin.parent.mkdir(parents=True)
+    old_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    new_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    (tmp_path / "current-version").write_text("0.1.0\n", encoding="utf-8")
+
+    transport = build_venue_transport(
+        "v2-relaunch",
+        {
+            "cwd": "/tmp",
+            "target": {
+                **_driver_exec_target(),
+                "spawn_command": [str(old_bin), "-m", "agent_containers", "exec", "--stdio", "demo-1"],
+            },
+        },
+    )
+    assert isinstance(transport, LocalDriverVenueTransport)
+    first_argv, _ = await transport._resolve_launch_inputs(None)
+    assert first_argv[0] == str(old_bin)
+
+    # Simulate an upgrade removing the previous versioned slot before a cold relaunch.
+    shutil.rmtree(versions / "0.1.0")
+    (tmp_path / "current-version").write_text("0.2.0\n", encoding="utf-8")
+
+    second_argv, _ = await transport._resolve_launch_inputs(None)
+    assert second_argv == (str(new_bin), "-m", "agent_containers", "exec", "--stdio", "demo-1")
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="core_v2 command targets are Linux-only")
+def test_build_venue_transport_scrubs_reserved_envs_from_target_overrides_and_ambient(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("agent_bridge.portable_policy.selected_context", lambda: "ctx-live-2")
     monkeypatch.setenv(_POLICY_ENV, "ambient-policy")
     monkeypatch.setenv(_COPILOT_ARGS_ENV, '["--ambient"]')
 
+    # No structured copilot_args: spoofed or malformed AGENT_CONTAINERS_EXEC_COPILOT_ARGS
+    # in target.env / env_overrides must be stripped before launch.
+    no_args = build_venue_transport(
+        "v2-test-2a",
+        {
+            "cwd": "/tmp",
+            "target": _driver_exec_target(
+                env={_COPILOT_ARGS_ENV: "not-valid-json"},
+            ),
+            "env_overrides": {_COPILOT_ARGS_ENV: '["--injected"]'},
+        },
+    )
+    assert isinstance(no_args, LocalDriverVenueTransport)
+    no_args_env = no_args._subprocess_env()
+    assert no_args_env[_POLICY_ENV] == "ctx-live-2"
+    assert _COPILOT_ARGS_ENV not in no_args_env
+
     restricted = build_venue_transport(
-        "v2-test-2",
+        "v2-test-2b",
         {
             "cwd": "/tmp",
             "target": _driver_exec_target(
@@ -126,7 +170,7 @@ def test_build_venue_transport_scrubs_policy_env_when_not_driver_exec(
                 "cwd": "/tmp",
                 "spawn_command": ["/usr/bin/custom-acp", "--stdio"],
                 "copilot_args": ["--flag"],
-                "env": {_POLICY_ENV: "spoofed"},
+                "env": {_POLICY_ENV: "spoofed", _COPILOT_ARGS_ENV: '["--spoofed"]'},
             },
         },
     )
@@ -169,6 +213,8 @@ async def main() -> None:
     if not host_shutdown.set_child_subreaper():
         print(json.dumps({"skip": "no child subreaper"}))
         return
+    # Keep failure cleanup well within the outer subprocess timeout.
+    host_shutdown.SHUTDOWN_DEADLINE_S = 4.0
     script = '. "$1"; capture_native_process 5 /bin/sh -c "printf settled-ok"; rc=$?; printf "%s|%s\\n" "$rc" "$__native_capture_output"'
     t0 = time.monotonic()
     proc = await asyncio.create_subprocess_exec(
@@ -185,8 +231,12 @@ async def main() -> None:
     )
     watch = asyncio.create_task(shutdown.watch())
     try:
-        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=12)
-        elapsed = time.monotonic() - t0
+        try:
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=12)
+            elapsed = time.monotonic() - t0
+        except BaseException:
+            await shutdown.run()
+            raise
     finally:
         watch.cancel()
         try:
@@ -203,6 +253,77 @@ async def main() -> None:
 
 asyncio.run(main())
 """
+
+
+_IDLE_SCAN_SCRIPT = r"""
+import asyncio, json, sys
+from agent_remote_driver.session_host import host_shutdown
+
+async def main() -> None:
+    if not host_shutdown.set_child_subreaper():
+        print(json.dumps({"skip": "no child subreaper"}))
+        return
+    host_shutdown.SHUTDOWN_DEADLINE_S = 4.0
+    list_calls = 0
+    real_list = host_shutdown.list_children
+
+    def counted_list():
+        nonlocal list_calls
+        list_calls += 1
+        return real_list()
+
+    host_shutdown.list_children = counted_list
+    # Keep a live child running for 1.0s (5 watch ticks at 0.2s) with no exited orphans.
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", "import time; time.sleep(1.0)",
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    shutdown = host_shutdown.Shutdown(
+        proc, stop_accepting=lambda: None, terminate=lambda: asyncio.sleep(0), drain_complete=None,
+    )
+    watch = asyncio.create_task(shutdown.watch())
+    try:
+        await asyncio.sleep(0.85)
+        idle_scans = list_calls
+        rc = await asyncio.wait_for(proc.wait(), timeout=5)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await shutdown.run()
+        watch.cancel()
+        try:
+            await watch
+        except asyncio.CancelledError:
+            pass
+    print(json.dumps({"idle_scans": idle_scans, "child_rc": rc}))
+
+asyncio.run(main())
+"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux subreaper idle scan")
+def test_subreaper_watch_skips_child_scans_while_idle_and_preserves_child_status() -> None:
+    src = Path(agent_remote_driver.__file__).resolve().parents[1]
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(
+            [str(src), *filter(None, [os.environ.get("PYTHONPATH")])]
+        ),
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", _IDLE_SCAN_SCRIPT],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env=env,
+        check=True,
+    )
+    outcome = json.loads(result.stdout.strip().splitlines()[-1])
+    if "skip" in outcome:
+        pytest.skip(outcome["skip"])
+    assert outcome["idle_scans"] == 0, outcome
+    assert outcome["child_rc"] == 0, outcome
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux subreaper orphan reaping")

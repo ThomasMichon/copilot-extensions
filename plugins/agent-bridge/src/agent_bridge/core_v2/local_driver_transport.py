@@ -362,7 +362,10 @@ class LocalDriverVenueTransport:
     ) -> tuple[tuple[str, ...], dict[str, str] | None]:
         """Resolve local plugin preparation and launch env defaults before ``--launch-v2``."""
         if self._prepare_target is None:
-            return self._child_argv, (dict(env) if env is not None else None)
+            from agent_bridge.stale_launcher import _reresolve_stale_interpreter
+
+            resolved_argv = tuple(_reresolve_stale_interpreter(list(self._child_argv)))
+            return resolved_argv, (dict(env) if env is not None else None)
         from agent_bridge.acp_permission_posture import preapproved_target
         from agent_bridge.hosting_policy import require_path_hosting
         from agent_bridge.local_launch_env import apply_local_launch_env_defaults
