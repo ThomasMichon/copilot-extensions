@@ -454,5 +454,34 @@ def test_write_promoted_footprint_lease_handles_partial_os_write(
     reloaded = read_promoted_footprint_lease(cfg_root)
     assert reloaded == written
 
+    # Expired lease whose retired target path later became a symlink still falls back cleanly.
+    real_dir = tmp_path / "real-retired"
+    real_dir.mkdir()
+    sym_target = tmp_path / "retired-link"
+    try:
+        sym_target.symlink_to(real_dir, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    (cfg_root / PROMOTED_OVERRIDE_FILE_NAME).write_text(
+        json.dumps({"schema": OVERRIDE_SCHEMA, "version": OVERRIDE_VERSION, "path": str(leased)}),
+        encoding="utf-8",
+    )
+    from plugin_resolve import PROMOTED_LEASE_FILE_NAME, PROMOTED_LEASE_SCHEMA, PROMOTED_LEASE_VERSION
+    (cfg_root / PROMOTED_LEASE_FILE_NAME).write_text(
+        json.dumps({
+            "schema": PROMOTED_LEASE_SCHEMA,
+            "version": PROMOTED_LEASE_VERSION,
+            "lease_id": "expiredlink1",
+            "path": str(sym_target),
+            "owner_ref": "host/repo/wt-1",
+            "worktree_id": "wt-1",
+            "acquired_at": "2020-01-01T00:00:00Z",
+            "expires_at": "2020-01-01T01:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+    fallback = resolve_promoted_marketplace_override(root=cfg_root, env={})
+    assert fallback is not None and fallback.footprint_root == leased.resolve()
+
 
 

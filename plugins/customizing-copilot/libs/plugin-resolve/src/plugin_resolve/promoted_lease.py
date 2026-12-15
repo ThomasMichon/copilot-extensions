@@ -110,14 +110,17 @@ def _validate_clean_string(value: Any, *, field: str, max_len: int = 512) -> str
     return value
 
 
-def _parse_abs_path(raw: Any, *, field: str) -> Path:
+def _parse_abs_path(raw: Any, *, field: str, check_fs: bool = True) -> Path:
     text = _validate_clean_string(raw, field=field, max_len=4096)
     candidate = Path(text).expanduser()
     if not candidate.is_absolute():
         raise PromotedLeaseError(
             f"{LEASE_FILE_NAME} {field} must resolve to an absolute path: {text!r}"
         )
-    _check_ordinary(candidate)
+    if ".." in candidate.parts:
+        raise PromotedLeaseError("Promoted-footprint lease paths must not traverse parents")
+    if check_fs:
+        _check_ordinary(candidate)
     return candidate
 
 
@@ -168,7 +171,9 @@ class PromotedFootprintLease:
         return payload
 
 
-def _parse_lease_dict(parsed: dict[str, Any]) -> PromotedFootprintLease:
+def _parse_lease_dict(
+    parsed: dict[str, Any], *, now: float | None = None, check_target_fs: bool = True,
+) -> PromotedFootprintLease:
     if (
         parsed.get("schema") != LEASE_SCHEMA
         or type(parsed.get("version")) is not int
@@ -178,7 +183,6 @@ def _parse_lease_dict(parsed: dict[str, Any]) -> PromotedFootprintLease:
     lease_id = parsed.get("lease_id")
     if not isinstance(lease_id, str) or _LEASE_ID_RE.fullmatch(lease_id) is None:
         raise PromotedLeaseError(f"{LEASE_FILE_NAME} requires a valid lease_id")
-    path = _parse_abs_path(parsed.get("path"), field="path")
     owner_ref = _validate_clean_string(parsed.get("owner_ref"), field="owner_ref")
     worktree_id = _validate_clean_string(parsed.get("worktree_id"), field="worktree_id", max_len=256)
     acquired_at, acquired_epoch = parse_utc_iso_timestamp(parsed.get("acquired_at"), field="acquired_at")
@@ -199,6 +203,13 @@ def _parse_lease_dict(parsed: dict[str, Any]) -> PromotedFootprintLease:
         raise PromotedLeaseError(
             f"{LEASE_FILE_NAME} TTL exceeds the {int(MAX_LEASE_TTL_SECONDS)}s maximum"
         )
+
+    current = time.time() if now is None else float(now)
+    # Skip filesystem inspection on retired targets of already-expired leases so fallback
+    # and release still work cleanly if an expired staging path was replaced or linked.
+    path = _parse_abs_path(
+        parsed.get("path"), field="path", check_fs=(check_target_fs and current < expires_epoch),
+    )
 
     worktree_path: str | None = None
     raw_wt_path = parsed.get("worktree_path")
@@ -282,7 +293,9 @@ def default_staging_dir(worktree_id: str, *, root: Path | None = None) -> Path:
     return base / WORKTREE_FOOTPRINTS_DIR / safe[:80]
 
 
-def read_promoted_footprint_lease(root: Path | None = None) -> PromotedFootprintLease | None:
+def read_promoted_footprint_lease(
+    root: Path | None = None, *, now: float | None = None,
+) -> PromotedFootprintLease | None:
     """Read and validate ``<root>/promoted-footprint-lease.json`` (including expired leases).
 
     Returns ``None`` when no lease file exists; raises :class:`PromotedLeaseError`
@@ -291,7 +304,7 @@ def read_promoted_footprint_lease(root: Path | None = None) -> PromotedFootprint
     parsed = _read_ordinary_lease_json(lease_file_path(root))
     if parsed is None:
         return None
-    return _parse_lease_dict(parsed)
+    return _parse_lease_dict(parsed, now=now)
 
 
 def active_promoted_footprint_lease(
@@ -300,7 +313,7 @@ def active_promoted_footprint_lease(
     now: float | None = None,
 ) -> PromotedFootprintLease | None:
     """Return the active, unexpired lease under ``root``, or ``None`` if absent or expired."""
-    lease = read_promoted_footprint_lease(root)
+    lease = read_promoted_footprint_lease(root, now=now)
     if lease is None or lease.is_expired(now=now):
         return None
     return lease

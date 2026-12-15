@@ -921,6 +921,12 @@ def promoted_acquisition_contexts(
                     fb = None
                 if fb is not None and fb.is_dir():
                     retire_targets.append(fb)
+                try:
+                    cwd_path = Path.cwd().resolve()
+                except OSError:
+                    cwd_path = None
+                if cwd_path is not None and cwd_path.is_dir():
+                    retire_targets.append(cwd_path)
             for target_ctx in dict.fromkeys(retire_targets):
                 sync_checkout_overlay(target_ctx, override=None, ensure_trust=False)
             yield {}

@@ -48,7 +48,7 @@ from plugin_resolve import (
 
 from . import _deploy_lease_ops as _ops
 from . import claim_history, claims_cli, claims_owner, config as cfg, output
-from . import tracking, worktree_identity
+from . import tracking, tracking_write, worktree_identity
 
 DEPLOY_LEASE_CLAIM_KIND = "deploy-lease"
 _CLAIM_REF_PREFIX = "deploy-lease:"
@@ -546,6 +546,9 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
 
     try:
         _journal_lease_claim(wt_id, rec_path, lease)
+    except tracking_write.AmbiguousWriteOutcome:
+        # Claim dispatch outcome is unknown: never blindly rollback or replay.
+        raise
     except Exception:
         _rollback_lease_write(suite_root, published=lease, prior=prior_for_rollback)
         raise
@@ -678,6 +681,8 @@ def _cmd_renew(args: argparse.Namespace) -> int:
 
     try:
         _journal_lease_claim(wt_id, rec_path, renewed)
+    except tracking_write.AmbiguousWriteOutcome:
+        raise
     except Exception:
         _rollback_lease_write(suite_root, published=renewed, prior=prior)
         raise
@@ -872,6 +877,19 @@ def cmd_deploy_lease(args: argparse.Namespace) -> int:
         if action == "release":
             return _cmd_release(args)
         raise DeployLeaseError(f"Unknown deploy-lease action: {action!r}")
+    except tracking_write.ResidentRecoveryHeld as exc:
+        return tracking_write.refuse_recovery(exc, json_output=bool(getattr(args, "json", False)))
+    except tracking_write.AmbiguousWriteOutcome as exc:
+        msg = (
+            f"deploy-lease {action}: claim write outcome is unknown ({exc}); "
+            "inspect `agent-worktrees deploy-lease status` and `agent-worktrees claims show` "
+            "before retrying (do not blindly replay)"
+        )
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "ambiguous_write": True, "error": msg}, sort_keys=True))
+        else:
+            output.err(msg)
+        return 1
     except (DeployLeaseError, PromotedLeaseError, PromotedOverrideError, TimeoutError, OSError, ValueError) as exc:
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True))

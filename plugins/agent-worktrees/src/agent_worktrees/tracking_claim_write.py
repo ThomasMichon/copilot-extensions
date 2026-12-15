@@ -155,6 +155,32 @@ def apply_claim_add(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _reject_active_deploy_lease_clear(match: tracking_claims.ResourceClaim) -> dict[str, Any] | None:
+    if match.kind != "deploy-lease":
+        return None
+    from plugin_resolve import PromotedLeaseError, active_promoted_footprint_lease
+
+    try:
+        active = active_promoted_footprint_lease()
+    except (PromotedLeaseError, OSError):
+        return {
+            "error": "rejected",
+            "message": (
+                f"cannot clear {match.ref}: unable to verify promoted-footprint lease state; "
+                "use `agent-worktrees deploy-lease release`"
+            ),
+        }
+    if active is not None and f"deploy-lease:{active.lease_id}" == match.ref:
+        return {
+            "error": "rejected",
+            "message": (
+                f"claim {match.ref} is backed by an active promoted-footprint deploy lease "
+                f"(expires {active.expires_at}); run `agent-worktrees deploy-lease release` instead"
+            ),
+        }
+    return None
+
+
 def apply_claim_release(args: dict[str, Any]) -> dict[str, Any]:
     """Registered as the ``claim_release`` verb."""
     worktree_id = args["worktree_id"]
@@ -173,6 +199,8 @@ def apply_claim_release(args: dict[str, Any]) -> dict[str, Any]:
             return {"error": "not_found"}
         if match.has_producer:
             return {"error": "rejected", "message": "producer claims require verified close or accepted handoff"}
+        if rejection := _reject_active_deploy_lease_clear(match):
+            return rejection
         from . import paired_claims
         try:
             paired_claims.require_clearable(record, ref)
@@ -279,6 +307,9 @@ def apply_claim_settle(args: dict[str, Any]) -> dict[str, Any]:
                 return {"error": "rejected", "message": "creator handoff has an associated successor candidate"}
         if match is not None and match.has_producer:
             return {"error": "rejected", "message": "producer claims require verified close or accepted handoff"}
+        if match is not None and disposition != obligations.ACTIVE:
+            if rejection := _reject_active_deploy_lease_clear(match):
+                return rejection
         if skip_if_released and match is not None and match.state == "released":
             return {"ok": True, "skipped": "released"}
         reservation = (

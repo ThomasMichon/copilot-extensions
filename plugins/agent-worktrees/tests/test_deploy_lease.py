@@ -534,21 +534,54 @@ def test_post_journal_recheck_strict_release_isolated_promote_and_overlay_retire
     assert "extraKnownMarketplaces" not in retired
     assert retired["customKey"] == "keep-me"
 
-    # 5. User-global None context ALSO retires fallback_resolver()'s ledger-owned overlay after lease removal.
+    # 5. User-global None context retires BOTH fallback_resolver() AND distinct invocation cwd overlays.
     fallback_checkout = tmp_path / "fallback-checkout"
     fb_settings = fallback_checkout / ".github" / "copilot" / "settings.local.json"
     fb_settings.parent.mkdir(parents=True)
     fb_settings.write_text(json.dumps({"operatorFlag": True}), encoding="utf-8")
+    cwd_checkout = tmp_path / "cwd-checkout"
+    cwd_settings = cwd_checkout / ".github" / "copilot" / "settings.local.json"
+    cwd_settings.parent.mkdir(parents=True)
+    cwd_settings.write_text(json.dumps({"cwdFlag": 42}), encoding="utf-8")
     write_promoted_footprint_lease(
         path=staging, owner_ref="host-a/demo-repo/wt-a", worktree_id="wt-a", ttl_seconds=600.0, root=suite_root,
     )
     assert pfo.sync_checkout_overlay(fallback_checkout, suite_root=suite_root, ensure_trust=False)["action"] == "stamped"
+    assert pfo.sync_checkout_overlay(cwd_checkout, suite_root=suite_root, ensure_trust=False)["action"] == "stamped"
     (suite_root / PROMOTED_LEASE_FILE_NAME).unlink()
+    monkeypatch.chdir(cwd_checkout)
     with pfo.promoted_acquisition_contexts([None], fallback_resolver=lambda: fallback_checkout) as ctx_map2:
         assert ctx_map2 == {}
     fb_retired = json.loads(fb_settings.read_text(encoding="utf-8"))
-    assert "extraKnownMarketplaces" not in fb_retired
-    assert fb_retired["operatorFlag"] is True
+    assert "extraKnownMarketplaces" not in fb_retired and fb_retired["operatorFlag"] is True
+    cwd_retired = json.loads(cwd_settings.read_text(encoding="utf-8"))
+    assert "extraKnownMarketplaces" not in cwd_retired and cwd_retired["cwdFlag"] == 42
+
+    # 6. Generic claim_release refuses clearing an active deploy-lease claim while its lease file is active.
+    from agent_worktrees import tracking_claim_write, tracking_write
+    active_l = write_promoted_footprint_lease(
+        path=staging, owner_ref="host-a/demo-repo/wt-a", worktree_id="wt-a", ttl_seconds=600.0, root=suite_root,
+    )
+    monkeypatch.setattr("plugin_resolve.promoted_lease.default_lease_root", lambda: suite_root)
+    match_claim = tracking.ResourceClaim(
+        kind="deploy-lease", ref=f"deploy-lease:{active_l.lease_id}", created_at="2026-12-14T00:00:00Z", state="active",
+    )
+    rej = tracking_claim_write._reject_active_deploy_lease_clear(match_claim)
+    assert rej is not None and rej["error"] == "rejected" and "deploy-lease release" in rej["message"]
+    (suite_root / PROMOTED_LEASE_FILE_NAME).unlink()
+    assert tracking_claim_write._reject_active_deploy_lease_clear(match_claim) is None
+
+    # 7. AmbiguousWriteOutcome during claim dispatch returns structured JSON error (no traceback).
+    monkeypatch.setattr(
+        claims_cli,
+        "_dispatch_claim",
+        lambda *_a, **_kw: (_ for _ in ()).throw(tracking_write.AmbiguousWriteOutcome("socket closed mid-reply")),
+    )
+    rc_amb, res_amb = _run_cli(
+        ["acquire", "--worktree", "wt-a", "--staging-dir", str(staging), "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc_amb == 1 and res_amb["ambiguous_write"] is True and "do not blindly replay" in res_amb["error"]
 
 
 def test_safe_replace_rollback_directory_and_mixed_version_update_env(

@@ -19,7 +19,7 @@ from plugin_resolve import (
 )
 from plugin_resolve.promoted_override import hold_promoted_footprint_read_lease
 
-from . import promoted_footprint_overlay as pfo
+from . import git_ops, promoted_footprint_overlay as pfo
 
 
 def read_standing_override_path(suite_root: Path) -> Path | None:
@@ -135,18 +135,23 @@ def publish_staged_build(
 
 
 def resolve_git_head(checkout: Path, error_type: type[RuntimeError]) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(checkout), "rev-parse", "--verify", "HEAD^{commit}"],
-        capture_output=True,
-        text=True,
-        check=False,
-        **agent_procutil.no_window_kwargs(),
-    )
-    if proc.returncode != 0 or not proc.stdout.strip():
-        raise error_type(
-            f"Cannot resolve HEAD commit in source checkout {checkout}: {proc.stderr.strip()}"
+    try:
+        proc = git_ops.git(
+            "rev-parse", "--verify", "HEAD^{commit}",
+            cwd=checkout,
+            isolated_repository=True,
+            input_data=b"",
+            timeout=15,
+            kill_tree=True,
+            check=False,
         )
-    return str(proc.stdout).strip()
+    except (git_ops.GitError, subprocess.TimeoutExpired, OSError) as exc:
+        raise error_type(f"Cannot resolve HEAD commit in source checkout {checkout}: {exc}") from exc
+    out = os.fsdecode(proc.stdout).strip()
+    if proc.returncode != 0 or not out:
+        err = os.fsdecode(proc.stderr).strip()
+        raise error_type(f"Cannot resolve HEAD commit in source checkout {checkout}: {err}")
+    return out
 
 
 def resolve_producer_checkout(

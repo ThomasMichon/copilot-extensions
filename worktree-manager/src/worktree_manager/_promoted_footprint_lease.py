@@ -154,11 +154,13 @@ def read_active_lease_path(
     candidate = Path(raw_path).expanduser()
     if not candidate.is_absolute():
         raise error_type(f"{LEASE_FILE_NAME} path must resolve to an absolute path: {raw_path!r}")
-    _check_ordinary(candidate, error_type)
+    if ".." in candidate.parts:
+        raise error_type("Promoted-footprint lease paths must not contain parent components")
 
     current = time.time() if now is None else float(now)
     if current >= expires_epoch:
         return None
+    _check_ordinary(candidate, error_type)
     return candidate
 
 
