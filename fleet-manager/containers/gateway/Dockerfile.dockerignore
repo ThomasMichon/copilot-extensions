@@ -84,6 +84,7 @@ libs/agent-procutil/src/agent_procutil/**
 !libs/agent-procutil/src/agent_procutil/interactive.py
 !libs/agent-procutil/src/agent_procutil/job_activity.py
 !libs/agent-procutil/src/agent_procutil/linux_daemon_scope.py
+!libs/agent-procutil/src/agent_procutil/log_rotation.py
 !libs/agent-procutil/src/agent_procutil/metrics.py
 !libs/agent-procutil/src/agent_procutil/metrics_accounting.py
 !libs/agent-procutil/src/agent_procutil/native_child.py
