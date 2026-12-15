@@ -228,6 +228,32 @@ def test_monitor_drops_operation_report_but_keeps_installation_context(
     assert len(calls) == int(refresh)
 
 
+@pytest.mark.parametrize("refresh", [False, True])
+@pytest.mark.parametrize("witness_key", ["UPDATE_DRIVER_WITNESS", "Update_Driver_Witness"])
+def test_monitor_drops_ephemeral_update_driver_witness(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, refresh: bool, witness_key: str,
+) -> None:
+    inherited = {
+        "HOME": str(tmp_path), "USERPROFILE": str(tmp_path), "PATH": "fixture",
+        witness_key: '{"version":1,"request_id":"req-ephemeral"}',
+        "COPILOT_EXTENSIONS_CONTEXT": "selected-cell",
+    }
+    monkeypatch.setattr(runtime, "_core_helper", lambda name, local: local)
+    monkeypatch.setattr(runtime, "os", SimpleNamespace(name="nt", path=os.path))
+    monkeypatch.setattr(agent_procutil, "contained_test_mode", lambda: not refresh)
+    monkeypatch.setattr(status_updater_cli, "_background_environment", lambda: inherited.copy())
+    monkeypatch.setattr(git_discovery, "resolve_git", lambda **kw: str(tmp_path / "git.exe"))
+    monkeypatch.setattr(
+        environment,
+        "fresh_user_environment",
+        lambda *, overrides: {**inherited, **overrides, "UPDATE_DRIVER_WITNESS": "os-witness"},
+    )
+    result = runtime._daemon_environment()
+    assert not any(key.upper() == "UPDATE_DRIVER_WITNESS" for key in result)
+    assert result["COPILOT_EXTENSIONS_CONTEXT"] == "selected-cell"
+    assert witness_key in inherited
+
+
 @pytest.mark.parametrize("selection", ["portable/git.exe", "git.exe"])
 def test_relative_git_selection_is_anchored_before_child_cwd_changes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, selection: str,
