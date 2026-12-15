@@ -1,0 +1,5 @@
+{
+  "plugin": "agent-worktrees",
+  "type": "patch",
+  "summary": "Cold-launch visible wezterm-gui on new-window open when no live GUI socket responds and strip inherited TMUX/PSMUX env vars from spawned WezTerm panes"
+}

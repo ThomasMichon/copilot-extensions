@@ -551,6 +551,34 @@ def _wait_any_feed(
     return "interval"
 
 
+def _auto_open_mux_signature(snapshot: Mapping[str, Any], *, include_remote: bool) -> str:
+    """Stable digest of mux-roster & source-availability fields that drive reactive tab auto-open."""
+    raw_entries = snapshot.get("entries")
+    rows: list[tuple[str, str, bool, bool, bool]] = []
+    if isinstance(raw_entries, list):
+        for entry in raw_entries:
+            if not isinstance(entry, Mapping):
+                continue
+            wt_id = str(entry.get("worktree_id") or "").strip()
+            if not wt_id:
+                continue
+            is_local = bool(entry.get("is_local", True))
+            if not is_local and not include_remote:
+                continue
+            origin = str(entry.get("origin_env_id") or "").strip().lower()
+            status = str(entry.get("status") or "").strip().lower()
+            state = str(entry.get("state") or "").strip().lower()
+            is_terminal = status in terminal_bridge._TERMINAL_STATES or state in terminal_bridge._TERMINAL_STATES
+            rows.append((origin, wt_id, is_local, bool(entry.get("mux_live", False)), is_terminal))
+    rows.sort()
+    payload = {
+        "local_available": bool(snapshot.get("local_available", True)),
+        "mirror_available": bool(snapshot.get("mirror_available", True)),
+        "rows": rows,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 def _sync_auto_open_tabs(
     project: str,
     snapshot: Mapping[str, Any],
@@ -559,6 +587,7 @@ def _sync_auto_open_tabs(
     terminal_caller: Callable[[dict[str, Any]], dict[str, Any]],
     last_open_targets: dict[tuple[str, str], bool],
     user_closed_targets: dict[tuple[str, str], bool],
+    terminal_state: dict[str, bool] | None = None,
 ) -> int:
     """Auto-open tabs for newly active live mux sessions while respecting user-closed tabs."""
     raw_entries = snapshot.get("entries")
@@ -573,7 +602,11 @@ def _sync_auto_open_tabs(
     if panes_resp.get("ok") is not True or not isinstance(panes_resp.get("panes"), list):
         # Never cold-launch a terminal in the background when no terminal window is active
         # or when the active driver is open-only (unsupported-op).
+        if terminal_state is not None:
+            terminal_state["available"] = False
         return 0
+    if terminal_state is not None:
+        terminal_state["available"] = True
     panes: list[Mapping[str, Any]] = [p for p in panes_resp["panes"] if isinstance(p, Mapping)]
 
     dup_wt_ids, dup_tags = terminal_bridge._origin_collision_sets(entries)
@@ -706,6 +739,11 @@ def watch_title_cache(
     cached_home: Path | None = None
     last_open_targets: dict[tuple[str, str], bool] = {}
     user_closed_targets: dict[tuple[str, str], bool] = {}
+    last_auto_open_mux_sig: str | None = None
+    last_auto_open_title_sig: str | None = None
+    last_auto_open_checked_at = 0.0
+    terminal_state: dict[str, bool] = {"available": True}
+    title_sync_interval = max(30.0, periodic_interval)
     feed = _PersistentFeedClient(project, runtime_home=runtime_home)
     mirror_feed: _PersistentFeedClient | None = None
     if include_remote:
@@ -748,22 +786,38 @@ def watch_title_cache(
                     else:
                         write_failed = True
                 if auto_open:
-                    bound_home = effective_home
-
-                    def _default_term_caller(payload: dict[str, Any]) -> dict[str, Any]:
-                        return terminal_bridge.call_resident_terminal_control(
-                            payload, runtime_home=bound_home, timeout=5.0,
-                        )
-
-                    t_caller = terminal_caller if terminal_caller is not None else _default_term_caller
-                    auto_opened += _sync_auto_open_tabs(
-                        project,
-                        snap,
-                        include_remote=include_remote,
-                        terminal_caller=t_caller,
-                        last_open_targets=last_open_targets,
-                        user_closed_targets=user_closed_targets,
+                    mux_sig = _auto_open_mux_signature(snap, include_remote=include_remote)
+                    now_mono = time.monotonic()
+                    mux_changed = mux_sig != last_auto_open_mux_sig
+                    title_sync_due = (
+                        sig != last_auto_open_title_sig
+                        and (now_mono - last_auto_open_checked_at) >= title_sync_interval
                     )
+                    reprobe_due = (
+                        not terminal_state["available"]
+                        and (now_mono - last_auto_open_checked_at) >= title_sync_interval
+                    )
+                    if mux_changed or title_sync_due or reprobe_due:
+                        bound_home = effective_home
+
+                        def _default_term_caller(payload: dict[str, Any]) -> dict[str, Any]:
+                            return terminal_bridge.call_resident_terminal_control(
+                                payload, runtime_home=bound_home, timeout=5.0,
+                            )
+
+                        t_caller = terminal_caller if terminal_caller is not None else _default_term_caller
+                        auto_opened += _sync_auto_open_tabs(
+                            project,
+                            snap,
+                            include_remote=include_remote,
+                            terminal_caller=t_caller,
+                            last_open_targets=last_open_targets,
+                            user_closed_targets=user_closed_targets,
+                            terminal_state=terminal_state,
+                        )
+                        last_auto_open_checked_at = now_mono
+                        last_auto_open_mux_sig = mux_sig
+                        last_auto_open_title_sig = sig
             last_ok = read_ok and not write_failed
 
             if once or (max_iterations is not None and iterations >= max_iterations):

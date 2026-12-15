@@ -14,13 +14,20 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import unquote, urlparse
 
-from agent_procutil import no_window_kwargs
+from agent_procutil import detached_kwargs, no_window_kwargs
 
 from . import worktree_naming
 
 DEFAULT_COMMAND_TIMEOUT_S = 5.0
 ENV_WEZTERM_BIN = "AGENT_WORKTREES_WEZTERM_BIN"
 _MIN_OPTIONAL_STAGE_BUDGET_S = 0.15
+_NESTED_MUX_ENV_VARS = (
+    "TMUX",
+    "TMUX_PANE",
+    "PSMUX_SESSION",
+    "PSMUX_TARGET_SESSION",
+    "PSMUX_CLAUDE_TEAMMATE_MODE",
+)
 
 _TOKEN_TRIM = "[](){}<>,;:\"'`|"
 _WORKTREES_PATH_RE = re.compile(
@@ -253,11 +260,13 @@ class WezTermCliBackend:
         timeout_s: float = DEFAULT_COMMAND_TIMEOUT_S,
         runner: SubprocessRunner = subprocess.run,
         strip_pane_hint: bool = True,
+        gui_spawner: Callable[..., Any] | None = None,
     ) -> None:
         self._executable = executable
         self._timeout_s = max(0.5, float(timeout_s))
         self._runner = runner
         self._strip_pane_hint = bool(strip_pane_hint)
+        self._gui_spawner = gui_spawner
         self._dead_sockets: set[str] = set()
 
     @property
@@ -365,12 +374,17 @@ class WezTermCliBackend:
         env: dict[str, str] | None,
     ) -> subprocess.CompletedProcess[str]:
         effective_env = env
-        if self._strip_pane_hint:
-            source_env = effective_env if effective_env is not None else os.environ
-            if "WEZTERM_PANE" in source_env:
-                cleaned = dict(source_env)
-                cleaned.pop("WEZTERM_PANE", None)
-                effective_env = cleaned
+        source_env = effective_env if effective_env is not None else os.environ
+        strip_keys: tuple[str, ...] = (
+            ("WEZTERM_PANE", *_NESTED_MUX_ENV_VARS)
+            if self._strip_pane_hint
+            else _NESTED_MUX_ENV_VARS
+        )
+        if any(k in source_env for k in strip_keys):
+            cleaned = dict(source_env)
+            for k in strip_keys:
+                cleaned.pop(k, None)
+            effective_env = cleaned
         run_kwargs: dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
             "capture_output": True,
@@ -611,6 +625,122 @@ class WezTermCliBackend:
         panes, _ = self._list_panes_raw(timeout_s=timeout_s)
         return panes
 
+    def _discover_gui_binary(self) -> str | None:
+        gui_name = "wezterm-gui.exe" if os.name == "nt" else "wezterm-gui"
+        binary = self.executable_path()
+        if binary:
+            bin_path = Path(binary)
+            sibling = bin_path.parent / gui_name
+            if sibling.is_file():
+                return str(sibling)
+            if self._executable is not None:
+                return None
+        return shutil.which("wezterm-gui")
+
+    def _cold_launch_gui(self, *, deadline: float) -> tuple[Path, str] | None:
+        """Start visible ``wezterm-gui`` detached and wait for its ``gui-sock-*``."""
+        if self._gui_spawner is None and self._runner is not subprocess.run:
+            return None
+        gui_bin = self._discover_gui_binary()
+        if not gui_bin:
+            return None
+        existing_keys = {
+            key for p in self._discover_candidate_sockets()
+            if (key := self._socket_key(p)) is not None
+        }
+        clean_env = dict(os.environ)
+        for key in ("WEZTERM_UNIX_SOCKET", "WEZTERM_PANE", *_NESTED_MUX_ENV_VARS):
+            clean_env.pop(key, None)
+        spawner = self._gui_spawner if self._gui_spawner is not None else subprocess.Popen
+        try:
+            proc = spawner(
+                [gui_bin],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=clean_env,
+                **detached_kwargs(breakaway=True),
+            )
+        except OSError as exc:
+            if os.name == "nt" and getattr(exc, "winerror", None) == 5:
+                raise TerminalControlError(
+                    f"wezterm-gui cannot launch with independent lifetime inside a restricted Windows Job "
+                    f"({exc}); route through resident status-monitor instead of --direct",
+                    code="backend-unavailable",
+                ) from exc
+            raise TerminalControlError(
+                f"wezterm-gui could not be launched: {exc}",
+                code="backend-unavailable",
+            ) from exc
+        pid = getattr(proc, "pid", None)
+        preferred_name = f"gui-sock-{pid}" if isinstance(pid, int) and pid > 0 else None
+        wait_until = min(deadline - 0.5, time.monotonic() + 8.0)
+        while True:
+            candidates = self._discover_candidate_sockets()
+            if preferred_name:
+                for cand in candidates:
+                    if cand.name == preferred_name:
+                        key = self._socket_key(cand)
+                        if key is not None:
+                            return cand, key
+            for cand in candidates:
+                if cand.name.startswith("gui-sock-"):
+                    key = self._socket_key(cand)
+                    if key is not None and key not in existing_keys:
+                        return cand, key
+            rc = proc.poll() if hasattr(proc, "poll") else None
+            if rc is not None and rc != 0:
+                raise TerminalControlError(
+                    f"wezterm-gui failed during cold launch: exit code {rc}",
+                    code="command-failed",
+                )
+            if time.monotonic() >= wait_until:
+                raise TerminalControlError(
+                    "wezterm-gui started but no gui-sock-* became ready before timeout",
+                    code="timeout",
+                )
+            time.sleep(min(0.15, max(0.02, wait_until - time.monotonic())))
+
+    def _spawn_into_cold_gui(
+        self,
+        *,
+        subargs: list[str],
+        deadline: float,
+    ) -> tuple[str, str, dict[str, str]] | None:
+        launched = self._cold_launch_gui(deadline=deadline)
+        if launched is None:
+            return None
+        gui_sock, gui_inc = launched
+        gui_env = dict(os.environ)
+        gui_env["WEZTERM_UNIX_SOCKET"] = str(gui_sock.resolve())
+        connect_until = min(deadline, time.monotonic() + 3.0)
+        while True:
+            rem = deadline - time.monotonic()
+            if rem < 0.05:
+                raise TerminalControlError(
+                    "operation budget exhausted waiting for newly launched wezterm-gui socket",
+                    code="timeout",
+                )
+            try:
+                raw_out = self._run_cli(
+                    subargs,
+                    no_auto_start=True,
+                    timeout_s=rem,
+                    allow_socket_rediscovery=False,
+                    pinned_env=gui_env,
+                    use_pinned_env=True,
+                ).strip()
+                return raw_out, gui_inc, gui_env
+            except TerminalControlError as exc:
+                if (
+                    exc.code == "command-failed"
+                    and self._is_pre_connect_refusal(str(exc))
+                    and time.monotonic() < connect_until
+                ):
+                    time.sleep(min(0.15, max(0.02, connect_until - time.monotonic())))
+                    continue
+                raise
+
     def open_pane(
         self,
         *,
@@ -625,17 +755,23 @@ class WezTermCliBackend:
         budget = self._timeout_s if timeout_s is None else max(0.2, float(timeout_s))
         deadline = time.monotonic() + budget
         subargs: list[str] = ["spawn"]
+        cold_gui_subargs: list[str] = ["spawn"]
         if new_window:
             subargs.append("--new-window")
             if workspace:
                 subargs.extend(["--workspace", workspace])
+                cold_gui_subargs.extend(["--new-window", "--workspace", workspace])
         elif window_id is not None:
             subargs.extend(["--window-id", str(window_id)])
+            cold_gui_subargs.extend(["--window-id", str(window_id)])
         if cwd:
             subargs.extend(["--cwd", cwd])
+            cold_gui_subargs.extend(["--cwd", cwd])
         if argv:
             subargs.append("--")
             subargs.extend(argv)
+            cold_gui_subargs.append("--")
+            cold_gui_subargs.extend(argv)
 
         # Pin spawn, post-spawn set-tab-title, post-spawn list lookup, and receipt
         # incarnation to one mux socket so pane IDs never leak across mux restarts.
@@ -648,58 +784,79 @@ class WezTermCliBackend:
             pinned_env = dict(os.environ)
             pinned_env.pop("WEZTERM_UNIX_SOCKET", None)
 
-        try:
-            raw_out = self._run_cli(
-                subargs,
-                no_auto_start=False,
-                timeout_s=max(0.1, deadline - time.monotonic()),
-                allow_socket_rediscovery=False,
-                pinned_env=pinned_env,
-                use_pinned_env=True,
-            ).strip()
-        except TerminalControlError as exc:
-            # Only retry an auto-discovered leftover gui-sock-* that refused connection
-            # pre-RPC (never on broken pipe, caller-pinned WEZTERM_UNIX_SOCKET, or
-            # window_id-targeted spawns where switching mux could duplicate/misroute).
-            if (
-                creating_inc is None
-                or window_id is not None
-                or os.environ.get("WEZTERM_UNIX_SOCKET", "").strip()
-                or exc.code != "command-failed"
-                or not self._is_pre_connect_refusal(str(exc))
-            ):
-                raise
-            failed_inc = creating_inc
-            self._dead_sockets.add(failed_inc)
-            retry_timeout = deadline - time.monotonic()
-            if retry_timeout < 0.05:
-                self._dead_sockets.discard(failed_inc)
-                raise
-            retry_sock, retry_inc, _ = self._select_socket()
-            retry_env = dict(os.environ)
-            if retry_sock is not None:
-                retry_env["WEZTERM_UNIX_SOCKET"] = str(retry_sock.resolve())
-            else:
-                retry_env.pop("WEZTERM_UNIX_SOCKET", None)
+        can_cold_launch_gui = (
+            new_window
+            and window_id is None
+            and not os.environ.get("WEZTERM_UNIX_SOCKET", "").strip()
+        )
+        raw_out: str | None = None
+        if sock_path is None and can_cold_launch_gui:
+            cold_result = self._spawn_into_cold_gui(subargs=cold_gui_subargs, deadline=deadline)
+            if cold_result is not None:
+                raw_out, creating_inc, pinned_env = cold_result
+
+        if raw_out is None:
             try:
                 raw_out = self._run_cli(
                     subargs,
                     no_auto_start=False,
-                    timeout_s=retry_timeout,
+                    timeout_s=max(0.1, deadline - time.monotonic()),
                     allow_socket_rediscovery=False,
-                    pinned_env=retry_env,
+                    pinned_env=pinned_env,
                     use_pinned_env=True,
                 ).strip()
-            except TerminalControlError:
-                self._dead_sockets.discard(failed_inc)
-                raise
-            # If the unpinned retry succeeded with no replacement socket observable,
-            # the original socket may have recovered transiently; clear its exclusion
-            # while keeping this spawn receipt safely unpinned.
-            if retry_inc is None and not self._discover_candidate_sockets():
-                self._dead_sockets.discard(failed_inc)
-            creating_inc = retry_inc
-            pinned_env = retry_env
+            except TerminalControlError as exc:
+                # Only retry an auto-discovered leftover gui-sock-* that refused connection
+                # pre-RPC (never on broken pipe, caller-pinned WEZTERM_UNIX_SOCKET, or
+                # window_id-targeted spawns where switching mux could duplicate/misroute).
+                if (
+                    creating_inc is None
+                    or window_id is not None
+                    or os.environ.get("WEZTERM_UNIX_SOCKET", "").strip()
+                    or exc.code != "command-failed"
+                    or not self._is_pre_connect_refusal(str(exc))
+                ):
+                    raise
+                failed_inc = creating_inc
+                self._dead_sockets.add(failed_inc)
+                retry_timeout = deadline - time.monotonic()
+                if retry_timeout < 0.05:
+                    self._dead_sockets.discard(failed_inc)
+                    raise
+                retry_sock, retry_inc, _ = self._select_socket()
+                if retry_sock is None and can_cold_launch_gui:
+                    try:
+                        cold_result = self._spawn_into_cold_gui(subargs=cold_gui_subargs, deadline=deadline)
+                    except TerminalControlError:
+                        self._dead_sockets.discard(failed_inc)
+                        raise
+                    if cold_result is not None:
+                        raw_out, creating_inc, pinned_env = cold_result
+                if raw_out is None:
+                    retry_env = dict(os.environ)
+                    if retry_sock is not None:
+                        retry_env["WEZTERM_UNIX_SOCKET"] = str(retry_sock.resolve())
+                    else:
+                        retry_env.pop("WEZTERM_UNIX_SOCKET", None)
+                    try:
+                        raw_out = self._run_cli(
+                            subargs,
+                            no_auto_start=False,
+                            timeout_s=retry_timeout,
+                            allow_socket_rediscovery=False,
+                            pinned_env=retry_env,
+                            use_pinned_env=True,
+                        ).strip()
+                    except TerminalControlError:
+                        self._dead_sockets.discard(failed_inc)
+                        raise
+                    # If the unpinned retry succeeded with no replacement socket observable,
+                    # the original socket may have recovered transiently; clear its exclusion
+                    # while keeping this spawn receipt safely unpinned.
+                    if retry_inc is None and not self._discover_candidate_sockets():
+                        self._dead_sockets.discard(failed_inc)
+                    creating_inc = retry_inc
+                    pinned_env = retry_env
         try:
             pane_id = int(raw_out.splitlines()[-1].strip())
         except (IndexError, ValueError) as exc:

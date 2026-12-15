@@ -135,6 +135,7 @@ local TERMINAL_STATUSES = {{
   abandoned = true,
 }}
 local LAST_CACHE_CHECK_AT = 0
+local LAST_CACHE_RAW = nil
 local CACHE_FAIL_COUNT = 0
 local CACHE_NEXT_RETRY_AT = 0
 
@@ -238,37 +239,46 @@ end
 
 -- Cache-only passive refresh: never spawns child Python processes from update-status.
 -- Reads the complete compact JSON title cache written by `worktree-manager terminal watch-cache`
--- with bounded interval checks and exponential backoff on failure.
+-- with bounded interval checks, raw-content deduplication, and exponential backoff on failure.
+-- Returns true only when fresh snapshot data was parsed and applied.
 local function refresh_live_titles_from_cache(opts)
   if not opts.cache_file or #opts.cache_file == 0 then
-    return
+    return false
   end
   local now = os.time()
   local interval = opts.refresh_interval_s or 5
   if now < CACHE_NEXT_RETRY_AT or (now - LAST_CACHE_CHECK_AT) < interval then
-    return
+    return false
   end
   LAST_CACHE_CHECK_AT = now
   local f = io.open(opts.cache_file, "r")
   if not f then
     CACHE_FAIL_COUNT = math.min(CACHE_FAIL_COUNT + 1, 8)
     CACHE_NEXT_RETRY_AT = now + math.min(opts.max_backoff_s or 300, interval * (2 ^ CACHE_FAIL_COUNT))
-    return
+    return false
   end
   local raw = f:read("*a")
   f:close()
   if not raw or #raw == 0 then
     CACHE_FAIL_COUNT = math.min(CACHE_FAIL_COUNT + 1, 8)
     CACHE_NEXT_RETRY_AT = now + math.min(opts.max_backoff_s or 300, interval * (2 ^ CACHE_FAIL_COUNT))
-    return
+    return false
+  end
+  if raw == LAST_CACHE_RAW then
+    CACHE_FAIL_COUNT = 0
+    CACHE_NEXT_RETRY_AT = 0
+    return false
   end
   local decoded_ok, data = pcall(wezterm.json_parse, raw)
   if decoded_ok and update_live_titles_from_snapshot(data) then
+    LAST_CACHE_RAW = raw
     CACHE_FAIL_COUNT = 0
     CACHE_NEXT_RETRY_AT = 0
+    return true
   else
     CACHE_FAIL_COUNT = math.min(CACHE_FAIL_COUNT + 1, 8)
     CACHE_NEXT_RETRY_AT = now + math.min(opts.max_backoff_s or 300, interval * (2 ^ CACHE_FAIL_COUNT))
+    return false
   end
 end
 
@@ -377,7 +387,7 @@ local function is_tab_final(tab)
 end
 
 local function notify_new_final_tabs(window, cfg)
-  if not cfg.notify_final_tabs then
+  if not cfg.notify_final_tabs or next(LIVE_FINAL_KEYS) == nil then
     return
   end
   local mux_win = window:mux_window()
@@ -411,8 +421,9 @@ function M.apply_to_config(config, opts)
   local cfg = merge_opts(opts)
 
   wezterm.on("update-status", function(window, _pane)
-    refresh_live_titles_from_cache(cfg)
-    pcall(notify_new_final_tabs, window, cfg)
+    if refresh_live_titles_from_cache(cfg) then
+      pcall(notify_new_final_tabs, window, cfg)
+    end
   end)
 
   wezterm.on("format-tab-title", function(tab, _tabs, _panes, _config, _hover, max_width)

@@ -2509,6 +2509,105 @@ def test_reconcile_launch_cold_starts_terminal_and_lua_wires_close_final(
     assert "run_child_process" not in update_block
 
 
+def test_watch_title_cache_skips_idle_terminal_list_polling_and_lua_throttles_final_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """watch_title_cache must not poll terminal.list on unchanged periodic ticks; Lua gates FINAL scans on cache changes."""
+    from worktree_manager import terminal_bridge_cache, wezterm_lua
+
+    entry_a = {
+        "origin_env_id": "dev:windows",
+        "worktree_id": "steady-rivet-11aa",
+        "machine": "dev",
+        "env": "windows",
+        "is_local": True,
+        "status": "active",
+        "state": "clean",
+        "mux_live": True,
+        "tab_title": "[dev/win] steady-rivet-11aa ✓",
+        "attach_argv": ["psmux", "attach-session", "-t", "wt-steady-rivet-11aa"],
+    }
+    entry_b = {
+        **entry_a,
+        "worktree_id": "bright-gear-22bb",
+        "tab_title": "[dev/win] bright-gear-22bb ✓",
+        "attach_argv": ["psmux", "attach-session", "-t", "wt-bright-gear-22bb"],
+    }
+    # 4 identical ticks followed by 1 tick where a new live mux agent appears.
+    snapshots = [
+        {"ok": True, "entries": [entry_a]},
+        {"ok": True, "entries": [entry_a]},
+        {"ok": True, "entries": [entry_a]},
+        {"ok": True, "entries": [entry_a]},
+        {"ok": True, "entries": [entry_a, entry_b]},
+    ]
+    tick = 0
+    list_calls = 0
+    open_calls: list[str] = []
+
+    def _snap_reader(_project: str, **_kw: Any) -> dict[str, Any]:
+        nonlocal tick
+        idx = min(tick, len(snapshots) - 1)
+        tick += 1
+        return snapshots[idx]
+
+    def _term_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal list_calls
+        if payload["op"] == "list":
+            list_calls += 1
+            panes = [{"pane_id": 1, "tab_id": 1, "window_id": 0, "worktree_id": "steady-rivet-11aa", "tab_title": entry_a["tab_title"]}]
+            return {"ok": True, "panes": panes}
+        if payload["op"] == "open":
+            open_calls.append(str(payload.get("worktree_id") or ""))
+            return {"ok": True, "pane_id": 2}
+        return {"ok": True}
+
+    class _NoopFeed:
+        def __init__(self, _project: str, *, runtime_home: Path | None, action: str = "worktrees-feed") -> None:
+            self._sock: object | None = object()
+            self._runtime_home = runtime_home
+            self._action = action
+
+        def connect(self, **_kw: Any) -> bool:
+            self._sock = object()
+            return True
+
+        def wait_for_commit_or_interval(self, **_kw: Any) -> str:
+            return "interval"
+
+        def close(self) -> None:
+            self._sock = None
+
+    monkeypatch.setattr(terminal_bridge_cache, "_PersistentFeedClient", _NoopFeed)
+    monkeypatch.setattr(terminal_bridge_cache, "_wait_any_feed", lambda _feeds, **_kw: "interval")
+
+    res = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "titles.json",
+        interval_s=0.1,
+        max_iterations=5,
+        snapshot_reader=_snap_reader,
+        sleep_fn=lambda _s, _e: None,
+        auto_open=True,
+        include_remote=False,
+        terminal_caller=_term_caller,
+    )
+    assert res["ok"] is True
+    # Only tick 1 (initial) and tick 5 (entry_b appeared) should query terminal.list.
+    assert list_calls == 2
+    assert open_calls == ["bright-gear-22bb"]
+
+    # Lua skips JSON re-parse on unchanged raw cache and gates FINAL-tab scanning on cache changes.
+    lua = wezterm_lua.render_wezterm_bridge_lua("demo-proj", include_remote=True)
+    assert "LAST_CACHE_RAW" in lua
+    assert "if raw == LAST_CACHE_RAW then" in lua
+    assert "next(LIVE_FINAL_KEYS) == nil" in lua
+    update_block = lua.split('wezterm.on("update-status"', 1)[1].split("end)", 1)[0]
+    assert "if refresh_live_titles_from_cache(cfg) then" in update_block
+
+
+
 
 
 
