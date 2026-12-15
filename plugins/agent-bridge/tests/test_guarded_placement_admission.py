@@ -559,13 +559,17 @@ def test_starting_managed_session_and_live_cli_registration_mutually_exclude_acr
     """Both commit orders between STARTING managed create and live CLI register are mutually exclusive."""
     other_conn = Database(tmp_db.db_path)
     try:
+        dir_a = tmp_path / "order-a"
+        dir_b = tmp_path / "order-b"
+        dir_a.mkdir()
+        dir_b.mkdir()
         # Order A: managed STARTING insert reserves ownership -> CLI registration on separate DB returns 'reserved'.
         target_a = SpawnTarget(
-            type="local", cwd=str(tmp_path), project="example", worktree_id="wt-order-a",
+            type="local", cwd=str(dir_a), project="example", worktree_id="wt-order-a",
             explicit_cwd=True,
         )
         tmp_db.create_session(
-            "managed-starting-a", "a", "example", str(tmp_path), "local", "starting", time.time(),
+            "managed-starting-a", "a", "example", str(dir_a), "local", "starting", time.time(),
             target_json=target_a.to_json(),
             placement_worktree_id="wt-order-a",
         )
@@ -575,7 +579,7 @@ def test_starting_managed_session_and_live_cli_registration_mutually_exclude_acr
             worktree_id="wt-order-a",
             repo="example",
             branch="worktree/wt-order-a",
-            cwd=str(tmp_path),
+            cwd=str(dir_a),
             pid=1111,
             role="worker",
             now=time.time(),
@@ -584,7 +588,7 @@ def test_starting_managed_session_and_live_cli_registration_mutually_exclude_acr
 
         # Order B: CLI live registration commits first -> managed STARTING insert on separate DB raises placement_assigned.
         target_b = SpawnTarget(
-            type="local", cwd=str(tmp_path), project="example", worktree_id="wt-order-b",
+            type="local", cwd=str(dir_b), project="example", worktree_id="wt-order-b",
             explicit_cwd=True,
         )
         cli_b = other_conn.register_live_session(
@@ -593,7 +597,7 @@ def test_starting_managed_session_and_live_cli_registration_mutually_exclude_acr
             worktree_id="wt-order-b",
             repo="example",
             branch="worktree/wt-order-b",
-            cwd=str(tmp_path),
+            cwd=str(dir_b),
             pid=2222,
             role="worker",
             now=time.time(),
@@ -601,7 +605,7 @@ def test_starting_managed_session_and_live_cli_registration_mutually_exclude_acr
         assert cli_b == "live"
         with pytest.raises(PlacementAdmissionError) as blocked:
             tmp_db.create_session(
-                "managed-starting-b", "b", "example", str(tmp_path), "local", "starting",
+                "managed-starting-b", "b", "example", str(dir_b), "local", "starting",
                 time.time(),
                 target_json=target_b.to_json(),
                 placement_worktree_id="wt-order-b",

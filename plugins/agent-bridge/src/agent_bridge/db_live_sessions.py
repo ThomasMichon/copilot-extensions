@@ -322,6 +322,9 @@ class _LiveSessionsMixin(LiveControlsMixin):
                 )
                 conn.execute("DELETE FROM live_session_aliases WHERE alias_session_id=? "
                              "OR target_session_id=?", (session_id, session_id))
+                from .placement_locality import clear_cli_placement_assignment
+
+                clear_cli_placement_assignment(conn, session_id)
                 conn.commit()
                 return True
             except Exception:
@@ -379,6 +382,11 @@ class _LiveSessionsMixin(LiveControlsMixin):
                 "WHERE worktree_id=? AND status='taken-over')",
                 (worktree_id,),
             )
+        from .placement_locality import clear_cli_placement_assignments_for_worktree
+
+        clear_cli_placement_assignments_for_worktree(
+            self, worktree_id, expected_session_id=expected_session_id,
+        )
         return n
 
     def reap_stale_live_sessions(
@@ -513,6 +521,9 @@ class _LiveSessionsMixin(LiveControlsMixin):
         )
         if dead:
             dead_ids = [r["session_id"] for r in dead]
+            from .placement_locality import preserve_expired_cli_assignments_before_purge
+
+            preserve_expired_cli_assignments_before_purge(self, dead_ids)
             self.execute_write(
                 f"DELETE FROM live_messages WHERE session_id IN ({_in(dead_ids)}) AND disposition_json IS NULL "
                 "AND runtime_custody_json IS NULL AND handoff_json IS NULL "

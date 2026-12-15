@@ -230,6 +230,160 @@ async def preflight_anchor_target_before_resolve(
                 raise _refuse()
 
 
+_CLI_ASSIGNMENTS_DDL = (
+    "CREATE TABLE IF NOT EXISTS cli_placement_assignments ("
+    "session_id TEXT PRIMARY KEY, "
+    "worktree_id TEXT, "
+    "cwd TEXT, "
+    "canonical_cwd TEXT, "
+    "machine TEXT, "
+    "venue TEXT, "
+    "updated_at REAL NOT NULL"
+    ")"
+)
+_CLI_ASSIGNMENTS_IDX_DDL = (
+    "CREATE INDEX IF NOT EXISTS idx_cli_placement_assignments_wt "
+    "ON cli_placement_assignments(worktree_id)"
+)
+
+
+def ensure_cli_placement_assignments_table(conn: Any) -> None:
+    """Ensure the durable CLI placement assignment table exists on a writable connection."""
+    conn.execute(_CLI_ASSIGNMENTS_DDL)
+    conn.execute(_CLI_ASSIGNMENTS_IDX_DDL)
+
+
+def sync_cli_placement_assignment_in_tx(
+    conn: Any,
+    session_id: str,
+    *,
+    retired_session_id: str | None = None,
+) -> None:
+    """Record or update durable CLI assignment evidence inside an active registration transaction."""
+    ensure_cli_placement_assignments_table(conn)
+    if retired_session_id and retired_session_id != session_id:
+        conn.execute(
+            "DELETE FROM cli_placement_assignments WHERE session_id=?",
+            (retired_session_id,),
+        )
+    row = conn.execute(
+        "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue, updated_at "
+        "FROM live_sessions WHERE session_id=?",
+        (session_id,),
+    ).fetchone()
+    if row is not None and row["worktree_id"]:
+        conn.execute(
+            "INSERT OR REPLACE INTO cli_placement_assignments "
+            "(session_id, worktree_id, cwd, canonical_cwd, machine, venue, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                row["session_id"],
+                row["worktree_id"],
+                row["cwd"],
+                row["canonical_cwd"],
+                row["machine"],
+                row["venue"],
+                float(row["updated_at"]),
+            ),
+        )
+    else:
+        conn.execute(
+            "DELETE FROM cli_placement_assignments WHERE session_id=?",
+            (session_id,),
+        )
+
+
+def clear_cli_placement_assignment(conn: Any, session_id: str) -> None:
+    """Remove durable assignment evidence on explicit CLI deregistration."""
+    ensure_cli_placement_assignments_table(conn)
+    conn.execute(
+        "DELETE FROM cli_placement_assignments WHERE session_id=?",
+        (session_id,),
+    )
+
+
+def clear_cli_placement_assignments_for_worktree(
+    db: Any,
+    worktree_id: str,
+    *,
+    expected_session_id: str | None = None,
+) -> None:
+    """Remove durable assignment evidence on explicit worktree take-over."""
+    if getattr(db, "_read_only", False):
+        return
+    conn = db._get_conn()
+    with db._write_lock:
+        ensure_cli_placement_assignments_table(conn)
+        if expected_session_id is not None:
+            resolved = db.resolve_live_session_id(expected_session_id)
+            conn.execute(
+                "DELETE FROM cli_placement_assignments "
+                "WHERE worktree_id=? AND session_id IN (?, ?)",
+                (worktree_id, expected_session_id, resolved),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM cli_placement_assignments WHERE worktree_id=?",
+                (worktree_id,),
+            )
+        conn.commit()
+
+
+def preserve_expired_cli_assignments_before_purge(db: Any, dead_ids: list[str]) -> None:
+    """Copy expired CLI rows to durable assignment evidence and drop taken-over rows before purge."""
+    if not dead_ids or getattr(db, "_read_only", False):
+        return
+    placeholders = ",".join("?" * len(dead_ids))
+    conn = db._get_conn()
+    with db._write_lock:
+        ensure_cli_placement_assignments_table(conn)
+        conn.execute(
+            "INSERT OR REPLACE INTO cli_placement_assignments "
+            "(session_id, worktree_id, cwd, canonical_cwd, machine, venue, updated_at) "
+            "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue, updated_at "
+            "FROM live_sessions "
+            f"WHERE status='expired' AND worktree_id IS NOT NULL AND session_id IN ({placeholders})",
+            tuple(dead_ids),
+        )
+        conn.execute(
+            "DELETE FROM cli_placement_assignments "
+            "WHERE session_id IN ("
+            f"SELECT session_id FROM live_sessions WHERE status='taken-over' AND session_id IN ({placeholders})"
+            ")",
+            tuple(dead_ids),
+        )
+        conn.commit()
+
+
+def durable_cli_assignment_session_ids(
+    db: Any,
+    worktree_id: str,
+    *,
+    local_machine: str,
+    foreign_machines: frozenset[str],
+) -> set[str]:
+    """Return local CLI session IDs retained in ``cli_placement_assignments`` for ``worktree_id``."""
+    exec_read = getattr(db, "execute_read", None)
+    if not callable(exec_read):
+        return set()
+    try:
+        rows = exec_read(
+            "SELECT session_id, machine, venue FROM cli_placement_assignments "
+            "WHERE worktree_id = ?",
+            (worktree_id,),
+        )
+    except Exception:
+        return set()
+    out: set[str] = set()
+    for row in rows:
+        if not _is_local_live_row(dict(row), local_machine, foreign_machines=foreign_machines):
+            continue
+        sid = row["session_id"]
+        if isinstance(sid, str) and sid:
+            out.add(sid)
+    return out
+
+
 def find_stale_cli_worktree_candidates(
     db: Any,
     *,
@@ -241,14 +395,15 @@ def find_stale_cli_worktree_candidates(
     live_overrides: Mapping[str, str],
     now: float | None = None,
 ) -> dict[str, set[str]]:
-    """Collect non-fresh local CLI rows (e.g. expired) whose Worktrees head may still block creation."""
+    """Collect non-fresh or purged local CLI rows whose Worktrees head may still block creation."""
     import time
 
     from .db_core import LIVE_SESSION_STALE_SECONDS, live_session_is_fresh
-    from .placement_admission import lexical_path_key
+    from .placement_admission import lexical_path_key, norm_path
 
     ts = time.time() if now is None else float(now)
     stale_by_wt: dict[str, set[str]] = {}
+    fresh_live_ids: set[str] = set()
     if worktree_id:
         for row in db.execute_read(
             "SELECT session_id, status, updated_at, pid, machine, venue FROM live_sessions "
@@ -259,9 +414,28 @@ def find_stale_cli_worktree_candidates(
             if (
                 row["session_id"] not in exclude
                 and _is_local_live_row(r_dict, local_host, foreign_machines=foreign_hosts)
-                and not live_session_is_fresh(r_dict, ts, LIVE_SESSION_STALE_SECONDS)
             ):
-                stale_by_wt.setdefault(worktree_id, set()).add(row["session_id"])
+                if live_session_is_fresh(r_dict, ts, LIVE_SESSION_STALE_SECONDS):
+                    fresh_live_ids.add(row["session_id"])
+                else:
+                    stale_by_wt.setdefault(worktree_id, set()).add(row["session_id"])
+        try:
+            durable_wt_rows = db.execute_read(
+                "SELECT session_id, machine, venue FROM cli_placement_assignments "
+                "WHERE worktree_id = ?",
+                (worktree_id,),
+            )
+        except Exception:
+            durable_wt_rows = []
+        for row in durable_wt_rows:
+            sid = row["session_id"]
+            if (
+                sid
+                and sid not in exclude
+                and sid not in fresh_live_ids
+                and _is_local_live_row(dict(row), local_host, foreign_machines=foreign_hosts)
+            ):
+                stale_by_wt.setdefault(worktree_id, set()).add(sid)
     if target_keys:
         for row in db.execute_read(
             "SELECT session_id, worktree_id, cwd, canonical_cwd, status, updated_at, pid, machine, venue "
@@ -273,8 +447,10 @@ def find_stale_cli_worktree_candidates(
                 not r_wt
                 or row["session_id"] in exclude
                 or not _is_local_live_row(r_dict, local_host, foreign_machines=foreign_hosts)
-                or live_session_is_fresh(r_dict, ts, LIVE_SESSION_STALE_SECONDS)
             ):
+                continue
+            if live_session_is_fresh(r_dict, ts, LIVE_SESSION_STALE_SECONDS):
+                fresh_live_ids.add(row["session_id"])
                 continue
             r_dirs = {
                 d for d in (
@@ -285,13 +461,64 @@ def find_stale_cli_worktree_candidates(
             }
             if r_dirs & target_keys:
                 stale_by_wt.setdefault(r_wt, set()).add(row["session_id"])
+        try:
+            durable_dir_rows = db.execute_read(
+                "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue "
+                "FROM cli_placement_assignments WHERE worktree_id IS NOT NULL",
+            )
+        except Exception:
+            durable_dir_rows = []
+        for row in durable_dir_rows:
+            r_wt = row["worktree_id"]
+            sid = row["session_id"]
+            if (
+                not r_wt
+                or not sid
+                or sid in exclude
+                or sid in fresh_live_ids
+                or not _is_local_live_row(dict(row), local_host, foreign_machines=foreign_hosts)
+            ):
+                continue
+            r_dirs = {
+                d for d in (
+                    lexical_path_key(row["cwd"]),
+                    lexical_path_key(row["canonical_cwd"]),
+                    lexical_path_key(live_overrides.get(sid)),
+                ) if d is not None
+            }
+            if not (r_dirs & target_keys) and row["cwd"] and not row["canonical_cwd"]:
+                resolved_cwd = norm_path(row["cwd"])
+                if resolved_cwd:
+                    r_dirs.add(resolved_cwd)
+            if r_dirs & target_keys:
+                stale_by_wt.setdefault(r_wt, set()).add(sid)
     return stale_by_wt
+
+
+def _prune_concluded_cli_assignments(db: Any, worktree_id: str, session_ids: list[str]) -> None:
+    """Drop concluded durable CLI assignment rows once Worktrees confirms they are no longer head."""
+    import contextlib
+
+    if not session_ids or db is None or getattr(db, "_read_only", False):
+        return
+    placeholders = ",".join("?" * len(session_ids))
+    with contextlib.suppress(Exception):
+        conn = db._get_conn()
+        with db._write_lock:
+            conn.execute(
+                "DELETE FROM cli_placement_assignments "
+                f"WHERE worktree_id=? AND session_id IN ({placeholders}) "
+                "AND session_id NOT IN (SELECT session_id FROM live_sessions)",
+                (worktree_id, *session_ids),
+            )
+            conn.commit()
 
 
 def verify_stale_cli_heads(
     stale_by_wt: Mapping[str, set[str]],
     *,
     head_cache: dict[str, Any] | None = None,
+    db: Any = None,
 ) -> None:
     """Resolve Worktrees heads (reusing ``head_cache``) and refuse pending handoffs or active heads."""
     if not stale_by_wt:
@@ -312,20 +539,26 @@ def verify_stale_cli_heads(
                 worktree_id=check_wt,
                 existing_session_id=getattr(head, "head_session", None),
             )
-        if getattr(head, "active", False) and getattr(head, "head_session", None) in candidates:
+        active_head = getattr(head, "head_session", None) if getattr(head, "active", False) else None
+        if active_head is not None and active_head in candidates:
             raise PlacementAdmissionError(
                 "placement_assigned",
-                f"Workspace {check_wt} has an unconcluded CLI session ({head.head_session}); "
+                f"Workspace {check_wt} has an unconcluded CLI session ({active_head}); "
                 "attach/resume or explicitly end it before creating another",
                 worktree_id=check_wt,
-                existing_session_id=head.head_session,
+                existing_session_id=active_head,
             )
+        if getattr(head, "tracked", False):
+            concluded = [cid for cid in candidates if cid != active_head]
+            if concluded:
+                _prune_concluded_cli_assignments(db, check_wt, concluded)
 
 
 async def verify_stale_cli_heads_async(
     stale_by_wt: Mapping[str, set[str]],
     *,
     head_cache: dict[str, Any] | None = None,
+    db: Any = None,
 ) -> None:
     """Run Worktrees head checks off the async event loop when uncached subprocess calls are needed."""
     import asyncio
@@ -333,9 +566,9 @@ async def verify_stale_cli_heads_async(
     if not stale_by_wt:
         return
     if head_cache is not None and all(wt in head_cache for wt in stale_by_wt):
-        verify_stale_cli_heads(stale_by_wt, head_cache=head_cache)
+        verify_stale_cli_heads(stale_by_wt, head_cache=head_cache, db=db)
         return
-    await asyncio.to_thread(verify_stale_cli_heads, stale_by_wt, head_cache=head_cache)
+    await asyncio.to_thread(verify_stale_cli_heads, stale_by_wt, head_cache=head_cache, db=db)
 
 
 async def check_placement_before_start_async(
@@ -362,7 +595,7 @@ async def check_placement_before_start_async(
         defer_head_check=True,
     )
     if stale:
-        await verify_stale_cli_heads_async(stale, head_cache=head_cache)
+        await verify_stale_cli_heads_async(stale, head_cache=head_cache, db=getattr(manager, "db", None))
 
 
 def v2_record_is_superseded_inactive(rec: Any, db: Any) -> bool:

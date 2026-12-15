@@ -283,6 +283,18 @@ CREATE TABLE IF NOT EXISTS live_session_aliases (
     created_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS cli_placement_assignments (
+    session_id TEXT PRIMARY KEY,
+    worktree_id TEXT,
+    cwd TEXT,
+    canonical_cwd TEXT,
+    machine TEXT,
+    venue TEXT,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cli_placement_assignments_wt
+    ON cli_placement_assignments(worktree_id);
+
 CREATE TABLE IF NOT EXISTS live_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,

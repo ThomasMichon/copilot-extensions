@@ -286,6 +286,13 @@ def known_worktree_session_ids(mgr: Any, worktree_id: str) -> set[str]:
                 sid = row["session_id"]
                 if isinstance(sid, str) and sid:
                     known.add(sid)
+            from .placement_locality import durable_cli_assignment_session_ids
+
+            known.update(
+                durable_cli_assignment_session_ids(
+                    db, worktree_id, local_machine=local_host, foreign_machines=foreign_hosts,
+                )
+            )
         else:
             list_live = getattr(db, "list_fresh_live_sessions", None)
             if callable(list_live):
@@ -852,7 +859,7 @@ def check_placement_before_start(
     )
     if defer_head_check:
         return stale_by_wt
-    verify_stale_cli_heads(stale_by_wt, head_cache=head_cache)
+    verify_stale_cli_heads(stale_by_wt, head_cache=head_cache, db=manager.db)
     return {}
 
 

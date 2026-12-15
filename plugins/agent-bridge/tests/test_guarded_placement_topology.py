@@ -1300,6 +1300,97 @@ async def test_enforce_anchor_policy_async_snapshots_sessions_across_concurrent_
     assert counter["n"] >= 2
 
 
+def test_purged_expired_cli_preserves_durable_assignment_until_concluded_or_explicit_end(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Purging an expired CLI row after 3600s preserves assignment evidence until Worktrees concludes or explicit end."""
+    from fastapi import HTTPException
+
+    from agent_bridge.placement_admission import known_worktree_session_ids
+    from agent_bridge.routes.sessions import _enforce_worktree_head_guard
+    from agent_bridge.worktree_head import HeadInfo
+
+    wt_dir = tmp_path / "wt-purged-cli"
+    wt_dir.mkdir()
+    host = local_machine_key()
+    t0 = 1_700_000_000.0
+
+    assert tmp_db.register_live_session(
+        session_id="cli-purged-1", machine=host, cwd=str(wt_dir),
+        worktree_id="wt-purge-1", repo="example", branch="main", pid=9981, role="worker", now=t0,
+    ) == "live"
+    # Phase 1: expire after lease lapse; Phase 2: purge after 3600s grace window.
+    assert tmp_db.reap_stale_live_sessions(now=t0 + 600.0, pid_alive=lambda _p: False) == 1
+    tmp_db.reap_stale_live_sessions(now=t0 + 5000.0, pid_alive=lambda _p: False)
+    assert tmp_db.get_live_session("cli-purged-1") is None
+
+    mgr = SessionManager(tmp_db)
+    assert "cli-purged-1" in known_worktree_session_ids(mgr, "wt-purge-1")
+
+    monkeypatch.setattr(
+        "agent_bridge.worktree_head.resolve_head",
+        lambda _wid: HeadInfo(
+            active=True, occupied=True, head_session="cli-purged-1", state="active", tracked=True,
+        ),
+    )
+    with pytest.raises(HTTPException) as head_blocked:
+        _enforce_worktree_head_guard("wt-purge-1", mgr)
+    assert head_blocked.value.status_code == 409
+
+    with pytest.raises(PlacementAdmissionError) as wt_blocked:
+        check_placement_before_start(
+            mgr,
+            SpawnTarget(
+                type="local", cwd=str(wt_dir), project="example",
+                worktree_id="wt-purge-1", explicit_cwd=True,
+            ),
+        )
+    assert wt_blocked.value.code == "placement_assigned"
+    assert wt_blocked.value.detail()["existing_session_id"] == "cli-purged-1"
+
+    with pytest.raises(PlacementAdmissionError) as dir_blocked:
+        check_placement_before_start(
+            mgr,
+            SpawnTarget(
+                type="local", cwd=str(wt_dir), project=None,
+                worktree_id=None, explicit_cwd=True,
+            ),
+        )
+    assert dir_blocked.value.code == "placement_assigned"
+    assert dir_blocked.value.detail()["existing_session_id"] == "cli-purged-1"
+    assert dir_blocked.value.detail()["worktree_id"] == "wt-purge-1"
+
+    # Once Worktrees confirms the head concluded, creation is permitted and durable evidence is pruned.
+    monkeypatch.setattr(
+        "agent_bridge.worktree_head.resolve_head",
+        lambda _wid: HeadInfo(
+            active=False, occupied=False, head_session=None, state=None, tracked=True,
+        ),
+    )
+    check_placement_before_start(
+        mgr,
+        SpawnTarget(type="local", cwd=str(wt_dir), project=None, worktree_id=None, explicit_cwd=True),
+    )
+    assert "cli-purged-1" not in known_worktree_session_ids(mgr, "wt-purge-1")
+
+    # Explicit deregistration and explicit take-over both clear durable assignment evidence immediately.
+    wt_dir2 = tmp_path / "wt-purged-cli-2"
+    wt_dir2.mkdir()
+    assert tmp_db.register_live_session(
+        session_id="cli-dereg-1", machine=host, cwd=str(wt_dir2),
+        worktree_id="wt-purge-2", repo="example", branch="main", pid=9982, role="worker", now=t0,
+    ) == "live"
+    assert tmp_db.deregister_live_session("cli-dereg-1") is True
+    assert "cli-dereg-1" not in known_worktree_session_ids(mgr, "wt-purge-2")
+
+    assert tmp_db.register_live_session(
+        session_id="cli-takeover-1", machine=host, cwd=str(wt_dir2),
+        worktree_id="wt-purge-2", repo="example", branch="main", pid=9983, role="worker", now=t0,
+    ) == "live"
+    assert tmp_db.expire_live_sessions_for_worktree("wt-purge-2", now=t0 + 10.0, expected_session_id="cli-takeover-1") == 1
+    assert "cli-takeover-1" not in known_worktree_session_ids(mgr, "wt-purge-2")
+
+
 
 def test_v2_handoff_end_successor_allows_new_key_and_avoids_repeated_dir_key_probes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

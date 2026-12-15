@@ -480,6 +480,7 @@ def register_live_session_atomic(
                             "UPDATE live_sessions SET machine=NULL, worktree_id=NULL, repo=NULL "
                             "WHERE session_id=?", (cur_sid,),
                         )
+                    predecessor: str | None = None
                     if worktree_id is not None:
                         # Bookkeeping, never an admission gate: claim a pending CLI-mode
                         # reservation (its trusted venue too), then fold in a same-process
@@ -501,6 +502,9 @@ def register_live_session_atomic(
                             conn, worktree_id, cur_sid, now=now, existing_conversation=existing is not None,
                         )
                         membership_changed = membership_changed or predecessor is not None
+                    from .placement_locality import sync_cli_placement_assignment_in_tx
+
+                    sync_cli_placement_assignment_in_tx(conn, cur_sid, retired_session_id=predecessor)
                     commit(conn, membership=membership_changed)
                     return "live"
             except Exception:
