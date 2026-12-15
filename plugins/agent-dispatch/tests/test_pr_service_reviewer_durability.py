@@ -48,7 +48,9 @@ class _MiniPRMaster:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.auth_headers_seen: list[str] = []
         self.acknowledged_seq: int = 100
+        self.delivered_seq: int = 100
         self.fail_second_events_page: bool = False
+        self.fail_first_events_reply_after_delivery: bool = False
         self.slow_stream_capabilities: bool = False
         self.events_page_size: int = 16
         self.inventory: dict[str, Any] = {"outcome": "complete", "observed_at": now, "error": ""}
@@ -161,11 +163,27 @@ class _MiniPRMaster:
                     eff_after = owner.acknowledged_seq if after is None else int(after)
                     evs = [e for e in owner.events_queue if int(e["sequence"]) > eff_after]
                     page = evs[: owner.events_page_size]
+                    if page:
+                        owner.delivered_seq = max(owner.delivered_seq, int(page[-1]["sequence"]))
+                    if owner.fail_first_events_reply_after_delivery:
+                        owner.fail_first_events_reply_after_delivery = False
+                        self._send(503, {"error": "events_reply_lost_after_delivery"})
+                        return
                     res = {
                         "status": "active",
                         "registration_id": req["registration_id"],
                         "events": page,
                         "more": len(evs) > len(page),
+                    }
+                elif op == "inspect":
+                    res = {
+                        "status": "active",
+                        "subscription": {
+                            "registration_id": req["registration_id"],
+                            "acknowledged": owner.acknowledged_seq,
+                            "delivered": owner.delivered_seq,
+                            "cancelled": False,
+                        },
                     }
                 elif op == "acknowledge":
                     for e in owner.events_queue:
@@ -665,4 +683,75 @@ def test_local_mcp_side_load_adapter_supports_pr_service_reviewer(
         assert len(out_recovered["steered"]) == 1
     finally:
         server.close()
+
+
+def test_declaration_rejects_credential_command_and_master_config_execution_surface() -> None:
+    from agent_dispatch.pr_reviewer_loops import synthesize_pr_service_reviewer_loop
+    from agent_dispatch.registrar import RegistrarError
+
+    base_decl: dict[str, Any] = {
+        "name": "untrusted-loop",
+        "repo": "gitea.example.test/owner/project",
+        "task_label": "pr-review:project",
+    }
+    for forbidden in (
+        {"credential_command": ["/bin/sh", "-c", "id"]},
+        {"master_config": "/tmp/evil-master.json"},
+        {"ca_file": "/tmp/evil-ca.pem"},
+    ):
+        with pytest.raises(RegistrarError, match="unknown key"):
+            synthesize_pr_service_reviewer_loop(
+                {**base_decl, "pr_service": {"target": "project", "reviewer": "reviewer-bot", **forbidden}}
+            )
+    with pytest.raises(RegistrarError, match="loopback"):
+        synthesize_pr_service_reviewer_loop(
+            {
+                **base_decl,
+                "pr_service": {
+                    "target": "project",
+                    "reviewer": "reviewer-bot",
+                    "url": "https://remote.example.test",
+                },
+            }
+        )
+
+
+def test_lost_first_events_reply_is_detected_via_inspect_and_settled_across_renewal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent_dispatch.install_paths.install_dir", lambda: tmp_path)
+    now = int(time.time())
+    server = _MiniPRMaster(now=now)
+    server.events_queue = [
+        {"sequence": 101, "event_id": "evt-101", "number": 42, "kind": "pr_opened"}
+    ]
+    server.fail_first_events_reply_after_delivery = True
+    try:
+        pr_client = PRServiceClient(PRServiceConnectionConfig(url=server.url), clock=lambda: float(now))
+        dispatch = _MiniDispatchClient()
+        cfg: dict[str, Any] = {
+            "target": "project",
+            "reviewer": "reviewer-bot",
+            "task_label": "pr-review:project",
+            "dispatch_repo": "gitea.example.test/owner/project",
+            "subscription_ttl_seconds": 14400,
+        }
+        # Tick 1: server delivers evt-101 remotely, but response is lost before client saves unacked_event_id.
+        with pytest.raises(PRServiceUnavailableError, match="events_reply_lost_after_delivery"):
+            run_tick(dispatch, cfg, emitter_id="lost-first-src", clock=lambda: float(now), pr_client=pr_client)
+
+        # Tick 2 after TTL expiry: renewal MUST inspect reg-1, observe delivered > acknowledged,
+        # drain + acknowledge evt-101, and only then cancel reg-1!
+        future = now + 14400
+        server.now = future
+        server.inventory["observed_at"] = future
+        run_tick(dispatch, cfg, emitter_id="lost-first-src", clock=lambda: float(future), pr_client=pr_client)
+        ops = [(op, req.get("registration_id")) for op, req in server.calls]
+        assert ("inspect", "reg-1") in ops
+        ack_regs = [(req["registration_id"], req["event_id"]) for op, req in server.calls if op == "acknowledge"]
+        assert ("reg-1", "evt-101") in ack_regs
+        assert ops.index(("acknowledge", "reg-1")) < ops.index(("cancel", "reg-1"))
+    finally:
+        server.close()
+
 

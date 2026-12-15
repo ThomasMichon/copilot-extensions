@@ -657,6 +657,7 @@ def test_emitter_run_tick_integration_and_master_config_loader(
     assert loaded.url == server.url
 
     try:
+        monkeypatch.setenv("AGENT_PULL_REQUESTS_MASTER_CONFIG", str(master_json))
         spec: dict[str, Any] = {
             "id": "project-source",
             "interval_seconds": 30,
@@ -667,7 +668,6 @@ def test_emitter_run_tick_integration_and_master_config_loader(
                 "reviewer": "reviewer-bot",
                 "task_label": "pr-review:project",
                 "dispatch_repo": "gitea.example.test/owner/project",
-                "master_config": str(master_json),
             },
         }
         dispatch = _FakeDispatchClient()

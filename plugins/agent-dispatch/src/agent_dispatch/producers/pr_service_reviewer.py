@@ -14,7 +14,6 @@ import json
 import math
 import re
 import time
-import uuid
 from collections.abc import Callable, Mapping
 from typing import Any
 from urllib.parse import urlsplit
@@ -31,8 +30,22 @@ from ..pr_service_client import (
     validate_inventory,
     validate_service_url,
 )
+from .pr_service_subscription import (
+    MAX_PAGES as MAX_PAGES,
+)
+from .pr_service_subscription import (
+    load_state as _load_state,
+)
+from .pr_service_subscription import (
+    save_state as _save_state,
+)
+from .pr_service_subscription import (
+    settle_unsettled_predecessors as _settle_unsettled_predecessors,
+)
+from .pr_service_subscription import (
+    subscribe_durable as _subscribe_durable,
+)
 
-MAX_PAGES = 50
 _SHA_RE = re.compile(r"^[a-f0-9]{40,64}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _CANONICAL_LANE_RE = re.compile(
@@ -48,9 +61,6 @@ _COMMON_KEYS = frozenset(
         "target",
         "reviewer",
         "url",
-        "credential_command",
-        "ca_file",
-        "master_config",
         "provider",
         "endpoint",
         "expected_repo",
@@ -105,16 +115,12 @@ def _validate_common(cfg: object) -> dict[str, Any]:
     _req_str(cfg, "reviewer")
     url = _opt_str(cfg, "url")
     if url is not None:
-        validate_service_url(url)
-    cred = cfg.get("credential_command")
-    if cred is not None and (
-        not isinstance(cred, list)
-        or not cred
-        or any(not isinstance(item, str) or not item or "\0" in item for item in cred)
-    ):
-        raise ValueError("pr_service_reviewer.credential_command must be a non-empty string list")
-    _opt_str(cfg, "ca_file")
-    _opt_str(cfg, "master_config")
+        clean_url = validate_service_url(url)
+        if not clean_url.startswith("http://127.0.0.1:"):
+            raise ValueError(
+                "pr_service_reviewer.url only accepts loopback http://127.0.0.1:<port>; "
+                "configure authenticated https:// endpoints in host-local master.json"
+            )
     provider = _opt_str(cfg, "provider")
     if provider is not None and provider not in {"github", "gitea"}:
         raise ValueError("pr_service_reviewer.provider must be 'github' or 'gitea'")
@@ -191,9 +197,6 @@ def _client_from_config(
 ) -> PRServiceClient:
     conn = load_connection_config(
         url=_opt_str(cfg, "url"),
-        credential_command=cfg.get("credential_command"),
-        ca_file=_opt_str(cfg, "ca_file"),
-        master_config=_opt_str(cfg, "master_config"),
         timeout_seconds=cfg.get("timeout_seconds"),
     )
     return PRServiceClient(conn, clock=clock)
@@ -220,30 +223,6 @@ def _parse_change_ref(change_ref: str, repo: str) -> int:
     ):
         raise PRServiceUnavailableError("change_ref_outside_emitter_scope")
     return int(number)
-
-
-def _load_state(path: Any) -> dict[str, Any]:
-    if not path.exists():
-        return {"version": 1, "steered": {}, "pending_steers": {}, "unsettled_predecessors": []}
-    try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {"version": 1, "steered": {}, "pending_steers": {}, "unsettled_predecessors": []}
-    if not isinstance(doc, dict) or doc.get("version") != 1:
-        return {"version": 1, "steered": {}, "pending_steers": {}, "unsettled_predecessors": []}
-    if not isinstance(doc.get("steered"), dict):
-        doc["steered"] = {}
-    if not isinstance(doc.get("pending_steers"), dict):
-        doc["pending_steers"] = {}
-    if not isinstance(doc.get("unsettled_predecessors"), list):
-        doc["unsettled_predecessors"] = []
-    return doc
-
-
-def _save_state(path: Any, state: Mapping[str, Any]) -> None:
-    from . import emitter
-
-    emitter._write_receipt_lines(path, [json.dumps(state, sort_keys=True, allow_nan=False)])
 
 
 def _collect_actions(
@@ -638,146 +617,6 @@ def _apply_actions(
         )
         created.append(task)
     return created, steered
-
-
-def _retire_or_park_predecessor(
-    svc: PRServiceClient,
-    target: str,
-    state: dict[str, Any],
-    state_path: Any,
-) -> None:
-    """Keep unsettled predecessor registrations for settlement; cancel already-settled ones."""
-    prev_reg = state.get("registration_id")
-    if not isinstance(prev_reg, str) or not prev_reg:
-        return
-    unacked = state.get("unacked_event_id")
-    if isinstance(unacked, str) and unacked:
-        unsettled: list[dict[str, str]] = state.setdefault("unsettled_predecessors", [])
-        if not any(
-            isinstance(item, Mapping) and item.get("registration_id") == prev_reg
-            for item in unsettled
-        ):
-            unsettled.append({"registration_id": prev_reg, "event_id": unacked})
-        state.pop("unacked_event_id", None)
-        _save_state(state_path, state)
-        return
-    try:
-        svc.cancel(target, registration_id=prev_reg)
-    except PRServiceUnavailableError:
-        pass
-
-
-def _settle_unsettled_predecessors(
-    svc: PRServiceClient,
-    target: str,
-    state: dict[str, Any],
-    state_path: Any,
-) -> None:
-    """Acknowledge and cancel predecessor registrations once reconciliation succeeds."""
-    unsettled = state.get("unsettled_predecessors")
-    if not isinstance(unsettled, list) or not unsettled:
-        return
-    remaining: list[dict[str, str]] = []
-    for item in unsettled:
-        if not isinstance(item, Mapping):
-            continue
-        pred_id = item.get("registration_id")
-        ev_id = item.get("event_id")
-        if not isinstance(pred_id, str) or not pred_id or not isinstance(ev_id, str) or not ev_id:
-            continue
-        try:
-            svc.acknowledge(target, registration_id=pred_id, event_id=ev_id)
-        except PRServiceHttpError as exc:
-            if exc.code not in {"repository_registration_not_found", "repository_history_gap"}:
-                remaining.append({"registration_id": pred_id, "event_id": ev_id})
-                continue
-        except PRServiceUnavailableError:
-            remaining.append({"registration_id": pred_id, "event_id": ev_id})
-            continue
-        try:
-            svc.cancel(target, registration_id=pred_id)
-        except PRServiceUnavailableError:
-            pass
-    state["unsettled_predecessors"] = remaining
-    _save_state(state_path, state)
-
-
-def _subscribe_durable(
-    svc: PRServiceClient,
-    target: str,
-    *,
-    emitter_id: str,
-    ttl: int,
-    after: int | None,
-    now: int,
-    state: dict[str, Any],
-    state_path: Any,
-) -> tuple[str, int, int | None, bool]:
-    """Persist subscription request intent before sending and checkpoint immediately on return."""
-    _retire_or_park_predecessor(svc, target, state, state_path)
-    pending = state.get("pending_subscribe")
-    if (
-        isinstance(pending, Mapping)
-        and isinstance(pending.get("request_id"), str)
-        and pending["request_id"]
-        and type(pending.get("ttl")) is int
-        and pending.get("after") in (None, after)
-    ):
-        req_id = str(pending["request_id"])
-        eff_ttl = int(pending["ttl"])
-        eff_after = pending.get("after") if type(pending.get("after")) is int else None
-    else:
-        req_id = f"dispatch:{emitter_id}:{uuid.uuid4().hex[:12]}"
-        eff_ttl = ttl
-        eff_after = after
-        state["pending_subscribe"] = {
-            "request_id": req_id,
-            "ttl": eff_ttl,
-            "after": eff_after,
-        }
-        _save_state(state_path, state)
-
-    gap_reset = False
-    try:
-        sub = svc.subscribe(target, request_id=req_id, ttl=eff_ttl, after=eff_after)
-    except PRServiceHttpError as exc:
-        if exc.code == "repository_history_gap" and eff_after is not None:
-            req_id = f"dispatch:{emitter_id}:{uuid.uuid4().hex[:12]}"
-            state["pending_subscribe"] = {"request_id": req_id, "ttl": ttl, "after": None}
-            _save_state(state_path, state)
-            sub = svc.subscribe(target, request_id=req_id, ttl=ttl, after=None)
-            gap_reset = True
-        else:
-            raise
-
-    reg_id, exp_int, sub_cursor = _extract_subscription(sub, now=now, ttl=eff_ttl)
-    state.pop("pending_subscribe", None)
-    state["registration_id"] = reg_id
-    state["request_id"] = req_id
-    state["expires_at"] = exp_int
-    if sub_cursor is not None and (gap_reset or state.get("cursor") is None):
-        state["cursor"] = sub_cursor
-    # Checkpoint returned registration BEFORE downstream events/reconcile/create work.
-    _save_state(state_path, state)
-    return reg_id, exp_int, sub_cursor, gap_reset
-
-
-def _extract_subscription(sub: Mapping[str, Any], *, now: int, ttl: int) -> tuple[str, int, int | None]:
-    inner = sub.get("subscription")
-    row = inner if isinstance(inner, Mapping) else sub
-    reg_id = row.get("registration_id")
-    if not isinstance(reg_id, str) or not reg_id:
-        raise PRServiceUnavailableError("invalid_subscription_response")
-    expires_at = row.get("expires_at")
-    exp_int = int(expires_at) if type(expires_at) is int else (now + ttl)
-    cursor: int | None = None
-    if type(row.get("acknowledged")) is int:
-        cursor = int(row["acknowledged"])
-    elif isinstance(sub.get("baseline"), Mapping) and type(sub["baseline"].get("cursor")) is int:
-        cursor = int(sub["baseline"]["cursor"])
-    elif type(sub.get("cursor")) is int:
-        cursor = int(sub["cursor"])
-    return reg_id, exp_int, cursor
 
 
 def run_tick(

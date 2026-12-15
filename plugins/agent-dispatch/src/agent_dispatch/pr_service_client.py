@@ -605,6 +605,11 @@ class PRServiceClient:
     ) -> dict[str, Any]:
         return self.request(target, "cancel", {"registration_id": registration_id}, deadline=deadline)
 
+    def inspect(
+        self, target: str, *, registration_id: str, deadline: float | None = None,
+    ) -> dict[str, Any]:
+        return self.request(target, "inspect", {"registration_id": registration_id}, deadline=deadline)
+
     def next_actions(
         self,
         target: str,

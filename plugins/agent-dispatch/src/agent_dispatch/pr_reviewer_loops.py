@@ -25,9 +25,6 @@ _PR_SERVICE_KEYS = frozenset(
         "target",
         "reviewer",
         "url",
-        "credential_command",
-        "ca_file",
-        "master_config",
         "provider",
         "endpoint",
         "expected_repo",
@@ -111,9 +108,6 @@ def synthesize_pr_service_reviewer_loop(data: Mapping[str, Any]) -> dict[str, An
     }
     for key in (
         "url",
-        "credential_command",
-        "ca_file",
-        "master_config",
         "provider",
         "endpoint",
         "expected_repo",
