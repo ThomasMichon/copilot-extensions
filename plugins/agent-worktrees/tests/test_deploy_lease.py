@@ -544,8 +544,6 @@ def test_post_journal_recheck_strict_release_isolated_promote_and_overlay_retire
     # 4. Overlay retirement on lease expiry/release with no standing override:
     #    promoted_acquisition_contexts() retires ledger-owned settings.local.json before acquisition.
     checkout = tmp_path / "managed-checkout"
-    (checkout / ".git" / "info").mkdir(parents=True)
-    (checkout / ".git" / "info" / "exclude").write_text("", encoding="utf-8")
     settings_local = checkout / ".github" / "copilot" / "settings.local.json"
     settings_local.parent.mkdir(parents=True)
     settings_local.write_text(json.dumps({"customKey": "keep-me"}), encoding="utf-8")
