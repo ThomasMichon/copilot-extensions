@@ -505,7 +505,10 @@ def _promoted_overlay_context(
                     allowed.append(persistent_path)
                 receipt_path = footprint_root / "marketplace-manifest.json"
                 if os.path.lexists(receipt_path) and not _is_link_or_junction(receipt_path):
-                    receipt = read_json(receipt_path)
+                    try:
+                        receipt = read_json(receipt_path)
+                    except (InstallationContextError, OSError, ValueError):
+                        receipt = None
                     if (
                         isinstance(receipt, Mapping)
                         and _property(receipt, "source_commit") == commit

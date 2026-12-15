@@ -1757,13 +1757,14 @@ is_verified_promoted_overlay_dir() {
             fi
             receipt_path="$footprint_root/marketplace-manifest.json"
             if [[ -f "$receipt_path" && ! -L "$receipt_path" ]]; then
-                json_optional_string_into r_commit "$receipt_path" source_commit
-                json_optional_string_into r_tree "$receipt_path" source_tree
-                if [[ "$r_commit" == "$commit" && "$r_tree" == "$tree" ]] &&
-                    _resolve_safe_promoted_rel_dir resolved_mp "$footprint_root" "marketplace" true; then
-                    if paths_equal "$declared" "$resolved_mp"; then
-                        exit 0
-                    fi
+                if (
+                    json_optional_string_into r_commit "$receipt_path" source_commit
+                    json_optional_string_into r_tree "$receipt_path" source_tree
+                    [[ "$r_commit" == "$commit" && "$r_tree" == "$tree" ]] &&
+                        _resolve_safe_promoted_rel_dir resolved_mp "$footprint_root" "marketplace" true &&
+                        paths_equal "$declared" "$resolved_mp"
+                ) 2>/dev/null; then
+                    exit 0
                 fi
             fi
             if [[ -d "$footprint_root/generations" && ! -L "$footprint_root/generations" && -d "$declared" && ! -L "$declared" ]] &&

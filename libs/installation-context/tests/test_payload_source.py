@@ -561,6 +561,20 @@ def test_constant_marketplace_receipt_and_pipeline_state_branches(
     )
     assert resolved_receipt["source"]["canonical"] == "github:example/copilot-extensions"
 
+    # Malformed optional marketplace-manifest.json must not discard validated manifest targets.
+    copilot_m, payload_m, project_m, _dur_m, footprint_m, env_m = _setup_promoted_overlay_case(
+        tmp_path / "malformed-receipt",
+    )
+    (footprint_m / "marketplace-manifest.json").write_text("{", encoding="utf-8")
+    resolved_malformed = context_module.resolve_payload_source(
+        payload_root=payload_m,
+        plugin_id="agent-worktrees",
+        copilot_home=copilot_m,
+        project_root=project_m,
+        environment=env_m,
+    )
+    assert resolved_malformed["source"]["canonical"] == "github:example/copilot-extensions"
+
     # Branch 2: promoted checkout validated via .github/release-pipeline-state.json.
     p_root = tmp_path / "pipeline"
     p_home = p_root / "home"
