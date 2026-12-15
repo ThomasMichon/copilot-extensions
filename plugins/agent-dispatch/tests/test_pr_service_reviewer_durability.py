@@ -1198,4 +1198,188 @@ def test_predecessor_draining_persists_prefix_progress_across_deadline_limited_t
         server.close()
 
 
+def test_real_dispatch_client_enforces_absolute_deadline_on_trickled_headers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    from agent_dispatch.client import DispatchClient
+
+    monkeypatch.setattr("agent_dispatch.install_paths.install_dir", lambda: tmp_path)
+    now = int(time.time())
+    server = _MiniPRMaster(now=now)
+    server.actions = [
+        {
+            "pr": 14,
+            "action": "initial_verdict",
+            "reason": "author_create",
+            "actor": "reviewer-bot",
+            "actor_role": "reviewer",
+            "candidate": {"head": "e" * 40, "base": "b" * 40},
+            "cause": {"event_id": "ev-14", "since": now - 5},
+            "observed_at": now,
+            "expires_at": now + 200_000,
+        }
+    ]
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(4)
+    port = sock.getsockname()[1]
+    stop_flag = threading.Event()
+
+    def serve_trickled_headers() -> None:
+        while not stop_flag.is_set():
+            sock.settimeout(0.2)
+            try:
+                conn, _ = sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(1.0)
+                try:
+                    conn.recv(4096)
+                except OSError:
+                    pass
+                header_lines = [b"HTTP/1.1 200 OK\r\n"] + [
+                    f"X-Trickle-{i}: val\r\n".encode("ascii") for i in range(80)
+                ]
+                for line in header_lines:
+                    if stop_flag.is_set():
+                        return
+                    try:
+                        conn.sendall(line)
+                    except OSError:
+                        break
+                    time.sleep(0.05)
+
+    t = threading.Thread(target=serve_trickled_headers, daemon=True)
+    t.start()
+    try:
+        pr_client = PRServiceClient(
+            PRServiceConnectionConfig(url=server.url, timeout_seconds=10.0),
+            clock=lambda: float(now),
+        )
+        cfg: dict[str, Any] = {
+            "target": "project",
+            "reviewer": "reviewer-bot",
+            "task_label": "pr-review:project",
+            "dispatch_repo": "gitea.example.test/owner/project",
+            "timeout_seconds": 0.5,
+        }
+        with DispatchClient(f"http://127.0.0.1:{port}", timeout=10.0) as real_client:
+            started = time.monotonic()
+            with pytest.raises(PRServiceUnavailableError) as exc_info:
+                run_tick(
+                    real_client, cfg, emitter_id="trickle-hdr-coord",
+                    clock=lambda: float(now), pr_client=pr_client,
+                )
+            elapsed = time.monotonic() - started
+            assert exc_info.value.code == "pr_service_deadline_exceeded"
+            assert elapsed < 1.5
+    finally:
+        stop_flag.set()
+        sock.close()
+        t.join(timeout=2)
+        server.close()
+
+
+def test_active_subscription_backlog_recovers_across_deadline_limited_ticks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent_dispatch.install_paths.install_dir", lambda: tmp_path)
+    now = int(time.time())
+    server = _MiniPRMaster(now=now)
+    server.events_page_size = 1
+    server.events_queue = [
+        {"sequence": 101, "event_id": "evt-101", "number": 1, "kind": "pr_opened"},
+        {"sequence": 102, "event_id": "evt-102", "number": 2, "kind": "pr_opened"},
+        {"sequence": 103, "event_id": "evt-103", "number": 3, "kind": "pr_opened"},
+    ]
+    server.actions = [
+        {
+            "pr": 1,
+            "action": "initial_verdict",
+            "reason": "author_create",
+            "actor": "reviewer-bot",
+            "actor_role": "reviewer",
+            "candidate": {"head": "1" * 40, "base": "b" * 40},
+            "cause": {"event_id": "evt-103", "since": now - 5},
+            "observed_at": now,
+            "expires_at": now + 200_000,
+        }
+    ]
+    try:
+        mono = [100.0]
+        pr_client = PRServiceClient(
+            PRServiceConnectionConfig(url=server.url, timeout_seconds=5.0),
+            clock=lambda: float(now),
+            monotonic=lambda: mono[0],
+        )
+        dispatch = _MiniDispatchClient()
+        # Same fixed 0.5s tick budget across every tick (never increased!).
+        cfg: dict[str, Any] = {
+            "target": "project",
+            "reviewer": "reviewer-bot",
+            "task_label": "pr-review:project",
+            "dispatch_repo": "gitea.example.test/owner/project",
+            "timeout_seconds": 0.5,
+        }
+        # First exhaust deadline AFTER page 1 on tick 1 (0.2s -> page 1 ok, 0.6s -> page 2 times out!),
+        # then verify subsequent ticks with the exact same 0.5s budget resume from saved events_cursor
+        # without rereading evt-101, reconcile, and acknowledge all the way through evt-103!
+        orig_events = pr_client.events
+        call_num = [0]
+
+        def paced_events(target: str, **kwargs: Any) -> dict[str, Any]:
+            call_num[0] += 1
+            if call_num[0] == 2:
+                # Exhaust the 0.5s deadline right inside page 2's svc.events() call!
+                mono[0] += 0.4
+                return orig_events(target, **kwargs)
+            out = orig_events(target, **kwargs)
+            if call_num[0] == 1:
+                # Leave 0.3s (> half of 0.5s) after page 1 so tick 1 attempts page 2.
+                mono[0] += 0.2
+            else:
+                # Subsequent ticks burn 0.3s per page (> half of 0.5s), triggering bounded-prefix
+                # reconcile & acknowledge while keeping total work inside the 0.5s budget.
+                mono[0] += 0.3
+            return out
+
+        monkeypatch.setattr(pr_client, "events", paced_events)
+
+        # Tick 1: subscribes, fetches page 1 (evt-101), then exhausts deadline during page 2!
+        with pytest.raises(PRServiceUnavailableError) as exc1:
+            run_tick(
+                dispatch, cfg, emitter_id="active-backlog-src",
+                clock=lambda: float(now), pr_client=pr_client,
+            )
+        assert exc1.value.code == "pr_service_deadline_exceeded"
+        assert server.acknowledged_seq == 100
+
+        # Tick 2 (same 0.5s budget!): resumes from after=101 -> drains evt-102, reconciles & acks evt-102!
+        res2 = run_tick(
+            dispatch, cfg, emitter_id="active-backlog-src",
+            clock=lambda: float(now), pr_client=pr_client,
+        )
+        assert res2["reconciled"] is True
+        assert server.acknowledged_seq == 102
+        assert len(dispatch.tasks) == 1
+
+        # Tick 3 (same 0.5s budget!): resumes from after=102 -> drains evt-103, reconciles & acks evt-103!
+        res3 = run_tick(
+            dispatch, cfg, emitter_id="active-backlog-src",
+            clock=lambda: float(now), pr_client=pr_client,
+        )
+        assert res3["reconciled"] is True
+        assert server.acknowledged_seq == 103
+        # Verify the server never had to re-serve page 1 (after=None only appeared once)!
+        event_afters = [req.get("after") for op, req in server.calls if op == "events"]
+        assert event_afters == [None, 101, 102]
+    finally:
+        server.close()
+
+
 

@@ -789,6 +789,7 @@ def run_tick(
             expires_at = int(state.get("expires_at") or 0)
             renew_margin = min(600, max(60, ttl // 12))
             has_pending_sub = isinstance(state.get("pending_subscribe"), Mapping)
+            more_events = False
             if (
                 has_pending_sub
                 or not isinstance(reg_id, str)
@@ -808,12 +809,17 @@ def run_tick(
                     deadline=deadline,
                 )
                 ack_event_id = None
+                state.pop("events_cursor", None)
                 if sub_cursor is not None and next_cursor is None:
                     next_cursor = sub_cursor
                 needs_reconcile = True
 
             try:
-                page_cursor: int | None = None
+                page_cursor: int | None = (
+                    int(state["events_cursor"])
+                    if type(state.get("events_cursor")) is int
+                    else None
+                )
                 for _ in range(MAX_PAGES):
                     ev_page = svc.events(
                         target,
@@ -833,10 +839,19 @@ def run_tick(
                             if isinstance(last_page_ev.get("event_id"), str) and last_page_ev["event_id"]:
                                 ack_event_id = last_page_ev["event_id"]
                                 state["unacked_event_id"] = ack_event_id
-                                _save_state(state_path, state)
                             if type(last_page_ev.get("sequence")) is int:
                                 page_cursor = int(last_page_ev["sequence"])
+                                state["events_cursor"] = page_cursor
+                                next_cursor = page_cursor
+                            _save_state(state_path, state)
                     if not ev_page.get("more"):
+                        more_events = False
+                        break
+                    more_events = True
+                    # Reserve half the tick budget for reconciliation + prefix acknowledgement
+                    # so a deep backlog reconciles and advances in bounded prefixes instead of
+                    # exhausting the deadline before acknowledging anything.
+                    if events_received and (deadline - svc._monotonic()) <= tick_budget * 0.5:
                         break
             except PRServiceHttpError as exc:
                 if exc.code in {"repository_history_gap", "repository_registration_not_found"}:
@@ -846,6 +861,7 @@ def run_tick(
                             state["unacked_event_id"] = last_ev["event_id"]
                             _save_state(state_path, state)
                     state.pop("pending_subscribe", None)
+                    state.pop("events_cursor", None)
                     reg_id, _exp, sub_cursor, _gap = _subscribe_durable(
                         svc,
                         target,
@@ -860,6 +876,7 @@ def run_tick(
                     ack_event_id = None
                     next_cursor = sub_cursor
                     needs_reconcile = True
+                    more_events = False
                     events_received = []
                 else:
                     raise
@@ -879,6 +896,7 @@ def run_tick(
                 or (now - last_baseline >= baseline_interval)
             )
         else:
+            more_events = False
             if require_sub:
                 raise PRServiceUnavailableError("pr_service_subscriptions_unsupported")
             should_reconcile = True
@@ -904,7 +922,8 @@ def run_tick(
                 monotonic=svc._monotonic,
                 use_progress=True,
             )
-            state["last_baseline_at"] = now
+            if not more_events:
+                state["last_baseline_at"] = now
             state.pop("reconcile_pending", None)
             state.pop("reconcile_progress", None)
             _save_state(state_path, state)
@@ -919,6 +938,8 @@ def run_tick(
                     deadline=deadline,
                 )
                 state.pop("unacked_event_id", None)
+                if not more_events:
+                    state.pop("events_cursor", None)
         if type(next_cursor) is int:
             state["cursor"] = next_cursor
         _save_state(state_path, state)
