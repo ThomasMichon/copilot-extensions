@@ -1,0 +1,9 @@
+{
+  "comment": "Add opt-in Win32-OpenSSH ForceCommand command initializer to agent-ssh gateway_sshd",
+  "changes": [
+    {
+      "plugin": "agent-ssh",
+      "type": "minor"
+    }
+  ]
+}

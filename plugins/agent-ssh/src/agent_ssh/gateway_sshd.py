@@ -26,12 +26,19 @@ from agent_procutil import JobHandle, no_window_kwargs, spawn_sync_in_kill_on_cl
 from dropin_registry import atomic_write_text
 
 from . import gateway_authorization as authorization
-from . import gateway_native, gateway_profile, gateway_provider, ssh_profile
+from . import (
+    gateway_native,
+    gateway_profile,
+    gateway_provider,
+    ssh_profile,
+    windows_command_init,
+)
 from .file_lock import exclusive_file_lock
 
 DIRECTORY_UPDATE_CAPABILITY = "gateway-native-ingress-directory-v1"
 FOREGROUND_CAPABILITY = "gateway-native-ingress-foreground-v1"
 NATIVE_MEMBERSHIP_CAPABILITY = "gateway-native-ingress-membership-v1"
+WINDOWS_COMMAND_INIT_CAPABILITY = "gateway-native-ingress-windows-command-init-v1"
 Document = dict[str, Any]
 
 
@@ -200,8 +207,10 @@ def load(path: Path) -> Document:
     value = gateway_native._decode(gateway_provider._read(path))
     native = type(value.get("version")) is int and value["version"] == 2
     fields = (_FIELDS - {"policy", "directory"}) | {"native_gateway"} if native else _FIELDS
+    has_command_shell = "command_shell" in value
+    expected_fields = fields | {"command_shell"} if has_command_shell else fields
     if (
-        set(value) != fields
+        set(value) != expected_fields
         or value["schema"] != "agent-ssh.gateway-native-ingress"
         or type(value["version"]) is not int or value["version"] not in (1, 2)
     ):
@@ -214,6 +223,11 @@ def load(path: Path) -> Document:
             raise ValueError("Native Gateway descriptor differs from the configured target")
     for field in fields - {"schema", "version", "machine", "environment", "port", "native_gateway"}:
         value[field] = _absolute(value[field])
+    if has_command_shell:
+        if value["environment"] != "windows":
+            raise ValueError("command_shell is supported only for Windows native Gateway ingress")
+        validated_shell = windows_command_init.validate_shell(value["command_shell"])
+        value["command_shell"] = _absolute(validated_shell)
     if value["environment"] != _environment():
         raise ValueError("Native Gateway ingress environment differs from this host")
     return value
@@ -467,6 +481,7 @@ def require_foreground_support() -> None:
 def start(
     config: Document, *, update: object | None = None,
     preparation: Preparation | None = None,
+    command_shell: Path | str | None = None,
 ) -> ForegroundIngress:
     """Give the selected Windows lifetime owner custody of its foreground sshd.
 
@@ -474,6 +489,12 @@ def start(
     No detached process, registration, outbound profile or credential is created.
     """
     require_foreground_support()
+    selected_shell = command_shell if command_shell is not None else config.get("command_shell")
+    extra_args: list[str] = []
+    if selected_shell is not None:
+        validated = _absolute(windows_command_init.validate_shell(selected_shell))
+        _executable(validated)
+        extra_args = ["-o", "ForceCommand=" + windows_command_init.force_command(validated)]
     _check_endpoint(config)
     options = {} if preparation is None else {"preparation": preparation}
     target = prepare(config, **options) if update is None else prepare_update(config, update, **options)
@@ -483,7 +504,7 @@ def start(
     if len(str(cwd)) >= 260:
         cwd = Path(cwd.anchor)
     process, job = spawn_sync_in_kill_on_close_job(
-        [str(config["sshd"]), "-D", "-e", "-f", str(target)],
+        [str(config["sshd"]), "-D", "-e", "-f", str(target), *extra_args],
         require_job=True, allow_breakaway=False, cwd=cwd,
         stdin=subprocess.DEVNULL, env=_process_environment(), **no_window_kwargs(),
     )
