@@ -9,8 +9,6 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any, cast
 
-from agent_bridge import adopted_turn
-
 from .actor import SessionActor, SessionState
 from .session_view import deserialize_spawn_target
 
@@ -266,73 +264,22 @@ class _FacadeOpsMixin:
                 return False
             else:
                 return True
-        client = getattr(driver, "acp_client", None) if driver is not None else None
-        marked = (
-            session_id in facade._adopted_hosts
-            or bool(getattr(client, "adopted_hosted_turn", False))
+        from .adopted_reconcile import (
+            clear_adopted_turn_mark,
+            has_unsettled_adopted_turn,
+            probe_adopted_turn_state,
         )
-        if not marked:
+
+        if actor.snapshot().state is SessionState.STOPPED:
+            clear_adopted_turn_mark(facade, session_id)
+            return False
+        client = getattr(driver, "acp_client", None) if driver is not None else None
+        if not has_unsettled_adopted_turn(facade, session_id, client=client):
             return False
 
-        # Inspect using authenticated v2 far-side inspection for real SessionHostClient
-        # attachments (which carry no legacy v1 _inspection_credential), or a test double's inspect().
-        connected = getattr(driver, "_connected", None) if driver is not None else None
-        attachment = getattr(connected, "attachment", None) if connected is not None else None
-        hc = getattr(attachment, "client", attachment) if attachment is not None else None
-        observed: dict[str, Any] | None = None
-        from agent_remote_driver.session_host.client import SessionHostClient
-
-        if isinstance(hc, SessionHostClient) and connected is not None:
-            record = facade._registry.get(session_id)
-            reg = getattr(connected, "registration", None)
-            tunnel = getattr(connected, "tunnel", None)
-            if record is not None and reg is not None and tunnel is not None:
-                from agent_bridge.session_host import far_side_client
-                from agent_remote_driver.session_host import host_auth
-
-                try:
-                    auth = host_auth.HostAuth(
-                        key=bytes.fromhex(record.secret_hex),
-                        sid=reg.session_id,
-                        launch_id=reg.launch_id,
-                    )
-                    expected = host_auth.HostIdentity(
-                        port=reg.remote_port,
-                        host_pid=reg.host_pid,
-                        host_start_ticks=str(reg.host_start_ticks),
-                        boot_id=reg.boot_id,
-                    )
-                    observed = await far_side_client.inspect(
-                        tunnel.local_host,
-                        tunnel.local_port,
-                        auth,
-                        expected,
-                        timeout=adopted_turn.INSPECT_TIMEOUT_S,
-                    )
-                except Exception:
-                    observed = None
-        elif hc is not None and callable(getattr(hc, "inspect", None)):
-            try:
-                raw_obs = await hc.inspect(timeout=adopted_turn.INSPECT_TIMEOUT_S)
-                if isinstance(raw_obs, dict):
-                    observed = raw_obs
-            except Exception:
-                observed = None
-
-        state: bool | None = None
-        if isinstance(observed, dict) and observed.get("state") == "responsive":
-            snap = observed.get("snapshot") or {}
-            val = snap.get("turn_in_flight")
-            if val is True:
-                state = True
-            elif val is False and snap.get("turn_tracking_reliable") is True:
-                state = False
-
+        state = await probe_adopted_turn_state(facade, session_id, actor)
         if state is False:
-            facade._adopted_hosts.discard(session_id)
-            if client is not None:
-                with contextlib.suppress(Exception):
-                    client.adopted_hosted_turn = False
+            clear_adopted_turn_mark(facade, session_id, client=client)
             return False
         return True
 
@@ -642,6 +589,12 @@ class _FacadeOpsMixin:
                 return_exceptions=True,
             )
             reattached += sum(1 for item in outcomes if item is True)
+            if reattached > 0:
+                from .adopted_reconcile import inspect_adopted_hosts_due
+
+                for settled_sid in await inspect_adopted_hosts_due(facade):
+                    facade._schedule_pending_drain(settled_sid)
+                    facade._schedule_managed_message_drain(settled_sid)
 
         legacy_reattach = getattr(facade._legacy, "reattach_session_hosts", None)
         if callable(legacy_reattach):

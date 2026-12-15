@@ -485,7 +485,9 @@ async def test_round2_facade_contracts_permissions_model_mcp_events_resume_drain
     await facade2.stop_session("v2-rich", force=True, reap_host=False)
     new_perm = lambda *_a: None  # noqa: E731
     resumed = await facade2.resume_session("v2-rich", permission_callback=new_perm)
-    assert resumed.status is SessionStatus.IDLE
+    # _RawHost has no inspect() capability, so fail-closed adopted-turn projection
+    # reports RUNNING until a Host reliably confirms turn_in_flight=False.
+    assert resumed.status is SessionStatus.RUNNING
     assert facade2._acp_driver_config_for("v2-rich").permission_callback is new_perm
 
     await facade2.shutdown_core_v2()

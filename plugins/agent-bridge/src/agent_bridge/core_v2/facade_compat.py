@@ -476,9 +476,13 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
 
     def heartbeat_work_pending(self) -> bool:
         """Report whether legacy OR active/due ``core_v2`` sessions require heartbeat ticks."""
+        from .adopted_reconcile import has_any_adopted_hosts
+
         facade = cast("CoreV2SessionFacade", self)
         legacy_fn = getattr(facade._legacy, "heartbeat_work_pending", None)
         if callable(legacy_fn) and bool(legacy_fn()):
+            return True
+        if has_any_adopted_hosts(facade):
             return True
         # Cheap query excluding dormant stopped sessions with background recovery disabled.
         with facade._registry._lock:
@@ -500,13 +504,18 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         return False
 
     async def refresh_host_reapable(self) -> None:
-        """Run legacy reapable refresh plus coalesced ``core_v2`` managed-message backstop."""
+        """Run legacy reapable refresh plus ``core_v2`` adopted-turn & managed-message backstops."""
+        from .adopted_reconcile import inspect_adopted_hosts_due
+
         facade = cast("CoreV2SessionFacade", self)
         legacy_fn = getattr(facade._legacy, "refresh_host_reapable", None)
         if callable(legacy_fn):
             await legacy_fn()
         if facade._closed or facade._is_draining():
             return
+        for sid in await inspect_adopted_hosts_due(facade):
+            facade._schedule_pending_drain(sid)
+            facade._schedule_managed_message_drain(sid)
         db = facade._legacy_db()
         if db is None:
             return
