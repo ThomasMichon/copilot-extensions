@@ -509,7 +509,7 @@ async def test_reattach_respects_exhausted_deadline_and_cancels_probes_on_cancel
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exhausted recovery timeout defers inspection to heartbeat; cancelling inspection cancels probes."""
-    from agent_bridge.core_v2 import facade_ops
+    import time as _time
 
     probe_started = asyncio.Event()
     probe_cancelled = asyncio.Event()
@@ -528,10 +528,10 @@ async def test_reattach_respects_exhausted_deadline_and_cancels_probes_on_cancel
     host = _BlockingHost(turn_in_flight=True, turn_tracking_reliable=True)
     facade, _transport, _sent = _build_facade(tmp_path, host, sid="v2-budget-cancel")
     try:
-        # Advance facade_ops clock past deadline once attachment finishes so
+        # Advance monotonic clock past deadline once attachment finishes so
         # remaining_budget == 0.0 and inspection is deferred to the heartbeat.
         clock = [100.0]
-        monkeypatch.setattr(facade_ops.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(_time, "monotonic", lambda: clock[0])
         orig_attach = facade._engine._reconciler._attach_fn
 
         async def _slow_attach(*a: Any, **kw: Any) -> Any:
