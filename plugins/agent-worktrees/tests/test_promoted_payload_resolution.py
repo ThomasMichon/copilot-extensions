@@ -729,3 +729,100 @@ def test_ledger_owned_stale_overlay_follows_switched_machine_override_and_genera
         assert bridge_dir == (gen_mp / "plugins" / "agent-bridge").resolve()
         assert bridge_dir is not None
         assert reconcile.payload_version(bridge_dir) == "0.22.7-dev1"
+
+    # 3. Same-footprint AND external generation-pin mismatches (repo pins gen-1 while footprint selects gen-2) fail closed.
+    gen2_mp = gen_root / "generations" / "gen-2" / "marketplace"
+    _write_json(
+        gen2_mp / "plugins" / "agent-bridge" / "plugin.json",
+        {"name": "agent-bridge", "version": "0.22.8-dev1", "runtimeScope": "universal"},
+    )
+    _write_json(
+        gen2_mp / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": "copilot-extensions",
+            "plugins": [{"name": "agent-bridge", "source": "./plugins/agent-bridge"}],
+        },
+    )
+    _write_json(
+        gen_root / "promoted-footprint.json",
+        {
+            "schema": "copilot-extensions.promoted-footprint",
+            "version": 1,
+            "kind": "local-promotion",
+            "source_commit": "e" * 40,
+            "source_tree": "f" * 40,
+            "generation_dir": "generations/gen-2",
+            "marketplace_dir": "generations/gen-2/marketplace",
+        },
+    )
+    # External mismatch (machine on footprint_a, repo pins gen_root/gen-1 while gen_root selects gen-2):
+    with pytest.raises(PromotedOverrideError, match="does not match resolved promoted marketplace"):
+        with _promoted_payload.promoted_marketplace_scope(
+            home=home, copilot_home=copilot_home, repo_dir=repo_gen
+        ):
+            pass
+    # Same-footprint mismatch (machine on gen_root selecting gen-2, repo manually pins gen_root/gen-1):
+    _write_override_file(home, gen_root)
+    with pytest.raises(PromotedOverrideError, match="does not match resolved promoted marketplace"):
+        with _promoted_payload.promoted_marketplace_scope(
+            home=home, copilot_home=copilot_home, repo_dir=repo_gen
+        ):
+            pass
+
+
+def test_installation_updates_inventory_validates_promoted_marketplace_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """update --inventory (installation_updates.inventory) validates the promoted marketplace once."""
+    import contextlib
+    from collections.abc import Iterator
+
+    from plugin_resolve.promoted_override import resolve_leased_promoted_marketplace_override
+    from agent_worktrees import _promoted_payload, installation_updates
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+
+    footprint = _make_promoted_footprint(
+        tmp_path / "promoted",
+        plugins={
+            "agent-worktrees": {"version": "1.47.2-dev1", "runtimeScope": "universal"},
+            "agent-bridge": {"version": "0.22.8-dev1", "runtimeScope": "universal"},
+            "agent-dispatch": {"version": "0.28.7-dev1", "runtimeScope": "universal"},
+        },
+    )
+    _write_override_file(home, footprint)
+    monkeypatch.setattr(
+        update_runtime,
+        "_registered_plugin_targets",
+        lambda: {
+            "agent-worktrees": update_runtime._RegisteredPluginTarget(
+                None, update_runtime._PluginActivation.ACTIVE
+            ),
+            "agent-bridge": update_runtime._RegisteredPluginTarget(
+                None, update_runtime._PluginActivation.ACTIVE
+            ),
+            "agent-dispatch": update_runtime._RegisteredPluginTarget(
+                None, update_runtime._PluginActivation.ACTIVE
+            ),
+        },
+    )
+
+    calls = 0
+
+    @contextlib.contextmanager
+    def _counting_resolve(*args: object, **kwargs: object) -> Iterator[object]:
+        nonlocal calls
+        calls += 1
+        with resolve_leased_promoted_marketplace_override(*args, **kwargs) as ov:  # type: ignore[arg-type]
+            yield ov
+
+    monkeypatch.setattr(
+        _promoted_payload, "resolve_leased_promoted_marketplace_override", _counting_resolve
+    )
+    installation_updates.inventory()
+    assert calls == 1

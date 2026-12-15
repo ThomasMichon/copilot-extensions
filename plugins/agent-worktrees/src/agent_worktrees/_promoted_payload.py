@@ -104,7 +104,7 @@ def _is_ledger_owned_overlay(
 def _external_repo_marketplace(
     repo_dir: Path, active: PromotedMarketplaceOverride, *, suite_root: Path
 ) -> Path | None:
-    """Return an operator-selected repo local marketplace outside ``active``, if any."""
+    """Return an operator-selected repo local marketplace differing from ``active``, if any."""
     try:
         repo_settings = read_repo_settings(repo_dir)
     except (OSError, ValueError):
@@ -115,12 +115,10 @@ def _external_repo_marketplace(
     if local_mp is None:
         return None
     try:
-        if local_mp.resolve(strict=False).is_relative_to(
-            active.footprint_root.resolve(strict=False)
-        ):
+        if _same_path(local_mp, active.marketplace_dir):
             return None
     except OSError:
-        return None
+        pass
     if _is_ledger_owned_overlay(repo_dir, local_mp, suite_root=suite_root):
         return None
     return local_mp
@@ -187,7 +185,7 @@ def promoted_marketplace_scope(
                 machine_root = override.footprint_root
                 candidate_root = _external_promoted_root(external)
                 try:
-                    override = stack.enter_context(
+                    resolved_external = stack.enter_context(
                         resolve_leased_promoted_marketplace_override(
                             explicit=candidate_root, root=suite_root
                         )
@@ -198,6 +196,19 @@ def promoted_marketplace_scope(
                         f"{external} outside active promoted footprint "
                         f"{machine_root}: {exc}"
                     ) from exc
+                if resolved_external is None or not _same_path(
+                    resolved_external.marketplace_dir, external
+                ):
+                    actual = (
+                        resolved_external.marketplace_dir
+                        if resolved_external is not None
+                        else None
+                    )
+                    raise PromotedOverrideError(
+                        f"Repository {repo_dir} pins marketplace {external}, which does "
+                        f"not match resolved promoted marketplace {actual}"
+                    )
+                override = resolved_external
         token = _ACTIVE_SCOPE.set(
             _ScopeEntry(key=key, active=override is not None, override=override)
         )

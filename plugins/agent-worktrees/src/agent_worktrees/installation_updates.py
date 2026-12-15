@@ -105,6 +105,10 @@ def _can_update_payload(step: update_runtime_plan.RuntimeUpdateStep) -> bool:
     )
 
 
+from ._promoted_payload import scoped_promoted_marketplace as _scoped_promoted_marketplace
+
+
+@_scoped_promoted_marketplace(lambda: reconcile._home(), lambda: reconcile._copilot_home())
 def inventory() -> dict[str, Any]:
     from .project_update_controller import delegation_capability
     from .update_driver_cli import (
