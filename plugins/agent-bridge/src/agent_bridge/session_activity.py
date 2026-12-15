@@ -712,13 +712,13 @@ def _has_live_continuation(client: Any) -> bool:
     """True when an out-of-turn / auto-woken native continuation is running (excludes foreground prompt)."""
     if client is None or bool(getattr(client, "_prompt_in_flight", False)):
         return False
-    tracker = getattr(client, "_activity", None)
     sub_attr = getattr(client, "_subagent_attr", None)
-    return bool(
-        getattr(tracker, "native_turn_active", False)
-        or getattr(sub_attr, "native_turn_active", False)
-        or getattr(client, "_out_of_turn_open", False)
-    )
+    if sub_attr is not None and hasattr(sub_attr, "native_turn_active"):
+        native_active = bool(sub_attr.native_turn_active)
+    else:
+        tracker = getattr(client, "_activity", None)
+        native_active = bool(getattr(tracker, "native_turn_active", False))
+    return bool(native_active or getattr(client, "_out_of_turn_open", False))
 
 
 @dataclass(frozen=True)

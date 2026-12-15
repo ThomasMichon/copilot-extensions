@@ -1436,6 +1436,12 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
     assert q_nt.quiescent is False and "out_of_turn_continuation" in q_nt.busy_reasons
     with pytest.raises(SessionBusyError):
         await f_nt2.stop_session(sid_nt, force=False, reap_host=True, if_quiescent=True)
+    # Live session.idle clears the restored native_turn_active flag -> quiescent again!
+    c_nt2._acp_session_id = f"acp-{sid_nt}"
+    c_nt2._subagent_attr.handle_raw_event({
+        "sessionId": f"acp-{sid_nt}", "type": "session.idle", "data": {},
+    })
+    assert evaluate_session_quiescence(f_nt2.get_session(sid_nt), f_nt2).quiescent is True
 
     # 13. Ordinary foreground prompt (_prompt_in_flight=True) does NOT block explicit non-forced stop/exact-end!
     c_nt2._prompt_in_flight = True
