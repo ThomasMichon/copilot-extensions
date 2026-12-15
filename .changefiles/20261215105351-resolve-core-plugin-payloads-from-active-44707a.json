@@ -1,0 +1,9 @@
+{
+  "comment": "Resolve core plugin payloads from active promoted-footprint marketplace override during update and reconciliation",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

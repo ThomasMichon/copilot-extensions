@@ -345,11 +345,11 @@ def _update_in_plugin_steps(args: argparse.Namespace) -> int:
         if phase == "payloads":
             return 0
 
-    plugin_dir = _core_helper("_find_installed_plugin_dir", _find_installed_plugin_dir)()
-    if not plugin_dir:
-        output.err("Cannot find installed plugin directory")
-        output.err("Expected at ~/.copilot/installed-plugins/copilot-extensions/agent-worktrees/")
-        _events.record("payload_refresh", plugin_ref, "installed payload missing")
+    from ._promoted_payload import resolve_update_plugin_dir
+    plugin_dir, override_err = resolve_update_plugin_dir(_core_helper("_find_installed_plugin_dir", _find_installed_plugin_dir))
+    if override_err or not plugin_dir:
+        output.err(override_err or "Cannot find installed plugin directory\nExpected at ~/.copilot/installed-plugins/copilot-extensions/agent-worktrees/")
+        _events.record("payload_refresh", plugin_ref, override_err or "installed payload missing")
         return 1
 
     output.info(f"Plugin source: {plugin_dir}")

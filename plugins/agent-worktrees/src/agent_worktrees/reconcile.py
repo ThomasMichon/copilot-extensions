@@ -367,23 +367,15 @@ def read_installed_plugins() -> list[str]:
 # --------------------------------------------------------------------------
 
 def installed_payload_dir(name: str) -> Path | None:
-    """Locate an installed plugin payload (marketplace or _direct layout)."""
-    mkt = _copilot_home() / "installed-plugins" / MARKETPLACE / name
-    if (mkt / "plugin.json").is_file():
-        return mkt
-    direct = _copilot_home() / "installed-plugins" / "_direct"
-    if direct.is_dir():
-        for d in sorted(direct.iterdir()):
-            data = _read_json(d / "plugin.json")
-            if data and data.get("name") == name:
-                return d
-    return None
+    """Locate an installed plugin payload (promoted override, marketplace, or _direct)."""
+    from ._promoted_payload import installed_payload_dir as _resolve
+    return _resolve(name, home=_home(), copilot_home=_copilot_home(), marketplace=MARKETPLACE)
 
 
 def core_installed_payload_dir(name: str) -> Path | None:
     """Locate only the canonical copilot-extensions marketplace payload."""
-    payload = _copilot_home() / "installed-plugins" / MARKETPLACE / name
-    return payload if (payload / "plugin.json").is_file() else None
+    from ._promoted_payload import core_installed_payload_dir as _resolve
+    return _resolve(name, home=_home(), copilot_home=_copilot_home(), marketplace=MARKETPLACE)
 
 
 def payload_version(plugin_dir: Path) -> str | None:
