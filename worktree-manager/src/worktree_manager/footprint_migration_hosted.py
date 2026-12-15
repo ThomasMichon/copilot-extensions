@@ -20,7 +20,6 @@ classified as a hosted session.
 
 from __future__ import annotations
 
-import ctypes as _ctypes
 import json
 import os
 import re
@@ -31,6 +30,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .footprint_migration_process_env import (
+    read_process_context as read_process_context,
+    read_process_env as read_process_env,
+)
 from .footprint_migration_processes import (
     ProcessInfo,
     _Launch,
@@ -41,6 +44,7 @@ from .footprint_migration_processes import (
 )
 from .footprint_migration_state import build_map, suite_root
 
+ContextReader = Callable[[ProcessInfo], tuple[Mapping[str, str], int] | None]
 EnvReader = Callable[[ProcessInfo], Mapping[str, str] | None]
 
 LAUNCHER_SUFFIXES = ("", ".ps1", ".cmd", ".bat", ".sh", ".exe")
@@ -266,6 +270,34 @@ def _unwrap_cmd_launcher(
     return None, ()
 
 
+def _command_errors_mcp_args(launch: _Launch) -> Sequence[str] | None:
+    """Extract forwarded ``agent-mcp`` args from a ``command-errors.pyz`` runtime-gate launch."""
+    if launch.script is None or launch.module is not None:
+        return None
+    normalized = launch.script.replace("\\", "/").casefold()
+    name = normalized.rsplit("/", 1)[-1]
+    rest: Sequence[str]
+    if name == "command-errors.pyz":
+        rest = launch.args
+    elif normalized.endswith("/.runtime-bootstrap/runtime_launcher.py") and launch.args:
+        archive = launch.args[0].replace("\\", "/").rsplit("/", 1)[-1].casefold()
+        if archive != "command-errors.pyz":
+            return None
+        rest = launch.args[1:]
+    else:
+        return None
+    if (
+        len(rest) >= 5
+        and rest[0] == "run"
+        and rest[1] == _MCP_LAUNCHER
+        and rest[2] == "agent-mcp-runtime"
+        and rest[3] in _MCP_MODULES
+        and rest[4] == "--"
+    ):
+        return rest[5:]
+    return None
+
+
 def _mcp_bridge_verb_and_args(
     process: ProcessInfo, launch: _Launch,
 ) -> tuple[str, tuple[str, ...], bool] | None:
@@ -276,13 +308,17 @@ def _mcp_bridge_verb_and_args(
         if launch.module in _MCP_MODULES:
             candidate_args = launch.args
     elif launch.script is not None:
-        normalized = launch.script.replace("\\", "/").casefold()
-        name = normalized.rsplit("/", 1)[-1]
-        if (
-            name in (_MCP_LAUNCHER, f"{_MCP_LAUNCHER}-script.py")
-            or normalized.endswith(_MCP_MAIN_SUFFIX)
-        ):
-            candidate_args = launch.args
+        gate_args = _command_errors_mcp_args(launch)
+        if gate_args is not None:
+            candidate_args = gate_args
+        else:
+            normalized = launch.script.replace("\\", "/").casefold()
+            name = normalized.rsplit("/", 1)[-1]
+            if (
+                name in (_MCP_LAUNCHER, f"{_MCP_LAUNCHER}-script.py")
+                or normalized.endswith(_MCP_MAIN_SUFFIX)
+            ):
+                candidate_args = launch.args
     else:
         argv0_name = launch.argv0.replace("\\", "/").rsplit("/", 1)[-1].casefold()
         if any(argv0_name == _MCP_LAUNCHER + ext for ext in LAUNCHER_SUFFIXES):
@@ -498,143 +534,6 @@ def _mapping_is_stateless(
     return True
 
 
-_PEB_PROCESS_PARAMETERS_OFFSET_64 = 0x20
-_PARAMS_ENVIRONMENT_OFFSET_64 = 0x80
-_PARAMS_ENVIRONMENT_SIZE_OFFSET_64 = 0x3F0
-_MAX_ENVIRONMENT_BYTES = 512 * 1024
-
-
-class _ProcessBasicInformation(_ctypes.Structure):
-    _fields_ = [
-        ("exit_status", _ctypes.c_void_p),
-        ("peb_base_address", _ctypes.c_void_p),
-        ("affinity_mask", _ctypes.c_size_t),
-        ("base_priority", _ctypes.c_void_p),
-        ("unique_process_id", _ctypes.c_size_t),
-        ("inherited_from_unique_process_id", _ctypes.c_size_t),
-    ]
-
-
-def _read_windows_process_env(
-    pid: int, *, expected_start: int | None,
-) -> dict[str, str] | None:
-    if sys.platform != "win32" or _ctypes.sizeof(_ctypes.c_void_p) != 8:
-        return None
-    from ctypes import wintypes as _wintypes
-
-    from .windows_daemon_observation import _close, _native
-
-    try:
-        native = _native()
-    except OSError:
-        return None
-    kernel = native.k
-    handle = kernel.OpenProcess(0x1010, False, pid)
-    if not handle:
-        return None
-    try:
-        if expected_start is not None:
-            try:
-                actual = str(native.identity(handle, pid).start_time)
-            except Exception:  # noqa: BLE001 - fail closed on identity mismatch/error
-                return None
-            if actual != str(expected_start):
-                return None
-        is_wow64 = _wintypes.BOOL(False)
-        kernel.IsWow64Process.argtypes = [_wintypes.HANDLE, _ctypes.POINTER(_wintypes.BOOL)]
-        kernel.IsWow64Process.restype = _wintypes.BOOL
-        if not kernel.IsWow64Process(handle, _ctypes.byref(is_wow64)) or is_wow64.value:
-            return None
-        query = _ctypes.WinDLL("ntdll").NtQueryInformationProcess
-        query.argtypes = [
-            _ctypes.c_void_p, _ctypes.c_uint32, _ctypes.c_void_p,
-            _ctypes.c_uint32, _ctypes.POINTER(_ctypes.c_uint32),
-        ]
-        query.restype = _ctypes.c_int32
-        pbi = _ProcessBasicInformation()
-        returned = _ctypes.c_uint32()
-        if query(handle, 0, _ctypes.byref(pbi), _ctypes.sizeof(pbi), _ctypes.byref(returned)) != 0:
-            return None
-        if not pbi.peb_base_address:
-            return None
-        kernel.ReadProcessMemory.argtypes = [
-            _wintypes.HANDLE, _ctypes.c_void_p, _ctypes.c_void_p,
-            _ctypes.c_size_t, _ctypes.POINTER(_ctypes.c_size_t),
-        ]
-        kernel.ReadProcessMemory.restype = _wintypes.BOOL
-        params_ptr = _ctypes.c_void_p()
-        read = _ctypes.c_size_t()
-        if not kernel.ReadProcessMemory(
-            handle, pbi.peb_base_address + _PEB_PROCESS_PARAMETERS_OFFSET_64,
-            _ctypes.byref(params_ptr), _ctypes.sizeof(params_ptr), _ctypes.byref(read),
-        ) or not params_ptr.value:
-            return None
-        env_ptr = _ctypes.c_void_p()
-        env_size = _ctypes.c_size_t()
-        if not kernel.ReadProcessMemory(
-            handle, params_ptr.value + _PARAMS_ENVIRONMENT_OFFSET_64,
-            _ctypes.byref(env_ptr), _ctypes.sizeof(env_ptr), _ctypes.byref(read),
-        ) or not env_ptr.value:
-            return None
-        if not kernel.ReadProcessMemory(
-            handle, params_ptr.value + _PARAMS_ENVIRONMENT_SIZE_OFFSET_64,
-            _ctypes.byref(env_size), _ctypes.sizeof(env_size), _ctypes.byref(read),
-        ):
-            return None
-        byte_count = min(int(env_size.value), _MAX_ENVIRONMENT_BYTES)
-        if byte_count <= 0 or byte_count % 2:
-            return None
-        buffer = _ctypes.create_string_buffer(byte_count)
-        if not kernel.ReadProcessMemory(
-            handle, env_ptr.value, buffer, byte_count, _ctypes.byref(read),
-        ):
-            return None
-        usable = int(read.value) - (int(read.value) % 2)
-        try:
-            text = buffer.raw[:usable].decode("utf-16-le")
-        except UnicodeError:
-            return None
-        end = text.find("\x00\x00")
-        if end != -1:
-            text = text[:end]
-        result: dict[str, str] = {}
-        for item in text.split("\x00"):
-            if "=" in item and not item.startswith("="):
-                key, value = item.split("=", 1)
-                result[key] = value
-        return result
-    finally:
-        try:
-            _close(native, handle)
-        except OSError:
-            pass
-
-
-def read_process_env(process: ProcessInfo) -> Mapping[str, str] | None:
-    """Read a live process's environment block; ``None`` when unavailable or mismatched."""
-    if sys.platform == "win32":
-        return _read_windows_process_env(process.pid, expected_start=process.started)
-    if sys.platform.startswith("linux"):
-        proc_dir = Path(f"/proc/{process.pid}")
-        try:
-            if process.started is not None:
-                stat_text = (proc_dir / "stat").read_text(encoding="utf-8", errors="replace")
-                actual = int(stat_text[stat_text.rindex(")") + 2 :].split()[19])
-                if actual != process.started:
-                    return None
-            raw = (proc_dir / "environ").read_bytes()
-        except (OSError, ValueError, IndexError):
-            return None
-        env: dict[str, str] = {}
-        for item in raw.split(b"\0"):
-            if b"=" not in item:
-                continue
-            key, value = item.split(b"=", 1)
-            env[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
-        return env
-    return None
-
-
 def _env_get(env: Mapping[str, str], name: str) -> str | None:
     if name in env:
         return env[name]
@@ -652,10 +551,12 @@ def _effective_mcp_homes(
     """Return the effective ``AGENT_MCP_HOME`` root(s) for a process, or ``None`` if ambiguous."""
     raw = _env_get(env, "AGENT_MCP_HOME")
     if raw:
-        expanded = _expand_path(raw, home)
-        if not expanded.is_absolute():
+        # Match agent_mcp.home.default_home_dir(): AGENT_MCP_HOME is literal path text
+        # (never '~'-expanded), so relative values like '~/tenant' depend on unknown cwd.
+        candidate = Path(raw)
+        if not candidate.is_absolute():
             return None
-        return (expanded,)
+        return (candidate,)
     legacy = home / ".agent-mcp"
     if is_wrapper:
         # A launcher wrapper may run runtime-gate into either footprint.
@@ -665,17 +566,32 @@ def _effective_mcp_homes(
 
 def _resolve_mcp_config_candidates(
     target: str, home: Path, mcp_homes: Sequence[Path],
-) -> tuple[list[Path], list[Path]]:
-    """Return ``(candidates, watched_dirs)`` for ``target``; empty ``candidates`` fails closed."""
+) -> tuple[list[Path], list[Path], list[Path]]:
+    """Return ``(candidates, watched_dirs, startup_checked_dirs)``; empty candidates fail closed."""
     if bool(Path(target).suffix) or os.sep in target or "/" in target:
-        candidate = _select_repository_bridge(_expand_path(target, home))
+        expanded = _expand_path(target, home)
+        candidate = _select_repository_bridge(expanded)
         if not candidate.is_absolute() or not candidate.is_file():
-            return [], [candidate.parent] if candidate.is_absolute() else []
-        return [candidate], [candidate.parent]
+            return [], ([candidate.parent] if candidate.is_absolute() else []), []
+        watched = [candidate.parent]
+        startup_dirs: list[Path] = []
+        # If legacy .github/agents/<name> was named, also guard the canonical sibling dir
+        # in case a stateful canonical config was deleted after process startup.
+        if (
+            expanded.suffix.casefold() in _CONFIG_EXTS
+            and expanded.parent.name == "agents"
+            and expanded.parent.parent.name == ".github"
+        ):
+            canonical_dir = (
+                expanded.parent.parent.parent / ".copilot-extensions" / "agent-mcp" / "agents"
+            )
+            watched.append(canonical_dir)
+            startup_dirs.append(canonical_dir)
+        return [candidate], watched, startup_dirs
     # Bare bridge name: only user-space ``<mcp_home>/bridges`` is authoritative (priority #1);
     # never fall back to installed-plugin globs that a live workspace marketplace could shadow.
     if Path(target).name != target or target in (".", ".."):
-        return [], []
+        return [], [], []
     bridge_dirs = [mcp_home / "bridges" for mcp_home in mcp_homes]
     hits = [
         bridge_dir / f"{target}{ext}"
@@ -683,7 +599,7 @@ def _resolve_mcp_config_candidates(
         for ext in _CONFIG_EXTS
         if (bridge_dir / f"{target}{ext}").is_file()
     ]
-    return hits, bridge_dirs
+    return hits, bridge_dirs, bridge_dirs
 
 
 _StatKey = tuple[str, int, int, int]
@@ -707,6 +623,7 @@ class _VerdictEntry:
     expires_at: float
     fingerprint: tuple[_StatKey, ...]
     watched_paths: tuple[Path, ...]
+    max_mtime_ns: int
 
 
 @dataclass
@@ -716,8 +633,8 @@ class _BackoffEntry:
 
 
 @dataclass
-class _EnvEntry:
-    env: Mapping[str, str] | None
+class _ContextEntry:
+    context: tuple[Mapping[str, str], int] | None
     expires_at: float
 
 
@@ -726,7 +643,9 @@ class HostedSessionCache:
 
     Reuses parsed verdicts across 0.5-second drain census polls with bounded
     freshness TTL, exact stat-fingerprint invalidation on config/override/dir
-    changes, and exponential backoff on persistently unresolved targets.
+    changes, startup-mtime freshness checks (so bridges whose config or
+    overrides changed after startup stay held), and exponential backoff on
+    persistently unresolved targets.
     """
 
     def __init__(
@@ -737,17 +656,17 @@ class HostedSessionCache:
         backoff_max: float = 8.0,
         max_entries: int = 256,
         monotonic: Callable[[], float] = time.monotonic,
-        env_reader: EnvReader | None = None,
+        context_reader: ContextReader | None = None,
     ) -> None:
         self._ttl = ttl_seconds
         self._backoff_base = backoff_base
         self._backoff_max = backoff_max
         self._max_entries = max_entries
         self._monotonic = monotonic
-        self._env_reader = env_reader
+        self._context_reader = context_reader
         self._verdicts: dict[tuple[Any, ...], _VerdictEntry] = {}
         self._backoffs: dict[tuple[Any, ...], _BackoffEntry] = {}
-        self._envs: dict[tuple[int, int | None], _EnvEntry] = {}
+        self._contexts: dict[tuple[int, int | None], _ContextEntry] = {}
         self._default_roots: dict[str, tuple[Path, ...]] = {}
 
     def _evict_if_full(self, mapping: dict[Any, Any]) -> None:
@@ -767,19 +686,30 @@ class HostedSessionCache:
         self._default_roots[key] = roots
         return roots
 
-    def read_env(
-        self, process: ProcessInfo, env_reader: EnvReader | None = None,
-    ) -> Mapping[str, str] | None:
-        reader = env_reader or self._env_reader or read_process_env
+    def read_context(
+        self,
+        process: ProcessInfo,
+        *,
+        context_reader: ContextReader | None = None,
+        env_reader: EnvReader | None = None,
+    ) -> tuple[Mapping[str, str], int] | None:
         now = self._monotonic()
         key = (process.pid, process.started)
-        cached = self._envs.get(key)
+        cached = self._contexts.get(key)
         if cached is not None and now < cached.expires_at:
-            return cached.env
-        env = reader(process)
-        self._evict_if_full(self._envs)
-        self._envs[key] = _EnvEntry(env, now + self._ttl)
-        return env
+            return cached.context
+        if context_reader is not None:
+            ctx = context_reader(process)
+        elif env_reader is not None:
+            env = env_reader(process)
+            ctx = (env, time.time_ns()) if env is not None else None
+        elif self._context_reader is not None:
+            ctx = self._context_reader(process)
+        else:
+            ctx = read_process_context(process)
+        self._evict_if_full(self._contexts)
+        self._contexts[key] = _ContextEntry(ctx, now + self._ttl)
+        return ctx
 
     def check_mcp_bridge(
         self,
@@ -791,6 +721,7 @@ class HostedSessionCache:
         home: Path,
         migrated_roots: Sequence[Path] | None = None,
         env_reader: EnvReader | None = None,
+        context_reader: ContextReader | None = None,
     ) -> bool:
         target = _extract_mcp_target(verb, verb_args)
         if target is None:
@@ -800,10 +731,11 @@ class HostedSessionCache:
         backoff = self._backoffs.get(backoff_key)
         if backoff is not None and now < backoff.next_retry_at:
             return False
-        env = self.read_env(process, env_reader=env_reader)
-        if env is None:
+        ctx = self.read_context(process, context_reader=context_reader, env_reader=env_reader)
+        if ctx is None:
             self._record_backoff(backoff_key, now)
             return False
+        env, started_epoch_ns = ctx
         mcp_homes = _effective_mcp_homes(env, home, is_wrapper=is_wrapper)
         if mcp_homes is None:
             self._record_backoff(backoff_key, now)
@@ -816,8 +748,10 @@ class HostedSessionCache:
         entry = self._verdicts.get(verdict_key)
         if entry is not None and now < entry.expires_at:
             if _stat_fingerprint(entry.watched_paths) == entry.fingerprint:
-                return entry.verdict
-        verdict, watched, resolved = _evaluate_mcp_bridge(target, home, mcp_homes, roots)
+                return entry.verdict and entry.max_mtime_ns < started_epoch_ns
+        verdict, watched, resolved, max_mtime_ns = _evaluate_mcp_bridge(
+            target, home, mcp_homes, roots,
+        )
         if not resolved:
             self._record_backoff(backoff_key, now)
             return False
@@ -828,8 +762,10 @@ class HostedSessionCache:
             expires_at=now + self._ttl,
             fingerprint=_stat_fingerprint(watched),
             watched_paths=tuple(watched),
+            max_mtime_ns=max_mtime_ns,
         )
-        return verdict
+        # Retain holders when relevant config/override declarations changed at or after startup.
+        return verdict and max_mtime_ns < started_epoch_ns
 
     def _record_backoff(self, key: tuple[Any, ...], now: float) -> None:
         existing = self._backoffs.get(key)
@@ -848,20 +784,36 @@ class HostedSessionCache:
         )
 
 
+def _mtime_ns_if_exists(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return -1
+    except OSError:
+        return sys.maxsize
+
+
 def _evaluate_mcp_bridge(
     target: str, home: Path, mcp_homes: Sequence[Path], migrated_roots: Sequence[Path],
-) -> tuple[bool, list[Path], bool]:
-    """Return ``(is_stateless, watched_paths, target_resolved)``."""
-    candidates, watched_dirs = _resolve_mcp_config_candidates(target, home, mcp_homes)
+) -> tuple[bool, list[Path], bool, int]:
+    """Return ``(is_stateless, watched_paths, target_resolved, max_declaration_mtime_ns)``."""
+    candidates, watched_dirs, startup_dirs = _resolve_mcp_config_candidates(
+        target, home, mcp_homes,
+    )
     if not candidates:
-        return False, watched_dirs, False
+        return False, watched_dirs, False, sys.maxsize
     override_dirs = [mcp_home / "overrides" for mcp_home in mcp_homes]
     watched: list[Path] = [*watched_dirs, *override_dirs]
+    max_mtime = max(
+        (_mtime_ns_if_exists(path) for path in (*startup_dirs, *override_dirs)),
+        default=-1,
+    )
     for path in candidates:
         watched.append(path)
+        max_mtime = max(max_mtime, _mtime_ns_if_exists(path))
         data = _read_mapping(path)
         if data is None or not _mapping_is_stateless(data, path, home, migrated_roots):
-            return False, watched, True
+            return False, watched, True, max_mtime
         oid = _overlay_id(data, path)
         if not oid:
             continue
@@ -871,13 +823,14 @@ def _evaluate_mcp_bridge(
                 watched.append(opath)
                 if not opath.exists():
                     continue
+                max_mtime = max(max_mtime, _mtime_ns_if_exists(opath))
                 overlay = _read_mapping(opath)
                 # CatalogSnapshotStore resolves relative override paths against the original config.
                 if overlay is None or not _mapping_is_stateless(
                     overlay, path, home, migrated_roots,
                 ):
-                    return False, watched, True
-    return True, watched, True
+                    return False, watched, True, max_mtime
+    return True, watched, True, max_mtime
 
 
 def hosted_session(
@@ -887,17 +840,19 @@ def hosted_session(
     migrated_roots: Sequence[Path] | None = None,
     cache: HostedSessionCache | None = None,
     env_reader: EnvReader | None = None,
+    context_reader: ContextReader | None = None,
 ) -> bool:
     """Whether ``process`` belongs to a hosted Copilot session's launch chain.
 
     The multiplexer server, the pane and launch-command shells, the session-host
     archive, the ``agent_worktrees.normalized_backend`` session wrapper,
     stateless ``agent-mcp bridge``/``forward`` stdio MCP servers (including
-    their ``pwsh``/``sh``/``cmd.exe`` launcher parents), and the Copilot CLI
-    end only with the session. Only the program the process runs counts (its
-    image, invoked path, script or module; the Copilot CLI by the name its
-    command line invokes, since a self-updated CLI runs from a renamed image),
-    never its arguments: ``agent-worktrees run -- psmux ...`` or
+    their ``pwsh``/``sh``/``cmd.exe`` launcher parents and ``command-errors.pyz``
+    runtime-gate archive), and the Copilot CLI end only with the session. Only
+    the program the process runs counts (its image, invoked path, script or
+    module; the Copilot CLI by the name its command line invokes, since a
+    self-updated CLI runs from a renamed image), never its arguments:
+    ``agent-worktrees run -- psmux ...`` or
     ``agent-worktrees run -- ... normalized_backend`` is a state writer. The
     session's hooks and commands resolve the selected footprint per call, so
     the migration follows them rather than waiting for them.
@@ -917,7 +872,7 @@ def hosted_session(
                 return active_cache.check_mcp_bridge(
                     process, verb, verb_args, is_wrapper=is_wrapper,
                     home=home or Path.home(), migrated_roots=migrated_roots,
-                    env_reader=env_reader,
+                    env_reader=env_reader, context_reader=context_reader,
                 )
     programs = [process.exe]
     if launch is not None and not launch.inline:

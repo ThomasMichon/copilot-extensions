@@ -1754,17 +1754,22 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
     named_cfg = mcp_root / "bridges" / "named.yaml"
     write(named_cfg, "name: named\nserver:\n  type: http\n  url: https://example.invalid/mcp\n")
 
-    # Synthetic PIDs have no real OS process: default synthetic env is empty (standard ~/.agent-mcp),
-    # while specific PIDs exercise custom AGENT_MCP_HOME and unreadable-env fail-closed behavior.
-    custom_envs: dict[int, dict[str, str] | None] = {
-        32028: {"AGENT_MCP_HOME": str(tenant_home)},
+    # Synthetic PIDs have no real OS process: default synthetic start time is after config setup
+    # (steady state), while specific PIDs exercise custom AGENT_MCP_HOME, '~/tenant' literal
+    # relative refusal, post-startup config mutation, and unreadable-env fail-closed behavior.
+    steady_start_ns = time.time_ns() + 10_000_000_000
+    pre_edit_start_ns = stateless_cfg.stat().st_mtime_ns - 10_000_000_000
+    custom_contexts: dict[int, tuple[dict[str, str], int] | None] = {
+        32028: ({"AGENT_MCP_HOME": str(tenant_home)}, steady_start_ns),
         32029: None,  # unreadable process environment -> fail closed
-        32030: {"AGENT_MCP_HOME": "relative-home"},  # relative AGENT_MCP_HOME -> fail closed
+        32030: ({"AGENT_MCP_HOME": "relative-home"}, steady_start_ns),  # relative -> fail closed
+        32037: ({"AGENT_MCP_HOME": "~/tenant"}, steady_start_ns),  # literal '~' -> fail closed
+        32038: ({}, pre_edit_start_ns),  # config edited after process started -> fail closed
     }
     monkeypatch.setattr(
         hosted_mod,
-        "read_process_env",
-        lambda proc: custom_envs.get(proc.pid, {}) if proc.pid in custom_envs else {},
+        "read_process_context",
+        lambda proc: custom_contexts[proc.pid] if proc.pid in custom_contexts else ({}, steady_start_ns),
     )
 
     mcp_win_py = str(mcp_root / "versions" / "0.5.0-dev1" / ".venv" / "Scripts" / "python.exe")
@@ -1772,6 +1777,7 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
     mcp_bootstrap = (
         mcp_root / "versions" / "0.5.0-dev1" / ".runtime-bootstrap" / "runtime_launcher.py"
     )
+    mcp_cmd_errors = str(mcp_root / "bin" / "command-errors.pyz")
     mcp_win_exe = str(mcp_root / "versions" / "0.5.0-dev1" / ".venv" / "Scripts" / "agent-mcp.exe")
     mcp_posix_bin = str(mcp_root / "versions" / "0.5.0-dev1" / ".venv" / "bin" / "agent-mcp")
     mcp_script_py = str(
@@ -1891,6 +1897,25 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
         ProcessInfo(
             pid=31021, parent=1, exe=mcp_win_py,
             cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{external_storage_cfg}"',
+        ),
+        # Shipped runtime-gate command-errors.pyz archive (direct and retained-bootstrap forms).
+        ProcessInfo(
+            pid=31022, parent=1, exe=mcp_win_py,
+            cmdline=(
+                f'"{mcp_win_py}" "{mcp_cmd_errors}" run agent-mcp agent-mcp-runtime '
+                f'agent_mcp -- bridge --config "{cfg_str}"'
+            ),
+        ),
+        ProcessInfo(
+            pid=31023, parent=1, exe=mcp_posix_py,
+            cmdline=(
+                f'{mcp_posix_py} -I -S -B "{mcp_bootstrap}" "{mcp_cmd_errors}" '
+                "run agent-mcp agent-mcp-runtime agent_mcp -- forward named"
+            ),
+            argv=(
+                mcp_posix_py, "-I", "-S", "-B", str(mcp_bootstrap), mcp_cmd_errors,
+                "run", "agent-mcp", "agent-mcp-runtime", "agent_mcp", "--", "forward", "named",
+            ),
         ),
     ]
     for proc in hosted_cases:
@@ -2056,6 +2081,24 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
             pid=32036, parent=1, exe=mcp_win_py,
             cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{nested_cfg}"',
         ),
+        # Literal '~/tenant' AGENT_MCP_HOME is relative in agent_mcp.home.default_home_dir() -> fail closed.
+        ProcessInfo(
+            pid=32037, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cfg_str}"',
+        ),
+        # Stateful-at-start -> edited-to-stateless-on-disk after process started -> fail closed.
+        ProcessInfo(
+            pid=32038, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cfg_str}"',
+        ),
+        # Non-bridge command-errors.pyz invocations (setup verb / resolve picker) stay non-hosted.
+        ProcessInfo(
+            pid=32039, parent=1, exe=mcp_win_py,
+            cmdline=(
+                f'"{mcp_win_py}" "{mcp_cmd_errors}" run agent-mcp agent-mcp-runtime '
+                "agent_mcp -- setup"
+            ),
+        ),
     ]
     for proc in non_hosted_cases:
         assert services.hosted_session(proc, home=home) is False, proc.cmdline
@@ -2140,9 +2183,10 @@ def test_e36_hosted_session_cache_reuses_invalidates_and_backs_off(
     )
 
     clock = [100.0]
+    steady_start_ns = cfg.stat().st_mtime_ns + 10_000_000_000
     cache = hosted_mod.HostedSessionCache(
         ttl_seconds=5.0, backoff_base=1.0, backoff_max=4.0,
-        monotonic=lambda: clock[0], env_reader=lambda _p: {},
+        monotonic=lambda: clock[0], context_reader=lambda _p: ({}, steady_start_ns),
     )
     read_calls = 0
     original_read = hosted_mod._read_mapping
@@ -2170,17 +2214,17 @@ def test_e36_hosted_session_cache_reuses_invalidates_and_backs_off(
     assert services.hosted_session(proc, home=home, cache=cache) is False
     assert read_calls == 2
 
-    # Unresolved target backs off instead of hitting env_reader on every 0.5s poll.
+    # Unresolved target backs off instead of hitting context_reader on every 0.5s poll.
     env_calls = 0
 
-    def counting_env(_p: ProcessInfo) -> dict[str, str]:
+    def counting_context(_p: ProcessInfo) -> tuple[dict[str, str], int]:
         nonlocal env_calls
         env_calls += 1
-        return {}
+        return {}, steady_start_ns
 
     backoff_cache = hosted_mod.HostedSessionCache(
         ttl_seconds=5.0, backoff_base=1.0, backoff_max=4.0,
-        monotonic=lambda: clock[0], env_reader=counting_env,
+        monotonic=lambda: clock[0], context_reader=counting_context,
     )
     clock[0] = 200.0
     assert services.hosted_session(missing_proc, home=home, cache=backoff_cache) is False
@@ -2193,15 +2237,44 @@ def test_e36_hosted_session_cache_reuses_invalidates_and_backs_off(
     assert env_calls == 1  # env itself is still cached within TTL; verdict backoff doubled to 2.0s
 
 
-def test_e36_live_process_environment_observation_reads_current_process(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """E36: read_process_env reads the live OS process environment on Linux and 64-bit Windows."""
+def test_e36_live_process_environment_observation_reads_child_initial_environment() -> None:
+    """E36: read_process_context reads a live child's exec-time environment and start time."""
+    import subprocess
+
     from worktree_manager import footprint_migration_hosted as hosted_mod
 
     if os.name != "nt" and not sys.platform.startswith("linux"):
         pytest.skip("native process environment reader is Windows/Linux only")
-    monkeypatch.setenv("AGENT_MCP_HOME_E36_TEST", "observed-live")
-    env = hosted_mod.read_process_env(ProcessInfo(os.getpid(), None, sys.executable, "python"))
-    assert env is not None
-    assert env.get("AGENT_MCP_HOME_E36_TEST") == "observed-live"
+    before_ns = time.time_ns() - 60_000_000_000
+    child_env = {**os.environ, "AGENT_MCP_HOME_E36_TEST": "observed-live"}
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdout.write('ready\\n'); sys.stdout.flush(); sys.stdin.read()"],
+        env=child_env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == "ready"
+        ctx = hosted_mod.read_process_context(
+            ProcessInfo(child.pid, os.getpid(), sys.executable, "python"),
+        )
+        assert ctx is not None
+        env, started_ns = ctx
+        assert env.get("AGENT_MCP_HOME_E36_TEST") == "observed-live"
+        after_ns = time.time_ns() + 60_000_000_000
+        assert before_ns <= started_ns <= after_ns
+    finally:
+        if child.stdin is not None:
+            child.stdin.close()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
