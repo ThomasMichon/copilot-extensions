@@ -63,6 +63,32 @@ _SAFE_ERROR_CATEGORIES = (
 )
 
 
+_MAX_PREPARER_DETAIL = 4000
+
+
+def _decode_stream(raw: object) -> str:
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return raw if isinstance(raw, str) else ""
+
+
+def _format_preparer_failure(label: str, error: subprocess.CalledProcessError) -> str:
+    """Format a bounded, sanitized stderr (or stdout) tail for a failed preparer child."""
+    raw = _decode_stream(error.stderr)
+    if not raw.strip():
+        raw = _decode_stream(error.stdout)
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = "".join(
+        ch if (ch in ("\n", "\t") or (ord(ch) >= 32 and ord(ch) != 127)) else " "
+        for ch in normalized
+    ).strip()
+    if not cleaned:
+        return f"{label} failed (exit {error.returncode})"
+    if len(cleaned) > _MAX_PREPARER_DETAIL:
+        cleaned = "... " + cleaned[-_MAX_PREPARER_DETAIL:].lstrip()
+    return f"{label} failed (exit {error.returncode}): {cleaned}"
+
+
 def _error_category(raw: object) -> str:
     """Return a fixed exception category from stderr, never echoing free-form text."""
     if isinstance(raw, bytes):
@@ -200,11 +226,16 @@ def prepare_footprint(
     if install_footprint() == "new":
         command.append("--published-applications")
     _ensure_private_parent(output.parent, native=native)
-    result = engine.run_owned(
-        command, cwd=_windows_safe_cwd(provider),
-        env=_engine_environment(environment),
-        timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
-    )
+    try:
+        result = engine.run_owned(
+            command, cwd=_windows_safe_cwd(provider),
+            env=_engine_environment(environment),
+            timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
+        )
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(
+            _format_preparer_failure("Application footprint preparation", error)
+        ) from error
     if (
         not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 65536
         or time.monotonic() >= deadline
@@ -352,11 +383,16 @@ def prepare_local_footprint(
     if applications and install_footprint() == "new":
         command.append("--published-applications")
     _ensure_private_parent(output.parent, native=native)
-    result = engine.run_owned(
-        command, cwd=_windows_safe_cwd(provider),
-        env=_engine_environment(environment),
-        timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
-    )
+    try:
+        result = engine.run_owned(
+            command, cwd=_windows_safe_cwd(provider),
+            env=_engine_environment(environment),
+            timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
+        )
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(
+            _format_preparer_failure("Local application footprint preparation", error)
+        ) from error
     if (
         not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 65536
         or time.monotonic() >= deadline

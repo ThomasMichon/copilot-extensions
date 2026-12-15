@@ -66,6 +66,10 @@ MANAGER_DAEMON_OWNED = frozenset({
 })
 # Disposable Manager source-checkout and wheel-preparation caches; rebuilt on demand.
 MANAGER_DISPOSABLE_CACHES = frozenset({"manager-source", "runtime-sources"})
+# Disposable Dispatch-materialized companion runtime caches (legacy + new); rebuilt on demand.
+DISPATCH_DISPOSABLE_RUNTIMES = frozenset({"managed-runtimes", "mr"})
+# Separate warm embedding-engine runtime (kept in place / sibling app, never app state).
+INDEX_ENGINE_RUNTIME = frozenset({"engine"})
 
 _EXCLUDED_NAMES = frozenset({
     "versions", "current-version", "last-known-good", "bin", "scripts", "psmux", "staging",
@@ -95,7 +99,7 @@ _ROOT_RUNTIME = frozenset({
     "update-in-progress.refcount", "serve.sock.endpoint",
 })
 
-_EXCLUDED_PREFIXES = ("mux-daemon", ".mux-link-cache-")
+_EXCLUDED_PREFIXES = ("mux-daemon", ".mux-link-cache-", ".venv.legacy-")
 _EXCLUDED_SUFFIXES = (
     ".log", ".lock", ".pid", ".token", ".tmp", ".bak", "-wal", "-shm", "-journal",
     "-locks", "-routing", "-leases", ".migrating",
@@ -165,7 +169,7 @@ class StateRoot:
         # identically named files are ordinary state.
         return (
             top not in _ROOT_SCAFFOLDING and top not in _ROOT_RUNTIME
-            and not top.startswith(".ensure")
+            and not top.startswith((".ensure", "venv.legacy-", "current.legacy-"))
         )
 
     def forward(self, rel: tuple[str, ...]) -> bool:
@@ -371,6 +375,14 @@ def build_map(home: Path) -> StateMap:
             state.notes.append({
                 "reason": "in-place", "app": app, "files": sorted(WORKTREES_IN_PLACE),
             })
+        elif app == "agent-dispatch":
+            state.roots.append(
+                StateRoot(app, "app", legacy, apps / app, skip=DISPATCH_DISPOSABLE_RUNTIMES)
+            )
+        elif app == "agent-index":
+            state.roots.append(
+                StateRoot(app, "app", legacy, apps / app, skip=INDEX_ENGINE_RUNTIME)
+            )
         elif app == "worktree-manager":
             state.roots.append(
                 StateRoot(
