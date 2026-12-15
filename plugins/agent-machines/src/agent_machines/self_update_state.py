@@ -14,6 +14,7 @@ STATE_VERSION = TASKS_VERSION = 1
 
 WATCHDOG_TIER = "watchdog"
 SWEEP_TIER = "sweep"
+SSH_TIER = "ssh"
 WATCHDOG_STALE_SECONDS = 10 * 60
 SWEEP_STALE_SECONDS = 3 * 60 * 60
 
@@ -32,6 +33,13 @@ TIER_SPECS: dict[str, TierSpec] = {
         tier=WATCHDOG_TIER,
         stale_seconds=WATCHDOG_STALE_SECONDS,
         task_name="agent-machines-self-update-watchdog",
+        schedule_kind="hourly",
+        schedule_value=1,
+    ),
+    SSH_TIER: TierSpec(
+        tier=SSH_TIER,
+        stale_seconds=WATCHDOG_STALE_SECONDS,
+        task_name="agent-machines-self-update-ssh",
         schedule_kind="hourly",
         schedule_value=1,
     ),
