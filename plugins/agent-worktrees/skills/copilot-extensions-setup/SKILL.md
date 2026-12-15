@@ -38,7 +38,10 @@ Managed hosts deploy onto the **new application footprint** (selected by
 
 - **Fresh machine** (requires **Git** and **`uv`** already on `PATH`): run
   `install/new-footprint/bootstrap.{sh,ps1}` with `--force-new-footprint` /
-  `-ForceNewFootprint` (see
+  `-ForceNewFootprint` **and** `--repo <owner/harness>` / `-Repo <owner/harness>`
+  selecting a harness repository whose `.github/copilot/settings.json` enables
+  the desired plugins (omitting `--repo` / `-Repo` on a fresh machine installs
+  Worktree Manager alone; see
   [`docs/new-footprint-bootstrap.md`](../../../../docs/new-footprint-bootstrap.md)
   for authentication, SSH automation, and `--promoted-footprint` /
   `-PromotedFootprint` local-override options).
@@ -144,13 +147,19 @@ Get-ChildItem "$env:USERPROFILE\.copilot\installed-plugins\copilot-extensions"
 
 ---
 
-## Legacy / standalone per-plugin runtime setup (sections 1–8)
+## Per-plugin runtime install (legacy/standalone) and adoption/wiring (all hosts)
 
-On a machine managed through `install/new-footprint/bootstrap.{sh,ps1}` or
-`<repo> update`, runtimes under `~/.copilot-extensions/apps/<app>/` are
-deployed and updated together — jump directly to section 2 (repo adopt) and
-section 4 (bridge topology adopt). Use sections 1, 3, and 5–8 only for
-legacy-footprint (`~/.agent-*`) hosts or standalone single-plugin recovery.
+On a machine bootstrapped with `--repo <owner/harness>` / `-Repo <owner/harness>`
+through `install/new-footprint/bootstrap.{sh,ps1}` or kept current via
+`<repo> update`, runtimes for the harness's enabled plugins under
+`~/.copilot-extensions/apps/<app>/` are deployed and updated together — skip
+only the redundant per-plugin runtime installers (sections 1, 3, 5, 7, and
+section 8's init script). **Still run the adoption, topology, authentication,
+and capability-wiring steps** in sections 2 (repo adopt), 4 (bridge topology
+adopt), 6 (nonstandard Codespaces config adopt, when needed), and section 8's
+MCP bridge definition / agent wiring (when using `agent-mcp`). Use the
+per-plugin runtime installers only for legacy-footprint (`~/.agent-*`) hosts or
+standalone single-plugin recovery.
 
 ### Finding Plugin Directories
 

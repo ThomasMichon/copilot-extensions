@@ -56,7 +56,10 @@ extensions) into `~/.copilot/installed-plugins/`. `agent-worktrees` is also a
 
 - **Managed new-footprint onboarding (recommended for fresh machines):** run
   `install/new-footprint/bootstrap.{sh,ps1}` with `--force-new-footprint` /
-  `-ForceNewFootprint` (requires **Git** and **`uv`** on `PATH`; see
+  `-ForceNewFootprint` and `--repo <owner/harness>` / `-Repo <owner/harness>`
+  naming a harness repository that enables `agent-worktrees@copilot-extensions`
+  (omitting `--repo` / `-Repo` on a fresh machine installs Worktree Manager
+  alone; requires **Git** and **`uv`** on `PATH`; see
   [`docs/new-footprint-bootstrap.md`](../../../docs/new-footprint-bootstrap.md)).
   It installs from a **promoted footprint** (promoted `main` release or an
   opted-in local promoted footprint via `tools/local_promoted_footprint.py`)
