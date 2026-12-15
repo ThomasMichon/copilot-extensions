@@ -854,20 +854,24 @@ def ensure_supervisor(
                     fallback_retired = retire_superseded_predecessor(
                         root, scope, status["runtime_version"], pid, birth,
                     )
-                    if not fallback_retired:
-                        detail = unconfirmed_readiness_detail(
-                            elapsed=time.monotonic() - started, lock=lock, status=status,
-                            child=child, read_prepared_pid=_current_prepared_pid,
-                            fallback_attempted=fallback_attempted, fallback_retired=fallback_retired,
+                    if fallback_retired:
+                        deadline = max(
+                            deadline,
+                            time.monotonic() + _SUPERVISOR_FALLBACK_TAKEOVER_WINDOW_S,
                         )
-                        raise RuntimeError(
-                            f"selected supervisor native application readiness remains unconfirmed ({detail})"
-                        )
-                    deadline = max(
-                        deadline,
-                        time.monotonic() + _SUPERVISOR_FALLBACK_TAKEOVER_WINDOW_S,
+                        continue
+                    if not is_locked(lock) or read_holder_pid(lock) != pid:
+                        # The predecessor exited and released the lock concurrently;
+                        # keep polling so the prepared successor can take over.
+                        continue
+                    detail = unconfirmed_readiness_detail(
+                        elapsed=time.monotonic() - started, lock=lock, status=status,
+                        child=child, read_prepared_pid=_current_prepared_pid,
+                        fallback_attempted=fallback_attempted, fallback_retired=fallback_retired,
                     )
-                    continue
+                    raise RuntimeError(
+                        f"selected supervisor native application readiness remains unconfirmed ({detail})"
+                    )
         if time.monotonic() >= deadline:
             detail = unconfirmed_readiness_detail(
                 elapsed=time.monotonic() - started, lock=lock, status=status,

@@ -289,7 +289,10 @@ def test_ensure_supervisor_proactively_spawns_only_for_confirmed_older_lock_hold
         assert "candidate_pid=701" in text
 
 
-@pytest.mark.parametrize("outcome", ["takeover-ready", "retire-refused", "strict-no-retire"])
+@pytest.mark.parametrize(
+    "outcome",
+    ["takeover-ready", "predecessor-exited-during-fallback", "retire-refused", "strict-no-retire"],
+)
 def test_ensure_supervisor_non_cooperating_predecessor_uses_bounded_identity_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -298,7 +301,8 @@ def test_ensure_supervisor_non_cooperating_predecessor_uses_bounded_identity_fal
     """When a predecessor never withdraws (e.g. AGENT_DISPATCH_SUPERVISOR_SELF_UPDATE=0),
     ensure_supervisor never reports false success: under pending_on_timeout=True it
     performs bounded identity-scoped fallback retirement once the incoming candidate is
-    prepared and confirms actual incoming activation, or fails closed if retirement fails."""
+    prepared and confirms actual incoming activation, allows a concurrent voluntary
+    predecessor exit to hand off cleanly, or fails closed if the predecessor still holds the lock."""
     from agent_dispatch import companion, config, single_instance, source_start, supervisor_source
     from agent_dispatch import supervisor_status_io
     from agent_dispatch import __version__
@@ -308,11 +312,11 @@ def test_ensure_supervisor_non_cooperating_predecessor_uses_bounded_identity_fal
     monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
     monkeypatch.setattr(config, "run_dir", lambda: tmp_path / "control")
     monkeypatch.setattr(single_instance, "is_locked", lambda _: True)
-    retired = [False]
+    handed_off = [False]
     retire_calls: list[tuple[str, int, str]] = []
 
     def holder_pid(_lock: Path) -> int:
-        return 701 if (retired[0] and outcome == "takeover-ready") else 700
+        return 701 if handed_off[0] else 700
 
     monkeypatch.setattr(single_instance, "read_holder_pid", holder_pid)
     monkeypatch.setattr(
@@ -329,8 +333,13 @@ def test_ensure_supervisor_non_cooperating_predecessor_uses_bounded_identity_fal
     ) -> bool:
         retire_calls.append((old_ver, pid, token))
         if outcome == "takeover-ready":
-            retired[0] = True
+            handed_off[0] = True
             return True
+        if outcome == "predecessor-exited-during-fallback":
+            # Predecessor exited voluntarily just before stop_identity, so fallback
+            # returns False while lock ownership already moved to successor 701.
+            handed_off[0] = True
+            return False
         return False
 
     monkeypatch.setattr(supervisor_source, "retire_superseded_predecessor", fake_retire)
@@ -345,7 +354,7 @@ def test_ensure_supervisor_non_cooperating_predecessor_uses_bounded_identity_fal
     )
 
     def read_status(_path: Path) -> tuple[dict[str, Any], None]:
-        if retired[0] and outcome == "takeover-ready":
+        if handed_off[0]:
             return {
                 "generation": {"pid": 701, "start_token": "new-birth"},
                 "runtime_version": __version__,
@@ -363,7 +372,7 @@ def test_ensure_supervisor_non_cooperating_predecessor_uses_bounded_identity_fal
 
     monkeypatch.setattr(supervisor_status_io, "read_status", read_status)
 
-    if outcome == "takeover-ready":
+    if outcome in {"takeover-ready", "predecessor-exited-during-fallback"}:
         assert source_start.ensure_supervisor(
             tmp_path, plan=plan, pending_on_timeout=True,
         ) == {"status": "ready", "pid": 701}
