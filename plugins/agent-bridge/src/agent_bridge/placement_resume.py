@@ -843,10 +843,12 @@ def find_descendant_active_managed_overlaps(
         raw_dir = row["target_dir"]
         if not sid or not raw_dir:
             continue
-        pdir = row["pdir"]
+        raw_key = lexical_path_key(raw_dir)
+        pdir_key = lexical_path_key(row["pdir"])
         if (
-            _is_descendant_of_any(lexical_path_key(raw_dir), target_keys)
-            or _is_descendant_of_any(lexical_path_key(pdir), target_keys)
+            (raw_key == canon_key and pdir_key != canon_key)
+            or _is_descendant_of_any(raw_key, target_keys)
+            or _is_descendant_of_any(pdir_key, target_keys)
         ):
             candidates.append((str(sid), str(raw_dir)))
     if not candidates:

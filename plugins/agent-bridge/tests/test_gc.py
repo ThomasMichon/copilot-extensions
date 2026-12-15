@@ -440,11 +440,26 @@ class TestManagerGc:
             "VALUES (?, ?, NULL, ?, 'local', ?, NULL, 'stopped', ?, ?)",
             ("legacy-http", "legacy-http", str(work_dir), legacy_target.to_json(), old, old),
         )
+        # Also verify a legacy local row with NULL target_json and a real checkout target_dir is retained.
+        null_dir = tmp_path / "legacy-null-target-json"
+        null_dir.mkdir()
+        tmp_db.execute_write(
+            "INSERT INTO sessions "
+            "(id, name, agent_name, target_dir, target_type, target_json, config_json, "
+            "status, created_at, updated_at) "
+            "VALUES (?, ?, NULL, ?, 'local', NULL, NULL, 'stopped', ?, ?)",
+            ("legacy-null-json", "legacy-null-json", str(null_dir), old, old),
+        )
 
-        assert "legacy-http" not in tmp_db.gc_eligible_session_ids(["stopped", "ended"], now)
+        eligible = tmp_db.gc_eligible_session_ids(["stopped", "ended"], now)
+        assert "legacy-http" not in eligible
+        assert "legacy-null-json" not in eligible
         mgr = SessionManager(tmp_db, retention=RetentionConfig(max_age_hours=168.0, vacuum=False))
-        assert "legacy-http" not in mgr.gc(now=now)["pruned"]
+        pruned = mgr.gc(now=now)["pruned"]
+        assert "legacy-http" not in pruned
+        assert "legacy-null-json" not in pruned
         assert tmp_db.get_session("legacy-http") is not None
+        assert tmp_db.get_session("legacy-null-json") is not None
 
         restarted = SessionManager(
             tmp_db, retention=RetentionConfig(max_age_hours=168.0, vacuum=False),

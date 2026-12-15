@@ -1394,6 +1394,37 @@ def test_background_reattach_enforces_placement_admission_both_orders_and_passiv
     ) == "live"
 
 
+def test_nested_repo_init_at_managed_execution_dir_blocks_cli_registration(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Initializing a nested .git directly at a managed session's target_dir still blocks directory-only CLI registration."""
+    parent_repo = tmp_path / "outer-repo"
+    sub_dir = parent_repo / "sub-exec"
+    sub_dir.mkdir(parents=True)
+    subprocess.run(["git", "init", str(parent_repo)], check=True, capture_output=True)
+    host = local_machine_key()
+    now = time.time()
+
+    # Managed session starts in /outer-repo/sub-exec; its canonical placement_dir is /outer-repo.
+    parent_canon = norm_path(str(parent_repo))
+    assert parent_canon is not None
+    tmp_db.create_session(
+        "sess-sub-exec", "sess-sub-exec", "example", str(sub_dir), "local", "idle", now,
+        target_json=SpawnTarget(type="local", cwd=str(sub_dir), explicit_cwd=True).to_json(),
+        placement_explicit_dir=parent_canon,
+    )
+
+    # Now a nested repository is initialized directly at /outer-repo/sub-exec.
+    subprocess.run(["git", "init", str(sub_dir)], check=True, capture_output=True)
+
+    # Directory-only CLI registration at /outer-repo/sub-exec MUST still be refused as reserved!
+    assert tmp_db.register_live_session(
+        session_id="cli-nested-sub", machine=host, cwd=str(sub_dir),
+        worktree_id=None, repo=None, branch="main", pid=9984, role="worker", now=now + 10,
+    ) == "reserved"
+
+
+
 
 
 

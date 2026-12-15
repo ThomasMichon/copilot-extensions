@@ -341,15 +341,49 @@ def register_live_session_atomic(
                     pass
                 else:
                     if is_local_eff and persisted_canon and descendant_managed_overlaps:
+                        import json as _json
+
                         for msid, expected_dir in descendant_managed_overlaps:
                             still_active = conn.execute(
-                                "SELECT 1 FROM sessions WHERE id=? AND target_type='local' "
+                                "SELECT config_json, target_json, created_at FROM sessions "
+                                "WHERE id=? AND target_type='local' "
                                 "AND target_dir=? AND status IN ('created', 'starting', 'running', 'idle')",
                                 (msid, expected_dir),
                             ).fetchone()
                             if still_active is not None:
-                                conn.rollback()
-                                return "reserved"
+                                exempt = False
+                                if existing is not None and (existing["status"] or "live") in ("live", "wedged"):
+                                    raw_cfg = still_active["config_json"]
+                                    if isinstance(raw_cfg, str) and "allow_additional_anchor" in raw_cfg:
+                                        try:
+                                            cfg_obj = _json.loads(raw_cfg)
+                                        except ValueError:
+                                            cfg_obj = None
+                                        if (
+                                            isinstance(cfg_obj, dict)
+                                            and cfg_obj.get("allow_additional_anchor") is True
+                                            and cfg_obj.get("placement_assigned") is True
+                                            and (existing["registered_at"] or 0.0) <= (still_active["created_at"] or 0.0)
+                                        ):
+                                            pdir_val = cfg_obj.get("placement_dir")
+                                            wt_val = None
+                                            raw_tgt = still_active["target_json"]
+                                            if isinstance(raw_tgt, str):
+                                                try:
+                                                    tgt_obj = _json.loads(raw_tgt)
+                                                    if isinstance(tgt_obj, dict):
+                                                        wt_val = tgt_obj.get("worktree_id")
+                                                except ValueError:
+                                                    pass
+                                            ex_canon = existing["canonical_cwd"] or existing["cwd"]
+                                            if (
+                                                (wt_val is not None and existing["worktree_id"] == wt_val)
+                                                or (pdir_val is not None and (ex_canon == pdir_val or existing["cwd"] == pdir_val))
+                                            ):
+                                                exempt = True
+                                if not exempt:
+                                    conn.rollback()
+                                    return "reserved"
                     from .dispatch_cli_origin import first_save
 
                     origin = first_save(
