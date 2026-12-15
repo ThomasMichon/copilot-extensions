@@ -335,7 +335,11 @@ def lease_acquisition_targets(
     )
     target_overrides: dict[str, PromotedMarketplaceOverride] = {}
     candidates: list[Path] = [c for c in contexts if c is not None and c.is_dir()]
-    if any(c is None for c in contexts) and fallback is not None and fallback.is_dir():
+    if (
+        any(c is None or not c.is_dir() for c in contexts)
+        and fallback is not None
+        and fallback.is_dir()
+    ):
         candidates.append(fallback)
     for target in dict.fromkeys(candidates):
         resolved = _lease_repo_override(

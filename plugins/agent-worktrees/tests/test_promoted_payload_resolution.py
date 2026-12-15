@@ -802,6 +802,14 @@ def test_global_target_uses_acquired_context_and_acquisition_holds_target_b_leas
     if sys.platform != "win32":
         assert _rw_lock_free(footprint_b) is True
 
+    # 1b. Missing (non-None) checkout falls back to repo B -> B's read lease is still held during acquisition!
+    missing_checkout = tmp_path / "deleted-checkout"
+    with pfo.promoted_acquisition_contexts([missing_checkout], fallback_resolver=lambda: repo_b) as ctx_map:
+        assert ctx_map[missing_checkout] == repo_b
+        assert _rw_lock_free(footprint_b) is False
+    if sys.platform != "win32":
+        assert _rw_lock_free(footprint_b) is True
+
     # 2. Enclosing scope is repo B; user-global target (gate_context=None) acquired via fallback repo A
     # plans against A (NOT invocation repo B).
     monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: repo_b)
