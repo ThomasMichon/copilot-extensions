@@ -221,10 +221,18 @@ def _linux_self_container_context(proc_root: Path) -> tuple[bool, str | None, in
     self_meta = _linux_proc_status_meta(proc_root / "self")
     self_nspid_depth = len(self_meta[3]) if self_meta is not None and self_meta[3] else 1
 
+    # Multi-entry caller NSpid proves proc_root belongs to an outer PID namespace (host or
+    # outer container), so never enable global self_pid_isolated; scope only to own mnt ns.
+    if self_nspid_depth > 1:
+        try:
+            return (False, os.readlink(str(proc_root / "self" / "ns" / "mnt")), self_nspid_depth)
+        except OSError:
+            return (False, None, self_nspid_depth)
+
     if self_cgroup and _cgroup_indicates_container(self_cgroup):
-        if not pid1_cgroup or _cgroup_indicates_container(pid1_cgroup):
+        if not pid1_cgroup or pid1_cgroup == self_cgroup:
             return (True, None, self_nspid_depth)
-        # Caller has a container cgroup but host PID 1 (--pid=host / host /proc): scope to own mnt ns.
+        # Caller has a container cgroup but a different PID 1 cgroup (--pid=host / shared PID ns): scope to own mnt ns.
         try:
             return (False, os.readlink(str(proc_root / "self" / "ns" / "mnt")), self_nspid_depth)
         except OSError:

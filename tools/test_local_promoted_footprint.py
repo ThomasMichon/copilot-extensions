@@ -2325,6 +2325,54 @@ def test_host_containerd_and_podman_services_do_not_fail_closed(
     inconclusive_nested, _ns_index_nested = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
     assert inconclusive_nested is True
 
+    # 6d. Outer-container-mounted `/proc`: PID 1 has a container cgroup while caller (`NSpid` len 2)
+    #     and a distinct sibling container (`8803`, `NSpid` len 2, different `ns/mnt`) are both visible.
+    #     Must NOT enable global self_pid_isolated; distinct sibling 8803 stays protected in both scans.
+    (fake_proc / "1" / "cgroup").write_text("0::/system.slice/docker-outer0001.scope\n", encoding="utf-8")
+    (fake_proc / "self" / "cgroup").write_text("0::/system.slice/docker-inner0001.scope\n", encoding="utf-8")
+    (p_svc_ctr / "status").write_text("Name:\tcopilot\nUid:\t0\t0\t0\t0\nNSpid:\t8801\t1\n", encoding="utf-8")
+    p_outer_sib = fake_proc / "8803"
+    p_outer_sib.mkdir()
+    (p_outer_sib / "cgroup").write_text("0::/system.slice/docker-inner0002.scope\n", encoding="utf-8")
+    (p_outer_sib / "stat").write_text("8803 (copilot) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 302 0 0\n", encoding="utf-8")
+    (p_outer_sib / "status").write_text("Name:\tcopilot\nUid:\t0\t0\t0\t0\nNSpid:\t8803\t1\n", encoding="utf-8")
+    (p_outer_sib / "mountinfo").write_text(
+        f"10 1 {dev_id} {output.resolve().as_posix()} /workspace/promoted rw - ext4 /dev/sda rw\n",
+        encoding="utf-8",
+    )
+    (p_outer_sib / "environ").write_bytes(b"")
+    (p_outer_sib / "cmdline").write_bytes(b"copilot\0")
+    (p_outer_sib / "ns").mkdir()
+
+    def fake_open_outer(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == p_outer_sib / "environ":
+            raise PermissionError(errno.EACCES, "outer-proc sibling container")
+        return fake_open_pid_host(self, *args, **kwargs)
+
+    def fake_readlink_outer(path: Any, *args: Any, **kwargs: Any) -> Any:
+        text = os.fsdecode(path)
+        if "/8803/ns/mnt" in text:
+            return "mnt:[4026539993]"
+        if "/8803/ns/pid" in text:
+            raise PermissionError(errno.EACCES, "outer-proc sibling container ns/pid")
+        return fake_readlink_pid_host(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fake_open_outer)
+    monkeypatch.setattr(os, "readlink", fake_readlink_outer)
+
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == candidates
+    inconclusive_outer, _ns_index_outer = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive_outer is True
+
+    shutil.rmtree(p_outer_sib)
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == frozenset()
+    inconclusive_outer_clean, _ns_index_outer_clean = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive_outer_clean is False
+
 
 
 
