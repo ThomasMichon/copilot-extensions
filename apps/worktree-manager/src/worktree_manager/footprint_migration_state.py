@@ -82,8 +82,8 @@ _EXCLUDED_NAMES = frozenset({
     ".payload-provision.lock.d",
     # Known rebuildable caches. Named exactly: durable files such as
     # config.d/cache.yaml must still migrate.
-    "cache", "list-cache", "token-cache", "review-cache", "managed-mux-cache.json",
-    "plugin-reconcile-cache.json", "worktree-status-cache.sqlite3",
+    "cache", "list-cache", "token-cache", "catalog-cache", "review-cache",
+    "managed-mux-cache.json", "plugin-reconcile-cache.json", "worktree-status-cache.sqlite3",
 })
 # Installer-owned application-root scaffolding: activation regenerates it with
 # its own root's paths, so carrying it across would point one footprint at the
