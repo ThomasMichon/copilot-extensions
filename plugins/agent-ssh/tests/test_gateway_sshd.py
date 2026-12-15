@@ -124,6 +124,54 @@ def test_native_inbound_update_catches_up_without_profiles_or_directory_staging(
     assert not (tmp_path / ".agent-ssh-sources").exists()
 
 
+@pytest.mark.parametrize("change", ["compatible", "port", "owner", "unowned-config"])
+def test_preparation_validates_retained_state_without_mutation(
+    tmp_path: Path, native_preparation: None, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    fixture_files(tmp_path, outbound=False)
+    selected = config(tmp_path)
+    value = authorization.projection(
+        selected["policy"], selected["directory"], machine=selected["machine"],
+        environment=selected["environment"], public_key_file=selected["public_key_file"],
+    )
+    target = ingress.prepare(selected)
+    if change == "port":
+        selected["port"] += 1
+    elif change == "owner":
+        owner = selected["state_dir"] / "owner.json"
+        document = json.loads(owner.read_text())
+        document["principal"] = "foreign"
+        atomic_write_text(owner, json.dumps(document))
+    elif change == "unowned-config":
+        atomic_write_text(target, target.read_text() + "# foreign edit\n")
+    root = selected["state_dir"]
+    before = {path.relative_to(root): (path.read_bytes(), path.stat().st_mtime_ns)
+              for path in root.rglob("*") if path.is_file()}
+    endpoint = Mock(side_effect=AssertionError("preflight must not bind an occupied endpoint"))
+    monkeypatch.setattr(ingress, "_check_endpoint", endpoint)
+    if change == "compatible":
+        ingress.validate_preparation(selected, value)
+    else:
+        with pytest.raises(ValueError):
+            ingress.validate_preparation(selected, value)
+    assert {path.relative_to(root): (path.read_bytes(), path.stat().st_mtime_ns)
+            for path in root.rglob("*") if path.is_file()} == before
+    endpoint.assert_not_called()
+
+
+def test_preparation_does_not_create_fresh_ingress_state(
+    tmp_path: Path, native_preparation: None,
+) -> None:
+    fixture_files(tmp_path, outbound=False)
+    selected = config(tmp_path)
+    value = authorization.projection(
+        selected["policy"], selected["directory"], machine=selected["machine"],
+        environment=selected["environment"], public_key_file=selected["public_key_file"],
+    )
+    ingress.validate_preparation(selected, value)
+    assert not selected["state_dir"].exists()
+
+
 def test_native_unversioned_ingress_uses_the_same_listener_and_authorization_owners(
     tmp_path: Path, native_preparation: None, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -152,7 +200,18 @@ def test_native_unversioned_ingress_uses_the_same_listener_and_authorization_own
     from test_gateway_native import peer
 
     provider.peers.append(peer("later-controller", 3))
-    ingress.prepare_update(selected, gateway.inspect())
+    observed = gateway.inspect()
+    value = authorization.projection_from_native(
+        observed, descriptor=selected["native_gateway"], machine=selected["machine"],
+        environment=selected["environment"], public_key_file=selected["public_key_file"],
+    )
+    root = selected["state_dir"]
+    retained = {path.relative_to(root): (path.read_bytes(), path.stat().st_mtime_ns)
+                for path in root.rglob("*") if path.is_file()}
+    ingress.validate_preparation(selected, value)
+    assert {path.relative_to(root): (path.read_bytes(), path.stat().st_mtime_ns)
+            for path in root.rglob("*") if path.is_file()} == retained
+    ingress.prepare_update(selected, observed)
     assert _key(3) in authorized.read_text(encoding="utf-8")
     assert (native.read_bytes(), native.stat().st_mtime_ns) == before
     assert "policy" not in selected and "directory" not in selected
@@ -485,6 +544,71 @@ def test_foreground_cleanup_failure_retains_the_original_custody() -> None:
     owner.close()
     assert job.terminate_and_wait.call_count == 2
     process.wait.assert_called_once_with(timeout=5.0)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows listener working-directory limit")
+def test_native_listener_accepts_a_long_ingress_path_without_moving_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil import spawn_sync_in_kill_on_close_job
+
+    padding = 246 - len(str(tmp_path)) - 1
+    if not 1 <= padding <= 250:
+        pytest.skip("Fixture root cannot isolate the listener-only path boundary")
+    data = tmp_path / ("d" * padding)
+    root = data / "native-ingress"
+    root.mkdir(parents=True)
+    assert len(str(data)) < 260 <= len(str(root))
+    target = root / "sshd_config"
+    target.write_text("# fixture configuration\n", encoding="utf-8")
+    selected = config(tmp_path)
+    selected["state_dir"] = root
+    selected["sshd"] = Path(sys.executable)
+    monkeypatch.setattr(ingress, "_check_endpoint", lambda _: None)
+    monkeypatch.setattr(ingress, "prepare", lambda *a, **k: target)
+    calls: list[dict[str, Any]] = []
+
+    def spawn(arguments: list[str], **kwargs: Any) -> Any:
+        assert arguments == [str(selected["sshd"]), "-D", "-e", "-f", str(target)]
+        calls.append(kwargs)
+        return spawn_sync_in_kill_on_close_job(
+            [sys.executable, "-c", "import time;time.sleep(60)"], **kwargs,
+        )
+
+    monkeypatch.setattr(ingress, "spawn_sync_in_kill_on_close_job", spawn)
+    owner = ingress.start(selected)
+    try:
+        assert owner.process.poll() is None
+        assert len(str(calls[0]["cwd"])) < 260
+        assert selected["state_dir"] == root
+        assert target.read_text(encoding="utf-8") == "# fixture configuration\n"
+    finally:
+        owner.close()
+    assert owner.process.poll() is not None
+
+
+def test_cancelled_preparation_retains_unconfirmed_probe_cleanup_until_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    preparation = ingress.Preparation()
+    process, job = Mock(), Mock()
+    process.communicate.side_effect = subprocess.TimeoutExpired("probe", 0.05)
+    job.terminate_and_wait.side_effect = [OSError("cleanup unconfirmed"), None]
+    monkeypatch.setattr(ingress, "require_foreground_support", Mock())
+
+    def spawn(*args: Any, **kwargs: Any) -> tuple[Any, Any]:
+        preparation.cancelled.set()
+        return process, job
+
+    monkeypatch.setattr(ingress, "spawn_sync_in_kill_on_close_job", spawn)
+    with pytest.raises(OSError, match="cleanup unconfirmed"):
+        preparation.run(["selected-probe"])
+    assert preparation.process is process and preparation.job is job
+    process.communicate.side_effect = None
+    preparation.close()
+    assert preparation.process is None and preparation.job is None
+    with pytest.raises(ingress.PreparationCancelled):
+        preparation.run(["must-not-start"])
 
 
 @pytest.mark.parametrize("failure", [subprocess.TimeoutExpired("sshd", 5), KeyboardInterrupt()])
