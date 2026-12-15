@@ -17,8 +17,6 @@ import threading
 from dataclasses import dataclass, field
 from typing import Iterator, Mapping, Protocol, Sequence, runtime_checkable
 
-from agent_procutil import no_window_kwargs
-
 from .process import redirected_ssh_env
 
 

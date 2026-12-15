@@ -277,7 +277,7 @@ async def _resolve_transport(config: NativeReceiverConfig, ingress: Document) ->
 async def _activation_transport(
     config: NativeReceiverConfig, ingress: Document, stop: asyncio.Event,
 ) -> Any:
-    from agent_ssh.gateway_receiver import _settle
+    from ssh_manager.profile_probe import _settle as _settle_probe
 
     resolving = asyncio.create_task(_resolve_transport(config, ingress))
     stopping = asyncio.create_task(stop.wait())
@@ -289,9 +289,12 @@ async def _activation_transport(
     finally:
         resolving.cancel()
         stopping.cancel()
-        results = await _settle(asyncio.ensure_future(asyncio.gather(
-            resolving, stopping, return_exceptions=True,
-        )))
+        results = await _settle_probe(
+            asyncio.ensure_future(asyncio.gather(
+                resolving, stopping, return_exceptions=True,
+            )),
+            preserve_cancellation=True,
+        )
         for result in results:
             if isinstance(result, Exception):
                 raise result

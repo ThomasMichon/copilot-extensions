@@ -839,3 +839,55 @@ def test_service_retries_repeated_close_wait_timeouts_until_recovery(
         "lease-acquire", "transport", "receiver", "serve",
         "cleanup-1", "cleanup-2", "cleanup-3", "lease-release",
     ]
+
+
+def test_activation_transport_preserves_cancellation_at_final_join(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation during _activation_transport's final join propagates CancelledError instead of starting the receiver."""
+    from typing import Literal
+    from agent_ssh import gateway_receiver
+
+    selected = policy(tmp_path)
+    receiver_constructed: list[bool] = []
+    join_entered = asyncio.Event()
+    release_join = asyncio.Event()
+
+    async def resolved(*_: Any) -> object:
+        return object()
+
+    class _SlowStopEvent(asyncio.Event):
+        async def wait(self) -> Literal[True]:
+            try:
+                return await super().wait()
+            except asyncio.CancelledError:
+                join_entered.set()
+                await release_join.wait()
+                raise
+
+    class _ForbidReceiver:
+        def __init__(self, *a: Any, **k: Any) -> None:
+            receiver_constructed.append(True)
+
+    monkeypatch.setattr(native_receiver, "_resolve_transport", resolved)
+    monkeypatch.setattr(native_receiver, "private_directory", lambda _: None)
+    monkeypatch.setattr(native_receiver, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(native_receiver, "SingleInstance", lambda *a, **k: SimpleNamespace(
+        acquire=lambda: None, release=lambda: None,
+    ))
+    monkeypatch.setattr(type(selected), "ingress", lambda _: {"native_gateway": {}})
+    monkeypatch.setattr(gateway_receiver, "NativeReceiver", _ForbidReceiver)
+
+    async def exercise() -> None:
+        stop = _SlowStopEvent()
+        task = asyncio.create_task(native_receiver.run(selected, stop=stop))
+        await asyncio.wait_for(join_entered.wait(), timeout=3.0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release_join.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=3.0)
+
+    asyncio.run(exercise())
+    assert receiver_constructed == []

@@ -881,3 +881,43 @@ async def test_nonzero_proxy_exit_with_open_descendant_stderr_retires_child_with
         with contextlib.suppress(OSError):
             await writer.wait_closed()
         await broker.close()
+
+
+@pytest.mark.asyncio
+async def test_redacted_bounded_cleanup_timeout_retains_registration_for_unbounded_join() -> None:
+    """A redacted bounded cleanup wait that times out must keep the entry so a later unbounded call joins it."""
+    from ssh_manager.process import _CLEANUPS, register_process_cleanup, run_process_cleanup
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+    invocations = 0
+
+    async def _slow_close() -> None:
+        nonlocal invocations
+        invocations += 1
+        started.set()
+        await release.wait()
+        finished.set()
+
+    fake_process: Any = object()
+    register_process_cleanup(fake_process, _slow_close, redact=True)
+    try:
+        # 1. Bounded redacted wait returns after timeout while _slow_close is still running.
+        await run_process_cleanup(fake_process, timeout=0.05)
+        assert started.is_set()
+        assert not finished.is_set()
+        assert id(fake_process) in _CLEANUPS
+
+        # 2. A later unbounded call joins the SAME running cleanup task instead of returning early.
+        unbounded = asyncio.create_task(run_process_cleanup(fake_process))
+        await asyncio.sleep(0.05)
+        assert not unbounded.done()
+        release.set()
+        await asyncio.wait_for(unbounded, timeout=2.0)
+        assert finished.is_set()
+        assert invocations == 1
+        assert id(fake_process) not in _CLEANUPS
+    finally:
+        release.set()
+        _CLEANUPS.pop(id(fake_process), None)

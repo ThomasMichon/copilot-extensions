@@ -124,7 +124,13 @@ async def run_process_cleanup(
         ):
             raise
     else:
-        if entry.task is task and _CLEANUPS.get(id(process)) is entry:
+        if (
+            entry.task is task
+            and task.done()
+            and not task.cancelled()
+            and task.exception() is None
+            and _CLEANUPS.get(id(process)) is entry
+        ):
             del _CLEANUPS[id(process)]
 
 
