@@ -2096,4 +2096,283 @@ def test_darwin_lease_checks_batch_and_cache_parent_ps_lookups(
     assert ps_calls[0][0] == "ps"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux /proc cgroup and mountinfo checks")
+def test_host_containerd_and_podman_services_do_not_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Host systemd containerd.service / podman.service daemons must not be misclassified as containers,
+    while service-owned `--cgroups=disabled` containers remain detected in both scans."""
+    if sys.platform == "win32":
+        return
+
+    assert not producer_linux._cgroup_indicates_container("0::/system.slice/containerd.service\n")
+    assert not producer_linux._cgroup_indicates_container("0::/system.slice/docker.service\n")
+    assert not producer_linux._cgroup_indicates_container("0::/system.slice/podman.service\n")
+    assert not producer_linux._cgroup_indicates_container("0::/system.slice/podman-auto-update.service\n")
+    assert producer_linux._cgroup_indicates_container("0::/system.slice/docker-6b37de88.scope\n")
+    assert producer_linux._cgroup_indicates_container("0::/docker/6b37de88\n")
+    assert producer_linux._cgroup_indicates_container("0::/kubepods.slice/cri-containerd-abc.scope\n")
+    assert producer_linux._cgroup_indicates_container("0::/containerd/default/abc\n")
+    assert producer_linux._cgroup_indicates_container(
+        "0::/user.slice/user-1001.slice/user@1001.service/user.slice/libpod-deadbeef.scope/container\n"
+    )
+    assert producer_linux._cgroup_indicates_container("0::/podman/deadbeef\n")
+
+    output = tmp_path / "promoted"
+    output.mkdir()
+    st = output.resolve().stat()
+    dev_id = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+    candidates = frozenset({"gen-retired"})
+
+    fake_proc = tmp_path / "proc"
+    (fake_proc / "self").mkdir(parents=True)
+    (fake_proc / "self" / "cgroup").write_text("0::/user.slice/user-1001.slice\n", encoding="utf-8")
+    (fake_proc / "self" / "mountinfo").write_text(
+        f"10 1 {dev_id} / / rw - ext4 /dev/sda rw\n", encoding="utf-8",
+    )
+
+    # Root-owned host containerd & containerd-shim processes share the host root mount
+    # and have unreadable environ / ns/pid for unprivileged callers.
+    for pid_str, comm in (("744", "containerd"), ("7595", "containerd-shim"), ("7600", "podman")):
+        p = fake_proc / pid_str
+        p.mkdir()
+        svc = "podman.service" if comm == "podman" else "containerd.service"
+        (p / "cgroup").write_text(f"0::/system.slice/{svc}\n", encoding="utf-8")
+        (p / "stat").write_text(f"{pid_str} ({comm}) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n", encoding="utf-8")
+        (p / "status").write_text(f"Name:\t{comm}\nUid:\t0\t0\t0\t0\nCapEff:\t000001ffffffffff\nNSpid:\t{pid_str}\n", encoding="utf-8")
+        (p / "mountinfo").write_text(f"10 1 {dev_id} / / rw - ext4 /dev/sda rw\n", encoding="utf-8")
+        (p / "environ").write_bytes(b"")
+        (p / "cmdline").write_bytes(comm.encode("utf-8") + b"\0")
+        (p / "ns").mkdir()
+
+    # Container process transitioning to zombie (mountinfo raises EINVAL, stat reports Z).
+    p_z = fake_proc / "7777"
+    p_z.mkdir()
+    (p_z / "cgroup").write_text("0::/system.slice/docker-deadbeef.scope\n", encoding="utf-8")
+    (p_z / "stat").write_text("7777 (git) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 200 0 0\n", encoding="utf-8")
+    (p_z / "status").write_text("Name:\tgit\nUid:\t0\t0\t0\t0\nNSpid:\t7777\t42\n", encoding="utf-8")
+    (p_z / "mountinfo").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(producer_linux, "linux_proc_matches_uid", lambda _e, _d, _u: False)
+
+    real_open = Path.open
+    real_readlink = os.readlink
+
+    def fake_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.parent in {fake_proc / "744", fake_proc / "7595", fake_proc / "7600"} and self.name == "environ":
+            raise PermissionError(errno.EACCES, "root host daemon")
+        if self == p_z / "mountinfo":
+            raise OSError(errno.EINVAL, "Invalid argument")
+        return real_open(self, *args, **kwargs)
+
+    def fake_readlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+        text = os.fsdecode(path)
+        if text.endswith("/ns/pid") and any(f"/{pid}/ns/pid" in text for pid in ("744", "7595", "7600")):
+            raise PermissionError(errno.EACCES, "root host daemon ns/pid")
+        return real_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fake_open)
+    monkeypatch.setattr(os, "readlink", fake_readlink)
+
+    # 1. Host containerd/podman services must NOT fail-closed live_process_generations.
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == frozenset()
+
+    # 2. Host containerd/podman services must NOT mark foreign PID namespace index inconclusive.
+    inconclusive, _ns_index = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive is False
+
+    # 3. Direct check: zombie container mountinfo EINVAL is treated as exited (mount_ok=True, no mounts).
+    fp_mount = (dev_id, output.resolve().as_posix())
+    assert producer_linux._linux_container_mount_prefixes(p_z, fp_mount) == (True, (), set())
+
+    # 4. Service-owned container (`podman run --cgroups=disabled` under `podman-demo.service`):
+    #    root-owned, nested PID namespace (`NSpid: 8801 1`), bind-mounted footprint, unreadable environ + ns/pid.
+    p_svc_ctr = fake_proc / "8801"
+    p_svc_ctr.mkdir()
+    (p_svc_ctr / "cgroup").write_text("0::/system.slice/podman-demo.service\n", encoding="utf-8")
+    (p_svc_ctr / "stat").write_text("8801 (copilot) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 300 0 0\n", encoding="utf-8")
+    (p_svc_ctr / "status").write_text("Name:\tcopilot\nUid:\t0\t0\t0\t0\nNSpid:\t8801\t1\n", encoding="utf-8")
+    (p_svc_ctr / "mountinfo").write_text(
+        f"10 1 {dev_id} {output.resolve().as_posix()} /workspace/promoted rw - ext4 /dev/sda rw\n",
+        encoding="utf-8",
+    )
+    (p_svc_ctr / "environ").write_bytes(b"")
+    (p_svc_ctr / "cmdline").write_bytes(b"copilot\0")
+    (p_svc_ctr / "ns").mkdir()
+
+    def fake_open_with_svc_ctr(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == p_svc_ctr / "environ":
+            raise PermissionError(errno.EACCES, "root service-owned container")
+        return fake_open(self, *args, **kwargs)
+
+    def fake_readlink_with_svc_ctr(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if "/8801/ns/pid" in os.fsdecode(path):
+            raise PermissionError(errno.EACCES, "root service-owned container ns/pid")
+        return fake_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fake_open_with_svc_ctr)
+    monkeypatch.setattr(os, "readlink", fake_readlink_with_svc_ctr)
+
+    # 4a. Unreadable root-owned service container with bind-mounted footprint MUST fail-closed (retain candidates).
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == candidates
+
+    # 4b. Unreadable ns/pid on the service-owned container MUST mark foreign PID-namespace scan inconclusive.
+    inconclusive_ctr, _ns_index_ctr = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive_ctr is True
+
+    # 4c. Same service-owned container with `--pid=host` (single NSpid) is still caught by non-daemon comm.
+    (p_svc_ctr / "status").write_text("Name:\tcopilot\nUid:\t0\t0\t0\t0\nNSpid:\t8801\n", encoding="utf-8")
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == candidates
+
+    # 5. Host updater running under `update-docker.service` (PID 1 is host `/init.scope`, no container sentinel):
+    #    must NOT classify itself as containerized, so foreign container detection stays active in both scans.
+    (fake_proc / "1").mkdir(exist_ok=True)
+    (fake_proc / "1" / "cgroup").write_text("0::/init.scope\n", encoding="utf-8")
+    (fake_proc / "self" / "cgroup").write_text("0::/system.slice/update-docker.service\n", encoding="utf-8")
+    (fake_proc / "self" / "status").write_text("Name:\tpython3\nUid:\t1001\t1001\t1001\t1001\nNSpid:\t42\n", encoding="utf-8")
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == candidates
+    inconclusive_host_svc, _ns_index_host_svc = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive_host_svc is True
+
+    # 6. Caller itself inside that Podman `--cgroups=disabled --cgroupns=host` container under `podman-demo.service`:
+    #    PID 1 shares `podman-demo.service` (or `/run/.containerenv` exists), so siblings are NOT foreign containers.
+    (fake_proc / "self" / "cgroup").write_text("0::/system.slice/podman-demo.service\n", encoding="utf-8")
+    (fake_proc / "1" / "cgroup").write_text("0::/system.slice/podman-demo.service\n", encoding="utf-8")
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == frozenset()
+    inconclusive_self, _ns_index_self = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive_self is False
+
+    # 6b. With `--pid=host` (PID 1 in `/init.scope`) and `/run/.containerenv` sentinel:
+    #     only processes sharing `/proc/self/ns/mnt` are exempted; a distinct sibling container
+    #     (unreadable or different `ns/mnt`) MUST still be detected in both scans.
+    (fake_proc / "1" / "cgroup").write_text("0::/init.scope\n", encoding="utf-8")
+    (fake_proc / "self" / "root" / "run").mkdir(parents=True)
+    (fake_proc / "self" / "root" / "run" / ".containerenv").write_text("", encoding="utf-8")
+    (fake_proc / "self" / "ns").mkdir(exist_ok=True)
+
+    # Distinct root-owned sibling container (`docker-other.scope`) with different/unreadable ns/mnt & ns/pid.
+    p_other_ctr = fake_proc / "8802"
+    p_other_ctr.mkdir()
+    (p_other_ctr / "cgroup").write_text("0::/system.slice/docker-other9999.scope\n", encoding="utf-8")
+    (p_other_ctr / "stat").write_text("8802 (copilot) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 301 0 0\n", encoding="utf-8")
+    (p_other_ctr / "status").write_text("Name:\tcopilot\nUid:\t0\t0\t0\t0\nNSpid:\t8802\t1\n", encoding="utf-8")
+    (p_other_ctr / "mountinfo").write_text(
+        f"10 1 {dev_id} {output.resolve().as_posix()} /workspace/promoted rw - ext4 /dev/sda rw\n",
+        encoding="utf-8",
+    )
+    (p_other_ctr / "environ").write_bytes(b"")
+    (p_other_ctr / "cmdline").write_bytes(b"copilot\0")
+    (p_other_ctr / "ns").mkdir()
+
+    def fake_open_pid_host(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == p_other_ctr / "environ":
+            raise PermissionError(errno.EACCES, "distinct sibling container")
+        return fake_open_with_svc_ctr(self, *args, **kwargs)
+
+    def fake_readlink_pid_host(path: Any, *args: Any, **kwargs: Any) -> Any:
+        text = os.fsdecode(path)
+        if "/self/ns/mnt" in text or "/8801/ns/mnt" in text:
+            return "mnt:[4026539991]"
+        if "/8802/ns/mnt" in text:
+            return "mnt:[4026539992]"
+        if "/8802/ns/pid" in text:
+            raise PermissionError(errno.EACCES, "distinct sibling container ns/pid")
+        return fake_readlink_with_svc_ctr(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fake_open_pid_host)
+    monkeypatch.setattr(os, "readlink", fake_readlink_pid_host)
+
+    # Distinct sibling container 8802 MUST retain candidates and mark PID-namespace index inconclusive!
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == candidates
+    inconclusive_other, _ns_index_other = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive_other is True
+
+    # Once sibling container 8802 exits, same-container process 8801 (matching ns/mnt) is exempted in both scans.
+    shutil.rmtree(p_other_ctr)
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == frozenset()
+    inconclusive_same, _ns_index_same = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive_same is False
+
+    # 6c. Host-mounted `/proc`: both caller and same-container peer 8801 have multi-entry NSpid (`len == 2`)
+    #     and matching `ns/mnt`; peer 8801 must still be exempted in both scans while deeper nested children stay foreign.
+    (fake_proc / "self" / "status").write_text("Name:\tpython3\nUid:\t1001\t1001\t1001\t1001\nNSpid:\t8800\t10\n", encoding="utf-8")
+    (p_svc_ctr / "status").write_text("Name:\tcopilot\nUid:\t0\t0\t0\t0\nNSpid:\t8801\t1\n", encoding="utf-8")
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == frozenset()
+    inconclusive_host_proc, _ns_index_host_proc = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive_host_proc is False
+
+    # Deeper nested child PID namespace (`len == 3 > self_nspid_depth == 2`) remains foreign even with matching ns/mnt.
+    (p_svc_ctr / "status").write_text("Name:\tcopilot\nUid:\t0\t0\t0\t0\nNSpid:\t8801\t10\t1\n", encoding="utf-8")
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == candidates
+    inconclusive_nested, _ns_index_nested = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive_nested is True
+
+    # 6d. Outer-container-mounted `/proc`: PID 1 has a container cgroup while caller (`NSpid` len 2)
+    #     and a distinct sibling container (`8803`, `NSpid` len 2, different `ns/mnt`) are both visible.
+    #     Must NOT enable global self_pid_isolated; distinct sibling 8803 stays protected in both scans.
+    (fake_proc / "1" / "cgroup").write_text("0::/system.slice/docker-outer0001.scope\n", encoding="utf-8")
+    (fake_proc / "self" / "cgroup").write_text("0::/system.slice/docker-inner0001.scope\n", encoding="utf-8")
+    (p_svc_ctr / "status").write_text("Name:\tcopilot\nUid:\t0\t0\t0\t0\nNSpid:\t8801\t1\n", encoding="utf-8")
+    p_outer_sib = fake_proc / "8803"
+    p_outer_sib.mkdir()
+    (p_outer_sib / "cgroup").write_text("0::/system.slice/docker-inner0002.scope\n", encoding="utf-8")
+    (p_outer_sib / "stat").write_text("8803 (copilot) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 302 0 0\n", encoding="utf-8")
+    (p_outer_sib / "status").write_text("Name:\tcopilot\nUid:\t0\t0\t0\t0\nNSpid:\t8803\t1\n", encoding="utf-8")
+    (p_outer_sib / "mountinfo").write_text(
+        f"10 1 {dev_id} {output.resolve().as_posix()} /workspace/promoted rw - ext4 /dev/sda rw\n",
+        encoding="utf-8",
+    )
+    (p_outer_sib / "environ").write_bytes(b"")
+    (p_outer_sib / "cmdline").write_bytes(b"copilot\0")
+    (p_outer_sib / "ns").mkdir()
+
+    def fake_open_outer(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == p_outer_sib / "environ":
+            raise PermissionError(errno.EACCES, "outer-proc sibling container")
+        return fake_open_pid_host(self, *args, **kwargs)
+
+    def fake_readlink_outer(path: Any, *args: Any, **kwargs: Any) -> Any:
+        text = os.fsdecode(path)
+        if "/8803/ns/mnt" in text:
+            return "mnt:[4026539993]"
+        if "/8803/ns/pid" in text:
+            raise PermissionError(errno.EACCES, "outer-proc sibling container ns/pid")
+        return fake_readlink_pid_host(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fake_open_outer)
+    monkeypatch.setattr(os, "readlink", fake_readlink_outer)
+
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == candidates
+    inconclusive_outer, _ns_index_outer = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive_outer is True
+
+    shutil.rmtree(p_outer_sib)
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == frozenset()
+    inconclusive_outer_clean, _ns_index_outer_clean = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive_outer_clean is False
+
+
+
 
