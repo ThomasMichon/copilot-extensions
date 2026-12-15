@@ -38,6 +38,12 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         p.add_argument("--sshd-dropin", type=Path, help="Target sshd_config.d drop-in path")
         if verb == "apply":
             p.add_argument(
+                "-n",
+                "--dry-run",
+                action="store_true",
+                help="Preview planned Gateway role effects without writing files",
+            )
+            p.add_argument(
                 "--quadlet-dir",
                 type=Path,
                 help="Directory to write rootless Podman Quadlet .container unit",
@@ -53,13 +59,15 @@ def run_cli(args: argparse.Namespace) -> int:
     try:
         doc = load_registry(args.machines)
         decl = parse_gateway_declaration(doc, args.domain, controller_override=args.controller)
-        if args.gateway_role_verb == "plan":
+        if args.gateway_role_verb == "plan" or getattr(args, "dry_run", False):
             result = plan_gateway_role(
                 decl,
                 state_dir=args.state_dir,
                 host_key_file=args.host_key_file,
                 sshd_dropin=args.sshd_dropin,
             )
+            if getattr(args, "dry_run", False):
+                result["dry_run"] = True
         else:
             result = apply_gateway_role(
                 decl,

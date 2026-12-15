@@ -248,7 +248,7 @@ def render_sshd_dropin(decl: GatewayRoleDeclaration, *, state_dir: Path) -> str:
     """Render restricted OpenSSH forwarding-user configuration."""
     auth_keys = state_dir / "authorized_keys.forwarding"
     ports = sorted({m.reverse_port for m in decl.members if m.reverse_port is not None})
-    permit_open = " ".join(f"127.0.0.1:{p}" for p in ports) if ports else "127.0.0.1:*"
+    permit_open = " ".join(f"127.0.0.1:{p}" for p in ports) if ports else "none"
     lines = [
         "# Managed by fleet-manager gateway-ssh-role; do not edit by hand.",
         f"# Domain: {decl.domain}  Controller: {decl.controller}",
@@ -298,14 +298,22 @@ def render_podman_quadlet(decl: GatewayRoleDeclaration, *, state_dir: Path) -> s
 
 
 def render_forwarding_authorized_keys(decl: GatewayRoleDeclaration) -> str:
-    """Render restricted ``authorized_keys`` lines for members with public keys."""
+    """Render restricted ``authorized_keys`` lines enforcing per-key forwarding scope."""
+    ports = sorted({m.reverse_port for m in decl.members if m.reverse_port is not None})
     lines: list[str] = []
     for member in decl.members:
         if not member.public_key:
             continue
-        opts = ["no-pty", "no-agent-forwarding", "no-X11-forwarding", "no-user-rc"]
-        if member.reverse_port is not None:
+        opts = ["restrict"]
+        if member.inbound and member.reverse_port is not None:
             opts.append(f'permitlisten="127.0.0.1:{member.reverse_port}"')
+        if member.outbound and ports:
+            opts.append("port-forwarding")
+            for p in ports:
+                opts.append(f'permitopen="127.0.0.1:{p}"')
+        elif member.inbound and member.reverse_port is not None:
+            opts.append("port-forwarding")
+            opts.append('permitopen="none"')
         lines.append(f"{','.join(opts)} {member.public_key} {member.name}")
     return ("\n".join(lines) + "\n") if lines else ""
 
@@ -346,7 +354,7 @@ def _default_sshd_validator(sshd_dropin: Path) -> tuple[bool, str]:
             timeout=15,
             check=False,
         )
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         return False, str(exc)
     if proc.returncode == 0:
         return True, "sshd -t passed"
@@ -387,7 +395,7 @@ def plan_gateway_role(
         }
 
     directory_doc = {
-        "schema": "fleet-manager.gateway-ssh-directory",
+        "schema": "fleet-manager.gateway-ssh-role-directory",
         "version": 1,
         "domain": decl.domain,
         "controller": decl.controller,

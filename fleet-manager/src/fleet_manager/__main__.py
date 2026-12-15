@@ -150,9 +150,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     inspection.add_argument("--role", choices=ROLES, required=True)
     inspection.add_argument("--authority", required=True)
     inspection.add_argument("--installation", required=True)
-    from .gateway_ssh import role_cli as gateway_role_cli
+    try:
+        from .gateway_ssh import role_cli as gateway_role_cli
 
-    gateway_role_cli.register(commands)
+        gateway_role_cli.register(commands)
+    except ImportError:
+        pass
     diagnostic = commands.add_parser("doctor", help="Check this installed thin client; never install or probe a controller")
     diagnostic.add_argument("--role", choices=("client",), default="client")
     gateway_host = commands.add_parser("gateway-host", help="Control an explicitly selected installed Gateway")

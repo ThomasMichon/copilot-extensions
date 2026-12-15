@@ -282,3 +282,78 @@ def test_enrollment_auto_admits_declared_members_and_refuses_undeclared() -> Non
             },
             caller,
         )
+
+
+def test_apply_dry_run_makes_no_filesystem_changes_and_topology_accepts_gateway_key(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fleet_manager.gateway_ssh import topology as topo
+
+    reg = _sample_registry()
+    reg["machines"]["node-a"]["ssh"]["driver"] = {"plugin": "fleet-manager", "module": "gateway-ssh"}
+    parsed = topo.build_plan(reg, "node-a")
+    assert parsed.domains[0].name == "fleet-mesh"
+
+    host_pub = tmp_path / "host.pub"
+    host_pub.write_text(_ed25519(99) + "\n", encoding="utf-8")
+    reg_file = tmp_path / "machines.json"
+    reg_file.write_text(json.dumps(reg), encoding="utf-8")
+    state_dir = tmp_path / "dry-state"
+
+    rc = role_cli.main(
+        [
+            "gateway-ssh-role",
+            "apply",
+            "--dry-run",
+            "--machines",
+            str(reg_file),
+            "--domain",
+            "fleet-mesh",
+            "--state-dir",
+            str(state_dir),
+            "--host-key-file",
+            str(host_pub),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["dry_run"] is True
+    assert not state_dir.exists()
+
+
+def test_client_only_domain_renders_permitopen_none_and_restricts_keys(tmp_path: Path) -> None:
+    doc = {
+        "machines": {
+            "gw-host": {"hostname": "gw-host", "environment": "linux"},
+            "client-1": {
+                "hostname": "client-1",
+                "environment": "windows",
+                "ssh": {
+                    "gateway": {
+                        "user": "alice",
+                        "inbound": False,
+                        "outbound": True,
+                        "public_key": _ed25519(41),
+                    }
+                },
+            },
+        },
+        "ssh_domains": {
+            "client-mesh": {
+                "controller": "gw-host",
+                "members": ["client-1"],
+                "gateway": {"forwarding_user": "mesh-fwd", "runtime": "podman"},
+            }
+        },
+    }
+    decl = parse_gateway_declaration(doc, "client-mesh")
+    host_pub = tmp_path / "host.pub"
+    host_pub.write_text(_ed25519(99) + "\n", encoding="utf-8")
+    plan = plan_gateway_role(decl, state_dir=tmp_path / "state", host_key_file=host_pub)
+    assert "PermitOpen none" in plan["sshd_dropin_content"]
+    from fleet_manager.gateway_ssh import render_forwarding_authorized_keys
+
+    ak = render_forwarding_authorized_keys(decl)
+    assert ak.startswith("restrict ")
+    assert "permitlisten=" not in ak
