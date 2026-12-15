@@ -105,9 +105,14 @@ def test_promoted_override_file_takes_precedence_over_stale_installed_plugins(
     ).resolve()
     assert bridge_dir is not None
     assert reconcile.payload_version(bridge_dir) == "0.22.8-dev1"
-    # Absent plugin under an active override must NOT silently fall back to stale installed-plugins.
+    # Absent plugin under an active override must NOT silently fall back to stale installed-plugins or _direct.
     _make_stale_installed_plugins(copilot_home, {"agent-vault": "0.5.5-dev1"})
+    _write_json(
+        copilot_home / "installed-plugins" / "_direct" / "agent-vault" / "plugin.json",
+        {"name": "agent-vault", "version": "0.5.5-dev1", "runtimeScope": "universal"},
+    )
     assert reconcile.core_installed_payload_dir("agent-vault") is None
+    assert reconcile.installed_payload_dir("agent-vault") is None
 
 
 def test_plan_modules_uses_promoted_marketplace_sibling_not_stale_installed(

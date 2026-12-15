@@ -258,6 +258,17 @@ def promoted_marketplace_scope(
             _ACTIVE_SCOPE.reset(token)
 
 
+@contextlib.contextmanager
+def acquire_promoted_override() -> Iterator[PromotedMarketplaceOverride | None]:
+    """Yield the enclosing scope's leased machine override, or lease one fresh."""
+    entry = _ACTIVE_SCOPE.get()
+    if entry is not None:
+        yield entry.machine_override
+        return
+    with resolve_leased_promoted_marketplace_override() as override:
+        yield override
+
+
 def active_scoped_machine_override() -> tuple[bool, PromotedMarketplaceOverride | None]:
     """Return ``(in_scope, machine_override)`` when inside an active promoted scope."""
     entry = _ACTIVE_SCOPE.get()
@@ -373,12 +384,11 @@ def installed_payload_dir(
 ) -> Path | None:
     """Locate an installed plugin payload (promoted override, marketplace, or _direct)."""
     active, promoted = promoted_payload_dir(name, home=home, copilot_home=copilot_home)
-    if active and promoted is not None:
+    if active:
         return promoted
-    if not active:
-        mkt = copilot_home / "installed-plugins" / marketplace / name
-        if (mkt / "plugin.json").is_file():
-            return mkt
+    mkt = copilot_home / "installed-plugins" / marketplace / name
+    if (mkt / "plugin.json").is_file():
+        return mkt
     direct = copilot_home / "installed-plugins" / "_direct"
     if direct.is_dir():
         for entry in sorted(direct.iterdir()):
