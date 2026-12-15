@@ -252,9 +252,12 @@ class EventLog:
             self._next_id += 1
             evt = SseEvent(id=event_id, event=event_type, data=data, timestamp=ts)
             self._events.append(evt)
-            if self._max_events is not None and len(self._events) > self._max_events:
-                del self._events[: len(self._events) - self._max_events]
             self._observe_tool_start(evt)
+            if self._max_events is not None and len(self._events) > self._max_events:
+                overflow = len(self._events) - self._max_events
+                evicted = self._events[:overflow]
+                del self._events[:overflow]
+                self._evict_tool_starts(evicted)
             self._track_tool_event(evt)
             waiters = list(self._waiters)
             if event_id == 1:
@@ -567,6 +570,19 @@ class EventLog:
         try:
             if self._tool_statistics is not None:
                 self._tool_statistics.observe(event.id, event.event)
+        except Exception:
+            self._tool_statistics = None
+
+    def _evict_tool_starts(self, evicted: list[SseEvent]) -> None:
+        try:
+            if self._tool_statistics is None:
+                return
+            remaining_floor = self._events[0].id if self._events else 0
+            for idx, ev in enumerate(evicted):
+                next_floor = (
+                    evicted[idx + 1].id if idx + 1 < len(evicted) else remaining_floor
+                )
+                self._tool_statistics.evict(ev.id, ev.event, next_floor=next_floor)
         except Exception:
             self._tool_statistics = None
 

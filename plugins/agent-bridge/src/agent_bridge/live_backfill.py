@@ -39,7 +39,11 @@ class HistoryBackfill:
         self.started_at = started_at
         self._pending: dict[str, dict[str, Any]] = {}
         self._done: set[str] = set()
+        self._gen: dict[str, int] = {}
         self._lock = Lock()
+
+    def _bump(self, sid: str) -> None:
+        self._gen[sid] = self._gen.get(sid, 0) + 1
 
     def maybe_start(self, db: Any, store: Any, row: dict[str, Any], now: float) -> bool:
         """Ask *row*'s extension for its history when it predates this
@@ -53,6 +57,7 @@ class HistoryBackfill:
             if sid in self._done or sid in self._pending:
                 return False
             self._pending[sid] = {"deadline": now + REPLAY_WAIT_SECONDS, "held": []}
+            self._bump(sid)
         _control_id, reason = db.enqueue_live_message_if_fresh(
             sid, sender="agent-bridge", body="", now=now, kind=REPLAY_HISTORY_CONTROL, delivery="queue")
         if reason is not None:
@@ -62,6 +67,7 @@ class HistoryBackfill:
                 # heartbeat rather than permanently blacklisting backfill.
                 if reason not in ("stale", "session_stale", "session_busy"):
                     self._done.add(sid)
+                self._bump(sid)
             return False
         return True
 
@@ -72,6 +78,7 @@ class HistoryBackfill:
             for sid, _p in expired:
                 self._pending.pop(sid, None)
                 self._done.add(sid)
+                self._bump(sid)
         for sid, p in expired:
             for batch in p["held"]:
                 store.ingest(sid, batch, worktree_id=worktree_of(sid))
@@ -96,6 +103,7 @@ class HistoryBackfill:
             pending = self._pending.get(session_id)
             if pending is not None:
                 pending["held"].append(raw)
+                self._bump(session_id)
                 return 0
         return cast(int, store.ingest(session_id, raw, worktree_id=worktree_id))
 
@@ -114,21 +122,40 @@ class HistoryBackfill:
             if pending is None:
                 return 0, False
             self._done.add(session_id)
+            self._bump(session_id)
         count = store.ingest(session_id, raw, worktree_id=worktree_id)
         for batch in pending["held"]:
             count += store.ingest(session_id, batch, worktree_id=worktree_id)
         return count, True
 
-    def prune_orphans(self, active_session_ids: set[str]) -> int:
+    def snapshot_prune_candidates(self) -> dict[str, int]:
+        """Capture current backfill keys and their touch generations."""
+        with self._lock:
+            keys = set(self._pending) | self._done
+            return {sid: self._gen.get(sid, 0) for sid in keys}
+
+    def prune_orphans(
+        self,
+        active_session_ids: set[str],
+        *,
+        candidates: dict[str, int] | None = None,
+    ) -> int:
         """Forget backfill bookkeeping for sessions purged from ``live_sessions``."""
         with self._lock:
             removed = 0
             for sid in [k for k in self._pending if k not in active_session_ids]:
+                if candidates is not None and candidates.get(sid) != self._gen.get(sid, 0):
+                    continue
                 self._pending.pop(sid, None)
                 removed += 1
             for sid in [k for k in self._done if k not in active_session_ids]:
+                if candidates is not None and candidates.get(sid) != self._gen.get(sid, 0):
+                    continue
                 self._done.discard(sid)
                 removed += 1
+            for sid in list(self._gen):
+                if sid not in self._pending and sid not in self._done:
+                    self._gen.pop(sid, None)
             return removed
 
 

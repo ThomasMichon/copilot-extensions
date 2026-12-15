@@ -62,6 +62,8 @@ from .live_memory_bounds import (
     MAX_REPRESENTED_EVENTS as _MAX_REPRESENTED_EVENTS,
     bound_raw_input as _bound_raw_input,
     bound_text as _text,
+    prune_store_orphans as _prune_store_orphans,
+    snapshot_store_prune_candidates as _snapshot_store_prune_candidates,
 )
 
 # Bound on the per-session set of ingested event ids used to dedup redelivery.
@@ -496,6 +498,9 @@ class LiveEventStore:
         # can skip an SDK event both registrations already logged.
         self._sdk_events: dict[str, dict[str, list[int]]] = {}
         self._merged_history: dict[str, tuple[str, dict[int, int]]] = {}
+        # Monotonic per-key touch generation incremented on create/reuse/alias
+        # so async orphan pruning never drops a concurrently registered/revived key.
+        self._key_gen: dict[str, int] = {}
         # Merges still copying events into a surviving log (keyed by its id()):
         # until each is done, that log's merge map is incomplete (``snapshot``).
         self._merging: dict[int, list[Event]] = {}
@@ -540,6 +545,7 @@ class LiveEventStore:
     ) -> EventLog:
         """Return (creating if needed) the represented log for ``session_id``."""
         with self._lock:
+            self._key_gen[session_id] = self._key_gen.get(session_id, 0) + 1
             log = self._logs.get(session_id)
             if log is None:
                 log = EventLog(
@@ -592,7 +598,9 @@ class LiveEventStore:
                 dropped = order.popleft()
                 seen.discard(dropped)
                 old_sdk.pop(dropped, None)
+            self._key_gen[old_id] = self._key_gen.get(old_id, 0) + 1
             for key in rebind:
+                self._key_gen[key] = self._key_gen.get(key, 0) + 1
                 self._logs[key] = old
                 self._seen_ids[key] = seen
                 self._seen_order[key] = order
@@ -657,33 +665,41 @@ class LiveEventStore:
             log = self._logs.get(session_id)
             return [k for k, v in self._logs.items() if log is not None and v is log]
 
+    def _drop_locked(self, session_id: str) -> bool:
+        log = self._logs.pop(session_id, None)
+        self._key_gen.pop(session_id, None)
+        self._seen_ids.pop(session_id, None)
+        self._seen_order.pop(session_id, None)
+        self._sdk_events.pop(session_id, None)
+        if log is not None and not any(v is log for v in self._logs.values()):
+            # The discarded continuity and every log merged into it,
+            # transitively (C -> B -> A): none can be retargeted any more.
+            gone = {log.continuity_id}
+            while extra := {k for k, (c, _) in self._merged_history.items()
+                            if c in gone and k not in gone}:
+                gone |= extra
+            for key in [k for k, (c, _) in self._merged_history.items() if k in gone or c in gone]:
+                del self._merged_history[key]
+        return log is not None
+
     @_store_operation
     def drop(self, session_id: str) -> None:
         """Forget a session's represented log (on deregister) to free memory;
         once no alias still serves that log, its merge mappings go too."""
         with self._lock:
-            log = self._logs.pop(session_id, None)
-            self._seen_ids.pop(session_id, None)
-            self._seen_order.pop(session_id, None)
-            self._sdk_events.pop(session_id, None)
-            if log is not None and not any(v is log for v in self._logs.values()):
-                # The discarded continuity and every log merged into it,
-                # transitively (C -> B -> A): none can be retargeted any more.
-                gone = {log.continuity_id}
-                while extra := {k for k, (c, _) in self._merged_history.items()
-                                if c in gone and k not in gone}:
-                    gone |= extra
-                for key in [k for k, (c, _) in self._merged_history.items() if k in gone or c in gone]:
-                    del self._merged_history[key]
+            self._drop_locked(session_id)
+
+    def snapshot_prune_candidates(self) -> dict[str, tuple[EventLog, int]]:
+        return _snapshot_store_prune_candidates(self)
 
     @_store_operation
-    def prune_orphans(self, active_session_ids: set[str]) -> int:
-        """Drop in-memory logs whose session registrations were purged."""
-        with self._lock:
-            stale = [sid for sid in self._logs if sid not in active_session_ids]
-        for sid in stale:
-            self.drop(sid)
-        return len(stale)
+    def prune_orphans(
+        self,
+        active_session_ids: set[str],
+        *,
+        candidates: dict[str, tuple[EventLog, int]] | None = None,
+    ) -> int:
+        return _prune_store_orphans(self, active_session_ids, candidates=candidates)
 
     def _mark_seen(self, session_id: str, event_id: str) -> bool:
         """Record ``event_id`` for ``session_id``; return True if it is new.
