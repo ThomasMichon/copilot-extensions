@@ -162,14 +162,22 @@ def retire_missing_mapping(registry: MuxMappingRegistry, entry: dict[str, Any]) 
     return {"applied": False, "reason": "not-live"}
 
 
-def initial_status_values(entry: dict[str, Any], values: dict[str, Any]) -> dict[str, Any]:
+def initial_status_values(
+    entry: dict[str, Any],
+    values: dict[str, Any],
+    *,
+    force_formats: bool = False,
+) -> dict[str, Any]:
     """Use the launcher's cached-option formats through the existing status writer."""
-    if not entry.get("native_session_incarnation") or entry.get("last_status_rendered_at"):
+    if not force_formats and entry.get("last_status_rendered_at"):
+        return values
+    if not ("@aw_ctx" in values or "@aw_seg" in values):
         return values
     return {
         "status": "on", "status-interval": "15",
         "status-left-length": "100", "status-left": "#{@aw_ctx} ",
         "status-right-length": "150", "status-right": "#{@aw_seg} %H:%M ",
+        "window-status-format": " ", "window-status-current-format": " ",
         **values,
     }
 

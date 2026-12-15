@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import subprocess
+import threading
 from typing import Any
 
 from agent_procutil import no_window_kwargs
 
 from . import mux_discovery
+
+_FORMATTED_LEGACY_SESSIONS: set[tuple[str, str]] = set()
+_FORMATTED_LEGACY_LOCK = threading.Lock()
+_FORMATTED_LEGACY_MAX = 512
 
 
 def apply_status_options(
@@ -42,9 +47,16 @@ def apply_status_options(
             presentation,
         )
     session = entry["mux_session"]
-    values = mux_discovery.initial_status_values(entry, values)
+    incarnation = str(entry.get("session_incarnation") or "")
+    format_key = (session, incarnation)
+    with _FORMATTED_LEGACY_LOCK:
+        force_formats = "@aw_ctx" in values and format_key not in _FORMATTED_LEGACY_SESSIONS
+    rendered_values = mux_discovery.initial_status_values(
+        entry, values, force_formats=force_formats,
+    )
+    initialized_formats = "status-left" in rendered_values and "status-left" not in values
     all_ok = True
-    for option, value in values.items():
+    for option, value in rendered_values.items():
         try:
             result = run(
                 [mux_bin, "set-option", "-t", session, str(option), str(value)],
@@ -54,4 +66,9 @@ def apply_status_options(
                 all_ok = False
         except Exception:
             all_ok = False
+    if all_ok and initialized_formats:
+        with _FORMATTED_LEGACY_LOCK:
+            if len(_FORMATTED_LEGACY_SESSIONS) >= _FORMATTED_LEGACY_MAX:
+                _FORMATTED_LEGACY_SESSIONS.clear()
+            _FORMATTED_LEGACY_SESSIONS.add(format_key)
     return all_ok

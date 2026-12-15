@@ -234,6 +234,11 @@ def pane_create(
             "error": "mux created a pane but returned no pane id",
         }
 
+    if create_kind == "new-session":
+        from . import mux_session_options
+
+        mux_session_options.apply_mux_session_options(resolved_session, mux=mux)
+
     activity.log_event(
         "mux_session_assigned",
         worktree_id=worktree_id,

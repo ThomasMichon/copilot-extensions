@@ -1840,6 +1840,9 @@ def mux_new_session(
     # Stage 2 (mux_session_assigned): the programmatic cutover path's own
     # emitter -- the ordinary-launch path already emits mux_attached (mapped
     # to the same stage) from bin/launch-session.{sh,ps1}.
+    from . import mux_session_options
+
+    mux_session_options.apply_mux_session_options(sess, mux=mux)
     activity.log_event(
         "mux_session_assigned", worktree_id=worktree_id, mux_session=sess,
         method="mux_new_session",

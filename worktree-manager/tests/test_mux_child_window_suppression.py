@@ -62,12 +62,19 @@ def test_repeated_mux_calls_preserve_suppression_and_capture(monkeypatch: pytest
         calls.append((argv, kwargs))
         return subprocess.CompletedProcess(argv, 0, stdout="captured", stderr="")
 
+    from worktree_manager import mux_status_publication
+
+    mux_status_publication._FORMATTED_LEGACY_SESSIONS.clear()
     monkeypatch.setattr(mux_daemon, "run_mux_child", run)
-    entry = {"mux_bin": "tmux", "mux_session": "example-session"}
+    entry = {
+        "mux_bin": "tmux",
+        "mux_session": "example-session",
+        "last_status_rendered_at": "2026-01-01T00:00:00Z",
+    }
     for _ in range(2):
         assert mux_daemon._mux_session_alive("tmux", "example-session")
-        assert mux_daemon.apply_status_options(entry, {"@aw_ctx": "context", "@aw_seg": "status"})
-    assert len(calls) == 6
+        assert mux_daemon.apply_status_options(entry, {"@aw_seg": "status"})
+    assert len(calls) == 4
     for argv, kwargs in calls:
         assert kwargs["creationflags"] == sentinel["creationflags"]
         assert kwargs["capture_output"] is True
