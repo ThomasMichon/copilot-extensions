@@ -161,6 +161,66 @@ def _external_promoted_root(marketplace_dir: Path) -> Path:
     return marketplace_dir
 
 
+def _resolve_ordinary_directory_marketplace(
+    marketplace_dir: Path, *, repo_dir: Path
+) -> PromotedMarketplaceOverride:
+    """Validate an ordinary operator-owned directory marketplace without promotion metadata."""
+    resolved_market = marketplace_dir.resolve()
+    if not marketplace_dir.is_dir():
+        raise PromotedOverrideError(
+            f"Repository {repo_dir} selects missing local marketplace directory: {marketplace_dir}"
+        )
+    manifest_file = next(
+        (
+            marketplace_dir / rel
+            for rel in (
+                Path(".github/plugin/marketplace.json"),
+                Path(".claude-plugin/marketplace.json"),
+            )
+            if (marketplace_dir / rel).is_file()
+        ),
+        None,
+    )
+    if manifest_file is None:
+        raise PromotedOverrideError(
+            f"Repository {repo_dir} selects local marketplace without marketplace.json: {marketplace_dir}"
+        )
+    try:
+        parsed = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise PromotedOverrideError(
+            f"Repository {repo_dir} local marketplace manifest is unreadable ({manifest_file}): {exc}"
+        ) from exc
+    raw_plugins = parsed.get("plugins") if isinstance(parsed, dict) else None
+    if not isinstance(raw_plugins, list) or not raw_plugins:
+        raise PromotedOverrideError(
+            f"Repository {repo_dir} local marketplace must declare a non-empty plugins list: {manifest_file}"
+        )
+    plugins: dict[str, Path] = {}
+    for entry in raw_plugins:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        source = entry.get("source")
+        if not isinstance(name, str) or not name or not isinstance(source, str) or not source:
+            continue
+        pdir = (resolved_market / source).resolve()
+        if pdir.is_relative_to(resolved_market) and (pdir / "plugin.json").is_file():
+            plugins[name] = pdir
+    if not plugins:
+        raise PromotedOverrideError(
+            f"Repository {repo_dir} local marketplace has no valid plugin entries: {manifest_file}"
+        )
+    return PromotedMarketplaceOverride(
+        footprint_root=resolved_market,
+        generation_root=resolved_market,
+        marketplace_dir=resolved_market,
+        source_commit="",
+        generation_dir=None,
+        plugins=plugins,
+    )
+
+
 def _lease_repo_override(
     repo_dir: Path,
     *,
@@ -182,6 +242,8 @@ def _lease_repo_override(
     root_key = _lexical_path(candidate_root)
     if _same_path(candidate_root, machine_root):
         resolved_external: PromotedMarketplaceOverride | None = machine_override
+    elif not os.path.lexists(candidate_root / LOCAL_MANIFEST_NAME):
+        resolved_external = _resolve_ordinary_directory_marketplace(external, repo_dir=repo_dir)
     else:
         resolved_external = externals.get(root_key)
         if resolved_external is None:

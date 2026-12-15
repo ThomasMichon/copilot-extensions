@@ -1334,3 +1334,123 @@ def test_pinned_prior_generation_unregistered_payload_only_admission_and_ab_glob
         footprint_b / "marketplace" / "plugins" / "agent-dispatch"
     ).resolve()
     assert executed_steps[0].target_version == "0.28.9-dev1"
+
+
+def test_ordinary_directory_marketplace_and_full_update_engine_acquisition_healing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Covers ordinary directory marketplace without promoted-footprint.json and full-update engine acquisition healing."""
+    from agent_worktrees import update_acquisition, update_cli
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    suite_root = home / ".copilot-extensions"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    monkeypatch.setattr(pfo, "_ensure_git_ignored", lambda _checkout: None)
+
+    footprint_a = _make_promoted_footprint(
+        tmp_path / "footprint-a",
+        plugins={
+            "agent-worktrees": {"version": "1.47.1-dev1", "runtimeScope": "universal"},
+            "agent-dispatch": {"version": "0.28.1-dev1", "runtimeScope": "universal"},
+        },
+    )
+    _write_override_file(home, footprint_a)
+
+    # 1. Ordinary operator-owned directory marketplace (NO promoted-footprint.json, even with .changefiles).
+    ordinary_mp = tmp_path / "dev-checkout-marketplace"
+    (ordinary_mp / ".changefiles").mkdir(parents=True)
+    _write_json(
+        ordinary_mp / "plugins" / "agent-dispatch" / "plugin.json",
+        {"name": "agent-dispatch", "version": "0.29.0-dev1", "runtimeScope": "universal"},
+    )
+    script = ordinary_mp / "plugins" / "agent-dispatch" / "scripts" / "install.sh"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    _write_json(
+        ordinary_mp / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": "copilot-extensions",
+            "plugins": [{"name": "agent-dispatch", "source": "./plugins/agent-dispatch"}],
+        },
+    )
+    dev_repo = tmp_path / "dev-repo"
+    (dev_repo / ".git" / "info").mkdir(parents=True)
+    _write_json(
+        dev_repo / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": ordinary_mp.as_posix()}
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: dev_repo)
+
+    def _standalone_ordinary() -> int:
+        with pfo.promoted_acquisition_contexts([dev_repo], fallback_resolver=lambda: None) as ctx_map:
+            assert ctx_map[dev_repo] == dev_repo
+        step = update_runtime_plan.plan_registered(
+            "agent-dispatch", "linux", force=False, gate_context=dev_repo
+        )
+        assert step.payload == (ordinary_mp / "plugins" / "agent-dispatch").resolve()
+        assert step.target_version == "0.29.0-dev1"
+        return 0
+
+    rc_ord = project_update_controller.dispatch_update(
+        argparse.Namespace(), lambda _a: 0, lambda _a: None, _standalone_ordinary
+    )
+    assert rc_ord == 0
+
+    # 2. Full-update engine acquisition in _update_in_plugin_steps heals a pruned generation path BEFORE acquire() runs!
+    stale_engine_repo = tmp_path / "stale-engine-repo"
+    (stale_engine_repo / ".git" / "info").mkdir(parents=True)
+    _write_json(
+        stale_engine_repo / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {
+                        "source": "directory",
+                        "path": (footprint_a / "generations" / "pruned-gen" / "marketplace").as_posix(),
+                    }
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: stale_engine_repo)
+    monkeypatch.setattr(update_runtime, "_project_update_context", lambda: stale_engine_repo)
+    observed_at_acquire: list[Path] = []
+
+    def _fake_inner_acquire(
+        _name: str, _mkt: str, _copilot: str, *, cwd: Path | None = None,
+        engine: bool = False, **_kwargs: object,
+    ) -> str:
+        assert engine is True
+        assert cwd == stale_engine_repo
+        data = json.loads(
+            (stale_engine_repo / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8")
+        )
+        observed_at_acquire.append(
+            Path(data["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"]).resolve()
+        )
+        return "OK"
+
+    monkeypatch.setattr(update_acquisition, "_acquire", _fake_inner_acquire)
+    engine_args = argparse.Namespace(
+        phase="payloads", plugin=["agent-worktrees"], runtime_sources=None, target=None,
+    )
+    rc_engine = project_update_controller.dispatch_update(
+        engine_args,
+        lambda _a: 0,
+        lambda _a: None,
+        lambda: update_cli._update_in_plugin_steps(engine_args),
+    )
+    assert rc_engine == 0
+    assert observed_at_acquire == [(footprint_a / "marketplace").resolve()]
