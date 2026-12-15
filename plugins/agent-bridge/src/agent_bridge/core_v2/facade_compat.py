@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import time
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from agent_bridge.transport import SpawnTarget
@@ -20,6 +21,23 @@ if TYPE_CHECKING:
     from .session_view import CoreV2SessionRecord
 
 log = logging.getLogger("agent-bridge.core-v2.compat")
+
+
+def resolve_keyed_create_id(
+    registry: Any, creation_key: str, create_payload: Mapping[str, Any], candidate_id: str,
+) -> str:
+    """Resolve one create key by its raw payload hash. Unless the drift KillSwitch is tripped,
+    the normalized hash retained beside it also replays automatic plugin argument drift."""
+    from agent_bridge.spawn_target import creation_plugin_drift_killed, normalized_creation_target_facts
+    from .session_view import canonical_payload_hash
+
+    normalized = None if creation_plugin_drift_killed() else canonical_payload_hash(
+        {**create_payload, "target": normalized_creation_target_facts(dict(create_payload["target"]))},
+    )
+    resolved: str = registry.resolve_create_key(
+        creation_key, canonical_payload_hash(create_payload), candidate_id, normalized_payload_hash=normalized,
+    )
+    return resolved
 
 
 class _FacadeCompatMixin(_FacadeNativeCompatMixin):
@@ -809,8 +827,8 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         if existing_id is not None:
             # Verify payload matches stored creation key (409 on any mismatch).
             try:
-                facade._registry.resolve_create_key(
-                    creation_key, canonical_payload_hash(create_payload), existing_id
+                resolve_keyed_create_id(
+                    facade._registry, creation_key, create_payload, existing_id,
                 )
             except (ValueError, OperationConflictError) as exc:
                 raise AcquisitionRefused("creation_conflict", str(exc)) from exc

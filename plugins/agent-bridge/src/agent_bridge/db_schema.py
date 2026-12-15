@@ -24,6 +24,7 @@ from .managed_message_schema import ensure_schema as ensure_managed_messages
 from .managed_message_schema import validate_schema as validate_managed_messages
 from .db_session_schema import ensure_columns
 from .db_session_schema import validate_cold_recovery_schema as validate_cold_recovery_schema
+from .db_session_schema import validate_workspace_creation_identity_schema
 
 
 class _SchemaMixin:
@@ -152,6 +153,7 @@ class _SchemaMixin:
             validate_turn_schema(conn)
             validate_acquisition_schema(conn)
             validate_creation_schema(conn)
+            validate_workspace_creation_identity_schema(conn)
             validate_creation_launch_schema(conn)
             validate_provider_launch_schema(conn)
             validate_creation_writer_schema(conn)
@@ -181,6 +183,9 @@ class _SchemaMixin:
             item[1] for item in conn.execute("PRAGMA table_info(turns)")
         }:
             conn.execute("ALTER TABLE turns ADD COLUMN native_content_origin_json TEXT")
+        # Normalized creation identity, retained beside the raw facts_digest (nullable, rollback-safe).
+        if "normalized_facts_digest" not in {item[1] for item in conn.execute("PRAGMA table_info(workspace_embodiments)")}:
+            conn.execute("ALTER TABLE workspace_embodiments ADD COLUMN normalized_facts_digest TEXT")
         live_columns = {
             row[1] for row in conn.execute("PRAGMA table_info(live_messages)").fetchall()
         }

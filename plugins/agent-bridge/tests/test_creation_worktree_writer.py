@@ -705,6 +705,89 @@ async def test_keyed_creation_writer_reconciles_lost_completion_without_new_nati
 
 
 @pytest.mark.asyncio
+async def test_keyed_creation_writer_replays_automatic_plugin_drift_but_not_caller_args(writer_creation: Any) -> None:
+    fixture = writer_creation
+    rig = fixture.rig
+
+    def target(base: list[str], automatic: list[str]) -> Any:
+        return replace(
+            rig.target, copilot_args=[*base, *automatic],
+            static_plugin_args={"base": list(base), "automatic": list(automatic)},
+        )
+
+    async def start(base: list[str], automatic: list[str]) -> Any:
+        return await workspace_creation.start(
+            rig.manager, target(base, automatic), key="original-key", worktree_writer=fixture.requirement,
+        )
+
+    first, receipt = await start(["--flag-a"], ["--plugin-dir", "/p1"])
+    replay, replay_receipt = await start(["--flag-a"], ["--plugin-dir", "/p1", "--plugin-dir", "/p2"])
+    assert replay is first and replay_receipt["native_session_id"] == receipt["native_session_id"]
+    with pytest.raises(AcquisitionRefused, match="another writer or embodiment") as refused:
+        await start(["--flag-b"], ["--plugin-dir", "/p1"])
+    assert refused.value.code == "creation_conflict"
+    # A different writer requirement stays a non-terminal writer refusal.
+    with pytest.raises(AcquisitionRefused, match="another writer or embodiment") as refused:
+        await workspace_creation.start(
+            rig.manager, target(["--flag-a"], ["--plugin-dir", "/p1"]), key="original-key",
+            worktree_writer=fixture.requirement.model_copy(update={"creation_nonce": "another-nonce"}),
+        )
+    assert refused.value.code == "worktree_writer_unconfirmed"
+    assert len(rig.db.execute_read("SELECT * FROM workspace_embodiments")) == 1
+
+
+@pytest.mark.asyncio
+async def test_keyed_creation_writer_exact_replay_survives_drift_killswitch_trip(
+    writer_creation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_bridge.spawn_target import CREATION_PLUGIN_DRIFT_KILLSWITCH_GUID
+    fixture = writer_creation
+    rig = fixture.rig
+
+    async def start(automatic: list[str]) -> Any:
+        return await workspace_creation.start(
+            rig.manager, replace(
+                rig.target, copilot_args=["--flag-a", *automatic],
+                static_plugin_args={"base": ["--flag-a"], "automatic": list(automatic)},
+            ), key="original-key", worktree_writer=fixture.requirement,
+        )
+
+    monkeypatch.setenv("CE_KILLSWITCH_TABLE_FILE", str(tmp_path / "killswitch.json"))
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    first, receipt = await start(["--plugin-dir", "/p1"])  # retained with the normalized digest
+    monkeypatch.setenv("CE_KILLSWITCH", CREATION_PLUGIN_DRIFT_KILLSWITCH_GUID)
+    replay, replay_receipt = await start(["--plugin-dir", "/p1"])
+    assert replay is first and replay_receipt["native_session_id"] == receipt["native_session_id"]
+    with pytest.raises(AcquisitionRefused) as refused:
+        await start(["--plugin-dir", "/p1", "--plugin-dir", "/p2"])
+    assert refused.value.code == "creation_conflict"
+    assert len(rig.db.execute_read("SELECT * FROM workspace_embodiments")) == 1
+
+
+@pytest.mark.asyncio
+async def test_pre_normalization_writer_row_replays_automatic_plugin_drift(
+    writer_creation: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = writer_creation
+    rig = fixture.rig
+
+    async def start(automatic: list[str]) -> Any:
+        return await workspace_creation.start(
+            rig.manager, replace(
+                rig.target, copilot_args=["--flag-a", *automatic],
+                static_plugin_args={"base": ["--flag-a"], "automatic": list(automatic)},
+            ), key="original-key", worktree_writer=fixture.requirement,
+        )
+
+    with monkeypatch.context() as patch:
+        # Earlier releases retained only the raw digest, never a normalized one.
+        patch.setattr(workspace_creation, "creation_plugin_drift_killed", lambda: True)
+        first, receipt = await start(["--plugin-dir", "/p1"])
+    replay, replay_receipt = await start(["--plugin-dir", "/p1", "--plugin-dir", "/p2"])
+    assert replay is first and replay_receipt["native_session_id"] == receipt["native_session_id"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("changed", ["dropped", "nonce", "path", "pointer", "missing-journal"])
 async def test_keyed_creation_writer_refuses_changed_custody_before_effects(writer_creation: Any, changed: Any) -> None:
     fixture = writer_creation
