@@ -412,11 +412,11 @@ class ResilientStdioCore:
             )
         if self._negotiated_protocol_version is None and isinstance(replayed_ver, str):
             self._negotiated_protocol_version = replayed_ver
-        self._handshake_epoch = self._epoch
         self._cached_init_result = copy.deepcopy(replayed_result)
         self._persist_snapshot()
         if self._client_initialized is not None:
             await self._send_bounded(copy.deepcopy(self._client_initialized))
+        self._handshake_epoch = self._epoch
 
     async def _fetch_complete_catalog(
         self,
@@ -714,8 +714,10 @@ class ResilientStdioCore:
     ) -> tuple[dict[str, Any], bool]:
         """Dispatch ``msg`` upstream; returns ``(response, transport_failed)``."""
         meta = _extract_protocol_meta(msg)
-        needs_connect = not self._is_connected() or (
-            self._client_init_params is not None and self._handshake_epoch != self._epoch
+        needs_connect = (
+            not self._is_connected()
+            or (self._connect_task is not None and not self._connect_task.done())
+            or (self._client_init_params is not None and self._handshake_epoch != self._epoch)
         )
         if needs_connect:
             try:
