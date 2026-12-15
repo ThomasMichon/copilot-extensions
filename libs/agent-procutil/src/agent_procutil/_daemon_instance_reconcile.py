@@ -141,6 +141,23 @@ def reconcile(
         finally:
             if visited is not None and visited != cursor:
                 store._write_cursor(registry, visited, runtime_root, deadline=deadline)
+        if deadline - store._monotonic_clock() > 0:
+            from ._daemon_instance_prune import (
+                DEFAULT_ORPHAN_LOCK_GRACE_SECONDS, _scan_registry, prune_orphan_locks,
+            )
+
+            _, present_instances, present_settled, orphan_locks, _ = _scan_registry(store, registry)
+            if orphan_locks:
+                prune_orphan_locks(
+                    store,
+                    registry,
+                    present_instances=present_instances,
+                    present_settled=present_settled,
+                    orphan_locks=orphan_locks,
+                    grace_seconds=DEFAULT_ORPHAN_LOCK_GRACE_SECONDS,
+                    limit=limit,
+                    deadline=deadline,
+                )
     return results
 
 def confirm_tree_settled(

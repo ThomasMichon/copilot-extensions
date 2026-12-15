@@ -119,6 +119,27 @@ container-managed instead of substituting an untracked detached process.
 The language-specific mechanisms below select visibility; they do not replace
 the daemon's launch, admission or cleanup owner.
 
+## Standing requirement: automatic bounded state pruning
+
+Every daemon or process manager that writes per-instance tracking records,
+lock sidecars, or rotated structured diagnostic archives must treat **automatic
+bounded pruning** as a mandatory standing practice, not an optional manual
+maintenance step:
+
+1. **Auto-prune finished instance records and orphan sidecars.** Settle exited
+   child records on completion and run bounded prune passes on daemon startup
+   and on a periodic cadence, enforcing both a retention TTL and a hard
+   max-retained count cap in bounded batches (never blocking the event loop).
+   Strictly preserve live PID records and active locks, and skip
+   unreadable/corrupt individual records rather than aborting the pass.
+2. **Isolate corrupt rotated diagnostic archives.** Quarantine or clean corrupt
+   or NUL-filled rotated structured log archives so one damaged file never
+   latches log pruning into permanent failure.
+
+In `copilot-extensions`, use
+`agent_procutil.daemon_instances.prune_finished_instances` and
+`process_telemetry.diagnostic_logs.DiagnosticLog` rather than ad hoc scripts.
+
 ## Per-language, per-OS routes
 
 ### PowerShell / `pwsh`

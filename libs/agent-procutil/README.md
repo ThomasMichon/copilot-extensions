@@ -213,6 +213,14 @@ launch envelopes. Redaction handles known credential forms and supplied known
 values after control normalization; it is best-effort, not a guarantee about
 arbitrary third-party output.
 
+`agent_procutil.daemon_instances.prune_finished_instances(...)` provides
+bounded, fail-safe auto-pruning of finished production/finite-worker records,
+expired disposable test records, and aged orphaned `<id>.lock` sidecars
+(enforcing both `finished_ttl_seconds` and `max_retained_finished` in bounded
+`batch_limit` / `max_seconds` passes while strictly preserving live PIDs,
+running records, protected records, and active locks, and skipping individual
+corrupt records without aborting).
+
 ## Managed Python bytecode cache
 
 This is the legacy compatibility API. New launchers use the complete
