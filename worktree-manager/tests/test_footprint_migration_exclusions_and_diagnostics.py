@@ -241,42 +241,91 @@ def test_e33a_prepare_footprint_surfaces_stderr_and_bounds_long_output(
     assert "... " in huge_msg
     assert len(huge_msg) < prepare._MAX_PREPARER_DETAIL + 120
 
+    # 3. Credentials in stderr AND stdout fallback (including near truncation boundary) are redacted.
+    secret_payload = (
+        "Authorization: Bearer raw-bearer-secret\n"
+        "ProfileError: https://user:supersecret@feed.example/simple "
+        "token=topsecret gh=ghp_0123456789abcdef env=injected-env-secret"
+    )
+    env_with_secret = {"CUSTOM_FEED_TOKEN": "injected-env-secret"}
+    for stream_kwargs in (
+        {"output": "", "stderr": secret_payload},
+        {"output": ("x" * 5000) + "\n" + secret_payload, "stderr": "   "},
+    ):
+        _install_failing_engine(
+            subprocess.CalledProcessError(1, ["python", "application_footprint.py"], **stream_kwargs)
+        )
+        with pytest.raises(RuntimeError) as raised_secret:
+            prepare.prepare_footprint(
+                tool, resolved, output, deadline=time.monotonic() + 60,
+                environment=env_with_secret,
+            )
+        redacted_msg = str(raised_secret.value)
+        assert "ProfileError:" in redacted_msg
+        assert "feed.example/simple" in redacted_msg
+        for leaked in (
+            "raw-bearer-secret",
+            "supersecret",
+            "topsecret",
+            "ghp_0123456789abcdef",
+            "injected-env-secret",
+        ):
+            assert leaked not in redacted_msg, (leaked, redacted_msg)
+        assert "[redacted]" in redacted_msg
+
 
 def test_e33a_prepare_local_footprint_surfaces_stderr_on_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """E33a: prepare_local_footprint() surfaces preparer stderr when bootstrap_manager_release fails."""
+    """E33a: prepare_local_footprint() surfaces redacted stderr/stdout when preparer fails."""
     tool_dir = tmp_path / "tools"
     tool = write(tool_dir / "local_install_source.py", "")
     write(tool_dir / "bootstrap_manager_release.py", "")
     output = tmp_path / "out"
 
-    cause = subprocess.CalledProcessError(
-        1, ["python", "bootstrap_manager_release.py"],
-        output="",
-        stderr=b"RuntimeError: missing local wheel for target platform\n",
-    )
-
-    class _FailingEngine:
-        @staticmethod
-        def _native_retained_path(path: Path) -> str:
-            return str(path)
-
-        @staticmethod
-        def run_owned(command: list[str], **_kwargs: Any) -> Any:
-            raise cause
-
-    monkeypatch.setattr(
-        prepare, "_runtime_installer", lambda: SimpleNamespace(engine=_FailingEngine()),
-    )
-    monkeypatch.setattr(prepare, "_ensure_private_parent", lambda *_a, **_kw: None)
-
-    with pytest.raises(RuntimeError) as raised:
-        prepare.prepare_local_footprint(
-            tool, tmp_path / "promoted", output,
-            commit="a" * 40, deadline=time.monotonic() + 60,
+    for stream_kwargs in (
+        {
+            "output": "",
+            "stderr": (
+                b"Authorization: Bearer local-bearer-secret\n"
+                b"RuntimeError: missing local wheel from https://acct:localpass@feed.example/idx token=localtok\n"
+            ),
+        },
+        {
+            "output": (
+                "Authorization: Bearer local-bearer-secret\n"
+                "RuntimeError: missing local wheel from https://acct:localpass@feed.example/idx token=localtok\n"
+            ),
+            "stderr": "",
+        },
+    ):
+        cause = subprocess.CalledProcessError(
+            1, ["python", "bootstrap_manager_release.py"], **stream_kwargs,
         )
-    message = str(raised.value)
-    assert "Local application footprint preparation failed (exit 1)" in message
-    assert "RuntimeError: missing local wheel for target platform" in message
-    assert raised.value.__cause__ is cause
+
+        class _FailingEngine:
+            @staticmethod
+            def _native_retained_path(path: Path) -> str:
+                return str(path)
+
+            @staticmethod
+            def run_owned(command: list[str], **_kwargs: Any) -> Any:
+                raise cause
+
+        monkeypatch.setattr(
+            prepare, "_runtime_installer", lambda: SimpleNamespace(engine=_FailingEngine()),
+        )
+        monkeypatch.setattr(prepare, "_ensure_private_parent", lambda *_a, **_kw: None)
+
+        with pytest.raises(RuntimeError) as raised:
+            prepare.prepare_local_footprint(
+                tool, tmp_path / "promoted", output,
+                commit="a" * 40, deadline=time.monotonic() + 60,
+            )
+        message = str(raised.value)
+        assert "Local application footprint preparation failed (exit 1)" in message
+        assert "RuntimeError: missing local wheel" in message
+        assert "feed.example/idx" in message
+        for leaked in ("local-bearer-secret", "localpass", "localtok"):
+            assert leaked not in message, (leaked, message)
+        assert raised.value.__cause__ is cause
