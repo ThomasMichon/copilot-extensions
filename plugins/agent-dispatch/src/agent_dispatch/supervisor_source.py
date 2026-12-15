@@ -16,6 +16,8 @@ from .supervisor_registration import supervisor_lease_scope
 from .supervisor_status_io import read_status
 
 log = logging.getLogger("agent-dispatch.supervisor-source")
+_CANDIDATE_HANDOFF_POLL_S = 0.5
+_SOURCE_HANDOFF_WAIT_SLICE_S = 1.0
 
 
 def _directory(root: Path) -> Path:
@@ -240,7 +242,33 @@ def acquire_candidate(daemon, admission, *, once, single_instance):
                 ) is not None
             ):
                 return False
-        daemon.sleep(daemon.poll_interval)
+            daemon.sleep(min(daemon.poll_interval, _CANDIDATE_HANDOFF_POLL_S))
+        else:
+            daemon.sleep(daemon.poll_interval)
+
+
+def wait_or_handoff(daemon, interval: float) -> bool:
+    """Poll active source handoff preparation without accelerating reconcile cadence."""
+    state = daemon._source_handoff
+    if (
+        state is None
+        or state.get("phase") != "preparing"
+        or daemon._managed_uncertain
+        or interval <= 0
+    ):
+        daemon.sleep(interval)
+        return False
+    waited = 0.0
+    while waited < interval:
+        step = min(interval - waited, _SOURCE_HANDOFF_WAIT_SLICE_S)
+        daemon.sleep(step)
+        waited += step
+        if daemon._maybe_self_update():
+            return True
+        current = daemon._source_handoff
+        if current is None or current.get("phase") != "preparing":
+            return False
+    return False
 
 
 def configure_admission(daemon, args, guard, clients):

@@ -574,3 +574,55 @@ def test_stale_preparation_does_not_mask_later_healthy_candidate_or_unknown_iden
     else:
         assert supervisor_source.read_prepared(tmp_path, VERSION, "fixture") == records[1]
     assert len(list(directory.iterdir())) == 2
+
+
+def test_acquire_candidate_uses_bounded_handoff_poll_interval(monkeypatch, tmp_path):
+    from agent_dispatch import supervisor_source
+
+    daemon = _daemon(FakeClient([]), FakeLauncher(), lock=FakeLock(), poll_interval=30.0)
+    sleeps = []
+    verdicts = iter([
+        {"status": "ready"},
+        {"status": "held"},
+        {"status": "ready"},
+    ])
+    granted = iter([False, True])
+    monkeypatch.setattr(daemon, "_recheck_governance", lambda _: next(verdicts))
+    monkeypatch.setattr(daemon, "acquire_singleton", lambda: next(granted))
+    daemon.sleep = sleeps.append
+    admission = SimpleNamespace(
+        root=tmp_path, version=VERSION,
+        prepare=lambda _: None, check=lambda: None,
+        probe=lambda: None, admitted=lambda: None,
+    )
+    assert supervisor_source.acquire_candidate(
+        daemon, admission, once=False, single_instance=True,
+    ) is True
+    assert sleeps == [supervisor_source._CANDIDATE_HANDOFF_POLL_S, 30.0]
+
+
+def test_wait_or_handoff_polls_preparing_candidate_without_accelerating_reconcile(monkeypatch, tmp_path):
+    from agent_dispatch import supervisor_source
+
+    daemon = _daemon(FakeClient([]), FakeLauncher(), lock=FakeLock(), poll_interval=30.0)
+    sleeps = []
+    daemon.sleep = sleeps.append
+
+    # Ordinary cycle (no active handoff): single full sleep.
+    assert supervisor_source.wait_or_handoff(daemon, 30.0) is False
+    assert sleeps == [30.0]
+
+    # Active preparing handoff with uncertain managed work: single full sleep so reconcile refreshes.
+    sleeps.clear()
+    daemon._source_handoff = {"phase": "preparing"}
+    daemon._managed_uncertain.add("companion-a")
+    assert supervisor_source.wait_or_handoff(daemon, 30.0) is False
+    assert sleeps == [30.0]
+
+    # Active preparing handoff with settled work: bounded slices, exits as soon as handoff commits.
+    sleeps.clear()
+    daemon._managed_uncertain.clear()
+    checks = iter([False, False, True])
+    monkeypatch.setattr(daemon, "_maybe_self_update", lambda: next(checks))
+    assert supervisor_source.wait_or_handoff(daemon, 30.0) is True
+    assert sleeps == [1.0, 1.0, 1.0]

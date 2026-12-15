@@ -226,3 +226,108 @@ def test_source_start_pending_requires_a_current_running_first_cycle(
             source_start.ensure_supervisor(
                 tmp_path, plan=plan, pending_on_timeout=allow_pending,
             )
+
+
+@pytest.mark.parametrize("status_state", ["older-version", "io-error"])
+def test_ensure_supervisor_proactively_spawns_only_for_confirmed_older_lock_holder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status_state: str,
+) -> None:
+    from agent_dispatch import companion, config, single_instance, source_start, supervisor_source
+    from agent_dispatch import supervisor_status_io
+
+    plan = _configured_plan(monkeypatch, tmp_path)
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(config, "run_dir", lambda: tmp_path / "control")
+    monkeypatch.setattr(single_instance, "is_locked", lambda _: True)
+    monkeypatch.setattr(single_instance, "read_holder_pid", lambda _: 700)
+    monkeypatch.setattr(companion, "process_start_token", lambda _: "old-birth")
+    monkeypatch.setattr(supervisor_source, "read_prepared", lambda *_a, **_k: None)
+
+    spawned: list[str] = []
+
+    def fake_spawn(*_args: Any, **_kwargs: Any) -> Any:
+        spawned.append("spawned")
+        return SimpleNamespace(pid=701, poll=lambda: None)
+
+    monkeypatch.setattr(supervisor_source, "spawn_candidate", fake_spawn)
+    clock = [0.0]
+
+    def sleep(_duration: float) -> None:
+        clock[0] = 60.0
+
+    monkeypatch.setattr(
+        source_start, "time",
+        SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep),
+    )
+    if status_state == "older-version":
+        monkeypatch.setattr(supervisor_status_io, "read_status", lambda _path: ({
+            "generation": {"pid": 700, "start_token": "old-birth"},
+            "runtime_version": "0.1.0-old",
+            "cycle_state": "failed",
+        }, None))
+        with pytest.raises(RuntimeError, match=r"native application readiness remains unconfirmed") as exc:
+            source_start.ensure_supervisor(tmp_path, plan=plan)
+        assert spawned == ["spawned"]
+        text = str(exc.value)
+        assert "elapsed=60.0s" in text
+        assert "holder_pid=700" in text
+        assert "status_version=0.1.0-old" in text
+        assert "candidate_pid=701" in text
+    else:
+        monkeypatch.setattr(
+            supervisor_status_io, "read_status", lambda _path: (None, "status-read-unavailable"),
+        )
+        with pytest.raises(RuntimeError, match="status-read-unavailable"):
+            source_start.ensure_supervisor(tmp_path, plan=plan)
+        assert spawned == []
+
+
+@pytest.mark.parametrize("allow_pending", [True, False])
+def test_ensure_supervisor_pending_accepts_prepared_candidate_behind_live_predecessor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    allow_pending: bool,
+) -> None:
+    from agent_dispatch import companion, config, single_instance, source_start, supervisor_source
+    from agent_dispatch import supervisor_status_io
+
+    plan = _configured_plan(monkeypatch, tmp_path)
+    settings: dict[str, Any] = {"fixture": "settings"}
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(config, "run_dir", lambda: tmp_path / "control")
+    monkeypatch.setattr(single_instance, "is_locked", lambda _: True)
+    monkeypatch.setattr(single_instance, "read_holder_pid", lambda _: 700)
+    monkeypatch.setattr(
+        companion, "process_start_token",
+        lambda pid: "old-birth" if pid == 700 else "new-birth",
+    )
+    monkeypatch.setattr(
+        supervisor_source, "read_prepared",
+        lambda _root, *_a, **_k: {"generation": {"pid": 701}, "settings": settings},
+    )
+    clock = [0.0]
+
+    def sleep(_duration: float) -> None:
+        clock[0] = 60.0
+
+    monkeypatch.setattr(
+        source_start, "time",
+        SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep),
+    )
+    monkeypatch.setattr(supervisor_status_io, "read_status", lambda _path: ({
+        "generation": {"pid": 700, "start_token": "old-birth"},
+        "runtime_version": "0.1.0-old",
+        "cycle_state": "completed",
+    }, None))
+
+    if allow_pending:
+        assert source_start.ensure_supervisor(
+            tmp_path, plan=plan, pending_on_timeout=True,
+        ) == {"status": "handoff-pending", "pid": 701}
+        assert "waiting for the previous generation to release its lock" in capsys.readouterr().err
+    else:
+        with pytest.raises(RuntimeError, match="native application readiness remains unconfirmed") as exc:
+            source_start.ensure_supervisor(tmp_path, plan=plan, pending_on_timeout=False)
+        assert "prepared_pid=701" in str(exc.value)
+        assert "holder_pid=700" in str(exc.value)
