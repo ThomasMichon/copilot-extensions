@@ -107,9 +107,11 @@ def _start(
                 check(record["peer"]["pid"] != os.getpid(), "local-self-stop-refused")
                 replacing.append(record)
         if replacing:
+            check(time.monotonic() < deadline, "local-start-deadline")
             preflight(config)
         for record in replacing:
             ensure_selected(binding)
+            check(time.monotonic() < deadline, "local-start-deadline")
             request(config, record, "stop", wait_exit=True)
     ensure_selected(binding)
     check(time.monotonic() < deadline, "local-start-deadline")

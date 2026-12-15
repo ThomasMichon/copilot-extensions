@@ -207,6 +207,39 @@ def test_concurrent_native_replacement_reuses_the_serialized_successor(
     assert events == ["preflight", "stop", "spawn", "prepare", "activate", "health"]
 
 
+def test_native_replacement_keeps_incumbent_when_preflight_exhausts_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If preflight exhausts the remaining startup budget, keep the incumbent running."""
+    import time
+    from agent_ssh_service import native_receiver
+    if TYPE_CHECKING:
+        from services.ssh.tests.test_native_receiver import policy
+    else:
+        from test_native_receiver import policy
+
+    config = policy(tmp_path)
+    selected = binding(tmp_path / "runtime")
+    previous = owner_record(selected, config)
+    previous["slot"] = "previous"
+    events: list[str] = []
+    now = [100.0]
+
+    def preflight(_: Any) -> None:
+        events.append("preflight")
+        now[0] = 400.0
+
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(local_service, "records", lambda _: [previous])
+    monkeypatch.setattr(local_service, "request", lambda *a, **k: pytest.fail("stopped incumbent"))
+    monkeypatch.setattr(local_service, "spawn_daemon", lambda *a, **k: pytest.fail("spawned"))
+    monkeypatch.setattr(native_receiver, "preflight", preflight)
+
+    with pytest.raises(ValueError, match="local-start-deadline"):
+        local_service.start(selected, tmp_path / "policy.json", config)
+    assert events == ["preflight"]
+
+
 def test_startup_retry_resumes_exact_owner_after_lost_preparation_reply(
     config: ServiceConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
