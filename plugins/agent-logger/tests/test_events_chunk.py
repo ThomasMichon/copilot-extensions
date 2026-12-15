@@ -28,6 +28,7 @@ from agent_logger.sync.events_chunk_recovery import (
     is_durable_root_compaction_complete,
     is_durable_root_context_cleared,
 )
+from agent_logger.sync.events_chunk_schema import make_journal_link_line, mark_checkpoint
 from agent_logger.usage_progress import read_transcript_progress
 
 
@@ -1438,8 +1439,8 @@ def test_repair_recovers_missing_markers_and_witness_preserving_post_chunk_bytes
     seg1_bytes = b"".join(seg1_orig)
     (sdir / "events.1.jsonl").write_bytes(seg1_bytes)
 
-    seg2_link = events_chunk.make_journal_link_line(sid, "events.1.jsonl", "clr-3")
-    seg2_cp_start = events_chunk.mark_checkpoint(start_line)
+    seg2_link = make_journal_link_line(sid, "events.1.jsonl", "clr-3")
+    seg2_cp_start = mark_checkpoint(start_line)
     comp2_line = _ev(
         "session.compaction_complete",
         {"success": True, "outcome": "applied", "summaryContent": "active summary"},
@@ -1470,13 +1471,13 @@ def test_repair_recovers_missing_markers_and_witness_preserving_post_chunk_bytes
         b'{"id": "post-3", "timestamp": "2026-01-02T00:00:02.000Z", "parentId": "post-2", '
         b'"type": "assistant.message", "data": {"content": "preserved verbatim"}}\n'
     )
-    head_link = events_chunk.make_journal_link_line(sid, "events.2.jsonl", "asst-tail")
+    head_link = make_journal_link_line(sid, "events.2.jsonl", "asst-tail")
     broken_head = (
         head_link
-        + events_chunk.mark_checkpoint(start_line)
-        + events_chunk.mark_checkpoint(model_line)
-        + events_chunk.mark_checkpoint(comp2_line)
-        + events_chunk.mark_checkpoint(tail_assist_line)
+        + mark_checkpoint(start_line)
+        + mark_checkpoint(model_line)
+        + mark_checkpoint(comp2_line)
+        + mark_checkpoint(tail_assist_line)
         + post_chunk_raw
     )
     events_path = sdir / "events.jsonl"
