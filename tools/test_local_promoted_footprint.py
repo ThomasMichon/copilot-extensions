@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -24,6 +24,8 @@ for _entry in (str(_TOOLS_DIR), str(_WM_SRC)):
         sys.path.insert(0, _entry)
 
 import _local_promoted_footprint_fs as producer_fs
+import _local_promoted_footprint_linux as producer_linux
+import _local_promoted_footprint_liveness as producer_liveness
 import local_install_source
 import local_promoted_footprint as producer
 import published_application
@@ -1084,3 +1086,1014 @@ def test_cli_main_settles_or_retains_owned_cleanup_errors(
     finally:
         if unsettled_error in producer._RETAINED_CLEANUP:
             producer._RETAINED_CLEANUP.remove(unsettled_error)
+
+
+def test_promote_local_session_lease_blocks_pruning_and_cleans_dead_leases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _main_commit, dev1 = _make_repo(tmp_path)
+    _install_fake_pipeline(monkeypatch)
+    output = tmp_path / "promoted"
+
+    first = producer.promote_local(repo, output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
+    assert first["action"] == "promoted"
+    first_gen_name = "legacy-gen-lease-001"
+    first_gen_rel = f"generations/{first_gen_name}"
+    (output / first_gen_rel / "marketplace" / "plugins" / "agent-worktrees").mkdir(parents=True)
+
+    # Register a live PID-backed session lease for the current process.
+    lease_file = producer_liveness.write_session_lease(
+        output, first_gen_name, pid=os.getpid(), plugin="agent-worktrees",
+    )
+    assert lease_file is not None and lease_file.is_file()
+
+    _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 101\n")
+    dev2 = _commit(repo, "Second commit while session lease is active")
+    second = producer.promote_local(
+        repo, output, commit=dev2, apps=("demo-app",), uv="/fake/uv", retain_retired_seconds=0.0,
+    )
+    assert second["action"] == "promoted"
+    assert (output / first_gen_rel).is_dir()
+    assert lease_file.is_file()
+
+    # Overwrite lease with a dead PID and mismatched start ticks (simulated PID reuse) -> pruned.
+    stale_payload = json.loads(lease_file.read_text(encoding="utf-8"))
+    stale_payload["pid"] = 999_999_999
+    stale_payload.pop("ppid", None)
+    stale_payload.pop("ppid_start_ticks", None)
+    lease_file.write_text(json.dumps(stale_payload) + "\n", encoding="utf-8")
+
+    # Also test PID-reuse detection on Linux /proc when start_ticks does not match current PID.
+    reused_lease = producer_liveness.session_leases_dir(output, first_gen_name) / "reused.json"
+    if sys.platform != "win32" and Path("/proc").is_dir():
+        current_ticks = producer_liveness.current_process_start_ticks(os.getpid())
+        assert current_ticks is not None
+        reused_lease.write_text(
+            json.dumps({
+                "schema": producer_liveness.SESSION_LEASE_SCHEMA,
+                "version": producer_liveness.SESSION_LEASE_VERSION,
+                "generation": first_gen_name,
+                "pid": os.getpid(),
+                "process_start_ticks": current_ticks + 12345,
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+    _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 102\n")
+    dev3 = _commit(repo, "Third commit after session leases expired")
+    third = producer.promote_local(
+        repo, output, commit=dev3, apps=("demo-app",), uv="/fake/uv", retain_retired_seconds=0.0,
+    )
+    assert third["action"] == "promoted"
+    assert not (output / first_gen_rel).exists()
+    assert not producer_liveness.session_leases_dir(output, first_gen_name).exists()
+
+
+def test_promote_local_live_process_env_blocks_pruning_on_linux(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if sys.platform == "win32" or not Path("/proc").is_dir():
+        pytest.skip("/proc live process inspection applies on Linux/WSL")
+    repo, _main_commit, dev1 = _make_repo(tmp_path)
+    _install_fake_pipeline(monkeypatch)
+    output = tmp_path / "promoted"
+
+    first = producer.promote_local(repo, output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
+    assert first["action"] == "promoted"
+    first_gen_rel = "generations/legacy-gen-env-001"
+    plugin_root = output / first_gen_rel / "marketplace" / "plugins" / "agent-worktrees"
+    plugin_root.mkdir(parents=True)
+
+    # Spawn a live child holding only COPILOT_PLUGIN_ROOT in its environment (no lease file).
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        env={**os.environ, "COPILOT_PLUGIN_ROOT": str(plugin_root)},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 201\n")
+        dev2 = _commit(repo, "Second commit while live process references gen1")
+        second = producer.promote_local(
+            repo, output, commit=dev2, apps=("demo-app",), uv="/fake/uv", retain_retired_seconds=0.0,
+        )
+        assert second["action"] == "promoted"
+        assert (output / first_gen_rel).is_dir()
+    finally:
+        child.terminate()
+        child.wait(timeout=10)
+
+    # After the process exits, subsequent promotion prunes the retired generation.
+    _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 202\n")
+    dev3 = _commit(repo, "Third commit after process exit")
+    third = producer.promote_local(
+        repo, output, commit=dev3, apps=("demo-app",), uv="/fake/uv", retain_retired_seconds=0.0,
+    )
+    assert third["action"] == "promoted"
+    assert not (output / first_gen_rel).exists()
+
+
+def test_linux_proc_scanner_respects_generation_segment_boundaries(tmp_path: Path) -> None:
+    output = tmp_path / "promoted"
+    fake_proc = tmp_path / "proc"
+    pid_dir = fake_proc / "42424"
+    pid_dir.mkdir(parents=True)
+    # Process references gen-10 (NOT gen-1).
+    env_val = f"COPILOT_PLUGIN_ROOT={output}/generations/gen-10/marketplace/plugins/agent-worktrees\0"
+    (pid_dir / "environ").write_bytes(env_val.encode("utf-8"))
+    (pid_dir / "cmdline").write_bytes(b"node\0extension.mjs\0")
+
+    detected = producer_liveness._linux_process_generations(
+        output,
+        frozenset({"gen-1", "gen-10"}),
+        proc_root=fake_proc,
+        self_pid=1,
+        uid=None,
+    )
+    assert detected == frozenset({"gen-10"})
+
+
+def test_promote_local_protect_generation_and_cli_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, _main_commit, dev1 = _make_repo(tmp_path)
+    _install_fake_pipeline(monkeypatch)
+    output = tmp_path / "promoted"
+
+    first = producer.promote_local(repo, output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
+    assert first["action"] == "promoted"
+    first_gen_name = "legacy-gen-protect-001"
+    first_gen_rel = f"generations/{first_gen_name}"
+    (output / first_gen_rel).mkdir(parents=True)
+
+    _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 301\n")
+    dev2 = _commit(repo, "Second commit protecting gen1")
+
+    rc = producer.main([
+        "--source-checkout", str(repo),
+        "--output", str(output),
+        "--commit", dev2,
+        "--app", "demo-app",
+        "--uv", "/fake/uv",
+        "--retain-retired-seconds", "0",
+        "--protect-generation", first_gen_rel,
+    ])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert json.loads(captured.out)["action"] == "promoted"
+    assert (output / first_gen_rel).is_dir()
+
+    # Bare generation ID also protects; invalid names fail closed.
+    assert producer_liveness.normalize_protected_generations([first_gen_name]) == frozenset({first_gen_name})
+    with pytest.raises(producer.LocalPromotionError, match="Protected generation must be"):
+        producer.promote_local(
+            repo, output, commit=dev2, apps=("demo-app",), uv="/fake/uv",
+            protected_generations=("../escape",),
+        )
+
+
+@pytest.mark.parametrize(
+    ("plugin_name", "helper_rel"),
+    [
+        ("agent-worktrees", "plugins/agent-worktrees/extensions/agent-worktrees/generation-lease.mjs"),
+        ("context-handoff", "plugins/context-handoff/extensions/context-handoff/generation-lease.mjs"),
+    ],
+)
+def test_node_extension_generation_lease_preserves_surviving_parent_and_records_identities(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    plugin_name: str,
+    helper_rel: str,
+) -> None:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js unavailable")
+
+    output = tmp_path / "promoted"
+    gen_name = "abc123456789-deadbeef0001"
+    plugin_root = output / "generations" / gen_name / "marketplace" / "plugins" / plugin_name
+    plugin_root.mkdir(parents=True)
+    (output / "promoted-footprint.json").write_text(
+        json.dumps({"schema": "copilot-extensions.promoted-footprint", "version": 1}) + "\n",
+        encoding="utf-8",
+    )
+
+    helper_path = _TOOLS_DIR.parent / helper_rel
+    # Non-promoted root must resolve to null without creating anything.
+    noop_script = (
+        f"import {{ acquireGenerationLease }} from {json.dumps(helper_path.as_uri())};"
+        f"const res = await acquireGenerationLease({{ plugin: {json.dumps(plugin_name)}, pluginRoot: {json.dumps(str(tmp_path / 'unrelated'))} }});"
+        "if (res !== null) process.exit(2);"
+    )
+    noop = subprocess.run(
+        [node, "--input-type=module", "-e", noop_script],
+        capture_output=True, text=True, timeout=15, check=False, creationflags=_CREATION_FLAGS,
+    )
+    assert noop.returncode == 0, noop.stderr
+
+    # Live Node subprocess acquires async lease, then exits while its parent (this test process) stays alive.
+    live_script = (
+        f"import {{ acquireGenerationLease }} from {json.dumps(helper_path.as_uri())};"
+        f"const lease = await acquireGenerationLease({{ plugin: {json.dumps(plugin_name)}, pluginRoot: {json.dumps(str(plugin_root))} }});"
+        "if (!lease || !lease.path) process.exit(3);"
+        "console.log(lease.path);"
+        "process.stdin.resume();"
+        "process.stdin.on('end', () => process.exit(0));"
+    )
+    child = subprocess.Popen(
+        [node, "--input-type=module", "-e", live_script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=_CREATION_FLAGS,
+    )
+    try:
+        assert child.stdout is not None and child.stdin is not None
+        lease_path = Path(child.stdout.readline().strip())
+        assert lease_path.is_file()
+        lease_doc = json.loads(lease_path.read_text(encoding="utf-8"))
+        assert lease_doc["pid"] == child.pid
+        assert lease_doc["ppid"] == os.getpid()
+        if sys.platform == "darwin":
+            assert isinstance(lease_doc.get("process_start_id"), str) and lease_doc["process_start_id"]
+            assert isinstance(lease_doc.get("ppid_start_id"), str) and lease_doc["ppid_start_id"]
+        elif sys.platform == "win32":
+            assert isinstance(lease_doc.get("process_start_ticks"), str) and lease_doc["process_start_ticks"].isdigit()
+            assert isinstance(lease_doc.get("ppid_start_ticks"), str) and lease_doc["ppid_start_ticks"].isdigit()
+            assert int(lease_doc["process_start_ticks"]) > (1 << 53)
+            assert int(lease_doc["ppid_start_ticks"]) > (1 << 53)
+        else:
+            assert isinstance(lease_doc.get("process_start_ticks"), int)
+            assert isinstance(lease_doc.get("ppid_start_ticks"), int)
+
+        monkeypatch.setattr(
+            producer_liveness, "live_process_generations", lambda *_a, **_kw: frozenset(),
+        )
+        producer_fs.prune_inactive_entries(
+            output, active_generation="newer-active-gen", retain_retired_seconds=0.0,
+        )
+        assert (output / "generations" / gen_name).is_dir()
+
+        # Extension exits cleanly while parent session remains alive: lease MUST stay on disk and still protect.
+        child.stdin.close()
+        assert child.wait(timeout=10) == 0
+        assert lease_path.is_file()
+        producer_fs.prune_inactive_entries(
+            output, active_generation="newer-active-gen", retain_retired_seconds=0.0,
+        )
+        assert (output / "generations" / gen_name).is_dir()
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=10)
+
+    # Simulate parent PID reuse (mismatched creation identity) -> pruner collects stale lease and generation.
+    reused_doc = json.loads(lease_path.read_text(encoding="utf-8"))
+    if sys.platform == "darwin":
+        reused_doc["ppid_start_id"] = "Thu Jan  1 00:00:00 1970"
+    elif sys.platform == "win32":
+        reused_doc["ppid_start_ticks"] = str(int(reused_doc["ppid_start_ticks"]) + 999999)
+    else:
+        reused_doc["ppid_start_ticks"] = int(reused_doc["ppid_start_ticks"]) + 999999
+    lease_path.write_text(json.dumps(reused_doc) + "\n", encoding="utf-8")
+
+    producer_fs.prune_inactive_entries(
+        output, active_generation="newer-active-gen", retain_retired_seconds=0.0,
+    )
+    assert not (output / "generations" / gen_name).exists()
+    assert not lease_path.exists()
+
+
+def test_reclamation_synchronization_prevents_concurrent_lease_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "promoted"
+    gen_name = "gen-race-001"
+    gen_dir = output / "generations" / gen_name
+    (gen_dir / "marketplace" / "plugins" / "agent-worktrees").mkdir(parents=True)
+    (output / "promoted-footprint.json").write_text(
+        json.dumps({"schema": "copilot-extensions.promoted-footprint", "version": 1}) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        producer_liveness, "live_process_generations", lambda *_a, **_kw: frozenset(),
+    )
+
+    # Interleaving A: writer registers a live lease just before the pruner writes `.reclaiming`.
+    # The pruner's post-tombstone revalidation MUST observe the lease and abort deletion.
+    real_create_reclaiming = producer_liveness.create_reclaiming_marker
+    raced_lease: list[Path | None] = []
+
+    def interleave_before_tombstone(target_out: Path, target_gen: str) -> Path | None:
+        raced_lease.append(
+            producer_liveness.write_session_lease(target_out, target_gen, pid=os.getpid(), plugin="agent-worktrees")
+        )
+        return real_create_reclaiming(target_out, target_gen)
+
+    monkeypatch.setattr(producer_liveness, "create_reclaiming_marker", interleave_before_tombstone)
+    producer_fs.prune_inactive_entries(
+        output, active_generation="gen-active", retain_retired_seconds=0.0,
+    )
+    assert len(raced_lease) == 1 and raced_lease[0] is not None and raced_lease[0].is_file()
+    assert gen_dir.is_dir()
+    assert not producer_liveness.reclaiming_marker_path(output, gen_name).exists()
+    raced_lease[0].unlink(missing_ok=True)
+    monkeypatch.setattr(producer_liveness, "create_reclaiming_marker", real_create_reclaiming)
+
+    # Interleaving B: `.reclaiming` is already published -> both Python and Node writers refuse registration.
+    tombstone = producer_liveness.create_reclaiming_marker(output, gen_name)
+    assert tombstone is not None and tombstone.is_file()
+    assert producer_liveness.write_session_lease(output, gen_name, pid=os.getpid(), plugin="agent-worktrees") is None
+    node = shutil.which("node")
+    if node:
+        helper_path = _TOOLS_DIR.parent / "plugins/agent-worktrees/extensions/agent-worktrees/generation-lease.mjs"
+        plugin_root = gen_dir / "marketplace" / "plugins" / "agent-worktrees"
+        script = (
+            f"import {{ acquireGenerationLease }} from {json.dumps(helper_path.as_uri())};"
+            f"const res = await acquireGenerationLease({{ plugin: 'agent-worktrees', pluginRoot: {json.dumps(str(plugin_root))} }});"
+            "if (res !== null) process.exit(4);"
+        )
+        proc = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            capture_output=True, text=True, timeout=15, check=False, creationflags=_CREATION_FLAGS,
+        )
+        assert proc.returncode == 0, proc.stderr
+    tombstone.unlink(missing_ok=True)
+
+
+def test_darwin_process_generations_checks_env_lsof_and_fails_conservatively(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "promoted"
+    gen_dir = output / "generations"
+    candidates = frozenset({"gen-env", "gen-fd", "gen-free"})
+
+    def fake_run_ok(argv: list[str], **_kwargs: Any) -> SimpleNamespace:
+        if argv[0] == "ps":
+            assert "-E" in argv
+            out = f"node ext.mjs COPILOT_PLUGIN_ROOT={gen_dir}/gen-env/marketplace/plugins/agent-worktrees\n"
+            return SimpleNamespace(returncode=0, stdout=out.encode("utf-8"), stderr=b"")
+        assert argv[0] == "lsof"
+        out = f"p123\nn{gen_dir}/gen-fd/marketplace/plugins/agent-worktrees/hooks.json\n"
+        return SimpleNamespace(returncode=0, stdout=out.encode("utf-8"), stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run_ok)
+    detected = producer_liveness._darwin_process_generations(output, candidates, uid=501)
+    assert detected == frozenset({"gen-env", "gen-fd"})
+
+    # If lsof fails, absence of references cannot be established -> retain all candidates conservatively.
+    def fake_run_lsof_fail(argv: list[str], **_kwargs: Any) -> SimpleNamespace:
+        if argv[0] == "ps":
+            return SimpleNamespace(returncode=0, stdout=b"zsh\n", stderr=b"")
+        return SimpleNamespace(returncode=1, stdout=b"", stderr=b"lsof: permission denied\n")
+
+    monkeypatch.setattr(subprocess, "run", fake_run_lsof_fail)
+    assert producer_liveness._darwin_process_generations(output, candidates, uid=501) == candidates
+
+
+def test_windows_process_generations_detects_peb_references_and_classifies_ownership(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "promoted"
+    gen_dir = output / "generations"
+    candidates = frozenset({"gen-1", "gen-10", "gen-cwd"})
+
+    # Case 1: Environment-only and CWD references detected (case-insensitive, mixed separators, boundary-safe).
+    win_env = f"COPILOT_PLUGIN_ROOT={str(gen_dir).upper()}\\GEN-10\\marketplace\\plugins\\agent-worktrees"
+    win_cwd = f"{str(gen_dir).replace(os.sep, '/')}/gen-cwd/marketplace"
+    detected = producer_liveness._windows_process_generations(
+        output,
+        candidates,
+        self_pid=999,
+        list_processes=lambda: [
+            (100, "copilot.exe", True),
+            (101, "node.exe", True),
+            (102, "notepad.exe", True),
+            (103, "node.exe", False),  # other user's inaccessible node.exe must be skipped
+        ],
+        inspect_process=lambda pid: {
+            100: (True, win_env),
+            101: (True, win_cwd),
+            102: (True, "notepad.exe C:\\temp\\notes.txt"),
+            103: (False, ""),
+        }[pid],
+    )
+    assert detected == frozenset({"gen-10", "gen-cwd"})
+
+    # Case 2: Inaccessible same-user process of ANY executable name (e.g. python.exe) retains conservatively.
+    retained_same_user_python = producer_liveness._windows_process_generations(
+        output,
+        candidates,
+        self_pid=999,
+        list_processes=lambda: [(200, "python.exe", True)],
+        inspect_process=lambda _pid: (False, ""),
+    )
+    assert retained_same_user_python == candidates
+
+    # Case 3: Inaccessible OTHER-user node.exe/copilot.exe is ignored and does NOT pin generations.
+    clean_other_user = producer_liveness._windows_process_generations(
+        output,
+        candidates,
+        self_pid=999,
+        list_processes=lambda: [(201, "node.exe", False), (202, "copilot.exe", False)],
+        inspect_process=lambda _pid: (False, ""),
+    )
+    assert clean_other_user == frozenset()
+
+    # Case 4: Snapshot failure -> conservative retention of all candidates.
+    retained_snap_fail = producer_liveness._windows_process_generations(
+        output,
+        candidates,
+        self_pid=999,
+        list_processes=lambda: None,
+        inspect_process=lambda _pid: (True, ""),
+    )
+    assert retained_snap_fail == candidates
+
+    # Case 5: Truncated/partial PEB read (inspected=False with partial text) -> conservative retention.
+    retained_truncated = producer_liveness._windows_process_generations(
+        output,
+        candidates,
+        self_pid=999,
+        list_processes=lambda: [(250, "python.exe", True)],
+        inspect_process=lambda _pid: (False, "python.exe script.py"),
+    )
+    assert retained_truncated == candidates
+
+    # Case 6: No references and all same-user processes inspectable -> empty set (safe to prune).
+    clean = producer_liveness._windows_process_generations(
+        output,
+        candidates,
+        self_pid=999,
+        list_processes=lambda: [(300, "copilot.exe", True)],
+        inspect_process=lambda _pid: (True, "COPILOT_PLUGIN_ROOT=C:\\other\\path"),
+    )
+    assert clean == frozenset()
+
+
+def test_lossless_64bit_windows_filetime_comparison_in_session_leases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Realistic 2026 Windows FILETIME (> 2^53) differing only in the lowest digit.
+    exact_filetime = 134150000000000001
+    reused_filetime = 134150000000000002
+    assert exact_filetime > (1 << 53)
+    assert producer_liveness._optional_int(str(exact_filetime)) == exact_filetime
+    assert producer_liveness._optional_int(str(reused_filetime)) == reused_filetime
+
+    output = tmp_path / "promoted"
+    gen_name = "gen-win-filetime"
+    sessions_dir = producer_liveness.session_leases_dir(output, gen_name)
+    sessions_dir.mkdir(parents=True)
+    lease_path = sessions_dir / "ext-agent-worktrees-777.json"
+    lease_path.write_text(
+        json.dumps({
+            "schema": producer_liveness.SESSION_LEASE_SCHEMA,
+            "version": producer_liveness.SESSION_LEASE_VERSION,
+            "generation": gen_name,
+            "pid": 777,
+            "process_start_ticks": str(exact_filetime),
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    observed_args: list[tuple[int, int | None]] = []
+
+    def fake_pid_is_alive(
+        pid: int,
+        *,
+        start_ticks: int | None = None,
+        start_id: str | None = None,
+        proc_root: Path = Path("/proc"),
+        deadline: float | None = None,
+        start_id_cache: dict[int, str | None] | None = None,
+    ) -> bool:
+        del start_id, proc_root, deadline, start_id_cache
+        observed_args.append((pid, start_ticks))
+        return start_ticks == exact_filetime
+
+    monkeypatch.setattr(producer_liveness, "pid_is_alive", fake_pid_is_alive)
+    assert producer_liveness.has_live_session_leases(output, gen_name) is True
+    assert observed_args == [(777, exact_filetime)]
+
+    # Mismatch in the lowest digit (impossible if truncated through float64) rejects the stale lease.
+    lease_path.write_text(
+        json.dumps({
+            "schema": producer_liveness.SESSION_LEASE_SCHEMA,
+            "version": producer_liveness.SESSION_LEASE_VERSION,
+            "generation": gen_name,
+            "pid": 777,
+            "process_start_ticks": str(reused_filetime),
+        }) + "\n",
+        encoding="utf-8",
+    )
+    assert producer_liveness.has_live_session_leases(output, gen_name) is False
+    assert not lease_path.exists()
+
+
+def test_prune_batches_host_censuses_and_honors_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "promoted"
+    gen_root = output / "generations"
+    gen_root.mkdir(parents=True)
+    for idx in range(5):
+        (gen_root / f"gen-old-{idx}").mkdir()
+    (gen_root / "gen-active").mkdir()
+
+    census_calls: list[tuple[frozenset[str], float | None]] = []
+
+    def counting_census(
+        _out: Path, candidates: frozenset[str], *, deadline: float | None = None,
+    ) -> frozenset[str]:
+        census_calls.append((candidates, deadline))
+        return frozenset()
+
+    monkeypatch.setattr(producer_liveness, "live_process_generations", counting_census)
+
+    # Already-expired deadline exits cleanly without performing any census or deletion.
+    producer_fs.prune_inactive_entries(
+        output, active_generation="gen-active", retain_retired_seconds=0.0,
+        deadline=time.monotonic() - 1.0,
+    )
+    assert census_calls == []
+    assert (gen_root / "gen-old-0").is_dir()
+
+    # Pruning 5 unheld generations performs at most 2 host censuses (1 initial + 1 batched recheck), never N+1.
+    prune_deadline = time.monotonic() + 30.0
+    producer_fs.prune_inactive_entries(
+        output, active_generation="gen-active", retain_retired_seconds=0.0,
+        deadline=prune_deadline,
+    )
+    assert len(census_calls) == 2
+    assert all(call_deadline == prune_deadline for _, call_deadline in census_calls)
+    assert all(not (gen_root / f"gen-old-{idx}").exists() for idx in range(5))
+    assert (gen_root / "gen-active").is_dir()
+
+
+def test_linux_proc_incomplete_truncated_and_nondumpable_retains_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if sys.platform == "win32":
+        pytest.skip("Linux /proc inspection test")
+    output = tmp_path / "promoted"
+    candidates = frozenset({"gen-a", "gen-b"})
+
+    # Case 1: Truncated environ (> _MAX_PROC_READ_BYTES) conservatively retains all candidates.
+    proc_trunc = tmp_path / "proc-trunc"
+    pid_trunc = proc_trunc / "51001"
+    pid_trunc.mkdir(parents=True)
+    monkeypatch.setattr(producer_liveness, "_MAX_PROC_READ_BYTES", 64)
+    (pid_trunc / "environ").write_bytes(b"A=1\0" * 30)
+    (pid_trunc / "cmdline").write_bytes(b"python\0")
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=proc_trunc, self_pid=1, uid=None,
+    ) == candidates
+
+    # Case 2: Unreadable environ (EACCES) on same-user process retains all candidates.
+    proc_perm = tmp_path / "proc-perm"
+    pid_perm = proc_perm / "51002"
+    pid_perm.mkdir(parents=True)
+    (pid_perm / "environ").write_bytes(b"SECRET=1\0")
+    (pid_perm / "cmdline").write_bytes(b"python\0")
+    real_open = Path.open
+
+    def deny_environ(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.name == "environ" and self.parent == pid_perm:
+            raise PermissionError(errno.EACCES, "non-dumpable process")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_environ)
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=proc_perm, self_pid=1, uid=None,
+    ) == candidates
+
+    # Case 3: Root-owned /proc/<pid> with status Uid listing current user is classified as same-user.
+    proc_nondump = tmp_path / "proc-nondump"
+    pid_nd = proc_nondump / "51003"
+    pid_nd.mkdir(parents=True)
+    (pid_nd / "status").write_text("Name:\tcopilot\nUid:\t1001\t1001\t1001\t1001\n", encoding="utf-8")
+    fake_entry = cast(Any, SimpleNamespace(stat=lambda follow_symlinks=False: SimpleNamespace(st_uid=0)))
+    assert producer_liveness._linux_proc_matches_uid(fake_entry, pid_nd, 1001) is True
+    assert producer_liveness._linux_proc_matches_uid(fake_entry, pid_nd, 2002) is False
+
+
+def test_atomic_reclaim_preserves_all_files_on_open_handle_rename_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "promoted"
+    gen_name = "gen-open-handle"
+    gen_dir = output / "generations" / gen_name
+    sibling_file = gen_dir / "marketplace" / "plugins" / "agent-worktrees" / "hooks.json"
+    sibling_file.parent.mkdir(parents=True)
+    sibling_file.write_text('{"version": 1}\n', encoding="utf-8")
+    (output / "generations" / "gen-active").mkdir(parents=True)
+    monkeypatch.setattr(
+        producer_liveness, "live_process_generations", lambda *_a, **_kw: frozenset(),
+    )
+
+    real_rename = os.rename
+
+    def refuse_gen_rename(src: Any, dst: Any) -> None:
+        if Path(src) == gen_dir:
+            raise PermissionError(errno.EACCES, "open file handle under generation")
+        real_rename(src, dst)
+
+    monkeypatch.setattr(os, "rename", refuse_gen_rename)
+    producer_fs.prune_inactive_entries(
+        output, active_generation="gen-active", retain_retired_seconds=0.0,
+    )
+    # Entire generation including sibling payload files remains untouched; no `.reclaiming` leak.
+    assert sibling_file.is_file()
+    assert not producer_liveness.reclaiming_marker_path(output, gen_name).exists()
+
+
+def test_deadline_expiry_during_inspection_retains_conservatively(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "promoted"
+    gen_name = "gen-deadline"
+    candidates = frozenset({gen_name})
+
+    # Mid-inspection deadline expiry during Windows process inspection retains candidates.
+    ticks = iter([100.0, 100.0, 105.0])  # expires before inspecting second process
+    monkeypatch.setattr(time, "monotonic", lambda: next(ticks, 105.0))
+    retained_win = producer_liveness._windows_process_generations(
+        output,
+        candidates,
+        self_pid=999,
+        deadline=101.0,
+        list_processes=lambda: [(10, "a.exe", True), (11, "b.exe", True)],
+        inspect_process=lambda _pid: (True, ""),
+    )
+    assert retained_win == candidates
+
+    # Mid-inspection deadline expiry during session-lease inspection conservatively returns True.
+    sessions_dir = producer_liveness.session_leases_dir(output, gen_name)
+    sessions_dir.mkdir(parents=True)
+    (sessions_dir / "lease-1.json").write_text(
+        json.dumps({
+            "schema": producer_liveness.SESSION_LEASE_SCHEMA,
+            "version": producer_liveness.SESSION_LEASE_VERSION,
+            "generation": gen_name,
+            "pid": 999_999_999,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    assert producer_liveness.has_live_session_leases(
+        output, gen_name, deadline=time.monotonic() - 1.0,
+    ) is True
+    assert (sessions_dir / "lease-1.json").is_file()
+
+
+def test_darwin_start_id_rejects_reused_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(os, "kill", lambda _pid, _sig: None)
+    monkeypatch.setattr(
+        producer_liveness,
+        "_read_darwin_start_id",
+        lambda _pid, *, deadline=None: "Mon Dec 14 04:50:12 2026",
+    )
+    absent_proc = tmp_path / "no-proc"
+    assert producer_liveness.pid_is_alive(
+        4242, start_id="Mon Dec 14 04:50:12 2026", proc_root=absent_proc,
+    )
+    assert not producer_liveness.pid_is_alive(
+        4242, start_id="Sun Dec 13 01:00:00 2026", proc_root=absent_proc,
+    )
+
+
+def test_updater_self_pid_container_reader_and_truncated_keyring_comm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "promoted"
+    candidates = frozenset({"gen-self", "gen-container", "gen-free"})
+
+    # 1. Windows updater's own PID is inspected (only system PIDs 0 and 4 are excluded).
+    self_pid = os.getpid()
+    win_gen_root = str(output / "generations").replace("/", "\\")
+    win_self_env = f"COPILOT_PLUGIN_ROOT={win_gen_root}\\gen-self\\marketplace\\plugins\\agent-worktrees"
+    assert producer_liveness._windows_process_generations(
+        output,
+        candidates,
+        self_pid=self_pid,
+        list_processes=lambda: [(0, "System Idle", True), (4, "System", True), (self_pid, "python.exe", True)],
+        inspect_process=lambda pid: (True, win_self_env if pid == self_pid else ""),
+    ) == frozenset({"gen-self"})
+
+    if sys.platform == "win32":
+        return
+
+    # 2. Linux: self PID, readable container reader (docker cgroup), and 15-byte gnome-keyring-d comm.
+    fake_proc = tmp_path / "proc"
+    (fake_proc / "self").mkdir(parents=True)
+    (fake_proc / "self" / "cgroup").write_text("0::/user.slice/user-1001.slice\n", encoding="utf-8")
+
+    # Self PID referencing gen-self via COPILOT_PLUGIN_ROOT.
+    p_self = fake_proc / str(self_pid)
+    p_self.mkdir()
+    (p_self / "environ").write_bytes(
+        f"COPILOT_PLUGIN_ROOT={output}/generations/gen-self/marketplace/plugins/agent-worktrees\0".encode("utf-8")
+    )
+    (p_self / "cmdline").write_bytes(b"python\0")
+
+    # Container process (docker cgroup) with readable bind-mounted reference to gen-container.
+    p_ctr = fake_proc / "61001"
+    p_ctr.mkdir()
+    (p_ctr / "cgroup").write_text("0::/system.slice/docker-abc123.scope\n", encoding="utf-8")
+    (p_ctr / "environ").write_bytes(
+        f"COPILOT_PLUGIN_ROOT={output}/generations/gen-container/marketplace/plugins/agent-worktrees\0".encode("utf-8")
+    )
+    (p_ctr / "cmdline").write_bytes(b"copilot\0")
+
+    # Non-dumpable gnome-keyring-d (kernel-truncated 15-byte comm) must NOT falsely retain gen-free.
+    p_kr = fake_proc / "61002"
+    p_kr.mkdir()
+    (p_kr / "comm").write_text("gnome-keyring-d\n", encoding="utf-8")
+    (p_kr / "status").write_text("Name:\tgnome-keyring-d\nUid:\t1001\t1001\t1001\t1001\nCapEff:\t0000000000000000\n", encoding="utf-8")
+    (p_kr / "environ").write_bytes(b"")
+    (p_kr / "cmdline").write_bytes(b"gnome-keyring-daemon\0")
+
+    real_open = Path.open
+
+    def deny_keyring_environ(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.name == "environ" and self.parent == p_kr:
+            raise PermissionError(errno.EACCES, "non-dumpable keyring")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_keyring_environ)
+    detected = producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, self_pid=self_pid, uid=None,
+    )
+    assert detected == frozenset({"gen-self", "gen-container"})
+
+    # 3. Unreadable container process: retained conservatively if mountinfo includes output (or is absent),
+    #    ignored only when mountinfo proves no mount overlaps output.
+    output.mkdir(parents=True, exist_ok=True)
+    st = output.resolve().stat()
+    dev_id = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+    proc_ctr_err = tmp_path / "proc-ctr-err"
+    (proc_ctr_err / "self").mkdir(parents=True)
+    (proc_ctr_err / "self" / "cgroup").write_text("0::/user.slice/user-1001.slice\n", encoding="utf-8")
+    p_unreadable = proc_ctr_err / "62001"
+    p_unreadable.mkdir()
+    (p_unreadable / "cgroup").write_text("0::/system.slice/docker-deadbeef.scope\n", encoding="utf-8")
+    (p_unreadable / "environ").write_bytes(b"")
+    (p_unreadable / "cmdline").write_bytes(b"copilot\0")
+
+    def deny_unreadable_ctr(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.name == "environ" and self.parent == p_unreadable:
+            raise PermissionError(errno.EACCES, "unreadable container")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_unreadable_ctr)
+    # Case 3a: bind mount covers output -> conservatively retain all candidates.
+    (p_unreadable / "mountinfo").write_text(
+        f"10 1 {dev_id} {output.resolve().as_posix()} /workspace/promoted rw - ext4 /dev/sda rw\n",
+        encoding="utf-8",
+    )
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=proc_ctr_err, self_pid=self_pid, uid=None,
+    ) == candidates
+
+    # Case 3b: mountinfo proves no mount overlaps output -> does not falsely retain.
+    (p_unreadable / "mountinfo").write_text(
+        f"10 1 {dev_id} /opt/unrelated-app /app ro - ext4 /dev/sda rw\n",
+        encoding="utf-8",
+    )
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=proc_ctr_err, self_pid=self_pid, uid=None,
+    ) == frozenset()
+
+    # Case 4: readable container processes referencing generation through differently named bind mounts
+    # (covering both Docker and Podman libpod-<id>.scope cgroups).
+    for cgroup_line in (
+        "0::/system.slice/docker-bind1234.scope\n",
+        "0::/user.slice/user-1001.slice/user@1001.service/user.slice/libpod-deadbeef.scope\n",
+    ):
+        proc_ctr_bind = tmp_path / ("proc-ctr-bind-" + ("libpod" if "libpod" in cgroup_line else "docker"))
+        (proc_ctr_bind / "self").mkdir(parents=True)
+        (proc_ctr_bind / "self" / "cgroup").write_text("0::/user.slice/user-1001.slice\n", encoding="utf-8")
+        p_bind = proc_ctr_bind / "62002"
+        p_bind.mkdir()
+        (p_bind / "cgroup").write_text(cgroup_line, encoding="utf-8")
+        (p_bind / "mountinfo").write_text(
+            f"10 1 {dev_id} {output.resolve().as_posix()} /workspace/promoted rw - ext4 /dev/sda rw\n",
+            encoding="utf-8",
+        )
+        (p_bind / "environ").write_bytes(
+            b"COPILOT_PLUGIN_ROOT=/workspace/promoted/generations/gen-container/marketplace/plugins/agent-worktrees\0"
+        )
+        (p_bind / "cmdline").write_bytes(b"copilot\0")
+        assert producer_liveness._linux_process_generations(
+            output, candidates, proc_root=proc_ctr_bind, self_pid=self_pid, uid=None,
+        ) == frozenset({"gen-container"})
+
+    # Case 5: non-root updater (uid=1001) + root-owned Docker container (Uid: 0) with bind mount covering output.
+    proc_root_ctr = tmp_path / "proc-root-ctr"
+    (proc_root_ctr / "self").mkdir(parents=True)
+    (proc_root_ctr / "self" / "cgroup").write_text("0::/user.slice/user-1001.slice\n", encoding="utf-8")
+    p_root = proc_root_ctr / "62003"
+    p_root.mkdir()
+    (p_root / "cgroup").write_text("0::/system.slice/docker-root1234.scope\n", encoding="utf-8")
+    (p_root / "status").write_text("Name:\tcopilot\nUid:\t0\t0\t0\t0\n", encoding="utf-8")
+    (p_root / "mountinfo").write_text(
+        f"10 1 {dev_id} {output.resolve().as_posix()} /workspace/promoted rw - ext4 /dev/sda rw\n",
+        encoding="utf-8",
+    )
+    (p_root / "environ").write_bytes(
+        b"COPILOT_PLUGIN_ROOT=/workspace/promoted/generations/gen-container/marketplace/plugins/agent-worktrees\0"
+    )
+    (p_root / "cmdline").write_bytes(b"copilot\0")
+    monkeypatch.setattr(
+        producer_linux, "linux_proc_matches_uid", lambda _e, _d, _u: False,
+    )
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=proc_root_ctr, self_pid=self_pid, uid=1001,
+    ) == frozenset({"gen-container"})
+
+    # Case 5b: unreadable root-owned container with overlapping mount AND nonzero CapEff retains conservatively.
+    (p_root / "status").write_text("Name:\tcopilot\nUid:\t0\t0\t0\t0\nCapEff:\t00000000a80425fb\n", encoding="utf-8")
+
+    def deny_root_ctr(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.name == "environ" and self.parent == p_root:
+            raise PermissionError(errno.EACCES, "root-owned container")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_root_ctr)
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=proc_root_ctr, self_pid=self_pid, uid=1001,
+    ) == candidates
+    monkeypatch.setattr(Path, "open", real_open)
+
+    # Case 6: cross-PID-namespace session lease resolution (container-local PID/PPID mapped via ns/pid + NSpid)
+    # with pass-scoped caching so multiple foreign-namespace leases perform only one /proc enumeration.
+    proc_ns = tmp_path / "proc-pidns"
+    (proc_ns / "self" / "ns").mkdir(parents=True)
+    (proc_ns / "self" / "ns" / "pid").symlink_to("pid:[4026531836]")
+    (proc_ns / "self" / "cgroup").write_text("0::/user.slice/user-1001.slice\n", encoding="utf-8")
+    # Host PID 70001 is the surviving container parent (inner PID 1 in pid:[4026539999]).
+    p_host = proc_ns / "70001"
+    (p_host / "ns").mkdir(parents=True)
+    (p_host / "ns" / "pid").symlink_to("pid:[4026539999]")
+    (p_host / "stat").write_text("70001 (copilot) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 55555 0 0\n", encoding="utf-8")
+    (p_host / "status").write_text("Name:\tcopilot\nNSpid:\t70001\t1\n", encoding="utf-8")
+
+    ns_out = tmp_path / "promoted-ns"
+    ns_gen = "gen-pidns-001"
+    sdir = producer_liveness.session_leases_dir(ns_out, ns_gen)
+    sdir.mkdir(parents=True)
+    lease_file = sdir / "ext-agent-worktrees-42.json"
+    lease_file_2 = sdir / "ext-context-handoff-43.json"
+    for target_file, ext_pid in ((lease_file, 42), (lease_file_2, 43)):
+        target_file.write_text(
+            json.dumps({
+                "schema": producer_liveness.SESSION_LEASE_SCHEMA,
+                "version": producer_liveness.SESSION_LEASE_VERSION,
+                "generation": ns_gen,
+                "pid": ext_pid,
+                "process_start_ticks": 66666,
+                "ppid": 1,
+                "ppid_start_ticks": 55555,
+                "pid_namespace": "pid:[4026539999]",
+            }) + "\n",
+            encoding="utf-8",
+        )
+    scan_count = 0
+    real_build_index = producer_linux.build_foreign_pid_namespace_index
+
+    def counting_build_index(
+        proc_root_arg: Path = Path("/proc"), *, deadline: float | None = None,
+    ) -> tuple[bool, dict[str, dict[int, int]]]:
+        nonlocal scan_count
+        scan_count += 1
+        return real_build_index(proc_root_arg, deadline=deadline)
+
+    monkeypatch.setattr(producer_linux, "build_foreign_pid_namespace_index", counting_build_index)
+    shared_ns_cache: dict[str, tuple[bool, dict[str, dict[int, int]]]] = {}
+    # Surviving parent inside foreign PID namespace retains both leases with only ONE /proc index scan.
+    assert producer_liveness.has_live_session_leases(
+        ns_out, ns_gen, proc_root=proc_ns, foreign_ns_cache=shared_ns_cache,
+    ) is True
+    assert producer_liveness.has_live_session_leases(
+        ns_out, ns_gen, proc_root=proc_ns, foreign_ns_cache=shared_ns_cache,
+    ) is True
+    assert scan_count == 1
+    assert lease_file.is_file() and lease_file_2.is_file()
+    # Once the container parent exits, a fresh cache cleans up both foreign-namespace leases.
+    shutil.rmtree(p_host)
+    assert producer_liveness.has_live_session_leases(ns_out, ns_gen, proc_root=proc_ns) is False
+    assert not lease_file.exists() and not lease_file_2.exists()
+
+
+def test_prune_bounds_simultaneous_lease_fds_across_large_backlog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    output = tmp_path / "promoted"
+    gen_root = output / "generations"
+    gen_root.mkdir(parents=True)
+    for idx in range(40):
+        (gen_root / f"gen-backlog-{idx:02d}").mkdir()
+    (gen_root / "gen-active").mkdir()
+
+    active_leases = 0
+    max_active_leases = 0
+    real_try_lease = producer_fs._try_exclusive_lease
+
+    @contextmanager
+    def tracking_lease(lease_path: Path) -> Any:
+        nonlocal active_leases, max_active_leases
+        with real_try_lease(lease_path) as acquired:
+            active_leases += 1
+            max_active_leases = max(max_active_leases, active_leases)
+            try:
+                yield acquired
+            finally:
+                active_leases -= 1
+
+    census_calls: list[int] = []
+
+    def counting_census(_out: Path, cands: frozenset[str], *, deadline: float | None = None) -> frozenset[str]:
+        del deadline
+        assert active_leases == 0, "no lease FDs may remain open during host census"
+        census_calls.append(len(cands))
+        return frozenset()
+
+    monkeypatch.setattr(producer_fs, "_try_exclusive_lease", tracking_lease)
+    monkeypatch.setattr(producer_liveness, "live_process_generations", counting_census)
+
+    producer_fs.prune_inactive_entries(
+        output, active_generation="gen-active", retain_retired_seconds=0.0,
+    )
+    assert max_active_leases == 1
+    assert len(census_calls) == 2
+    assert all(not (gen_root / f"gen-backlog-{idx:02d}").exists() for idx in range(40))
+    assert (gen_root / "gen-active").is_dir()
+
+
+def test_darwin_lease_checks_batch_and_cache_parent_ps_lookups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "promoted"
+    gen_root = output / "generations"
+    gen_root.mkdir(parents=True)
+    (gen_root / "gen-1").mkdir()
+    (gen_root / "gen-2").mkdir()
+    (gen_root / "gen-active").mkdir()
+
+    parent_pid = 88001
+    parent_lstart = "Mon Dec 14 04:50:12 2026"
+    # Four duplicate parent-backed leases (2 plugins x 2 generations) referencing the same surviving parent.
+    for gen_name in ("gen-1", "gen-2"):
+        sdir = producer_liveness.session_leases_dir(output, gen_name)
+        sdir.mkdir(parents=True)
+        for idx, plugin in enumerate(("agent-worktrees", "context-handoff")):
+            (sdir / f"ext-{plugin}-{idx}.json").write_text(
+                json.dumps({
+                    "schema": producer_liveness.SESSION_LEASE_SCHEMA,
+                    "version": producer_liveness.SESSION_LEASE_VERSION,
+                    "generation": gen_name,
+                    "pid": 99000 + idx,
+                    "process_start_id": "Mon Dec 14 04:50:13 2026",
+                    "ppid": parent_pid,
+                    "ppid_start_id": parent_lstart,
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(
+        producer_liveness, "live_process_generations", lambda *_a, **_kw: frozenset(),
+    )
+
+    def fake_kill(pid: int, _sig: int) -> None:
+        if pid != parent_pid:
+            raise ProcessLookupError(errno.ESRCH, "exited extension")
+
+    monkeypatch.setattr(os, "kill", fake_kill)
+
+    ps_calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> SimpleNamespace:
+        ps_calls.append(argv)
+        return SimpleNamespace(returncode=0, stdout=f"{parent_pid} {parent_lstart}\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # First check directly with a shared cache (and via prune_inactive_entries): only 1 ps call for parent_pid!
+    producer_fs.prune_inactive_entries(
+        output, active_generation="gen-active", retain_retired_seconds=0.0,
+    )
+    assert (gen_root / "gen-1").is_dir()
+    assert (gen_root / "gen-2").is_dir()
+    assert len(ps_calls) == 1
+    assert ps_calls[0][0] == "ps"
+
+
+

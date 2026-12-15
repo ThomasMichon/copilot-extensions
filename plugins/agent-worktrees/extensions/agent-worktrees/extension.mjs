@@ -32,6 +32,7 @@ import { createHandover } from "./resident-handover.mjs";
 import { createResidentPostToolHook, selectResidentPostToolHooks } from "./resident-post-tool.mjs";
 import { resolveResidentPython } from "./runtime-python.mjs";
 import { notifyWorktreeChanged } from "./worktree-changed.mjs";
+import { acquireGenerationLease } from "./generation-lease.mjs";
 
 const { loadExtensionSdk } = await import(
   existsSync(new URL("./sdk-compat.mjs", import.meta.url))
@@ -270,6 +271,7 @@ const session = await joinSession({
 });
 
 state.sessionId = session.sessionId ?? null;
+void acquireGenerationLease({ plugin: "agent-worktrees" });
 
 function on(name, callback) {
   session.on(name, async event => {

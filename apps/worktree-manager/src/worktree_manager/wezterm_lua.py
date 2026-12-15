@@ -37,7 +37,11 @@ def render_wezterm_bridge_lua(
     jump_mods: str = "CTRL|SHIFT",
     sync_key: str = "R",
     sync_mods: str = "CTRL|SHIFT",
+    close_final_key: str = "X",
+    close_final_mods: str = "CTRL|SHIFT",
+    include_remote: bool = False,
     restore_on_startup: bool = False,
+    notify_final_tabs: bool = True,
     refresh_interval_s: int = 5,
     cache_file: str | None = None,
 ) -> str:
@@ -48,10 +52,14 @@ def render_wezterm_bridge_lua(
         raise ValueError(f"invalid jump_key: {jump_key!r}")
     if not _SAFE_KEY_RE.fullmatch(sync_key.strip()):
         raise ValueError(f"invalid sync_key: {sync_key!r}")
+    if not _SAFE_KEY_RE.fullmatch(close_final_key.strip()):
+        raise ValueError(f"invalid close_final_key: {close_final_key!r}")
     if not _SAFE_MODS_RE.fullmatch(jump_mods.strip()):
         raise ValueError(f"invalid jump_mods: {jump_mods!r}")
     if not _SAFE_MODS_RE.fullmatch(sync_mods.strip()):
         raise ValueError(f"invalid sync_mods: {sync_mods!r}")
+    if not _SAFE_MODS_RE.fullmatch(close_final_mods.strip()):
+        raise ValueError(f"invalid close_final_mods: {close_final_mods!r}")
     if not manager_cmd.strip() or any(ch in manager_cmd for ch in ("\n", "\r", "\x00")):
         raise ValueError("invalid manager_cmd")
     if type(refresh_interval_s) is not int or refresh_interval_s < 1 or refresh_interval_s > 300:
@@ -65,7 +73,11 @@ def render_wezterm_bridge_lua(
     q_jump_mods = _lua_quote(jump_mods.strip())
     q_sync_key = _lua_quote(sync_key.strip())
     q_sync_mods = _lua_quote(sync_mods.strip())
+    q_close_final_key = _lua_quote(close_final_key.strip())
+    q_close_final_mods = _lua_quote(close_final_mods.strip())
+    lua_include_remote = "true" if include_remote else "false"
     lua_restore = "true" if restore_on_startup else "false"
+    lua_notify_final = "true" if notify_final_tabs else "false"
     lua_cache_file = (
         _lua_quote(cache_file.strip())
         if cache_file and cache_file.strip()
@@ -99,7 +111,11 @@ local DEFAULTS = {{
   jump_mods = {q_jump_mods},
   sync_key = {q_sync_key},
   sync_mods = {q_sync_mods},
+  close_final_key = {q_close_final_key},
+  close_final_mods = {q_close_final_mods},
+  include_remote = {lua_include_remote},
   restore_on_startup = {lua_restore},
+  notify_final_tabs = {lua_notify_final},
   refresh_interval_s = {refresh_interval_s},
   cache_file = {lua_cache_file},
   max_backoff_s = 300,
@@ -107,6 +123,17 @@ local DEFAULTS = {{
 
 local LIVE_TITLES = {{}}
 local LIVE_BADGE_TITLES = {{}}
+local LIVE_FINAL_KEYS = {{}}
+local NOTIFIED_FINAL_TABS = {{}}
+local TERMINAL_STATUSES = {{
+  completed = true,
+  finalized = true,
+  archived = true,
+  removed = true,
+  merged = true,
+  closed = true,
+  abandoned = true,
+}}
 local LAST_CACHE_CHECK_AT = 0
 local CACHE_FAIL_COUNT = 0
 local CACHE_NEXT_RETRY_AT = 0
@@ -154,10 +181,18 @@ local function update_live_titles_from_snapshot(snap)
   end
   local updated = {{}}
   local updated_badges = {{}}
+  local updated_final = {{}}
   for _, entry in ipairs(snap.entries) do
     if entry.worktree_id and entry.tab_title then
+      local is_final = entry.is_final == true
+        or (entry.status and TERMINAL_STATUSES[string.lower(entry.status)] == true)
+        or (entry.state and TERMINAL_STATUSES[string.lower(entry.state)] == true)
       if entry.origin_env_id and #entry.origin_env_id > 0 then
-        updated[string.lower(entry.origin_env_id) .. "::" .. entry.worktree_id] = entry.tab_title
+        local okey = string.lower(entry.origin_env_id) .. "::" .. entry.worktree_id
+        updated[okey] = entry.tab_title
+        if is_final then
+          updated_final[okey] = true
+        end
       end
       local badge = (entry.machine_tag and #entry.machine_tag > 0 and string.lower(entry.machine_tag))
         or extract_badge(entry.tab_title)
@@ -165,16 +200,23 @@ local function update_live_titles_from_snapshot(snap)
         local bkey = badge .. "::" .. entry.worktree_id
         if badge_counts[bkey] == 1 then
           updated_badges[bkey] = entry.tab_title
+          if is_final then
+            updated_final["badge::" .. bkey] = true
+          end
         end
       end
       -- Only populate bare-ID fallback when unambiguous across origins.
       if wt_counts[entry.worktree_id] == 1 then
         updated[entry.worktree_id] = entry.tab_title
+        if is_final then
+          updated_final[entry.worktree_id] = true
+        end
       end
     end
   end
   LIVE_TITLES = updated
   LIVE_BADGE_TITLES = updated_badges
+  LIVE_FINAL_KEYS = updated_final
   return true
 end
 
@@ -311,11 +353,66 @@ local function build_tab_title(tab)
   return "shell"
 end
 
+local function is_tab_final(tab)
+  local pane = tab:active_pane()
+  local uv = (pane and pane:get_user_vars()) or nil
+  local tab_title = tab:get_title() or ""
+  local pane_title = (pane and pane:get_title()) or ""
+  local wt_id = (uv and uv.WT_ID) or extract_worktree_id(tab_title) or extract_worktree_id(pane_title)
+  if not wt_id then
+    return nil
+  end
+  local origin = uv and uv.WT_ORIGIN
+  if origin and #origin > 0 then
+    local okey = string.lower(origin) .. "::" .. wt_id
+    return LIVE_FINAL_KEYS[okey] and okey or nil
+  end
+  local badge = (uv and uv.WT_MACHINE and #uv.WT_MACHINE > 0 and string.lower(uv.WT_MACHINE))
+    or extract_badge(tab_title)
+  if badge and #badge > 0 then
+    local bkey = "badge::" .. badge .. "::" .. wt_id
+    return LIVE_FINAL_KEYS[bkey] and bkey or nil
+  end
+  return LIVE_FINAL_KEYS[wt_id] and wt_id or nil
+end
+
+local function notify_new_final_tabs(window, cfg)
+  if not cfg.notify_final_tabs then
+    return
+  end
+  local mux_win = window:mux_window()
+  if not mux_win then
+    return
+  end
+  local newly_final = 0
+  local total_final = 0
+  for _, tab in ipairs(mux_win:tabs()) do
+    local fkey = is_tab_final(tab)
+    if fkey then
+      total_final = total_final + 1
+      local tab_key = tostring(tab:tab_id()) .. "::" .. fkey
+      if not NOTIFIED_FINAL_TABS[tab_key] then
+        NOTIFIED_FINAL_TABS[tab_key] = true
+        newly_final = newly_final + 1
+      end
+    end
+  end
+  if newly_final > 0 then
+    window:toast_notification(
+      "Worktree Manager",
+      tostring(total_final) .. " FINAL worktree tab(s) open -- press " .. cfg.close_final_mods .. "+" .. cfg.close_final_key .. " to close",
+      nil,
+      6000
+    )
+  end
+end
+
 function M.apply_to_config(config, opts)
   local cfg = merge_opts(opts)
 
-  wezterm.on("update-status", function(_window, _pane)
+  wezterm.on("update-status", function(window, _pane)
     refresh_live_titles_from_cache(cfg)
+    pcall(notify_new_final_tabs, window, cfg)
   end)
 
   wezterm.on("format-tab-title", function(tab, _tabs, _panes, _config, _hover, max_width)
@@ -328,10 +425,14 @@ function M.apply_to_config(config, opts)
 
   if cfg.restore_on_startup then
     wezterm.on("gui-startup", function(_cmd)
-      wezterm.run_child_process({{
+      local startup_cmd = {{
         cfg.manager_cmd, "terminal", "reconcile",
         "--project", cfg.project, "--startup", "--apply", "--json",
-      }})
+      }}
+      if cfg.include_remote then
+        table.insert(startup_cmd, "--include-remote")
+      end
+      wezterm.run_child_process(startup_cmd)
     end)
   end
 
@@ -393,13 +494,102 @@ function M.apply_to_config(config, opts)
     key = cfg.sync_key,
     mods = cfg.sync_mods,
     action = wezterm.action_callback(function(window, _pane)
-      local ok, _stdout, stderr = wezterm.run_child_process({{
+      local sync_cmd = {{
         cfg.manager_cmd, "terminal", "reconcile",
         "--project", cfg.project, "--apply", "--json",
-      }})
+      }}
+      if cfg.include_remote then
+        table.insert(sync_cmd, "--include-remote")
+      end
+      local ok, _stdout, stderr = wezterm.run_child_process(sync_cmd)
       if not ok then
         window:toast_notification("Worktree Manager", "Tab sync failed: " .. tostring(stderr or ""), nil, 4000)
       end
+    end),
+  }})
+
+  table.insert(config.keys, {{
+    key = cfg.close_final_key,
+    mods = cfg.close_final_mods,
+    action = wezterm.action_callback(function(window, pane)
+      local stale_cmd = {{
+        cfg.manager_cmd, "terminal", "stale-tabs",
+        "--project", cfg.project, "--json",
+      }}
+      if cfg.include_remote then
+        table.insert(stale_cmd, "--include-remote")
+      end
+      local ok, stdout, stderr = wezterm.run_child_process(stale_cmd)
+      if not ok or not stdout or #stdout == 0 then
+        window:toast_notification("Worktree Manager", "Could not inspect FINAL tabs: " .. tostring(stderr or ""), nil, 4000)
+        return
+      end
+      local dec_ok, data = pcall(wezterm.json_parse, stdout)
+      local stale = (dec_ok and type(data) == "table" and type(data.stale_final_tabs) == "table")
+        and data.stale_final_tabs
+        or {{}}
+      if #stale == 0 then
+        window:toast_notification("Worktree Manager", "No FINAL worktree tabs open", nil, 3000)
+        return
+      end
+      local eligible = {{}}
+      for _, tab in ipairs(stale) do
+        if tab.close_eligible ~= false then
+          table.insert(eligible, tab)
+        end
+      end
+      if #eligible == 0 then
+        window:toast_notification("Worktree Manager", "No live-confirmed FINAL tabs eligible to close", nil, 3000)
+        return
+      end
+      local captured_ids = {{}}
+      local choices = {{
+        {{
+          id = "__ALL__",
+          label = "Close ALL " .. tostring(#eligible) .. " FINAL worktree tabs",
+        }},
+      }}
+      for _, tab in ipairs(eligible) do
+        local pid = tostring(tab.pane_id)
+        table.insert(captured_ids, pid)
+        table.insert(choices, {{
+          id = pid,
+          label = tostring(tab.tab_title or tab.worktree_id) .. "  [" .. tostring(tab.status or "final") .. "]",
+        }})
+      end
+      window:perform_action(
+        act.InputSelector({{
+          title = "Close FINAL Worktree Tabs (" .. cfg.project .. ")",
+          fuzzy = true,
+          choices = choices,
+          action = wezterm.action_callback(function(win, _p, id, _label)
+            if not id then
+              return
+            end
+            local close_cmd = {{
+              cfg.manager_cmd, "terminal", "close-final",
+              "--project", cfg.project, "--yes", "--json",
+            }}
+            if cfg.include_remote then
+              table.insert(close_cmd, "--include-remote")
+            end
+            if id == "__ALL__" then
+              for _, pid in ipairs(captured_ids) do
+                table.insert(close_cmd, "--pane-id")
+                table.insert(close_cmd, pid)
+              end
+            else
+              table.insert(close_cmd, "--pane-id")
+              table.insert(close_cmd, id)
+            end
+            local cok, _cout, cerr = wezterm.run_child_process(close_cmd)
+            if not cok then
+              win:toast_notification("Worktree Manager", "Close FINAL tab failed: " .. tostring(cerr or ""), nil, 4000)
+            end
+          end),
+        }}),
+        pane
+      )
     end),
   }})
 end

@@ -8,6 +8,7 @@ publishing Git refs/tags.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
 import importlib.util
@@ -34,6 +35,7 @@ if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
 import _local_promoted_footprint_fs as _fs
+import _local_promoted_footprint_liveness as _liveness
 from _local_promoted_footprint_fs import (
     DEFAULT_RETAIN_SECONDS as _DEFAULT_RETAIN_SECONDS,
     INSTALL_SOURCE_NAME as _INSTALL_SOURCE_NAME,
@@ -527,6 +529,7 @@ def promote_local(
     force: bool = False,
     retain_retired_seconds: float = _DEFAULT_RETAIN_SECONDS,
     protect_backups: tuple[Path, ...] = (),
+    protected_generations: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Promote ``commit`` from ``source_checkout`` into a validated constant-target footprint folder."""
     effective_deadline = time.monotonic() + 1800.0 if deadline is None else deadline
@@ -538,6 +541,10 @@ def promote_local(
         or retain_retired_seconds < 0
     ):
         raise LocalPromotionError("retain_retired_seconds must be a finite non-negative number")
+    try:
+        normalized_protected = _liveness.normalize_protected_generations(protected_generations)
+    except ValueError as error:
+        raise LocalPromotionError(str(error)) from error
     if source_policy not in {"governed", "seasoned-public"}:
         raise LocalPromotionError(f"Unsupported source_policy: {source_policy!r}")
     if source_policy == "governed" and min_age_days is not None:
@@ -773,6 +780,8 @@ def promote_local(
 
             _fs.prune_inactive_entries(
                 target, active_generation=None, retain_retired_seconds=retain_retired_seconds,
+                protected_generations=normalized_protected,
+                deadline=min(effective_deadline, time.monotonic() + 30.0),
             )
             effective_protected = (
                 (*protect_backups, saved_backup) if saved_backup is not None else protect_backups
@@ -888,6 +897,14 @@ def main(argv: list[str] | None = None) -> int:
         metavar="PATH",
         help="Rollback backup directory to exempt from pruning (repeatable)",
     )
+    parser.add_argument(
+        "--protect-generation",
+        action="append",
+        dest="protected_generations",
+        default=[],
+        metavar="GEN",
+        help="Retired legacy generation ID or generations/<id> to retain (repeatable)",
+    )
     parser.add_argument("--force", action="store_true", help="Rebuild even when --output already matches")
     args = parser.parse_args(argv)
     if bool(args.source_checkout) == bool(args.restore):
@@ -914,6 +931,7 @@ def main(argv: list[str] | None = None) -> int:
                     min_age_days=args.min_age_days, uv=args.uv, deadline=deadline, force=args.force,
                     retain_retired_seconds=args.retain_retired_seconds,
                     protect_backups=tuple(args.protect_backups),
+                    protected_generations=tuple(args.protected_generations) if args.protected_generations else None,
                 )
     except Exception as error:
         cleanup_errors = _find_cleanup_errors(error)
