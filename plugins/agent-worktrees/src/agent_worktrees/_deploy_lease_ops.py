@@ -163,44 +163,95 @@ def publish_staged_build(
     build_dir: Path,
     staging_dir: Path,
     *,
+    suite_root: Path,
+    source_checkout: Path | None = None,
     error_type: type[RuntimeError] = RuntimeError,
+    loader: Any = None,
 ) -> Path | None:
-    """Atomically install an isolated ``build_dir`` into ``staging_dir`` after ownership admission.
+    """Safely replace ``staging_dir`` with ``build_dir`` after ownership admission.
 
-    Returns the displaced previous directory path (renamed to a hidden sibling) for cleanup
-    after releasing locks, or ``None`` if ``staging_dir`` did not previously exist.
+    Applies ``assert_safe_replace_target()``, source-checkout overlap checks, and
+    cross-platform live-process/generation retention (failing closed if helpers
+    are unavailable) before moving the previous directory to a hidden sibling
+    that the caller retains until lease publication and claim journaling commit.
     """
+    if source_checkout is not None and paths_overlap(staging_dir, source_checkout):
+        raise error_type(
+            f"Staging directory {staging_dir} overlaps source checkout {source_checkout}; "
+            "choose an isolated staging directory"
+        )
     staging_dir.parent.mkdir(parents=True, exist_ok=True)
-    displaced: Path | None = None
-    if staging_dir.exists():
-        modules = load_footprint_liveness_modules()
-        if modules is not None:
-            fs_mod, _lv_mod = modules
-            with fs_mod.hold_footprint_lease(staging_dir, exclusive=True, deadline=time.monotonic() + 5.0):
-                displaced = staging_dir.parent / f".{staging_dir.name}.replaced-{secrets.token_hex(4)}"
-                os.replace(str(staging_dir), str(displaced))
-                try:
-                    os.replace(str(build_dir), str(staging_dir))
-                except Exception as exc:
-                    try:
-                        os.replace(str(displaced), str(staging_dir))
-                    except OSError:
-                        pass
-                    raise error_type(f"Failed to install staged footprint into {staging_dir}: {exc}") from exc
-            return displaced
-        displaced = staging_dir.parent / f".{staging_dir.name}.replaced-{secrets.token_hex(4)}"
-        os.replace(str(staging_dir), str(displaced))
-        try:
-            os.replace(str(build_dir), str(staging_dir))
-        except Exception as exc:
+    if not staging_dir.exists() and not staging_dir.is_symlink():
+        os.replace(str(build_dir), str(staging_dir))
+        return None
+
+    modules = (load_footprint_liveness_modules if loader is None else loader)()
+    if modules is None:
+        raise error_type(
+            f"Footprint protection helpers unavailable; refusing unsafe replacement of {staging_dir}"
+        )
+    fs_mod, lv_mod = modules
+    try:
+        fs_mod.assert_safe_replace_target(staging_dir)
+    except Exception as exc:
+        raise error_type(f"Refusing to replace unsafe staging destination {staging_dir}: {exc}") from exc
+
+    resolved_target = staging_dir.resolve()
+    deadline = time.monotonic() + 10.0
+    try:
+        with fs_mod.hold_footprint_lease(resolved_target, exclusive=True, deadline=time.monotonic() + 5.0):
+            held_root = lv_mod.live_process_generations(
+                resolved_target.parent.parent,
+                frozenset({resolved_target.name}),
+                generations_dir=resolved_target.parent.name,
+                deadline=deadline,
+            )
+            if resolved_target.name in held_root:
+                raise error_type(
+                    f"Staging directory {staging_dir} is currently referenced by a live process; "
+                    "wait for active sessions to exit or choose a different --staging-dir"
+                )
+            gen_root = resolved_target / "generations"
+            if gen_root.is_dir():
+                fs_mod.prune_inactive_entries(
+                    resolved_target,
+                    active_generation=None,
+                    retain_retired_seconds=0.0,
+                    deadline=deadline,
+                )
+                if gen_root.exists():
+                    raise error_type(
+                        f"Staging directory {staging_dir} still holds live/leased generations; "
+                        "refusing destructive replacement"
+                    )
+            displaced = resolved_target.parent / f".{resolved_target.name}.replaced-{secrets.token_hex(4)}"
+            os.replace(str(resolved_target), str(displaced))
             try:
-                os.replace(str(displaced), str(staging_dir))
-            except OSError:
-                pass
-            raise error_type(f"Failed to install staged footprint into {staging_dir}: {exc}") from exc
-        return displaced
-    os.replace(str(build_dir), str(staging_dir))
-    return None
+                os.replace(str(build_dir), str(resolved_target))
+            except Exception as exc:
+                try:
+                    os.replace(str(displaced), str(resolved_target))
+                except OSError:
+                    pass
+                raise error_type(f"Failed to install staged footprint into {staging_dir}: {exc}") from exc
+            return displaced
+    except error_type:
+        raise
+    except Exception as exc:
+        raise error_type(f"Cannot safely replace staging directory {staging_dir}: {exc}") from exc
+
+
+def restore_displaced_staging(staging_dir: Path, displaced_dir: Path) -> None:
+    """Restore ``displaced_dir`` back onto ``staging_dir`` during rollback."""
+    if not displaced_dir.exists():
+        return
+    aborted: Path | None = None
+    if staging_dir.exists():
+        aborted = staging_dir.parent / f".{staging_dir.name}.aborted-{secrets.token_hex(4)}"
+        os.replace(str(staging_dir), str(aborted))
+    os.replace(str(displaced_dir), str(staging_dir))
+    if aborted is not None and aborted.exists():
+        shutil.rmtree(aborted, ignore_errors=True)
 
 
 def resolve_git_head(checkout: Path, error_type: type[RuntimeError]) -> str:
@@ -303,6 +354,8 @@ def run_update_and_overlays(
     update_cmd: str | None,
     suite_root: Path,
     refresh_overlays: bool = True,
+    leased_footprint: Path | None = None,
+    clear_override_env: bool = False,
     error_type: type[RuntimeError] = RuntimeError,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {}
@@ -310,11 +363,19 @@ def run_update_and_overlays(
         argv = split_command_line(update_cmd)
         if not argv:
             raise error_type("--update-cmd must be non-empty")
+        sub_env = os.environ.copy()
+        if leased_footprint is not None:
+            # Transport the leased footprint through COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT
+            # so even a pre-lease Manager binary converges onto the leased staging footprint.
+            sub_env[PROMOTED_OVERRIDE_ENV] = str(leased_footprint)
+        elif clear_override_env:
+            sub_env.pop(PROMOTED_OVERRIDE_ENV, None)
         proc = subprocess.run(
             argv,
             capture_output=True,
             text=True,
             check=False,
+            env=sub_env,
             **agent_procutil.no_window_kwargs(),
         )
         result["update"] = {
@@ -343,9 +404,10 @@ def run_update_and_overlays(
 
 
 def load_footprint_liveness_modules() -> tuple[Any, Any] | None:
-    """Load packaged or source ``_local_promoted_footprint_{fs,liveness}`` modules, or ``None``."""
+    """Load packaged, wheel-resource, or source ``_local_promoted_footprint_{fs,liveness}`` modules."""
     here = Path(__file__).resolve()
     candidates = [
+        here.parent / "_runtime_assets" / "scripts" / "project-manager-release" / "tools",
         here.parents[2] / "scripts" / "project-manager-release" / "tools",
         here.parents[4] / "tools",
     ]

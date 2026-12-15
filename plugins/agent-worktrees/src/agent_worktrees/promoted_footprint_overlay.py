@@ -905,11 +905,24 @@ def promoted_acquisition_contexts(
         override = stack.enter_context(resolve_leased_promoted_marketplace_override())
         if override is None:
             # When a temporary lease expired or was released and no standing override exists,
-            # retire ledger-owned checkout overlays before payload acquisition so updates do
-            # not read an expired or pruned staging marketplace (preserving operator edits).
+            # retire ledger-owned checkout overlays (including the fallback checkout for user-
+            # global None contexts) before payload acquisition, preserving operator edits.
+            retire_targets: list[Path] = []
+            has_none_ctx = False
             for raw_ctx in dict.fromkeys(contexts):
-                if raw_ctx is not None and raw_ctx.is_dir():
-                    sync_checkout_overlay(raw_ctx, override=None, ensure_trust=False)
+                if raw_ctx is None:
+                    has_none_ctx = True
+                elif raw_ctx.is_dir():
+                    retire_targets.append(raw_ctx)
+            if has_none_ctx:
+                try:
+                    fb = fallback_resolver()
+                except Exception:
+                    fb = None
+                if fb is not None and fb.is_dir():
+                    retire_targets.append(fb)
+            for target_ctx in dict.fromkeys(retire_targets):
+                sync_checkout_overlay(target_ctx, override=None, ensure_trust=False)
             yield {}
             return
         try:

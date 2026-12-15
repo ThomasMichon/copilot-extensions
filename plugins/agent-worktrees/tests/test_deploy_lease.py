@@ -566,3 +566,102 @@ def test_post_journal_recheck_strict_release_isolated_promote_and_overlay_retire
     retired = json.loads(settings_local.read_text(encoding="utf-8"))
     assert "extraKnownMarketplaces" not in retired
     assert retired["customKey"] == "keep-me"
+
+    # 5. User-global None context ALSO retires fallback_resolver()'s ledger-owned overlay after lease removal.
+    fallback_checkout = tmp_path / "fallback-checkout"
+    fb_settings = fallback_checkout / ".github" / "copilot" / "settings.local.json"
+    fb_settings.parent.mkdir(parents=True)
+    fb_settings.write_text(json.dumps({"operatorFlag": True}), encoding="utf-8")
+    write_promoted_footprint_lease(
+        path=staging, owner_ref="host-a/demo-repo/wt-a", worktree_id="wt-a", ttl_seconds=600.0, root=suite_root,
+    )
+    assert pfo.sync_checkout_overlay(fallback_checkout, suite_root=suite_root, ensure_trust=False)["action"] == "stamped"
+    (suite_root / PROMOTED_LEASE_FILE_NAME).unlink()
+    with pfo.promoted_acquisition_contexts([None], fallback_resolver=lambda: fallback_checkout) as ctx_map2:
+        assert ctx_map2 == {}
+    fb_retired = json.loads(fb_settings.read_text(encoding="utf-8"))
+    assert "extraKnownMarketplaces" not in fb_retired
+    assert fb_retired["operatorFlag"] is True
+
+
+def test_safe_replace_rollback_directory_and_mixed_version_update_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import sys
+    from agent_worktrees import _deploy_lease_ops as ops
+    from plugin_resolve import PROMOTED_OVERRIDE_ENV
+
+    _setup_worktrees(tmp_path, monkeypatch)
+    suite_root = tmp_path / "suite"
+    suite_root.mkdir()
+    staging = _make_footprint(suite_root / "worktree-footprints" / "wt-a", commit="1" * 40)
+    (staging / ".local-promoted-footprint-owner.json").write_text(
+        json.dumps({"schema": "copilot-extensions.local-promoted-footprint-owner", "version": 1}),
+        encoding="utf-8",
+    )
+    (staging / "version-marker.txt").write_text("commit-A\n", encoding="utf-8")
+
+    # 1. publish_staged_build refuses an unrelated directory (no owner marker / promoted manifest)
+    #    and fails closed when liveness helpers are unavailable.
+    unrelated = tmp_path / "unrelated-dir"
+    unrelated.mkdir()
+    (unrelated / "keep.txt").write_text("user-data\n", encoding="utf-8")
+    candidate = _make_footprint(tmp_path / "candidate-build", commit="2" * 40)
+    with pytest.raises(RuntimeError, match="unsafe staging destination"):
+        ops.publish_staged_build(candidate, unrelated, suite_root=suite_root)
+    assert (unrelated / "keep.txt").read_text(encoding="utf-8") == "user-data\n"
+
+    with pytest.raises(RuntimeError, match="protection helpers unavailable"):
+        ops.publish_staged_build(candidate, staging, suite_root=suite_root, loader=lambda: None)
+    assert (staging / "version-marker.txt").read_text(encoding="utf-8") == "commit-A\n"
+
+    # 2. Re-promote onto existing staging when claim_add fails MUST restore BOTH prior lease JSON
+    #    AND commit-A's directory contents!
+    rc_a, acq_a = _run_cli(
+        ["acquire", "--worktree", "wt-a", "--staging-dir", str(staging), "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc_a == 0
+    lease_a_id = acq_a["lease"]["lease_id"]
+
+    fake_src = tmp_path / "src-ce"
+    (fake_src / "tools").mkdir(parents=True)
+    (fake_src / "tools" / "local_promoted_footprint.py").write_text("# fake\n", encoding="utf-8")
+
+    def _build_b(**kwargs: Any) -> dict[str, Any]:
+        bdir: Path = kwargs["staging_dir"]
+        _make_footprint(bdir, commit="2" * 40)
+        (bdir / "version-marker.txt").write_text("commit-B\n", encoding="utf-8")
+        return {"action": "promoted"}
+
+    monkeypatch.setattr(deploy_lease, "_run_local_promotion", _build_b)
+    real_dispatch = claims_cli._dispatch_claim
+    monkeypatch.setattr(
+        claims_cli,
+        "_dispatch_claim",
+        lambda verb, payload: {"error": "frozen", "message": "journal rejected"} if verb == "claim_add" else real_dispatch(verb, payload),
+    )
+    rc_rb, res_rb = _run_cli(
+        [
+            "acquire", "--worktree", "wt-a", "--staging-dir", str(staging),
+            "--source-checkout", str(fake_src), "--commit", "2" * 40,
+            "--suite-root", str(suite_root), "--json",
+        ],
+        capsys,
+    )
+    assert rc_rb == 1 and "journal rejected" in res_rb["error"]
+    assert (staging / "version-marker.txt").read_text(encoding="utf-8") == "commit-A\n"
+    after_rb = read_promoted_footprint_lease(suite_root)
+    assert after_rb is not None and after_rb.lease_id == lease_a_id
+
+    # 3. Mixed-version Manager: --update-cmd subprocess receives COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT=<leased_path>.
+    env_dump = tmp_path / "seen-env.txt"
+    cmd_str = f'"{sys.executable}" -c "import os; open({str(env_dump)!r}, \'w\').write(os.environ.get({PROMOTED_OVERRIDE_ENV!r}, \'\'))"'
+    res_upd = ops.run_update_and_overlays(
+        update_cmd=cmd_str, suite_root=suite_root, refresh_overlays=False, leased_footprint=staging,
+    )
+    assert res_upd["update"]["returncode"] == 0
+    assert Path(env_dump.read_text(encoding="utf-8")).resolve() == staging.resolve()
+
