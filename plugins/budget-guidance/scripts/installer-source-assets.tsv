@@ -547,6 +547,7 @@ copy	libs/zdd/tests/test_publication_history.py	libs/zdd/tests/test_publication_
 copy	libs/zdd/tests/test_reader_compatible_publication.py	libs/zdd/tests/test_reader_compatible_publication.py
 copy	libs/zdd/tests/test_routing.py	libs/zdd/tests/test_routing.py
 copy	libs/zdd/tests/test_routing_identity.py	libs/zdd/tests/test_routing_identity.py
+copy	libs/zdd/tests/test_routing_native_contention.py	libs/zdd/tests/test_routing_native_contention.py
 copy	libs/zdd/tests/test_routing_replace_retry.py	libs/zdd/tests/test_routing_replace_retry.py
 copy	libs/zdd/tests/test_routing_withdrawal.py	libs/zdd/tests/test_routing_withdrawal.py
 copy	libs/zdd/tests/test_singleton_linux_ancestry.py	libs/zdd/tests/test_singleton_linux_ancestry.py
