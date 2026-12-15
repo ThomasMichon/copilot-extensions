@@ -699,7 +699,11 @@ def test_exclude_authors_preserves_replay_eligibility_and_advances_retention(
         "registration_id": reg_id, "event_id": replayed["events"][-1]["event_id"],
     })
 
-    # 2. Excluded-only traffic beyond MAX_EVENTS advances retention without backpressure.
+    # 2. Excluded-only traffic beyond MAX_EVENTS never triggers backpressure and preserves
+    #    the client ACK floor so repeated polls with the same explicit after cursor keep working.
+    acked_before = execute(selected, "reader", "inspect", {"registration_id": reg_id})[
+        "subscription"
+    ]["acknowledged"]
     monkeypatch.setattr(repository_projection, "MAX_EVENTS", 4)
     for idx in range(8):
         projection.apply(
@@ -707,9 +711,11 @@ def test_exclude_authors_preserves_replay_eligibility_and_advances_retention(
             {(identity.key, identity.repo, 8): snap(8, "Maintainer-B", head=f"h-{idx}")},
             expires_at=10000,
         )
-        polled = execute(selected, "reader", "events", {"registration_id": reg_id})
+        polled = execute(
+            selected, "reader", "events", {"registration_id": reg_id, "after": acked_before},
+        )
         assert polled["events"] == []
     status = execute(selected, "reader", "inspect", {"registration_id": reg_id})["subscription"]
-    assert status["acknowledged"] == status["delivered"] > entry_event["sequence"]
+    assert status["acknowledged"] == acked_before and status["delivered"] == acked_before
 
 

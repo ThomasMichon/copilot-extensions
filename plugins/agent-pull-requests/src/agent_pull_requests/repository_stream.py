@@ -100,20 +100,6 @@ class RepositoryStream:
             raw_excluded = row["request"].get("exclude_authors")
             excluded_tuple = tuple(raw_excluded) if isinstance(raw_excluded, list) else ()
             excluded_set = frozenset(excluded_tuple)
-            changed = False
-            if status == "active" and excluded_set and row["acknowledged"] == row["delivered"]:
-                settled = row["acknowledged"]
-                for ev in state["events"]:
-                    if ev["target"] == self.key and ev["sequence"] > settled:
-                        if _event_excluded(ev, excluded_set):
-                            settled = ev["sequence"]
-                        else:
-                            break
-                if settled > row["acknowledged"]:
-                    row["acknowledged"] = settled
-                    row["delivered"] = settled
-                    after = max(after, settled)
-                    changed = True
             events = [event for event in state["events"] if (
                 event["target"] == self.key and event["sequence"] > after
                 and (status == "active" or event["sequence"] <= row["delivered"])
@@ -153,8 +139,6 @@ class RepositoryStream:
                 encode(name, value, cursor)
             if sequence > row["delivered"]:
                 row["delivered"] = sequence
-                changed = True
-            if changed:
                 commit()
             return {"frames": frames, "after": sequence, "cursor": cursor,
                     "more": len(events) > len(batch), "status": status}

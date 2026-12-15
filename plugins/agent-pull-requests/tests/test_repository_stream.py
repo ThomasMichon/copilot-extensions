@@ -93,6 +93,16 @@ def test_stream_propagates_registration_exclude_authors_across_views_and_events(
     assert [p["number"] for p in frames["pulls"]["view"]["pulls"]] == [7]
     assert [a["pr"] for a in frames["next-actions"]["view"]["next_actions"]] == [7]
 
+    # Excluded-only updates after a sample do not advance ACK, so reconnecting with the
+    # last received cursor after lost frames continues to succeed cleanly.
+    request(selected, "acknowledge", registration_id=reg_id, event_id=frames["status"]["view"]["events"][-1]["event_id"])
+    observe(selected, number=8, members=(7, 8), author="Maintainer-B", head_sha="e" * 40)
+    reconnected = RepositoryStream(selected[-1], selected[2].key, "consumer", {
+        "registration_id": reg_id, "reviewer": "reviewer", "limit": 16,
+    }, sample["cursor"])
+    resumed = reconnected.sample(expires_at=10000)
+    assert dict(resumed["frames"])["status"]["view"]["events"] == []
+
 
 def test_stream_reprojects_freshness_without_a_new_durable_event(tmp_path: Path) -> None:
     selected = setup(tmp_path)

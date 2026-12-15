@@ -258,19 +258,6 @@ class RepositorySubscriptions:
                         raise ValueError("event cursor must retain the admitted delivery position")
                     raw_excluded = row["request"].get("exclude_authors")
                     excluded_set = frozenset(raw_excluded) if isinstance(raw_excluded, list) else frozenset()
-                    if status == "active" and excluded_set and row["acknowledged"] == row["delivered"]:
-                        settled = row["acknowledged"]
-                        for ev in state["events"]:
-                            if ev["target"] == key and ev["sequence"] > settled:
-                                if _event_excluded(ev, excluded_set):
-                                    settled = ev["sequence"]
-                                else:
-                                    break
-                        if settled > row["acknowledged"]:
-                            row["acknowledged"] = settled
-                            row["delivered"] = settled
-                            after = max(after, settled)
-                            changed = True
                     events = [event for event in state["events"] if (
                         event["target"] == key and event["sequence"] > after
                         and (status == "active" or event["sequence"] <= row["delivered"])
