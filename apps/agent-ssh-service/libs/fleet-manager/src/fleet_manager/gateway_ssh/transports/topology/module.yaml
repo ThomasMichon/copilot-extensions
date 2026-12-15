@@ -1,0 +1,22 @@
+# Compatibility alias for legacy gateway-ssh:topology declarations.
+module: topology
+kind: composite
+composesOutboundDrivers: true
+summary: Compatibility alias for fleet-manager:gateway-ssh composite driver
+produces:
+  ssh_profile: false
+inbound_ports: none
+capabilities:
+  emit-profile: false
+  verify: false
+  install-client: false
+  provision-server: false
+  setup: true
+  status: true
+entrypoints:
+  setup:
+    windows: setup.py
+    posix: setup.py
+  status:
+    windows: status.py
+    posix: status.py
