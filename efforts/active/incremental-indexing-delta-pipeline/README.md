@@ -142,10 +142,11 @@ After the reviewed proposal, the operator admitted execution:
   boundaries; merge duplicate deliveries without erasing distinct changes.
 - [x] Make local Git use commit-range changes and tombstones without enumerating
   all tracked paths and commit history on each ordinary round.
-- [x] Bound hosted issue/PR acquisition and timestamp overlap replay by cursor
-  and identity. Provider limitations must remain explicit; the
-  [Azure DevOps proposal](azure-devops-acquisition.md) stages query-qualified
-  exact identities before broader polling and repair coverage (#13363).
+- [x] Deferred to `#16382`: Bound hosted issue/PR acquisition and timestamp
+  overlap replay by cursor and identity. Provider limitations must remain
+  explicit; the [Azure DevOps proposal](azure-devops-acquisition.md) stages
+  query-qualified exact identities before broader polling and repair coverage
+  (#13363).
   Its [point-component contract proposal](azure-devops-point-targets.md)
   separates named target coverage from combined-document replacement (#13386);
   typed intake now retains parked v2 claims with v1-only dequeue isolation and
@@ -238,10 +239,11 @@ After the reviewed proposal, the operator admitted execution:
   Ordinary v2 execution, automatic partial-effect/restore reconciliation, and
   live-provider / broader event-delivery / consumer-scale qualification are
   explicitly transferred to
-  [#13386](https://github.com/ThomasMichon/copilot-extensions/issues/13386)
-  (operator-approved 2026-12-14).
-- [x] Persist acquisition progress so retry/restart does not restart a
-  corpus-wide listing. The bounded opt-in GitHub hinted-item slice
+  [#16382](https://github.com/ThomasMichon/copilot-extensions/issues/16382)
+  (building on [#13386](https://github.com/ThomasMichon/copilot-extensions/issues/13386)'s
+  target-coverage qualification, operator-approved 2026-12-14).
+- [x] Deferred to `#16378`: Persist acquisition progress so retry/restart does
+  not restart a corpus-wide listing. The bounded opt-in GitHub hinted-item slice
   [#14679](https://github.com/ThomasMichon/copilot-extensions/issues/14679)
   uses the existing page journal; persisted resumable comment-page staging for
   >100-comment discussions is explicitly transferred to
@@ -260,11 +262,11 @@ After the reviewed proposal, the operator admitted execution:
   under [#14979](https://github.com/ThomasMichon/copilot-extensions/issues/14979).
   Preserve invocation-local counters and unavailable-versus-zero semantics
   without changing acquisition admission or creating another telemetry owner.
-- [x] Move authoritative full enumeration into separately budgeted, resumable
-  reconciliation slices. Local Git (`git_snapshot.py`) and immutable external
-  providers (`provider_snapshot.py`, `snapshot_versions: [1]`) implement pinned
-  `SnapshotPage` v1 reconciliation, and missing checkpoints or oversized
-  polling windows visibly refuse instead of running unlimited rebuilds;
+- [x] Deferred to `#16379`: Move authoritative full enumeration into separately
+  budgeted, resumable reconciliation slices. Local Git (`git_snapshot.py`) and
+  immutable external providers (`provider_snapshot.py`, `snapshot_versions: [1]`)
+  implement pinned `SnapshotPage` v1 reconciliation, and missing checkpoints or
+  oversized polling windows visibly refuse instead of running unlimited rebuilds;
   provider-honest budgeted reconciliation for mutable-offset hosted providers
   (GitHub, Azure DevOps) is explicitly transferred to
   [#16379](https://github.com/ThomasMichon/copilot-extensions/issues/16379)
@@ -422,10 +424,13 @@ source-owner coordination rather than one large rewrite.
 ### 2026-12-14 - Phase 3 hosted-provider transfers and closeout readiness
 
 Per operator direction (`2026-12-14`), the three remaining non-core hosted-provider
-Phase 3 obligations are explicitly transferred to dedicated public trackers:
-[#13386](https://github.com/ThomasMichon/copilot-extensions/issues/13386)
-(Azure DevOps ordinary v2 execution, partial-effect/restore reconciliation, and
-live-provider/broader event-delivery qualification),
+Phase 3 obligations are explicitly transferred to dedicated public trackers using
+the machine-checked ``Deferred to `<tracked objective>`:`` prefix:
+[#16382](https://github.com/ThomasMichon/copilot-extensions/issues/16382)
+(Azure DevOps ordinary v2 execution, automatic partial-effect/restore
+reconciliation, and live-provider/broader event-delivery/consumer-scale
+qualification, building on [#13386](https://github.com/ThomasMichon/copilot-extensions/issues/13386)
+without altering #13386's target-coverage acceptance),
 [#16378](https://github.com/ThomasMichon/copilot-extensions/issues/16378)
 (persisted resumable comment-page staging for >100-comment GitHub discussions
 beyond #14679), and
