@@ -67,7 +67,7 @@ def _require_not_stopped_or_stopping(session: Session) -> None:
         raise SessionStoppingError(
             f"{SessionStoppingError.code}: Session {sid} is stopping; resume it first"
         )
-    if cast(SessionStatus, session.status) is SessionStatus.STOPPED:
+    if session.status is SessionStatus.STOPPED:
         raise SessionStoppedError(
             f"{SessionStoppedError.code}: Session {sid} is stopped; resume it first"
         )
