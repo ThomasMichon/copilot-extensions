@@ -200,10 +200,11 @@ def _proven_managed_refusal(exc: Exception, session_id: str) -> bool:
         and detail == f"Session {session_id} not found"
         or status == 409
         and (
-            detail.startswith(
+            detail in {"session_stopped", "session_stopping"}
+            or detail.startswith(
                 (
-                    "expected_native_mismatch:", "session_stopped:", "session_not_running:",
-                    "exact_stop_requires_resume:",
+                    "expected_native_mismatch:", "session_stopped:", "session_stopping:",
+                    "session_not_running:", "exact_stop_requires_resume:",
                 )
             )
             or detail.startswith(f"Session {session_id} is ")

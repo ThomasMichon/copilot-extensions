@@ -18,6 +18,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from .actor_lifecycle import _SessionActorLifecycleMixin
 from .actor_types import (
     DriverFactory as DriverFactory,
     SessionDriver as SessionDriver,
@@ -25,7 +26,6 @@ from .actor_types import (
     SessionState as SessionState,
     SessionStoppedError as SessionStoppedError,
     _QueuedPrompt,
-    cancel_and_drain,
     close_driver_or_connected,
     invoke_driver_interrupt,
     invoke_driver_turn,
@@ -44,11 +44,10 @@ from .transports import (
     HostRegistration,
     TransportUnavailableError,
     VenueTransport,
-    select_registration,
 )
 
 
-class SessionActor:
+class SessionActor(_SessionActorLifecycleMixin):
     """Single-owner async actor for one logical agent-bridge session."""
 
     def __init__(
@@ -107,6 +106,9 @@ class SessionActor:
         self._active_stops = 0
         self._detach_generation = 0
         self._active_detaches = 0
+        self._active_ensures = 0
+        self._stop_settled_event = asyncio.Event()
+        self._stop_settled_event.set()
         self._confirmed_stopped = False
         self._reattached_host = False
         self._closing = False
@@ -114,6 +116,18 @@ class SessionActor:
     @property
     def _stopping(self) -> bool:
         return self._active_stops > 0
+
+    @property
+    def is_stopping(self) -> bool:
+        return self._active_stops > 0 or self._active_detaches > 0
+
+    @property
+    def is_starting(self) -> bool:
+        return self._active_ensures > 0
+
+    async def wait_stop_settled(self) -> None:
+        while self.is_stopping:
+            await self._stop_settled_event.wait()
 
     @property
     def driver(self) -> SessionDriver | None:
@@ -142,6 +156,8 @@ class SessionActor:
             last_acked=last_acked,
             queued_prompts=len(self._queue),
             last_error=self._last_error,
+            stopping=self.is_stopping,
+            starting=(not self.is_stopping and self.is_starting),
         )
 
     def _target(self) -> SessionHostTarget:
@@ -419,6 +435,23 @@ class SessionActor:
         allow_launch: bool,
     ) -> SessionSnapshot:
         eff_detach_gen = self._detach_generation if admitted_detach_gen is None else admitted_detach_gen
+        self._active_ensures += 1
+        try:
+            return await self._ensure_locked(
+                admitted_gen=admitted_gen,
+                eff_detach_gen=eff_detach_gen,
+                allow_launch=allow_launch,
+            )
+        finally:
+            self._active_ensures -= 1
+
+    async def _ensure_locked(
+        self,
+        *,
+        admitted_gen: int,
+        eff_detach_gen: int,
+        allow_launch: bool,
+    ) -> SessionSnapshot:
         async with self._ensure_lock:
             if self._closing:
                 raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
@@ -762,231 +795,6 @@ class SessionActor:
             item = self._queue.popleft()
             if not item.future.done():
                 item.future.set_exception(exc)
-
-    async def stop(self, *, dedup_key: str | None = None, retry_failed: bool = False) -> SessionSnapshot:
-        """Idempotently stop the SessionHost and transition to ``STOPPED``."""
-        if self._closing:
-            raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
-
-        async def _do_stop() -> dict[str, Any]:
-            snap = await self._stop_impl()
-            return {"session_id": snap.session_id, "state": snap.state.value}
-
-        if dedup_key is not None:
-            res = await self._coordinator.run(
-                scope=f"session:{self.session_id}",
-                dedup_key=dedup_key,
-                kind="stop",
-                payload={},
-                fn=_do_stop,
-                retry_failed=retry_failed,
-            )
-            if res.record.status is OperationStatus.FAILED:
-                raise RuntimeError(res.record.error or "stop failed")
-            if not res.executed and res.record.status is OperationStatus.PENDING:
-                # Coalesce prior-process PENDING stop recovery under _stop_lock in a tracked
-                # task so shutdown cancels/drains it before closing SQLite, and re-check
-                # durable status before terminating so a stale concurrent retry cannot stop
-                # a replacement Host launched after the first retry completed.
-                async def _recover_pending_stop() -> SessionSnapshot:
-                    async with self._stop_lock:
-                        if self._closing:
-                            raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
-                        fresh = await self._coordinator._run_store(
-                            self._coordinator._store.get,
-                            scope=f"session:{self.session_id}",
-                            dedup_key=dedup_key,
-                        )
-                        if fresh is not None and fresh.status is OperationStatus.SUCCEEDED:
-                            return self.snapshot()
-                        self._active_stops += 1
-                        try:
-                            self._stop_generation += 1
-                            self._state = SessionState.STOPPED
-                            snap = await self._stop_locked()
-                            if self._closing:
-                                raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
-                            await self._coordinator._run_store(
-                                self._coordinator._store.complete,
-                                scope=f"session:{self.session_id}",
-                                dedup_key=dedup_key,
-                                result={"session_id": snap.session_id, "state": snap.state.value},
-                            )
-                            return snap
-                        finally:
-                            self._active_stops -= 1
-
-                recovery_task: asyncio.Task[SessionSnapshot] = asyncio.create_task(_recover_pending_stop())
-                self._pending_stop_tasks.add(recovery_task)
-                recovery_task.add_done_callback(self._pending_stop_tasks.discard)
-                return await recovery_task
-            return self.snapshot()
-
-        return await self._stop_impl()
-
-    async def detach(self, *, cancel_turn: bool = False, force_cancel: bool = False) -> SessionSnapshot:
-        """Detach locally and transition to ``STOPPED`` without reaping the Host."""
-        if self._closing:
-            raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
-        self._active_detaches += 1
-        self._detach_generation += 1
-        try:
-            async with self._stop_lock:
-                await self._cancel_reconnect_task()
-                force = bool(force_cancel or self._reattached_host)
-                if cancel_turn and self._driver is not None and (
-                    self._state is SessionState.RUNNING or force
-                ):
-                    with contextlib.suppress(Exception):
-                        await invoke_driver_interrupt(self._driver, force=force)
-                if self._drain_task is not None and not self._drain_task.done():
-                    self._drain_task.cancel()
-                    await asyncio.gather(self._drain_task, return_exceptions=True)
-                self._drain_task = None
-                self._fail_queued(SessionStoppedError(f"Session {self.session_id!r} stopped"))
-                await self._close_local_connection()
-                self._state = SessionState.STOPPED
-                self._confirmed_stopped = False
-                return self.snapshot()
-        finally:
-            self._active_detaches -= 1
-
-    async def stop_if_idle(
-        self,
-        *,
-        dedup_key: str | None = None,
-        retry_failed: bool = False,
-        extra_busy_check: Callable[[], bool] | None = None,
-    ) -> SessionSnapshot:
-        """Atomically verify no running, queued, or pending work exists, then stop.
-
-        Checks busy state synchronously before latching ``_active_stops`` so
-        neither a concurrent ``submit()`` nor a keyed stop yield can slip a
-        prompt between the idle check and teardown.
-        """
-        if self._closing:
-            raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
-        if self.has_pending_work() or (extra_busy_check is not None and extra_busy_check()):
-            from agent_bridge.session_manager import SessionBusyError
-
-            raise SessionBusyError(self.session_id, [])
-
-        # Hold the stop admission fence synchronously before any await so no
-        # new submit() can be admitted while acquiring the stop key or lock.
-        self._active_stops += 1
-        try:
-            if dedup_key is not None:
-
-                async def _do_conditional_stop() -> dict[str, Any]:
-                    self._stop_generation += 1
-                    self._state = SessionState.STOPPED
-                    async with self._stop_lock:
-                        snap = await self._stop_locked()
-                    return {"session_id": snap.session_id, "state": snap.state.value}
-
-                res = await self._coordinator.run(
-                    scope=f"session:{self.session_id}",
-                    dedup_key=dedup_key,
-                    kind="stop",
-                    payload={},
-                    fn=_do_conditional_stop,
-                    retry_failed=retry_failed,
-                )
-                if res.record.status is OperationStatus.FAILED:
-                    raise RuntimeError(res.record.error or "stop failed")
-                if not res.executed and res.record.status is OperationStatus.PENDING:
-                    async with self._stop_lock:
-                        fresh = await self._coordinator._run_store(
-                            self._coordinator._store.get,
-                            scope=f"session:{self.session_id}",
-                            dedup_key=dedup_key,
-                        )
-                        if fresh is not None and fresh.status is OperationStatus.SUCCEEDED:
-                            return self.snapshot()
-                        self._stop_generation += 1
-                        self._state = SessionState.STOPPED
-                        snap = await self._stop_locked()
-                        await self._coordinator._run_store(
-                            self._coordinator._store.complete,
-                            scope=f"session:{self.session_id}",
-                            dedup_key=dedup_key,
-                            result={"session_id": snap.session_id, "state": snap.state.value},
-                        )
-                        return snap
-                return self.snapshot()
-
-            self._stop_generation += 1
-            self._state = SessionState.STOPPED
-            async with self._stop_lock:
-                return await self._stop_locked()
-        finally:
-            self._active_stops -= 1
-
-    async def _stop_impl(self) -> SessionSnapshot:
-        self._active_stops += 1
-        self._stop_generation += 1
-        self._state = SessionState.STOPPED
-        try:
-            async with self._stop_lock:
-                return await self._stop_locked()
-        finally:
-            self._active_stops -= 1
-
-    async def _stop_locked(self) -> SessionSnapshot:
-        await self._cancel_reconnect_task()
-        if self._drain_task is not None and not self._drain_task.done():
-            self._drain_task.cancel()
-            await asyncio.gather(self._drain_task, return_exceptions=True)
-        self._drain_task = None
-        self._fail_queued(SessionStoppedError(f"Session {self.session_id!r} stopped"))
-
-        if self._in_flight_launch is not None:
-            # Wait for any in-flight transport.launch() RPC to settle before inspecting
-            # registrations so a delayed launch that registers a Host and loses its reply
-            # is still discovered and terminated before stop reports success.
-            await asyncio.shield(self._in_flight_launch)
-
-        reg = self._registration
-        await self._close_local_connection()
-        if reg is None and (
-            self._launch_id is not None or self._ensure_lock.locked() or not self._confirmed_stopped
-        ):
-            # Rediscover any live registration for this session (including restored actors
-            # without a cached registration or launch_id, or stops racing an ensure attach).
-            regs = await self._transport.list_registrations(self.session_id)
-            reg = select_registration(
-                regs,
-                session_id=self.session_id,
-                preferred_launch_id=self._launch_id,
-            )
-        if reg is not None:
-            # Retain Host identity and raise TransportUnavailableError if stop_host() fails
-            # or returns False so callers can retry termination once the Host can be stopped.
-            stopped = await self._transport.stop_host(reg)
-            if not stopped:
-                self._registration = reg
-                self._launch_id = reg.launch_id
-                self._confirmed_stopped = False
-                raise TransportUnavailableError(f"SessionHost stop was not confirmed for launch {reg.launch_id}")
-        self._registration = None
-        self._launch_id = None
-        self._last_error = None
-        self._confirmed_stopped = not self._ensure_lock.locked()
-        return self.snapshot()
-
-    async def shutdown(self) -> None:
-        """Close local tasks and tunnels without stopping the remote SessionHost."""
-        self._closing = True
-        self._stop_generation += 1
-        await self._cancel_reconnect_task()
-        await cancel_and_drain(self._keyed_submits)
-        await cancel_and_drain(self._pending_stop_tasks)
-        if self._drain_task is not None and not self._drain_task.done():
-            self._drain_task.cancel()
-            await asyncio.gather(self._drain_task, return_exceptions=True)
-        self._drain_task = None
-        self._fail_queued(RuntimeError(f"SessionActor {self.session_id!r} shut down"))
-        await self._close_local_connection()
 
 
 from .engine import SessionEngine as SessionEngine  # noqa: E402

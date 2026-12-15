@@ -34,6 +34,22 @@ class BridgeSessionNotFoundError(BridgeAdapterError):
     """Raised when ``agent-bridge`` confirms a target session ID no longer exists (404)."""
 
 
+class BridgeSessionResumeRequiredError(BridgeAdapterError):
+    """Raised when ``agent-bridge`` rejects a send because the session is ``stopped`` or ``stopping``."""
+
+    def __init__(self, message: str, *, state: str) -> None:
+        super().__init__(message)
+        self.state = state
+
+
+class BridgeSessionResumePendingError(BridgeAdapterError):
+    """Raised when a Resume was queued behind an active stop and delivery should resume next cycle."""
+
+    def __init__(self, message: str, *, session_id: str) -> None:
+        super().__init__(message)
+        self.session_id = session_id
+
+
 class BridgeDeliveryTerminalError(BridgeAdapterError):
     """Raised when a Bridge managed-message receipt reports a terminal-undelivered state."""
 
