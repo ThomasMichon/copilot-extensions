@@ -1442,6 +1442,77 @@ def test_purged_expired_cli_preserves_durable_assignment_until_concluded_or_expl
     assert "cli-takeover-1" not in known_worktree_session_ids(mgr, "wt-purge-2")
 
 
+@pytest.mark.asyncio
+async def test_concurrent_direct_v2_start_session_same_key_refcounts_shared_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Overlapping direct facade.start_session calls sharing sid keep the SQLite reservation when attempt 1 fails."""
+    import asyncio
+    from test_core_v2_routes import _make_v2_client
+
+    target_dir = tmp_path / "v2-direct-overlap"
+    target_dir.mkdir()
+    client, facade, _transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        db = facade._legacy_db()
+        assert db is not None
+        second_entered = asyncio.Event()
+        release_second = asyncio.Event()
+        calls = {"n": 0}
+        real_policy = facade._check_hosting_policy
+
+        async def _gated_policy(target: Any, *, operation: str = "launch") -> None:
+            await real_policy(target, operation=operation)
+            calls["n"] += 1
+            if calls["n"] == 1:
+                await second_entered.wait()
+                raise RuntimeError("direct-attempt-1 failure")
+            if calls["n"] == 2:
+                second_entered.set()
+                await release_second.wait()
+
+        monkeypatch.setattr(facade, "_check_hosting_policy", _gated_policy)
+        shared_target = SpawnTarget(
+            type="local", cwd=str(target_dir), project="example", explicit_cwd=True,
+        )
+        t1 = asyncio.create_task(
+            facade.start_session(
+                shared_target, agent_name="example", creation_key="k-direct-overlap", use_core_v2=True,
+            )
+        )
+        await asyncio.sleep(0)
+        t2 = asyncio.create_task(
+            facade.start_session(
+                shared_target, agent_name="example", creation_key="k-direct-overlap", use_core_v2=True,
+            )
+        )
+        with pytest.raises(RuntimeError, match="direct-attempt-1 failure"):
+            await t1
+
+        # Reservation MUST remain intact while t2 is still paused before registration!
+        inflight = facade.__dict__.get("_v2_guarded_start_inflight", {})
+        assert len(inflight) == 1
+        shared_sid, refcount = next(iter(inflight.items()))
+        assert refcount == 1
+        assert db.get_session(shared_sid) is not None
+
+        # A distinct-key caller targeting the same directory is still refused while t2 holds the reservation.
+        with pytest.raises(PlacementAdmissionError) as comp_blocked:
+            await facade.start_session(
+                shared_target, agent_name="example", creation_key="k-direct-competitor", use_core_v2=True,
+            )
+        assert comp_blocked.value.code == "placement_assigned"
+
+        release_second.set()
+        view = await t2
+        assert view.session_id == shared_sid
+        row = db.get_session(shared_sid)
+        assert row is not None and row["status"] == "idle"
+        assert shared_sid not in facade.__dict__.get("_v2_guarded_start_inflight", {})
+    finally:
+        client.__exit__(None, None, None)
+
+
 
 def test_v2_handoff_end_successor_allows_new_key_and_avoids_repeated_dir_key_probes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

@@ -858,7 +858,8 @@ async def ensure_v2_local_placement_admitted(
         return None
     inflight: dict[str, int] = facade.__dict__.setdefault("_v2_guarded_start_inflight", {})
     if inflight.get(sid, 0) > 0:
-        return None
+        inflight[sid] = inflight[sid] + 1
+        return sid
     legacy = getattr(facade, "_legacy", None)
     db = facade._legacy_db() if hasattr(facade, "_legacy_db") else None
     exclude = tuple(x for x in (sid, replace_session_id) if x)
@@ -871,6 +872,9 @@ async def ensure_v2_local_placement_admitted(
             agent_name=agent_name,
             head_cache=head_cache,
         )
+    if inflight.get(sid, 0) > 0:
+        inflight[sid] = inflight[sid] + 1
+        return sid
     target_keys = _dir_keys(target.cwd)
     for rec in facade._registry.list_all():
         if rec.session_id in exclude or not str(rec.venue_id).startswith("local"):
