@@ -354,8 +354,8 @@ def _is_agent_ssh_builtin_module_path(
         manifest = json.loads((owner_root / "plugin.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         manifest = None
-    if isinstance(manifest, dict) and manifest.get("name") == "agent-ssh":
-        return True
+    if isinstance(manifest, dict):
+        return manifest.get("name") == "agent-ssh"
     try:
         if payload_root is None:
             from .host_restore import payload_root as active_payload_root
@@ -363,6 +363,14 @@ def _is_agent_ssh_builtin_module_path(
             active_root = active_payload_root()
         else:
             active_root = payload_root.expanduser().resolve()
+        try:
+            active_manifest = json.loads(
+                (active_root / "plugin.json").read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            active_manifest = None
+        if isinstance(active_manifest, dict) and active_manifest.get("name") != "agent-ssh":
+            return False
         return os.path.normcase(str(owner_root.resolve())) == os.path.normcase(
             str(active_root.resolve())
         )

@@ -497,3 +497,35 @@ def test_builtin_module_cli_returns_controlled_error_when_payload_unresolvable(
         )
         == 2
     )
+
+
+def test_external_provider_under_copilot_plugin_root_is_not_normalized_as_builtin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ext_root = tmp_path / "external-provider"
+    ext_module_dir = ext_root / "transports" / "custom"
+    ext_module_dir.mkdir(parents=True)
+    (ext_root / "plugin.json").write_text(
+        json.dumps({"name": "external-provider", "version": "1.0.0"}),
+        encoding="utf-8",
+    )
+    ext_module_path = ext_module_dir / "module.yaml"
+    ext_module_path.write_text(
+        yaml.safe_dump(
+            {
+                "module": "custom",
+                "kind": "transport",
+                "proxy_command": "custom-proxy {hostname}",
+                "produces": {"ssh_profile": True, "keyed_by": "machine-name"},
+                "inbound_ports": "none",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("AGENT_SSH_PAYLOAD_ROOT", raising=False)
+    monkeypatch.setenv("COPILOT_PLUGIN_ROOT", str(ext_root))
+    assert ssh_profile.normalize_module_reference(
+        ext_module_path.resolve(strict=True),
+        transport="custom",
+    ) == str(ext_module_path.resolve(strict=True))
