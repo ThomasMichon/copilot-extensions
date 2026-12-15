@@ -245,7 +245,12 @@ class ServiceGeneration:
 
     async def start(self, tcp_port: int | None) -> None:
         api = self.api
-        self.requested_port = tcp_port if tcp_port is not None else (
+        if tcp_port is not None and tcp_port != 0:
+            raise ValueError(
+                "Static TCP ports are not supported; local agent-vault always uses "
+                "a dynamic loopback port (0)"
+            )
+        self.requested_port = 0 if tcp_port is not None else (
             config.daemon_bind_port(config.resolve_context())
         )
         self.service._runtime_can_work = False
@@ -309,12 +314,7 @@ class ServiceGeneration:
                 self.servers.append(listener)
                 os.chmod(self.socket, 0o600)
                 self._record_socket(self.socket)
-            try:
-                await self._tcp(self.requested_port)
-            except OSError as error:
-                if error.errno not in {errno.EADDRINUSE, errno.EACCES} or not self.requested_port:
-                    raise
-                await self._tcp(0)
+            await self._tcp(0)
             if api.IS_WINDOWS:
                 self.pipe = api.PIPE_PATH + suffix if replacing else api.PIPE_PATH
                 try:
@@ -393,10 +393,6 @@ class ServiceGeneration:
             return bool(
                 (not self.socket or self.api.SOCKET_PATH in self.owned_sockets)
                 and (not self.pipe or self.pipe == self.api.PIPE_PATH or self.legacy_pipe_bound)
-                and (
-                    not self.requested_port or self.port == self.requested_port
-                    or self.legacy_tcp_bound
-                )
             )
         finally:
             self.publication.release()
@@ -435,15 +431,6 @@ class ServiceGeneration:
                     self.legacy_pipe_bound = bool(servers)
                 except Exception:
                     log.warning("Legacy pipe alias unavailable; generation discovery remains active")
-        if (
-            self.requested_port and self.port != self.requested_port
-            and not self.legacy_tcp_bound
-        ):
-            try:
-                await self._tcp(self.requested_port)
-                self.legacy_tcp_bound = True
-            except OSError:
-                log.warning("Legacy TCP alias unavailable; generation discovery remains active")
 
     @staticmethod
     def _unix_stale(path: str) -> bool:

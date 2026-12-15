@@ -343,6 +343,11 @@ def _runtime_active() -> bool:
 
 def start_service(tcp_port: int | None = None) -> bool:
     """Start the vault service in the background."""
+    if tcp_port is not None and tcp_port != 0:
+        raise ValueError(
+            "Static TCP ports are not supported; local agent-vault always uses "
+            "a dynamic loopback port (0)"
+        )
     if not _runtime_active():
         return False
     if tcp_port is None:
@@ -376,6 +381,11 @@ def ensure_service(tcp_port: int | None = None) -> bool:
     fail fast when the host daemon is unreachable, rather than starting a
     shadowing local daemon (#3464).
     """
+    if tcp_port is not None and tcp_port != 0:
+        raise ValueError(
+            "Static TCP ports are not supported; local agent-vault always uses "
+            "a dynamic loopback port (0)"
+        )
     resp = _startup_ping()
     if resp and resp.get("ok"):
         if _ready_for_work(resp):

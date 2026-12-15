@@ -651,23 +651,16 @@ local cache therefore defaults to that runtime's `cache` directory, not the
 global configuration directory. An explicit `AGENT_VAULT_CACHE_DIR` still wins;
 the shortcut does not enable caching or move existing cache data.
 
-`AGENT_VAULT_BIND_PORT` supplies a daemon-start default in `0..65535`, where
-`0` requests an OS-assigned ephemeral listener. It does not change client
-discovery or the strictly validated client `port`. An explicit start argument
-or selected client port takes precedence; an invalid bind default refuses
-before launching a daemon. Launchers needing ephemeral startup should use this
-separate default rather than injecting an unqualified client port of `0`.
-The selected executable advertises support as `daemon-bind-default-v1` in
-`invocation-contract --json`. A launcher requiring this behavior must inspect
-that runtime's capability before migrating; older runtimes ignore the new
-environment default and are not compatible providers. Deploy the provider
-first, then the launcher. Roll back the launcher and provider together, or
-refuse a missing capability instead of silently reverting to a fixed listener.
-Daemon children still use the existing `--tcp-port` argument, including an
-explicit `0`; no new daemon-side protocol or live-service metadata is required.
-The shared generation-start boundary also applies and validates the default
-before taking custody or binding endpoints, covering direct service invocations
-and selected-generation startup as well as CLI-triggered startup.
+`AGENT_VAULT_BIND_PORT` accepts only `0` (OS-assigned dynamic loopback port on
+`127.0.0.1`); any non-zero or non-integer value refuses fail-closed before
+launching a daemon or taking generation custody. Local `agent-vault` daemons
+never bind static/fixed TCP ports or non-loopback interfaces, so retained
+client `port` settings remain client-compatibility fields only. `--tcp-port`
+likewise accepts only `0` (or omitted). The selected executable advertises
+support as `daemon-bind-default-v1` in `invocation-contract --json`. The shared
+generation-start boundary also enforces this before taking custody or binding
+endpoints, covering direct service invocations and selected-generation startup
+as well as CLI-triggered startup.
 
 `AGENT_VAULT_PINNED_CONTEXT` uses the strict `identity_context.py` parser and
 installation identity; it additionally requires `AGENT_VAULT_CACHE=1` and an

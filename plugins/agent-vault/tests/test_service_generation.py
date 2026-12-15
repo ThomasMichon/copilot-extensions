@@ -57,18 +57,17 @@ class SpawnChild(Protocol):
     ) -> OwnedChild: ...
 
 
-@pytest.mark.parametrize("source,client_port,explicit,expected", [
-    ("default", 19999, None, 0),
-    ("global", 19999, None, 0),
-    ("repo", 19999, None, 0),
-    ("env", 4242, None, 4242),
-    ("repo", 4242, None, 4242),
-    ("default", 19999, 4343, 4343),
-    ("default", 19999, 0, 0),
+@pytest.mark.parametrize("source,client_port,explicit", [
+    ("default", 19999, None),
+    ("global", 19999, None),
+    ("repo", 19999, None),
+    ("env", 4242, None),
+    ("repo", 4242, None),
+    ("default", 19999, 0),
 ])
-def test_direct_generation_start_applies_listener_default_before_binding(
+def test_direct_generation_start_always_uses_dynamic_loopback_port(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    source: str, client_port: int, explicit: int | None, expected: int,
+    source: str, client_port: int, explicit: int | None,
 ) -> None:
     from agent_vault import config, service
 
@@ -86,18 +85,40 @@ def test_direct_generation_start_applies_listener_default_before_binding(
 
     monkeypatch.setattr(controller, "generation_lease", SimpleNamespace(acquire=stop_before_binding))
     asyncio.run(controller.start(explicit))
-    assert controller.requested_port == expected
+    assert controller.requested_port == 0
     assert not controller.servers and not controller.pipes
 
 
-def test_direct_generation_rejects_invalid_bind_default_before_custody(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("static_port", [1, 4343, 19999])
+def test_direct_generation_rejects_static_tcp_port_before_custody(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, static_port: int,
 ) -> None:
     from agent_vault import config, service
 
     monkeypatch.setattr(service, "run_dir", lambda: tmp_path / "run")
     monkeypatch.setattr(generation, "home_dir", lambda: tmp_path)
-    monkeypatch.setenv(config.BIND_PORT_ENV, "-1")
+    monkeypatch.delenv(config.BIND_PORT_ENV, raising=False)
+    controller = controller_factory(
+        SimpleNamespace(_runtime_can_work=True), SimpleNamespace(), [], [],
+    )
+    monkeypatch.setattr(controller, "generation_lease", SimpleNamespace(
+        acquire=lambda: pytest.fail("static port must not acquire generation custody"),
+    ))
+    with pytest.raises(ValueError, match="Static TCP ports are not supported"):
+        asyncio.run(controller.start(static_port))
+    assert controller.service._runtime_can_work
+    assert not controller.servers and not controller.pipes
+
+
+@pytest.mark.parametrize("bad_env", ["-1", "19999", "4343"])
+def test_direct_generation_rejects_invalid_bind_default_before_custody(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_env: str,
+) -> None:
+    from agent_vault import config, service
+
+    monkeypatch.setattr(service, "run_dir", lambda: tmp_path / "run")
+    monkeypatch.setattr(generation, "home_dir", lambda: tmp_path)
+    monkeypatch.setenv(config.BIND_PORT_ENV, bad_env)
     monkeypatch.setattr(
         config, "resolve_context",
         lambda: SimpleNamespace(port=19999, sources={"port": "default"}),
