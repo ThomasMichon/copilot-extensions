@@ -91,14 +91,14 @@ def lexical_path_key(raw: str | None) -> str | None:
     """Pure string/lexical path key with zero filesystem syscalls (safe inside DB locks)."""
     if not isinstance(raw, str) or not raw.strip():
         return None
-    return os.path.normcase(os.path.normpath(raw.strip()))
+    return os.path.normcase(os.path.normpath(raw))
 
 
 def norm_path(raw: str | None) -> str | None:
     """Resolve symlinks and normalize a local path (call only OUTSIDE DB locks)."""
     if not isinstance(raw, str) or not raw.strip():
         return None
-    return os.path.normcase(os.path.realpath(raw.strip()))
+    return os.path.normcase(os.path.realpath(raw))
 
 
 def checkout_root(raw: str | None) -> str | None:

@@ -417,6 +417,68 @@ async def verify_stale_cli_heads_async(
     await asyncio.to_thread(verify_stale_cli_heads, stale_by_wt, head_cache=head_cache, db=db)
 
 
+def collect_durable_cli_assignments_in_tx(
+    conn: Any,
+    *,
+    worktree_id: str | None,
+    target_keys: frozenset[str],
+    exclude: set[str],
+    local_machine: str,
+    foreign_machines: frozenset[str],
+    live_canonical_overrides: Mapping[str, str],
+) -> dict[str, set[str]]:
+    """Collect matching local ``cli_placement_assignments`` inside an open SQLite transaction (no I/O)."""
+    from .placement_admission import lexical_path_key
+
+    out: dict[str, set[str]] = {}
+    if worktree_id:
+        try:
+            wt_rows = conn.execute(
+                "SELECT session_id, machine, venue FROM cli_placement_assignments WHERE worktree_id = ?",
+                (worktree_id,),
+            ).fetchall()
+        except Exception:
+            wt_rows = []
+        for row in wt_rows:
+            sid = row["session_id"]
+            if (
+                sid
+                and sid not in exclude
+                and _is_local_live_row(dict(row), local_machine, foreign_machines=foreign_machines)
+            ):
+                out.setdefault(worktree_id, set()).add(sid)
+    if target_keys:
+        try:
+            dir_rows = conn.execute(
+                "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue "
+                "FROM cli_placement_assignments WHERE worktree_id IS NOT NULL",
+            ).fetchall()
+        except Exception:
+            dir_rows = []
+        for row in dir_rows:
+            r_wt = row["worktree_id"]
+            sid = row["session_id"]
+            if (
+                not r_wt
+                or not sid
+                or sid in exclude
+                or not _is_local_live_row(dict(row), local_machine, foreign_machines=foreign_machines)
+            ):
+                continue
+            r_dirs = {
+                d
+                for d in (
+                    lexical_path_key(row["cwd"]),
+                    lexical_path_key(row["canonical_cwd"]),
+                    lexical_path_key(live_canonical_overrides.get(sid)),
+                )
+                if d is not None
+            }
+            if r_dirs & target_keys:
+                out.setdefault(r_wt, set()).add(sid)
+    return out
+
+
 async def check_placement_before_start_async(
     manager: Any,
     target: Any,
@@ -425,6 +487,7 @@ async def check_placement_before_start_async(
     placement_anchor_dir: str | None = None,
     allow_additional_anchor: bool = False,
     agent_name: str | None = None,
+    resolved_dir: str | None = None,
     head_cache: dict[str, Any] | None = None,
 ) -> None:
     """Run cheap SQLite placement check, then offload any stale-CLI head queries off the event loop."""
@@ -437,6 +500,7 @@ async def check_placement_before_start_async(
         placement_anchor_dir=placement_anchor_dir,
         allow_additional_anchor=allow_additional_anchor,
         agent_name=agent_name,
+        resolved_dir=resolved_dir,
         head_cache=head_cache,
         defer_head_check=True,
     )

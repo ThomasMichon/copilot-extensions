@@ -570,7 +570,11 @@ async def resolve_local_launch(
 
     require_path_hosting(work_dir)
     if before_plugin_preparation is not None:
-        before_plugin_preparation(target, work_dir)
+        import inspect
+
+        hook_res = before_plugin_preparation(target, work_dir)
+        if inspect.isawaitable(hook_res):
+            await hook_res
     native_args = target.copilot_args
     if (
         prepare_plugins and target.type == "local" and target.local_plugin_preparation

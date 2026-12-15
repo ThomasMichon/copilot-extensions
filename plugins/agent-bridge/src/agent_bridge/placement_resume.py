@@ -243,12 +243,12 @@ def make_pre_plugin_placement_check(
     agent_name: str | None,
     head_cache: dict[str, Any] | None = None,
 ) -> Any:
-    """Return a pre-plugin-preparation callback checking resolved checkout placement."""
-    from .placement_admission import check_placement_before_start
+    """Return an awaitable pre-plugin-preparation callback checking resolved checkout placement."""
+    from .placement_locality import check_placement_before_start_async
 
-    def _check(target: Any, work_dir: str | None) -> None:
+    async def _check(target: Any, work_dir: str | None) -> None:
         if work_dir and not target.explicit_cwd and not placement_anchor_dir:
-            check_placement_before_start(
+            await check_placement_before_start_async(
                 manager,
                 target,
                 exclude_session_ids=exclude_session_ids,
@@ -295,8 +295,12 @@ async def prepare_local_launch_guarded(
     except (TypeError, ValueError):
         accepts_hook = False
     if accepts_hook:
-        return await prepare(target, session_id, before_plugin_preparation=pre_plugin_check)
-    return await prepare(target, session_id)
+        prepared = await prepare(target, session_id, before_plugin_preparation=pre_plugin_check)
+    else:
+        prepared = await prepare(target, session_id)
+    if getattr(prepared, "cwd", None):
+        await pre_plugin_check(target, prepared.cwd)
+    return prepared
 
 
 def restore_placement_ownership_for_resume(

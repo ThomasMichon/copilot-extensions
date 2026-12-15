@@ -338,7 +338,7 @@ def register_live_session_atomic(
                         "SELECT session_id, machine, cwd, canonical_cwd, worktree_id, repo, branch, pid, role, driven_by, "
                         "venue, process_started_at, status, registered_at, updated_at "
                         "FROM live_sessions WHERE worktree_id=? "
-                        "AND session_id != ? AND pid IS NOT NULL AND status != 'taken-over' "
+                        "AND session_id != ? AND cli_mode=1 AND pid IS NOT NULL AND status != 'taken-over' "
                         "AND session_id NOT IN (SELECT target_session_id FROM live_session_aliases "
                         "WHERE alias_session_id=?) "
                         "AND pid=? AND machine = ? COLLATE NOCASE AND CASE "

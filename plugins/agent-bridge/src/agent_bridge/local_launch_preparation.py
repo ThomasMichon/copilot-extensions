@@ -39,7 +39,9 @@ async def resolve_local_launch(
             )
         args, cwd, environment = await resolve(target, session_id=session_id)
         if callable(before_plugin_preparation):
-            before_plugin_preparation(target, cwd)
+            hook_res = before_plugin_preparation(target, cwd)
+            if inspect.isawaitable(hook_res):
+                await hook_res
         return args, cwd, environment
     return await resolve(target, session_id=session_id)
 
@@ -96,7 +98,9 @@ async def prepare(
                 session_id=session_id,
             )
             if callable(before_plugin_preparation):
-                before_plugin_preparation(target, cwd)
+                hook_res = before_plugin_preparation(target, cwd)
+                if inspect.isawaitable(hook_res):
+                    await hook_res
     except (AgentHostingError, PlacementAdmissionError):
         raise
     except Exception as exc:

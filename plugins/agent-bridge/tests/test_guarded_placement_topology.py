@@ -1706,6 +1706,220 @@ def test_stopped_resume_reconciles_current_execution_dir_after_nested_git_init(
     ) == "reserved"
 
 
+def test_create_session_revalidates_durable_cli_assignment_after_register_and_deregister(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """create_session revalidates cli_placement_assignments outside the lock and retries if the snapshot changes."""
+    from agent_bridge.worktree_head import HeadInfo
+
+    wt_dir = tmp_path / "wt-mid-prep"
+    wt_dir.mkdir()
+    host = local_machine_key()
+    t0 = time.time()
+
+    # CLI registers and immediately deregisters during plugin preparation -> only cli_placement_assignments remains.
+    assert tmp_db.register_live_session(
+        session_id="cli-mid-1", machine=host, cwd=str(wt_dir),
+        worktree_id="wt-mid-1", repo="example", branch="main", pid=9931, role="worker", now=t0,
+    ) == "live"
+    assert tmp_db.deregister_live_session("cli-mid-1") is True
+    assert tmp_db.get_live_session("cli-mid-1") is None
+
+    target = SpawnTarget(
+        type="local", cwd=str(wt_dir), project="example", worktree_id="wt-mid-1", explicit_cwd=True,
+    )
+    # 1. Unconcluded head blocks transactional create_session without inserting any session row.
+    monkeypatch.setattr(
+        "agent_bridge.worktree_head.resolve_head",
+        lambda _wid: HeadInfo(active=True, occupied=True, head_session="cli-mid-1", state="active", tracked=True),
+    )
+    with pytest.raises(PlacementAdmissionError) as blocked1:
+        tmp_db.create_session(
+            "sess-mid-1", "sess-mid-1", "example", str(wt_dir), "local", "starting", t0 + 1.0,
+            target_json=target.to_json(), placement_worktree_id="wt-mid-1",
+            placement_explicit_dir=str(wt_dir), local_machine=host,
+        )
+    assert blocked1.value.code == "placement_assigned"
+    assert blocked1.value.detail()["existing_session_id"] == "cli-mid-1"
+    assert tmp_db.get_session("sess-mid-1") is None
+
+    # 2. If cli-mid-1 concludes while a second CLI registers+deregisters mid-lookup, retry detects cli-mid-2!
+    call_n = {"n": 0}
+
+    def _racy_head(_wid: str) -> HeadInfo:
+        call_n["n"] += 1
+        if call_n["n"] == 1:
+            assert tmp_db.register_live_session(
+                session_id="cli-mid-2", machine=host, cwd=str(wt_dir),
+                worktree_id="wt-mid-1", repo="example", branch="main", pid=9932, role="worker", now=t0 + 2.0,
+            ) == "live"
+            assert tmp_db.deregister_live_session("cli-mid-2") is True
+            return HeadInfo(active=False, occupied=False, head_session=None, state=None, tracked=True)
+        return HeadInfo(active=True, occupied=True, head_session="cli-mid-2", state="active", tracked=True)
+
+    monkeypatch.setattr("agent_bridge.worktree_head.resolve_head", _racy_head)
+    with pytest.raises(PlacementAdmissionError) as blocked2:
+        tmp_db.create_session(
+            "sess-mid-2", "sess-mid-2", "example", str(wt_dir), "local", "starting", t0 + 3.0,
+            target_json=target.to_json(), placement_worktree_id="wt-mid-1",
+            placement_explicit_dir=str(wt_dir), local_machine=host,
+        )
+    assert blocked2.value.code == "placement_assigned"
+    assert blocked2.value.detail()["existing_session_id"] == "cli-mid-2"
+    assert tmp_db.get_session("sess-mid-2") is None
+
+    # 3. Once cli-mid-2 also concludes, create_session commits cleanly.
+    monkeypatch.setattr(
+        "agent_bridge.worktree_head.resolve_head",
+        lambda _wid: HeadInfo(active=False, occupied=False, head_session=None, state=None, tracked=True),
+    )
+    tmp_db.create_session(
+        "sess-mid-3", "sess-mid-3", "example", str(wt_dir), "local", "starting", t0 + 4.0,
+        target_json=target.to_json(), placement_worktree_id="wt-mid-1",
+        placement_explicit_dir=str(wt_dir), local_machine=host,
+    )
+    assert tmp_db.get_session("sess-mid-3") is not None
+
+
+def test_ambient_cli_native_id_change_beside_additional_anchor_refused_while_cli_mode_rollover_heartbeats(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Ambient (cli_mode=0) ID change cannot borrow rollover exemption beside additional-anchor; cli_mode=1 rollover folds and heartbeats."""
+    anchor_dir = tmp_path / "anchor-rollover-mode"
+    anchor_dir.mkdir()
+    host = local_machine_key()
+    t0 = 1_700_000_000.0
+
+    # Ambient incumbent (cli_mode=0) + additional-anchor bridge.
+    assert tmp_db.register_live_session(
+        session_id="cli-amb-1", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9940,
+        role="worker", process_started_at=t0 - 5.0, now=t0,
+    ) == "live"
+    anchor_target = SpawnTarget(
+        type="local", cwd=str(anchor_dir), project="example",
+        worktree_id="example@anchor", explicit_cwd=True,
+    )
+    tmp_db.create_session(
+        "bridge-add-roll", "bridge-add-roll", "example", str(anchor_dir), "local", "idle", t0 + 10.0,
+        target_json=anchor_target.to_json(), placement_worktree_id="example@anchor",
+        placement_anchor_dir=str(anchor_dir), allow_additional_anchor=True, local_machine=host,
+    )
+    # Different native ID from ambient (cli_mode=0) process is refused immediately (never accepted then rejected on heartbeat).
+    assert tmp_db.register_live_session(
+        session_id="cli-amb-2", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9940,
+        role="worker", process_started_at=t0 - 5.0, now=t0 + 20.0,
+    ) == "reserved"
+
+    # Foldable cli_mode=1 incumbent rolls over to a new ID and its subsequent heartbeat also succeeds.
+    tmp_db.execute_write("UPDATE live_sessions SET cli_mode=1 WHERE session_id='cli-amb-1'")
+    assert tmp_db.register_live_session(
+        session_id="cli-mode-2", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9940,
+        role="worker", process_started_at=t0 - 5.0, now=t0 + 30.0,
+    ) == "live"
+    assert tmp_db.register_live_session(
+        session_id="cli-mode-2", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9940,
+        role="worker", process_started_at=t0 - 5.0, now=t0 + 60.0,
+    ) == "live"
+
+
+def test_whitespace_ending_directory_keys_match_equivalent_spellings(tmp_path: Path, tmp_db: Database) -> None:
+    """Trailing whitespace is preserved in lexical_path_key and norm_path so equivalent spellings share one key."""
+    import os
+
+    from agent_bridge.placement_admission import lexical_path_key
+
+    assert lexical_path_key("   ") is None
+    assert norm_path("   ") is None
+    assert lexical_path_key("/tmp/checkout ") == lexical_path_key("/tmp/checkout /")
+    assert lexical_path_key("/tmp/checkout ") != lexical_path_key("/tmp/checkout")
+    assert norm_path("/tmp/checkout ") == norm_path("/tmp/checkout /")
+    assert norm_path("/tmp/checkout ") != norm_path("/tmp/checkout")
+    if os.name != "nt":
+        ws_dir = tmp_path / "checkout "
+        ws_dir.mkdir()
+        host = local_machine_key()
+        assert tmp_db.register_live_session(
+            session_id="cli-ws-1", machine=host, cwd=str(ws_dir),
+            worktree_id=None, repo="example", branch="main", pid=9945, role="worker", now=time.time(),
+        ) == "live"
+        mgr = SessionManager(tmp_db)
+        with pytest.raises(PlacementAdmissionError) as ws_blocked:
+            check_placement_before_start(
+                mgr,
+                SpawnTarget(type="local", cwd=f"{ws_dir}/", project=None, worktree_id=None, explicit_cwd=True),
+            )
+        assert ws_blocked.value.code == "placement_assigned"
+
+
+@pytest.mark.asyncio
+async def test_late_discovered_stale_cli_in_pre_plugin_check_runs_head_lookup_off_event_loop(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Late-discovered stale CLI during launch preparation resolves Worktrees head off the event loop before plugin prep."""
+    import threading
+
+    from agent_bridge.placement_resume import prepare_local_launch_guarded
+    from agent_bridge.worktree_head import HeadInfo
+
+    wt_dir = tmp_path / "wt-late-cli"
+    wt_dir.mkdir()
+    host = local_machine_key()
+    t0 = time.time()
+    assert tmp_db.register_live_session(
+        session_id="cli-late-1", machine=host, cwd=str(wt_dir),
+        worktree_id="wt-late-1", repo="example", branch="main", pid=9946, role="worker", now=t0,
+    ) == "live"
+    assert tmp_db.deregister_live_session("cli-late-1") is True
+
+    loop_tid = threading.get_ident()
+    head_tids: list[int] = []
+    plugin_prep_called = {"hit": False}
+
+    def _off_loop_head(_wid: str) -> HeadInfo:
+        head_tids.append(threading.get_ident())
+        return HeadInfo(active=True, occupied=True, head_session="cli-late-1", state="active", tracked=True)
+
+    async def _fake_resolve_worktree(_target: Any, _env: dict[str, str]) -> dict[str, Any]:
+        return {
+            "launch": {
+                "work_dir": str(wt_dir),
+                "cmd": ["copilot"],
+                "env": {},
+                "worktree_id": "wt-late-1",
+            }
+        }
+
+    def _forbid_plugin_prep(*_args: Any, **_kwargs: Any) -> Any:
+        plugin_prep_called["hit"] = True
+        raise AssertionError("plugin preparation must not run after placement refusal")
+
+    monkeypatch.setattr("agent_bridge.worktree_head.resolve_head", _off_loop_head)
+    monkeypatch.setattr("agent_bridge.transport._resolve_worktree", _fake_resolve_worktree)
+    monkeypatch.setattr("agent_bridge.venue_plugins.prepare_local_plugins", _forbid_plugin_prep)
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_path_hosting", lambda _p: None)
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", AsyncMock())
+
+    mgr = SessionManager(tmp_db)
+    target = SpawnTarget(
+        type="local", cwd="", project="example", worktree_id=None,
+        explicit_cwd=False, local_plugin_preparation=True,
+    )
+    with pytest.raises(PlacementAdmissionError) as blocked:
+        await prepare_local_launch_guarded(
+            mgr, target, "sess-late-1",
+            exclude_session_ids=(), placement_anchor_dir=None,
+            allow_additional_anchor=False, agent_name="example", head_cache={},
+        )
+    assert blocked.value.code == "placement_assigned"
+    assert blocked.value.detail()["existing_session_id"] == "cli-late-1"
+    assert head_tids and all(tid != loop_tid for tid in head_tids)
+    assert plugin_prep_called["hit"] is False
+
+
 
 def test_v2_handoff_end_successor_allows_new_key_and_avoids_repeated_dir_key_probes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

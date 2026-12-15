@@ -155,76 +155,127 @@ class _SessionsMixin:
                 if canonical_owner_dir and not allow_additional_anchor
                 else None
             )
-            with self._runtime_transaction(
-                write=True,
-                full_sync=runtime_admission is not None or _on_create is not None,
-                membership=True,
-            ) as conn:
-                assert_placement_free_in_tx(
-                    conn,
-                    worktree_id=placement_worktree_id,
-                    explicit_dir=placement_explicit_dir,
-                    explicit_dir_keys=explicit_keys,
-                    anchor_dir=placement_anchor_dir,
-                    anchor_dir_keys=anchor_keys,
-                    allow_additional_anchor=allow_additional_anchor,
-                    is_handoff_replacement=bool(replaces),
-                    require_no_anchor_custody=bool(anchor_keys),
-                    exclude_session_ids=(session_id, *exclude_session_ids),
-                    now=now,
-                    retained_recovery_predicate=self._retained_recovery_held_predicate(conn),
-                    local_machine=local_host,
-                    foreign_machines=foreign_hosts,
-                    live_canonical_overrides=live_overrides,
-                    session_canonical_overrides=session_overrides,
-                )
-                conn.execute(statement, parameters)
-                # Handoff replacement preserves the active predecessor's ownership
-                # reservation until link_succession commits, so a failed successor
-                # spawn never exposes the live predecessor's worktree to CLI races.
-                if not exclude_session_ids:
-                    if not allow_additional_anchor:
-                        from .placement_resume import fence_stale_live_sessions_in_tx
+            verified_durable: set[tuple[str, str]] = set()
+            unverified_durable: dict[str, set[str]] = {}
+            head_cache: dict[str, Any] = {}
+            exclude_set = {session_id, *exclude_session_ids}
+            for _attempt in range(5):
+                if unverified_durable:
+                    from .placement_locality import verify_stale_cli_heads
 
-                        fence_stale_live_sessions_in_tx(
+                    for wt_k in unverified_durable:
+                        head_cache.pop(wt_k, None)
+                    verify_stale_cli_heads(unverified_durable, head_cache=head_cache, db=self)
+                    for wt_k, sids in unverified_durable.items():
+                        for s_id in sids:
+                            verified_durable.add((wt_k, s_id))
+                    unverified_durable = {}
+                    live_overrides = prepare_live_session_canonical_cwds(
+                        self,
+                        local_machine=local_host,
+                        foreign_machines=foreign_hosts,
+                        target_keys=target_keys,
+                    )
+                retry_needed = False
+                with self._runtime_transaction(
+                    write=True,
+                    full_sync=runtime_admission is not None or _on_create is not None,
+                    membership=True,
+                ) as conn:
+                    assert_placement_free_in_tx(
+                        conn,
+                        worktree_id=placement_worktree_id,
+                        explicit_dir=placement_explicit_dir,
+                        explicit_dir_keys=explicit_keys,
+                        anchor_dir=placement_anchor_dir,
+                        anchor_dir_keys=anchor_keys,
+                        allow_additional_anchor=allow_additional_anchor,
+                        is_handoff_replacement=bool(replaces),
+                        require_no_anchor_custody=bool(anchor_keys),
+                        exclude_session_ids=(session_id, *exclude_session_ids),
+                        now=now,
+                        retained_recovery_predicate=self._retained_recovery_held_predicate(conn),
+                        local_machine=local_host,
+                        foreign_machines=foreign_hosts,
+                        live_canonical_overrides=live_overrides,
+                        session_canonical_overrides=session_overrides,
+                    )
+                    if not allow_additional_anchor:
+                        from .placement_locality import collect_durable_cli_assignments_in_tx
+
+                        durable_map = collect_durable_cli_assignments_in_tx(
                             conn,
                             worktree_id=placement_worktree_id,
-                            dir_keys=explicit_keys | anchor_keys,
-                            exclude={session_id, *exclude_session_ids},
+                            target_keys=target_keys,
+                            exclude=exclude_set,
                             local_machine=local_host,
                             foreign_machines=foreign_hosts,
                             live_canonical_overrides=live_overrides,
                         )
-                    if placement_worktree_id is not None and not allow_additional_anchor:
-                        conn.execute(
-                            "INSERT OR REPLACE INTO worktree_ownership "
-                            "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
-                            (placement_worktree_id, session_id, now, now),
-                        )
-                    if canonical_dir_owner is not None:
-                        conn.execute(
-                            "INSERT OR REPLACE INTO worktree_ownership "
-                            "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
-                            (canonical_dir_owner, session_id, now, now),
-                        )
-                elif not allow_additional_anchor:
-                    # Preserve an active predecessor's row untouched on launch failure,
-                    # while acquiring any already-free reservation immediately.
-                    if placement_worktree_id is not None:
-                        conn.execute(
-                            "INSERT OR IGNORE INTO worktree_ownership "
-                            "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
-                            (placement_worktree_id, session_id, now, now),
-                        )
-                    if canonical_dir_owner is not None:
-                        conn.execute(
-                            "INSERT OR IGNORE INTO worktree_ownership "
-                            "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
-                            (canonical_dir_owner, session_id, now, now),
-                        )
-                if _on_create is not None:
-                    _on_create(conn)
-            return
+                        pending = {
+                            wt_k: {s_id for s_id in sids if (wt_k, s_id) not in verified_durable}
+                            for wt_k, sids in durable_map.items()
+                        }
+                        pending = {wt_k: sids for wt_k, sids in pending.items() if sids}
+                        if pending:
+                            unverified_durable = pending
+                            retry_needed = True
+                    if not retry_needed:
+                        conn.execute(statement, parameters)
+                        # Handoff replacement preserves the active predecessor's ownership
+                        # reservation until link_succession commits, so a failed successor
+                        # spawn never exposes the live predecessor's worktree to CLI races.
+                        if not exclude_session_ids:
+                            if not allow_additional_anchor:
+                                from .placement_resume import fence_stale_live_sessions_in_tx
+
+                                fence_stale_live_sessions_in_tx(
+                                    conn,
+                                    worktree_id=placement_worktree_id,
+                                    dir_keys=explicit_keys | anchor_keys,
+                                    exclude=exclude_set,
+                                    local_machine=local_host,
+                                    foreign_machines=foreign_hosts,
+                                    live_canonical_overrides=live_overrides,
+                                )
+                            if placement_worktree_id is not None and not allow_additional_anchor:
+                                conn.execute(
+                                    "INSERT OR REPLACE INTO worktree_ownership "
+                                    "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
+                                    (placement_worktree_id, session_id, now, now),
+                                )
+                            if canonical_dir_owner is not None:
+                                conn.execute(
+                                    "INSERT OR REPLACE INTO worktree_ownership "
+                                    "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
+                                    (canonical_dir_owner, session_id, now, now),
+                                )
+                        elif not allow_additional_anchor:
+                            # Preserve an active predecessor's row untouched on launch failure,
+                            # while acquiring any already-free reservation immediately.
+                            if placement_worktree_id is not None:
+                                conn.execute(
+                                    "INSERT OR IGNORE INTO worktree_ownership "
+                                    "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
+                                    (placement_worktree_id, session_id, now, now),
+                                )
+                            if canonical_dir_owner is not None:
+                                conn.execute(
+                                    "INSERT OR IGNORE INTO worktree_ownership "
+                                    "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
+                                    (canonical_dir_owner, session_id, now, now),
+                                )
+                        if _on_create is not None:
+                            _on_create(conn)
+                if not retry_needed:
+                    return
+            from .placement_admission import PlacementAdmissionError
+
+            raise PlacementAdmissionError(
+                "placement_assigned",
+                "Durable CLI placement assignments changed concurrently during admission",
+                worktree_id=placement_worktree_id,
+            )
         if _on_create is not None:
             with self._runtime_transaction(write=True, full_sync=True, membership=True) as conn:
                 conn.execute(statement, parameters)
