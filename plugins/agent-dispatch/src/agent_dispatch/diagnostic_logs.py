@@ -193,16 +193,22 @@ _INSTANCE_PRUNE_BACKLOG_INTERVAL_SECONDS = 30.0
 _next_instance_prune = 0.0
 
 
-def maintain_daemon_instances(*, force: bool = False) -> None:
+def maintain_daemon_instances(
+    *, registry_root: Path | None = None, force: bool = False,
+) -> None:
     """Debounced, bounded auto-pruning of finished daemon instance records."""
     global _next_instance_prune
     now = time.monotonic()
     if not force and now < _next_instance_prune:
         return
     try:
-        from agent_procutil.daemon_instances import prune_finished_instances
+        from agent_procutil.daemon_instances import (
+            admitted_registry_root,
+            prune_finished_instances,
+        )
 
-        result = prune_finished_instances()
+        target_root = registry_root if registry_root is not None else admitted_registry_root()
+        result = prune_finished_instances(registry_root=target_root)
         interval = (
             _INSTANCE_PRUNE_BACKLOG_INTERVAL_SECONDS
             if result.hit_limit

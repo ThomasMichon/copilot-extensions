@@ -114,6 +114,17 @@ def default_registry_root() -> Path:
     return registry_root()
 
 
+def admitted_registry_root() -> Path | None:
+    """Return this process's admitted daemon registry root, if currently admitted."""
+    from . import _daemon_instance_store as store
+
+    with store._local_lock:
+        admitted = store._admitted
+        if admitted is not None and admitted[0] == os.getpid():
+            return admitted[1].registry_root
+    return None
+
+
 def reserve_instance(
     spec: DaemonInstanceSpec, *, environment: Mapping[str, str] | None = None,
 ) -> DaemonInstanceReceipt:

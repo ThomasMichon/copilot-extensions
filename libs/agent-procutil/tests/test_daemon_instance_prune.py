@@ -601,3 +601,57 @@ def test_cli_rejects_dry_run_for_reconcile(tmp_path: Path) -> None:
     )
     assert result.returncode == 2
     assert "--dry-run" in result.stderr
+
+
+def test_cap_eviction_rereads_respect_classify_deadline_and_preserve_deferred(
+    instance_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, runtime = instance_env
+    now = 1_700_000_000.0
+    monkeypatch.setattr(store, "_wall_clock", lambda: now)
+    monkeypatch.setattr(store, "identity_state", lambda *_a: "dead")
+
+    records = [
+        _seed_record(root, runtime, i + 1, state="finished", updated=now - 600 + i * 10)
+        for i in range(4)
+    ]
+
+    # Pass 1 populates .prune.retained with records[0], records[1] (within cap=2).
+    first = prune_finished_instances(
+        registry_root=root, max_retained_finished=2, finished_ttl_seconds=3600.0,
+        batch_limit=2, max_seconds=5.0,
+    )
+    assert first.settled == 0
+
+    # Pass 2 classifies records[2], records[3], then hits classify_deadline
+    # right before rereading prior retained records[0], records[1].
+    mono = [200.0]
+    original_read = store._read
+    reads = [0]
+
+    def budget_exhausting_read(path: Path) -> dict[str, str]:
+        reads[0] += 1
+        data = original_read(path)
+        if reads[0] == 2:
+            mono[0] = 203.0  # past 70% classify_deadline (202.8)
+        return data
+
+    monkeypatch.setattr(store, "_monotonic_clock", lambda: mono[0])
+    monkeypatch.setattr(store, "_read", budget_exhausting_read)
+
+    second = prune_finished_instances(
+        registry_root=root, max_retained_finished=2, finished_ttl_seconds=3600.0,
+        batch_limit=2, max_seconds=4.0,
+    )
+    assert second.hit_limit is True
+    assert reads[0] == 2  # No excess rereads past classify_deadline.
+
+    # Pass 3 with normal clock settles the preserved deferred excess records.
+    monkeypatch.setattr(store, "_read", original_read)
+    monkeypatch.setattr(store, "_monotonic_clock", lambda: 300.0)
+    third = prune_finished_instances(
+        registry_root=root, max_retained_finished=2, finished_ttl_seconds=3600.0,
+        batch_limit=2, max_seconds=5.0,
+    )
+    assert third.settled == 2
+    assert [r.record_path.exists() for r in records] == [False, False, True, True]

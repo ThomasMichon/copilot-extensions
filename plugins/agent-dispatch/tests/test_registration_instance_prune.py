@@ -45,11 +45,12 @@ def test_maintain_daemon_instances_debounces_and_speeds_up_on_backlog(
     ])
     calls: list[int] = []
 
-    def fake_prune() -> object:
+    def fake_prune(*, registry_root: object = None) -> object:
         calls.append(1)
         return next(results)
 
     monkeypatch.setattr(daemon_instances, "prune_finished_instances", fake_prune)
+    monkeypatch.setattr(daemon_instances, "admitted_registry_root", lambda: None)
 
     dispatch_logs.maintain_file_logging()
     assert len(calls) == 1
@@ -71,3 +72,40 @@ def test_maintain_daemon_instances_debounces_and_speeds_up_on_backlog(
     # Force bypasses debounce.
     dispatch_logs.maintain_daemon_instances(force=True)
     assert len(calls) == 3
+
+
+def test_maintain_daemon_instances_uses_admitted_registry_after_env_pop(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    from pathlib import Path
+    import agent_procutil.daemon_instances as daemon_instances
+
+    root = Path(str(tmp_path)) / "isolated-registry"
+    runtime = Path(str(tmp_path)) / "runtime"
+    runtime.mkdir(parents=True)
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DAEMON_REGISTRY", str(root))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_DAEMON_INSTANCE", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_DAEMON_TEST_CONTEXT", raising=False)
+
+    seen_roots: list[Path | None] = []
+
+    def capture_prune(*, registry_root: Path | None = None) -> object:
+        seen_roots.append(registry_root)
+        return SimpleNamespace(hit_limit=False)
+
+    monkeypatch.setattr(daemon_instances, "prune_finished_instances", capture_prune)
+
+    with daemon_instances.admit_daemon_instance(
+        "agent-dispatch-supervisor",
+        runtime_root=runtime,
+        source=Path(__file__).resolve(),
+        purpose="production",
+        registry_root=root,
+    ):
+        # Admission removes COPILOT_EXTENSIONS_DAEMON_REGISTRY from os.environ;
+        # maintenance must still target the admitted registry root.
+        assert "COPILOT_EXTENSIONS_DAEMON_REGISTRY" not in os.environ
+        dispatch_logs.maintain_daemon_instances(force=True)
+
+    assert seen_roots == [root]

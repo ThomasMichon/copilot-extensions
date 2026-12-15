@@ -641,12 +641,17 @@ def prune_finished_instances(
         # across bounded passes, independent of traversal order and unaffected
         # by live, protected, corrupt, or out-of-scope records.
         excess_targets: list[tuple[str, dict[str, str]]] = []
+        reread_deferred = False
         if len(retained_map) > max_retained_finished:
             ordered_retained = sorted(retained_map.items(), key=lambda item: (item[1], item[0]))
             excess_count = len(ordered_retained) - max_retained_finished
             for stem, _ts in ordered_retained[:excess_count]:
                 cached_record = batch_recent_records.get(stem)
                 if cached_record is None:
+                    if classify_deadline - store._monotonic_clock() <= 0:
+                        hit_limit = True
+                        reread_deferred = True
+                        break
                     try:
                         cached_record = store._read(registry / f"{stem}.instance")
                     except (OSError, ValueError, UnicodeError):
@@ -696,13 +701,24 @@ def prune_finished_instances(
                     _write_prune_cursor(
                         store, registry, "instances", visited, runtime_root, deadline=deadline,
                     )
-                if max_retained_finished == 0:
+                if max_retained_finished == 0 and not (reread_deferred or cleanup_exhausted):
                     retained_map.clear()
-                elif len(retained_map) > max_retained_finished:
-                    newest = sorted(
-                        retained_map.items(), key=lambda item: (item[1], item[0]),
-                    )[-max_retained_finished:]
-                    retained_map = dict(newest)
+                else:
+                    retained_bound = (
+                        max_retained_finished + batch_limit
+                        if (reread_deferred or cleanup_exhausted)
+                        else max_retained_finished
+                    )
+                    if len(retained_map) > retained_bound:
+                        # Keep oldest deferred excess entries so the next pass evicts them.
+                        ordered = sorted(
+                            retained_map.items(), key=lambda item: (item[1], item[0]),
+                        )
+                        retained_map = dict(
+                            ordered[:retained_bound]
+                            if (reread_deferred or cleanup_exhausted)
+                            else ordered[-retained_bound:]
+                        )
                 _write_retained_state(
                     store, registry, retained_map, runtime_root, deadline=deadline,
                 )
