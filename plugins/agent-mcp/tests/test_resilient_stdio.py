@@ -8,14 +8,16 @@ import os
 import subprocess
 import sys
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from agent_mcp import execution_context
 from agent_mcp.auth.base import NoneInjector
 from agent_mcp.checkpoint import Binding, CheckpointRefused
-from agent_mcp.config import ConfigError, parse_config
+from agent_mcp.config import BridgeConfig, ConfigError, parse_config
 from agent_mcp.pipeline import UpstreamClient
 from agent_mcp.session import BridgeSession
 from agent_mcp.transports.stdio import StdioTransport
@@ -162,7 +164,7 @@ def _spawn_count(state: Path) -> int:
     return len([line for line in p.read_text(encoding="utf-8").splitlines() if line.strip()])
 
 
-def _events(state: Path, spawn_idx: int) -> list[dict]:
+def _events(state: Path, spawn_idx: int) -> list[dict[str, Any]]:
     p = state / f"events-{spawn_idx}.jsonl"
     if not p.exists():
         return []
@@ -176,7 +178,7 @@ def _calls(state: Path, tool_name: str) -> list[str]:
     return [line for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-async def _wait_for(predicate, *, timeout: float = 5.0) -> None:
+async def _wait_for(predicate: Callable[[], bool], *, timeout: float = 5.0) -> None:
     deadline = asyncio.get_running_loop().time() + timeout
     while not predicate():
         if asyncio.get_running_loop().time() >= deadline:
@@ -184,7 +186,9 @@ async def _wait_for(predicate, *, timeout: float = 5.0) -> None:
         await asyncio.sleep(0.02)
 
 
-async def _rpc(session: BridgeSession, out: list[dict], msg: dict) -> dict:
+async def _rpc(
+    session: BridgeSession, out: list[dict[str, Any]], msg: dict[str, Any]
+) -> dict[str, Any]:
     before = len(out)
     task = session.submit(msg)
     await asyncio.wait_for(task, timeout=10.0)
@@ -200,7 +204,7 @@ async def _rpc(session: BridgeSession, out: list[dict], msg: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def test_resilience_config_defaults_preserve_existing_behavior():
+def test_resilience_config_defaults_preserve_existing_behavior() -> None:
     cfg = parse_config({
         "server": {"type": "stdio", "command": [sys.executable, "-c", "pass"]},
         "auth": {"kind": "none"},
@@ -213,7 +217,7 @@ def test_resilience_config_defaults_preserve_existing_behavior():
     assert cfg.server.uses_resilient_stdio is False
 
 
-def test_resilience_config_parses_all_options_and_validates():
+def test_resilience_config_parses_all_options_and_validates() -> None:
     cfg = parse_config({
         "server": {
             "type": "stdio",
@@ -263,7 +267,9 @@ def test_resilience_config_parses_all_options_and_validates():
         ),
     ],
 )
-def test_resilience_config_rejects_invalid_combinations(server_block, match):
+def test_resilience_config_rejects_invalid_combinations(
+    server_block: dict[str, Any], match: str
+) -> None:
     with pytest.raises(ConfigError, match=match):
         parse_config({"server": server_block})
 
@@ -273,7 +279,7 @@ def test_resilience_config_rejects_invalid_combinations(server_block, match):
 # ---------------------------------------------------------------------------
 
 
-async def test_stdio_transport_signals_disconnect_and_fails_pending_futures():
+async def test_stdio_transport_signals_disconnect_and_fails_pending_futures() -> None:
     # Child exits immediately upon reading a line without sending a reply.
     child = "import sys\nsys.stdin.readline()\nsys.exit(7)\n"
     cfg = parse_config({
@@ -306,7 +312,7 @@ async def test_stdio_transport_signals_disconnect_and_fails_pending_futures():
 # ---------------------------------------------------------------------------
 
 
-async def test_idle_drop_serves_cached_tools_and_reconnects_on_next_call(tmp_path):
+async def test_idle_drop_serves_cached_tools_and_reconnects_on_next_call(tmp_path: Path) -> None:
     script, state = _write_server(tmp_path)
     cfg = parse_config({
         "server": {
@@ -317,7 +323,7 @@ async def test_idle_drop_serves_cached_tools_and_reconnects_on_next_call(tmp_pat
         },
         "idle_timeout": 0,
     })
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     session = BridgeSession(cfg, out.append)
     await session.start()
     try:
@@ -373,7 +379,7 @@ async def test_idle_drop_serves_cached_tools_and_reconnects_on_next_call(tmp_pat
 # ---------------------------------------------------------------------------
 
 
-async def test_midflight_crash_retries_read_only_tools_but_never_mutating(tmp_path):
+async def test_midflight_crash_retries_read_only_tools_but_never_mutating(tmp_path: Path) -> None:
     script, state = _write_server(tmp_path)
     cfg = parse_config({
         "server": {
@@ -384,7 +390,7 @@ async def test_midflight_crash_retries_read_only_tools_but_never_mutating(tmp_pa
         },
         "idle_timeout": 0,
     })
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     session = BridgeSession(cfg, out.append)
     await session.start()
     try:
@@ -443,7 +449,7 @@ async def test_midflight_crash_retries_read_only_tools_but_never_mutating(tmp_pa
 # ---------------------------------------------------------------------------
 
 
-async def test_failed_reconnect_keeps_bridge_alive_and_recovers(tmp_path):
+async def test_failed_reconnect_keeps_bridge_alive_and_recovers(tmp_path: Path) -> None:
     script, state = _write_server(tmp_path)
     cfg = parse_config({
         "server": {
@@ -454,7 +460,7 @@ async def test_failed_reconnect_keeps_bridge_alive_and_recovers(tmp_path):
         "timeout": 3.0,
         "idle_timeout": 0,
     })
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     session = BridgeSession(cfg, out.append)
     await session.start()
     try:
@@ -499,7 +505,7 @@ async def test_failed_reconnect_keeps_bridge_alive_and_recovers(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-async def test_concurrent_calls_while_disconnected_coalesce_one_spawn(tmp_path):
+async def test_concurrent_calls_while_disconnected_coalesce_one_spawn(tmp_path: Path) -> None:
     script, state = _write_server(tmp_path)
     cfg = parse_config({
         "server": {
@@ -510,7 +516,7 @@ async def test_concurrent_calls_while_disconnected_coalesce_one_spawn(tmp_path):
         },
         "idle_timeout": 0,
     })
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     session = BridgeSession(cfg, out.append)
     await session.start()
     try:
@@ -538,7 +544,7 @@ async def test_concurrent_calls_while_disconnected_coalesce_one_spawn(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-async def test_upstream_idle_timeout_reaps_child_and_respawns_on_call(tmp_path):
+async def test_upstream_idle_timeout_reaps_child_and_respawns_on_call(tmp_path: Path) -> None:
     script, state = _write_server(tmp_path)
     cfg = parse_config({
         "server": {
@@ -550,7 +556,7 @@ async def test_upstream_idle_timeout_reaps_child_and_respawns_on_call(tmp_path):
         },
         "idle_timeout": 0,
     })
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     session = BridgeSession(cfg, out.append)
     await session.start()
     try:
@@ -558,10 +564,14 @@ async def test_upstream_idle_timeout_reaps_child_and_respawns_on_call(tmp_path):
         await session.submit({"jsonrpc": "2.0", "method": "notifications/initialized"})
         await _rpc(session, out, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         assert _spawn_count(state) == 1
+        assert session._transport is not None
         assert session._transport.is_connected is True
 
         # Wait for upstream idle reap.
-        await _wait_for(lambda: not session._transport.is_connected, timeout=3.0)
+        await _wait_for(
+            lambda: session._transport is not None and not session._transport.is_connected,
+            timeout=3.0,
+        )
 
         # Cached ping + tools/list do not respawn the upstream.
         assert (await _rpc(session, out, {"jsonrpc": "2.0", "id": 3, "method": "ping"}))["result"] == {}
@@ -585,11 +595,13 @@ async def test_upstream_idle_timeout_reaps_child_and_respawns_on_call(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-async def test_persisted_catalog_cache_cold_start_and_list_changed_notification(tmp_path):
+async def test_persisted_catalog_cache_cold_start_and_list_changed_notification(
+    tmp_path: Path,
+) -> None:
     script, state = _write_server(tmp_path)
     cache_path = tmp_path / "catalog-cache.json"
 
-    def _make_cfg(*, lazy: bool) -> object:
+    def _make_cfg(*, lazy: bool) -> BridgeConfig:
         return parse_config({
             "server": {
                 "type": "stdio",
@@ -602,7 +614,7 @@ async def test_persisted_catalog_cache_cold_start_and_list_changed_notification(
         })
 
     # Session 1 warms the persisted catalog snapshot.
-    out1: list[dict] = []
+    out1: list[dict[str, Any]] = []
     s1 = BridgeSession(_make_cfg(lazy=False), out1.append)
     await s1.start()
     try:
@@ -616,7 +628,7 @@ async def test_persisted_catalog_cache_cold_start_and_list_changed_notification(
 
     # Session 2 starts cold with upstream offline -> initialize & tools/list serve from disk cache!
     (state / "mode.json").write_text(json.dumps({"fail_on_start": True}), encoding="utf-8")
-    out2: list[dict] = []
+    out2: list[dict[str, Any]] = []
     s2 = BridgeSession(_make_cfg(lazy=True), out2.append)
     await s2.start()
     try:
@@ -661,7 +673,7 @@ async def test_persisted_catalog_cache_cold_start_and_list_changed_notification(
         await s2.aclose()
 
 
-async def test_cached_tools_list_preserves_decorator_filtering(tmp_path):
+async def test_cached_tools_list_preserves_decorator_filtering(tmp_path: Path) -> None:
     script, state = _write_server(tmp_path)
     cfg = parse_config({
         "server": {
@@ -672,7 +684,7 @@ async def test_cached_tools_list_preserves_decorator_filtering(tmp_path):
         "tools": {"allow": ["ro_*", "self_exit"]},
         "idle_timeout": 0,
     })
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     session = BridgeSession(cfg, out.append)
     await session.start()
     try:
@@ -701,7 +713,7 @@ async def test_cached_tools_list_preserves_decorator_filtering(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_resilient_stdio_refuses_shared_execution_context(tmp_path):
+def test_resilient_stdio_refuses_shared_execution_context(tmp_path: Path) -> None:
     script, state = _write_server(tmp_path)
     cfg = parse_config({
         "server": {
@@ -710,7 +722,7 @@ def test_resilient_stdio_refuses_shared_execution_context(tmp_path):
             "reconnect": "on-demand",
         },
     })
-    binding = Binding.issue()
+    binding = Binding.issue()  # type: ignore[no-untyped-call]
     with pytest.raises(CheckpointRefused):
         binding.identity(cfg)
     with pytest.raises(execution_context.SharingUnavailable):
@@ -722,7 +734,7 @@ def test_resilient_stdio_refuses_shared_execution_context(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_bridge_subprocess_survives_child_exit_and_reconnects(tmp_path):
+def test_bridge_subprocess_survives_child_exit_and_reconnects(tmp_path: Path) -> None:
     script, state = _write_server(tmp_path)
     cfg_path = tmp_path / "resilient.yaml"
     cfg_path.write_text(json.dumps({
@@ -743,18 +755,23 @@ def test_bridge_subprocess_survives_child_exit_and_reconnects(tmp_path):
         text=True, env=env,
     )
     try:
-        def send_recv(obj: dict) -> dict:
-            assert proc.stdin is not None and proc.stdout is not None
-            proc.stdin.write(json.dumps(obj) + "\n")
-            proc.stdin.flush()
-            line = proc.stdout.readline()
-            assert line, f"bridge exited prematurely; stderr={proc.stderr.read()}"
-            return json.loads(line)
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        stdin_pipe = proc.stdin
+        stdout_pipe = proc.stdout
+        stderr_pipe = proc.stderr
+
+        def send_recv(obj: dict[str, Any]) -> dict[str, Any]:
+            stdin_pipe.write(json.dumps(obj) + "\n")
+            stdin_pipe.flush()
+            line = stdout_pipe.readline()
+            assert line, f"bridge exited prematurely; stderr={stderr_pipe.read()}"
+            parsed: dict[str, Any] = json.loads(line)
+            return parsed
 
         r_init = send_recv({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         assert r_init["result"]["serverInfo"]["version"] == "spawn-1"
-        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
-        proc.stdin.flush()
+        stdin_pipe.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        stdin_pipe.flush()
 
         r_list = send_recv({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         assert any(t["name"] == "ro_annotated" for t in r_list["result"]["tools"])
@@ -777,7 +794,7 @@ def test_bridge_subprocess_survives_child_exit_and_reconnects(tmp_path):
         })
         assert r_after["result"]["content"][0]["text"] == "ro_annotated:spawn-2"
 
-        proc.stdin.close()
+        stdin_pipe.close()
         assert proc.wait(timeout=10) == 0
     finally:
         if proc.poll() is None:

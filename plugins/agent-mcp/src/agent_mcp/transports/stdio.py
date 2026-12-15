@@ -14,9 +14,12 @@ import asyncio
 import contextlib
 import json
 import logging
+from typing import Any
 
 from .._exec import no_window_creationflags, resolve_argv
 from .._reaper import TreeReaper
+from ..auth.base import AuthInjector
+from ..config import BridgeConfig
 from ..runner import resolve_npm_command
 from .base import Transport
 
@@ -35,10 +38,10 @@ _STREAM_LIMIT = 32 * 1024 * 1024  # 32 MiB
 class StdioTransport(Transport):
     """Wrap a child-process MCP server over its stdio."""
 
-    def __init__(self, cfg, injector) -> None:
+    def __init__(self, cfg: BridgeConfig, injector: AuthInjector) -> None:
         super().__init__(cfg, injector)
         self._proc: asyncio.subprocess.Process | None = None
-        self._reader_task: asyncio.Task | None = None
+        self._reader_task: asyncio.Task[None] | None = None
         self._reaper: TreeReaper | None = None
         self._connected = False
         self._closing = False
@@ -77,7 +80,7 @@ class StdioTransport(Transport):
         # child in its own session/group at spawn time; on Windows the job is
         # assigned right after spawn (below). Default ``child`` / ``none`` add
         # nothing here.
-        spawn_extra: dict = {}
+        spawn_extra: dict[str, Any] = {}
         reaper: TreeReaper | None = None
         if self.cfg.server.reap == "tree":
             reaper = TreeReaper()
@@ -156,7 +159,7 @@ class StdioTransport(Transport):
                     log.info("%s", reason)
                     await self._emit_disconnect(reason)
 
-    async def send(self, msg: dict) -> None:
+    async def send(self, msg: dict[str, Any]) -> None:
         if not self.is_connected or self._proc is None or self._proc.stdin is None:
             raise RuntimeError("stdio transport not connected")
         data = (json.dumps(msg) + "\n").encode("utf-8")

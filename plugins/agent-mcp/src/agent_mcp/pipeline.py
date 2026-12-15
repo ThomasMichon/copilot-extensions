@@ -30,26 +30,26 @@ log = logging.getLogger("agent-mcp.pipeline")
 
 # A pipeline link: forward a client->server message and return the response
 # (for a request with an ``id``) or ``None`` (for a notification).
-Next = Callable[[dict], Awaitable[dict | None]]
+Next = Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]]
 
 
-def is_request(msg: dict) -> bool:
+def is_request(msg: dict[str, Any]) -> bool:
     """True if ``msg`` is a JSON-RPC request (has both ``method`` and ``id``)."""
     return "method" in msg and msg.get("id") is not None
 
 
-def is_notification(msg: dict) -> bool:
+def is_notification(msg: dict[str, Any]) -> bool:
     """True if ``msg`` is a JSON-RPC notification (``method``, no ``id``)."""
     return "method" in msg and msg.get("id") is None
 
 
-def error_response(request: dict, message: str, code: int = -32603) -> dict:
+def error_response(request: dict[str, Any], message: str, code: int = -32603) -> dict[str, Any]:
     """Build a JSON-RPC error response echoing ``request``'s id."""
     return {"jsonrpc": "2.0", "id": request.get("id"),
             "error": {"code": code, "message": message}}
 
 
-def result_response(request: dict, result: Any) -> dict:
+def result_response(request: dict[str, Any], result: Any) -> dict[str, Any]:
     """Build a JSON-RPC success response echoing ``request``'s id."""
     return {"jsonrpc": "2.0", "id": request.get("id"), "result": result}
 
@@ -65,15 +65,17 @@ class UpstreamClient:
         self, transport: Transport, *, raise_on_disconnect: bool = False
     ) -> None:
         self.transport = transport
-        self._pending: dict[Any, asyncio.Future] = {}
+        self._pending: dict[Any, asyncio.Future[dict[str, Any]]] = {}
         self._counter = 0
-        self._unsolicited: Callable[[dict], Awaitable[None] | None] | None = None
+        self._unsolicited: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None
         self._disconnect_cb: Callable[[str], Awaitable[None] | None] | None = None
         self._raise_on_disconnect = raise_on_disconnect
         transport.on_message(self._on_upstream)
         transport.on_disconnect(self._on_upstream_disconnect)
 
-    def on_unsolicited(self, handler: Callable[[dict], Awaitable[None] | None]) -> None:
+    def on_unsolicited(
+        self, handler: Callable[[dict[str, Any]], Awaitable[None] | None]
+    ) -> None:
         """Register the sink for server-initiated / uncorrelated messages."""
         self._unsolicited = handler
 
@@ -110,7 +112,7 @@ class UpstreamClient:
             if res is not None:
                 await res
 
-    async def _on_upstream(self, msg: dict) -> None:
+    async def _on_upstream(self, msg: dict[str, Any]) -> None:
         mid = msg.get("id")
         # A response (id present, no method) for a request we are awaiting.
         if mid is not None and "method" not in msg and mid in self._pending:
@@ -125,7 +127,7 @@ class UpstreamClient:
             if res is not None:
                 await res
 
-    async def request(self, msg: dict) -> dict | None:
+    async def request(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """Forward a client->server message; await + return the response if any."""
         if is_notification(msg) or "method" not in msg:
             # Notification, or a client->server response to a server request:
@@ -140,7 +142,7 @@ class UpstreamClient:
 
         mid = msg["id"]
         loop = asyncio.get_running_loop()
-        fut: asyncio.Future = loop.create_future()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending[mid] = fut
         try:
             await self.transport.send(msg)
@@ -166,11 +168,11 @@ class UpstreamClient:
 class Pipeline:
     """Composes decorators around an upstream ``core`` call."""
 
-    def __init__(self, decorators: list, core: Next) -> None:
+    def __init__(self, decorators: list[Any], core: Next) -> None:
         self.decorators = decorators
         self.core = core
 
-    async def handle(self, request: dict) -> dict | None:
+    async def handle(self, request: dict[str, Any]) -> dict[str, Any] | None:
         """Run ``request`` through the full decorator stack to the upstream core."""
         nxt = self.core
         for dec in reversed(self.decorators):
@@ -184,8 +186,9 @@ class Pipeline:
                 await close()
 
 
-def _bind(decorator, nxt: Next) -> Next:
-    async def call(request: dict) -> dict | None:
-        return await decorator.handle(request, nxt)
+def _bind(decorator: Any, nxt: Next) -> Next:
+    async def call(request: dict[str, Any]) -> dict[str, Any] | None:
+        res: dict[str, Any] | None = await decorator.handle(request, nxt)
+        return res
 
     return call

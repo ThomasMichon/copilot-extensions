@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 from pathlib import Path
+from typing import Any, Callable
 
 
 class SharingUnavailable(OSError):
@@ -26,11 +27,11 @@ _INSTALL_BOOKKEEPING = (
 )
 
 
-def descriptor() -> dict:
+def descriptor() -> dict[str, Any]:
     return {"contract": _CONTRACT, "key": _KEY, "trace_bookkeeping": 1}
 
 
-def _references(cfg, key):
+def _references(cfg: Any, key: str) -> bool:
     # Explicit configuration use makes even a reserved key semantically relevant.
     encoded = json.dumps(asdict(cfg), sort_keys=True, default=str)
     if os.name == "nt":
@@ -38,7 +39,7 @@ def _references(cfg, key):
     return key in encoded
 
 
-def inherited_environment(cfg):
+def inherited_environment(cfg: Any) -> dict[str, str]:
     environment = dict(os.environ)
     for key in ("AGENT_MCP_CONTROL_TOKEN", *_INSTALL_BOOKKEEPING):
         if not _references(cfg, key):
@@ -46,7 +47,7 @@ def inherited_environment(cfg):
     return environment
 
 
-def semantic_environment(cfg, *, trace_bookkeeping=False):
+def semantic_environment(cfg: Any, *, trace_bookkeeping: bool = False) -> dict[str, str]:
     from .home import default_home_dir
 
     from agent_procutil.daemon_instances import INSTANCE_ENV, REGISTRY_ENV
@@ -76,7 +77,7 @@ def semantic_environment(cfg, *, trace_bookkeeping=False):
     return environment
 
 
-def _identity(cfg, key: str, *, trace_bookkeeping=False) -> str:
+def _identity(cfg: Any, key: str, *, trace_bookkeeping: bool = False) -> str:
     # Dynamic acquisition, resilient reconnectable stdio, and routed/CLI execution
     # need direct execution rather than retained-pipe shared custody.
     if (
@@ -98,7 +99,7 @@ def _identity(cfg, key: str, *, trace_bookkeeping=False) -> str:
     return hmac.new(bytes.fromhex(key), data, hashlib.sha256).hexdigest()
 
 
-def request_fields(handle, bridge) -> dict:
+def request_fields(handle: Any, bridge: str) -> dict[str, Any]:
     from . import incoming
     from .config import load_config
 
@@ -109,7 +110,7 @@ def request_fields(handle, bridge) -> dict:
     )
 
 
-def fields_for_peer(cfg, reply) -> dict:
+def fields_for_peer(cfg: Any, reply: Any) -> dict[str, Any]:
     """Bind this caller's complete context to an already authenticated peer."""
     peer = reply.get("execution_context") if isinstance(reply, dict) else None
     if not isinstance(peer, dict) or peer.get("contract") != _CONTRACT:
@@ -125,13 +126,19 @@ def fields_for_peer(cfg, reply) -> dict:
         digest = _identity(cfg, key, trace_bookkeeping=trace_bookkeeping)
     except (ValueError, TypeError) as exc:
         raise SharingUnavailable("caller execution context cannot be qualified") from exc
-    context = {"contract": _CONTRACT, "digest": digest}
+    context: dict[str, Any] = {"contract": _CONTRACT, "digest": digest}
     if trace_bookkeeping:
         context["trace_bookkeeping"] = 1
     return {"execution_context": context}
 
 
-def load_config(bridge, request, loader, *, repository_root):
+def load_config(
+    bridge: str,
+    request: dict[str, Any],
+    loader: Callable[..., Any],
+    *,
+    repository_root: Path | None,
+) -> Any:
     from . import incoming
 
     supplied = request.get("execution_context")
@@ -150,7 +157,7 @@ def load_config(bridge, request, loader, *, repository_root):
     return cfg
 
 
-def config_failure(exc) -> dict:
+def config_failure(exc: BaseException) -> dict[str, Any]:
     if isinstance(exc, SharingUnavailable):
         return {"ok": False, "shared_execution": False, "error": str(exc)}
     return {"ok": False, "error": f"config: {exc}"}
