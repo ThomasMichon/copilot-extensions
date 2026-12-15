@@ -1571,7 +1571,8 @@ _path_chain_unlinked() {
 }
 
 _has_valid_marketplace_manifest() {
-    local mp_dir="$1" manifest plugins_type p_name p_src first_prefix
+    local mp_dir="$1" manifest plugins_type p_name p_src entry_prefix entry_type idx seg has_part
+    local -a src_parts=()
     [[ -d "$mp_dir" && ! -e "$mp_dir/.changefiles" && ! -L "$mp_dir/.changefiles" ]] || return 1
     for rel in ".github/plugin/marketplace.json" ".claude-plugin/marketplace.json"; do
         manifest="$mp_dir/$rel"
@@ -1588,11 +1589,32 @@ _has_valid_marketplace_manifest() {
         [[ -f "$manifest" ]] || return 1
         plugins_type="$(json_optional_type_path "$manifest" plugins)"
         [[ "$plugins_type" == array ]] || return 1
-        first_prefix="$(path_join plugins 0)"
-        [[ "$(json_optional_type_path "$manifest" "$first_prefix")" == object ]] || return 1
-        json_optional_string_into p_name "$manifest" "$(path_join "$first_prefix" name)"
-        json_optional_string_into p_src "$manifest" "$(path_join "$first_prefix" source)"
-        [[ -n "$p_name" && -n "$p_src" && "$p_src" != /* && "$p_src" != *\\* && "$p_src" != *:* && "$p_src" != *..* ]] || return 1
+        idx=0
+        while true; do
+            entry_prefix="$(path_join plugins "$idx")"
+            entry_type="$(json_optional_type_path "$manifest" "$entry_prefix")"
+            if [[ -z "$entry_type" ]]; then
+                break
+            fi
+            [[ "$entry_type" == object ]] || return 1
+            json_optional_string_into p_name "$manifest" "$(path_join "$entry_prefix" name)"
+            json_optional_string_into p_src "$manifest" "$(path_join "$entry_prefix" source)"
+            [[ -n "${p_name//[[:space:]]/}" ]] || return 1
+            [[ -n "$p_src" && "$p_src" != [[:space:]]* && "$p_src" != *[[:space:]] ]] || return 1
+            [[ "$p_src" != /* && "$p_src" != *\\* && "$p_src" != *:* ]] || return 1
+            src_parts=()
+            IFS='/' read -r -a src_parts <<<"$p_src"
+            has_part=false
+            for seg in "${src_parts[@]}"; do
+                [[ "$seg" != ".." ]] || return 1
+                if [[ -n "$seg" && "$seg" != "." ]]; then
+                    has_part=true
+                fi
+            done
+            [[ "$has_part" == true ]] || return 1
+            idx=$((idx + 1))
+        done
+        ((idx > 0)) || return 1
         return 0
     done
     return 1
