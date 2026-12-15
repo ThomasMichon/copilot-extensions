@@ -38,7 +38,7 @@ from agent_index.indexing import provider_sources
 configure_utf8_stdio()
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable, Iterator
 
     from agent_index.chunking.base import Chunk
     from agent_index.engine.client import EngineClient
@@ -773,6 +773,7 @@ def _apply_source_manifest(
             path_index=path_index,
             reconcile_file=reconcile_file,
             stream_batch_size=config.stream_batch_size,
+            stream_yield_ms=getattr(config, "stream_yield_ms", 0.0),
             progress_cb=progress_cb,
             resume_since=resume_since,
             force=full,
@@ -862,7 +863,7 @@ def _crawl_source(
 
 
 def _embed_and_store_files(
-    files: list[FileEntry],
+    files: Iterable[FileEntry],
     *,
     multi_store: MultiModelStore,
     multi_clients: dict[str, EngineClient],
@@ -870,6 +871,7 @@ def _embed_and_store_files(
     path_index: PathIndex,
     reconcile_file: Callable[[str, str, set[str]], None],
     stream_batch_size: int = STREAM_BATCH_SIZE,
+    stream_yield_ms: float = 0.0,
     progress_cb: ProgressCallback | None = None,
     resume_since: float | None = None,
     force: bool = False,
@@ -950,19 +952,46 @@ def _embed_and_store_files(
         if progress_cb:
             progress_cb.batch_complete(total_stored, total_chunks)
 
-    batches = prepared.batches() if prepared is not None else file_batches(
-        files, path_index=path_index, model_profiles=model_profiles,
-        stream_batch_size=stream_batch_size, force=force, resume_since=resume_since,
-        chunker_revision=chunker_revision, progress_cb=progress_cb,
-    )
+    if (
+        isinstance(stream_yield_ms, bool)
+        or not isinstance(stream_yield_ms, (int, float))
+        or stream_yield_ms < 0.0
+        or stream_yield_ms != stream_yield_ms
+        or stream_yield_ms == float("inf")
+    ):
+        raise ValueError("stream_yield_ms must be a finite nonnegative number")
+    total_files_seen = 0
+
+    def _counting_files() -> Iterator[FileEntry]:
+        nonlocal total_files_seen
+        for entry in files:
+            total_files_seen += 1
+            yield entry
+
+    if prepared is not None:
+        if isinstance(files, (list, tuple)):
+            total_files_seen = len(files)
+        batches = prepared.batches()
+    else:
+        batches = file_batches(
+            _counting_files(), path_index=path_index, model_profiles=model_profiles,
+            stream_batch_size=stream_batch_size, force=force, resume_since=resume_since,
+            chunker_revision=chunker_revision, progress_cb=progress_cb,
+        )
+    flushed_batches = 0
     for planned in batches:
+        if flushed_batches > 0 and stream_yield_ms > 0.0:
+            if progress_cb:
+                progress_cb.check_cancelled()
+            time.sleep(stream_yield_ms / 1000.0)
         batch, pending = planned.chunks, planned.checkpoints
         total_chunks += len(batch)
         stored_files.update((source, path) for source, path, _hash, _count in pending)
         _flush()
+        flushed_batches += 1
 
     msg = f"  Embedded: {total_chunks} chunks generated, {total_stored} stored"
-    skipped = len(files) - len(stored_files)
+    skipped = max(0, total_files_seen - len(stored_files))
     if skipped:
         msg += f" ({skipped} compatible file checkpoints reused)"
     print(msg)
