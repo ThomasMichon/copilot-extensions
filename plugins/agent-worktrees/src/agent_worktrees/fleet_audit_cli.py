@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from types import ModuleType
 
 from . import config as cfg
 from . import output
@@ -13,12 +14,10 @@ from . import git_ops, obligations, prune, tracking
 from . import worktree_git_facts
 
 
-def _core():
+def _core() -> ModuleType:
     from . import __main__ as core
 
     return core
-
-
 
 
 def cmd_fleet_audit(args: argparse.Namespace) -> int:

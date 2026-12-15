@@ -171,7 +171,7 @@ def test_shared_refinements_preserve_disposition_and_freshness_fields(
     )
     monkeypatch.setattr(git_ops, "classify_worktree", lambda *args, **kwargs: raw)
     info = worktree_git_facts.compute(
-        record, repo=repo, fetch=True, active_paths=None, session_turns=4
+        record, repo=repo, fetch=True, active_paths=set(), session_turns=4
     )
     assert info == dataclasses.replace(raw, state=git_ops.WorktreeState(expected))
 
@@ -189,7 +189,7 @@ def test_missing_checkout_never_fetches(
         pytest.fail("missing checkout must not invoke git")
 
     monkeypatch.setattr(git_ops, "classify_worktree", no_git)
-    info = worktree_git_facts.compute(record, repo=repo, fetch=True, active_paths=None)
+    info = worktree_git_facts.compute(record, repo=repo, fetch=True, active_paths=set())
     assert info.state == git_ops.WorktreeState(expected)
 
 
@@ -241,7 +241,7 @@ def test_batch_preserves_tracking_override_compatibility(
         lambda rec, info: dataclasses.replace(info, state=git_ops.WorktreeState.WIP),
     )
     assert cli._classify_one_record(
-        record, repo=repo, active_paths=None
+        record, repo=repo, active_paths=set()
     ).state == git_ops.WorktreeState.WIP
 
 
@@ -319,7 +319,7 @@ def test_fetch_modes_legitimately_observe_different_remote_refs(
     record.worktree_path = str(checkout)
     tracking.save_record(record, record_path)
 
-    stale = cli._classify_one_record(record, repo=repo, active_paths=None)
+    stale = cli._classify_one_record(record, repo=repo, active_paths=set())
     fresh = worktree_status_compute.compute(project, record.worktree_id)["facts"]["git_state"]
     assert stale.behind == 0
     assert not stale.fetch_requested
