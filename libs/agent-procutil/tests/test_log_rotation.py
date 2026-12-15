@@ -43,10 +43,25 @@ def test_rotate_live_log_splits_and_bounds_multiple_backups(tmp_path: Path) -> N
 
 def test_rotate_live_log_backup_count_zero_truncates_without_backup(tmp_path: Path) -> None:
     log_path = tmp_path / "daemon.log"
+    (tmp_path / "daemon.log.1").write_bytes(b"old-1")
+    (tmp_path / "daemon.log.2").write_bytes(b"old-2")
     log_path.write_bytes(b"x" * 100)
     assert lr.rotate_live_log(log_path, max_bytes=50, backup_count=0, streams=()) is True
     assert log_path.stat().st_size == 0
     assert not (tmp_path / "daemon.log.1").exists()
+    assert not (tmp_path / "daemon.log.2").exists()
+
+
+def test_rotate_live_log_prunes_surplus_backups_when_count_decreases(tmp_path: Path) -> None:
+    log_path = tmp_path / "daemon.log"
+    (tmp_path / "daemon.log.1").write_bytes(b"gen-1")
+    (tmp_path / "daemon.log.2").write_bytes(b"gen-2")
+    (tmp_path / "daemon.log.3").write_bytes(b"gen-3")
+    log_path.write_bytes(b"N" * 80)
+    assert lr.rotate_live_log(log_path, max_bytes=50, backup_count=1, streams=()) is True
+    assert (tmp_path / "daemon.log.1").read_bytes() == b"N" * 50
+    assert not (tmp_path / "daemon.log.2").exists()
+    assert not (tmp_path / "daemon.log.3").exists()
 
 
 def test_rotate_live_log_caps_oversized_tail_snapshot(tmp_path: Path) -> None:
@@ -354,6 +369,47 @@ def test_windows_concurrent_launch_retries_past_exclusive_rotation_handle(
         releaser.join(timeout=5)
     assert opened == [b"ok"]
     assert log_path.read_bytes().endswith(b"concurrent-launch\n")
+
+
+def test_spawn_daemon_rotates_before_header_and_fails_open_on_rotation_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, declared_mock_daemon: Any,
+) -> None:
+    import io
+    from unittest.mock import Mock
+
+    seen: list[bytes] = []
+
+    def fake_popen(argv: Any, **kwargs: Any) -> Any:
+        proc = Mock()
+        proc.pid = 4242
+        return proc
+
+    import agent_procutil.daemon  # noqa: F401 -- import before monkeypatching subprocess.Popen
+
+    monkeypatch.setattr(pu.subprocess, "Popen", fake_popen)
+    monkeypatch.setenv("COPILOT_EXTENSIONS_TEST_CONTAINED", "1")
+    monkeypatch.setenv(lr.MAX_BYTES_ENV, "64")
+    monkeypatch.setenv(lr.BACKUP_COUNT_ENV, "2")
+
+    log_path = tmp_path / "svc.log"
+    log_path.write_bytes(b"X" * 120)
+    pu.spawn_daemon(["py"], cwd=tmp_path, log_path=log_path)
+    seen.append(log_path.read_bytes())
+    assert seen[0].startswith(b"20") and b"spawn_daemon" in seen[0]
+    assert b"X" * 64 not in seen[0]
+    assert (tmp_path / "svc.log.1").read_bytes() == b"X" * 64
+
+    # Rotation OSError must fail open and still allow daemon launch.
+    log_path2 = tmp_path / "svc2.log"
+    log_path2.write_bytes(b"Y" * 120)
+    monkeypatch.setattr(
+        lr, "_stage_tail_from_fd", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    pu.spawn_daemon(["py"], cwd=tmp_path, log_path=log_path2)
+    assert b"spawn_daemon" in log_path2.read_bytes()
+
+    # Descriptor-free stream wrapper must never raise AttributeError in rotate_open_daemon_log.
+    assert lr.rotate_open_daemon_log(log_path2, io.BytesIO()) is False
 
 
 def test_env_configuration_falls_back_on_invalid_values(monkeypatch: pytest.MonkeyPatch) -> None:

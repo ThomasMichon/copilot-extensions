@@ -154,6 +154,29 @@ def _is_symlink(path: Path) -> bool:
         return False
 
 
+def _prune_surplus_backups(log_path: Path, backup_count: int) -> None:
+    """Remove numbered ``.N`` backups above ``backup_count`` without following symlinks."""
+    prefix = f"{log_path.name}."
+    try:
+        entries = list(log_path.parent.iterdir())
+    except OSError:
+        return
+    for candidate in entries:
+        name = candidate.name
+        if not name.startswith(prefix):
+            continue
+        suffix = name[len(prefix):]
+        if not suffix.isdigit():
+            continue
+        if int(suffix) <= backup_count:
+            continue
+        if _is_plain_regular_file(candidate) is not None:
+            try:
+                candidate.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _shift_backups(log_path: Path, backup_count: int) -> bool:
     """Preflight all backup slots for symlinks before shifting ``.1``..``.(N-1)``."""
     for idx in range(1, backup_count + 1):
@@ -288,6 +311,7 @@ def rotate_daemon_log_before_open(
                     return False
                 os.replace(staged, path.with_name(f"{path.name}.1"))
                 staged = None
+            _prune_surplus_backups(path, backups)
             os.ftruncate(fd, 0)
             os.lseek(fd, 0, os.SEEK_SET)
             return True
@@ -305,13 +329,19 @@ def rotate_daemon_log_before_open(
                 pass
 
 
-def rotate_open_daemon_log(log_file: str | Path, stream: BinaryIO) -> bool:
+def rotate_open_daemon_log(log_file: str | Path, stream: Any) -> bool:
     """POSIX launch-time rotation on an already-tightened O_APPEND stream (fail-open)."""
     if sys.platform == "win32":
         return False
     try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return False
+    if not isinstance(fd, int) or fd < 0:
+        return False
+    try:
         limit = configured_max_bytes()
-        if os.fstat(stream.fileno()).st_size < limit:
+        if os.fstat(fd).st_size < limit:
             return False
         return rotate_live_log(log_file, max_bytes=limit, streams=(stream,))
     except OSError:
@@ -425,6 +455,7 @@ def _rotate_under_guard(
                 except OSError:
                     pass
             return False
+    _prune_surplus_backups(path, backups)
 
     truncated = False
     for fd in matched_fds:
