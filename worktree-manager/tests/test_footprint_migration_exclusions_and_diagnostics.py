@@ -245,7 +245,8 @@ def test_e33a_prepare_footprint_surfaces_stderr_and_bounds_long_output(
     secret_payload = (
         "Authorization: Bearer raw-bearer-secret\n"
         "ProfileError: https://user:supersecret@feed.example/simple "
-        'token=topsecret {"token": "json-secret-val"} {\'password\': \'dict-secret-val\'} '
+        'token=topsecret {"token": "json part1 part2"} {\'password\': \' leading secret\'} '
+        '{"secret": "escaped \\"inner\\" secretval"} '
         "gh=ghp_0123456789abcdef env=injected-env-secret"
     )
     env_with_secret = {"CUSTOM_FEED_TOKEN": "injected-env-secret"}
@@ -268,8 +269,11 @@ def test_e33a_prepare_footprint_surfaces_stderr_and_bounds_long_output(
             "raw-bearer-secret",
             "supersecret",
             "topsecret",
-            "json-secret-val",
-            "dict-secret-val",
+            "part1",
+            "part2",
+            "leading",
+            "inner",
+            "secretval",
             "ghp_0123456789abcdef",
             "injected-env-secret",
         ):
@@ -300,14 +304,14 @@ def test_e33a_prepare_local_footprint_surfaces_stderr_on_failure(
             "stderr": (
                 b"Authorization: Bearer local-bearer-secret\n"
                 b'RuntimeError: missing local wheel from https://acct:localpass@feed.example/idx '
-                b'token=localtok {"token": "local-json-secret"} {\'password\': \'local-dict-secret\'}\n'
+                b'token=localtok {"token": "local partA partB"} {\'password\': \' locallead\'}\n'
             ),
         },
         {
             "output": (
                 "Authorization: Bearer local-bearer-secret\n"
                 'RuntimeError: missing local wheel from https://acct:localpass@feed.example/idx '
-                'token=localtok {"token": "local-json-secret"} {\'password\': \'local-dict-secret\'}\n'
+                'token=localtok {"token": "local partA partB"} {\'password\': \' locallead\'}\n'
             ),
             "stderr": "",
         },
@@ -341,7 +345,7 @@ def test_e33a_prepare_local_footprint_surfaces_stderr_on_failure(
         assert "feed.example/idx" in message
         for leaked in (
             "local-bearer-secret", "localpass", "localtok",
-            "local-json-secret", "local-dict-secret",
+            "partA", "partB", "locallead",
         ):
             assert leaked not in message, (leaked, message)
         assert raised.value.__cause__ is cause
