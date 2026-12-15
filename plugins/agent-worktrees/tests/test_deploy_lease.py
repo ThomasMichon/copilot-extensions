@@ -554,7 +554,7 @@ def test_post_journal_recheck_strict_release_isolated_promote_and_overlay_retire
     )
     # Stamp overlay while wt-a lease is active.
     sync_active = pfo.sync_checkout_overlay(checkout, suite_root=suite_root, ensure_trust=False)
-    assert sync_active["action"] == "updated"
+    assert sync_active["action"] == "stamped"
     stamped = json.loads(settings_local.read_text(encoding="utf-8"))
     assert "copilot-extensions" in stamped["extraKnownMarketplaces"]
     assert stamped["customKey"] == "keep-me"
