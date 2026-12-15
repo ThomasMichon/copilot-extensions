@@ -663,6 +663,17 @@ def _sync_auto_open_tabs(
     opened_count = 0
     newly_opened: dict[tuple[str, str], bool] = {}
     if filtered_open or plan.update_titles:
+        active_pane_by_window: dict[int | None, int] = {}
+        fallback_active_pane: int | None = None
+        if filtered_open:
+            for pane in panes:
+                if pane.get("is_active") is True and type(pane.get("pane_id")) is int:
+                    pid = pane["pane_id"]
+                    raw_wid = pane.get("window_id")
+                    wid = raw_wid if type(raw_wid) is int else None
+                    active_pane_by_window.setdefault(wid, pid)
+                    if fallback_active_pane is None:
+                        fallback_active_pane = pid
         filtered_plan = terminal_bridge.TabReconcilePlan(
             open_background_mux=filtered_open,
             open_parked_recovery=(),
@@ -674,8 +685,8 @@ def _sync_auto_open_tabs(
         outcome = terminal_bridge.apply_tab_reconcile(
             filtered_plan, project=project, dry_run=False, terminal_caller=terminal_caller,
         )
+        raw_errors = outcome.get("errors")
         if terminal_state is not None:
-            raw_errors = outcome.get("errors")
             terminal_state["had_errors"] = bool(
                 outcome.get("ok") is not True
                 or (isinstance(raw_errors, list) and len(raw_errors) > 0)
@@ -684,16 +695,35 @@ def _sync_auto_open_tabs(
             (str(item.get("origin_env_id") or "").strip().lower(), str(item.get("worktree_id") or "").strip()): bool(item.get("is_local", True))
             for item in filtered_open
         }
+        affected_windows: set[int | None] = set()
         raw_applied = outcome.get("applied")
         if isinstance(raw_applied, list):
             for rec in raw_applied:
                 if isinstance(rec, Mapping) and rec.get("action") == "background-mux":
                     opened_count += 1
+                    raw_rec_wid = rec.get("window_id")
+                    affected_windows.add(raw_rec_wid if type(raw_rec_wid) is int else None)
                     wt_opened = str(rec.get("worktree_id") or "").strip()
                     origin_opened = str(rec.get("origin_env_id") or "").strip().lower()
                     if wt_opened:
                         pair = (origin_opened, wt_opened)
                         newly_opened[pair] = planned_locality.get(pair, True)
+        open_errored = isinstance(raw_errors, list) and any(
+            isinstance(err, Mapping) and err.get("action") == "background-mux"
+            for err in raw_errors
+        )
+        if filtered_open and fallback_active_pane is not None and (opened_count > 0 or open_errored):
+            if open_errored and not affected_windows:
+                affected_windows.add(None)
+            restored: set[int] = set()
+            for wid in affected_windows:
+                restore_pid = active_pane_by_window.get(wid, fallback_active_pane)
+                if restore_pid is not None and restore_pid not in restored:
+                    restored.add(restore_pid)
+                    try:
+                        terminal_caller({"op": "focus", "pane_id": restore_pid})
+                    except Exception:
+                        pass
     # Preserve last-open history for targets whose snapshot source is temporarily unavailable
     # so a tab closed during an outage is still recognized as manually closed on recovery.
     retained_unavailable = {

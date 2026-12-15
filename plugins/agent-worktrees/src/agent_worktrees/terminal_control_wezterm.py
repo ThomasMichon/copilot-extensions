@@ -746,13 +746,23 @@ class WezTermCliBackend:
                     raise
                 retry_sock, retry_inc, _ = self._select_socket()
                 if not self._is_gui_socket(retry_sock) and can_cold_launch_gui:
-                    try:
-                        cold_result = self._spawn_into_cold_gui(subargs=cold_gui_subargs, deadline=deadline)
-                    except TerminalControlError:
-                        self._dead_sockets.discard(failed_inc)
-                        raise
-                    if cold_result is not None:
-                        raw_out, creating_inc, pinned_env = cold_result
+                    rem_guis = [c for c in self._discover_candidate_sockets() if self._is_gui_socket(c)]
+                    if len(rem_guis) >= 2:
+                        try:
+                            reused_retry = self._probe_existing_gui_sockets(deadline=deadline)
+                        except TerminalControlError:
+                            self._dead_sockets.discard(failed_inc)
+                            raise
+                        if reused_retry is not None:
+                            retry_sock, retry_inc = reused_retry
+                    if not self._is_gui_socket(retry_sock):
+                        try:
+                            cold_result = self._spawn_into_cold_gui(subargs=cold_gui_subargs, deadline=deadline)
+                        except TerminalControlError:
+                            self._dead_sockets.discard(failed_inc)
+                            raise
+                        if cold_result is not None:
+                            raw_out, creating_inc, pinned_env = cold_result
                 if raw_out is None:
                     retry_env = dict(os.environ)
                     if retry_sock is not None:
