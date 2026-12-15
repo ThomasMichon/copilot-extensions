@@ -38,13 +38,9 @@ def mark_startup_reattach_pending(facade: CoreV2SessionFacade) -> None:
 
 
 def sync_effective_state(facade: CoreV2SessionFacade, snap: Any) -> SessionState:
-    """Preserve durable ``RUNNING`` while adopted, and record retirement on launch replacement."""
+    """Preserve durable ``RUNNING`` while adopted, and record launch bindings on change."""
     existing = facade._registry.get(snap.session_id)
-    if (
-        existing is not None
-        and snap.launch_id
-        and snap.launch_id != existing.launch_id
-    ):
+    if snap.launch_id and (existing is None or snap.launch_id != existing.launch_id):
         facade._event_log_for(snap.session_id).append(
             "host_launch_bound", {"launch_id": snap.launch_id},
         )
@@ -209,7 +205,12 @@ async def complete_reattached_host_adoption(
     facade._reattach_pending.add(sid)
     acp_sid: str | None = None
     driver = actor.driver
-    if driver is None or (timeout is not None and timeout <= 0.0):
+    stop_seq = facade._stop_seqs().get(sid, 0)
+    if (
+        driver is None
+        or facade._is_stopping(sid, actor=actor)
+        or (timeout is not None and timeout <= 0.0)
+    ):
         return None, False
     in_progress: set[str] = facade.__dict__.setdefault("_adoptions_in_progress", set())
     in_progress.add(sid)
@@ -220,8 +221,16 @@ async def complete_reattached_host_adoption(
         return None, False
     finally:
         in_progress.discard(sid)
-    client = getattr(actor.driver, "acp_client", None) if actor.driver is not None else None
-    if actor.driver is None or (hasattr(actor.driver, "acp_client") and client is None):
+    cur_actor = facade._engine.get_actor(sid)
+    if (
+        cur_actor is not actor
+        or actor.driver is not driver
+        or facade._stop_seqs().get(sid, 0) != stop_seq
+        or facade._is_stopping(sid, actor=actor)
+    ):
+        return None, False
+    client = getattr(driver, "acp_client", None)
+    if hasattr(driver, "acp_client") and client is None:
         return acp_sid, False
     if client is not None:
         with contextlib.suppress(Exception):
@@ -261,22 +270,36 @@ async def inspect_adopted_hosts_due(
 
         try:
             eff_actor = await facade._ensure_actor_for_record(rec)
+            retry_stop_seq = facade._stop_seqs().get(sid, 0)
             with v2_resume_placement_guard(facade, rec, actor=eff_actor):
                 snap = await eff_actor.try_reattach(passive=True)
                 if snap is not None:
+                    reattached_driver = eff_actor.driver
                     acp_sid, adopted_ok = await complete_reattached_host_adoption(
                         facade, sid, eff_actor, rec.acp_session_id,
                     )
+                    if (
+                        facade._engine.get_actor(sid) is not eff_actor
+                        or eff_actor.driver is not reattached_driver
+                        or facade._stop_seqs().get(sid, 0) != retry_stop_seq
+                        or facade._is_stopping(sid, actor=eff_actor)
+                    ):
+                        return None, None, None
                     facade._sync_record(eff_actor.snapshot(), acp_session_id=acp_sid)
                     if not adopted_ok:
-                        return None, eff_actor, eff_actor.driver
-                    probed_driver = eff_actor.driver
+                        return None, eff_actor, reattached_driver
                     return (
                         await probe_adopted_turn_state(facade, sid, eff_actor),
                         eff_actor,
-                        probed_driver,
+                        reattached_driver,
                     )
-                if eff_actor.snapshot().state is SessionState.STOPPED:
+                if (
+                    eff_actor.last_reattach_absent
+                    and eff_actor.snapshot().state is SessionState.STOPPED
+                    and facade._engine.get_actor(sid) is eff_actor
+                    and facade._stop_seqs().get(sid, 0) == retry_stop_seq
+                    and not facade._is_stopping(sid, actor=eff_actor)
+                ):
                     facade._event_log_for(sid).append("host_child_retired", {"reason": "host_absent"})
                     facade._sync_record(eff_actor.snapshot())
                     return False, eff_actor, eff_actor.driver

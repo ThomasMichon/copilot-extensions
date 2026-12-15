@@ -114,6 +114,7 @@ class _SessionActorLifecycleMixin:
                 await actor._close_local_connection()
                 actor._state = SessionState.STOPPED
                 actor._confirmed_stopped = False
+                actor._last_reattach_absent = False
         finally:
             actor._active_detaches -= 1
             if not actor.is_stopping:
@@ -238,6 +239,7 @@ class _SessionActorLifecycleMixin:
         actor._registration = None
         actor._launch_id = None
         actor._last_error = None
+        actor._last_reattach_absent = False
         actor._confirmed_stopped = not actor._ensure_lock.locked()
         return actor.snapshot()
 

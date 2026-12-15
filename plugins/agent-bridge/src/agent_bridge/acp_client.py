@@ -342,7 +342,6 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         # In-process async activity tracking (background sub-agents, attached
         # background shells, and native scheduled prompts). See session_activity.
         self._activity = SessionActivityTracker(self._emit)
-        self._background_tasks: dict[str, str] = self._activity.background_tasks
         # Sub-agent attribution from Copilot's raw session-event feed.
         self._subagent_attr = SubagentAttribution(
             self._emit, lambda: not (self._loading_session and self._suppress_replay),
@@ -484,6 +483,14 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         self._transport_lost_event.set()
         if first_notice:
             self._emit("host_child_exit", {"exit_code": exit_code})
+
+    @property
+    def _background_tasks(self) -> dict[str, str]:
+        return self._activity.background_tasks
+
+    @_background_tasks.setter
+    def _background_tasks(self, value: dict[str, str]) -> None:
+        self._activity.background_tasks = value
 
     @property
     def active_background_tasks(self) -> list[str]:

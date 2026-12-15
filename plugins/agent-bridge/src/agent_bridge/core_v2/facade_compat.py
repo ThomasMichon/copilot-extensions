@@ -328,7 +328,8 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 or facade._registry.peek_next_admitted_turn(sid) is not None
                 or bool(facade._registry.list_pending_receipt_turns(sid))
                 or sid in facade._adopted_hosts
-                or (actor is not None and bool(facade._active_background_tasks(actor)))
+                or sid in facade._reattach_pending
+                or bool(facade._active_async_busy_items(sid, actor))
             )
 
         for rec in facade._registry.list_all():

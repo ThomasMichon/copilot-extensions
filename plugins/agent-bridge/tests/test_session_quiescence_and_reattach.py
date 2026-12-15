@@ -283,6 +283,7 @@ def _emit_settled_tool(
     title: str,
     raw_input: Any = None,
     output_text: str = "",
+    raw_output: Any = None,
     status: Literal["pending", "in_progress", "completed", "failed"] = "completed",
 ) -> None:
     client._handle_session_update(ToolCallStart(
@@ -297,7 +298,7 @@ def _emit_settled_tool(
         session_update="tool_call_update",
         tool_call_id=tool_call_id,
         status=status,
-        raw_output=output_text,
+        raw_output=output_text if raw_output is None else raw_output,
     ))
 
 
@@ -905,4 +906,177 @@ async def test_round2_guards_placement_incomplete_connect_reap_resume_legacy_his
     rt_actor._driver = _FlakyConnectDriver(ConnectedHost(HostRegistration(sid_rt, _LAUNCH_A, 52010, 4250, 10, _BOOT_ID), DirectTunnel("127.0.0.1", 52010), _Attachment(client=host)))
     await f_rt._adopt_if_reattached(sid_rt, rt_actor, acp_session_id=f"acp-{sid_rt}")
     assert sid_rt in f_rt._reattach_pending
+    db.close()
+
+
+def test_round7_display_title_shells_schedule_list_reconcile_and_bg_alias() -> None:
+    """Covers custom ACP display titles, schedule list add/remove reconcile, and _background_tasks alias."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    client = AcpClient(on_event=lambda k, d: events.append((k, d)))
+
+    # Custom ACP display title ("Build") with canonical shell raw_input is tracked; view is rejected.
+    _emit_settled_tool(
+        client, tool_call_id="sh-build-1", title="Build",
+        raw_input={"command": "make -j", "mode": "async"},
+        output_text="Command started in background with shellId: sh-build",
+    )
+    _emit_settled_tool(
+        client, tool_call_id="view-fake", title="view",
+        raw_input={"path": "notes.txt"},
+        output_text="Command started in background with shellId: sh-fake",
+    )
+    assert client.active_background_shells == ["sh-build"]
+    _emit_settled_tool(
+        client, tool_call_id="sh-build-done", title="Wait for build",
+        raw_input={"shellId": "sh-build", "delay": 5},
+        output_text="ok\n<shellId: sh-build completed with exit code 0>",
+    )
+    assert client.active_background_shells == []
+
+    # manage_schedule(list) reconciles BOTH additions (7) and removals (9) with durable events.
+    _emit_settled_tool(
+        client, tool_call_id="sc-9", title="manage_schedule",
+        raw_input={"action": "create", "interval": "5m", "prompt": "p"},
+        raw_output={"id": 9},
+    )
+    assert client.active_schedules == ["9"]
+    events.clear()
+    _emit_settled_tool(
+        client, tool_call_id="sc-list-1", title="manage_schedule",
+        raw_input={"action": "list"},
+        raw_output={"schedules": [{"id": 7}]},
+    )
+    assert client.active_schedules == ["7"]
+    assert ("schedule_stopped", {"schedule_id": "9", "active_schedules": []}) in events
+    assert any(k == "schedule_started" and d.get("schedule_id") == "7" for k, d in events)
+
+    # Assigning client._background_tasks keeps _activity.background_tasks synchronized.
+    client._background_tasks = {"agent-restored": "tc-0"}
+    assert client.active_background_tasks == ["agent-restored"]
+    assert client._activity.background_tasks is client._background_tasks
+
+
+@pytest.mark.asyncio
+async def test_round7_reattach_unreachable_driver_swap_and_legacy_restore(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Covers unreachable STOPPED non-retirement, concurrent driver swap during adoption, and legacy reattach restore."""
+    import asyncio as _asyncio
+    from agent_bridge.core_v2.adopted_reconcile import complete_reattached_host_adoption
+    from agent_bridge.core_v2.transports import TransportUnavailableError
+    from agent_bridge.events import EventLog
+    from agent_bridge.session_manager import Session, SessionManager
+    from agent_bridge.transport import SpawnTarget
+
+    # 1. Recoverable STOPPED record with UNREACHABLE venue MUST NOT record host_child_retired!
+    db = Database(tmp_path / "r7.db")
+    reg = SessionRegistryStore(tmp_path / "reg_r7.db")
+    sid_unr = "v2-stopped-unreachable"
+    _seed_record(reg, tmp_path, sid_unr, state=SessionState.STOPPED, bg_recovery=True)
+    host = _InspectableHost(turn_in_flight=False, turn_tracking_reliable=True)
+
+    class _UnreachableTransport(_Transport):
+        async def list_registrations(self, session_id: str) -> list[HostRegistration]:
+            raise TransportUnavailableError("venue unreachable")
+
+    f_unr = _make_facade(tmp_path, reg, host, _UnreachableTransport(), db=db)
+    f_unr._event_log_for(sid_unr).append("background_shell_started", {"shell_id": "sh-keep", "tool_call_id": "t1"})
+    f_unr.mark_startup_reattach_pending()
+    assert await f_unr.reattach_session_hosts(remote_recovery_timeout=0.5) == 0
+    assert sid_unr in f_unr._reattach_pending
+    assert not any(ev.event == "host_child_retired" for ev in f_unr._event_log_for(sid_unr).get_events(0))
+
+    # 2. Concurrent driver replacement during complete_reattached_host_adoption MUST NOT touch replacement or clear pending!
+    sid_sw = "v2-adopt-swap"
+    _seed_record(reg, tmp_path, sid_sw, state=SessionState.IDLE, bg_recovery=True)
+    t_sw = _Transport(live_regs=[HostRegistration(sid_sw, _LAUNCH_A, 52020, 4260, 10, _BOOT_ID)])
+    entered, release = _asyncio.Event(), _asyncio.Event()
+    replacement_client = AcpClient()
+
+    class _BlockingConnectDriver(_FakeDriver):
+        async def connect(self, *, adopt: bool = False) -> str:
+            entered.set()
+            await release.wait()
+            return await super().connect(adopt=adopt)
+
+    async def _att(_h: str, _p: int, _r: HostRegistration, _t: Any) -> _Attachment:
+        return _Attachment(client=host)
+
+    eng_sw = SessionEngine(
+        tmp_path / "ops_sw.db",
+        reconciler=RegistrationReconciler(attach_fn=_att),
+        driver_factory=lambda c: _BlockingConnectDriver(c),
+    )
+    f_sw = CoreV2SessionFacade(
+        legacy_manager=_LegacyStub(), engine=eng_sw, registry=reg,
+        transport_factory=lambda _s, _m: t_sw, enabled=True,
+    )
+    f_sw._event_log_for(sid_sw).append("background_shell_started", {"shell_id": "sh-stale", "tool_call_id": "s1"})
+    actor_sw = await f_sw._ensure_actor_for_record(reg.get(sid_sw))  # type: ignore[arg-type]
+    assert await actor_sw.try_reattach(passive=True) is not None
+    adopt_task = _asyncio.create_task(
+        complete_reattached_host_adoption(f_sw, sid_sw, actor_sw, f"acp-{sid_sw}")
+    )
+    await _asyncio.wait_for(entered.wait(), timeout=2.0)
+    actor_sw._driver = types.SimpleNamespace(acp_client=replacement_client)
+    release.set()
+    _acp, ok = await adopt_task
+    assert ok is False
+    assert sid_sw in f_sw._reattach_pending
+    assert replacement_client.active_background_shells == []
+
+    # 3. Legacy session_host_reattach._reattach_one restores durable shell & schedule activity before publish!
+    from agent_remote_driver.session_host.client import SessionHostClient
+    from agent_bridge.session_host import acp_adapter
+
+    mgr = SessionManager(db, defer_rehydrate=True)
+    sid_leg = "legacy-reattach-act"
+    target = SpawnTarget(type="local", cwd=str(tmp_path))
+    db.create_session(sid_leg, sid_leg, None, str(tmp_path), "local", "idle", 100.0, target_json=target.to_json(), acp_session_id="acp-leg")
+    sess = Session(session_id=sid_leg, name=sid_leg, target=target)
+    sess.acp_session_id = "acp-leg"
+    sess.event_log = EventLog.from_db(db, sid_leg)
+    sess.event_log.append("background_shell_started", {"shell_id": "sh-leg", "tool_call_id": "l1"})
+    sess.event_log.append("schedule_started", {"schedule_id": "44", "tool_call_id": "l2"})
+    sess.status = SessionStatus.STOPPED
+    mgr._sessions[sid_leg] = sess
+
+    class _DummySock:
+        async def attach(self, _c: int, nonce: bytes = b"") -> Any:
+            return types.SimpleNamespace(child_pid=9999)
+        async def close(self) -> None:
+            return None
+
+    class _DummyStreams:
+        reader = None
+        writer = None
+        child_exit_code = None
+        on_transport_lost = None
+        on_child_exit = None
+        async def aclose(self) -> None:
+            return None
+
+    async def _fake_connect(*_a: Any, **_kw: Any) -> _DummySock:
+        return _DummySock()
+
+    async def _fake_open(_s: Any) -> _DummyStreams:
+        return _DummyStreams()
+
+    async def _fake_start_streams(self: AcpClient, *_a: Any, **_kw: Any) -> None:
+        self._host_mode = True
+        self._host_transport_alive = True
+
+    monkeypatch.setattr(SessionHostClient, "connect", staticmethod(_fake_connect))
+    monkeypatch.setattr(acp_adapter, "open_acp_streams", _fake_open)
+    monkeypatch.setattr(AcpClient, "start_streams", _fake_start_streams)
+    monkeypatch.setattr(mgr, "_ensure_forward", lambda *_a, **_kw: _asyncio.sleep(0))
+    rec_leg = types.SimpleNamespace(
+        session_id=sid_leg, port=52030, host_pid=8888, child_pid=9999,
+        nonce="", boundary="local", endpoint="", extra={"unreapable": True},
+    )
+    assert await mgr._reattach_one(rec_leg, sess, new_status=SessionStatus.IDLE) is True
+    assert sess.client is not None
+    assert sess.client.active_background_shells == ["sh-leg"]
+    assert sess.client.active_schedules == ["44"]
     db.close()

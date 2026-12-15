@@ -202,6 +202,10 @@ class _SessionHostReattachMixin:
             from .privileged_plugins import restore_host_launch
 
             restore_host_launch(session, rec, client)
+            if session.event_log is not None:
+                from .session_activity import restore_client_activity_from_event_log
+
+                restore_client_activity_from_event_log(client, session.event_log)
             if retained_check is None:
                 # Retained completion keeps its record unchanged (it was
                 # registered with its posture).

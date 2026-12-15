@@ -15,6 +15,7 @@ Separates two orthogonal concepts that callers frequently conflate:
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Callable, Mapping
@@ -38,6 +39,12 @@ _SHELL_STATUS_TOOLS = frozenset({
     "bash", "powershell", "pwsh", "shell", "run_in_terminal",
     "read_bash", "read_powershell", "list_bash", "list_powershell",
     "stop_bash", "stop_powershell",
+})
+_NON_SHELL_TOOLS = frozenset({
+    "view", "read", "grep", "glob", "edit", "create",
+    "task", "read_agent", "write_agent", "stop_agent", "list_agents",
+    "manage_schedule", "sql", "web_fetch", "web_search", "ask_user",
+    "skill", "session_artifacts", "session_history",
 })
 
 # Harness-emitted shell lifecycle markers appear ONLY as exact single-line
@@ -79,21 +86,38 @@ def _tool_token(tool_title: str) -> str:
     return stripped.split()[0].split(":")[0].split("/")[-1]
 
 
+def _has_shell_launch_input(raw_input: Any) -> bool:
+    return (
+        isinstance(raw_input, Mapping)
+        and isinstance(raw_input.get("command"), str)
+        and raw_input.get("mode") in {None, "async", "sync"}
+    )
+
+
+def _has_shell_control_input(raw_input: Any) -> bool:
+    return (
+        isinstance(raw_input, Mapping)
+        and isinstance(raw_input.get("shellId"), str)
+        and "command" not in raw_input
+    )
+
+
 def _is_shell_launch_tool(tool_title: str, raw_input: Any) -> bool:
     tok = _tool_token(tool_title)
-    if tok:
-        return tok in _SHELL_LAUNCH_TOOLS
-    return isinstance(raw_input, Mapping) and "command" in raw_input and raw_input.get("mode") in {"async", "sync"}
+    if tok in _SHELL_LAUNCH_TOOLS:
+        return True
+    if tok in _NON_SHELL_TOOLS or tok in _BG_SHELL_STATUS_TOOLS_ONLY:
+        return False
+    return _has_shell_launch_input(raw_input)
 
 
 def _is_shell_tool(tool_title: str, raw_input: Any) -> bool:
     tok = _tool_token(tool_title)
-    if tok:
-        return tok in _SHELL_STATUS_TOOLS
-    return isinstance(raw_input, Mapping) and (
-        isinstance(raw_input.get("shellId"), str)
-        or ("command" in raw_input and raw_input.get("mode") in {"async", "sync"})
-    )
+    if tok in _SHELL_STATUS_TOOLS:
+        return True
+    if tok in _NON_SHELL_TOOLS:
+        return False
+    return _has_shell_control_input(raw_input) or _has_shell_launch_input(raw_input)
 
 # -- Native scheduled prompt (manage_schedule) detection ---------------------
 
@@ -128,19 +152,58 @@ def _unwrap_tool_text(content: list[str] | None, raw_output: Any) -> str:
     return "\n".join(parts)
 
 
-def _is_empty_schedule_list(text: str, raw_output: Any) -> bool:
-    """Return True only when a ``manage_schedule(list)`` result is explicitly empty."""
+def _ids_from_schedule_list(items: list[Any]) -> set[str] | None:
+    if not items:
+        return set()
+    ids: set[str] = set()
+    for item in items:
+        raw_id: Any = item.get("id") if isinstance(item, Mapping) else item
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+            ids.add(str(raw_id))
+        elif isinstance(raw_id, str) and raw_id.strip():
+            ids.add(raw_id.strip())
+        else:
+            return None
+    return ids
+
+
+def _parse_schedule_list_ids(text: str, raw_output: Any) -> set[str] | None:
+    """Parse active schedule IDs from a ``manage_schedule(list)`` response, or ``None`` if unrecognized."""
     if isinstance(raw_output, list):
-        return len(raw_output) == 0
+        return _ids_from_schedule_list(raw_output)
     if isinstance(raw_output, Mapping):
         for key in ("schedules", "items", "active_schedules"):
             val = raw_output.get(key)
             if isinstance(val, list):
-                return len(val) == 0
-        if "id" in raw_output or "prompt" in raw_output:
-            return False
+                return _ids_from_schedule_list(val)
     stripped = text.strip()
-    return bool(stripped and _NO_ACTIVE_SCHEDULES_FULL_RE.match(stripped))
+    if not stripped:
+        return None
+    if _NO_ACTIVE_SCHEDULES_FULL_RE.match(stripped):
+        return set()
+    if stripped.startswith(("[", "{")):
+        try:
+            parsed = json.loads(stripped)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, list):
+            return _ids_from_schedule_list(parsed)
+        if isinstance(parsed, Mapping):
+            for key in ("schedules", "items", "active_schedules"):
+                val = parsed.get(key)
+                if isinstance(val, list):
+                    return _ids_from_schedule_list(val)
+    found: set[str] = set()
+    for pat in _SCHEDULE_ID_RES:
+        for m in pat.finditer(text):
+            found.add(m.group(1))
+    return found if found else None
+
+
+def _is_empty_schedule_list(text: str, raw_output: Any) -> bool:
+    """Return True only when a ``manage_schedule(list)`` result is explicitly empty."""
+    parsed = _parse_schedule_list_ids(text, raw_output)
+    return parsed is not None and len(parsed) == 0
 
 
 def _extract_schedule_id(text: str, raw_input: Any, raw_output: Any = None) -> str | None:
@@ -159,12 +222,14 @@ def _extract_schedule_id(text: str, raw_input: Any, raw_output: Any = None) -> s
 
 
 def _is_schedule_tool(tool_title: str, raw_input: Any) -> bool:
-    if "manage_schedule" in tool_title.lower():
+    lower = tool_title.lower()
+    if "manage_schedule" in lower:
         return True
     if isinstance(raw_input, Mapping):
         action = str(raw_input.get("action") or "").strip().lower()
-        if action in {"create", "stop", "list", "wakeup"} and any(
-            k in raw_input for k in ("interval", "cron", "delaySeconds", "prompt")
+        if action in {"create", "stop", "list", "wakeup"} and (
+            "schedule" in lower
+            or any(k in raw_input for k in ("interval", "cron", "delaySeconds", "prompt"))
         ):
             return True
     return False
@@ -244,7 +309,10 @@ class SessionActivityTracker:
                         active_launch_id = lid
                 elif kind in {"host_child_exit", "host_child_retired"} or (
                     kind == "session_state_changed"
-                    and str(data.get("status") or "").lower() in {"ended", "failed"}
+                    and (
+                        str(data.get("status") or "").lower() in {"ended", "failed"}
+                        or data.get("host_child_exited") is True
+                    )
                 ):
                     self.clear()
                     starts.clear()
@@ -461,7 +529,11 @@ class SessionActivityTracker:
         # of shell-control/read tools (never interior command stdout from `bash`).
         done_ids: set[str] = set()
         tok = _tool_token(tool_title)
-        if last_line and (tok in _BG_SHELL_STATUS_TOOLS_ONLY or _is_stop_shell_tool(tool_title, raw_input)):
+        if last_line and (
+            tok in _BG_SHELL_STATUS_TOOLS_ONLY
+            or _is_stop_shell_tool(tool_title, raw_input)
+            or _has_shell_control_input(raw_input)
+        ):
             if m := _BG_SHELL_DONE_LINE_RE.match(last_line):
                 done_ids.add(m.group(1))
             if m := _BG_SHELL_STOPPED_LINE_RE.match(last_line):
@@ -511,13 +583,24 @@ class SessionActivityTracker:
                     "schedule_id": stop_id,
                     "active_schedules": self.active_schedule_ids,
                 })
-        elif action == "list" and not failed and _is_empty_schedule_list(text, raw_output):
-            if self.active_schedules:
-                self.active_schedules.clear()
-                self._emit("schedule_stopped", {
-                    "schedule_id": None,
-                    "active_schedules": [],
-                })
+        elif action == "list" and not failed:
+            listed = _parse_schedule_list_ids(text, raw_output)
+            if listed is not None:
+                for sc_id in sorted(set(self.active_schedules) - listed):
+                    self.active_schedules.pop(sc_id, None)
+                    log.info("native schedule no longer active (list reconcile): %s", sc_id)
+                    self._emit("schedule_stopped", {
+                        "schedule_id": sc_id,
+                        "active_schedules": self.active_schedule_ids,
+                    })
+                for sc_id in sorted(listed - set(self.active_schedules)):
+                    self.active_schedules[sc_id] = tool_call_id
+                    log.info("native schedule discovered (list reconcile): %s", sc_id)
+                    self._emit("schedule_started", {
+                        "schedule_id": sc_id,
+                        "tool_call_id": tool_call_id,
+                        "active_schedules": self.active_schedule_ids,
+                    })
 
 
 def active_status_subscriptions(

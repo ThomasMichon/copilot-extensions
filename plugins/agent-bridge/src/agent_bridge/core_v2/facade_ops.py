@@ -270,11 +270,11 @@ class _FacadeOpsMixin:
             probe_adopted_turn_state,
         )
 
+        if session_id in facade._reattach_pending:
+            return True
         if actor.snapshot().state is SessionState.STOPPED:
             clear_adopted_turn_mark(facade, session_id)
             return False
-        if session_id in facade._reattach_pending:
-            return True
         stop_seq = facade._stop_seqs().get(session_id, 0)
         client = getattr(driver, "acp_client", None) if driver is not None else None
         if not has_unsettled_adopted_turn(facade, session_id, client=client):
@@ -577,6 +577,7 @@ class _FacadeOpsMixin:
                 from agent_bridge.placement_resume import v2_resume_placement_guard
 
                 actor = await facade._ensure_actor_for_record(record)
+                stop_seq = facade._stop_seqs().get(sid, 0)
                 guard = (
                     v2_resume_placement_guard(facade, record, actor=actor)
                     if claim_hosts
@@ -588,16 +589,30 @@ class _FacadeOpsMixin:
                         timeout=remaining,
                     )
                     if snap is None:
-                        if actor.snapshot().state is SessionState.STOPPED:
+                        if (
+                            actor.last_reattach_absent
+                            and actor.snapshot().state is SessionState.STOPPED
+                            and facade._engine.get_actor(sid) is actor
+                            and facade._stop_seqs().get(sid, 0) == stop_seq
+                            and not facade._is_stopping(sid, actor=actor)
+                        ):
                             facade._event_log_for(sid).append("host_child_retired", {"reason": "host_absent"})
                             facade._reattach_pending.discard(sid)
                             facade._adopted_hosts.discard(sid)
                         raise RuntimeError("v2 reattach not attached")
                     from .adopted_reconcile import complete_reattached_host_adoption
 
+                    reattached_driver = actor.driver
                     acp_sid, _adopted_ok = await complete_reattached_host_adoption(
                         facade, sid, actor, record.acp_session_id, timeout=deadline - _monotonic(),
                     )
+                    if (
+                        facade._engine.get_actor(sid) is not actor
+                        or actor.driver is not reattached_driver
+                        or facade._stop_seqs().get(sid, 0) != stop_seq
+                        or facade._is_stopping(sid, actor=actor)
+                    ):
+                        return False
                     facade._sync_record(actor.snapshot(), acp_session_id=acp_sid)
                 facade._reconcile_pending_receipt_turns(sid)
                 facade._schedule_pending_drain(sid)
@@ -812,7 +827,8 @@ class _FacadeOpsMixin:
                 or (actor is None and record.state is SessionState.RUNNING)
                 or facade._has_active_turn_task(sid)
                 or sid in facade._adopted_hosts
-                or bool(facade._active_background_tasks(actor))
+                or sid in facade._reattach_pending
+                or bool(facade._active_async_busy_items(sid, actor))
                 or (
                     record.venue_id != "local"
                     and (
