@@ -30,6 +30,7 @@ LOCAL_MANIFEST_SCHEMA = "copilot-extensions.promoted-footprint"
 LOCAL_MANIFEST_VERSION = 1
 MAX_METADATA_BYTES = 1 << 20
 OVERRIDE_ENV = "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT"
+OVERRIDE_DISABLE_ENV = "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE"
 OVERRIDE_FILE_NAME = "promoted-footprint-override.json"
 OVERRIDE_SCHEMA = "copilot-extensions.promoted-footprint-override"
 OVERRIDE_VERSION = 1
@@ -951,6 +952,8 @@ def resolve_promoted_footprint_override_path(
     raw_env = environ.get(OVERRIDE_ENV)
     if raw_env is not None and raw_env != "":
         return parse_promoted_footprint_path(raw_env, source=OVERRIDE_ENV)
+    if environ.get(OVERRIDE_DISABLE_ENV) == "1":
+        return None
     config_root = default_override_root() if root is None else Path(root)
     candidate = _lease.read_active_lease_path(config_root, error_type=PromotedFootprintError)
     if candidate is not None:

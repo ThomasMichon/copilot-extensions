@@ -631,3 +631,202 @@ def test_run_update_steps_pins_prepared_lease_through_expiry_and_takeover(
     assert seen_envs == [str(lease_a)]
 
 
+def test_run_update_steps_preserves_inherited_env_when_environment_is_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from worktree_manager import (
+        engine_client as ec,
+        manager_update_check,
+        runtime_source_update as rsu,
+        self_install,
+        update_orchestration,
+    )
+
+    lease_a = _make_local_footprint(tmp_path / "lease-a", commit="a" * 40)
+    monkeypatch.setenv("SENTINEL_INHERITED_VAR", "keep-me")
+    monkeypatch.delenv(pf.OVERRIDE_ENV, raising=False)
+    monkeypatch.setattr(update_orchestration, "preflight_runtime_source", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        rsu,
+        "prepare_suite",
+        lambda *_a, **_kw: rsu.PreparedSuite(
+            ["--runtime-sources", "{}"], ["agent-worktrees"], promoted_footprint=lease_a,
+        ),
+    )
+    monkeypatch.setattr(
+        self_install,
+        "self_update",
+        lambda **_kw: self_install.SelfUpdateResult(action="already-current", version="1.0.0"),
+    )
+    monkeypatch.setattr(manager_update_check, "invalidate", lambda: None)
+
+    captured_env: list[dict[str, str]] = []
+
+    def _fake_passthrough(_project: str | None, _args: list[str], **kw: object) -> int:
+        env = kw.get("environment")
+        assert isinstance(env, dict)
+        captured_env.append(env)
+        return 0
+
+    monkeypatch.setattr(ec, "run_engine_passthrough", _fake_passthrough)
+    fake_run = SimpleNamespace(
+        child_environment=lambda env: env,  # returns None when environment=None
+        self_update_phase=lambda: nullcontext(),
+        say=lambda *_a, **_kw: None,
+        record_self_update=lambda *_a, **_kw: None,
+        record_engine_error=lambda *_a, **_kw: None,
+    )
+    rc = update_orchestration.run_update_steps([], fake_run, version="1.0.0", environment=None)  # type: ignore[arg-type]
+    assert rc == 0
+    assert captured_env[0].get(pf.OVERRIDE_ENV) == str(lease_a)
+    assert captured_env[0].get("SENTINEL_INHERITED_VAR") == "keep-me"
+    assert "PATH" in captured_env[0]
+
+
+def test_run_update_steps_suppresses_post_preparation_lease_acquisition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from plugin_resolve import resolve_promoted_marketplace_override
+    from worktree_manager import (
+        manager_update_check,
+        runtime_source_update as rsu,
+        self_install,
+        update_orchestration,
+    )
+
+    cfg_root = tmp_path / ".copilot-extensions"
+    cfg_root.mkdir()
+    monkeypatch.setattr(pf, "default_override_root", lambda: cfg_root)
+    monkeypatch.delenv(pf.OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(pf.OVERRIDE_DISABLE_ENV, raising=False)
+    lease_late = _make_local_footprint(tmp_path / "lease-late", commit="c" * 40)
+
+    monkeypatch.setattr(update_orchestration, "preflight_runtime_source", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        rsu,
+        "prepare_suite",
+        lambda *_a, **_kw: rsu.PreparedSuite(
+            ["--runtime-sources", "{}"], ["agent-worktrees"], promoted_footprint=None,
+        ),
+    )
+
+    def _acquire_late_lease(**_kw: object) -> self_install.SelfUpdateResult:
+        now = datetime.now(timezone.utc)
+        (cfg_root / LEASE_FILE_NAME).write_text(
+            json.dumps({
+                "schema": LEASE_SCHEMA,
+                "version": LEASE_VERSION,
+                "lease_id": "latelease1",
+                "path": str(lease_late),
+                "owner_ref": "host/repo/wt-late",
+                "worktree_id": "wt-late",
+                "acquired_at": _fmt(now - timedelta(minutes=1)),
+                "expires_at": _fmt(now + timedelta(hours=2)),
+            }),
+            encoding="utf-8",
+        )
+        return self_install.SelfUpdateResult(action="already-current", version="1.0.0")
+
+    monkeypatch.setattr(self_install, "self_update", _acquire_late_lease)
+    monkeypatch.setattr(manager_update_check, "invalidate", lambda: None)
+
+    import subprocess
+    from worktree_manager import engine_toolchain_context as etc, picker_review
+
+    monkeypatch.setattr(picker_review, "require_writable", lambda: None)
+    monkeypatch.setattr(etc, "require_context", lambda *_a, **_kw: None)
+    captured_env: list[dict[str, str]] = []
+
+    def _fake_subprocess_run(_cmd: list[str], **kw: object) -> SimpleNamespace:
+        env = kw.get("env")
+        assert isinstance(env, dict)
+        captured_env.append(env)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", _fake_subprocess_run)
+    fake_run = SimpleNamespace(
+        child_environment=lambda env: env,
+        self_update_phase=lambda: nullcontext(),
+        say=lambda *_a, **_kw: None,
+        record_self_update=lambda *_a, **_kw: None,
+        record_engine_error=lambda *_a, **_kw: None,
+    )
+    rc = update_orchestration.run_update_steps([], fake_run, version="1.0.0", environment=None)  # type: ignore[arg-type]
+    assert rc == 0
+    assert captured_env[0].get(pf.OVERRIDE_DISABLE_ENV) == "1"
+    assert captured_env[0].get(pf.OVERRIDE_ENV) is None
+    # Both Manager and plugin_resolve ignore the late-acquired lease under the passed env.
+    assert pf.resolve_promoted_footprint_override_path(root=cfg_root, env=captured_env[0]) is None
+    assert resolve_promoted_marketplace_override(root=cfg_root, env=captured_env[0]) is None
+
+
+def test_repair_selection_and_prepare_update_honor_active_worktree_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import (
+        application_footprints,
+        runtime_source_config as rsc,
+        runtime_source_prepare as rsp,
+        runtime_source_update as rsu,
+        update_bootstrap,
+    )
+
+    cfg_root = tmp_path / ".copilot-extensions"
+    cfg_root.mkdir()
+    monkeypatch.setattr(pf, "default_override_root", lambda: cfg_root)
+    monkeypatch.delenv(pf.OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(pf.OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+
+    leased = _make_local_footprint(tmp_path / "leased", commit="5" * 40)
+    now = datetime.now(timezone.utc)
+    (cfg_root / LEASE_FILE_NAME).write_text(
+        json.dumps({
+            "schema": LEASE_SCHEMA,
+            "version": LEASE_VERSION,
+            "lease_id": "repairlease1",
+            "path": str(leased),
+            "owner_ref": "host/repo/wt-r",
+            "worktree_id": "wt-r",
+            "acquired_at": _fmt(now - timedelta(minutes=1)),
+            "expires_at": _fmt(now + timedelta(hours=2)),
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(rsu, "configured_source", lambda: rsc.RuntimeSource("marketplace"))
+    monkeypatch.setattr(rsu, "_on_profile_new_footprint", lambda: True)
+    monkeypatch.setattr(application_footprints, "install_footprint", lambda: "new")
+    monkeypatch.setattr(rsp, "_load_local_promoted_fs", lambda _tool: None)
+    monkeypatch.setattr(
+        rsu,
+        "acquire",
+        lambda *_a, **_kw: pytest.fail("repair_selection must not acquire standing main while a lease is active"),
+    )
+
+    repair_calls: list[tuple[Path, str, str | None]] = []
+
+    def _fake_local_repair(
+        leased_target: Path, commit: str, environment: dict[str, str], *, deadline: float,
+    ) -> update_bootstrap.RepairResult:
+        del deadline
+        repair_calls.append((leased_target.resolve(), commit, environment.get(pf.OVERRIDE_ENV)))
+        return update_bootstrap.RepairResult(0, environment)
+
+    monkeypatch.setattr(update_bootstrap, "_repair_local_application_engine", _fake_local_repair)
+
+    rest = ["--repair-engine", str(tmp_path / "fresh-src"), "--force"]
+    with rsu.repair_selection(rest) as runtime_source:
+        assert runtime_source is None
+        prepared = update_bootstrap.prepare_update(rest)
+    assert prepared.exit_code == 0
+    assert prepared.arguments == ["--force"]
+    assert prepared.environment is not None
+    assert prepared.environment.get(pf.OVERRIDE_ENV) == str(leased)
+    assert repair_calls == [((leased / "generations" / "gen-1").resolve(), "5" * 40, str(leased))]
+
+

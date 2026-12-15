@@ -184,6 +184,49 @@ def _release_specific_claim_refs(
     return released
 
 
+def _has_live_lease_claim(prior: PromotedFootprintLease) -> bool:
+    """Return True if any worktree record still holds an unsettled claim for ``prior.lease_id``."""
+    ref = claim_ref_for_lease(prior.lease_id)
+    candidate_paths: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add_path(path: Path) -> None:
+        if path not in seen and path.is_file():
+            seen.add(path)
+            candidate_paths.append(path)
+
+    try:
+        owners = claims_owner.find_claim_owners(DEPLOY_LEASE_CLAIM_KIND, ref)
+    except Exception:
+        owners = []
+    for entry in owners:
+        project = entry.get("project")
+        wt_id = entry.get("worktree_id")
+        if project and wt_id:
+            _add_path(cfg.project_dir(project) / "worktrees" / f"{wt_id}.yaml")
+    # Also check the direct owning record named by the lease's worktree_id/owner_ref
+    # in case cross-project owner indexing lags or omits the active project.
+    if prior.worktree_id:
+        try:
+            _add_path(cfg.tracking_dir() / f"{prior.worktree_id}.yaml")
+        except Exception:
+            pass
+        parts = prior.owner_ref.split("/")
+        if len(parts) >= 3 and parts[1]:
+            try:
+                _add_path(cfg.project_dir(parts[1]) / "worktrees" / f"{prior.worktree_id}.yaml")
+            except Exception:
+                pass
+    for rec_path in candidate_paths:
+        try:
+            rec = tracking.load_record(rec_path)
+        except Exception:
+            continue
+        if any(c.kind == DEPLOY_LEASE_CLAIM_KIND and c.ref == ref and c.is_unsettled for c in rec.resources):
+            return True
+    return False
+
+
 def _confirm_lease_still_owned_after_journal(
     suite_root: Path,
     *,
@@ -195,12 +238,18 @@ def _confirm_lease_still_owned_after_journal(
 
     Settles this claim only when its ``lease_id`` is no longer active (released or replaced
     by a different ID). When a newer revision of the *same* ``lease_id`` superseded this
-    attempt, keeps the shared claim intact while failing this stale attempt.
+    attempt, keeps the shared claim intact while failing this stale attempt. If a concurrent
+    displacing attempt rolled back and restored ``published`` after we settled its claim,
+    unlink ``published`` under the short JSON lock so no unclaimed lease remains live.
     """
     with promoted_lease_lock(suite_root):
         current = read_promoted_footprint_lease(suite_root)
     if current is None or current.lease_id != published.lease_id:
         _release_specific_claim_refs(wt_id, rec_path, [claim_ref_for_lease(published.lease_id)], strict=True)
+        with promoted_lease_lock(suite_root):
+            rechecked = read_promoted_footprint_lease(suite_root)
+            if rechecked == published:
+                remove_promoted_footprint_lease(suite_root, expected_lease_id=published.lease_id)
         raise DeployLeaseError(
             f"Deploy lease {published.lease_id} was released or superseded before claim journaling completed"
         )
@@ -218,16 +267,35 @@ def _rollback_lease_write(
     published: PromotedFootprintLease,
     prior: PromotedFootprintLease | None,
 ) -> None:
-    """Revision-guarded rollback: only undo if ``published`` is still the exact live file."""
+    """Revision-guarded rollback coordinated with predecessor-claim settlement.
+
+    Never holds ``promoted_lease_lock`` across claim lookups/RPCs. When rolling back a
+    different-ID displacement (``prior.lease_id != published.lease_id``), restores ``prior``
+    only if its claim is still unsettled, and re-verifies outside the lock afterward so a
+    concurrent claim settlement by the displaced holder never leaves an unclaimed lease live.
+    """
     try:
+        displaced_other = prior is not None and prior.lease_id != published.lease_id
+        can_restore_prior = (
+            prior is not None
+            and not prior.is_expired()
+            and prior.remaining_seconds() > 1.0
+            and (not displaced_other or _has_live_lease_claim(prior))
+        )
+        restored_other = False
         with promoted_lease_lock(suite_root):
             current = read_promoted_footprint_lease(suite_root)
             if current != published:
                 return
-            if prior is not None and not prior.is_expired() and prior.remaining_seconds() > 1.0:
+            if can_restore_prior and prior is not None:
                 restore_promoted_footprint_lease(prior, root=suite_root)
+                restored_other = displaced_other
             else:
                 remove_promoted_footprint_lease(suite_root, expected_lease_id=published.lease_id)
+        if restored_other and prior is not None and not _has_live_lease_claim(prior):
+            with promoted_lease_lock(suite_root):
+                if read_promoted_footprint_lease(suite_root) == prior:
+                    remove_promoted_footprint_lease(suite_root, expected_lease_id=prior.lease_id)
     except Exception:
         pass
 

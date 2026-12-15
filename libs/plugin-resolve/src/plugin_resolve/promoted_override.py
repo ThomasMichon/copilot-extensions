@@ -34,6 +34,7 @@ from .promoted_lease import (
 
 MARKETPLACE_NAME = "copilot-extensions"
 OVERRIDE_ENV = "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT"
+OVERRIDE_DISABLE_ENV = "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE"
 OVERRIDE_FILE_NAME = "promoted-footprint-override.json"
 OVERRIDE_SCHEMA = "copilot-extensions.promoted-footprint-override"
 OVERRIDE_VERSION = 1
@@ -438,6 +439,8 @@ def configured_promoted_footprint_root(
         raw_env = environ.get(OVERRIDE_ENV)
         if raw_env is not None and raw_env != "":
             raw = raw_env
+        elif environ.get(OVERRIDE_DISABLE_ENV) == "1":
+            return None
         else:
             config_root = default_override_root() if root is None else Path(root)
             leased_root = active_promoted_lease_root_best_effort(config_root)
@@ -492,6 +495,8 @@ def _resolve_override_candidate(
     raw_env = environ.get(OVERRIDE_ENV)
     if raw_env is not None and raw_env != "":
         return _parse_path(raw_env, source=OVERRIDE_ENV)
+    if environ.get(OVERRIDE_DISABLE_ENV) == "1":
+        return None
     config_root = default_override_root() if root is None else Path(root)
     try:
         lease = active_promoted_footprint_lease(config_root)

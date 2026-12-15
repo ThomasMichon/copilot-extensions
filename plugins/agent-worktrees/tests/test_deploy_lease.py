@@ -838,3 +838,75 @@ def test_borrowed_update_participant_preserves_live_promoted_override(
     # Present in queued request.spec.context -> explicit submission-time context wins.
     assert _run_with_spec_context(((PROMOTED_OVERRIDE_ENV, explicit_path),)) == explicit_path
 
+
+def test_rollback_does_not_restore_predecessor_lease_whose_claim_was_settled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from plugin_resolve import write_promoted_footprint_lease
+
+    tracking_dir, _path_a, _path_b = _setup_worktrees(tmp_path, monkeypatch)
+    suite_root = tmp_path / "suite"
+    suite_root.mkdir()
+    fp_a = _make_footprint(suite_root / "worktree-footprints" / "wt-a", commit="1" * 40)
+    fp_b = _make_footprint(suite_root / "worktree-footprints" / "wt-b", commit="2" * 40)
+
+    # 1. A publishes L1 and journals claim deploy-lease:L1.
+    l1 = write_promoted_footprint_lease(
+        path=fp_a, owner_ref="host-a/demo-repo/wt-a", worktree_id="wt-a",
+        ttl_seconds=3600.0, root=suite_root,
+    )
+    rec_a_path = tracking_dir / "wt-a.yaml"
+    rec_a = tracking.load_record(rec_a_path)
+    rec_a.resources.append(tracking.ResourceClaim(kind="deploy-lease", ref=f"deploy-lease:{l1.lease_id}"))
+    tracking.save_record(rec_a, rec_a_path)
+
+    # 2. B force-publishes L2 (with prior=L1).
+    l2 = write_promoted_footprint_lease(
+        path=fp_b, owner_ref="host-a/demo-repo/wt-b", worktree_id="wt-b",
+        ttl_seconds=3600.0, root=suite_root,
+    )
+
+    # 3. A's post-journal check sees L2 and settles L1's claim.
+    with pytest.raises(deploy_lease.DeployLeaseError, match="released or superseded"):
+        deploy_lease._confirm_lease_still_owned_after_journal(
+            suite_root, wt_id="wt-a", rec_path=rec_a_path, published=l1,
+        )
+    assert not any(c.ref == f"deploy-lease:{l1.lease_id}" and c.is_unsettled for c in tracking.load_record(rec_a_path).resources)
+
+    # 4. B's journaling fails and rolls back L2 -> MUST NOT restore unclaimed L1!
+    deploy_lease._rollback_lease_write(suite_root, published=l2, prior=l1)
+    assert read_promoted_footprint_lease(suite_root) is None
+
+
+def test_claim_release_and_settle_exclude_pre_v6_tracking_daemon(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import resident_recovery, tracking_write
+
+    seen_min_versions: list[tuple[str, int]] = []
+
+    def _capture_dispatch(verb: str, _args: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        seen_min_versions.append((verb, int(kw["min_version"])))
+        return {"ok": True}
+
+    monkeypatch.setattr(tracking_write, "dispatch", _capture_dispatch)
+    resident_recovery.dispatch_claim("claim_release", {"worktree_id": "wt-a"})
+    resident_recovery.dispatch_claim("claim_settle", {"worktree_id": "wt-a"})
+    assert seen_min_versions == [("claim_release", 6), ("claim_settle", 6)]
+
+    # Verify a v5-only daemon lock is rejected by endpoint_from_rendezvous at min_version=6.
+    v5_lock = {
+        "tracking_write_endpoint": "127.0.0.1:44444",
+        "tracking_write_token": "tok",
+        "tracking_write_verbs": ["claim_release", "claim_settle"],
+        "tracking_write_verb_versions": {"claim_release": 5, "claim_settle": 5},
+    }
+    assert tracking_write.endpoint_from_rendezvous(v5_lock, verb="claim_release", min_version=6) is None
+    assert tracking_write.endpoint_from_rendezvous(v5_lock, verb="claim_settle", min_version=6) is None
+    v6_lock = {
+        **v5_lock,
+        "tracking_write_verb_versions": {"claim_release": 6, "claim_settle": 6},
+    }
+    assert tracking_write.endpoint_from_rendezvous(v6_lock, verb="claim_release", min_version=6) is not None
+    assert tracking_write.endpoint_from_rendezvous(v6_lock, verb="claim_settle", min_version=6) is not None
+

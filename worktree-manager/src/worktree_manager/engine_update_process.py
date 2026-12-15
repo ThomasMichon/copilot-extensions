@@ -33,21 +33,23 @@ def run_engine_passthrough(
     # Translate a live, unexpired worktree deploy lease into the promoted-footprint request
     # context at execution time (never persisted in queued requests) so require_context()
     # negotiates promoted_footprint_request_context v1 with the selected engine.
-    # Skip re-reading the lease when --runtime-sources is already present: prepare_suite()
-    # already pinned the exact source selection (setting OVERRIDE_ENV if leased, or leaving
-    # it unset if standing main/dev was selected) so later lease changes cannot mix sources.
-    if (
-        args[:1] == ["update"]
-        and "--auth-report" not in args
-        and "--runtime-sources" not in args
-        and not child_environment.get(promoted_footprint.OVERRIDE_ENV)
-    ):
-        leased_path = _promoted_footprint_lease.read_active_lease_path(
-            promoted_footprint.default_override_root(),
-            error_type=promoted_footprint.PromotedFootprintError,
-        )
-        if leased_path is not None:
-            child_environment = {**child_environment, promoted_footprint.OVERRIDE_ENV: str(leased_path)}
+    # When --runtime-sources is already present without OVERRIDE_ENV, prepare_suite()
+    # deliberately selected standing main/dev: propagate OVERRIDE_DISABLE_ENV="1" so a
+    # lease acquired after preparation cannot mix leased payloads with standing runtimes.
+    if args[:1] == ["update"] and "--auth-report" not in args:
+        if "--runtime-sources" in args:
+            if not child_environment.get(promoted_footprint.OVERRIDE_ENV):
+                child_environment = {**child_environment, promoted_footprint.OVERRIDE_DISABLE_ENV: "1"}
+        elif (
+            not child_environment.get(promoted_footprint.OVERRIDE_ENV)
+            and child_environment.get(promoted_footprint.OVERRIDE_DISABLE_ENV) != "1"
+        ):
+            leased_path = _promoted_footprint_lease.read_active_lease_path(
+                promoted_footprint.default_override_root(),
+                error_type=promoted_footprint.PromotedFootprintError,
+            )
+            if leased_path is not None:
+                child_environment = {**child_environment, promoted_footprint.OVERRIDE_ENV: str(leased_path)}
     require_context(project, args, list(base), child_environment)
     headless_options: dict[str, Any] = no_window_kwargs() if headless else {}
     if headless and os.name == "nt":

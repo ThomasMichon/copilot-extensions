@@ -1068,7 +1068,7 @@ def _settle_current_session_claim(
                 ensure_monitor=(
                     _smr._ensure_status_monitor if _smr._status_monitor_enabled() else None
                 ),
-                min_version=3,
+                min_version=6,
             )
         if result.get("error") == "rejected":
             raise ExecutionSpaceError(result["message"])

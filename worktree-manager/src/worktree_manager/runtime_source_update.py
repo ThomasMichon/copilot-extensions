@@ -84,6 +84,22 @@ def repair_selection(arguments: list[str]) -> Iterator[ResolvedSource | None]:
         yield None
         return
     _source_options(arguments[2:])
+    tool_path: Path | None
+    try:
+        tool_path = _preparer()
+    except ValueError:
+        tool_path = None
+    deadline = time.monotonic() + SUITE_PREPARATION_FLOOR_S
+    with resolve_leased_promoted_override(tool_path, deadline=deadline) as leased_override:
+        if leased_override is not None:
+            folder, metadata, _leased_target = leased_override
+            if metadata.get("kind") == "local-promotion" and _on_profile_new_footprint():
+                # Local-promotion footprints bypass Git acquisition on the new footprint;
+                # yield None so _repair_installation() and prepare_suite() both consume it.
+                yield None
+                return
+            if metadata.get("kind") == "release-pipeline":
+                selection = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])
     with acquire(selection) as resolved:
         yield resolved
 
@@ -206,8 +222,18 @@ def prepare_suite(
     """Default to marketplace; otherwise qualify and pin before either update stage."""
     selection = configured_source()
     effective = _effective_selection(selection)
+    selected_footprint: Path | None = None
     if runtime_source is not None and runtime_source.selection != (effective or selection):
-        raise ValueError("Runtime source policy changed after engine repair selection")
+        from . import promoted_footprint as _pf
+
+        override = _pf.resolve_promoted_footprint_override(env=environment)
+        if (
+            override is None
+            or override[1].get("kind") != "release-pipeline"
+            or runtime_source.selection != RuntimeSource("exact", repo=str(override[0]), ref=override[1]["commit"])
+        ):
+            raise ValueError("Runtime source policy changed after engine repair selection")
+        selected_footprint = override[0]
     if effective is None:
         from . import promoted_footprint as _pf
 
@@ -244,7 +270,6 @@ def prepare_suite(
         for name, profile in profiles.items()
         if profile is not None
     }
-    selected_footprint: Path | None = None
     if runtime_source is None:
         with resolve_leased_promoted_override(tool, env=environment, deadline=deadline) as leased_override:
             if leased_override is not None:
