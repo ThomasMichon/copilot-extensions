@@ -231,11 +231,17 @@ def _settle_registration_child_row(registry_root: Path, row: Mapping[str, Any]) 
     from agent_procutil._daemon_instance_identity import identity_state, stop_identity
     from agent_procutil.daemon_instances import DaemonInstanceReceipt, cleanup_instance
 
-    if row.get("state") in {"starting", "reserved"}:
-        return False
     raw_pid = row.get("pid", "")
     child_birth = row.get("birth")
     instance_id = row.get("instance_id")
+    if row.get("state") in {"starting", "reserved"} and not raw_pid:
+        if isinstance(instance_id, str) and instance_id:
+            try:
+                cleanup_instance(DaemonInstanceReceipt(instance_id, registry_root), terminate=False)
+            except (OSError, RuntimeError, ValueError):
+                pass
+        log.warning("ignoring stale pre-bind registration reservation %s from dead predecessor", instance_id)
+        return True
     try:
         child_pid = int(raw_pid)
     except (TypeError, ValueError):
@@ -256,7 +262,7 @@ def _settle_registration_child_row(registry_root: Path, row: Mapping[str, Any]) 
         stopped = bool(stop_identity(child_pid, child_birth, timeout=5.0, graceful=True))
     except (OSError, RuntimeError, ValueError):
         stopped = False
-    if not stopped:
+    if not stopped and identity_state(child_pid, child_birth) not in {"dead", "reused"}:
         return False
     if isinstance(instance_id, str) and instance_id:
         try:

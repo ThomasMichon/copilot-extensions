@@ -607,3 +607,86 @@ def test_retire_superseded_predecessor_refuses_mismatched_or_unknown_child_ident
     else:
         assert result is True
         assert cleaned == [child_id]
+
+
+@pytest.mark.parametrize("state", ["reserved", "starting"])
+def test_settle_orphaned_registration_children_does_not_wedge_on_stale_prebind_reservation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state: str,
+) -> None:
+    """A dead launcher leaving a PID-less pre-bind reservation must not wedge
+    successor admission indefinitely even when generic cleanup retains the record."""
+    from agent_dispatch import supervisor_source
+    from agent_procutil import _daemon_instance_identity, daemon_instances
+
+    registry = tmp_path / "registry"
+    reservation_id = "1" * 32
+    stopped: list[tuple[int, str, bool]] = []
+    cleaned: list[str] = []
+    monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _root: [{
+        "instance_id": reservation_id,
+        "service": "agent-dispatch-registration",
+        "state": state,
+        "runtime_root": str(tmp_path),
+        "launcher_pid": "700",
+        "launcher_birth": "old-birth",
+        "pid": "",
+        "birth": "",
+    }])
+    monkeypatch.setattr(_daemon_instance_identity, "identity_state", lambda _pid, _birth: "dead")
+
+    def fake_stop(pid: int, birth: str, timeout: float = 5.0, *, graceful: bool = False) -> bool:
+        stopped.append((pid, birth, graceful))
+        return True
+
+    def fake_cleanup(receipt: Any, *, terminate: bool = False) -> Any:
+        assert terminate is False
+        cleaned.append(receipt.instance_id)
+        return type("_R", (), {"status": "held"})()
+
+    monkeypatch.setattr(_daemon_instance_identity, "stop_identity", fake_stop)
+    monkeypatch.setattr(daemon_instances, "cleanup_instance", fake_cleanup)
+    admission = type("_A", (), {"root": tmp_path, "record": {"registry_root": str(registry)}})()
+    assert supervisor_source._settle_orphaned_registration_children(admission) is True
+    assert stopped == []
+    assert cleaned == [reservation_id]
+
+
+@pytest.mark.parametrize("after_stop", ["dead", "reused", "matching", "unknown"])
+def test_settle_registration_child_row_rechecks_identity_after_concurrent_stop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, after_stop: str,
+) -> None:
+    """When updater and successor concurrently retire the same child and the
+    second stop_identity() fails, rechecking pinned identity accepts dead/reused
+    while refusing live (matching) or unknown targets."""
+    from agent_dispatch import supervisor_source
+    from agent_procutil import _daemon_instance_identity, daemon_instances
+
+    registry = tmp_path / "registry"
+    child_id = "2" * 32
+    states = iter(["matching", after_stop])
+    cleaned: list[str] = []
+    monkeypatch.setattr(
+        _daemon_instance_identity, "identity_state", lambda _pid, _birth: next(states),
+    )
+    monkeypatch.setattr(
+        _daemon_instance_identity, "stop_identity",
+        lambda _pid, _birth, timeout=5.0, *, graceful=False: False,
+    )
+
+    def fake_cleanup(receipt: Any, *, terminate: bool = False) -> Any:
+        assert terminate is False
+        cleaned.append(receipt.instance_id)
+        return type("_R", (), {"status": "settled"})()
+
+    monkeypatch.setattr(daemon_instances, "cleanup_instance", fake_cleanup)
+    row = {
+        "instance_id": child_id,
+        "service": "agent-dispatch-registration",
+        "state": "running",
+        "pid": "801",
+        "birth": "child-birth-1",
+    }
+    ok = supervisor_source._settle_registration_child_row(registry, row)
+    expected = after_stop in {"dead", "reused"}
+    assert ok is expected
+    assert cleaned == ([child_id] if expected else [])
