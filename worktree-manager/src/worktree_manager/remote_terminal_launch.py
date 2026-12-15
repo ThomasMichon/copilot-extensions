@@ -108,8 +108,9 @@ def plan(
     if worktree_id:
         from . import terminal_bridge
 
-        badge = terminal_bridge.format_machine_tag(target_machine, target_env).strip("[]")
-        tab_title = f"[{badge}] {worktree_id}" if badge else worktree_id
+        tab_title = terminal_bridge.format_stable_tab_title(
+            worktree_id, machine=target_machine, env=target_env,
+        )
     return {
         "action": "remote", "ssh_alias": alias,
         "remote_command": shell_command(shell, [project, *args]),

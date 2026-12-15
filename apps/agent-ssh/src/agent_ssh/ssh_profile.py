@@ -472,19 +472,38 @@ def profile_aliases(cfg: dict[str, Any]) -> tuple[str, ...]:
     return tuple(aliases)
 
 
+_WINDOWS_DESCRIPTOR_STATE = "c28fc6f98a2c44abbbd89d6a3037d0d9_posix_fd_state"
+
+
+def _syntax_check_env() -> dict[str, str] | None:
+    """Strip Win32-OpenSSH inherited descriptor state before spawning ssh -G."""
+    if sys.platform != "win32":
+        return None
+    if not any(key.casefold() == _WINDOWS_DESCRIPTOR_STATE for key in os.environ):
+        return None
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key.casefold() != _WINDOWS_DESCRIPTOR_STATE
+    }
+
+
 def openssh_syntax_error(path: Path, aliases: tuple[str, ...]) -> str | None:
     """Return OpenSSH's parse failure for *path*, without connecting."""
     ssh = shutil.which("ssh")
     if not ssh:
         return "OpenSSH client executable `ssh` is not available"
     targets = aliases or ("agent-ssh-syntax-check",)
+    env = _syntax_check_env()
     for target in targets:
         proc = subprocess.run(
             [ssh, "-G", "-F", str(path), target],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
             check=False,
+            env=env,
             creationflags=no_window_flags(),
         )
         if proc.returncode != 0:

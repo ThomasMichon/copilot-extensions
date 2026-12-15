@@ -30,13 +30,14 @@ _WORKTREES_PATH_RE = re.compile(
     r"([a-z0-9][a-z0-9._-]{2,63})(?:[\\/]|$)",
     re.IGNORECASE,
 )
-_MACHINE_TAG_RE = re.compile(r"^\s*\[([A-Za-z0-9._/-]{1,32})\]")
+_MACHINE_TAG_RE = re.compile(r"^\s*\[([A-Za-z0-9._~/-]{1,32})\]")
+_INLINE_MACHINE_TAG_RE = re.compile(r"(?:^|\s)\[([A-Za-z0-9._~-]+/[A-Za-z0-9._-]{1,16})\](?=\s|$)")
 
 SubprocessRunner = Callable[..., subprocess.CompletedProcess[str]]
 
 
-def _parse_canonical_worktree_token(token: str) -> str | None:
-    """Validate one candidate token against canonical codename/timestamped ID formats."""
+def _classify_canonical_worktree_token(token: str) -> tuple[str, str] | None:
+    """Validate one candidate token and return ``(kind, cleaned)`` where kind is timestamped/codename."""
     cleaned = token.strip(_TOKEN_TRIM)
     if not cleaned:
         return None
@@ -45,12 +46,17 @@ def _parse_canonical_worktree_token(token: str) -> str | None:
         if not cleaned:
             return None
     base = cleaned[:-2] if cleaned.endswith("-k") else cleaned
-    if (
-        worktree_naming.parse_session_worktree_id(base) is not None
-        or worktree_naming.parse_codename_session_worktree_id(base) is not None
-    ):
-        return cleaned
+    if worktree_naming.parse_session_worktree_id(base) is not None:
+        return "timestamped", cleaned
+    if worktree_naming.parse_codename_session_worktree_id(base) is not None:
+        return "codename", cleaned
     return None
+
+
+def _parse_canonical_worktree_token(token: str) -> str | None:
+    """Validate one candidate token against canonical codename/timestamped ID formats."""
+    parsed = _classify_canonical_worktree_token(token)
+    return parsed[1] if parsed is not None else None
 
 
 class TerminalControlError(Exception):
@@ -92,10 +98,18 @@ def infer_worktree_id(
     for candidate in (tab_title, title):
         if not candidate:
             continue
+        first_codename: str | None = None
         for token in candidate.split():
-            parsed = _parse_canonical_worktree_token(token)
-            if parsed is not None:
+            classified = _classify_canonical_worktree_token(token)
+            if classified is None:
+                continue
+            kind, parsed = classified
+            if kind == "timestamped":
                 return parsed
+            if first_codename is None:
+                first_codename = parsed
+        if first_codename is not None:
+            return first_codename
     norm_cwd = normalize_pane_cwd(cwd)
     if norm_cwd:
         path_match = _WORKTREES_PATH_RE.search(norm_cwd)
@@ -114,7 +128,11 @@ def infer_machine_tag(
         raw = user_vars.get("WT_MACHINE")
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
-    match = _MACHINE_TAG_RE.match(tab_title or "")
+    text = tab_title or ""
+    inline = _INLINE_MACHINE_TAG_RE.search(text)
+    if inline:
+        return inline.group(1)
+    match = _MACHINE_TAG_RE.match(text)
     if match:
         return match.group(1)
     return None
