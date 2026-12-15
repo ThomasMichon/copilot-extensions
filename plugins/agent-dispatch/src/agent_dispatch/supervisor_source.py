@@ -226,8 +226,48 @@ class CandidateAdmission:
             delete_owned_file(path, identity)
 
 
-def _predecessor_registration_children_settled(admission: Any) -> bool:
-    """True when no orphaned registration child from a dead predecessor remains live."""
+def _settle_registration_child_row(registry_root: Path, row: Mapping[str, Any]) -> bool:
+    """Identity-bound retirement and receipt settlement for one dead-launcher child."""
+    from agent_procutil._daemon_instance_identity import identity_state, stop_identity
+    from agent_procutil.daemon_instances import DaemonInstanceReceipt, cleanup_instance
+
+    if row.get("state") in {"starting", "reserved"}:
+        return False
+    raw_pid = row.get("pid", "")
+    child_birth = row.get("birth")
+    instance_id = row.get("instance_id")
+    try:
+        child_pid = int(raw_pid)
+    except (TypeError, ValueError):
+        return False
+    if child_pid <= 0 or child_pid == os.getpid() or not isinstance(child_birth, str) or not child_birth:
+        return False
+    observed = identity_state(child_pid, child_birth)
+    if observed in {"dead", "reused"}:
+        if isinstance(instance_id, str) and instance_id:
+            try:
+                cleanup_instance(DaemonInstanceReceipt(instance_id, registry_root), terminate=False)
+            except (OSError, RuntimeError, ValueError):
+                pass
+        return True
+    if observed != "matching":
+        return False
+    try:
+        stopped = bool(stop_identity(child_pid, child_birth, timeout=5.0, graceful=True))
+    except (OSError, RuntimeError, ValueError):
+        stopped = False
+    if not stopped:
+        return False
+    if isinstance(instance_id, str) and instance_id:
+        try:
+            cleanup_instance(DaemonInstanceReceipt(instance_id, registry_root), terminate=False)
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return True
+
+
+def _settle_orphaned_registration_children(admission: Any) -> bool:
+    """Retire any orphaned registration child whose predecessor supervisor is dead."""
     from agent_procutil._daemon_instance_identity import identity_state
     from agent_procutil.daemon_instances import inspect_instances
     from .source_start import _path_name
@@ -259,6 +299,7 @@ def _predecessor_registration_children_settled(admission: Any) -> bool:
         except OSError:
             if _path_name(Path(raw_root).resolve(strict=False)) == install_root:
                 root_supervisors.add((row_pid, row_birth))
+    all_settled = True
     for row in rows:
         if (
             row.get("service") != "agent-dispatch-registration"
@@ -282,19 +323,9 @@ def _predecessor_registration_children_settled(admission: Any) -> bool:
             continue
         if identity_state(launcher_pid, launcher_birth) not in {"dead", "reused"}:
             continue
-        if row.get("state") in {"starting", "reserved"}:
-            return False
-        raw_child_pid = row.get("pid", "")
-        child_birth = row.get("birth")
-        try:
-            child_pid = int(raw_child_pid)
-        except (TypeError, ValueError):
-            return False
-        if child_pid <= 0 or not isinstance(child_birth, str) or not child_birth:
-            return False
-        if identity_state(child_pid, child_birth) not in {"dead", "reused"}:
-            return False
-    return True
+        if not _settle_registration_child_row(registry_root, row):
+            all_settled = False
+    return all_settled
 
 
 def acquire_candidate(
@@ -323,7 +354,7 @@ def acquire_candidate(
         verdict = daemon._recheck_governance("source-passive-admission")
         if verdict is None or verdict.get("status") == "ready":
             if daemon.acquire_singleton():
-                if not _predecessor_registration_children_settled(admission):
+                if not _settle_orphaned_registration_children(admission):
                     daemon.release_singleton()
                     daemon.sleep(backoff)
                     waited_since_full_check += backoff
@@ -829,12 +860,7 @@ def _retire_predecessor_registration_children(
     registry_root: Path, holder_pid: int, holder_birth: str,
 ) -> bool:
     """Retire registration children natively attributed to the retired predecessor."""
-    from agent_procutil._daemon_instance_identity import identity_state, stop_identity
-    from agent_procutil.daemon_instances import (
-        DaemonInstanceReceipt,
-        cleanup_instance,
-        inspect_instances,
-    )
+    from agent_procutil.daemon_instances import inspect_instances
 
     try:
         rows = inspect_instances(registry_root)
@@ -849,43 +875,8 @@ def _retire_predecessor_registration_children(
             or row.get("launcher_birth") != holder_birth
         ):
             continue
-        if row.get("state") in {"starting", "reserved"}:
+        if not _settle_registration_child_row(registry_root, row):
             all_retired = False
-            continue
-        raw_pid = row.get("pid", "")
-        child_birth = row.get("birth")
-        instance_id = row.get("instance_id")
-        try:
-            child_pid = int(raw_pid)
-        except (TypeError, ValueError):
-            all_retired = False
-            continue
-        if child_pid <= 0 or child_pid == os.getpid() or not isinstance(child_birth, str) or not child_birth:
-            all_retired = False
-            continue
-        observed = identity_state(child_pid, child_birth)
-        if observed in {"dead", "reused"}:
-            if isinstance(instance_id, str) and instance_id:
-                try:
-                    cleanup_instance(DaemonInstanceReceipt(instance_id, registry_root), terminate=False)
-                except (OSError, RuntimeError, ValueError):
-                    pass
-            continue
-        if observed != "matching":
-            all_retired = False
-            continue
-        try:
-            stopped = bool(stop_identity(child_pid, child_birth, timeout=5.0, graceful=True))
-        except (OSError, RuntimeError, ValueError):
-            stopped = False
-        if not stopped:
-            all_retired = False
-            continue
-        if isinstance(instance_id, str) and instance_id:
-            try:
-                cleanup_instance(DaemonInstanceReceipt(instance_id, registry_root), terminate=False)
-            except (OSError, RuntimeError, ValueError):
-                pass
     return all_retired
 
 

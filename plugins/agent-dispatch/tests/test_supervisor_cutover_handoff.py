@@ -389,12 +389,15 @@ def test_retire_superseded_predecessor_retires_attributable_registration_childre
     assert cleaned == ([owned_id] if child_stop_ok else [])
 
 
-def test_acquire_candidate_gates_admission_while_dead_predecessor_child_survives(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+@pytest.mark.parametrize("orphan_stop_attempts", [1, 2])
+def test_acquire_candidate_recovers_orphan_child_without_live_predecessor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, orphan_stop_attempts: int,
 ) -> None:
-    """Interleaving regression: even if the predecessor already exited and released
-    its singleton lock, acquire_candidate must release the lock and wait without
-    calling admitted() while an attributable registration child is still alive."""
+    """Crash-recovery & interleaving regression: when the predecessor already exited
+    (e.g. updater crashed after stopping predecessor), acquire_candidate retires the
+    orphaned registration child itself via identity-pinned stop_identity() (even with
+    SubprocessLauncher's default package-dir runtime_root), gating admitted() if a
+    persistent child survives the first stop attempt and admitting once settled."""
     from agent_dispatch import supervisor_source
     from agent_dispatch.supervisor_daemon import SupervisorDaemon
     from agent_procutil import _daemon_instance_identity, daemon_instances
@@ -409,20 +412,19 @@ def test_acquire_candidate_gates_admission_while_dead_predecessor_child_survives
     daemon.sleep = sleeps.append
     monkeypatch.setattr(daemon, "_recheck_governance", lambda _stage: {"status": "ready"})
 
+    orphan_id = "c" * 32
+    package_root = tmp_path / "versions" / "0.1.0-old" / ".venv" / "Lib" / "site-packages" / "agent_dispatch"
     child_alive = [True]
+    stopped: list[tuple[int, str, bool]] = []
+    cleaned: list[str] = []
     releases = [0]
     original_release = daemon.release_singleton
 
     def track_release() -> None:
         releases[0] += 1
         original_release()
-        # Simulate fallback retirement finishing the child after first gated retry.
-        child_alive[0] = False
 
     monkeypatch.setattr(daemon, "release_singleton", track_release)
-    # Default SubprocessLauncher records the installed package directory as runtime_root,
-    # not admission.root -- exercise both predecessor-record linkage and package-dir root.
-    package_root = tmp_path / "versions" / "0.1.0-old" / ".venv" / "Lib" / "site-packages" / "agent_dispatch"
     monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _root: [
         {
             "instance_id": "d" * 32,
@@ -433,7 +435,7 @@ def test_acquire_candidate_gates_admission_while_dead_predecessor_child_survives
             "birth": "old-birth",
         },
         {
-            "instance_id": "c" * 32,
+            "instance_id": orphan_id,
             "service": "agent-dispatch-registration",
             "state": "bound",
             "runtime_root": str(package_root),
@@ -449,7 +451,21 @@ def test_acquire_candidate_gates_admission_while_dead_predecessor_child_survives
             return "dead"
         return "matching" if child_alive[0] else "dead"
 
+    def fake_stop(pid: int, birth: str, timeout: float = 5.0, *, graceful: bool = False) -> bool:
+        stopped.append((pid, birth, graceful))
+        if len(stopped) >= orphan_stop_attempts:
+            child_alive[0] = False
+            return True
+        return False
+
+    def fake_cleanup(receipt: Any, *, terminate: bool = False) -> Any:
+        assert terminate is False
+        cleaned.append(receipt.instance_id)
+        return type("_R", (), {"status": "settled"})()
+
     monkeypatch.setattr(_daemon_instance_identity, "identity_state", fake_identity_state)
+    monkeypatch.setattr(_daemon_instance_identity, "stop_identity", fake_stop)
+    monkeypatch.setattr(daemon_instances, "cleanup_instance", fake_cleanup)
 
     admitted_calls: list[bool] = []
 
@@ -478,9 +494,60 @@ def test_acquire_candidate_gates_admission_while_dead_predecessor_child_survives
     assert supervisor_source.acquire_candidate(
         daemon, _Admission(), once=False, single_instance=True,
     ) is True
-    assert releases[0] == 1
-    assert sleeps == [0.5]
+    assert stopped == [(801, "child-birth-1", True)] * orphan_stop_attempts
+    assert cleaned == [orphan_id]
+    assert releases[0] == (0 if orphan_stop_attempts == 1 else 1)
+    assert sleeps == ([] if orphan_stop_attempts == 1 else [0.5])
     assert admitted_calls == [True]
+
+
+@pytest.mark.parametrize("child_identity", ["reused", "dead", "unknown"])
+def test_settle_orphaned_registration_children_refuses_nonmatching_child_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, child_identity: str,
+) -> None:
+    """Direct child-identity safety test for orphan recovery: reused, dead, and
+    unknown child identities must never be signalled via stop_identity()."""
+    from agent_dispatch import supervisor_source
+    from agent_procutil import _daemon_instance_identity, daemon_instances
+
+    registry = tmp_path / "registry"
+    orphan_id = "f" * 32
+    stopped: list[tuple[int, str, bool]] = []
+    cleaned: list[str] = []
+    monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _root: [{
+        "instance_id": orphan_id,
+        "service": "agent-dispatch-registration",
+        "state": "bound",
+        "runtime_root": str(tmp_path / "versions" / "0.1.0-old" / ".venv" / "Lib" / "site-packages" / "agent_dispatch"),
+        "launcher_pid": "700",
+        "launcher_birth": "old-birth",
+        "pid": "801",
+        "birth": "child-birth-1",
+    }])
+    monkeypatch.setattr(
+        _daemon_instance_identity, "identity_state",
+        lambda pid, _birth: "dead" if pid == 700 else child_identity,
+    )
+    def fake_stop(pid: int, birth: str, timeout: float = 5.0, *, graceful: bool = False) -> bool:
+        stopped.append((pid, birth, graceful))
+        return True
+
+    def fake_cleanup(receipt: Any, *, terminate: bool = False) -> Any:
+        assert terminate is False
+        cleaned.append(receipt.instance_id)
+        return type("_R", (), {"status": "settled"})()
+
+    monkeypatch.setattr(_daemon_instance_identity, "stop_identity", fake_stop)
+    monkeypatch.setattr(daemon_instances, "cleanup_instance", fake_cleanup)
+    admission = type("_A", (), {"root": tmp_path, "record": {"registry_root": str(registry)}})()
+    settled = supervisor_source._settle_orphaned_registration_children(admission)
+    assert stopped == []
+    if child_identity == "unknown":
+        assert settled is False
+        assert cleaned == []
+    else:
+        assert settled is True
+        assert cleaned == [orphan_id]
 
 
 @pytest.mark.parametrize("child_identity", ["reused", "dead", "unknown"])
