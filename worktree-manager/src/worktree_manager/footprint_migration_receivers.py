@@ -665,7 +665,7 @@ class ReceiverSteps:
             self.service_options["agent-vault"] = vault
             context.restart_options["agent-vault"] = list(vault)
         waiting = [
-            services.classify(process) for process in found.holders
+            services.classify(process, home=context.home) for process in found.holders
             if services.service_for(process) is None
         ]
         try:
@@ -831,7 +831,7 @@ class ReceiverSteps:
             interval=context.drain_interval, **context.census_options(incoming=True),
         )
         if found.holders:
-            result["waitingFor"] = [services.classify(process) for process in found.holders]
+            result["waitingFor"] = [services.classify(process, home=home) for process in found.holders]
             pids = ", ".join(str(process.pid) for process in found.holders)
             raise StepFailed([f"incoming writers still running after their stop: {pids}"], result)
         folder = self._snapshot_dir(home, context.migration_id)

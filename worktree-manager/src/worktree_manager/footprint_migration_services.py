@@ -24,19 +24,18 @@ from pathlib import Path
 from typing import Any
 
 from .footprint_migration_copy import write_json_private, write_private
-from .footprint_migration_lifecycle import configuration_prefix
-from .footprint_migration_processes import (
-    ProcessInfo,
-    _Launch,
-    _launch,
-    _stem,
-    _unwrap_shell_script,
-    _unwrap_uv_run,
+from .footprint_migration_hosted import (
+    HOSTED_ADVICE as HOSTED_ADVICE,
+    LAUNCHER_SUFFIXES as LAUNCHER_SUFFIXES,
+    _hosted_program as _hosted_program,
+    _shell_script as _shell_script,
+    hosted_session as hosted_session,
 )
+from .footprint_migration_lifecycle import configuration_prefix
+from .footprint_migration_processes import ProcessInfo, _launch, _stem
 from .footprint_migration_state import APPLICATIONS, SSH_CARRIERS, suite_root
 
 SNAPSHOT_SCHEMA = "copilot-extensions.footprint-migration-launchers"
-LAUNCHER_SUFFIXES = ("", ".ps1", ".cmd", ".bat", ".sh", ".exe")
 _POSIX = os.name != "nt"
 
 
@@ -116,180 +115,6 @@ RETIRE_ADVICE = (
     "retired through its control surface's shutdown (terminated by process identity after "
     "the grace); without a process identity, end it before the drain timeout"
 )
-
-# Programs that end only with their hosted Copilot session, by file name. A
-# self-updated Copilot CLI keeps running from its renamed image.
-_HOSTED_PROGRAM = re.compile(
-    r"psmux(?:\.exe)?|session-host-[0-9a-f]+\.pyz|(?:pane-launch|launch-command)\.(?:ps1|sh)"
-    r"|copilot(?:\.exe)?(?:\.old-\d+-\d+)?",
-    re.IGNORECASE,
-)
-_PWSH_INLINE = frozenset({"-command", "-c", "-encodedcommand", "-ec", "-e", "-commandwithargs",
-                          "-cwa"})
-_PWSH_VALUED = frozenset({
-    "-executionpolicy", "-ep", "-ex", "-workingdirectory", "-wd", "-windowstyle", "-w",
-    "-configurationname", "-inputformat", "-outputformat", "-settingsfile", "-custompipename",
-    "-psconsolefile", "-version",
-})
-_SCRIPT_INLINE = {"sh": {"-c"}, "bash": {"-c"}, "dash": {"-c"}, "zsh": {"-c"},
-                  "node": {"-e", "--eval", "-p", "--print"}}
-_SCRIPT_VALUED = {"bash": {"-o", "-O", "--rcfile", "--init-file"}, "sh": {"-o"},
-                  "zsh": {"-o"}, "node": {"-r", "--require", "--import", "--loader"}}
-HOSTED_ADVICE = (
-    "a hosted Copilot session and its launch chain follow the move: the selected "
-    "footprint's entry points serve its next hook or command, so it keeps running"
-)
-
-
-def _shell_script(launch: _Launch) -> str | None:
-    """The script file a PowerShell, POSIX shell or Node launch runs; none for inline code."""
-    host = _stem(launch.argv0)
-    args = iter(launch.args)
-    if host in ("pwsh", "powershell"):
-        for token in args:
-            option = token.casefold()
-            if option in ("-file", "-f"):
-                return next(args, None)
-            if option in _PWSH_INLINE:
-                return None
-            if option in _PWSH_VALUED:
-                next(args, None)
-            elif not option.startswith("-"):
-                return token
-        return None
-    if host not in _SCRIPT_INLINE:
-        return None
-    for token in args:
-        if token in _SCRIPT_INLINE[host]:
-            return None
-        if token == "--":
-            return next(args, None)
-        if token in _SCRIPT_VALUED.get(host, ()):
-            next(args, None)
-        elif not token.startswith("-"):
-            return token
-    return None
-
-
-_HOSTED_MODULES = frozenset({"agent_worktrees.normalized_backend"})
-# Session-owned stdio MCP servers launched out of pinned ``versions/<v>`` slots
-# that read config or talk over HTTP without writing migrated durable state
-# (only excluded caches and runtime markers). ``agent-mcp serve`` is a shared
-# resident daemon with no stop/start CLI verbs (only same-root ``cutover``), so
-# it is deliberately neither in SERVICES nor listed here.
-_HOSTED_STDIO_SERVERS: dict[str, tuple[frozenset[str], str, frozenset[str], frozenset[str]]] = {
-    "agent-mcp": (
-        frozenset({"agent_mcp", "agent_mcp.__main__"}),
-        "/agent_mcp/__main__.py",
-        frozenset({"bridge", "forward"}),
-        frozenset({"--log-level"}),
-    ),
-    "agent-index": (
-        frozenset({"agent_index", "agent_index.__main__"}),
-        "/agent_index/__main__.py",
-        frozenset({"mcp"}),
-        frozenset(),
-    ),
-}
-_SHELL_LAUNCHER_SUFFIXES = ("", ".ps1", ".sh")
-
-
-def _hosted_program(path: str) -> bool:
-    text = path.replace("\\", "/")
-    name = text.rsplit("/", 1)[-1]
-    return _HOSTED_PROGRAM.fullmatch(name) is not None or "/@github/copilot/" in text.casefold()
-
-
-def _hosted_module(launch: _Launch) -> bool:
-    """Whether ``launch`` directly executes a stateless hosted-session wrapper module."""
-    if launch.module is not None:
-        return launch.module in _HOSTED_MODULES
-    if launch.script is not None:
-        normalized = launch.script.replace("\\", "/").casefold()
-        return normalized.endswith("/agent_worktrees/normalized_backend.py")
-    return False
-
-
-def _leading_verb(args: Sequence[str], valued_options: frozenset[str]) -> str | None:
-    """Return the subcommand token after known pre-verb options, or ``None``."""
-    index = 0
-    while index < len(args):
-        token = args[index]
-        if token == "--":
-            return None
-        name, has_eq, _ = token.partition("=")
-        if has_eq:
-            if name not in valued_options:
-                return None
-            index += 1
-            continue
-        if token in valued_options:
-            if index + 1 >= len(args):
-                return None
-            index += 2
-            continue
-        if token.startswith("-"):
-            return None
-        return token
-    return None
-
-
-def _hosted_stdio_server(launch: _Launch) -> bool:
-    """Whether ``launch`` directly executes a Copilot-session-owned stdio MCP server."""
-    if launch.module is not None:
-        for modules, _suffix, verbs, valued in _HOSTED_STDIO_SERVERS.values():
-            if launch.module in modules:
-                return _leading_verb(launch.args, valued) in verbs
-        return False
-    if launch.script is not None:
-        normalized = launch.script.replace("\\", "/").casefold()
-        name = normalized.rsplit("/", 1)[-1]
-        for launcher_name, (_modules, suffix, verbs, valued) in _HOSTED_STDIO_SERVERS.items():
-            if name in (launcher_name, f"{launcher_name}-script.py") or normalized.endswith(suffix):
-                return _leading_verb(launch.args, valued) in verbs
-        return False
-    argv0_name = launch.argv0.replace("\\", "/").rsplit("/", 1)[-1].casefold()
-    for launcher_name, (_modules, _suffix, verbs, valued) in _HOSTED_STDIO_SERVERS.items():
-        if any(argv0_name == launcher_name + ext for ext in LAUNCHER_SUFFIXES):
-            return _leading_verb(launch.args, valued) in verbs
-    script, trailing = _unwrap_shell_script(launch)
-    if script is not None:
-        script_name = script.replace("\\", "/").rsplit("/", 1)[-1].casefold()
-        for launcher_name, (_modules, _suffix, verbs, valued) in _HOSTED_STDIO_SERVERS.items():
-            if any(script_name == launcher_name + ext for ext in _SHELL_LAUNCHER_SUFFIXES):
-                return _leading_verb(trailing, valued) in verbs
-    return False
-
-
-def hosted_session(process: ProcessInfo) -> bool:
-    """Whether ``process`` belongs to a hosted Copilot session's launch chain.
-
-    The multiplexer server, the pane and launch-command shells, the session-host
-    archive, the ``agent_worktrees.normalized_backend`` session wrapper,
-    session-owned stdio MCP servers (``agent-mcp bridge``/``forward`` and
-    ``agent-index mcp``), and the Copilot CLI end only with the session. Only
-    the program the process runs counts (its image, invoked path, script or
-    module; the Copilot CLI by the name its command line invokes, since a
-    self-updated CLI runs from a renamed image), never its arguments:
-    ``agent-worktrees run -- psmux ...`` or
-    ``agent-worktrees run -- ... normalized_backend`` is a state writer. The
-    session's hooks and commands resolve the selected footprint per call, so
-    the migration follows them rather than waiting for them.
-    """
-    launch = _launch(process)
-    if launch is not None and not launch.inline:
-        unwrapped = _unwrap_uv_run(launch)
-        if unwrapped is not None:
-            launch = unwrapped
-        if not launch.inline and (_hosted_module(launch) or _hosted_stdio_server(launch)):
-            return True
-    programs = [process.exe]
-    if launch is not None and not launch.inline:
-        if launch.script is not None and launch.module is None:
-            programs.append(launch.script)
-        elif launch.script is None and launch.module is None:
-            programs += [launch.argv0, _shell_script(launch)]
-    return any(_hosted_program(program) for program in programs if program)
 
 
 # Holders with no stop verb: the drain waits for each, so the plan says how it ends.
@@ -403,12 +228,12 @@ def service_for(process: ProcessInfo) -> Service | None:
 
 
 def incoming_writer_blockers(
-    holders: Sequence[ProcessInfo],
+    holders: Sequence[ProcessInfo], *, home: Path | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """E12: classify incoming-side writers that quiesce/drain will not stop."""
     blockers = [
-        classify(process) for process in holders
-        if not hosted_session(process)
+        classify(process, home=home) for process in holders
+        if not hosted_session(process, home=home)
     ]
     if not blockers:
         return [], None
@@ -423,7 +248,7 @@ def incoming_writer_blockers(
     }
 
 
-def classify(process: ProcessInfo) -> dict[str, Any]:
+def classify(process: ProcessInfo, *, home: Path | None = None) -> dict[str, Any]:
     """Name the receiver or the operator step that ends one holder."""
     record: dict[str, Any] = {"pid": process.pid, "exe": process.exe, "cmdline": process.cmdline}
     service = service_for(process)
@@ -441,7 +266,7 @@ def classify(process: ProcessInfo) -> dict[str, Any]:
         if service.note:
             record["note"] = service.note
         return record
-    if hosted_session(process):
+    if hosted_session(process, home=home):
         return {**record, "class": "hosted-session", "advice": HOSTED_ADVICE}
     text = _text(process)
     for name, matches, advice in OPERATOR_STEPS:

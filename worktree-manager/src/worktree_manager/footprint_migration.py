@@ -130,7 +130,7 @@ class Context:
             ],
             "enumerator": self.enumerator,
             "writers": services.state_writers(roots),
-            "hosted": services.hosted_session,
+            "hosted": lambda process: services.hosted_session(process, home=self.home),
             "waiting": self.fence_waiters,
             "leased": self.writer_leases if include_leases else None,
         }
@@ -339,14 +339,14 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
         context.census_roots(incoming=True),
         **context.census_options(incoming=True, include_leases=False),
     )
-    incoming_blockers, incoming_refusal = services.incoming_writer_blockers(incoming_found.holders)
+    incoming_blockers, incoming_refusal = services.incoming_writer_blockers(incoming_found.holders, home=home)
     if incoming_refusal is not None:
         refusals.append(incoming_refusal)
     report = {
         "direction": context.direction, "home": str(home), "selector": selector,
         "staged": states.staged_apps(home), "stateMap": state_summary,
         "processes": found.report(),
-        "receivers": [services.classify(process) for process in found.holders],
+        "receivers": [services.classify(process, home=home) for process in found.holders],
         **({"incomingReceivers": incoming_blockers} if incoming_blockers else {}),
         "journals": [
             {key: journal.get(key) for key in ("migrationId", "direction", "state", "createdAt")}
