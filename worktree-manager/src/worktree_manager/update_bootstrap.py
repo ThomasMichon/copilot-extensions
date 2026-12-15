@@ -501,7 +501,7 @@ def _repair_local_application_engine(
     staging_parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="engine-repair-", dir=staging_parent) as staging:
         footprint = prepare_local_footprint(
-            preparer(), leased_target, Path(staging), commit=commit,
+            preparer(), leased_target, Path(staging) / "output", commit=commit,
             applications=("agent-worktrees",), deadline=deadline, environment=environment,
         )
         return _install_repaired_engine_footprint(footprint, environment, deadline=deadline)

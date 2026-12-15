@@ -31,8 +31,9 @@ def run_engine_passthrough(
     handoff = handoff_environment(args)
     child_environment = ec._engine_environment() if environment is None else ec._engine_environment(environment)
     # Translate a live, unexpired worktree deploy lease into the promoted-footprint request
-    # context at execution time (never persisted in queued requests) so require_context()
-    # negotiates promoted_footprint_request_context v1 with the selected engine.
+    # context ONLY after queue admission (when participant custody ``handoff`` is active),
+    # never during pre-admission forwarding (e.g. project-controller handoff where
+    # agent-worktrees._request_context() would persist the expiring path in RequestSpec.context).
     # When --runtime-sources is already present without OVERRIDE_ENV, prepare_suite()
     # deliberately selected standing main/dev: propagate OVERRIDE_DISABLE_ENV="1" so a
     # lease acquired after preparation cannot mix leased payloads with standing runtimes.
@@ -41,7 +42,8 @@ def run_engine_passthrough(
             if not child_environment.get(promoted_footprint.OVERRIDE_ENV):
                 child_environment = {**child_environment, promoted_footprint.OVERRIDE_DISABLE_ENV: "1"}
         elif (
-            not child_environment.get(promoted_footprint.OVERRIDE_ENV)
+            handoff
+            and not child_environment.get(promoted_footprint.OVERRIDE_ENV)
             and child_environment.get(promoted_footprint.OVERRIDE_DISABLE_ENV) != "1"
         ):
             leased_path = _promoted_footprint_lease.read_active_lease_path(

@@ -412,8 +412,13 @@ def test_engine_update_process_forwards_active_lease_to_require_context(
 
     monkeypatch.setattr(etc, "require_context", _record_require)
     monkeypatch.setattr(subprocess, "run", _fake_run)
+    from worktree_manager import update_driver_cli as manager_udc
 
-    # 1. Active lease is injected before require_context() and into the child engine env.
+    # Simulate admitted/dequeued execution with active participant handoff custody.
+    handoff_state: dict[str, dict[str, str]] = {"value": {"UPDATE_DRIVER_PARTICIPANT": "tok-1"}}
+    monkeypatch.setattr(manager_udc, "handoff_environment", lambda _args: dict(handoff_state["value"]))
+
+    # 1. Active lease is injected after queue admission before require_context() and into child env.
     now = datetime.now(timezone.utc)
     (cfg_root / LEASE_FILE_NAME).write_text(
         json.dumps({
@@ -433,7 +438,24 @@ def test_engine_update_process_forwards_active_lease_to_require_context(
     assert seen_require_envs[-1] == str(leased)
     assert seen_spawn_envs[-1] == str(leased)
 
-    # 2. Explicit env var still outranks the active lease.
+    # 2. Pre-admission forwarding (empty handoff, e.g. project-controller handoff) MUST NOT
+    #    inject a lease path so RequestSpec.context never persists an expiring lease, while
+    #    still forwarding an explicit env override.
+    handoff_state["value"] = {}
+    rc_pre = eup.run_engine_passthrough(None, ["update"], engine_command=["agent-worktrees"])
+    assert rc_pre == 0
+    assert seen_require_envs[-1] is None
+    assert seen_spawn_envs[-1] is None
+
+    rc_pre_explicit = eup.run_engine_passthrough(
+        None, ["update"], environment={pf.OVERRIDE_ENV: str(explicit)}, engine_command=["agent-worktrees"],
+    )
+    assert rc_pre_explicit == 0
+    assert seen_require_envs[-1] == str(explicit)
+    assert seen_spawn_envs[-1] == str(explicit)
+
+    # 3. Explicit env var still outranks the active lease during admitted execution.
+    handoff_state["value"] = {"UPDATE_DRIVER_PARTICIPANT": "tok-1"}
     rc2 = eup.run_engine_passthrough(
         None, ["update"], environment={pf.OVERRIDE_ENV: str(explicit)}, engine_command=["agent-worktrees"],
     )
@@ -441,7 +463,7 @@ def test_engine_update_process_forwards_active_lease_to_require_context(
     assert seen_require_envs[-1] == str(explicit)
     assert seen_spawn_envs[-1] == str(explicit)
 
-    # 3. Expired lease is NOT injected.
+    # 4. Expired or released lease is NOT injected when dequeued and executed later.
     (cfg_root / LEASE_FILE_NAME).write_text(
         json.dumps({
             "schema": LEASE_SCHEMA,
@@ -457,6 +479,12 @@ def test_engine_update_process_forwards_active_lease_to_require_context(
     )
     rc3 = eup.run_engine_passthrough(None, ["update"], engine_command=["agent-worktrees"])
     assert rc3 == 0
+    assert seen_require_envs[-1] is None
+    assert seen_spawn_envs[-1] is None
+
+    (cfg_root / LEASE_FILE_NAME).unlink()
+    rc4 = eup.run_engine_passthrough(None, ["update"], engine_command=["agent-worktrees"])
+    assert rc4 == 0
     assert seen_require_envs[-1] is None
     assert seen_spawn_envs[-1] is None
 
@@ -1045,5 +1073,46 @@ def test_promoted_checkout_override_accepted_across_repair_selection_bootstrap_a
         with rsu.prepare_suite(None, repaired.arguments, environment=repaired.environment, runtime_source=rs) as suite:
             assert suite.promoted_footprint == checkout
             assert "--runtime-sources" in suite.arguments
+
+
+def test_repair_local_application_engine_passes_nonexistent_output_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from worktree_manager import runtime_source_prepare as rsp, update_bootstrap
+
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path / "manager"))
+    fake_tool = tmp_path / "tools" / "prepare_runtime_source.py"
+    fake_tool.parent.mkdir(parents=True)
+    fake_tool.write_text("# stub\n", encoding="utf-8")
+    monkeypatch.setattr(rsp, "preparer", lambda: fake_tool)
+
+    seen_outputs: list[Path] = []
+
+    def _fake_prepare_local_footprint(
+        _tool: Path, _target: Path, output: Path, **_kw: object,
+    ) -> Path:
+        # bootstrap_manager_release.prepare_local() calls output.mkdir(parents=True, exist_ok=False).
+        assert output.parent.is_dir()
+        assert not output.exists()
+        output.mkdir(parents=True, exist_ok=False)
+        seen_outputs.append(output)
+        return output / "footprint"
+
+    monkeypatch.setattr(rsp, "prepare_local_footprint", _fake_prepare_local_footprint)
+    monkeypatch.setattr(
+        update_bootstrap,
+        "_install_repaired_engine_footprint",
+        lambda _fp, env, *, deadline: update_bootstrap.RepairResult(0, env),
+    )
+
+    leased_gen = tmp_path / "leased-gen"
+    leased_gen.mkdir()
+    res = update_bootstrap._repair_local_application_engine(
+        leased_gen, "a" * 40, {"PATH": "/usr/bin"}, deadline=time.monotonic() + 60.0,
+    )
+    assert res.exit_code == 0
+    assert len(seen_outputs) == 1
+    assert seen_outputs[0].name == "output"
 
 
