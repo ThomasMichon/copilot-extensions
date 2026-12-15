@@ -42,10 +42,12 @@ from .member_driver import (
     PeerDeclaration,
     check_member_status,
     converge_member_profiles,
+    default_known_hosts_path,
     fragment_filename,
     parse_member_topology,
     reconcile_enrollment,
     render_member_ssh_fragment,
+    to_driver_result,
 )
 from .member_supervisor import (
     WINDOWS_WAKE_EVENT_ID,
@@ -128,6 +130,7 @@ __all__ = [
     "checked_request",
     "converge_member_profiles",
     "decode",
+    "default_known_hosts_path",
     "directory",
     "driver_module_path",
     "encode",
@@ -150,5 +153,6 @@ __all__ = [
     "request",
     "response",
     "roster",
+    "to_driver_result",
     "validate_state",
 ]

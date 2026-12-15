@@ -13,6 +13,7 @@ Design invariants:
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -102,7 +103,7 @@ class ChildScopedRelaySupervisor:
         argv: list[str],
         *,
         spawner: Callable[[list[str]], ManagedChild],
-        sleeper: Callable[[float], None] = lambda _s: None,
+        sleeper: Callable[[float], None] = time.sleep,
         max_retries: int = 3,
         base_backoff: float = 1.0,
     ) -> None:

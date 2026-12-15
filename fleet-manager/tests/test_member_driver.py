@@ -17,8 +17,10 @@ from fleet_manager.gateway_ssh import (
     build_reverse_connector_argv,
     check_member_status,
     converge_member_profiles,
+    default_known_hosts_path,
     parse_member_topology,
     render_windows_wake_autostart_plan,
+    to_driver_result,
 )
 
 
@@ -88,7 +90,11 @@ def _build_eight_member_registry(
             }
         },
     }
-    directory = {"schema": "fleet-manager.gateway-ssh-directory", "version": 1, "members": dir_rows}
+    directory = {
+        "schema": "fleet-manager.gateway-ssh-directory",
+        "version": 1,
+        "machines": dir_rows,
+    }
     return doc, directory
 
 
@@ -96,7 +102,7 @@ def test_eight_declared_members_emit_all_profiles_and_honest_status_catches_miss
     tmp_path: Path,
 ) -> None:
     doc, directory = _build_eight_member_registry()
-    config_d = tmp_path / "config.d"
+    config_d = tmp_path / "ssh" / "config.d"
     identity = tmp_path / "id_ed25519"
     identity.write_text("stub", encoding="utf-8")
 
@@ -109,29 +115,69 @@ def test_eight_declared_members_emit_all_profiles_and_honest_status_catches_miss
 
     # Before setup, status MUST NOT report ready.
     before = check_member_status(
-        topology, directory, config_d=config_d, gateway_alias="gw-host", identity_file=identity,
+        topology,
+        directory,
+        config_d=config_d,
+        gateway_alias="gw-host",
+        identity_file=identity,
+        supervisor_healthy=True,
     )
     assert before["state"] == "planned"
     assert len(before["missing_aliases"]) == 7
 
-    # Setup emits a profile for every declared peer (7 peers for member-1).
+    # Setup emits a profile for every declared peer (7 peers for member-1) and stores pins OUTSIDE config.d/.
     converged = converge_member_profiles(
         topology, directory, config_d=config_d, gateway_alias="gw-host", identity_file=identity,
     )
     assert len(converged["emitted_aliases"]) == 7
     assert converged["unenrolled_peers"] == []
+    kh_path = Path(converged["known_hosts_path"])
+    assert kh_path == default_known_hosts_path(config_d, "fleet-mesh")
+    assert kh_path.parent != config_d.resolve()
 
-    ready = check_member_status(
+    # Unobserved supervisor (default supervisor_healthy=False) must NOT claim ready.
+    unobserved = check_member_status(
         topology, directory, config_d=config_d, gateway_alias="gw-host", identity_file=identity,
     )
+    assert unobserved["state"] == "planned"
+
+    ready = check_member_status(
+        topology,
+        directory,
+        config_d=config_d,
+        gateway_alias="gw-host",
+        identity_file=identity,
+        supervisor_healthy=True,
+    )
     assert ready["state"] == "ready"
+    wire = to_driver_result(ready)
+    assert set(wire) == {"schema", "version", "state", "detail", "auth_requests"}
+    assert wire["schema"] == "agent-ssh.driver-result"
     assert unrelated.read_text(encoding="utf-8") == "Host personal-box\n    HostName 10.0.0.5\n"
+
+    # Deleting known_hosts must cause status to report planned (not ready).
+    kh_path.unlink()
+    missing_kh = check_member_status(
+        topology,
+        directory,
+        config_d=config_d,
+        gateway_alias="gw-host",
+        identity_file=identity,
+        supervisor_healthy=True,
+    )
+    assert missing_kh["state"] == "planned"
+    assert missing_kh["missing_pins"] is True
 
     # Late-added 9th member causes honest status to report drift until re-converged.
     doc9, dir9 = _build_eight_member_registry(include_ninth=True)
     topo9 = parse_member_topology(doc9, "fleet-mesh", "member-1")
     drifted = check_member_status(
-        topo9, dir9, config_d=config_d, gateway_alias="gw-host", identity_file=identity,
+        topo9,
+        dir9,
+        config_d=config_d,
+        gateway_alias="gw-host",
+        identity_file=identity,
+        supervisor_healthy=True,
     )
     assert drifted["state"] == "planned"
     assert drifted["missing_aliases"] == ["member-9"]
@@ -140,14 +186,19 @@ def test_eight_declared_members_emit_all_profiles_and_honest_status_catches_miss
         topo9, dir9, config_d=config_d, gateway_alias="gw-host", identity_file=identity,
     )
     ready9 = check_member_status(
-        topo9, dir9, config_d=config_d, gateway_alias="gw-host", identity_file=identity,
+        topo9,
+        dir9,
+        config_d=config_d,
+        gateway_alias="gw-host",
+        identity_file=identity,
+        supervisor_healthy=True,
     )
     assert ready9["state"] == "ready"
 
 
-def test_declared_via_emits_proxyjump_and_preserves_accepted_host_pins(tmp_path: Path) -> None:
+def test_declared_via_emits_proxyjump_direct_on_mediator_and_preserves_pins(tmp_path: Path) -> None:
     doc, directory = _build_eight_member_registry(include_via_container=True)
-    config_d = tmp_path / "config.d"
+    config_d = tmp_path / "ssh" / "config.d"
     identity = tmp_path / "id_ed25519"
     identity.write_text("stub", encoding="utf-8")
 
@@ -160,17 +211,35 @@ def test_declared_via_emits_proxyjump_and_preserves_accepted_host_pins(tmp_path:
     assert "    ProxyJump member-2\n" in frag_text
     assert "    Port 2222\n" in frag_text
 
+    # From member-2 (the mediator itself), dev-container connects directly with NO self ProxyJump.
+    mediator_topo = parse_member_topology(doc, "fleet-mesh", "member-2")
+    med_conv = converge_member_profiles(
+        mediator_topo,
+        directory,
+        config_d=tmp_path / "med" / "config.d",
+        gateway_alias="gw-host",
+        identity_file=identity,
+    )
+    med_frag = Path(med_conv["fragment_path"]).read_text(encoding="utf-8")
+    assert "Host dev-container\n" in med_frag
+    assert "ProxyJump member-2" not in med_frag
+
     # Mutate directory host key for member-2: accepted pin must survive retries and surface drift.
     drifted_dir = {
         "schema": "fleet-manager.gateway-ssh-directory",
         "version": 1,
-        "members": [
+        "machines": [
             {**row, "host_key": _ed25519(99)} if row["machine"] == "member-2" else row
-            for row in directory["members"]
+            for row in directory["machines"]
         ],
     }
     status = check_member_status(
-        topology, drifted_dir, config_d=config_d, gateway_alias="gw-host", identity_file=identity,
+        topology,
+        drifted_dir,
+        config_d=config_d,
+        gateway_alias="gw-host",
+        identity_file=identity,
+        supervisor_healthy=True,
     )
     assert status["state"] == "planned"
     assert "host key drift" in status["detail"]
@@ -181,19 +250,19 @@ def test_declared_via_emits_proxyjump_and_preserves_accepted_host_pins(tmp_path:
 
 def test_authorized_but_unenrolled_peer_is_reported_and_not_ready(tmp_path: Path) -> None:
     doc, directory = _build_eight_member_registry()
-    # Remove member-8 from Gateway directory while leaving it authorized in machines.yaml.
     partial_dir = {
         "schema": "fleet-manager.gateway-ssh-directory",
         "version": 1,
-        "members": [row for row in directory["members"] if row["machine"] != "member-8"],
+        "machines": [row for row in directory["machines"] if row["machine"] != "member-8"],
     }
     topology = parse_member_topology(doc, "fleet-mesh", "member-1")
     status = check_member_status(
         topology,
         partial_dir,
-        config_d=tmp_path / "config.d",
+        config_d=tmp_path / "ssh" / "config.d",
         gateway_alias="gw-host",
         identity_file=tmp_path / "id_ed25519",
+        supervisor_healthy=True,
     )
     assert status["state"] == "planned"
     assert status["unenrolled_peers"] == ["member-8"]
@@ -257,8 +326,36 @@ def test_supervisor_restarts_only_owned_child_and_emits_windows_wake_trigger(tmp
     assert wake_triggers[0]["event_id"] == WINDOWS_WAKE_EVENT_ID
 
 
-def test_parse_member_topology_refuses_undeclared_via_target() -> None:
+def test_parse_member_topology_refuses_undeclared_and_cyclic_via_targets() -> None:
     doc, _ = _build_eight_member_registry()
     doc["machines"]["member-2"]["ssh"]["gateway"]["via"] = "nonexistent-host"
     with pytest.raises(Refused, match="invalid-via-declaration"):
         parse_member_topology(doc, "fleet-mesh", "member-1")
+
+    cyclic, _ = _build_eight_member_registry()
+    cyclic["machines"]["member-2"]["ssh"]["gateway"]["via"] = "member-3"
+    cyclic["machines"]["member-3"]["ssh"]["gateway"]["via"] = "member-2"
+    with pytest.raises(Refused, match="cyclic-via-declaration"):
+        parse_member_topology(cyclic, "fleet-mesh", "member-1")
+
+
+def test_supervisor_applies_backoff_delays_on_transient_spawn_failures(tmp_path: Path) -> None:
+    spec = ReverseConnectorSpec(
+        gateway_alias="gw-host",
+        reverse_port=24201,
+        local_sshd_port=2222,
+        identity_file=tmp_path / "id_ed25519",
+    )
+    argv = build_reverse_connector_argv(spec)
+    delays: list[float] = []
+
+    def always_fail(_argv: list[str]) -> Any:
+        raise OSError("transient network wake failure")
+
+    sup = ChildScopedRelaySupervisor(
+        argv, spawner=always_fail, sleeper=delays.append, max_retries=3, base_backoff=0.5,
+    )
+    outcome = sup.ensure_running()
+    assert outcome["ok"] is False
+    assert outcome["attempts"] == 3
+    assert delays == [0.5, 1.0]

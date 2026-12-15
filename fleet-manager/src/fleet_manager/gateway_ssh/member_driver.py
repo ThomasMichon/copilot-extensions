@@ -36,6 +36,7 @@ class PeerDeclaration:
     outbound: bool
     reverse_port: int | None = None
     via: str | None = None
+    via_machine: str | None = None
     target_host: str = "127.0.0.1"
     target_port: int = 22
     host_key: str | None = None
@@ -97,6 +98,7 @@ def parse_member_topology(
     local_outbound = bool(local_gw.get("outbound", True)) if isinstance(local_gw, dict) else True
 
     alias_by_machine: dict[str, str] = {}
+    via_graph: dict[str, str] = {}
     for name in raw_members:
         if not isinstance(name, str) or name not in machines_raw:
             raise Refused(f"undeclared-domain-member: {name}")
@@ -109,6 +111,21 @@ def parse_member_topology(
         alias = str(gw_cfg.get("alias") or name)
         machine(alias)
         alias_by_machine[name] = alias
+        via_entry = gw_cfg.get("via")
+        if via_entry is not None:
+            if not isinstance(via_entry, str) or via_entry not in machines_raw or via_entry == name:
+                raise Refused(f"invalid-via-declaration: {name}")
+            via_graph[name] = via_entry
+
+    # Reject any cycle in the mediation graph (e.g. a -> b -> a).
+    for start in via_graph:
+        visited = {start}
+        curr: str | None = via_graph.get(start)
+        while curr is not None:
+            if curr in visited:
+                raise Refused(f"cyclic-via-declaration: {start}")
+            visited.add(curr)
+            curr = via_graph.get(curr)
 
     peers: list[PeerDeclaration] = []
     seen_aliases: set[str] = set()
@@ -139,10 +156,10 @@ def parse_member_topology(
 
         via_raw = gw_cfg.get("via")
         via_alias: str | None = None
+        via_machine: str | None = None
         if via_raw is not None:
-            if not isinstance(via_raw, str) or via_raw not in machines_raw or via_raw == name:
-                raise Refused(f"invalid-via-declaration: {name}")
-            via_alias = alias_by_machine.get(via_raw, via_raw)
+            via_machine = str(via_raw)
+            via_alias = alias_by_machine.get(via_machine, via_machine)
             machine(via_alias)
 
         inbound = bool(gw_cfg.get("inbound", rev_port is not None or via_alias is not None))
@@ -168,6 +185,7 @@ def parse_member_topology(
                 outbound=outbound,
                 reverse_port=rev_port,
                 via=via_alias,
+                via_machine=via_machine,
                 target_host=target_host,
                 target_port=tport,
                 host_key=hkey,
@@ -186,9 +204,12 @@ def parse_member_topology(
 def _index_directory(directory_doc: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
     if not isinstance(directory_doc, dict):
         return {}
-    rows = directory_doc.get("members")
-    if not isinstance(rows, list):
-        rows = directory_doc.get("peers")
+    rows: Any = None
+    for key in ("machines", "members", "peers"):
+        candidate = directory_doc.get(key)
+        if isinstance(candidate, list):
+            rows = candidate
+            break
     if not isinstance(rows, list):
         return {}
     indexed: dict[str, dict[str, Any]] = {}
@@ -269,6 +290,7 @@ def reconcile_enrollment(
                 "user": peer.user,
                 "reverse_port": resolved_port,
                 "via": peer.via,
+                "via_machine": peer.via_machine,
                 "target_host": peer.target_host,
                 "target_port": peer.target_port,
                 "host_key": resolved_hkey,
@@ -319,7 +341,9 @@ def render_member_ssh_fragment(
                 lines.append(f"    HostName {row['target_host']}")
                 lines.append(f"    Port {row['target_port']}")
                 lines.append(f"    User {row['user']}")
-                lines.append(f"    ProxyJump {via}")
+                # When this machine IS the declared mediator, connect directly without self-jump.
+                if row.get("via_machine") != topology.local_machine:
+                    lines.append(f"    ProxyJump {via}")
             else:
                 lines.append("    HostName 127.0.0.1")
                 lines.append(f"    Port {row['reverse_port']}")
@@ -361,6 +385,12 @@ def _atomic_write(path: Path, text: str, *, mode: int) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def default_known_hosts_path(config_d: Path, domain: str) -> Path:
+    """Keep pin files OUTSIDE ``config.d/`` so ``Include config.d/*`` never parses them."""
+    machine(domain)
+    return config_d.expanduser().resolve().parent / f"known_hosts.fleet-gateway-{domain}"
+
+
 def converge_member_profiles(
     topology: MemberTopology,
     directory_doc: dict[str, Any] | None,
@@ -376,7 +406,7 @@ def converge_member_profiles(
     kh_path = (
         known_hosts_path.expanduser().resolve()
         if known_hosts_path is not None
-        else resolved_d / f"known_hosts.fleet-gateway-{topology.domain}"
+        else default_known_hosts_path(resolved_d, topology.domain)
     )
     existing_pins = _read_pinned_host_keys(kh_path)
     reconciled = reconcile_enrollment(topology, directory_doc, existing_pins=existing_pins)
@@ -421,6 +451,17 @@ def _declared_hosts_in_fragment(path: Path) -> set[str]:
     return hosts
 
 
+def to_driver_result(member_status: dict[str, Any]) -> dict[str, Any]:
+    """Project a rich member-status report onto the strict 5-key ``agent-ssh.driver-result`` v1."""
+    return {
+        "schema": "agent-ssh.driver-result",
+        "version": 1,
+        "state": str(member_status["state"]),
+        "detail": str(member_status["detail"]),
+        "auth_requests": list(member_status.get("auth_requests") or []),
+    }
+
+
 def check_member_status(
     topology: MemberTopology,
     directory_doc: dict[str, Any] | None,
@@ -429,18 +470,18 @@ def check_member_status(
     gateway_alias: str,
     identity_file: Path,
     known_hosts_path: Path | None = None,
-    supervisor_healthy: bool = True,
+    supervisor_healthy: bool = False,
 ) -> dict[str, Any]:
-    """Honest status check: never ``ready`` while any declared peer is missing or stale."""
+    """Honest status check: never ``ready`` while any peer, pin, or supervisor is missing/stale."""
     resolved_d = config_d.expanduser().resolve()
     kh_path = (
         known_hosts_path.expanduser().resolve()
         if known_hosts_path is not None
-        else resolved_d / f"known_hosts.fleet-gateway-{topology.domain}"
+        else default_known_hosts_path(resolved_d, topology.domain)
     )
     existing_pins = _read_pinned_host_keys(kh_path)
     reconciled = reconcile_enrollment(topology, directory_doc, existing_pins=existing_pins)
-    expected_fragment, _ = render_member_ssh_fragment(
+    expected_fragment, expected_kh = render_member_ssh_fragment(
         topology,
         reconciled["enrolled"],
         gateway_alias=gateway_alias,
@@ -456,6 +497,8 @@ def check_member_status(
     missing_aliases = [alias for alias in expected_aliases if alias not in present_hosts]
     current_text = frag_path.read_text(encoding="utf-8") if frag_path.is_file() else ""
     stale_profile = (not frag_path.is_file()) or (current_text != expected_fragment)
+    current_kh = kh_path.read_text(encoding="utf-8") if kh_path.is_file() else ""
+    missing_pins = bool(expected_kh) and (not kh_path.is_file() or current_kh != expected_kh)
 
     issues: list[str] = []
     if reconciled["unenrolled"]:
@@ -464,6 +507,8 @@ def check_member_status(
         issues.append("missing peer profiles: " + ", ".join(missing_aliases))
     elif stale_profile:
         issues.append("managed Gateway SSH profile fragment is stale or absent")
+    if missing_pins:
+        issues.append("host key pins missing or stale on disk")
     if reconciled["host_key_drift"]:
         drifted = [d["alias"] for d in reconciled["host_key_drift"]]
         issues.append("host key drift (kept accepted pin): " + ", ".join(drifted))
@@ -477,7 +522,7 @@ def check_member_status(
         else "; ".join(issues)
     )
     return {
-        "schema": "agent-ssh.driver-result",
+        "schema": "fleet-manager.gateway-ssh-member-status",
         "version": 1,
         "state": state,
         "detail": detail,
@@ -485,8 +530,10 @@ def check_member_status(
         "missing_aliases": missing_aliases,
         "unenrolled_peers": reconciled["unenrolled"],
         "stale_profile": stale_profile,
+        "missing_pins": missing_pins,
         "supervisor_healthy": supervisor_healthy,
         "fragment_path": str(frag_path),
+        "known_hosts_path": str(kh_path),
     }
 
 
@@ -497,8 +544,10 @@ __all__ = [
     "PeerDeclaration",
     "check_member_status",
     "converge_member_profiles",
+    "default_known_hosts_path",
     "fragment_filename",
     "parse_member_topology",
     "reconcile_enrollment",
     "render_member_ssh_fragment",
+    "to_driver_result",
 ]
