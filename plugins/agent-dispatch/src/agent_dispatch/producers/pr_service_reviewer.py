@@ -22,16 +22,22 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..pr_service_client import (
-    REVIEWER_ACTIONS_PROTOCOL,
     PRServiceClient,
     PRServiceHttpError,
     PRServiceScope,
     PRServiceUnavailableError,
     load_connection_config,
     target_repo_for_identity,
-    validate_identity,
-    validate_inventory,
     validate_service_url,
+)
+from .pr_service_actions import (
+    collect_actions as _collect_actions_impl,
+)
+from .pr_service_actions import (
+    reconcile_actions_pages as _reconcile_actions_pages,
+)
+from .pr_service_actions import (
+    validate_emitter_identity as _validate_emitter_identity,
 )
 from .pr_service_subscription import (
     MAX_PAGES as MAX_PAGES,
@@ -228,17 +234,6 @@ def _parse_change_ref(change_ref: str, repo: str) -> int:
     return int(number)
 
 
-def _validate_emitter_identity(
-    raw_identity: object,
-    scope: PRServiceScope,
-    dispatch_repo: str,
-) -> dict[str, str]:
-    identity = validate_identity(raw_identity, scope)
-    if target_repo_for_identity(identity).casefold() != dispatch_repo.casefold():
-        raise PRServiceUnavailableError("pr_service_identity_mismatch")
-    return identity
-
-
 def _collect_actions(
     pr_client: PRServiceClient,
     cfg: Mapping[str, Any],
@@ -247,90 +242,20 @@ def _collect_actions(
     now: int,
     filter_pr: int | None = None,
     deadline: float | None = None,
+    expected_identity: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], list[dict[str, Any]]]:
-    target = _req_str(cfg, "target")
-    reviewer = _req_str(cfg, "reviewer")
-    dispatch_repo = _req_str(cfg, "dispatch_repo")
-    max_age = _opt_int(cfg, "max_age_seconds", default=1800, minimum=1, maximum=86400)
-    caps = pr_client.capabilities(target, deadline=deadline)
-    expected_identity = _validate_emitter_identity(caps.identity, scope, dispatch_repo)
-
-    actions: list[dict[str, Any]] = []
-    unavailable_total = 0
-    cursor: str | None = None
-    after: int | None = None
-    for _ in range(MAX_PAGES):
-        page = pr_client.next_actions(
-            target,
-            reviewer=reviewer,
-            max_age_seconds=max_age,
-            after=after,
-            cursor=cursor,
-            deadline=deadline,
-        )
-        if page.get("protocol") != REVIEWER_ACTIONS_PROTOCOL:
-            raise PRServiceUnavailableError("unexpected_reviewer_actions_protocol")
-        identity = _validate_emitter_identity(page.get("identity"), scope, dispatch_repo)
-        if identity != expected_identity:
-            raise PRServiceUnavailableError("feed_identity_changed")
-        validate_inventory(page.get("inventory"), now=now, max_age_seconds=max_age)
-        page_cursor = page.get("cursor")
-        if not isinstance(page_cursor, str) or not page_cursor:
-            raise PRServiceUnavailableError("missing_page_cursor")
-        if cursor is None:
-            cursor = page_cursor
-        elif page_cursor != cursor:
-            raise PRServiceUnavailableError("page_cursor_changed")
-        raw_unavail = page.get("unavailable")
-        if isinstance(raw_unavail, list):
-            unavailable_total += len(raw_unavail)
-        raw_actions = page.get("next_actions")
-        if not isinstance(raw_actions, list):
-            raise PRServiceUnavailableError("invalid_next_actions_list")
-        for item in raw_actions:
-            if not isinstance(item, Mapping):
-                raise PRServiceUnavailableError("invalid_next_action_item")
-            if item.get("action") == "rebase" and item.get("actor_role") == "author":
-                continue
-            pr_num = item.get("pr")
-            if type(pr_num) is not int or not 0 < pr_num <= 2**63 - 1:
-                raise PRServiceUnavailableError("invalid_feed_pr")
-            if filter_pr is not None and pr_num != filter_pr:
-                continue
-            if (
-                item.get("action") not in {"initial_verdict", "new_verdict"}
-                or item.get("actor_role") != "reviewer"
-                or str(item.get("actor") or "").casefold() != reviewer.casefold()
-                or item.get("reason") not in {"author_create", "author_update"}
-            ):
-                raise PRServiceUnavailableError("unsupported_reviewer_action")
-            cand = item.get("candidate")
-            cause = item.get("cause")
-            exp = item.get("expires_at")
-            if (
-                not isinstance(cand, Mapping)
-                or set(cand) != {"head", "base"}
-                or any(not isinstance(v, str) or not _SHA_RE.fullmatch(v) for v in cand.values())
-                or not isinstance(cause, Mapping)
-                or not isinstance(cause.get("event_id"), str)
-                or not cause["event_id"]
-                or type(exp) is not int
-                or exp <= now
-            ):
-                raise PRServiceUnavailableError("invalid_or_expired_action")
-            actions.append(dict(item))
-        if not page.get("more"):
-            break
-        next_after = page.get("next_after")
-        if type(next_after) is not int or (after is not None and next_after <= after):
-            raise PRServiceUnavailableError("invalid_next_after_cursor")
-        after = next_after
-    else:
-        raise PRServiceUnavailableError("next_actions_page_limit_exceeded")
-
-    if not actions and unavailable_total > 0 and filter_pr is None:
-        raise PRServiceUnavailableError("all_reviewer_actions_unavailable")
-    return expected_identity, actions
+    return _collect_actions_impl(
+        pr_client,
+        target=_req_str(cfg, "target"),
+        reviewer=_req_str(cfg, "reviewer"),
+        dispatch_repo=_req_str(cfg, "dispatch_repo"),
+        max_age=_opt_int(cfg, "max_age_seconds", default=1800, minimum=1, maximum=86400),
+        scope=scope,
+        now=now,
+        filter_pr=filter_pr,
+        deadline=deadline,
+        expected_identity=expected_identity,
+    )
 
 
 def _build_task_fields(
@@ -764,7 +689,7 @@ def run_tick(
     deadline = svc._monotonic() + tick_budget
 
     caps = svc.capabilities(target, deadline=deadline)
-    _validate_emitter_identity(caps.identity, scope, _req_str(cfg, "dispatch_repo"))
+    caps_identity = _validate_emitter_identity(caps.identity, scope, _req_str(cfg, "dispatch_repo"))
 
     with _locked_state_path(
         emitter_id, deadline=deadline, monotonic=svc._monotonic,
@@ -904,23 +829,33 @@ def run_tick(
         created: list[dict[str, Any]] = []
         steered: list[dict[str, Any]] = []
         if should_reconcile:
-            identity, actions = _collect_actions(
-                svc, cfg, scope=scope, now=now, deadline=deadline,
-            )
-            created, steered = _apply_actions(
-                client,
-                identity,
-                cfg,
-                actions,
-                emitter_id=emitter_id,
-                evaluator_ref=evaluator_ref,
-                tick_id=tick_id,
-                clock=clock,
+            created, steered = _reconcile_actions_pages(
+                svc,
+                target=target,
+                reviewer=_req_str(cfg, "reviewer"),
+                dispatch_repo=_req_str(cfg, "dispatch_repo"),
+                max_age=_opt_int(cfg, "max_age_seconds", default=1800, minimum=1, maximum=86400),
+                scope=scope,
+                now=now,
+                expected_identity=caps_identity,
                 state=state,
                 state_path=state_path,
+                apply_page=lambda ident, page_actions: _apply_actions(
+                    client,
+                    ident,
+                    cfg,
+                    page_actions,
+                    emitter_id=emitter_id,
+                    evaluator_ref=evaluator_ref,
+                    tick_id=tick_id,
+                    clock=clock,
+                    state=state,
+                    state_path=state_path,
+                    deadline=deadline,
+                    monotonic=svc._monotonic,
+                    use_progress=True,
+                ),
                 deadline=deadline,
-                monotonic=svc._monotonic,
-                use_progress=True,
             )
             if not more_events:
                 state["last_baseline_at"] = now

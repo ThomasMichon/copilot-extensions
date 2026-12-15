@@ -54,6 +54,7 @@ class _MiniPRMaster:
         self.fail_first_events_reply_after_delivery: bool = False
         self.slow_stream_capabilities: bool = False
         self.events_page_size: int = 16
+        self.actions_page_size: int = 16
         self.inventory: dict[str, Any] = {"outcome": "complete", "observed_at": now, "error": ""}
         self._sub_seq = 0
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
@@ -194,16 +195,24 @@ class _MiniPRMaster:
                 elif op == "cancel":
                     res = {"status": "cancelled", "registration_id": req["registration_id"]}
                 elif op == "next-actions":
+                    after_pr = req.get("after")
+                    eligible = [
+                        a
+                        for a in owner.actions
+                        if after_pr is None or int(a["pr"]) > int(after_pr)
+                    ]
+                    page = eligible[: owner.actions_page_size]
+                    has_more = len(eligible) > len(page)
                     res = {
                         "protocol": REVIEWER_ACTIONS_PROTOCOL,
                         "identity": owner.identity,
                         "reviewer": req["reviewer"],
                         "inventory": dict(owner.inventory),
                         "cursor": "c" * 64,
-                        "next_actions": list(owner.actions),
+                        "next_actions": page,
                         "unavailable": [],
-                        "more": False,
-                        "next_after": None,
+                        "more": has_more,
+                        "next_after": int(page[-1]["pr"]) if has_more and page else None,
                     }
                 else:
                     self._send(405, {"error": "repository_operation_refused"})
@@ -1378,6 +1387,82 @@ def test_active_subscription_backlog_recovers_across_deadline_limited_ticks(
         # Verify the server never had to re-serve page 1 (after=None only appeared once)!
         event_afters = [req.get("after") for op, req in server.calls if op == "events"]
         assert event_afters == [None, 101, 102]
+    finally:
+        server.close()
+
+
+def test_next_actions_pagination_resumes_from_persisted_cursor_at_fixed_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent_dispatch.install_paths.install_dir", lambda: tmp_path)
+    now = int(time.time())
+    server = _MiniPRMaster(now=now)
+    server.actions_page_size = 1
+    server.events_queue = [
+        {"sequence": 101, "event_id": "evt-101", "number": 10, "kind": "pr_opened"},
+    ]
+    server.actions = [
+        {
+            "pr": n,
+            "action": "initial_verdict",
+            "reason": "author_create",
+            "actor": "reviewer-bot",
+            "actor_role": "reviewer",
+            "candidate": {"head": f"{n:040x}", "base": "b" * 40},
+            "cause": {"event_id": "evt-101", "since": now - 5},
+            "observed_at": now,
+            "expires_at": now + 200_000,
+        }
+        for n in (10, 20)
+    ]
+    try:
+        mono = [100.0]
+        pr_client = PRServiceClient(
+            PRServiceConnectionConfig(url=server.url, timeout_seconds=5.0),
+            clock=lambda: float(now),
+            monotonic=lambda: mono[0],
+        )
+        dispatch = _MiniDispatchClient()
+        # Two 300ms action pages inside a fixed 0.5s tick budget (never increased!).
+        cfg: dict[str, Any] = {
+            "target": "project",
+            "reviewer": "reviewer-bot",
+            "task_label": "pr-review:project",
+            "dispatch_repo": "gitea.example.test/owner/project",
+            "timeout_seconds": 0.5,
+        }
+        orig_next_actions = pr_client.next_actions
+
+        def paced_next_actions(target: str, **kwargs: Any) -> dict[str, Any]:
+            # Each page consumes 0.3s so page 1 succeeds (0.3s <= 0.5s) and page 2
+            # exceeds the 0.5s budget (0.6s > 0.5s) on tick 1!
+            mono[0] += 0.3
+            return orig_next_actions(target, **kwargs)
+
+        monkeypatch.setattr(pr_client, "next_actions", paced_next_actions)
+
+        # Tick 1: fetches + applies page 1 (PR #10), persists actions_cursor(after=10),
+        # then hits deadline on page 2!
+        with pytest.raises(PRServiceUnavailableError) as exc1:
+            run_tick(
+                dispatch, cfg, emitter_id="action-pages-src",
+                clock=lambda: float(now), pr_client=pr_client,
+            )
+        assert exc1.value.code == "pr_service_deadline_exceeded"
+        assert len(dispatch.tasks) == 1
+        assert server.acknowledged_seq == 100
+
+        # Tick 2 (same 0.5s budget!): resumes directly at after=10 -> fetches + applies PR #20
+        # and acknowledges evt-101 without ever re-fetching after=None!
+        res2 = run_tick(
+            dispatch, cfg, emitter_id="action-pages-src",
+            clock=lambda: float(now), pr_client=pr_client,
+        )
+        assert res2["reconciled"] is True
+        assert len(dispatch.tasks) == 2
+        assert server.acknowledged_seq == 101
+        action_afters = [req.get("after") for op, req in server.calls if op == "next-actions"]
+        assert action_afters == [None, 10]
     finally:
         server.close()
 
