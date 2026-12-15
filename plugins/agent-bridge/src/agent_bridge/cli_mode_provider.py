@@ -108,7 +108,8 @@ def _cmd_create_cli(
     if prefix in {"codespace", "container", "ssh"}:
         from .local_cache_refresh import _checkout_root
         from .related_plugins import (
-            control_plane_anchors, related_planning_roots, related_plugins_for_repo,
+            control_plane_anchors, declared_related_plugins, related_planning_roots,
+            related_plugins_for_repo,
         )
         from agent_procutil import no_window_flags
         from plugin_resolve.reflection import selection_cli_args
@@ -130,10 +131,17 @@ def _cmd_create_cli(
             # Read the topology only after the probe, so plugins and roots agree.
             anchors = [controller, *control_plane_anchors()] if controller is not None else None
             plan_roots = related_planning_roots(anchors)
-            for plugin in related_plugins_for_repo(
-                repository, anchors=anchors,
-                **({"match_registered_remote": True} if prefix == "ssh" else {}),
-            ) if repository else []:
+            if repository:
+                plugins = (
+                    declared_related_plugins(
+                        repository, anchors=anchors, match_registered_remote=(prefix == "ssh"),
+                    )
+                    if prefix in {"container", "ssh"}
+                    else related_plugins_for_repo(repository, anchors=anchors)
+                )
+            else:
+                plugins = []
+            for plugin in plugins:
                 argv += selection_cli_args(plugin.selection())
             for root in plan_roots:
                 argv += ["--plugin-root", str(root)]
