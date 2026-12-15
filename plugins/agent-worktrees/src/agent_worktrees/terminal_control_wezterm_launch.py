@@ -54,13 +54,18 @@ def probe_existing_gui_sockets(
     if not gui_candidates:
         return None
     live_guis: list[tuple[Path, str]] = []
+    unconfirmed_guis = 0
+    saw_timeout = False
     for cand in gui_candidates:
         key = backend._socket_key(cand)
         if key is None:
             continue
         rem = deadline - time.monotonic()
         if rem < 0.15:
-            break
+            raise TerminalControlError(
+                "operation budget exhausted while probing multiple WezTerm GUI sockets",
+                code="timeout",
+            )
         probe_env = dict(os.environ)
         probe_env["WEZTERM_UNIX_SOCKET"] = str(cand.resolve())
         try:
@@ -75,16 +80,25 @@ def probe_existing_gui_sockets(
         except TerminalControlError as exc:
             if exc.code == "command-failed" and backend._is_pre_connect_refusal(str(exc)):
                 backend._dead_sockets.add(key)
+            else:
+                unconfirmed_guis += 1
+                if exc.code == "timeout":
+                    saw_timeout = True
             continue
         live_guis.append((cand, key))
-    if len(live_guis) == 1:
-        backend._preferred_gui_socket = live_guis[0][0]
-        return live_guis[0]
     if len(live_guis) > 1:
         raise TerminalControlError(
             "multiple live WezTerm GUI sockets are active; set WEZTERM_UNIX_SOCKET explicitly",
             code="unavailable",
         )
+    if unconfirmed_guis > 0:
+        raise TerminalControlError(
+            "could not verify all WezTerm GUI sockets unambiguously; set WEZTERM_UNIX_SOCKET explicitly",
+            code="timeout" if saw_timeout else "unavailable",
+        )
+    if len(live_guis) == 1:
+        backend._preferred_gui_socket = live_guis[0][0]
+        return live_guis[0]
     return None
 
 

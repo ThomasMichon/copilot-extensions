@@ -1299,6 +1299,26 @@ def test_wezterm_cold_launch_spawns_visible_gui_and_recovers_past_dead_socket(
     assert delegated[0] == live_sock
     assert len(delegated_launches) == 1
 
+    # Partial socket probe (slow first probe exhausting budget before the second socket is checked)
+    # must fail closed with timeout rather than selecting the first GUI as unambiguous.
+    second_live_sock = wez_dir / "gui-sock-65432"
+    _make_mock_sock(second_live_sock)
+    stale_sock.unlink()
+
+    def _slow_first_probe_runner(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        time.sleep(0.2)
+        return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+
+    slow_backend = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_slow_first_probe_runner,
+        timeout_s=5.0,
+    )
+    with pytest.raises(terminal_control.TerminalControlError) as exc_info:
+        slow_backend._probe_existing_gui_sockets(deadline=time.monotonic() + 0.3)
+    assert exc_info.value.code == "timeout"
+    assert slow_backend._preferred_gui_socket is None
+
 
 
 
