@@ -1071,5 +1071,256 @@ def test_wezterm_socket_discovery_ignores_txt_logs_and_preserves_native_sock_fal
     assert backend._discover_candidate_sockets() == [mux_dev]
 
 
+def test_wezterm_strips_inherited_nested_mux_env_vars(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """wezterm cli calls strip inherited TMUX/PSMUX_* vars so spawned attach tabs never refuse nesting."""
+    fake_bin = tmp_path / ("wezterm.exe" if os.name == "nt" else "wezterm")
+    fake_bin.write_text("", encoding="utf-8")
+    monkeypatch.setenv("TMUX", "/tmp/psmux-1/default,100,0")
+    monkeypatch.setenv("TMUX_PANE", "%1")
+    monkeypatch.setenv("PSMUX_SESSION", "wt-demo-1111")
+    monkeypatch.setenv("PSMUX_TARGET_SESSION", "wt-demo-1111")
+    monkeypatch.setenv("PSMUX_CLAUDE_TEAMMATE_MODE", "tmux")
+    monkeypatch.setenv("KEEP_CUSTOM_VAR", "preserved")
+    monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
+
+    seen_envs: list[dict[str, str] | None] = []
+
+    def _runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_envs.append(kwargs.get("env"))
+        return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+
+    backend = terminal_control.WezTermCliBackend(executable=str(fake_bin), runner=_runner)
+    monkeypatch.setattr(backend, "_discover_candidate_sockets", lambda: [])
+    assert backend.list_panes() == []
+    assert len(seen_envs) == 1
+    env = seen_envs[0]
+    assert env is not None
+    assert env.get("KEEP_CUSTOM_VAR") == "preserved"
+    for key in ("TMUX", "TMUX_PANE", "PSMUX_SESSION", "PSMUX_TARGET_SESSION", "PSMUX_CLAUDE_TEAMMATE_MODE"):
+        assert key not in env
+
+
+def test_wezterm_cold_launch_spawns_visible_gui_and_recovers_past_dead_socket(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """open_pane(new_window=True) launches sibling wezterm-gui detached past dead sockets instead of mux-server."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    cli_bin = bin_dir / ("wezterm.exe" if os.name == "nt" else "wezterm")
+    gui_bin = bin_dir / ("wezterm-gui.exe" if os.name == "nt" else "wezterm-gui")
+    cli_bin.write_text("", encoding="utf-8")
+    gui_bin.write_text("", encoding="utf-8")
+
+    wez_dir = tmp_path / ".local" / "share" / "wezterm"
+    wez_dir.mkdir(parents=True)
+    dead_sock = wez_dir / "gui-sock-47632"
+    _make_mock_sock(dead_sock)
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
+    monkeypatch.setenv("PSMUX_SESSION", "wt-parent-9999")
+    monkeypatch.setenv("TMUX", "/tmp/psmux-9/default,1,0")
+
+    gui_launches: list[tuple[list[str], dict[str, Any]]] = []
+    live_sock = wez_dir / "gui-sock-54321"
+
+    class _FakeGuiProc:
+        pid = 54321
+
+        def poll(self) -> int | None:
+            return None
+
+    def _fake_gui_spawner(argv: list[str], **kwargs: Any) -> _FakeGuiProc:
+        gui_launches.append((list(argv), dict(kwargs)))
+        _make_mock_sock(live_sock)
+        return _FakeGuiProc()
+
+    cli_calls: list[tuple[list[str], str | None]] = []
+    live_connect_attempts = 0
+    expect_cold_spawn = [True]
+
+    def _runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal live_connect_attempts
+        env = kwargs.get("env") or {}
+        sock = env.get("WEZTERM_UNIX_SOCKET")
+        cli_calls.append((list(argv), sock))
+        if sock and Path(sock).name == dead_sock.name:
+            return subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr=f"failed to connect to Socket({dead_sock}): connection refused",
+            )
+        if "spawn" in argv:
+            live_connect_attempts += 1
+            if expect_cold_spawn[0] and live_connect_attempts == 1:
+                # Simulate brief race between gui-sock creation and listen().
+                return subprocess.CompletedProcess(
+                    argv, 1, stdout="", stderr="failed to connect to Socket: connection refused",
+                )
+            if expect_cold_spawn[0]:
+                assert "--new-window" not in argv
+                assert "--no-auto-start" in argv
+            assert "PSMUX_SESSION" not in env
+            assert "TMUX" not in env
+            return subprocess.CompletedProcess(argv, 0, stdout="12\n", stderr="")
+        if "list" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout='[{"pane_id": 12, "tab_id": 12, "window_id": 0, "title": "psmux"}]', stderr="",
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    backend = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_runner,
+        gui_spawner=_fake_gui_spawner,
+        timeout_s=5.0,
+    )
+    res = backend.open_pane(
+        argv=["psmux", "attach-session", "-t", "wt-demo-1234"],
+        new_window=True,
+        tab_title="[dev/win] demo-1234",
+        timeout_s=5.0,
+    )
+    assert res["pane_id"] == 12
+    assert res["window_id"] == 0
+    assert res["title_applied"] is True
+    assert len(gui_launches) == 1
+    assert gui_launches[0][0] == [str(gui_bin)]
+    gui_env = gui_launches[0][1]["env"]
+    assert "PSMUX_SESSION" not in gui_env
+    assert "TMUX" not in gui_env
+    assert "WEZTERM_UNIX_SOCKET" not in gui_env
+    assert live_connect_attempts == 2
+
+    # Headless-only wezterm-mux-* socket must NOT bypass visible GUI cold launch on new_window=True.
+    live_sock.unlink()
+    dead_sock.unlink()
+    headless_sock = wez_dir / "wezterm-mux-headless"
+    _make_mock_sock(headless_sock)
+    gui_launches.clear()
+    live_connect_attempts = 0
+    res_headless = backend.open_pane(
+        argv=["psmux", "attach-session", "-t", "wt-demo-5678"],
+        new_window=True,
+        tab_title="[dev/win] demo-5678",
+        timeout_s=5.0,
+    )
+    assert res_headless["pane_id"] == 12
+    assert len(gui_launches) == 1
+    assert gui_launches[0][0] == [str(gui_bin)]
+
+    # Subsequent incarnation(), receipt replay, and opens retain the launched GUI socket
+    # even while wezterm-mux-headless remains on disk (zero redundant GUI launches).
+    expect_cold_spawn[0] = False
+    expected_gui_inc = backend._socket_key(live_sock)
+    assert expected_gui_inc is not None
+    assert backend.incarnation() == expected_gui_inc
+    runtime = terminal_control.TerminalControlRuntime(backend=backend)
+    runtime.activate()
+    try:
+        first_op = runtime.handle(
+            {
+                "contract_version": 1,
+                "op": "open",
+                "argv": ["psmux", "attach-session", "-t", "wt-calm-otter-5678"],
+                "new_window": True,
+                "tab_title": "[dev/win] calm-otter-5678",
+                "worktree_id": "calm-otter-5678",
+                "operation_key": "replay-after-headless-cold-launch",
+            },
+        )
+        assert first_op["ok"] is True, first_op
+        assert first_op["replayed"] is False
+        replay_op = runtime.handle(
+            {
+                "contract_version": 1,
+                "op": "open",
+                "argv": ["psmux", "attach-session", "-t", "wt-calm-otter-5678"],
+                "new_window": True,
+                "tab_title": "[dev/win] calm-otter-5678",
+                "worktree_id": "calm-otter-5678",
+                "operation_key": "replay-after-headless-cold-launch",
+            },
+        )
+        assert replay_op["ok"] is True, replay_op
+        assert replay_op["replayed"] is True
+    finally:
+        runtime.close()
+    assert len(gui_launches) == 1
+
+    # Live GUI + stale leftover gui-sock-* on a fresh backend: probe prunes the stale socket
+    # and reuses the live GUI without spawning a redundant GUI or timing out.
+    stale_sock = wez_dir / "gui-sock-47632"
+    _make_mock_sock(stale_sock)
+    delegated_launches: list[list[str]] = []
+
+    class _DelegatedGuiProc:
+        pid = 99999
+
+        def poll(self) -> int | None:
+            return 0
+
+    def _delegating_spawner(argv: list[str], **_kw: Any) -> _DelegatedGuiProc:
+        delegated_launches.append(list(argv))
+        return _DelegatedGuiProc()
+
+    fresh_backend = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_runner,
+        gui_spawner=_delegating_spawner,
+        timeout_s=5.0,
+    )
+    live_connect_attempts = 2  # live_sock responds immediately
+    res_reuse = fresh_backend.open_pane(
+        argv=["psmux", "attach-session", "-t", "wt-demo-9999"],
+        new_window=True,
+        tab_title="[dev/win] demo-9999",
+        timeout_s=5.0,
+    )
+    assert res_reuse["pane_id"] == 12
+    assert delegated_launches == []
+    assert fresh_backend.incarnation() == expected_gui_inc
+
+    # Direct GUI-delegation fallback: if _cold_launch_gui sees wezterm-gui exit 0 without
+    # creating a new socket, it resolves and returns the existing live GUI socket.
+    import time
+
+    delegation_backend = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_runner,
+        gui_spawner=_delegating_spawner,
+        timeout_s=5.0,
+    )
+    delegated = delegation_backend._cold_launch_gui(deadline=time.monotonic() + 5.0)
+    assert delegated is not None
+    assert delegated[0] == live_sock
+    assert len(delegated_launches) == 1
+
+    # Partial socket probe (slow first probe exhausting budget before the second socket is checked)
+    # must fail closed with timeout rather than selecting the first GUI as unambiguous.
+    second_live_sock = wez_dir / "gui-sock-65432"
+    _make_mock_sock(second_live_sock)
+    stale_sock.unlink()
+
+    def _slow_first_probe_runner(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        time.sleep(0.2)
+        return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+
+    slow_backend = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_slow_first_probe_runner,
+        timeout_s=5.0,
+    )
+    with pytest.raises(terminal_control.TerminalControlError) as exc_info:
+        slow_backend._probe_existing_gui_sockets(deadline=time.monotonic() + 0.3)
+    assert exc_info.value.code == "timeout"
+    assert slow_backend._preferred_gui_socket is None
+
+
+
+
 
 

@@ -2509,6 +2509,280 @@ def test_reconcile_launch_cold_starts_terminal_and_lua_wires_close_final(
     assert "run_child_process" not in update_block
 
 
+def test_watch_title_cache_skips_idle_terminal_list_polling_and_lua_throttles_final_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """watch_title_cache must not poll terminal.list on unchanged periodic ticks; Lua gates FINAL scans on cache changes."""
+    from worktree_manager import terminal_bridge_cache, wezterm_lua
+
+    entry_a = {
+        "origin_env_id": "dev:windows",
+        "worktree_id": "steady-rivet-11aa",
+        "machine": "dev",
+        "env": "windows",
+        "is_local": True,
+        "status": "active",
+        "state": "clean",
+        "mux_live": True,
+        "tab_title": "[dev/win] steady-rivet-11aa ✓",
+        "attach_argv": ["psmux", "attach-session", "-t", "wt-steady-rivet-11aa"],
+    }
+    entry_b = {
+        **entry_a,
+        "worktree_id": "bright-gear-22bb",
+        "tab_title": "[dev/win] bright-gear-22bb ✓",
+        "attach_argv": ["psmux", "attach-session", "-t", "wt-bright-gear-22bb"],
+    }
+    # 4 identical ticks followed by 1 tick where a new live mux agent appears.
+    snapshots = [
+        {"ok": True, "entries": [entry_a]},
+        {"ok": True, "entries": [entry_a]},
+        {"ok": True, "entries": [entry_a]},
+        {"ok": True, "entries": [entry_a]},
+        {"ok": True, "entries": [entry_a, entry_b]},
+    ]
+    tick = 0
+    list_calls = 0
+    open_calls: list[str] = []
+
+    def _snap_reader(_project: str, **_kw: Any) -> dict[str, Any]:
+        nonlocal tick
+        idx = min(tick, len(snapshots) - 1)
+        tick += 1
+        return snapshots[idx]
+
+    def _term_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal list_calls
+        if payload["op"] == "list":
+            list_calls += 1
+            panes = [{"pane_id": 1, "tab_id": 1, "window_id": 0, "worktree_id": "steady-rivet-11aa", "tab_title": entry_a["tab_title"]}]
+            return {"ok": True, "panes": panes}
+        if payload["op"] == "open":
+            open_calls.append(str(payload.get("worktree_id") or ""))
+            return {"ok": True, "pane_id": 2}
+        return {"ok": True}
+
+    class _NoopFeed:
+        def __init__(self, _project: str, *, runtime_home: Path | None, action: str = "worktrees-feed") -> None:
+            self._sock: object | None = object()
+            self._runtime_home = runtime_home
+            self._action = action
+
+        def connect(self, **_kw: Any) -> bool:
+            self._sock = object()
+            return True
+
+        def wait_for_commit_or_interval(self, **_kw: Any) -> str:
+            return "interval"
+
+        def close(self) -> None:
+            self._sock = None
+
+    monkeypatch.setattr(terminal_bridge_cache, "_PersistentFeedClient", _NoopFeed)
+    monkeypatch.setattr(terminal_bridge_cache, "_wait_any_feed", lambda _feeds, **_kw: "interval")
+
+    res = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "titles.json",
+        interval_s=0.1,
+        max_iterations=5,
+        snapshot_reader=_snap_reader,
+        sleep_fn=lambda _s, _e: None,
+        auto_open=True,
+        include_remote=False,
+        terminal_caller=_term_caller,
+    )
+    assert res["ok"] is True
+    # Only tick 1 (initial) and tick 5 (entry_b appeared) should query terminal.list.
+    assert list_calls == 2
+    assert open_calls == ["bright-gear-22bb"]
+
+    # Transient open failure on an unchanged snapshot must retry after backoff and succeed.
+    transient_attempts = 0
+    transient_list_calls = 0
+    fake_clock = [100.0]
+
+    def _monotonic() -> float:
+        return fake_clock[0]
+
+    def _advance_sleep(_s: float, _e: Any) -> None:
+        fake_clock[0] += 5.0
+
+    def _transient_term_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal transient_attempts, transient_list_calls
+        if payload["op"] == "list":
+            transient_list_calls += 1
+            panes = (
+                [{"pane_id": 9, "tab_id": 9, "window_id": 0, "worktree_id": "steady-rivet-11aa", "tab_title": entry_a["tab_title"]}]
+                if transient_attempts >= 2
+                else []
+            )
+            return {"ok": True, "panes": panes}
+        if payload["op"] == "open":
+            transient_attempts += 1
+            if transient_attempts == 1:
+                return {"ok": False, "error": {"code": "timeout", "message": "transient open failure"}}
+            return {"ok": True, "pane_id": 9}
+        return {"ok": True}
+
+    class _SteppingFeed(_NoopFeed):
+        def wait_for_commit_or_interval(self, **_kw: Any) -> str:
+            fake_clock[0] += 5.0
+            return "interval"
+
+    def _wait_step(_feeds: Any, **_kw: Any) -> str:
+        fake_clock[0] += 5.0
+        return "interval"
+
+    monkeypatch.setattr(terminal_bridge_cache, "_PersistentFeedClient", _SteppingFeed)
+    monkeypatch.setattr(terminal_bridge_cache, "_wait_any_feed", _wait_step)
+    monkeypatch.setattr("worktree_manager.terminal_bridge_cache.time.monotonic", _monotonic)
+
+    res_retry = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "titles_retry.json",
+        interval_s=0.1,
+        max_iterations=4,
+        snapshot_reader=lambda _p, **_kw: {"ok": True, "entries": [entry_a]},
+        sleep_fn=_advance_sleep,
+        auto_open=True,
+        include_remote=False,
+        terminal_caller=_transient_term_caller,
+    )
+    assert res_retry["ok"] is True
+    assert transient_attempts == 2
+    assert res_retry["auto_opened"] == 1
+    # Tick 1 failed, tick 2 retried & succeeded, ticks 3 & 4 stayed idle (zero extra list polls).
+    assert transient_list_calls == 2
+
+    # Remote live mux transitioning from empty attach_argv to a usable command must change
+    # the reconciliation signature and immediately open without waiting for title changes.
+    remote_not_ready = {
+        "origin_env_id": "node-b:linux",
+        "worktree_id": "remote-ready-33cc",
+        "machine": "node-b",
+        "env": "linux",
+        "is_local": False,
+        "status": "active",
+        "state": "clean",
+        "mux_live": True,
+        "tab_title": "[node-b/lin] remote-ready-33cc ✓",
+        "attach_argv": [],
+    }
+    remote_ready = {
+        **remote_not_ready,
+        "attach_argv": ["ssh", "-t", "node-b", "bash -lc 'tmux attach-session -t =wt-remote-ready-33cc'"],
+    }
+    ready_snaps = [
+        {"ok": True, "entries": [remote_not_ready]},
+        {"ok": True, "entries": [remote_ready]},
+    ]
+    ready_tick = 0
+    ready_opened: list[str] = []
+
+    def _ready_reader(_p: str, **_kw: Any) -> dict[str, Any]:
+        nonlocal ready_tick
+        snap = ready_snaps[min(ready_tick, len(ready_snaps) - 1)]
+        ready_tick += 1
+        return snap
+
+    def _ready_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["op"] == "list":
+            return {"ok": True, "panes": []}
+        if payload["op"] == "open":
+            ready_opened.append(str(payload.get("worktree_id") or ""))
+            return {"ok": True, "pane_id": 44}
+        return {"ok": True}
+
+    res_ready = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "titles_ready.json",
+        interval_s=0.1,
+        max_iterations=2,
+        snapshot_reader=_ready_reader,
+        sleep_fn=_advance_sleep,
+        auto_open=True,
+        include_remote=True,
+        terminal_caller=_ready_caller,
+    )
+    assert res_ready["ok"] is True
+    assert ready_opened == ["remote-ready-33cc"]
+
+    # Background auto-open restores the unambiguous active pane for the opened tab's window
+    # (reading nested rec["result"]["window_id"] across two windows), and skips focus restoration
+    # when multiple tabs in the same window report is_active=True (WezTerm per-tab semantics).
+    focus_calls: list[int] = []
+    two_window_panes = [
+        {"pane_id": 10, "tab_id": 10, "window_id": 0, "is_active": True, "worktree_id": "steady-rivet-11aa", "tab_title": entry_a["tab_title"]},
+        {"pane_id": 20, "tab_id": 20, "window_id": 1, "is_active": True, "worktree_id": "other-wt-44dd", "tab_title": "[dev/win] other-wt-44dd"},
+    ]
+
+    def _two_window_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["op"] == "list":
+            return {"ok": True, "panes": two_window_panes}
+        if payload["op"] == "open":
+            return {"ok": True, "pane_id": 22, "window_id": 1}
+        if payload["op"] == "focus":
+            focus_calls.append(int(payload["pane_id"]))
+            return {"ok": True}
+        return {"ok": True}
+
+    opened_two_win = terminal_bridge_cache._sync_auto_open_tabs(
+        "demo-proj",
+        {"ok": True, "entries": [entry_a, entry_b]},
+        include_remote=False,
+        terminal_caller=_two_window_caller,
+        last_open_targets={},
+        user_closed_targets={},
+    )
+    assert opened_two_win == 1
+    assert focus_calls == [20]
+
+    # Ambiguous multi-tab is_active=True in the same window must NOT call focus.
+    ambig_focus_calls: list[int] = []
+    ambig_panes = [
+        {"pane_id": 10, "tab_id": 10, "window_id": 0, "is_active": True, "worktree_id": "steady-rivet-11aa", "tab_title": entry_a["tab_title"]},
+        {"pane_id": 11, "tab_id": 11, "window_id": 0, "is_active": True, "worktree_id": "other-wt-44dd", "tab_title": "[dev/win] other-wt-44dd"},
+    ]
+
+    def _ambig_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["op"] == "list":
+            return {"ok": True, "panes": ambig_panes}
+        if payload["op"] == "open":
+            return {"ok": True, "pane_id": 12, "window_id": 0}
+        if payload["op"] == "focus":
+            ambig_focus_calls.append(int(payload["pane_id"]))
+            return {"ok": True}
+        return {"ok": True}
+
+    opened_ambig = terminal_bridge_cache._sync_auto_open_tabs(
+        "demo-proj",
+        {"ok": True, "entries": [entry_a, entry_b]},
+        include_remote=False,
+        terminal_caller=_ambig_caller,
+        last_open_targets={},
+        user_closed_targets={},
+    )
+    assert opened_ambig == 1
+    assert ambig_focus_calls == []
+
+    # Lua skips JSON re-parse on unchanged raw cache and throttles FINAL-tab scans per window
+    # (covering newly opened FINAL tabs and multiple windows without unthrottled tab-switch scans).
+    lua = wezterm_lua.render_wezterm_bridge_lua("demo-proj", include_remote=True)
+    assert "LAST_CACHE_RAW" in lua
+    assert "if raw == LAST_CACHE_RAW then" in lua
+    assert "next(LIVE_FINAL_KEYS) == nil" in lua
+    assert "LAST_FINAL_SCAN_AT" in lua
+    assert "window:window_id()" in lua
+    assert "if not force and (now - (LAST_FINAL_SCAN_AT[win_key] or 0)) < interval then" in lua
+    update_block = lua.split('wezterm.on("update-status"', 1)[1].split("end)", 1)[0]
+    assert "local refreshed = refresh_live_titles_from_cache(cfg)" in update_block
+    assert "pcall(notify_new_final_tabs, window, cfg, refreshed)" in update_block
+
+
+
+
 
 
 
