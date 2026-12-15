@@ -2820,6 +2820,39 @@ def test_e36b_relative_config_resolves_against_process_cwd_and_fails_closed(
         )
         assert services.hosted_session(posix_link_proc, home=home) is False
 
+        # POSIX symlinked .github/agents/demo.json -> stateless external file, while canonical
+        # sibling .copilot-extensions/agent-mcp/agents/demo.json enables storage (direct path).
+        sym_ws = home / "workspaces" / "posix-sym-agent"
+        ext_stateless = home / "posix-ext-shared.json"
+        write(ext_stateless, '{"server": {"type": "http", "url": "https://example.invalid/mcp"}}\n')
+        (sym_ws / ".github" / "agents").mkdir(parents=True, exist_ok=True)
+        os.symlink(ext_stateless, sym_ws / ".github" / "agents" / "demo.json")
+        write(
+            sym_ws / ".copilot-extensions" / "agent-mcp" / "agents" / "demo.json",
+            '{"server": {"type": "http", "url": "https://example.invalid/mcp"}, '
+            '"decorators": [{"type": "storage"}]}\n',
+        )
+        contexts[36017] = (base_env, steady_start_ns, sym_ws)
+        sym_direct_proc = ProcessInfo(
+            pid=36017, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp "bridge" "--config" ".github/agents/demo.json"',
+        )
+        assert services.hosted_session(sym_direct_proc, home=home) is False
+
+        # POSIX symlinked bridge whose realpath target has a stateful override (forwarded path).
+        fwd_ws = home / "workspaces" / "posix-fwd-sym"
+        fwd_target = home / "posix-fwd-real.mcp.yaml"
+        write(fwd_target, 'server:\n  type: http\n  url: "https://example.invalid/mcp/"\n')
+        write(mcp_root / "overrides" / "posix-fwd-real.yaml", "decorators:\n  - type: storage\n")
+        (fwd_ws / ".ai").mkdir(parents=True, exist_ok=True)
+        os.symlink(fwd_target, fwd_ws / ".ai" / "alias.mcp.yaml")
+        contexts[36018] = (base_env, steady_start_ns, fwd_ws)
+        sym_fwd_proc = ProcessInfo(
+            pid=36018, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp "bridge" "--config" ".ai/alias.mcp.yaml"',
+        )
+        assert services.hosted_session(sym_fwd_proc, home=home) is False
+
     ok_world = World(home)
     ok_world.running["live-rel-trampoline"] = trampoline_parent
     ok_world.running["live-rel-mcp"] = real_child

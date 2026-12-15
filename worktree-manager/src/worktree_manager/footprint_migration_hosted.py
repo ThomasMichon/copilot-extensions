@@ -409,52 +409,63 @@ def _resolve_mcp_config_candidates(
     """Return ``(candidates, watched_dirs, startup_checked_dirs)``; empty candidates fail closed."""
     if bool(Path(target).suffix) or os.sep in target or "/" in target:
         extra_watched: list[Path] = []
+        candidates_raw: list[Path] = []
         if target == "~" or target.startswith(("~/", "~\\")):
-            expanded = _expand_path(target, home)
+            candidates_raw.append(_expand_path(target, home))
         elif target.startswith("~"):
             return [], [], []
         else:
             raw_path = Path(target)
             if raw_path.is_absolute():
-                expanded = raw_path
+                candidates_raw.append(raw_path)
             elif raw_path.drive or raw_path.root or cwd is None or not cwd.is_absolute() or not cwd.is_dir():
                 return [], [], []
+            elif os.name != "nt":
+                # Keep the joined declaration path (preserves symlinked .github/agents/<name>,
+                # filename-derived override IDs, final-symlink lstat, and POSIX kernel '..'
+                # after intermediate symlinks) AND validate the realpath forwarding variant
+                # produced by agent_mcp.forward._abs_bridge_ref().
+                joined = cwd / raw_path
+                real_joined = _resolve_real_path(joined)
+                if real_joined is None:
+                    return [], [], []
+                cur = cwd
+                for part in raw_path.parts[:-1]:
+                    cur = cur / part
+                    if part != ".." and cur.is_symlink():
+                        extra_watched.append(cur)
+                extra_watched.append(cwd)
+                candidates_raw.append(joined)
+                if str(real_joined) != str(joined):
+                    candidates_raw.append(real_joined)
             else:
-                if os.name != "nt":
-                    # POSIX resolves intermediate symlinks before '..'; preserve joined path.
-                    real_joined = _resolve_real_path(cwd / raw_path)
-                    if real_joined is None:
-                        return [], [], []
-                    # Watch intermediate symlink components along cwd / raw_path too.
-                    cur = cwd
-                    for part in raw_path.parts[:-1]:
-                        cur = cur / part
-                        if part != ".." and cur.is_symlink():
-                            extra_watched.append(cur)
-                    extra_watched.append(cwd)
-                    expanded = real_joined
-                else:
-                    base_cwd = _resolve_real_path(cwd) if ".." in raw_path.parts else cwd
-                    if base_cwd is None or not base_cwd.is_dir():
-                        return [], [], []
-                    extra_watched.append(cwd)
-                    expanded = Path(os.path.abspath(str(base_cwd / raw_path)))
-        candidate = _select_repository_bridge(expanded)
-        if not candidate.is_absolute() or not candidate.is_file():
-            return [], ([*extra_watched, candidate.parent] if candidate.is_absolute() else extra_watched), []
-        watched = [*extra_watched, candidate.parent]
+                base_cwd = _resolve_real_path(cwd) if ".." in raw_path.parts else cwd
+                if base_cwd is None or not base_cwd.is_dir():
+                    return [], [], []
+                extra_watched.append(cwd)
+                candidates_raw.append(Path(os.path.abspath(str(base_cwd / raw_path))))
+        candidates: list[Path] = []
+        watched = list(extra_watched)
         startup_dirs: list[Path] = []
-        if (
-            expanded.suffix.casefold() in _CONFIG_EXTS
-            and expanded.parent.name == "agents"
-            and expanded.parent.parent.name == ".github"
-        ):
-            canonical_dir = (
-                expanded.parent.parent.parent / ".copilot-extensions" / "agent-mcp" / "agents"
-            )
-            watched.append(canonical_dir)
-            startup_dirs.append(canonical_dir)
-        return [candidate], watched, startup_dirs
+        for expanded in candidates_raw:
+            candidate = _select_repository_bridge(expanded)
+            if not candidate.is_absolute() or not candidate.is_file():
+                if candidate.is_absolute():
+                    watched.append(candidate.parent)
+                return [], watched, []
+            candidates.append(candidate)
+            watched.append(candidate.parent)
+            if (
+                expanded.suffix.casefold() in _CONFIG_EXTS
+                and expanded.parent.name == "agents"
+                and expanded.parent.parent.name == ".github"
+            ):
+                canonical_dir = (
+                    expanded.parent.parent.parent / ".copilot-extensions" / "agent-mcp" / "agents"
+                )
+                watched.append(canonical_dir)
+                startup_dirs.append(canonical_dir)
+        return candidates, watched, startup_dirs
     if Path(target).name != target or target in (".", ".."):
         return [], [], []
     bridge_dirs = [mcp_home / "bridges" for mcp_home in mcp_homes]
