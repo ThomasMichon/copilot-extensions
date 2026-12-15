@@ -267,6 +267,20 @@ def _indeterminate(
     )
 
 
+def _indeterminate_or_retain(
+    path: Path | str,
+    previous: ManagedFragment | None,
+    current: ManagedFragment,
+    *,
+    target: str | None = None,
+    detail: str | None = None,
+) -> EntryDecision[ManagedFragment]:
+    if _same_document(previous, current):
+        finding = _finding(path, "entry-indeterminate", status="indeterminate", target=target, detail=detail)
+        return EntryDecision.advisory(current, finding)
+    return _indeterminate(path, target=target, detail=detail)
+
+
 def _parse_metadata(line: str) -> FragmentMetadata:
     if not line.startswith(ssh_profile.METADATA_PREFIX):
         raise ValueError("missing schema-v1 metadata")
@@ -554,52 +568,12 @@ def _classify_fragment(
             try:
                 lookup_text = str(ssh_profile.resolve_builtin_module(source_text))
             except RuntimeError as exc:
-                if _same_document(previous, current):
-                    finding = _finding(
-                        path,
-                        "entry-indeterminate",
-                        status="indeterminate",
-                        target=source_text,
-                        detail=f"{role} source could not be resolved: {exc}",
-                    )
-                    return EntryDecision.advisory(current, finding), claims
-                return (
-                    _indeterminate(
-                        path,
-                        target=source_text,
-                        detail=f"{role} source could not be resolved: {exc}",
-                    ),
-                    claims,
-                )
+                return _indeterminate_or_retain(path, previous, current, target=source_text, detail=f"{role} source could not be resolved: {exc}"), claims
         source, reason, detail = _source_file(lookup_text)
         if reason == "entry-indeterminate":
-            if _same_document(previous, current):
-                finding = _finding(
-                    path,
-                    "entry-indeterminate",
-                    status="indeterminate",
-                    target=source_text,
-                    detail=f"{role} source could not be inspected: {detail}",
-                )
-                return EntryDecision.advisory(current, finding), claims
-            return (
-                _indeterminate(
-                    path,
-                    target=source_text,
-                    detail=f"{role} source could not be inspected: {detail}",
-                ),
-                claims,
-            )
+            return _indeterminate_or_retain(path, previous, current, target=source_text, detail=f"{role} source could not be inspected: {detail}"), claims
         if reason is not None:
-            return (
-                _inactive(
-                    path,
-                    reason,
-                    target=source_text,
-                    detail=f"{role} source is invalid: {detail}",
-                ),
-                claims,
-            )
+            return _inactive(path, reason, target=source_text, detail=f"{role} source is invalid: {detail}"), claims
         assert source is not None
         sources[role] = source
 
@@ -608,16 +582,7 @@ def _classify_fragment(
         module_text = _read_text(sources["module"])
     except OSError as exc:
         target = str(getattr(exc, "filename", "") or metadata.registry)
-        if _same_document(previous, current):
-            finding = _finding(
-                path,
-                "entry-indeterminate",
-                status="indeterminate",
-                target=target,
-                detail=str(exc),
-            )
-            return EntryDecision.advisory(current, finding), claims
-        return _indeterminate(path, target=target, detail=str(exc)), claims
+        return _indeterminate_or_retain(path, previous, current, target=target, detail=str(exc)), claims
     except UnicodeError as exc:
         return (
             _inactive(
