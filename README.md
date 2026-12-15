@@ -12,8 +12,45 @@ and installing the marketplace does not adopt your repositories.
 
 ## Quick Start
 
-Start with a capability you need. For a **deliberate user-global installation**
-of the customization skills:
+### 1. Onboard a machine onto the new application footprint (recommended)
+
+The current toolkit footprint installs managed applications under
+`~/.copilot-extensions/apps/<app>/` (selected by
+`~/.copilot-extensions/install-footprint` containing `new`) from a **promoted
+footprint** — either an official promoted `main` release or an opted-in
+machine-local promoted footprint. Raw source checkouts (`dev`, PR branches) are
+never valid install-sources.
+
+For a **fresh machine** (requires **Git** and **`uv`** on `PATH`; the
+streamed bootstrap does not install them — see
+[New-footprint machine onboarding](docs/new-footprint-bootstrap.md) for
+prerequisites, authentication, SSH automation, and `--promoted-footprint` /
+`-PromotedFootprint` options):
+
+```bash
+# Linux / macOS / WSL
+url=https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/install/new-footprint/bootstrap.sh
+curl -fsSL "$url" | bash -s -- --force-new-footprint --srcroot "$HOME/src" --repo example/harness
+```
+
+```powershell
+# Windows (PowerShell)
+$url = 'https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/install/new-footprint/bootstrap.ps1'
+& ([scriptblock]::Create((Invoke-RestMethod $url))) -ForceNewFootprint -SrcRoot "$HOME\src" -Repo 'example/harness'
+```
+
+Verify the installed runtime footprint from a local `copilot-extensions`
+checkout (the streamed bootstrap cleans up its temporary toolkit checkout, and
+the script imports sibling modules in `tools/`, so run from a cloned checkout
+root; stdlib-only Python 3.9+, `<=5 min`, zero installs):
+
+```bash
+python3 tools/runtime_smoke_test.py
+```
+
+### 2. Or load a single payload-only plugin from the marketplace
+
+If you only want a standalone skill plugin without deploying managed runtimes:
 
 ```bash
 copilot plugin marketplace add ThomasMichon/copilot-extensions
@@ -21,20 +58,24 @@ copilot plugin install customizing-copilot@copilot-extensions
 ```
 
 Restart Copilot CLI and verify the plugin's skills are available. Follow
-[installation](docs/installation.md) for repository-scoped settings,
-activation/trust and extension scope, runtime prerequisites, and first-use checks.
-For isolated local git sessions, add
-[agent-worktrees](plugins/agent-worktrees/docs/getting-started.md); its
-standalone path does not require bridge, Codespaces, or container plugins.
+[installation](docs/installation.md) for repository-scoped settings
+(`.github/copilot/settings.json`), activation/trust and extension scope,
+promoted-footprint rules, runtime prerequisites, and first-use checks. For
+isolated local git sessions without mesh siblings, see
+[agent-worktrees](plugins/agent-worktrees/docs/getting-started.md).
 
 **Payload is not runtime.** Skills, hooks, and extensions arrive through the
-marketplace. Runtime-backed plugins also deploy a plugin-owned Python runtime
-and, where applicable, a service. Use the selected plugin's setup guide rather
-than installing the entire suite or assuming every enabled plugin needs a
-daemon.
+marketplace. Runtime-backed plugins also deploy a versioned Python application
+under `~/.copilot-extensions/apps/<app>/` (or `~/.<app>/` on legacy-footprint
+machines) and, where applicable, a service. Use the new-footprint onboarding /
+`<repo> update` flow or the selected plugin's setup guide rather than assuming
+payload installation deploys a daemon.
 
 | Next question | Read |
 |---------------|------|
+| How do I onboard a fresh machine onto the new footprint? | [New-footprint onboarding](docs/new-footprint-bootstrap.md) |
+| How do I migrate an existing legacy (`~/.<app>`) machine safely? | [Legacy-to-new footprint migration](docs/footprint-migration.md) |
+| How do I diagnose or repair an installed footprint? | [Installation footprint & repair boundaries](docs/installation-footprint.md) |
 | How does a queued task become a working agent? | [Follow one automated task](docs/agent-lifecycle/README.md) |
 | What can I compose, and what does it depend on? | [Capabilities](docs/capabilities.md) |
 | How do I adopt a repo or grow a deployment? | [Adoption and hypothetical examples](docs/adoption.md) |
@@ -42,15 +83,20 @@ daemon.
 | How do the components actually relate? | [Architecture](docs/architecture.md) |
 | Where is the complete reading map? | [Documentation index](docs/README.md) |
 
-### Legacy installation migration (planned)
+### Migrating from the legacy footprint & legacy bootstrap compatibility
 
-The [wheel-first/uv transition](https://github.com/ThomasMichon/copilot-extensions/blob/dev/efforts/active/source-managed-runtime-installs/wheel-first-transition.md#legacy-cutover-and-future-compatibility)
-is a clean break from the pre-wheel installation system, not a promise of
-in-place compatibility with arbitrary legacy versions. A standalone force-fresh
-install script will be published here once implemented and qualified. It is
-intended to replace addressed legacy runtime code while preserving configuration
-and durable data. Compatibility remains a requirement within the new system;
-this notice is not an available recovery command or permission to remove files.
+Existing machines running the legacy per-plugin `~/.<app>/` layout can migrate
+in place to `~/.copilot-extensions/apps/<app>/` **without stopping SSH or
+active Copilot sessions** using `worktree-manager footprint migrate` (which
+installs legacy forwarding shims and supports full `--rollback`). Follow
+[Migrating an existing machine to the new application footprint](docs/footprint-migration.md).
+
+The legacy [Worktree Manager bootstrap](worktree-manager/README.md)
+(`worktree-manager/bootstrap.{sh,ps1}`, targeting `~/.worktree-manager/` when
+`~/.copilot-extensions/install-footprint` is unset or `legacy`) remains intact
+and functional so existing legacy-footprint machines continue operating until
+migrated. See [Transitional compatibility](docs/COMPATIBILITY.md) for the
+active transitional bridges and retired paradigms.
 
 ## Capability families
 
@@ -120,11 +166,17 @@ not the only supported way to use an individual plugin.
 
 ## Architecture at a glance
 
-The suite separates marketplace payloads from independently deployed runtimes.
-Agent-facing commands resolve through attributable plugin command glossaries;
-legacy management wrappers remain compatibility surfaces. Optional providers
-compose with the bridge rather than becoming a mandatory central installation.
-See [architecture](docs/architecture.md) and the
+The suite separates **source footprints** (raw development checkouts, never
+valid install-sources) from **promoted footprints** (official promoted `main`
+releases or machine-local constant-target promoted footprints produced by
+`tools/local_promoted_footprint.py`), and separates marketplace payloads from
+Manager-owned application runtimes under `~/.copilot-extensions/apps/<app>/`.
+Public commands resolve directly from `PATH` (`~/.local/bin` and per-project
+`<repo>` binstubs), while durable configuration and state remain outside
+immutable version slots and `~/.copilot/` stays free of non-Copilot files.
+Optional providers compose with the bridge rather than becoming a mandatory
+central installation. See [architecture](docs/architecture.md),
+[suite invariants](docs/INVARIANTS.md), and the
 [install contract](docs/install-contract.md) for the real ownership boundaries.
 
 <p align="center">
@@ -139,24 +191,38 @@ worktree-backed agents, at a glance across every machine.</em></p>
 This existing preview is illustrative, not platform or build-provenance
 evidence. Fresh preview capture remains tracked independently in
 [adopter-material-refresh](https://github.com/ThomasMichon/copilot-extensions/blob/dev/efforts/active/adopter-material-refresh/README.md).
-The optional standalone [Worktree Manager](worktree-manager/README.md) owns its
-own installation; a complete Installer & Configurator bootstrap remains
-[design intent](visions/installer/README.md), not the quick-start path above.
+The standalone [Worktree Manager](worktree-manager/README.md) orchestrates the
+new application footprint (via `install/new-footprint/bootstrap.{sh,ps1}` and
+`worktree-manager footprint migrate`) while keeping its legacy
+`worktree-manager/bootstrap.{sh,ps1}` entry functional for unmigrated machines.
 
 ## Updating
 
-For a deployment adopted by agent-worktrees, the management command
-`agent-worktrees update` refreshes registered marketplace payloads and
-reconciles runtimes. Payload-only CLI updates are not equivalent to updating an
-already deployed runtime. Follow
+For an adopted harness on either footprint, run the project binstub
+`<repo> update` (or `worktree-manager update` / `agent-worktrees update` when
+no project binstub exists) to refresh payloads and reconcile application
+runtimes and services. Payload-only `copilot plugin update` does not update a
+deployed runtime. After updating, verify host readiness with
+`python3 tools/runtime_smoke_test.py`.
+
+Machines using a local promoted footprint can promote a candidate with
+`tools/local_promoted_footprint.py`, roll back transactionally with
+`--restore <backup-dir> --output <root>`, prune excess rollback backups and
+retired generations on the same schedule with `--prune-only --output <root>`,
+and reconcile pure-schema `<checkout>/.github/copilot/settings.local.json`
+overlays with `agent-worktrees refresh-promoted-overlays`. Follow
 [installation and maintenance](docs/installation.md#maintenance-and-recovery)
-for the applicable owner and installation mode.
+and [installation footprint & repair](docs/installation-footprint.md) for the
+applicable owner and recovery path.
 
 ## Uninstalling / baseline reset
 
 Use the selected plugin's uninstall/recovery procedure and inspect its
-configuration-removal options first. Do not infer another plugin's purge
-behavior or delete a managed worktree by hand.
+configuration-removal options first. On the new application footprint, never
+delete `~/.copilot-extensions/` wholesale or delete a managed worktree by hand;
+for a migrated machine that needs to return to `~/.<app>/`, use
+`worktree-manager footprint migrate --rollback`
+([migration runbook](docs/footprint-migration.md#rolling-back-to-the-legacy-footprint)).
 [Installation](docs/installation.md#maintenance-and-recovery) links the
 component owners and repository-level reset tools.
 

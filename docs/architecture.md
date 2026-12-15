@@ -78,23 +78,29 @@ a listener. Neither role supplies an installer, supervisor, connection plugin or
 managed cutover; those remain separate slices of the
 [graduation effort](https://github.com/ThomasMichon/copilot-extensions/blob/dev/efforts/active/agent-chat-graduation/README.md).
 
-### Runtime plugins (installer-deployed runtime + payload-local commands)
+### Runtime plugins (managed application footprint + `PATH` commands)
 
-| Plugin | Kind | Legacy runtime home | Global command surface (legacy wrapper / project binstubs) | Lifecycle |
+On the **new application footprint** (`~/.copilot-extensions/install-footprint`
+= `new`), managed runtimes install under `~/.copilot-extensions/apps/<app>/`
+with durable state outside immutable `versions/<slot>/.venv/` slots and public
+commands directly on `PATH` (`~/.local/bin/` + per-project `<repo>` binstubs).
+Legacy `~/.<app>/` roots remain supported on unmigrated (`legacy`) machines.
+
+| Plugin | Kind | Application footprint home (legacy home) | Global command surface (`PATH` binstubs) | Lifecycle |
 |--------|------|--------------|---------|-----------|
-| [agent-worktrees](../plugins/agent-worktrees/) | Session plugin (skills + project-scoped hooks/extension) | `~/.agent-worktrees/` | `~/.local/bin/agent-worktrees` + per-project binstubs | Automatic behavior requires a session in an adopted project's anchor/linked worktree; global availability alone remains inert |
-| [agent-pull-requests](../plugins/agent-pull-requests/) | Cross-repo PR CLI | `~/.agent-pull-requests/` | `~/.local/bin/agent-pull-requests` | On-demand status/create/merge/wait without a local checkout; current GitHub account/token resolution uses `agent-worktrees repos gh <owner/repo> -- ...`. Optional [Gateway replay adapter](../plugins/agent-pull-requests/docs/watch-gateway.md) is source-only, not an activated fleet service. |
-| [agent-bridge](../plugins/agent-bridge/) | Persistent HTTP service | `~/.agent-bridge/` | `~/.local/bin/agent-bridge` | Always-on daemon (Windows scheduled task / Linux systemd user unit) |
-| [agent-codespaces](../plugins/agent-codespaces/) | CLI + credential relay | `~/.agent-codespaces/` | `~/.local/bin/agent-codespaces` | On-demand CLI; ships a static `references/bridge-provider.json` manifest discovered on demand (TTL + mtime cached) by the agent-bridge daemon (with `~/.agent-bridge/providers.d/` retained for compatibility) — the daemon drives its provider over a process boundary |
-| [agent-containers](../plugins/agent-containers/) | CLI + `container:` provider | `~/.agent-containers/` | `~/.local/bin/agent-containers` | On-demand CLI; ships a static `references/bridge-provider.json` manifest discovered on demand (TTL + mtime cached) by the agent-bridge daemon (with `~/.agent-bridge/providers.d/` retained for compatibility) |
-| [agent-mcp](../plugins/agent-mcp/) | Standalone MCP bridge (stdio) | `~/.agent-mcp/` | `~/.local/bin/agent-mcp` | Spawned per-call by an agent's `mcp-servers` entry; no bridge integration |
-| [agent-ssh](../plugins/agent-ssh/) | SSH profile emitter + verifier | `~/.agent-ssh/` | `~/.local/bin/agent-ssh` | On-demand CLI; owns SSH profile modules, explicit static fleet target description and a read-only exact-session topology/profile snapshot (no probes or launch-time provisioning); ships static registrar manifests under `references/agent-dispatch/registrar/` discovered on demand by `agent-dispatch` |
-| [agent-logger](../plugins/agent-logger/) | Session-logging CLI + writer agent + local/rescue sync sources | `~/.agent-logger/` | `~/.local/bin/agent-logger` | On-demand CLI + a scheduled `session-sync` (Windows task / Linux systemd timer); ships a static `references/cold-store-provider.json` manifest discovered on demand by `agent-bridge` |
-| [agent-dispatch](../plugins/agent-dispatch/) | Task-queue engine + per-host coordinator + CLI/MCP | `~/.agent-dispatch/` | `~/.local/bin/agent-dispatch` | On-demand CLI + optional always-on coordinator and label-gated embody supervisor(s) (Windows tasks / Linux systemd units); discovers active plugin `references/agent-dispatch/registrar/` declarations on demand behind a TTL + mtime cache |
-| [agent-index](../plugins/agent-index/) | Lightweight retrieval CLI + managed host companion | `~/.agent-index/` (client and durable data); dispatch-owned host generations | `~/.local/bin/agent-index` | Explicit configured host service supervised and provisioned only by running agent-dispatch; independent warm engine unchanged |
-| [agent-machines](../plugins/agent-machines/) | Machine-state reconciler CLI | `~/.agent-machines/` | `~/.local/bin/agent-machines` | On-demand CLI (no daemon, no `sessionStart` hook); reconciled explicitly or through its declared installer/readiness flow |
-| [agent-vault](../plugins/agent-vault/) | Local secret store: CLI + vault service | `~/.agent-vault/` | `~/.local/bin/agent-vault` | On-demand CLI + a persistent vault daemon (Windows scheduled task / Linux systemd user unit); discovers registered repository configs directly (`repo_discovery.py`) without a `sessionStart` hook; ships a `vault-askpass` SUDO_ASKPASS helper |
-| [budget-guidance](../plugins/budget-guidance/) | Current budget-posture CLI | `~/.budget-guidance/` | `~/.local/bin/budget-guidance` | On-demand CLI and output-free [exact-session cue](../plugins/budget-guidance/docs/session-guidance.md); offline readings plus explicitly authorized [external readers](../plugins/budget-guidance/docs/external-readers.md); unconfigured budget remains unavailable |
+| [agent-worktrees](../plugins/agent-worktrees/) | Session plugin (skills + project-scoped hooks/extension) | `~/.copilot-extensions/apps/agent-worktrees/` (`~/.agent-worktrees/`) | `~/.local/bin/agent-worktrees` + per-project binstubs | Automatic behavior requires a session in an adopted project's anchor/linked worktree; global availability alone remains inert |
+| [agent-pull-requests](../plugins/agent-pull-requests/) | Cross-repo PR CLI | `~/.copilot-extensions/apps/agent-pull-requests/` (`~/.agent-pull-requests/`) | `~/.local/bin/agent-pull-requests` | On-demand status/create/merge/wait without a local checkout; current GitHub account/token resolution uses `agent-worktrees repos gh <owner/repo> -- ...`. Optional [Gateway replay adapter](../plugins/agent-pull-requests/docs/watch-gateway.md) is source-only, not an activated fleet service. |
+| [agent-bridge](../plugins/agent-bridge/) | Persistent HTTP service | `~/.copilot-extensions/apps/agent-bridge/` (`~/.agent-bridge/`) | `~/.local/bin/agent-bridge` | Always-on daemon (Windows scheduled task / Linux systemd user unit) |
+| [agent-codespaces](../plugins/agent-codespaces/) | CLI + credential relay | `~/.copilot-extensions/apps/agent-codespaces/` (`~/.agent-codespaces/`) | `~/.local/bin/agent-codespaces` | On-demand CLI; ships a static `references/bridge-provider.json` manifest discovered on demand (TTL + mtime cached) by the agent-bridge daemon (with `providers.d/` retained for compatibility) — the daemon drives its provider over a process boundary |
+| [agent-containers](../plugins/agent-containers/) | CLI + `container:` provider | `~/.copilot-extensions/apps/agent-containers/` (`~/.agent-containers/`) | `~/.local/bin/agent-containers` | On-demand CLI; ships a static `references/bridge-provider.json` manifest discovered on demand (TTL + mtime cached) by the agent-bridge daemon (with `providers.d/` retained for compatibility) |
+| [agent-mcp](../plugins/agent-mcp/) | Standalone MCP bridge (stdio) | `~/.copilot-extensions/apps/agent-mcp/` (`~/.agent-mcp/`) | `~/.local/bin/agent-mcp` | Spawned per-call by an agent's `mcp-servers` entry; no bridge integration |
+| [agent-ssh](../plugins/agent-ssh/) | SSH profile emitter + verifier | `~/.copilot-extensions/apps/agent-ssh/` (`~/.agent-ssh/`) | `~/.local/bin/agent-ssh` | On-demand CLI; owns SSH profile modules, explicit static fleet target description and a read-only exact-session topology/profile snapshot (no probes or launch-time provisioning); ships static registrar manifests under `references/agent-dispatch/registrar/` discovered on demand by `agent-dispatch` |
+| [agent-logger](../plugins/agent-logger/) | Session-logging CLI + writer agent + local/rescue sync sources | `~/.copilot-extensions/apps/agent-logger/` (`~/.agent-logger/`) | `~/.local/bin/agent-logger` | On-demand CLI + a scheduled `session-sync` (Windows task / Linux systemd timer); ships a static `references/cold-store-provider.json` manifest discovered on demand by `agent-bridge` |
+| [agent-dispatch](../plugins/agent-dispatch/) | Task-queue engine + per-host coordinator + CLI/MCP | `~/.copilot-extensions/apps/agent-dispatch/` (`~/.agent-dispatch/`) | `~/.local/bin/agent-dispatch` | On-demand CLI + optional always-on coordinator and label-gated embody supervisor(s) (Windows tasks / Linux systemd units); discovers active plugin `references/agent-dispatch/registrar/` declarations on demand behind a TTL + mtime cache |
+| [agent-index](../plugins/agent-index/) | Lightweight retrieval CLI + managed host companion | `~/.copilot-extensions/apps/agent-index/` (`~/.agent-index/`) + dispatch-owned host generations | `~/.local/bin/agent-index` | Explicit configured host service supervised and provisioned only by running agent-dispatch; independent warm engine unchanged |
+| [agent-machines](../plugins/agent-machines/) | Machine-state reconciler CLI | `~/.copilot-extensions/apps/agent-machines/` (`~/.agent-machines/`) | `~/.local/bin/agent-machines` | On-demand CLI (no daemon, no `sessionStart` hook); reconciled explicitly or through its declared installer/readiness flow |
+| [agent-vault](../plugins/agent-vault/) | Local secret store: CLI + vault service | `~/.copilot-extensions/apps/agent-vault/` (`~/.agent-vault/`) | `~/.local/bin/agent-vault` | On-demand CLI + a persistent vault daemon (Windows scheduled task / Linux systemd user unit); discovers registered repository configs directly (`repo_discovery.py`) without a `sessionStart` hook; ships a `vault-askpass` SUDO_ASKPASS helper |
+| [budget-guidance](../plugins/budget-guidance/) | Current budget-posture CLI | `~/.copilot-extensions/apps/budget-guidance/` (`~/.budget-guidance/`) | `~/.local/bin/budget-guidance` | On-demand CLI and output-free [exact-session cue](../plugins/budget-guidance/docs/session-guidance.md); offline readings plus explicitly authorized [external readers](../plugins/budget-guidance/docs/external-readers.md); unconfigured budget remains unavailable |
 
 ### Payload-only plugins (no installer, no runtime)
 
@@ -218,65 +224,70 @@ self-provisioning path remains independent and authoritative.
 
 ### New-footprint onboarding
 
-**Target architecture, not a released command.** The new footprint has a
-separate [Bash and PowerShell onboarding page](new-footprint-bootstrap.md);
-the existing Worktree Manager bootstrap continues to install its current
-footprint. The new flow divides responsibility at the incoming Manager:
+The **new application footprint** (`~/.copilot-extensions/apps/<app>/`,
+selected by `~/.copilot-extensions/install-footprint` containing `new`) is the
+primary managed deployment topology. Fresh machines onboard through
+[New-footprint machine onboarding](new-footprint-bootstrap.md)
+(`install/new-footprint/bootstrap.{sh,ps1}`); existing legacy (`~/.<app>/`)
+machines migrate in place via `worktree-manager footprint migrate`
+([Footprint migration runbook](footprint-migration.md)) without stopping SSH
+or active Copilot sessions. The legacy Worktree Manager bootstrap
+(`worktree-manager/bootstrap.{sh,ps1}`) remains intact so unmigrated machines
+keep functioning on the legacy footprint until migrated.
+
+The onboarding flow divides responsibility at the incoming Manager:
 
 1. **Bootstrap discovers before it writes.** After downloading its tools,
    it inspects the new footprint's source root, registered projects and local
-   knowledge pairings. Accept a harness remote (preferred) or local checkout
-   via argument or `HARNESS_REPO`. Reuse a matching registered checkout;
-   otherwise clone the remote under the selected source root (default `~/src`).
-   Refresh registered harnesses without discarding local changes, and register
-   the requested harness before reading the final set's install-source policy.
-2. **Bootstrap resolves one install commit before installing Manager.** The
-   bootstrap download revision does not select the installed version.
-   Resolve the registered default harness's ref and applicable machine override;
-   absent a selection, resolve current remote `main`. Install Manager from that
-   commit. On a fresh machine with no harness input, install Manager alone and
-   leave the registry empty. An interactive terminal may offer a source root
-   and starting harness; unattended use must not require a prompt.
+   knowledge pairings. It accepts a harness remote (preferred) or local checkout
+   via argument or `HARNESS_REPO`, reuses a matching registered checkout or
+   clones under the selected source root (default `~/src`), refreshes registered
+   harnesses without discarding local changes, and registers the requested
+   harness before reading install-source policy.
+2. **Bootstrap resolves one promoted install-source before installing Manager.**
+   The bootstrap download revision does not select the installed version.
+   Resolve the configured promoted install-source (an explicit
+   `--promoted-footprint` / `COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT` /
+   `~/.copilot-extensions/promoted-footprint-override.json` local promoted
+   footprint, or a promoted remote `main` commit). Install Manager from that
+   promoted source. On a fresh machine with no harness input, install Manager
+   alone and leave the registry empty.
 3. **The incoming Manager owns onboarding.** Preserve any machine-local
    pairing. For an unbound harness, accept an explicit knowledge-repository
-   environment input; otherwise look up the harness remote in the user's
-   default pairings under `%OneDrive%\Apps\.copilot-extensions\`. If neither
-   supplies the choice, ask rather than guessing. Successful knowledge setup
-   records the harness-to-knowledge repository identities there for subsequent
-   machines. Sync identities, not local paths, credentials, or live state.
-   The binding owner still verifies access and establishes the local binding.
+   environment input or look up default pairings, then verify access and
+   establish the local binding.
 4. **Manager hoists plugins and stages the union.** Use each registered
    harness's effective settings, paired knowledge overlays and target machine
    policy to determine required services and dependencies. Stage the complete
-   union from the selected commit before activation.
+   union from the selected promoted footprint before activation.
 
-The [implementation effort](https://github.com/ThomasMichon/copilot-extensions/blob/dev/efforts/active/source-managed-runtime-installs/README.md)
-tracks the gap between a staged Manager and a complete installation. A future
-registration/authentication UI for Manager launched without a project is a
-separate design, not a prerequisite for terminal onboarding.
+### Source footprints vs. promoted footprints
 
-The [Manager-owned app-footprint target](../visions/installer/application-footprints/README.md)
-separates raw **source footprints** (development checkouts, never direct
-install-sources) from **promoted footprints** (the only valid install-sources:
-wholly-copyable app directories produced by promotion), finite Manager
-orchestration and app-owned staged/full setup. Remote promoted refs (`main`,
-`main` ancestors, or promotion-snapshot branches) pull verified pre-built
-wheels from published releases; a machine-local install-source override can
-instead point bootstrap and update at a local folder receiving atomic local
-promotion snapshots and consume those locally-produced wheels. Declared shared
-runtime components remain separate neutral-command/IPC installations, not
-imported implementations.
-**Current adoption remains mixed:** plugin/standalone source locations, native
-installers, generated slot-root `install` entries, machine-local
-promoted-footprint folder overrides and Worktrees installation dependencies are
-not converted by this intent revision. The
-[existing effort amendment](https://github.com/ThomasMichon/copilot-extensions/blob/dev/efforts/active/source-managed-runtime-installs/app-footprint-transition.md)
-retains one complete new-flow exemplar and broader conversion as open work.
+The suite strictly separates **source footprints** (raw development checkouts
+on `dev`, PR branches, or trees with unconsumed `.changefiles/` — **never**
+valid install-sources) from **promoted footprints** (the only valid
+install-sources):
 
-For artifact ownership, flat/nested and installation-cell variants, and
-repair-versus-code-patching boundaries, use the
+- **Official promoted `main` releases** carry `.github/release-pipeline-state.json`
+  and consume verified pre-built wheels from published GitHub Releases.
+- **Machine-local promoted footprints** are built atomically from committed Git
+  objects by `tools/local_promoted_footprint.py` into a **constant target
+  directory** (`<root>/{apps,wheels,source,marketplace,install-source.json,promoted-footprint.json}`),
+  with transactional rollback backups in sibling `<parent>/.<output>.backups/`
+  (`--restore`), shared read/write leases (`<parent>/.<output>.rw.lock`),
+  fail-closed `.local-promotion-in-progress.json` recovery, scheduled 3-slot
+  pruning (`--prune-only`, respecting active footprint and live-session leases),
+  and pure-schema git-excluded `<checkout>/.github/copilot/settings.local.json`
+  marketplace overlays (`agent-worktrees refresh-promoted-overlays`) whose
+  ownership ledger lives outside `~/.copilot/` in
+  `~/.copilot-extensions/agent-worktrees/promoted-footprint-overlays.json`.
+- **Standalone verification:** `python3 tools/runtime_smoke_test.py` validates
+  an installed host (locally or over `--ssh <alias>`) in `<=5 min` with zero
+  installs.
+
+For artifact ownership across new and legacy footprints and canonical
+installer-equivalent repair boundaries, use the
 [installation footprint reference](installation-footprint.md).
-Its inventory routes to existing owners; it is not a claim of complete migration.
 
 ### Python installation: target and current adoption
 
