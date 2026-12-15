@@ -95,22 +95,26 @@ def step(job: dict[str, Any], name: str) -> dict[str, Any]:
 
 
 def assert_coalesces_only_identical_signals(
-    workflow: dict[Any, Any], schedule: bool = False,
+    workflow: dict[Any, Any], catchup: bool = False,
 ) -> None:
     # Queued runs coalesce only when the signal's head, PR numbers and run-name
-    # hint (its whole selection) match, or when both are scheduled catch-ups;
-    # running jobs and other triggers never coalesce.
+    # hint (its whole selection) match, or (for maintainer-approval) when both
+    # are CI/scheduled staleHeads catch-ups; running jobs and other triggers
+    # never coalesce.
     group = " ".join(workflow["concurrency"]["group"].split())
     assert workflow["concurrency"]["cancel-in-progress"] is False
-    scheduled = (
-        "github.event_name == 'schedule' && format('{0}-schedule', github.workflow) || "
-        if schedule else ""
+    catchup_prefix = (
+        "(github.event_name == 'schedule' || (github.event_name == 'workflow_run' && "
+        "github.event.workflow_run.path == '.github/workflows/ci.yml')) && "
+        "format('{0}-catchup', github.workflow) || "
+        if catchup else ""
     )
     assert group == (
-        "${{ github.event_name == 'workflow_run' && format('{0}-signal-{1}-{2}-{3}', "
+        "${{ " + catchup_prefix
+        + "github.event_name == 'workflow_run' && format('{0}-signal-{1}-{2}-{3}', "
         "github.workflow, github.event.workflow_run.head_sha, "
         "join(github.event.workflow_run.pull_requests.*.number, ','), "
-        "github.event.workflow_run.display_title) || " + scheduled + "format('{0}-run-{1}', "
+        "github.event.workflow_run.display_title) || format('{0}-run-{1}', "
         "github.workflow, github.run_id) }}"
     )
 
@@ -119,7 +123,7 @@ def test_maintainer_approval_coalesces_signals_and_catches_up_on_a_schedule() ->
     approval = yaml.safe_load(
         (WORKFLOW.parent / "maintainer-approval.yml").read_text(encoding="utf-8")
     )
-    assert_coalesces_only_identical_signals(approval, schedule=True)
+    assert_coalesces_only_identical_signals(approval, catchup=True)
     triggers = approval["on"] if "on" in approval else approval[True]
     assert triggers["workflow_run"] == {
         "workflows": ["Pull request signal", "CI"], "types": ["completed"],

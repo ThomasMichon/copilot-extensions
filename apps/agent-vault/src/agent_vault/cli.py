@@ -343,14 +343,20 @@ def _runtime_active() -> bool:
 
 def start_service(tcp_port: int | None = None) -> bool:
     """Start the vault service in the background."""
+    if tcp_port is not None and tcp_port != 0:
+        raise ValueError(
+            "Static TCP ports are not supported; local agent-vault always uses "
+            "a dynamic loopback port (0)"
+        )
     if not _runtime_active():
         return False
+    context = config.resolve_context()
+    bound_port = config.daemon_bind_port(context)
     if tcp_port is None:
-        context = config.resolve_context()
         default_target = context.sources.get("port") == "default"
         if not IS_WINDOWS and default_target and config.BIND_PORT_ENV not in os.environ and _start_service_systemd():
             return True
-        tcp_port = config.daemon_bind_port(context)
+    tcp_port = bound_port
 
     # spawn_daemon already detaches the service; --foreground keeps POSIX's
     # self-daemonize (cwd HOME, stdio to /dev/null) from undoing that launch.
@@ -376,6 +382,11 @@ def ensure_service(tcp_port: int | None = None) -> bool:
     fail fast when the host daemon is unreachable, rather than starting a
     shadowing local daemon (#3464).
     """
+    if tcp_port is not None and tcp_port != 0:
+        raise ValueError(
+            "Static TCP ports are not supported; local agent-vault always uses "
+            "a dynamic loopback port (0)"
+        )
     resp = _startup_ping()
     if resp and resp.get("ok"):
         if _ready_for_work(resp):

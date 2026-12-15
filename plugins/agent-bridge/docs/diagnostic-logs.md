@@ -143,7 +143,9 @@ record. Missing/unavailable, invalid, full, contended or closed sinks are
 lossy and never gate supervision, replacement scheduling or exit.
 
 The worker appends to `<effective-config-root>/agent-bridge-watchdog.log`, with
-the originating PID and epoch-nanosecond timestamp. A replacement request is
+the originating PID and epoch-nanosecond timestamp, and rotates that file in
+place once it reaches the shared daemon-log size cap (default `10 MiB`, `3`
+numbered `.1`–`.3` backups via `agent_procutil.log_rotation`). A replacement request is
 **offered before launching** the replacement, but durable persistence before
 replacement or hard exit is not guaranteed. Native stdout/stderr setup cannot
 truncate this separate file; abrupt exit can still lose accepted records.
@@ -155,9 +157,22 @@ work without flush or join. Initialization is attempted once per process; no
 closed, failed or blocked writer is replaced, even if its thread later stops.
 A storage stall can occupy only that one writer while watchdog decisions
 continue. No collector service/process is added. This emergency file remains
-separate from the application queue, has no automatic age retention and creates
-no missing parent. Discovery through `logs` includes it; its existence does not
-establish a stall's cause or successful recovery.
+separate from the application queue, has bounded size-based rotation rather than
+time-based age retention, and creates no missing parent. Discovery through
+`logs` includes it (including rotated `.1`–`.N` segments via `*.log*`); its
+existence does not establish a stall's cause or successful recovery.
+
+Native `agent-bridge.log` and `agent-bridge-err.log` capture files (and the
+elevated sub-daemon's `elevated-daemon.log`) are likewise size-rotated in place
+(default `10 MiB` per segment, `3` backups `.1`–`.3`, configurable via
+`COPILOT_EXTENSIONS_DAEMON_LOG_MAX_BYTES` and
+`COPILOT_EXTENSIONS_DAEMON_LOG_BACKUPS`) both when `agent_procutil.spawn_daemon`
+opens them at launch and periodically off the serving thread while the daemon
+runs (independently of session-maintenance readiness or database reaping). Each
+daemon role rotates only capture logs whose open stream descriptors it owns, and
+rotations are serialized per path across threads and processes. `agent-bridge
+logs` discovery remains read-only and enumerates rotated segments via the
+existing `*.log*` patterns.
 
 The generated Windows `start-agent-bridge.ps1 -ResolveOnly` prints its actual
 selected interpreter and exits before PID handling, CWD/environment changes,

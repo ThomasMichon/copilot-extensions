@@ -526,6 +526,15 @@ class _LiveSessionsMixin(LiveControlsMixin):
             )
         return demoted
 
+    def active_live_session_and_alias_ids(self) -> set[str]:
+        """Return every session ID currently retained in ``live_sessions`` or its alias table."""
+        rows = self.execute_read(
+            "SELECT session_id AS sid FROM live_sessions "
+            "UNION SELECT alias_session_id AS sid FROM live_session_aliases "
+            "UNION SELECT target_session_id AS sid FROM live_session_aliases"
+        )
+        return {str(row["sid"]) for row in rows if row["sid"]}
+
     def reserve_worktree_ownership(
         self,
         worktree_id: str,

@@ -167,15 +167,23 @@ class ResolvedVault:
 
 
 def daemon_bind_port(context: ResolvedVault) -> int:
-    """Keep the listener default separate from explicit client selection."""
+    """Always bind an OS-assigned dynamic loopback port (0).
+
+    Local ``agent-vault`` daemons never bind static/fixed TCP ports. Retained
+    client ``port`` values in existing configuration files are preserved for
+    compatibility without causing a fixed listener bind. ``AGENT_VAULT_BIND_PORT``
+    accepts only ``"0"`` and rejects static port requests fail-closed.
+    """
+    _ = context
     value = os.environ.get(BIND_PORT_ENV)
-    if context.sources.get("port") != "default":
-        return 0 if context.port == DEFAULT_TCP_PORT else context.port
     if value is None:
         return 0
-    if not value.isascii() or not value.isdigit() or not 0 <= int(value) <= 65535:
-        raise ValueError("AGENT_VAULT_BIND_PORT must be an integer from 0 to 65535")
-    return int(value)
+    if value != "0":
+        raise ValueError(
+            "AGENT_VAULT_BIND_PORT must be 0 (dynamic loopback port); "
+            "static ports are not supported"
+        )
+    return 0
 
 
 def default_config_path() -> Path:

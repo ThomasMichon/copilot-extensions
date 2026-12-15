@@ -68,12 +68,12 @@ _diagnostic_owner_lock = threading.Lock()
 
 
 def _write_event(record: dict[str, object]) -> None:
+    from agent_procutil.log_rotation import append_and_rotate_log
+
     from .install_paths import effective_config_dir
 
-    with (effective_config_dir() / "agent-bridge-watchdog.log").open(
-        "a", encoding="utf-8",
-    ) as stream:
-        stream.write(json.dumps(record) + "\n")
+    log_path = effective_config_dir() / "agent-bridge-watchdog.log"
+    append_and_rotate_log(log_path, (json.dumps(record) + "\n").encode("utf-8"))
 
 
 def _start_event_writer() -> BufferedSink | None:

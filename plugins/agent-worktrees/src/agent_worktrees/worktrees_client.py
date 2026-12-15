@@ -46,7 +46,13 @@ def __getattr__(name: str) -> ModuleType:
     raise AttributeError(name)
 
 
-def validate_result(result: dict[str, Any], request: dict[str, Any], *, quality: str = "current") -> dict[str, Any]:
+def validate_result(
+    result: dict[str, Any],
+    request: dict[str, Any],
+    *,
+    quality: str = "current",
+    inventory_selection: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if not isinstance(result, dict) or type(result.get("contract_version")) is not int:
         raise ProjectionUnavailable("resident lacks worktrees-current-v1; update the engine")
     if result["contract_version"] not in (CONTRACT_VERSION, observations.VERSION) or (
@@ -130,6 +136,37 @@ def validate_result(result: dict[str, Any], request: dict[str, Any], *, quality:
     except ProjectionError as exc:
         raise ProjectionUnavailable(f"invalid resident current-roster row: {exc}") from exc
     _project, selection = request_selection(request)
+    req_inv = inventory_selection
+    res_inv = result.get("inventory_selection")
+    validated_inv: dict[str, Any] | None = None
+    inventory_filtered = False
+    if req_inv is not None or res_inv is not None:
+        from . import list_inventory
+
+        try:
+            validated_req_inv = (
+                list_inventory.validate_inventory_selection(req_inv)
+                if req_inv is not None
+                else None
+            )
+            validated_res_inv = (
+                list_inventory.validate_inventory_selection(res_inv)
+                if res_inv is not None
+                else None
+            )
+        except ValueError as exc:
+            raise ProjectionUnavailable(
+                f"invalid resident current-roster inventory_selection: {exc}"
+            ) from exc
+        if validated_req_inv != validated_res_inv:
+            raise ProjectionUnavailable(
+                "resident current-roster response violates inventory_selection"
+            )
+        validated_inv = validated_res_inv
+        inventory_filtered = (
+            validated_inv is not None
+            and list_inventory.inventory_selection_filters_rows(validated_inv)
+        )
     for row in rows:
         if (
             (
@@ -151,6 +188,13 @@ def validate_result(result: dict[str, Any], request: dict[str, Any], *, quality:
             )
         ):
             raise ProjectionUnavailable("resident current-roster response violates selection")
+        if validated_inv is not None:
+            from . import list_inventory
+
+            if not list_inventory.row_matches_inventory_selection(row, validated_inv):
+                raise ProjectionUnavailable(
+                    "resident current-roster response violates inventory_selection"
+                )
     if selection["worktree_id"] is not None or selection["codename"] is not None:
         if len(rows) > 1:
             raise ProjectionUnavailable("point read returned multiple current-roster rows")
@@ -158,6 +202,7 @@ def validate_result(result: dict[str, Any], request: dict[str, Any], *, quality:
         selection["status_filter"] is None
         and selection["platform_filter"] is None
         and selection["include_missing"]
+        and not inventory_filtered
         and len(rows) != count
     ):
         raise ProjectionUnavailable("incomplete resident current roster")
@@ -426,23 +471,40 @@ def emit_current(args: Namespace) -> int:
         result = read_current(request, recover=False) if passive else read_current(request, wait=True)
     except (OSError, ValueError, RecursionError, ProjectionError, ProjectionUnavailable) as exc:
         return output._json_error(str(exc))
+    from . import list_inventory
+
+    inv_error = list_inventory.validate_inventory_args(args)
+    if inv_error is not None:
+        return output._json_error(inv_error, 2)
+    filtered_rows = list_inventory.apply_filters_and_sort(list(result["worktrees"]), args)
+    inventory_selection = list_inventory.describe_inventory_selection(args)
+    emitted = dict(result)
+    emitted["worktrees"] = filtered_rows
+    if inventory_selection is not None:
+        emitted["inventory_selection"] = inventory_selection
+    if isinstance(result.get("projection"), dict):
+        proj = dict(result["projection"])
+        proj["selected_count"] = len(filtered_rows)
+        emitted["projection"] = proj
     if getattr(args, "stream", False):
-        head = result["projection"]
+        head = emitted["projection"]
         print(
             json.dumps(
                 {
                     "type": "begin",
                     "contract_version": CONTRACT_VERSION,
                     "projection": head,
-                    "availability": result.get("availability"),
-                    "selected_count": len(result["worktrees"]),
-                    **({"reporting_context": result["reporting_context"]}
-                       if "reporting_context" in result else {}),
+                    "availability": emitted.get("availability"),
+                    "selected_count": len(emitted["worktrees"]),
+                    **({"inventory_selection": inventory_selection}
+                       if inventory_selection is not None else {}),
+                    **({"reporting_context": emitted["reporting_context"]}
+                       if "reporting_context" in emitted else {}),
                 }
             ),
             flush=True,
         )
-        for row in result["worktrees"]:
+        for row in emitted["worktrees"]:
             print(
                 json.dumps(
                     {
@@ -456,5 +518,5 @@ def emit_current(args: Namespace) -> int:
             )
         print(json.dumps({"type": "done", "projection": head}), flush=True)
     else:
-        output._json_output(result)
+        output._json_output(emitted)
     return 0

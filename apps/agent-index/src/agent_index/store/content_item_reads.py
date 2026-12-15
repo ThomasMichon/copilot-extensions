@@ -59,6 +59,86 @@ class _ContentItemReadsMixin:
         ]
 
     @source_read
+    def all_item_chunk_meta(
+        self, *, strict: bool = False,
+    ) -> dict[tuple[str, str], list[tuple[str, str, int, int]]]:
+        """Bulk-read line-ordered chunk metadata for every item in one scan.
+
+        Returns ``{(source, file_path): [(chunk_id, content_hash, line_start, line_end), ...]}``.
+        Selects only metadata columns (omitting ``content`` and ``metadata``) so
+        offline clustering avoids N+1 per-file LanceDB queries.
+        """
+        from collections import defaultdict
+
+        table = self._get_or_create_table()
+        cols = [
+            "chunk_id",
+            "source",
+            "file_path",
+            "content_hash",
+            "line_start",
+            "line_end",
+        ]
+        grouped: dict[tuple[str, str], list[tuple[str, str, int, int]]] = defaultdict(list)
+        try:
+            total = table.count_rows()
+            if total == 0:
+                return {}
+            scanned = 0
+            query = table.search().select(cols).limit(total)
+            to_batches = getattr(query, "to_batches", None)
+            if callable(to_batches):
+                for batch in to_batches():
+                    n = batch.num_rows
+                    scanned += n
+                    cids = batch.column("chunk_id").to_pylist()
+                    srcs = batch.column("source").to_pylist()
+                    paths = batch.column("file_path").to_pylist()
+                    hashes = batch.column("content_hash").to_pylist()
+                    starts = batch.column("line_start").to_pylist()
+                    ends = batch.column("line_end").to_pylist()
+                    for cid, src, fpath, chash, lstart, lend in zip(
+                        cids, srcs, paths, hashes, starts, ends, strict=True,
+                    ):
+                        if cid is None or src is None or fpath is None:
+                            if strict:
+                                raise RuntimeError("Incomplete content item enumeration")
+                            continue
+                        grouped[(src, fpath)].append((
+                            cid,
+                            chash or "",
+                            0 if lstart is None else int(lstart),
+                            0 if lend is None else int(lend),
+                        ))
+            else:
+                rows = query.to_list()
+                scanned = len(rows)
+                for r in rows:
+                    cid = r.get("chunk_id")
+                    src = r.get("source")
+                    fpath = r.get("file_path")
+                    if cid is None or src is None or fpath is None:
+                        if strict:
+                            raise RuntimeError("Incomplete content item enumeration")
+                        continue
+                    grouped[(src, fpath)].append((
+                        cid,
+                        r.get("content_hash") or "",
+                        int(r.get("line_start") or 0),
+                        int(r.get("line_end") or 0),
+                    ))
+            if strict and scanned != total:
+                raise RuntimeError("Incomplete content item enumeration")
+        except Exception:
+            if strict:
+                raise
+            log.warning("Bulk item metadata scan failed", exc_info=True)
+            return {}
+        for chunks in grouped.values():
+            chunks.sort(key=lambda item: (item[2], item[3]))
+        return dict(grouped)
+
+    @source_read
     def distinct_items(self, *, strict: bool = False) -> list[tuple[str, str]]:
         """Read distinct item identities; strict reads never mask partial input."""
         table = self._get_or_create_table()

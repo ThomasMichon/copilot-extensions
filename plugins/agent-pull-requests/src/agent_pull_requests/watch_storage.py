@@ -198,7 +198,7 @@ def _atomic_write_json(
     tmp = Path(handle.name)
     try:
         with handle:
-            json.dump(data, handle, allow_nan=False)
+            json.dump(data, handle, allow_nan=False, separators=(",", ":"))
             handle.flush()
             os.fsync(handle.fileno())
         with _ATOMIC_REPLACE_LOCK:
