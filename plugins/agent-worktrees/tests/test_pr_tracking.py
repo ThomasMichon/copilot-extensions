@@ -3,25 +3,27 @@
 from __future__ import annotations
 
 import types
+from pathlib import Path
 
+import pytest
 from pr_test_helpers import _git
 
 from agent_worktrees import config as cfg
-from agent_worktrees import git_ops, pr_ops, tracking
+from agent_worktrees import git_ops, pr_ops, tracking, worktree_git_facts
 
 
 class TestSetPRAndStatus:
-    def test_status_no_pr(self, record_repo):
+    def test_status_no_pr(self, record_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         _config, wid, _wt_path, _ = record_repo
         res = pr_ops.pr_status(wid)
         assert res["has_pr"] is False
 
-    def test_status_missing_record(self, record_repo):
+    def test_status_missing_record(self, record_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         res = pr_ops.pr_status("does-not-exist")
         assert res["has_pr"] is False
         assert "error" in res
 
-    def test_set_pr_creates_block(self, record_repo):
+    def test_set_pr_creates_block(self, record_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         _config, wid, _wt_path, _ = record_repo
         res = pr_ops.set_pr(
             wid, url="https://example/pulls/7", number=7, provider="gitea"
@@ -35,7 +37,7 @@ class TestSetPRAndStatus:
         assert st["url"] == "https://example/pulls/7"
         assert st["number"] == 7
 
-    def test_set_pr_derives_repo_slug_from_github_url(self, record_repo):
+    def test_set_pr_derives_repo_slug_from_github_url(self, record_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         """Regression test: `set-pr --url ...` (the documented manual-
         registration path for a PR opened outside create-pr's own flow) must
         populate `pr.repo` with the hosting `owner/repo` slug parsed from the
@@ -56,7 +58,7 @@ class TestSetPRAndStatus:
         st = pr_ops.pr_status(wid)
         assert st["repo"] == "SomeOwner/some-other-repo"
 
-    def test_set_pr_derives_repo_slug_from_path_hosted_gitea_url(self, record_repo):
+    def test_set_pr_derives_repo_slug_from_path_hosted_gitea_url(self, record_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         """A self-hosted Gitea instance's `api_base` can carry an arbitrary
         path prefix (`providers/gitea.py`'s own `create_pull` produces URLs
         like `https://h/gitea/o/r/pulls/42`) -- a third path segment between
@@ -80,7 +82,7 @@ class TestSetPRAndStatus:
         assert res["success"] is True
         assert res["repo"] == "o/r"
 
-    def test_set_pr_repo_change_clears_attribution_evidence(self, record_repo):
+    def test_set_pr_repo_change_clears_attribution_evidence(self, record_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         """A parsed repo change (not just a number/provider change) must
         also clear stale attribution/observation evidence -- the create/
         reuse path already does this for an explicit --repo change:
@@ -94,9 +96,11 @@ class TestSetPRAndStatus:
         )
         rec_path = cfg.tracking_dir() / f"{wid}.yaml"
         rec = tracking.load_record(rec_path)
-        rec.active_pr().attribution_head = "deadbeef"
-        rec.active_pr().head_observed_at = "2026-01-01T00:00:00Z"
-        rec.active_pr().head_observed_api_base = "https://old-base"
+        active_pr = rec.active_pr()
+        assert active_pr is not None
+        active_pr.attribution_head = "deadbeef"
+        active_pr.head_observed_at = "2026-01-01T00:00:00Z"
+        active_pr.head_observed_api_base = "https://old-base"
         tracking.save_record(rec)
 
         res = pr_ops.set_pr(
@@ -107,11 +111,12 @@ class TestSetPRAndStatus:
         assert res["repo"] == "OwnerB/repo-b"
         rec = tracking.load_record(rec_path)
         pr = rec.active_pr()
+        assert pr is not None
         assert pr.attribution_head == ""
         assert pr.head_observed_at == ""
         assert pr.head_observed_api_base == ""
 
-    def test_set_pr_leaves_repo_unset_for_an_unparseable_url(self, record_repo):
+    def test_set_pr_leaves_repo_unset_for_an_unparseable_url(self, record_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         """An ADO-shaped (or any otherwise-unrecognized) URL has no `owner/
         repo` concept this parser can extract -- `pr.repo` must stay unset
         (not raise, not silently guess), same as before this field existed."""
@@ -125,7 +130,7 @@ class TestSetPRAndStatus:
         assert res["success"] is True
         assert res.get("repo") == ""
 
-    def test_set_pr_freezes_attribution_and_stamps_pr_id(self, record_repo):
+    def test_set_pr_freezes_attribution_and_stamps_pr_id(self, record_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         # codename-attribution-by-default (round-27 finding): manual set-pr
         # is a fresh-construction site too -- the shared stamping helper
         # must be wired into it, not only into create_pr's own construction.
@@ -144,7 +149,7 @@ class TestSetPRAndStatus:
         assert pr.pr_id
         assert pr.pr_revision == 1
 
-    def test_set_pr_freezes_using_resolved_config_not_ambient(self, record_repo):
+    def test_set_pr_freezes_using_resolved_config_not_ambient(self, record_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         # PR #3037 review finding: cmd_set_pr already resolves its own
         # config (honoring --config/project context), which must be
         # threaded into set_pr's freeze step -- re-loading AMBIENT config
@@ -179,7 +184,7 @@ class TestSetPRAndStatus:
         assert pr.attribution_mode == "true"
         assert pr.attribution_explicit is True
 
-    def test_set_pr_merges_with_create_pr(self, pr_repo):
+    def test_set_pr_merges_with_create_pr(self, pr_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         config, wid, _wt_path, _ = pr_repo
         created = pr_ops.create_pr(wid, config, title="Add feature")
         assert created["success"]
@@ -190,12 +195,14 @@ class TestSetPRAndStatus:
         assert res["head_sha"] == created["head_sha"]
         assert res["number"] == 9
 
-    def test_set_pr_identity_change_clears_head_observation(self, record_repo):
+    def test_set_pr_identity_change_clears_head_observation(self, record_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         _config, wid, _wt_path, _ = record_repo
         pr_ops.set_pr(wid, number=7, provider="gitea")
         rec = tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml")
-        rec.active_pr().head_sha = "same-head"
-        rec.active_pr().head_observed_at = "2026-09-05T06:01:02+00:00"
+        active_pr = rec.active_pr()
+        assert active_pr is not None
+        active_pr.head_sha = "same-head"
+        active_pr.head_observed_at = "2026-09-05T06:01:02+00:00"
         tracking.save_record(rec)
 
         res = pr_ops.set_pr(wid, number=8)
@@ -204,15 +211,16 @@ class TestSetPRAndStatus:
         persisted = tracking.load_record(
             cfg.tracking_dir() / f"{wid}.yaml"
         ).active_pr()
+        assert persisted is not None
         assert persisted.head_observed_at == ""
 
-    def test_set_pr_invalid_state(self, record_repo):
+    def test_set_pr_invalid_state(self, record_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         _config, wid, _wt_path, _ = record_repo
         res = pr_ops.set_pr(wid, state="bogus")
         assert res["success"] is False
         assert "Invalid PR state" in res["error"]
 
-    def test_set_pr_state_transition(self, record_repo):
+    def test_set_pr_state_transition(self, record_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         _config, wid, _wt_path, _ = record_repo
         pr_ops.set_pr(wid, url="u", number=1)
         res = pr_ops.set_pr(wid, state="merged")
@@ -220,14 +228,14 @@ class TestSetPRAndStatus:
         assert res["state"] == "merged"
         assert res["number"] == 1  # preserved
 
-    def test_set_pr_missing_record(self, record_repo):
+    def test_set_pr_missing_record(self, record_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         res = pr_ops.set_pr("does-not-exist", number=1)
         assert res["success"] is False
         assert "No tracking record" in res["error"]
 
     def test_set_pr_backfills_pr_id_before_branch_correction_no_duplicate(
-        self, record_repo,
-    ):
+        self, record_repo: tuple[cfg.Config, str, Path, Path],
+    ) -> None:
         # PR #3037 review finding: a legacy (no-pr_id) on-disk entry whose
         # branch/number is corrected by a manual `set_pr` call must have
         # its `pr_id` backfilled and PERSISTED in its own save BEFORE that
@@ -256,7 +264,7 @@ class TestSetPRAndStatus:
 
 
 class TestMultiPR:
-    def test_serial_re_pr_after_merge_opens_fresh_pr(self, pr_repo):
+    def test_serial_re_pr_after_merge_opens_fresh_pr(self, pr_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         """The #1088->#1104 regression: a merged PR must NOT be reused."""
         config, wid, wt_path, _ = pr_repo
         r1 = pr_ops.create_pr(wid, config, title="Add feature")
@@ -281,11 +289,13 @@ class TestMultiPR:
         assert rec.prs[0].branch == "feature/add-feature-aaaa"
         assert rec.prs[1].state == "open"
         assert rec.prs[1].branch == "feature/second-feature-aaaa"
-        assert rec.active_pr().branch == "feature/second-feature-aaaa"
+        active_pr = rec.active_pr()
+        assert active_pr is not None
+        assert active_pr.branch == "feature/second-feature-aaaa"
         # Fresh base_sha = current origin/master, not the first PR's stale base.
         assert rec.prs[1].base_sha == _git("rev-parse", "origin/master", cwd=wt_path)
 
-    def test_new_flag_forces_parallel_pr_while_open(self, pr_repo):
+    def test_new_flag_forces_parallel_pr_while_open(self, pr_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         config, wid, wt_path, _ = pr_repo
         pr_ops.create_pr(wid, config, title="Add feature")  # PR #1 open
         _git("checkout", f"worktree/{wid}", cwd=wt_path)
@@ -300,7 +310,7 @@ class TestMultiPR:
         assert {p.state for p in rec.prs} == {"open"}
         assert rec.prs[1].branch == "feature/parallel-feature-aaaa"
 
-    def test_create_pr_records_target_repo(self, pr_repo):
+    def test_create_pr_records_target_repo(self, pr_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         config, wid, _wt, _ = pr_repo
         r = pr_ops.create_pr(wid, config, title="Add feature", target_repo="owner/other")
         assert r["success"], r
@@ -308,7 +318,7 @@ class TestMultiPR:
         rec = tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml")
         assert rec.prs[0].repo == "owner/other"
 
-    def test_create_pr_defaults_repo_to_remote_slug(self, pr_repo):
+    def test_create_pr_defaults_repo_to_remote_slug(self, pr_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         # Default target repo = the remote's owner/name slug (what the provider
         # API needs), not the local project name.
         config, wid, wt_path, _ = pr_repo
@@ -318,7 +328,7 @@ class TestMultiPR:
         assert expected  # the bare-remote path yields a two-part slug
         assert rec.prs[0].repo == expected
 
-    def test_set_pr_selects_by_number_and_stamps_closed_at(self, pr_repo):
+    def test_set_pr_selects_by_number_and_stamps_closed_at(self, pr_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         config, wid, _wt, _ = pr_repo
         pr_ops.create_pr(wid, config, title="Add feature")
         pr_ops.set_pr(wid, number=42, state="open")
@@ -328,14 +338,14 @@ class TestMultiPR:
         rec = tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml")
         assert rec.prs[0].closed_at  # terminal -> stamped
 
-    def test_set_pr_unknown_selector_errors(self, pr_repo):
+    def test_set_pr_unknown_selector_errors(self, pr_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         config, wid, _wt, _ = pr_repo
         pr_ops.create_pr(wid, config, title="Add feature")
         res = pr_ops.set_pr(wid, select_number=999, state="merged")
         assert res["success"] is False
         assert "999" in res["error"]
 
-    def test_pr_status_all_lists_history(self, pr_repo):
+    def test_pr_status_all_lists_history(self, pr_repo: tuple[cfg.Config, str, Path, Path]) -> None:
         config, wid, wt_path, _ = pr_repo
         pr_ops.create_pr(wid, config, title="Add feature")
         pr_ops.set_pr(wid, number=1, state="merged")
@@ -354,7 +364,7 @@ class TestMultiPR:
 
 
 class TestWorktreeToDictPRs:
-    def _rec(self, prs):
+    def _rec(self, prs: list[tracking.PRRecord]) -> tracking.WorktreeRecord:
         return tracking.WorktreeRecord(
             worktree_id="wt-001", branch="worktree/wt-001",
             worktree_path="/tmp/wt", repo="ext", machine="m", platform="wsl",
@@ -363,12 +373,12 @@ class TestWorktreeToDictPRs:
             sessions=None, prs=prs,
         )
 
-    def test_no_prs_omits_pr_keys(self):
+    def test_no_prs_omits_pr_keys(self) -> None:
         from agent_worktrees.__main__ import _worktree_to_dict
         d = _worktree_to_dict(self._rec([]))
         assert "pr" not in d and "prs" not in d and "pr_count" not in d
 
-    def test_prs_exposed_with_active_and_count(self):
+    def test_prs_exposed_with_active_and_count(self) -> None:
         from agent_worktrees.__main__ import _worktree_to_dict
         from agent_worktrees.tracking import PRRecord
         rec = self._rec([
@@ -382,7 +392,12 @@ class TestWorktreeToDictPRs:
 
 
 class TestWorktreeToDictClaimsSummary:
-    def _rec(self, *, prs=None, resources=None):
+    def _rec(
+        self,
+        *,
+        prs: list[tracking.PRRecord] | None = None,
+        resources: list[tracking.ResourceClaim] | None = None,
+    ) -> tracking.WorktreeRecord:
         return tracking.WorktreeRecord(
             worktree_id="wt-003", branch="worktree/wt-003",
             worktree_path="/tmp/wt3", repo="acme/sample", machine="m",
@@ -392,12 +407,12 @@ class TestWorktreeToDictClaimsSummary:
             prs=prs or [], resources=resources or [],
         )
 
-    def test_no_claims_or_prs_omits_claims_summary(self):
+    def test_no_claims_or_prs_omits_claims_summary(self) -> None:
         from agent_worktrees.__main__ import _worktree_to_dict
         d = _worktree_to_dict(self._rec())
         assert "claims_summary" not in d
 
-    def test_ledger_claim_surfaces_in_summary(self):
+    def test_ledger_claim_surfaces_in_summary(self) -> None:
         from agent_worktrees.__main__ import _worktree_to_dict
         rec = self._rec(resources=[
             tracking.ResourceClaim(kind="codespace", ref="cs-123", state="active"),
@@ -405,7 +420,7 @@ class TestWorktreeToDictClaimsSummary:
         d = _worktree_to_dict(rec)
         assert d["claims_summary"] == "CS cs-123"
 
-    def test_backfills_pr_claim_from_active_pr_when_ledger_has_none(self):
+    def test_backfills_pr_claim_from_active_pr_when_ledger_has_none(self) -> None:
         """A worktree whose PR predates the create-pr-time auto-claim (no
         matching 'pr' kind in resources) still surfaces it -- no migration
         needed."""
@@ -415,7 +430,7 @@ class TestWorktreeToDictClaimsSummary:
         d = _worktree_to_dict(rec)
         assert d["claims_summary"] == "#42"
 
-    def test_ledger_pr_claim_takes_precedence_over_backfill(self):
+    def test_ledger_pr_claim_takes_precedence_over_backfill(self) -> None:
         """A ledger already carrying a live 'pr' claim (the normal,
         post-auto-claim path) is used as-is -- no duplicate/second entry."""
         from agent_worktrees.__main__ import _worktree_to_dict
@@ -429,7 +444,7 @@ class TestWorktreeToDictClaimsSummary:
         d = _worktree_to_dict(rec)
         assert d["claims_summary"] == "#42"
 
-    def test_no_backfill_for_merged_pr(self):
+    def test_no_backfill_for_merged_pr(self) -> None:
         """A merged/closed PR is never backfilled -- summarize_claims would
         filter it as non-live anyway (live_only=True default), so
         backfilling one is pointless; confirms it stays absent."""
@@ -439,7 +454,7 @@ class TestWorktreeToDictClaimsSummary:
         d = _worktree_to_dict(rec)
         assert "claims_summary" not in d
 
-    def test_pr_rank_beats_lower_priority_claim(self):
+    def test_pr_rank_beats_lower_priority_claim(self) -> None:
         """PR outranks a codespace claim per the shared pecking order --
         confirms the Worktrees pivot picks up the SAME ranking every
         claims-showing pivot uses, not an invented one."""
@@ -451,7 +466,7 @@ class TestWorktreeToDictClaimsSummary:
         d = _worktree_to_dict(rec)
         assert d["claims_summary"] == "#9 \u00b7 CS cs-1"
 
-    def test_claims_links_pairs_label_with_url_own_repo_aware(self):
+    def test_claims_links_pairs_label_with_url_own_repo_aware(self) -> None:
         """#3307 follow-up: claims_links carries the same ranked claims as
         claims_summary, each with a resolvable URL where available --
         own_repo is threaded from rec.repo, so a same-repo PR never asserts
@@ -467,7 +482,7 @@ class TestWorktreeToDictClaimsSummary:
 
 
 class TestWorktreeToDictState:
-    def _rec(self):
+    def _rec(self) -> tracking.WorktreeRecord:
         return tracking.WorktreeRecord(
             worktree_id="wt-002", branch="worktree/wt-002",
             worktree_path="/tmp/wt2", repo="ext", machine="m", platform="wsl",
@@ -476,13 +491,13 @@ class TestWorktreeToDictState:
             sessions=None, prs=[],
         )
 
-    def test_no_state_info_omits_state_keys(self):
+    def test_no_state_info_omits_state_keys(self) -> None:
         from agent_worktrees.__main__ import _worktree_to_dict
         d = _worktree_to_dict(self._rec())
         for k in ("state", "ahead", "behind", "dirty"):
             assert k not in d
 
-    def test_state_info_exposes_canonical_state(self):
+    def test_state_info_exposes_canonical_state(self) -> None:
         from agent_worktrees.__main__ import _worktree_to_dict
         from agent_worktrees.git_ops import WorktreeState, WorktreeStateInfo
         info = WorktreeStateInfo(
@@ -499,11 +514,12 @@ class TestClassifyRecordsConvo:
     """list --json --classify must report the same CONVO state the tmux status
     bar shows: a clean, commit-less worktree whose session held turns."""
 
-    def _wire(self, monkeypatch, *, raw_state):
+    def _wire(
+        self, monkeypatch: pytest.MonkeyPatch, *, raw_state: git_ops.WorktreeState,
+    ) -> types.ModuleType:
         from agent_worktrees import __main__ as m
-        from agent_worktrees import git_ops
         monkeypatch.setattr(
-            m.cfg, "load_config",
+            cfg, "load_config",
             lambda: types.SimpleNamespace(
                 default_repo=types.SimpleNamespace(
                     remote="origin", default_branch="master",
@@ -512,13 +528,13 @@ class TestClassifyRecordsConvo:
         )
         monkeypatch.setattr(m, "_build_active_paths", lambda *a, **k: set())
         monkeypatch.setattr(
-            m.git_ops, "classify_worktree",
+            git_ops, "classify_worktree",
             lambda *a, **k: git_ops.WorktreeStateInfo(state=raw_state),
         )
-        monkeypatch.setattr(m, "_apply_tracking_override", lambda r, i: i)
+        monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", lambda r, i: i)
         return m
 
-    def _rec(self, path):
+    def _rec(self, path: Path) -> tracking.WorktreeRecord:
         return tracking.WorktreeRecord(
             worktree_id="wt-003", branch="worktree/wt-003",
             worktree_path=str(path), repo="ext", machine="m", platform="wsl",
@@ -527,7 +543,9 @@ class TestClassifyRecordsConvo:
             sessions=None, prs=[],
         )
 
-    def test_unused_with_turns_classifies_convo(self, monkeypatch, tmp_path):
+    def test_unused_with_turns_classifies_convo(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
         from agent_worktrees import sessions
         m = self._wire(monkeypatch, raw_state=git_ops.WorktreeState.UNUSED)
         rec = self._rec(tmp_path)
@@ -536,14 +554,18 @@ class TestClassifyRecordsConvo:
         out = m._classify_records([rec], ctx)
         assert out["wt-003"].state == git_ops.WorktreeState.CONVO
 
-    def test_unused_without_turns_stays_unused(self, monkeypatch, tmp_path):
+    def test_unused_without_turns_stays_unused(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
         from agent_worktrees import sessions
         m = self._wire(monkeypatch, raw_state=git_ops.WorktreeState.UNUSED)
         rec = self._rec(tmp_path)
         out = m._classify_records([rec], sessions.SessionContext())
         assert out["wt-003"].state == git_ops.WorktreeState.UNUSED
 
-    def test_non_unused_unaffected_by_turns(self, monkeypatch, tmp_path):
+    def test_non_unused_unaffected_by_turns(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
         from agent_worktrees import sessions
         m = self._wire(monkeypatch, raw_state=git_ops.WorktreeState.WIP)
         rec = self._rec(tmp_path)

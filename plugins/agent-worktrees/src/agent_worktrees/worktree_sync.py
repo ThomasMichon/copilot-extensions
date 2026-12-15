@@ -58,7 +58,8 @@ def sync_pair(
             for entry in entries
         ]
         from .execution_spaces import require_record_mutation
-        from .worktree_ops_cli import _apply_tracking_override, _build_active_paths
+        from .worktree_ops_cli import _build_active_paths
+        from . import worktree_git_facts
 
         report("Checking paired mutation authority")
         for member in sorted(records, key=lambda member: str(member.yaml_path)):
@@ -92,7 +93,7 @@ def sync_pair(
                 git_ops.WorktreeState.DIRTY,
             }:
                 return failed("pair-sync-blocked", f"{member.repo}: {raw.state.value}")
-            info = _apply_tracking_override(member, raw)
+            info = worktree_git_facts.apply_tracking_override(member, raw)
             reason = ""
             if info.state in {
                 git_ops.WorktreeState.ACTIVE, git_ops.WorktreeState.GONE, git_ops.WorktreeState.DEHYDRATED,

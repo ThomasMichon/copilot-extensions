@@ -6,7 +6,7 @@ import subprocess
 import pytest
 
 from agent_worktrees import __main__ as core
-from agent_worktrees import checkout_data, finalized_checkout, git_ops, sessions, status_bar_cli, tracking
+from agent_worktrees import checkout_data, finalized_checkout, git_ops, sessions, status_bar_cli, tracking, worktree_git_facts
 
 
 @pytest.mark.parametrize("kind", ["absent", "agenda"])
@@ -114,7 +114,7 @@ def test_classified_list_and_both_status_renderers_do_not_scan_ignored_data(
     monkeypatch.setattr(tracking, "is_repo_fetch_fresh", lambda repo: False)
     monkeypatch.setattr(sessions, "scan_sessions_fast", lambda recs: sessions.SessionContext())
     monkeypatch.setattr(status_bar_cli, "_segment_git_observation", lambda *a, **k: (record, record.branch, info))
-    monkeypatch.setattr(status_bar_cli, "_apply_tracking_override", lambda rec, observed: observed)
+    monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", lambda rec, observed: observed)
     monkeypatch.setattr(core, "_render_status_segment", status_bar_cli._render_status_segment)
     monkeypatch.setattr(core, "_status_segment_json", status_bar_cli._status_segment_json)
 

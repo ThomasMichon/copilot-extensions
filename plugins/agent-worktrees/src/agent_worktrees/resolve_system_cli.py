@@ -14,6 +14,7 @@ from pathlib import Path
 from . import git_ops, sessions, tracking
 from .checkout_hydration_catalog import is_dehydrated
 from . import config as cfg
+from . import worktree_git_facts
 from .picker import ItemKind, MenuItem, pick
 
 
@@ -28,10 +29,6 @@ def _core_helper(name: str, local: Callable[..., Any]) -> Callable[..., Any]:
     if callable(candidate) and candidate is not local:
         return cast(Callable[..., Any], candidate)
     return local
-
-
-def _apply_tracking_override(*args: Any, **kwargs: Any) -> git_ops.WorktreeStateInfo:
-    return cast(git_ops.WorktreeStateInfo, _core()._apply_tracking_override(*args, **kwargs))
 
 
 def _build_active_paths(*args: Any, **kwargs: Any) -> set[str]:
@@ -126,7 +123,7 @@ def _system_cleanup(config: cfg.Config) -> int | None:
                 default_branch=repo.default_branch,
                 active_paths=active_paths,
             )
-            info = _apply_tracking_override(record, info)
+            info = worktree_git_facts.apply_tracking_override(record, info)
         elif is_dehydrated(record):  # held, never cleanable
             info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.DEHYDRATED)
         elif record.status == "finalized":
@@ -235,7 +232,7 @@ def _system_update(config: cfg.Config) -> int | None:
             default_branch=repo.default_branch,
             active_paths=active_paths,
         )
-        info = _apply_tracking_override(record, info)
+        info = worktree_git_facts.apply_tracking_override(record, info)
         if info.state == git_ops.WorktreeState.ACTIVE:
             continue
         if git_ops.can_fast_forward(info):
@@ -347,7 +344,7 @@ def _system_status(config: cfg.Config) -> int | None:
             default_branch=repo.default_branch,
             active_paths=active_paths,
         )
-        info = _apply_tracking_override(record, info)
+        info = worktree_git_facts.apply_tracking_override(record, info)
         short_id = record.worktree_id[-4:]
         icon = state_icons.get(info.state.value, "·")
         age = _age_str(record.started_at)

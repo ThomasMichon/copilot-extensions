@@ -7,14 +7,19 @@ import dataclasses
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
+
+import pytest
 
 from agent_worktrees import __main__ as m
-from agent_worktrees import git_ops, sessions, tracking
+from agent_worktrees import config as cfg
+from agent_worktrees import git_ops, sessions, tracking, worktree_git_facts
 from agent_worktrees.picker_support import derive
+from agent_worktrees.tracking_claims import FollowUpRecord
 
 
-def _record(**kw):
-    base = dict(
+def _record(**kw: Any) -> tracking.WorktreeRecord:
+    base: dict[str, Any] = dict(
         worktree_id="anomalous-potato-win-20260625-221940-8e45",
         branch="worktree/anomalous-potato-win-20260625-221940-8e45",
         worktree_path="/w/wt",
@@ -32,12 +37,16 @@ def _record(**kw):
     return tracking.WorktreeRecord(**base)
 
 
-def _ns(target):
+def _ns(target: str) -> argparse.Namespace:
     return argparse.Namespace(path=target, fetch=False, plain=True,
                               no_title=True)
 
 
-def _wire(monkeypatch, target, *, state, turns, rec=None):
+def _wire(
+    monkeypatch: pytest.MonkeyPatch, target: str, *,
+    state: git_ops.WorktreeState, turns: int,
+    rec: tracking.WorktreeRecord | None = None,
+) -> tracking.WorktreeRecord:
     info = git_ops.WorktreeStateInfo(state=state)
     if rec is None:
         rec = _record(worktree_path=target)
@@ -50,23 +59,23 @@ def _wire(monkeypatch, target, *, state, turns, rec=None):
     # (ns.fetch) genuinely drives evidence_mode the same way it would for
     # the real implementation, instead of always defaulting to False.
     monkeypatch.setattr(
-        m.git_ops, "classify_worktree",
+        git_ops, "classify_worktree",
         lambda *a, fetch=False, **k: dataclasses.replace(
             info, fetch_requested=fetch,
         ),
     )
-    monkeypatch.setattr(m, "_apply_tracking_override", lambda r, i: i)
+    monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", lambda r, i: i)
     ctx = sessions.SessionContext()
     if turns:
         ctx.turn_count[sessions._normalize_path(target)] = turns
-    monkeypatch.setattr(m.sessions, "scan_sessions_fast", lambda recs: ctx)
+    monkeypatch.setattr(sessions, "scan_sessions_fast", lambda recs: ctx)
     return rec
 
 
-def test_status_segment_skips_control_plane_pr_overlay(monkeypatch):
-    seen = {}
+def test_status_segment_skips_control_plane_pr_overlay(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
 
-    def load_config(**kwargs):
+    def load_config(**kwargs: Any) -> SimpleNamespace:
         seen.update(kwargs)
         return SimpleNamespace(
             default_repo=SimpleNamespace(
@@ -75,14 +84,14 @@ def test_status_segment_skips_control_plane_pr_overlay(monkeypatch):
             )
         )
 
-    monkeypatch.setattr(m.cfg, "load_config", load_config)
+    monkeypatch.setattr(cfg, "load_config", load_config)
     monkeypatch.setattr(m, "_detect_upstream_branch", lambda *args, **kwargs: "main")
     monkeypatch.setattr(m, "_find_record_for_path", lambda path: None)
     monkeypatch.setattr(
-        m.git_ops, "_get_current_branch_safe", lambda path, **kwargs: "main"
+        git_ops, "_get_current_branch_safe", lambda path, **kwargs: "main"
     )
     monkeypatch.setattr(
-        m.git_ops,
+        git_ops,
         "classify_worktree",
         lambda *args, **kwargs: git_ops.WorktreeStateInfo(
             state=git_ops.WorktreeState.GONE
@@ -93,7 +102,7 @@ def test_status_segment_skips_control_plane_pr_overlay(monkeypatch):
     assert seen == {"include_control_plane_related_pr": False}
 
 
-def test_unknown_observation_cannot_reuse_finalized_assertion(monkeypatch):
+def test_unknown_observation_cannot_reuse_finalized_assertion(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import finalized_checkout
     monkeypatch.setattr(git_ops, "_windows_observation", lambda: True)
 
@@ -101,18 +110,19 @@ def test_unknown_observation_cannot_reuse_finalized_assertion(monkeypatch):
     rec = _wire(monkeypatch, target, state=git_ops.WorktreeState.UNKNOWN, turns=0)
     rec.status = "finalized"
 
-    def forbidden(*args):
+    def forbidden(*args: Any) -> Any:
         raise AssertionError("UNKNOWN must not reobserve or become concrete")
 
     monkeypatch.setattr(finalized_checkout, "matches", forbidden)
-    monkeypatch.setattr(m, "_apply_tracking_override", forbidden)
+    monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", forbidden)
     assert "FINAL" not in m._render_status_segment(target, plain=True, no_title=True)
     value = m._status_segment_json(target)
+    assert value is not None
     assert value["state"] == "unknown"
     assert not value["closure"]["closure"]["final"]
 
 
-def test_unused_with_turns_renders_convo(monkeypatch, capsys):
+def test_unused_with_turns_renders_convo(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     target = str(Path("wt-x").resolve())
     _wire(monkeypatch, target, state=git_ops.WorktreeState.UNUSED, turns=7)
     rc = m.cmd_status_segment(_ns(target))
@@ -123,7 +133,7 @@ def test_unused_with_turns_renders_convo(monkeypatch, capsys):
     assert "UNUSED" not in out
 
 
-def test_unused_without_turns_stays_unused(monkeypatch, capsys):
+def test_unused_without_turns_stays_unused(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     target = str(Path("wt-y").resolve())
     _wire(monkeypatch, target, state=git_ops.WorktreeState.UNUSED, turns=0)
     rc = m.cmd_status_segment(_ns(target))
@@ -133,7 +143,7 @@ def test_unused_without_turns_stays_unused(monkeypatch, capsys):
     assert "CONVO" not in out
 
 
-def test_turns_do_not_override_dirty(monkeypatch, capsys):
+def test_turns_do_not_override_dirty(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     # CONVO only refines UNUSED; a worktree with real git state is unaffected.
     target = str(Path("wt-z").resolve())
     _wire(monkeypatch, target, state=git_ops.WorktreeState.DIRTY, turns=12)
@@ -152,7 +162,7 @@ def test_turns_do_not_override_dirty(monkeypatch, capsys):
 # genuinely claim-free/follow-up-free AND freshly (fetched) evidenced.
 # ---------------------------------------------------------------------------
 
-def test_completed_and_fetched_and_clean_renders_final(monkeypatch, capsys):
+def test_completed_and_fetched_and_clean_renders_final(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     target = str(Path("wt-final").resolve())
     _wire(monkeypatch, target, state=git_ops.WorktreeState.COMPLETED, turns=0)
     ns = argparse.Namespace(path=target, fetch=True, plain=True, no_title=True)
@@ -163,7 +173,7 @@ def test_completed_and_fetched_and_clean_renders_final(monkeypatch, capsys):
     assert "MERGED" not in out
 
 
-def test_fetch_requested_but_failed_still_renders_merged_not_final(monkeypatch, capsys):
+def test_fetch_requested_but_failed_still_renders_merged_not_final(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     # A requested --fetch that itself failed (network down, remote
     # unreachable) must NOT be treated as refreshed evidence -- classification
     # ran on stale local refs, so this must render MERGED, not FINAL, even
@@ -176,9 +186,9 @@ def test_fetch_requested_but_failed_still_renders_merged_not_final(monkeypatch, 
     rec = _record(worktree_path=target)
     monkeypatch.setattr(m, "_detect_upstream_branch", lambda *a, **k: "master")
     monkeypatch.setattr(m, "_find_record_for_path", lambda _p: rec)
-    monkeypatch.setattr(m.git_ops, "classify_worktree", lambda *a, **k: info)
-    monkeypatch.setattr(m, "_apply_tracking_override", lambda r, i: i)
-    monkeypatch.setattr(m.sessions, "scan_sessions_fast", lambda recs: sessions.SessionContext())
+    monkeypatch.setattr(git_ops, "classify_worktree", lambda *a, **k: info)
+    monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", lambda r, i: i)
+    monkeypatch.setattr(sessions, "scan_sessions_fast", lambda recs: sessions.SessionContext())
     ns = argparse.Namespace(path=target, fetch=True, plain=True, no_title=True)
     rc = m.cmd_status_segment(ns)
     assert rc == 0
@@ -187,7 +197,7 @@ def test_fetch_requested_but_failed_still_renders_merged_not_final(monkeypatch, 
     assert "FINAL" not in out
 
 
-def test_completed_but_not_fetched_renders_merged_not_final(monkeypatch, capsys):
+def test_completed_but_not_fetched_renders_merged_not_final(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     # Fetch-free (cached) evidence must never authorize FINAL, even when the
     # record is otherwise claim-free/follow-up-free (design.md's destructive-
     # freshness rule, mirrored here from prune.assemble_closure_descriptor).
@@ -200,7 +210,7 @@ def test_completed_but_not_fetched_renders_merged_not_final(monkeypatch, capsys)
     assert "FINAL" not in out
 
 
-def test_explicit_finalization_survives_fetch_free_mux_polling(monkeypatch, capsys):
+def test_explicit_finalization_survives_fetch_free_mux_polling(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     target = str(Path("wt-finalized").resolve())
     rec = _record(worktree_path=target, status="finalized")
     _wire(monkeypatch, target, state=git_ops.WorktreeState.COMPLETED, turns=0, rec=rec)
@@ -212,7 +222,7 @@ def test_explicit_finalization_survives_fetch_free_mux_polling(monkeypatch, caps
     assert "MERGED" in capsys.readouterr().out
 
 
-def test_legacy_finalized_record_without_stamp_remains_conservative(monkeypatch, capsys):
+def test_legacy_finalized_record_without_stamp_remains_conservative(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     target = str(Path("legacy-finalized").resolve())
     rec = _record(worktree_path=target, status="finalized")
     _wire(monkeypatch, target, state=git_ops.WorktreeState.COMPLETED, turns=0, rec=rec)
@@ -221,7 +231,7 @@ def test_legacy_finalized_record_without_stamp_remains_conservative(monkeypatch,
     assert "MERGED" in capsys.readouterr().out
 
 
-def test_completed_with_held_claim_renders_merged_with_marker(monkeypatch, capsys):
+def test_completed_with_held_claim_renders_merged_with_marker(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     rec = _record(
         worktree_path=str(Path("wt-claimed").resolve()),
         resources=[tracking.ResourceClaim(kind="codespace", ref="cs-1", state="active")],
@@ -237,7 +247,7 @@ def test_completed_with_held_claim_renders_merged_with_marker(monkeypatch, capsy
     assert "FINAL" not in out
 
 
-def test_completed_with_cross_machine_claim_renders_xm_marker(monkeypatch, capsys):
+def test_completed_with_cross_machine_claim_renders_xm_marker(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     # A cross-machine worktree-kind claim must render its own XM<N> marker
     # alongside C<N> -- existing coverage above only exercises a generic
     # (codespace) claim, which would leave this status-segment path green
@@ -261,12 +271,12 @@ def test_completed_with_cross_machine_claim_renders_xm_marker(monkeypatch, capsy
     assert "FINAL" not in out
 
 
-def test_dirty_with_open_follow_up_shows_marker_but_keeps_dirty_label(monkeypatch, capsys):
+def test_dirty_with_open_follow_up_shows_marker_but_keeps_dirty_label(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     # design.md: blocker markers ride on ANY base state's compact text; only
     # COMPLETED gets the MERGED/FINAL label swap.
     rec = _record(worktree_path=str(Path("wt-followup").resolve()))
     rec.follow_ups = [
-        tracking.FollowUpRecord(id="f1", summary="finish the thing", state="open")
+        FollowUpRecord(id="f1", summary="finish the thing", state="open")
     ]
     target = rec.worktree_path
     _wire(monkeypatch, target, state=git_ops.WorktreeState.DIRTY, turns=0, rec=rec)
@@ -277,7 +287,7 @@ def test_dirty_with_open_follow_up_shows_marker_but_keeps_dirty_label(monkeypatc
     assert "F1" in out
 
 
-def test_completed_without_tracking_record_renders_merged_never_final(monkeypatch, capsys):
+def test_completed_without_tracking_record_renders_merged_never_final(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     # #discussion_r4008048471's sibling finding: without a record, held
     # claims/open follow-ups are unknowable, so a COMPLETED worktree must
     # never render as more settled (FINAL) than a *tracked* worktree could
@@ -287,8 +297,8 @@ def test_completed_without_tracking_record_renders_merged_never_final(monkeypatc
     info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED)
     monkeypatch.setattr(m, "_detect_upstream_branch", lambda *a, **k: "master")
     monkeypatch.setattr(m, "_find_record_for_path", lambda _p: None)
-    monkeypatch.setattr(m.git_ops, "classify_worktree", lambda *a, **k: info)
-    monkeypatch.setattr(m.git_ops, "_get_current_branch_safe", lambda *a, **k: "HEAD")
+    monkeypatch.setattr(git_ops, "classify_worktree", lambda *a, **k: info)
+    monkeypatch.setattr(git_ops, "_get_current_branch_safe", lambda *a, **k: "HEAD")
     ns = argparse.Namespace(path=target, fetch=True, plain=True, no_title=True)
     rc = m.cmd_status_segment(ns)
     assert rc == 0
@@ -297,7 +307,7 @@ def test_completed_without_tracking_record_renders_merged_never_final(monkeypatc
     assert "FINAL" not in out
 
 
-def test_completed_with_held_claim_uses_merged_blocked_color(monkeypatch, capsys):
+def test_completed_with_held_claim_uses_merged_blocked_color(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     # #discussion_r4008114780's sibling finding: every prior descriptor test
     # used plain=True, so the actual styled (non-plain) branch that consumes
     # descriptor.style / _DESCRIPTOR_STYLE_BG was never exercised -- a
@@ -316,7 +326,7 @@ def test_completed_with_held_claim_uses_merged_blocked_color(monkeypatch, capsys
     assert "MERGED C1" in out
 
 
-def test_completed_and_fetched_and_clean_uses_final_color(monkeypatch, capsys):
+def test_completed_and_fetched_and_clean_uses_final_color(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     target = str(Path("wt-final-styled").resolve())
     _wire(monkeypatch, target, state=git_ops.WorktreeState.COMPLETED, turns=0)
     ns = argparse.Namespace(path=target, fetch=True, plain=False, no_title=True)
@@ -334,18 +344,18 @@ def test_completed_and_fetched_and_clean_uses_final_color(monkeypatch, capsys):
 # daemon's whole-fleet negotiation cost even when scoped to one id.
 # ---------------------------------------------------------------------------
 
-def _json_ns(target, *, fetch=False):
+def _json_ns(target: str, *, fetch: bool = False) -> argparse.Namespace:
     return argparse.Namespace(path=target, fetch=fetch, plain=True,
                               no_title=True, json=True)
 
 
-def test_status_segment_json_outside_worktree_reports_error(monkeypatch, capfd):
+def test_status_segment_json_outside_worktree_reports_error(monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
     target = str(Path("wt-gone").resolve())
     monkeypatch.setattr(m, "_detect_upstream_branch", lambda *a, **k: "master")
     monkeypatch.setattr(m, "_find_record_for_path", lambda _p: None)
-    monkeypatch.setattr(m.git_ops, "_get_current_branch_safe", lambda p, **kwargs: "main")
+    monkeypatch.setattr(git_ops, "_get_current_branch_safe", lambda p, **kwargs: "main")
     monkeypatch.setattr(
-        m.git_ops, "classify_worktree",
+        git_ops, "classify_worktree",
         lambda *a, **k: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.GONE),
     )
     rc = m.cmd_status_segment(_json_ns(target))
@@ -354,13 +364,13 @@ def test_status_segment_json_outside_worktree_reports_error(monkeypatch, capfd):
     assert "error" in out
 
 
-def test_status_segment_json_untracked_worktree_has_no_closure(monkeypatch, capfd):
+def test_status_segment_json_untracked_worktree_has_no_closure(monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
     target = str(Path("wt-untracked").resolve())
     monkeypatch.setattr(m, "_detect_upstream_branch", lambda *a, **k: "master")
     monkeypatch.setattr(m, "_find_record_for_path", lambda _p: None)
-    monkeypatch.setattr(m.git_ops, "_get_current_branch_safe", lambda p, **kwargs: "main")
+    monkeypatch.setattr(git_ops, "_get_current_branch_safe", lambda p, **kwargs: "main")
     monkeypatch.setattr(
-        m.git_ops, "classify_worktree",
+        git_ops, "classify_worktree",
         lambda *a, fetch=False, **k: git_ops.WorktreeStateInfo(
             state=git_ops.WorktreeState.WIP, ahead=2, fetch_requested=fetch,
         ),
@@ -374,7 +384,7 @@ def test_status_segment_json_untracked_worktree_has_no_closure(monkeypatch, capf
     assert out["closure"] is None
 
 
-def test_status_segment_json_tracked_completed_matches_rendered_label(monkeypatch, capfd):
+def test_status_segment_json_tracked_completed_matches_rendered_label(monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
     target = str(Path("wt-json-completed").resolve())
     _wire(monkeypatch, target, state=git_ops.WorktreeState.COMPLETED, turns=0)
     rc = m.cmd_status_segment(_json_ns(target, fetch=True))
@@ -384,7 +394,7 @@ def test_status_segment_json_tracked_completed_matches_rendered_label(monkeypatc
     assert out["closure"]["label"] == "FINAL"
 
 
-def test_status_segment_json_held_claim_surfaces_blocker(monkeypatch, capfd):
+def test_status_segment_json_held_claim_surfaces_blocker(monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
     rec = _record(
         worktree_path=str(Path("wt-json-claimed").resolve()),
         resources=[tracking.ResourceClaim(kind="codespace", ref="cs-1", state="active")],
@@ -399,7 +409,7 @@ def test_status_segment_json_held_claim_surfaces_blocker(monkeypatch, capfd):
     assert "held-claims" in codes
 
 
-def test_status_segment_json_cross_machine_claim_surfaces_xm_fact(monkeypatch, capfd):
+def test_status_segment_json_cross_machine_claim_surfaces_xm_fact(monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
     # The JSON status-segment path (_status_segment_json) must also carry
     # the cross-machine claim count -- separate call site from the
     # plain-text path above, so covering only that one would still leave
@@ -422,7 +432,7 @@ def test_status_segment_json_cross_machine_claim_surfaces_xm_fact(monkeypatch, c
     assert "XM1" in out["closure"]["compact"]
 
 
-def test_status_segment_json_reports_turn_count(monkeypatch, capfd):
+def test_status_segment_json_reports_turn_count(monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
     target = str(Path("wt-json-turns").resolve())
     _wire(monkeypatch, target, state=git_ops.WorktreeState.UNUSED, turns=7)
     rc = m.cmd_status_segment(_json_ns(target))
@@ -437,7 +447,7 @@ def test_status_segment_json_reports_turn_count(monkeypatch, capfd):
 # latest_summary fallback so an un-persisted worktree still reads meaningfully.
 # ---------------------------------------------------------------------------
 
-def test_worktree_to_dict_title_falls_back_to_summary():
+def test_worktree_to_dict_title_falls_back_to_summary() -> None:
     rec = _record(worktree_path="/w/wt", title=None)
     ctx = sessions.SessionContext()
     ctx.latest_summary[sessions._normalize_path("/w/wt")] = "Resume PushChannel E2E"
@@ -445,7 +455,7 @@ def test_worktree_to_dict_title_falls_back_to_summary():
     assert d["title"] == "Resume PushChannel E2E"
 
 
-def test_worktree_to_dict_title_prefers_persisted():
+def test_worktree_to_dict_title_prefers_persisted() -> None:
     rec = _record(worktree_path="/w/wt", title="Curated Title")
     ctx = sessions.SessionContext()
     ctx.latest_summary[sessions._normalize_path("/w/wt")] = "Live Summary"
@@ -453,7 +463,7 @@ def test_worktree_to_dict_title_prefers_persisted():
     assert d["title"] == "Curated Title"
 
 
-def test_worktree_to_dict_title_none_without_summary():
+def test_worktree_to_dict_title_none_without_summary() -> None:
     rec = _record(worktree_path="/w/wt", title=None)
     d = m._worktree_to_dict(rec, session_ctx=sessions.SessionContext())
     assert not (d["title"] and d["title"] != "null")
@@ -464,7 +474,7 @@ def test_worktree_to_dict_title_none_without_summary():
 # cache-first and enriched rows; live mux/transcript metadata cannot replace it.
 # ---------------------------------------------------------------------------
 
-def _session_chain():
+def _session_chain() -> list[tracking.SessionEntry]:
     return [
         tracking.SessionEntry(
             "predecessor", "2026-08-01T00:00:00",
@@ -477,7 +487,7 @@ def _session_chain():
     ]
 
 
-def test_worktree_to_dict_emits_saved_head_without_session_scan():
+def test_worktree_to_dict_emits_saved_head_without_session_scan() -> None:
     rec = _record(sessions=_session_chain(), head_session="successor")
 
     d = m._worktree_to_dict(rec)
@@ -491,7 +501,7 @@ def test_worktree_to_dict_emits_saved_head_without_session_scan():
     assert row["session_head_mismatch"] is False
 
 
-def test_worktree_to_dict_keeps_head_over_newer_transcript_and_mux():
+def test_worktree_to_dict_keeps_head_over_newer_transcript_and_mux() -> None:
     rec = _record(
         worktree_path="/w/wt",
         sessions=_session_chain(),
@@ -520,7 +530,7 @@ def test_worktree_to_dict_keeps_head_over_newer_transcript_and_mux():
     assert row["session_head_mismatch_scanned_id"] == "predecessor"
 
 
-def test_worktree_to_dict_no_mismatch_when_scan_agrees_with_head():
+def test_worktree_to_dict_no_mismatch_when_scan_agrees_with_head() -> None:
     rec = _record(
         worktree_path="/w/wt",
         sessions=_session_chain(),
@@ -538,7 +548,7 @@ def test_worktree_to_dict_no_mismatch_when_scan_agrees_with_head():
     assert "session_head_mismatch_scanned_id" not in d
 
 
-def test_worktree_to_dict_does_not_resurrect_concluded_session():
+def test_worktree_to_dict_does_not_resurrect_concluded_session() -> None:
     rec = _record(
         worktree_path="/w/wt",
         sessions=[
@@ -564,13 +574,13 @@ def test_worktree_to_dict_does_not_resurrect_concluded_session():
 # Picker marks the row, including over SSH).
 # ---------------------------------------------------------------------------
 
-def test_worktree_to_dict_flags_bare_orphan_when_in_set():
+def test_worktree_to_dict_flags_bare_orphan_when_in_set() -> None:
     rec = _record(worktree_id="wtA", worktree_path="/w/wtA")
     d = m._worktree_to_dict(rec, bare_orphan_wts={"wtA"})
     assert d.get("session_bare_orphan") is True
 
 
-def test_worktree_to_dict_omits_bare_orphan_when_not_orphan():
+def test_worktree_to_dict_omits_bare_orphan_when_not_orphan() -> None:
     rec = _record(worktree_id="wtA", worktree_path="/w/wtA")
     # Lean dict: the field is absent (not False) when the worktree is not an
     # orphan, so a stale remote/list consumer sees nothing new.
@@ -585,24 +595,27 @@ def test_worktree_to_dict_omits_bare_orphan_when_not_orphan():
 # title each tick lands it in rec.title (the Picker's slot).
 # ---------------------------------------------------------------------------
 
-def _wire_persist(monkeypatch, target, *, rec, summary):
+def _wire_persist(
+    monkeypatch: pytest.MonkeyPatch, target: str, *,
+    rec: tracking.WorktreeRecord, summary: str | None,
+) -> list[str | None]:
     info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNUSED)
     monkeypatch.setattr(m, "_detect_upstream_branch", lambda *a, **k: "master")
     monkeypatch.setattr(m, "_find_record_for_path", lambda _p: rec)
-    monkeypatch.setattr(m.git_ops, "classify_worktree", lambda *a, **k: info)
-    monkeypatch.setattr(m, "_apply_tracking_override", lambda r, i: i)
+    monkeypatch.setattr(git_ops, "classify_worktree", lambda *a, **k: info)
+    monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", lambda r, i: i)
     ctx = sessions.SessionContext()
     if summary is not None:
         ctx.latest_summary[sessions._normalize_path(target)] = summary
-    monkeypatch.setattr(m.sessions, "scan_sessions_fast", lambda recs: ctx)
+    monkeypatch.setattr(sessions, "scan_sessions_fast", lambda recs: ctx)
     saved: list[str | None] = []
     monkeypatch.setattr(
-        m.tracking, "save_record", lambda r, *a, **k: saved.append(r.title)
+        tracking, "save_record", lambda r, *a, **k: saved.append(r.title)
     )
     return saved
 
 
-def test_updater_persists_summary_into_title(monkeypatch):
+def test_updater_persists_summary_into_title(monkeypatch: pytest.MonkeyPatch) -> None:
     target = str(Path("wt-persist").resolve())
     rec = _record(worktree_path=target, title=None, status="active")
     saved = _wire_persist(monkeypatch, target, rec=rec,
@@ -612,7 +625,7 @@ def test_updater_persists_summary_into_title(monkeypatch):
     assert saved == ["Investigate Agent-Bridge"]
 
 
-def test_updater_does_not_clobber_finalized_title(monkeypatch):
+def test_updater_does_not_clobber_finalized_title(monkeypatch: pytest.MonkeyPatch) -> None:
     target = str(Path("wt-final").resolve())
     rec = _record(worktree_path=target, title="Curated PR Title",
                   status="finalized")
@@ -622,7 +635,7 @@ def test_updater_does_not_clobber_finalized_title(monkeypatch):
     assert saved == []
 
 
-def test_updater_does_not_clobber_agent_asserted_title(monkeypatch):
+def test_updater_does_not_clobber_agent_asserted_title(monkeypatch: pytest.MonkeyPatch) -> None:
     # An agent-asserted title (`status --title`, title_asserted=True) is
     # authoritative: the per-tick persist must NOT overwrite it with the live
     # session summary, and the segment renders the asserted title. This is the
@@ -637,7 +650,7 @@ def test_updater_does_not_clobber_agent_asserted_title(monkeypatch):
     assert "Agent-Set Headline" in seg          # displayed
 
 
-def test_updater_persists_when_title_not_asserted(monkeypatch):
+def test_updater_persists_when_title_not_asserted(monkeypatch: pytest.MonkeyPatch) -> None:
     # Control: with title_asserted False (auto-derived), the persist still lands
     # the session summary as before -- the guard is scoped to asserted titles.
     target = str(Path("wt-notasserted").resolve())
@@ -649,7 +662,7 @@ def test_updater_persists_when_title_not_asserted(monkeypatch):
     assert saved == ["Derived Title"]
 
 
-def test_updater_title_persist_is_noop_when_unchanged(monkeypatch):
+def test_updater_title_persist_is_noop_when_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     target = str(Path("wt-same").resolve())
     rec = _record(worktree_path=target, title="Investigate X", status="active")
     saved = _wire_persist(monkeypatch, target, rec=rec, summary="Investigate X")
@@ -657,7 +670,7 @@ def test_updater_title_persist_is_noop_when_unchanged(monkeypatch):
     assert saved == []
 
 
-def test_render_without_persist_flag_never_writes(monkeypatch):
+def test_render_without_persist_flag_never_writes(monkeypatch: pytest.MonkeyPatch) -> None:
     target = str(Path("wt-readonly").resolve())
     rec = _record(worktree_path=target, title=None, status="active")
     saved = _wire_persist(monkeypatch, target, rec=rec, summary="Live Summary")

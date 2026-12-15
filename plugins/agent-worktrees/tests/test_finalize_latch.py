@@ -10,7 +10,6 @@ from typing import NoReturn
 
 import pytest
 
-import agent_worktrees.__main__ as m
 from agent_worktrees import (
     display_observation_memo, git_ops, prune, tracking, tracking_claims, worktree_git_facts,
 )
@@ -69,7 +68,7 @@ def test_finalized_head_moved_past_latch_is_not_masked(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     rec = _latched(monkeypatch, tmp_path, "b" * 40)
-    out = m._apply_tracking_override(rec, _info(git_ops.WorktreeState.WIP, ahead=2))
+    out = worktree_git_facts.apply_tracking_override(rec, _info(git_ops.WorktreeState.WIP, ahead=2))
     assert out.state == git_ops.WorktreeState.WIP
 
 
@@ -77,11 +76,11 @@ def test_finalized_head_at_latch_or_landed_stays_completed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     rec = _latched(monkeypatch, tmp_path, "a" * 40)
-    out = m._apply_tracking_override(rec, _info(git_ops.WorktreeState.WIP, ahead=2))
+    out = worktree_git_facts.apply_tracking_override(rec, _info(git_ops.WorktreeState.WIP, ahead=2))
     assert out.state == git_ops.WorktreeState.COMPLETED
     rec = _latched(monkeypatch, tmp_path, "a" * 40)
     _attach(tmp_path, "b" * 40)  # branch fast-forwarded to landed content
-    out = m._apply_tracking_override(rec, _info(git_ops.WorktreeState.UNUSED))
+    out = worktree_git_facts.apply_tracking_override(rec, _info(git_ops.WorktreeState.UNUSED))
     assert out.state == git_ops.WorktreeState.COMPLETED
 
 
@@ -99,7 +98,7 @@ def test_moved_head_with_missing_base_is_not_completed_or_cleanable(
     observed = _info(state)
     if state == git_ops.WorktreeState.UNUSED:
         observed = git_ops.WorktreeStateInfo(state=state, ahead=1, current_branch="worktree/wt1")
-    out = m._apply_tracking_override(rec, observed)
+    out = worktree_git_facts.apply_tracking_override(rec, observed)
     assert out.state == git_ops.WorktreeState.WIP
     assert not prune.cleanup_disposition(rec, out).cleanable
 
@@ -114,12 +113,12 @@ def test_detached_head_off_latch_is_not_completed_or_cleanable(
     # git counted the record's branch, not the detached commit, so even a
     # COMPLETED branch verdict says nothing about HEAD's containment.
     rec = _latched(monkeypatch, tmp_path, "b" * 40)
-    out = m._apply_tracking_override(rec, _info(state, branch=None))
+    out = worktree_git_facts.apply_tracking_override(rec, _info(state, branch=None))
     assert out.state == git_ops.WorktreeState.WIP
     assert not prune.cleanup_disposition(rec, out).cleanable
     # A branch checkout whose counted branch differs from HEAD's ref is unproven too.
     _attach(tmp_path, "b" * 40)
-    out = m._apply_tracking_override(rec, _info(state, branch="other"))
+    out = worktree_git_facts.apply_tracking_override(rec, _info(state, branch="other"))
     assert out.state == git_ops.WorktreeState.WIP
 
 
@@ -127,7 +126,7 @@ def test_detached_head_at_latch_stays_completed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     rec = _latched(monkeypatch, tmp_path, "a" * 40)
-    out = m._apply_tracking_override(rec, _info(git_ops.WorktreeState.ORPHAN, branch=None))
+    out = worktree_git_facts.apply_tracking_override(rec, _info(git_ops.WorktreeState.ORPHAN, branch=None))
     assert out.state == git_ops.WorktreeState.COMPLETED
 
 
@@ -135,7 +134,7 @@ def test_legacy_finalized_without_latch_stays_completed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(git_ops, "git", lambda *a, **k: pytest.fail("no probe"))
-    out = m._apply_tracking_override(
+    out = worktree_git_facts.apply_tracking_override(
         _finalized(), _info(git_ops.WorktreeState.WIP, ahead=2))
     assert out.state == git_ops.WorktreeState.COMPLETED
 
@@ -149,7 +148,7 @@ def test_unreadable_or_empty_head_fails_closed(
         (tmp_path / ".git" / "HEAD").unlink()
     else:
         (tmp_path / ".git" / "HEAD").write_text(head, encoding="utf-8")
-    out = m._apply_tracking_override(rec, _info(git_ops.WorktreeState.WIP, ahead=2))
+    out = worktree_git_facts.apply_tracking_override(rec, _info(git_ops.WorktreeState.WIP, ahead=2))
     assert out.state == git_ops.WorktreeState.WIP
 
 

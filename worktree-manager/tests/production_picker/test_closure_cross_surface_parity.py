@@ -23,22 +23,24 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import pytest
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from agent_worktrees import __main__ as m
-from agent_worktrees import git_ops, sessions, tracking
+from agent_worktrees import git_ops, sessions, tracking, worktree_git_facts
 
 from worktree_manager.production_picker.picker_tui import derive
 
 
 @pytest.fixture(autouse=True)
-def confirmed_fixture_checkout(monkeypatch):
+def confirmed_fixture_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("agent_worktrees.finalized_checkout.matches", lambda record: True)
 
 
-def _rec(**kw):
-    base = {
+def _rec(**kw: Any) -> tracking.WorktreeRecord:
+    base: dict[str, Any] = {
         "worktree_id": "wt-parity", "branch": "worktree/wt-parity",
         "worktree_path": str(Path("wt-parity").resolve()), "repo": "owner/repo",
         "machine": "host", "platform": "wsl", "started_at": "2026-06-01T10:00:00",
@@ -49,7 +51,10 @@ def _rec(**kw):
     return tracking.WorktreeRecord(**base)
 
 
-def _wire_mux(monkeypatch, rec, *, state, fetch_requested):
+def _wire_mux(
+    monkeypatch: pytest.MonkeyPatch, rec: tracking.WorktreeRecord, *,
+    state: git_ops.WorktreeState, fetch_requested: bool,
+) -> argparse.Namespace:
     """Mirror ``test_status_segment.py``'s ``_wire`` helper so the mux
     surface is driven through its own real, unmodified code path (not a
     re-derivation) against the SAME record."""
@@ -58,19 +63,19 @@ def _wire_mux(monkeypatch, rec, *, state, fetch_requested):
     monkeypatch.setattr(m, "_detect_upstream_branch", lambda *a, **k: "main")
     monkeypatch.setattr(m, "_find_record_for_path", lambda _p: rec)
     monkeypatch.setattr(
-        m.git_ops, "classify_worktree",
+        git_ops, "classify_worktree",
         lambda *a, fetch=False, **k: dataclasses.replace(
             info, fetch_requested=fetch,
         ),
     )
-    monkeypatch.setattr(m, "_apply_tracking_override", lambda r, i: i)
-    monkeypatch.setattr(m.sessions, "scan_sessions_fast",
+    monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", lambda r, i: i)
+    monkeypatch.setattr(sessions, "scan_sessions_fast",
                         lambda recs: sessions.SessionContext())
     return argparse.Namespace(
         path=target, fetch=fetch_requested, plain=True, no_title=True)
 
 
-def _picker_row_for(closure, worktree_id="wt-parity"):
+def _picker_row_for(closure: dict[str, Any], worktree_id: str = "wt-parity") -> dict[str, Any]:
     return derive.norm(
         {"id": worktree_id, "status": "finalized", "state": "completed",
          "closure": closure},
@@ -79,8 +84,8 @@ def _picker_row_for(closure, worktree_id="wt-parity"):
 
 
 def test_clean_completed_record_reports_final_on_every_surface(
-    monkeypatch, capsys,
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     rec = _rec()
     info = git_ops.WorktreeStateInfo(
         state=git_ops.WorktreeState.COMPLETED, fetch_requested=True)
@@ -110,8 +115,8 @@ def test_clean_completed_record_reports_final_on_every_surface(
 
 
 def test_held_claim_and_open_follow_up_agree_on_merged_with_markers(
-    monkeypatch, capsys,
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     rec = _rec(
         resources=[
             tracking.ResourceClaim(kind="codespace", ref="cs-1", state="active"),
@@ -148,7 +153,9 @@ def test_held_claim_and_open_follow_up_agree_on_merged_with_markers(
     assert picker_row["status_markers"] == "C1 F1"
 
 
-def test_style_metadata_agrees_between_list_json_and_picker(monkeypatch, capsys):
+def test_style_metadata_agrees_between_list_json_and_picker(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     """Validation Plan "Parity": beyond the label/marker checks above, the
     descriptor's semantic ``style`` (list JSON's `closure["style"]`) must
     match the Picker's own `state_style` field for the SAME fixture -- not
@@ -182,8 +189,8 @@ def test_style_metadata_agrees_between_list_json_and_picker(monkeypatch, capsys)
 
 
 def test_cached_evidence_never_upgrades_to_final_on_any_surface(
-    monkeypatch, capsys,
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     """design.md's destructive-freshness rule: a fetch-free (cached) poll of
     a COMPLETED worktree must render MERGED, never FINAL, on every surface --
     not just list JSON, which is the only one most existing tests check."""
@@ -207,8 +214,8 @@ def test_cached_evidence_never_upgrades_to_final_on_any_surface(
 
 
 def test_explicit_finalize_is_stable_across_cached_surfaces_and_attached_shell(
-    monkeypatch, capsys,
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     rec = _rec(resources=[
         tracking.ResourceClaim(kind="session", ref="host/owner/wt-parity#s", state="at-rest"),
     ])
@@ -235,7 +242,7 @@ def test_explicit_finalize_is_stable_across_cached_surfaces_and_attached_shell(
     )["state"] == "ACTIVE"
 
 
-def test_truncated_finalized_display_never_overrides_live_picker():
+def test_truncated_finalized_display_never_overrides_live_picker() -> None:
     from worktree_manager.production_picker import prune
 
     rec = _rec()
@@ -247,15 +254,15 @@ def test_truncated_finalized_display_never_overrides_live_picker():
     assert derive.norm({**row, "mux_session": True}, "host", "wsl")["state"] == "ACTIVE"
 
 
-def test_descriptor_interpreters_share_acceptance_contract():
+def test_descriptor_interpreters_share_acceptance_contract() -> None:
     import copy
-    from agent_worktrees import prune as canonical
+    from agent_worktrees.closure_descriptor import interpret_descriptor_payload as canonical_interpret
     from worktree_manager.production_picker import prune as manager
 
     payload = m._worktree_to_dict(
         _rec(), state_info=git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED),
     )["closure"]
-    variants = [None, {}, payload]
+    variants: list[dict[str, Any] | None] = [None, {}, payload]
     for key in ("settled_sessions", "finalized", "compact"):
         altered = copy.deepcopy(payload)
         del altered["display"][key]
@@ -265,4 +272,4 @@ def test_descriptor_interpreters_share_acceptance_contract():
         altered["git"]["branch_drift"] = drift
         variants.append(altered)
     for candidate in variants:
-        assert canonical.interpret_descriptor_payload(candidate) == manager.interpret_descriptor_payload(candidate)
+        assert canonical_interpret(candidate) == manager.interpret_descriptor_payload(candidate)
