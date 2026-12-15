@@ -124,7 +124,7 @@ def build(
             path_key = next((key for key in env if key.upper() == "PATH"), "PATH")
             fresh_path = env.get(path_key, "")
             env[path_key] = os.pathsep.join(filter(None, (gh_directory, fresh_path)))
-    excluded = {"AGENT_CONFIGURATION_CONTEXT"} | {
+    excluded = {"AGENT_CONFIGURATION_CONTEXT", "UPDATE_DRIVER_WITNESS"} | {
         key.upper() for key in (*scoped, *auth_excluded)
     }
     anchored = {key.upper() for key in paths}
