@@ -1,0 +1,9 @@
+{
+  "comment": "Refresh vendored daemon_instance_runtime.pyz after procutil WMI helper cwd isolation",
+  "changes": [
+    {
+      "plugin": "wsl-setup",
+      "type": "patch"
+    }
+  ]
+}
