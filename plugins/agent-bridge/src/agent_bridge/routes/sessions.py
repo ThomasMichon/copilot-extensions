@@ -421,6 +421,7 @@ def _session_info(s: Session, manager: SessionManager | None = None) -> SessionI
     from ..remote_relationships import inspection
 
     status, at_rest, liveness = s.public_state()
+    is_stopping = bool(getattr(s, "stopping", False) or s.status == SessionStatus.STOPPING or getattr(s, "_stop_settling", False) or getattr(s, "_stopping_count", 0) > 0)
     return SessionInfo(
         session_id=s.session_id,
         name=s.name,
@@ -440,8 +441,7 @@ def _session_info(s: Session, manager: SessionManager | None = None) -> SessionI
             inspection(manager, s)
             if manager is not None and s.target.type == "remote-acp" else None
         ),
-        status=status, stopping=bool(getattr(s, "stopping", False) or s.status == SessionStatus.STOPPING or getattr(s, "_stop_settling", False) or getattr(s, "_stopping_count", 0) > 0), resume_queued=bool(getattr(s, "resume_queued", False)),
-        pid=s.pid,
+        status=SessionStatus.IDLE if is_stopping else status, stopping=is_stopping, resume_queued=bool(getattr(s, "resume_queued", False)), pid=s.pid,
         turn_count=s.turn_count,
         context_size=s.context_size,
         context_used=s.context_used,

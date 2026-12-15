@@ -541,6 +541,17 @@ class _FacadePromptsMixin:
                     from agent_bridge.adopted_turn import AdoptedTurnBusyError
 
                     raise AdoptedTurnBusyError(f"Session {sid} is running, not idle")
+                snap = actor.snapshot()
+                if facade._is_stopping(sid, actor=actor):
+                    raise SessionStoppingError(
+                        f"{SessionStoppingError.code}: Session {sid} is stopping; resume it first"
+                    )
+                if facade._is_starting(sid, actor=actor):
+                    raise ValueError(f"Session {sid} is starting, not idle")
+                if snap.state is SessionState.STOPPED:
+                    raise SessionStoppedError(
+                        f"{SessionStoppedError.code}: Session {sid} is stopped; resume it first"
+                    )
                 if facade._registry.count_pending_prompts(sid) > 0:
                     raise ValueError(f"Session {sid} has queued prompts, not idle")
                 if no_resume and (snap.state is SessionState.DISCONNECTED or actor.driver is None):
@@ -617,6 +628,16 @@ class _FacadePromptsMixin:
                         f"{SessionStoppedError.code}: Session {sid} is stopped; resume it first"
                     )
                 adopted_busy = False if is_starting else await facade._is_adopted_turn_live(sid, actor)
+                snap = actor.snapshot()
+                if facade._is_stopping(sid, actor=actor):
+                    raise SessionStoppingError(
+                        f"{SessionStoppingError.code}: Session {sid} is stopping; resume it first"
+                    )
+                is_starting = facade._is_starting(sid, actor=actor)
+                if not is_starting and snap.state is SessionState.STOPPED:
+                    raise SessionStoppedError(
+                        f"{SessionStoppedError.code}: Session {sid} is stopped; resume it first"
+                    )
                 disconnected_unverified = (
                     not is_starting
                     and not no_resume

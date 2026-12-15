@@ -892,7 +892,9 @@ async def test_shutdown_cancels_and_awaits_legacy_queued_resume_tasks(
         assert has_queued_resume(mgr, "leg-shut") is True
         queued_task = getattr(mgr, "_queued_resumes")["leg-shut"]
 
-        # Shutdown cancels and awaits legacy queued-resume tasks before closing DB.
+        # Shutdown cancels and awaits legacy queued-resume tasks before closing DB,
+        # and tolerates bare non-manager doubles (e.g. object()) cleanly.
+        await cancel_all_queued_resumes(object())
         await cancel_all_queued_resumes(mgr)
         assert queued_task.done() is True
         assert has_queued_resume(mgr, "leg-shut") is False
@@ -900,4 +902,99 @@ async def test_shutdown_cancels_and_awaits_legacy_queued_resume_tasks(
         stop_gate.set()
         await stop_task
     finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_core_v2_stop_completing_during_adopted_inspection_rejects_with_session_stopped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.session_prompts import SessionStoppedError
+
+    app, facade, _transport, _drivers = await _build_v2_app(tmp_path, monkeypatch)
+    try:
+        view = await facade.start_session(
+            SpawnTarget(type="local", cwd=str(tmp_path)), session_id="v2-insp-race"
+        )
+        sid = view.session_id
+
+        async def stop_during_inspect(_sid: str, _actor: Any, **_kw: Any) -> bool:
+            await facade.stop_session(sid, reap_host=True)
+            return False
+
+        monkeypatch.setattr(facade, "_is_adopted_turn_live", stop_during_inspect)
+
+        with pytest.raises(SessionStoppedError):
+            await facade.submit_prompt(sid, "must-reject-direct")
+
+        # Restart and test the queued path too.
+        await facade.resume_session(sid)
+        with pytest.raises(SessionStoppedError):
+            await facade.submit_or_queue_prompt(sid, "must-reject-queued")
+        assert facade.list_pending_queue(sid) == []
+    finally:
+        await facade.shutdown_core_v2()
+        facade._legacy.db.close()
+
+
+def test_legacy_session_info_projects_idle_during_relay_cleanup_window(tmp_path: Path) -> None:
+    from agent_bridge.queued_resume import stopping_scope
+    from agent_bridge.routes.sessions import _session_info
+    from agent_bridge.session_manager import Session
+
+    session = Session("leg-relay", "leg-relay", SpawnTarget(type="local", cwd=str(tmp_path)))
+    # Simulate commit_stopped() having published STOPPED while detached relay cleanup
+    # still executes inside stopping_scope(session).
+    with stopping_scope(session):
+        session.status = SessionStatus.STOPPED
+        info = _session_info(session)
+        assert info.status is SessionStatus.IDLE
+        assert info.stopping is True
+    info_after = _session_info(session)
+    assert info_after.status is SessionStatus.STOPPED
+    assert info_after.stopping is False
+
+
+@pytest.mark.asyncio
+async def test_legacy_refused_end_session_preserves_queued_resume(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+    from agent_bridge.queued_resume import has_queued_resume, stopping_scope
+    from agent_bridge.runtime_custody import RuntimeCustodyError
+    from agent_bridge.session_manager import Session
+
+    db = Database(tmp_path / "legacy-refused-end.db")
+    mgr = SessionManager(db)
+    target = SpawnTarget(type="local", cwd=str(tmp_path))
+    session = Session("leg-refuse-end", "leg-refuse-end", target)
+    session.status = SessionStatus.IDLE
+    session.acp_session_id = "acp-leg-refuse-end"
+    client = MagicMock()
+    client.is_running = True
+    session.client = client
+    mgr._sessions["leg-refuse-end"] = session
+    db.create_session(
+        session_id="leg-refuse-end",
+        name="leg-refuse-end",
+        agent_name=None,
+        caller_id=None,
+        target_dir=str(tmp_path),
+        target_type="local",
+        status="idle",
+        now=1.0,
+        target_json=target.to_json(),
+        acp_session_id="acp-leg-refuse-end",
+    )
+    mgr._db.retained_recovery_held = lambda session_id: True  # type: ignore[method-assign]
+    try:
+        with stopping_scope(session):
+            await mgr.resume_session("leg-refuse-end")
+            assert has_queued_resume(mgr, "leg-refuse-end") is True
+            with pytest.raises(RuntimeCustodyError):
+                await mgr.end_session("leg-refuse-end")
+            assert has_queued_resume(mgr, "leg-refuse-end") is True
+    finally:
+        from agent_bridge.queued_resume import cancel_all_queued_resumes
+
+        await cancel_all_queued_resumes(mgr)
         db.close()

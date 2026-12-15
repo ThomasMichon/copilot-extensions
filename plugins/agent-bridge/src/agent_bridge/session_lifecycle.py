@@ -678,7 +678,6 @@ class _SessionLifecycleMixin:
         from .runtime_custody import RuntimeCustodyError
         from .creation_worktree_writer import JOURNAL_KEY
 
-        cancel_queued_resume(self, session_id)
         if self._db.retained_recovery_held(session_id):
             raise RuntimeCustodyError("Retained recovery requires outcome reconciliation before teardown")
         from .remote_relationships import owned
@@ -765,10 +764,10 @@ class _SessionLifecycleMixin:
 
         if not force and session.has_active_background_tasks:
             raise SessionBusyError(session_id, session.active_background_tasks)
-
         from .remote_relationships import owned, end as end_relationship
         if owned(session):
             await end_relationship(self, session)
+            cancel_queued_resume(self, session_id)
             return
         # The whole end holds the session's launch lock (reusing an
         # end_session caller's hold), so no launch is indexed for it here
@@ -841,6 +840,7 @@ class _SessionLifecycleMixin:
         # commit compares it with durable state, so another bridge's launch is never reaped.
         rec = self._host_index.get(session_id) if self._host_index is not None else None
         fence.commit()
+        cancel_queued_resume(self, session_id)
         await self._quiesce_session(session, preserve_workspace=preserve_workspace)
         # Ending always retires its credential-relay supervisors (left running, they re-wake
         # a stopped CodeSpace). Under the launch lock they are this launch's.

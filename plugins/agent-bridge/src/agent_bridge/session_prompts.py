@@ -413,6 +413,14 @@ class _SessionPromptMixin:
         # A turn a reattached Host still runs is live, though no local task
         # owns it. A disconnected client's Host is checked after its recovery.
         adopted_live = self._client_running(session) and await self._hosted_turn_live(session)
+        if is_session_stopping(session):
+            raise SessionStoppingError(
+                f"{SessionStoppingError.code}: Session {session_id} is stopping; resume it first"
+            )
+        if session.status == SessionStatus.STOPPED:
+            raise SessionStoppedError(
+                f"{SessionStoppedError.code}: Session {session_id} is stopped; resume it first"
+            )
         if (not no_resume and admissible(session, epoch) and not adopted_live
                 and session.status == SessionStatus.IDLE
                 and self._is_over_critical(session)

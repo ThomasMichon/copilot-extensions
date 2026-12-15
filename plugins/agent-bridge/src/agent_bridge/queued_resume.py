@@ -136,13 +136,16 @@ async def cancel_all_queued_resumes(manager: Any) -> None:
         targets.append(legacy)
     pending: list[asyncio.Task[Any]] = []
     for target in targets:
-        _intent_map(target).clear()
-        tasks = _queued_map(target)
-        for task in list(tasks.values()):
-            if not task.done():
-                task.cancel()
-            pending.append(task)
-        tasks.clear()
+        intents = getattr(target, "_queued_resume_intents", None)
+        if isinstance(intents, dict):
+            intents.clear()
+        tasks = getattr(target, "_queued_resumes", None)
+        if isinstance(tasks, dict):
+            for task in list(tasks.values()):
+                if not task.done():
+                    task.cancel()
+                pending.append(task)
+            tasks.clear()
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
 
