@@ -202,6 +202,6 @@ def test_registry_fallback(
     record_property("ssh_installer_registry", json.dumps({
         "plugin": seed.scripts.parent.name,
         "shell": shell, "materialized": materialized, "scenario": scenario,
-        "network": "disabled", "helper_python": "3.11.18", "ambient_calls": 0,
+        "network": "disabled", "helper_python": "3.12.16", "ambient_calls": 0,
         "seconds": elapsed, "uv_calls": len(calls),
     }))

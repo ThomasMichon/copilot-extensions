@@ -454,7 +454,7 @@ def test_generated_task_launcher_routes_late_imports_outside_the_slot(
     assert uv, "native Windows service controls require prepared uv"
     prepared = subprocess.run(
         [uv, "python", "find", "--no-project", "--system", "--managed-python",
-         "--no-python-downloads", "cpython@3.11.18"],
+         "--no-python-downloads", "cpython@3.12.16"],
         capture_output=True, text=True, timeout=15, **agent_procutil.no_window_kwargs(),
     )
     assert prepared.returncode == 0, prepared.stderr

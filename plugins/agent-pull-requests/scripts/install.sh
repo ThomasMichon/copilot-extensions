@@ -374,7 +374,7 @@ _create_application_venv() (
     invoke_uv_bootstrap_environment "$BASH" --noprofile --norc -c '
         . "$1/installer-engine.sh" || exit
         _warn() { printf "%s\n" "$1" >&2; }
-        new_signed_venv "$2" "$3" 3.11
+        new_signed_venv "$2" "$3" 3.12
     ' pull-requests-application-construction "$support" "$UV_CMD" "$VENV_DIR"
 )
 

@@ -168,7 +168,7 @@ if ({quote(scenario)} -eq 'prepared' -and $InstallDir -cne '') {{
     assert calls == (
         [] if scenario == "missing-uv" else [
             "--version",
-            "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18",
+            "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16",
         ] * 2
     ), calls
     assert not (tmp_path / "uninstalled root").exists()

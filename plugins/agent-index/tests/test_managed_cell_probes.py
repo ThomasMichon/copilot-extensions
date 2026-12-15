@@ -136,7 +136,7 @@ def test_real_prepared_cell_probe(
         assert result.returncode == 0, result.stdout + result.stderr
         assert not result.stderr, result.stderr
         report = json.loads(result.stdout)
-        assert report["bootstrap"] == [3, 11, 18]
+        assert report["bootstrap"] == [3, 12, 16]
         assert report["status"] == ("ok" if successful else "refused"), report
         admitted = scenario not in {"missing-uv", "missing-support", "missing-runtime"}
         assert [call["kind"] for call in report["calls"]] == (["uv", "probe"] if admitted else [])

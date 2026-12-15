@@ -37,7 +37,7 @@ def _environment(home: Path) -> dict[str, str]:
     home.mkdir(exist_ok=True)
     env.update(HOME=str(home), USERPROFILE=str(home), COPILOT_EXTENSIONS_TEST_CONTAINED="1",
                COPILOT_PLUGIN_INSTALL_LOCK_TIMEOUT_SEC="1", GIT_OPTIONAL_LOCKS="0")
-    uv, python, store = prepared_python_inputs("cpython@3.11.18")
+    uv, python, store = prepared_python_inputs("cpython@3.12.16")
     env.update(UV_PYTHON_INSTALL_DIR=str(store), UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never")
     env.pop("MACHINES_TEST_CENSUS_UNAVAILABLE", None)
     env["PATH"] = os.pathsep.join((str(uv.parent), str(python.parent), env.get("PATH", "")))

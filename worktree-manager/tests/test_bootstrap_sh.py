@@ -201,8 +201,8 @@ def test_bootstrap_uses_managed_python_without_publishing_ambient_commands(
         cwd=tmp_path, capture_output=True, text=True, timeout=20,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    lookup = "python find --no-project --system --managed-python --no-python-downloads 3.11"
-    expected = [lookup, "python install --no-bin --no-registry 3.11", lookup] if missing else [lookup]
+    lookup = "python find --no-project --system --managed-python --no-python-downloads 3.12"
+    expected = [lookup, "python install --no-bin --no-registry 3.12", lookup] if missing else [lookup]
     assert trace.read_text(encoding="utf-8").splitlines() == expected
     assert result.stdout == ""
     if uv_version == "0.7.0":

@@ -122,7 +122,7 @@ def _run(seed: Removal, host: str, operation: str) -> subprocess.CompletedProces
 def test_seed_selects_managed_python_without_using_ambient(
     seed: Removal, host: str, operation: str, record_property: Callable[[str, object], None],
 ) -> None:
-    _, python, _ = cases.prepared_python_inputs("cpython@3.11.18")
+    _, python, _ = cases.prepared_python_inputs("cpython@3.12.16")
     samples = []
     for _ in range(2):
         started = time.monotonic()
@@ -131,12 +131,12 @@ def test_seed_selects_managed_python_without_using_ambient(
         assert result.returncode == 0, result.stdout + result.stderr
         proof = json.loads(result.stdout)
         assert Path(proof["python"]).resolve() == python
-        assert proof["version"] == [3, 11, 18]
+        assert proof["version"] == [3, 12, 16]
         assert proof["stdin"] == "caller input\n"
         assert not seed.poison.exists()
     calls = seed.calls.read_text(encoding="utf-8").splitlines()
     assert calls.count(
-        "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18"
+        "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16"
     ) == 2
     installs = [call for call in calls if call.startswith("python install")]
     assert len(installs) == (2 if operation == "Prepare" and Path(host).stem == "bash" else 0)
@@ -144,9 +144,9 @@ def test_seed_selects_managed_python_without_using_ambient(
     uv_calls = [call for call in calls if not call.startswith("-I -S -B -c ")]
     expected = ["--version", "--version"]
     if operation == "Prepare" and Path(host).stem == "bash":
-        expected.append("python install --no-bin --no-registry cpython@3.11.18")
+        expected.append("python install --no-bin --no-registry cpython@3.12.16")
     expected.append(
-        "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18"
+        "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16"
     )
     assert uv_calls == expected * 2
     record_property("containers_installer_seed", json.dumps({
@@ -212,7 +212,7 @@ def test_explicit_cold_seed_uses_native_prerequisite_owner(seed: Removal, host: 
     assert (destination / seed.uv.name).is_file()
     assert not seed.poison.exists()
     assert (
-        "python install --no-bin --no-registry cpython@3.11.18" in seed.calls.read_text()
+        "python install --no-bin --no-registry cpython@3.12.16" in seed.calls.read_text()
     ) == (Path(host).stem == "bash")
 
 
@@ -252,7 +252,7 @@ def test_actual_installer_prepares_before_source_identity(
         timeout=40, creationflags=HEADLESS,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    _, python, _ = cases.prepared_python_inputs("cpython@3.11.18")
+    _, python, _ = cases.prepared_python_inputs("cpython@3.12.16")
     observed = json.loads(proof.read_text())
     assert Path(observed["python"]).resolve() == python
     assert observed["isolated"] == 1 and observed["bytecode"]
@@ -292,7 +292,7 @@ def test_constructor_uses_independent_managed_application_floor(seed: Removal, h
     )
     assert checked.returncode == 0, checked.stdout + checked.stderr
     observed = json.loads(checked.stdout)
-    assert observed["version"] == [3, 11] and Path(observed["prefix"]) == slot
+    assert observed["version"] == [3, 12] and Path(observed["prefix"]) == slot
     assert not seed.poison.exists()
 
 

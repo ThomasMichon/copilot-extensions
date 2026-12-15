@@ -105,5 +105,5 @@ def test_actual_bootstrap_never_uses_ambient_metadata_or_profile_python(
     else:
         assert trace.read_text().splitlines() == [
             "--version", "python", "find", "--no-project", "--system",
-            "--managed-python", "--no-python-downloads", "cpython@3.11.18",
+            "--managed-python", "--no-python-downloads", "cpython@3.12.16",
         ]

@@ -165,7 +165,7 @@ def test_managed_service_ingress_preserves_selected_runtime_and_policy(
     )
     assert built.returncode == 0, built.stdout + built.stderr
     python = slot / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    site = slot / ("Lib/site-packages" if os.name == "nt" else "lib/python3.11/site-packages")
+    site = slot / ("Lib/site-packages" if os.name == "nt" else "lib/python3.12/site-packages")
     package = site / "agent_dispatch"
     package.mkdir()
     (package / "__init__.py").write_text("", encoding="utf-8")

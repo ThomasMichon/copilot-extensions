@@ -25,11 +25,11 @@ def prepared_helper() -> tuple[Path, Path, Path]:
         pytest.skip("This acquisition-free control requires prepared uv")
     result = subprocess.run(
         [uv, "python", "find", "--no-project", "--system", "--managed-python",
-         "--no-python-downloads", "cpython@3.11.18"],
+         "--no-python-downloads", "cpython@3.12.16"],
         capture_output=True, text=True, timeout=15, creationflags=HEADLESS,
     )
     if result.returncode:
-        pytest.skip("This acquisition-free control requires prepared CPython 3.11.18")
+        pytest.skip("This acquisition-free control requires prepared CPython 3.12.16")
     root = subprocess.check_output(
         [uv, "python", "dir"], text=True, timeout=15, creationflags=HEADLESS,
     ).strip()

@@ -487,13 +487,13 @@ jobs:
       uses: actions/cache@v4
       with:
         path: ${{ runner.temp }}/command-bootstrap-python
-        key: uv-pythons-${{ runner.os }}-3.11.18-3.9.25-3.10.20
+        key: uv-pythons-${{ runner.os }}-3.12.16-3.9.25-3.10.20
     - &id005
       name: Prepare isolated managed interpreters, including old PATH Python
       shell: pwsh
       run: |
         $env:UV_PYTHON_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'command-bootstrap-python'
-        uv python install --no-bin --no-registry cpython@3.11.18 cpython@3.9.25 cpython@3.10.20
+        uv python install --no-bin --no-registry cpython@3.12.16 cpython@3.9.25 cpython@3.10.20
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         $oldPython = uv python find --no-project --system --managed-python --no-python-downloads cpython@3.9.25
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -524,7 +524,7 @@ jobs:
         13; assert len(cases)==34 and len(native)==expected+8; assert all(c.find(t) is None for c in native for t in ('error','failure'));
         reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property') if p.attrib['name']=='dispatch_ready_admission'];
         assert len(reports)==expected; assert {r['shell'] for r in reports}==({'powershell','pwsh'} if os.name=='nt' else
-        {'pwsh'}); assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20' and r['bootstrap_python']=='3.11.18'
+        {'pwsh'}); assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20' and r['bootstrap_python']=='3.12.16'
         and len(r['samples_seconds'])==(1 if 'missing-' in r['scenario'] else 2) and all(v>0 for v in r['samples_seconds'])
         for r in reports)"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.command_bootstrap == 'true' || needs.changes.outputs.dispatch
@@ -764,7 +764,7 @@ jobs:
         expected=18 if os.environ['RUNNER_OS']=='Windows' else 16; assert len(cases)==expected and len({c.attrib['name'] for
         c in cases})==expected; assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure')); reports=[json.loads(p.attrib['value'])
         for root in roots for p in root.iter('property') if p.attrib['name']=='mcp_installer_seed']; assert len(reports)==expected
-        and {r['materialized'] for r in reports}=={False,True}; assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+        and {r['materialized'] for r in reports}=={False,True}; assert all(r['network']=='disabled' and r['bootstrap_python']=='3.12.16'
         and r['ambient_calls']==0 and all(v>0 for v in r['samples_seconds']) for r in reports); print(json.dumps({'mcp_installer_seed':reports},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.mcp == 'true'
     - &id008
@@ -795,8 +795,8 @@ jobs:
         for root in roots for p in root.iter('property') if p.attrib.get('name')==name] for name in ('mcp_application_construction','mcp_driver_uv','mcp_feed_discovery')};
         assert len(reports['mcp_application_construction'])==6 and len(reports['mcp_feed_discovery'])==30; assert len(reports['mcp_driver_uv'])==(2
         if windows else 0); assert all(r['network']=='disabled' and r['ambient_calls']==0 and all(v>0 for v in r['samples_seconds'])
-        for name in ('mcp_application_construction','mcp_feed_discovery') for r in reports[name]); assert all(r['bootstrap_request']=='cpython@3.11.18'
-        and r['application_request']=='3.11' for r in reports['mcp_application_construction']); assert all(r['managed_python_lookups']==0
+        for name in ('mcp_application_construction','mcp_feed_discovery') for r in reports[name]); assert all(r['bootstrap_request']=='cpython@3.12.16'
+        and r['application_request']=='3.12' for r in reports['mcp_application_construction']); assert all(r['managed_python_lookups']==0
         for r in reports['mcp_driver_uv']); print(json.dumps(reports,sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.mcp == 'true'
     - &id150
@@ -815,7 +815,7 @@ jobs:
         for t in ('skipped','error','failure')); reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
         if p.attrib.get('name')=='mcp_prepared_removal']; assert len(reports)==14 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
         assert {r['materialized'] for r in reports}=={False,True}; assert {r['mode'] for r in reports}=={'remove','missing-uv','missing-request','unprepared',
-        'internal-bootstrap','foreign','active'}; assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+        'internal-bootstrap','foreign','active'}; assert all(r['network']=='disabled' and r['bootstrap_python']=='3.12.16'
         and r['ambient_calls']==0 and r['process_inventory']=='fixture-root-and-inspector' and len(r['samples_seconds'])==(2
         if r['mode']=='remove' else 1) and all(v>0 for v in r['samples_seconds']) for r in reports); print(json.dumps({'mcp_prepared_removal':reports},sort_keys=True))"
     - &id012
@@ -833,7 +833,7 @@ jobs:
         for t in ('skipped','error','failure')); reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
         if p.attrib['name']=='mcp_command_admission']; assert len(reports)==16 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
         assert {r['materialized'] for r in reports}=={False,True}; assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20'
-        and r['bootstrap_python']=='3.11.18' and len(r['samples_seconds'])==(1 if r['scenario'].startswith('missing-') else
+        and r['bootstrap_python']=='3.12.16' and len(r['samples_seconds'])==(1 if r['scenario'].startswith('missing-') else
         2) and r['application_uv_lookups']==(0 if r['scenario'].startswith('missing-') else 2) and all(v>0 for v in r['samples_seconds'])
         for r in reports); print(json.dumps({'mcp_command_admission':reports},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.mcp == 'true'
@@ -877,7 +877,7 @@ jobs:
         'missing-uv','missing-provider','missing-capture'} | ({'old-evidence','unsafe-evidence', 'zero-report','pipeline','signal'}
         if os.environ['RUNNER_OS']!='Windows' else set()); assert {(r['materialized'],r['scenario']) for r in reports}== {(m,s)
         for m in (False,True) for s in scenarios}; assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20'
-        and r['bootstrap_python']=='3.11.18' and len(r['samples_seconds'])==(1 if r['scenario'].startswith('missing-') else
+        and r['bootstrap_python']=='3.12.16' and len(r['samples_seconds'])==(1 if r['scenario'].startswith('missing-') else
         2) and r['uv_calls']==(0 if r['scenario'].startswith('missing-') else 2 if r['shell']=='bash' else 6) and all(v>0
         for v in r['samples_seconds']) for r in reports); print(json.dumps({'codespaces_command_admission':reports},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.codespaces == 'true'
@@ -896,7 +896,7 @@ jobs:
         assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure')); reports=[json.loads(p.attrib['value'])
         for root in roots for p in root.iter('property') if p.attrib['name']=='codespaces_installer_seed']; assert len(reports)==expected
         and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']}; assert {r['plugin'] for r in reports}=={'agent-codespaces'};
-        assert {r['materialized'] for r in reports}=={False,True}; assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+        assert {r['materialized'] for r in reports}=={False,True}; assert all(r['network']=='disabled' and r['bootstrap_python']=='3.12.16'
         and r['ambient_calls']==0 and len(r['samples_seconds'])==(2 if r['mode'] in ('Prepare','Inspect') else 1) and all(v>0
         for v in r['samples_seconds']) for r in reports); print(json.dumps({'codespaces_installer_seed':reports},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.codespaces == 'true'
@@ -917,7 +917,7 @@ jobs:
         assert len(reports)==(8 if os.name=='nt' else 36); assert {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
         assert {r['materialized'] for r in reports}=={False,True}; assert all(r['network']=='disabled' and r['ambient_calls']==0
         and all(v>0 for v in r['samples_seconds']) for r in reports); construction=[r for r in reports if 'application_python'
-        in r]; assert len(construction)==8 and all(r['bootstrap_python']=='3.10.20' and r['application_python']=='3.11.18'
+        in r]; assert len(construction)==8 and all(r['bootstrap_python']=='3.10.20' and r['application_python']=='3.12.16'
         and len(r['samples_seconds'])==(2 if r['scenario'] in ('install','dev') else 1) for r in construction); print(json.dumps({'codespaces_construction_and_feed':reports},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.codespaces == 'true'
     - &id022
@@ -936,7 +936,7 @@ jobs:
         assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure')); reports=[json.loads(p.attrib['value'])
         for root in roots for p in root.iter('property') if p.attrib['name']=='codespaces_prepared_uninstall']; assert len(reports)==expected
         and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']}; assert {r['materialized'] for r in reports}=={False,True};
-        assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18' and r['ambient_calls']==0 for r in reports);
+        assert all(r['network']=='disabled' and r['bootstrap_python']=='3.12.16' and r['ambient_calls']==0 for r in reports);
         print(json.dumps({'codespaces_prepared_uninstall':reports},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.codespaces == 'true'
     - &id024
@@ -1015,7 +1015,7 @@ jobs:
         'missing-uv','missing-provider','missing-capture'} | ({'old-evidence','unsafe-evidence', 'zero-report','pipeline','signal'}
         if os.environ['RUNNER_OS']!='Windows' else set()); assert {(r['materialized'],r['scenario']) for r in reports}== {(m,s)
         for m in (False,True) for s in scenarios}; assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20'
-        and r['bootstrap_python']=='3.11.18' and len(r['samples_seconds'])==(1 if r['scenario'].startswith('missing-') else
+        and r['bootstrap_python']=='3.12.16' and len(r['samples_seconds'])==(1 if r['scenario'].startswith('missing-') else
         2) and r['uv_calls']==(0 if r['scenario'].startswith('missing-') else 2 if r['shell']=='bash' else 6) and all(v>0
         for v in r['samples_seconds']) for r in reports); print(json.dumps({'containers_command_admission':reports},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.containers == 'true'
@@ -1198,7 +1198,7 @@ jobs:
         if p.attrib['name']=='codespaces_installer_seed']; assert len(reports)==22 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
         assert {r['plugin'] for r in reports}=={'agent-ssh'}; assert {r['materialized'] for r in reports}=={False,True}; assert
         {r['mode'] for r in reports}=={'Prepare','Inspect','missing-uv','missing-request', 'unprepared','cold-uv','source-install','source-stamp','source-status','snapshot','status'};
-        assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18' and r['ambient_calls']==0 and len(r['samples_seconds'])==(2
+        assert all(r['network']=='disabled' and r['bootstrap_python']=='3.12.16' and r['ambient_calls']==0 and len(r['samples_seconds'])==(2
         if r['mode'] in ('Prepare','Inspect') else 1) and all(v>0 for v in r['samples_seconds']) for r in reports); print(json.dumps({'ssh_installer_seed':reports},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.ssh == 'true'
     - &id077
@@ -1229,7 +1229,7 @@ jobs:
         assert len(reports)==36 and {r['shell'] for _,r in reports}=={os.environ['QUALIFIED_SHELL']}; construction=[r for
         name,r in reports if name=='ssh_application_construction']; feeds=[r for name,r in reports if name=='ssh_feed_discovery'];
         assert len(construction)==6 and {(r['materialized'],r['scenario']) for r in construction}== {(m,s) for m in (False,True)
-        for s in ('install','unprepared','reuse')}; assert all(r['bootstrap_python']=='3.10.20' and r['application_python']=='3.11.18'
+        for s in ('install','unprepared','reuse')}; assert all(r['bootstrap_python']=='3.10.20' and r['application_python']=='3.12.16'
         for r in construction); assert len(feeds)==30 and {(r['materialized'],r['scenario']) for r in feeds}== {(m,s) for
         m in (False,True) for s in ('pip-env','caller-default','payload-default', 'relative-site','absolute-site','relative-config','absolute-config','explicit-uv',
         'invalid-config','relative-uv-config','absolute-uv-config','relative-uv-working-dir', 'absolute-uv-working-dir','missing-support','reuse-invalid-config')};
@@ -1262,7 +1262,7 @@ jobs:
         if p.attrib['name']=='ssh_prepared_uninstall']; assert len(reports)==22 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
         assert {(r['materialized'],r['mode']) for r in reports}== {(m,s) for m in (False,True) for s in ('remove','remove-versioned','preview',
         'missing-uv','missing-python','missing-provider','internal-bootstrap','foreign', 'transport','reconnect','static-ssh')};
-        assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18' and r['ambient_calls']==0 for r in reports);
+        assert all(r['network']=='disabled' and r['bootstrap_python']=='3.12.16' and r['ambient_calls']==0 for r in reports);
         print(json.dumps({'ssh_prepared_uninstall':reports},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.ssh == 'true'
     - &id085
@@ -1334,7 +1334,7 @@ jobs:
         assert {r['plugin'] for r in reports}=={os.environ['REGISTRY_QUALIFICATION_PLUGIN']}; assert {r['materialized'] for
         r in reports}=={False,True}; assert {r['scenario'] for r in reports}=={'path','plain-path','srcroot','home','missing-library',
         'invalid','unprepared','missing-uv','missing-reader','partial-reader','vendored', 'checkout','source-qualified','no-registry'};
-        assert all(r['network']=='disabled' and r['helper_python']=='3.11.18' and r['ambient_calls']==0 and r['seconds']>0
+        assert all(r['network']=='disabled' and r['helper_python']=='3.12.16' and r['ambient_calls']==0 and r['seconds']>0
         for r in reports); print(json.dumps({'ssh_installer_registry':reports},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.ssh == 'true'
     - &id092
@@ -1382,7 +1382,7 @@ jobs:
         assert {r['plugin'] for r in reports}=={os.environ['REGISTRY_QUALIFICATION_PLUGIN']}; assert {r['materialized'] for
         r in reports}=={False,True}; assert {r['scenario'] for r in reports}=={'path','plain-path','srcroot','home','missing-library',
         'invalid','unprepared','missing-uv','missing-reader','partial-reader','vendored', 'checkout','source-qualified','no-registry'};
-        assert all(r['network']=='disabled' and r['helper_python']=='3.11.18' and r['ambient_calls']==0 and r['seconds']>0
+        assert all(r['network']=='disabled' and r['helper_python']=='3.12.16' and r['ambient_calls']==0 and r['seconds']>0
         for r in reports); print(json.dumps({'ssh_installer_registry':reports},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.bridge == 'true'
     - &id097
@@ -1418,7 +1418,7 @@ jobs:
         if p.attrib['name']=='logger_prepared_uninstall']; assert len(reports)==16 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
         assert {(r['materialized'],r['mode']) for r in reports}== {(m,s) for m in (False,True) for s in ('remove','remove-versioned','preview','missing-uv',
         'missing-python','missing-provider','internal-bootstrap','foreign')}; assert all(r['network']=='disabled' and r['ambient_calls']==0
-        and r['bootstrap_python']=='3.11.18' and r['removal_supported']== (os.environ['RUNNER_OS']!='macOS') and len(r['samples_seconds'])==
+        and r['bootstrap_python']=='3.12.16' and r['removal_supported']== (os.environ['RUNNER_OS']!='macOS') and len(r['samples_seconds'])==
         (2 if r['mode'] in ('remove','remove-versioned') and r['removal_supported'] else 1) and all(v>0 for v in r['samples_seconds'])
         for r in reports); print(json.dumps({'logger_uninstall':reports},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.logger == 'true'
@@ -1438,7 +1438,7 @@ jobs:
         if p.attrib['name']=='logger_installer_seed']; assert len(reports)==26 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
         assert {(r['materialized'],r['mode']) for r in reports}== {(m,s) for m in (False,True) for s in ('Prepare','Inspect','missing-uv','missing-request',
         'unprepared','cold-uv','cold-source-install','source-install','source-stamp','plain-stamp','smoke','status','snapshot')};
-        assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18' and r['ambient_calls']==0 and len(r['samples_seconds'])==1
+        assert all(r['network']=='disabled' and r['bootstrap_python']=='3.12.16' and r['ambient_calls']==0 and len(r['samples_seconds'])==1
         and all(v>0 for v in r['samples_seconds']) for r in reports); print(json.dumps({'logger_installer_seed':reports},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.logger == 'true'
     - &id052
@@ -1503,7 +1503,7 @@ jobs:
         for t in ('skipped','error','failure')); reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
         if p.attrib['name']=='pull_requests_prepared_uninstall']; assert len(reports)==14 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
         assert {r['materialized'] for r in reports}=={False,True}; assert {r['mode'] for r in reports}=={'remove','remove-versioned','missing-uv','missing-python',
-        'missing-provider','internal-bootstrap','foreign'}; assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+        'missing-provider','internal-bootstrap','foreign'}; assert all(r['network']=='disabled' and r['bootstrap_python']=='3.12.16'
         and r['ambient_calls']==0 for r in reports); print(json.dumps({'pull_requests_prepared_uninstall':reports},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.pull_requests == 'true'
     - &id059
@@ -1521,7 +1521,7 @@ jobs:
         assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure')); reports=[json.loads(p.attrib['value'])
         for root in roots for p in root.iter('property') if p.attrib['name']=='codespaces_installer_seed']; assert len(reports)==expected
         and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']}; assert {r['plugin'] for r in reports}=={'agent-pull-requests'};
-        assert {r['materialized'] for r in reports}=={False,True}; assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+        assert {r['materialized'] for r in reports}=={False,True}; assert all(r['network']=='disabled' and r['bootstrap_python']=='3.12.16'
         and r['ambient_calls']==0 and len(r['samples_seconds'])==(2 if r['mode'] in ('Prepare','Inspect') else 1) and all(v>0
         for v in r['samples_seconds']) for r in reports); print(json.dumps({'pull_requests_installer_seed':reports},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.pull_requests == 'true'
@@ -1541,7 +1541,7 @@ jobs:
         reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property') if p.attrib['name']=='pull_requests_application_construction'];
         assert len(reports)==6 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']}; assert {r['materialized']
         for r in reports}=={False,True}; assert {r['scenario'] for r in reports}=={'install','unprepared','reuse'}; assert
-        all(r['network']=='disabled' and r['bootstrap_python']=='3.10.20' and r['application_python']=='3.11.18' and r['ambient_calls']==0
+        all(r['network']=='disabled' and r['bootstrap_python']=='3.10.20' and r['application_python']=='3.12.16' and r['ambient_calls']==0
         and len(r['samples_seconds'])==(2 if r['scenario']=='install' else 1) and all(v>0 for v in r['samples_seconds']) for
         r in reports); print(json.dumps({'pull_requests_application_construction':reports},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.pull_requests == 'true'
@@ -1560,7 +1560,7 @@ jobs:
         for t in ('skipped','error','failure')); reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
         if p.attrib['name']=='pull_requests_command_admission']; assert len(reports)==26 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
         assert {r['materialized'] for r in reports}=={False,True}; positive={'current','lkg','newest','cell','long-body','cell-long-body','archive-unavailable'};
-        assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20' and r['bootstrap_python']==('3.11.18' if r['scenario'].startswith('cell')
+        assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20' and r['bootstrap_python']==('3.12.16' if r['scenario'].startswith('cell')
         else None) and len(r['samples_seconds'])==(2 if r['scenario'] in positive else 1) and r['uv_calls']==(4 if r['scenario']
         in {'cell','cell-long-body'} else 2 if r['scenario'] in positive or r['scenario']=='cell-changed' else 1 if r['scenario'].startswith('cell-')
         else 0) and all(v>0 for v in r['samples_seconds']) for r in reports); print(json.dumps({'pull_requests_command_admission':reports},sort_keys=True))"
@@ -1630,7 +1630,7 @@ jobs:
         assert len(cases)==20 and len({c.attrib['name'] for c in cases})==20; assert all(c.find(t) is None for c in cases
         for t in ('skipped','error','failure')); reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
         if p.attrib['name']=='machines_cell_bootstrap']; assert len(reports)==10 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
-        assert {r['materialized'] for r in reports}=={False,True}; assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+        assert {r['materialized'] for r in reports}=={False,True}; assert all(r['network']=='disabled' and r['bootstrap_python']=='3.12.16'
         and r['uv_calls']==2 and len(r['samples_seconds'])==2 and all(v>0 for v in r['samples_seconds']) for r in reports);
         print(json.dumps({'machines_cell_bootstrap':reports},sort_keys=True))"
     - &id107
@@ -1750,7 +1750,7 @@ jobs:
         if windows else 52) and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']}; assert {r['plugin'] for r
         in reports}=={'agent-bridge'}; modes={'Prepare','Inspect','missing-uv','missing-request','unprepared','cold-uv', 'source-install','source-stamp','source-status','status'};
         assert {r['mode'] for r in reports}== (modes|({'snapshot'} if windows else {'source-start','source-stop'})); assert
-        {r['materialized'] for r in reports}=={False,True}; assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+        {r['materialized'] for r in reports}=={False,True}; assert all(r['network']=='disabled' and r['bootstrap_python']=='3.12.16'
         and r['ambient_calls']==0 and len(r['samples_seconds'])==(2 if r['mode'] in ('Prepare','Inspect') else 1) and all(v>0
         for v in r['samples_seconds']) for r in reports); bound=[json.loads(p.attrib['value']) for root in roots for p in
         root.iter('property') if p.attrib['name']=='bridge_bound_bootstrap']; assert len(bound)==(4 if windows else 0); assert
@@ -1833,7 +1833,7 @@ jobs:
         for c in cases})==expected; assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure')); construction=[json.loads(p.attrib['value'])
         for root in roots for p in root.iter('property') if p.attrib['name']=='bridge_application_construction']; assert len(construction)==12
         and {(r['materialized'],r['action'],r['scenario']) for r in construction}== {(m,a,s) for m in (False,True) for a in
-        ('install','update','legacy') for s in ('build','unprepared')}; assert all(r['bootstrap_python']=='3.10.20' and r['application_python']=='3.11.18'
+        ('install','update','legacy') for s in ('build','unprepared')}; assert all(r['bootstrap_python']=='3.10.20' and r['application_python']=='3.12.16'
         and len(r['samples_seconds'])==(2 if r['scenario']=='build' else 1) for r in construction); feeds=[json.loads(p.attrib['value'])
         for root in roots for p in root.iter('property') if p.attrib['name']=='bridge_feed_discovery']; assert len(feeds)==30
         and {r['materialized'] for r in feeds}=={False,True} and len({r['scenario'] for r in feeds})==15; preflight=[json.loads(p.attrib['value'])
@@ -1888,7 +1888,7 @@ jobs:
         for c in cases})==expected; assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure')); reports=[json.loads(p.attrib['value'])
         for root in roots for p in root.iter('property') if p.attrib['name']=='bridge_command_admission']; assert len(reports)==expected
         and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']}; assert {r['materialized'] for r in reports}=={False,True};
-        assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20' and r['bootstrap_python']=='3.11.18' and len(r['samples_seconds'])==(1
+        assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20' and r['bootstrap_python']=='3.12.16' and len(r['samples_seconds'])==(1
         if r['scenario'].startswith('missing-') else 2) and r['application_uv_lookups']==(0 if r['scenario'].startswith('missing-')
         else 2) and all(v>0 for v in r['samples_seconds']) for r in reports); print(json.dumps({'bridge_command_admission':reports},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.bridge == 'true'
@@ -1907,7 +1907,7 @@ jobs:
         for t in ('skipped','error','failure')); reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
         if p.attrib['name']=='vault_command_admission']; assert len(reports)==26 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
         assert {r['materialized'] for r in reports}=={False,True}; assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20'
-        and r['bootstrap_python']=='3.11.18' and len(r['samples_seconds'])==(1 if r['scenario'].startswith('missing-') or
+        and r['bootstrap_python']=='3.12.16' and len(r['samples_seconds'])==(1 if r['scenario'].startswith('missing-') or
         r['scenario']=='pinned-rejected' else 2) and r['application_uv_lookups']==(0 if r['scenario'].startswith('missing-')
         else 1 if r['scenario']=='pinned-rejected' else 2) and r['pin_validated']==r['scenario'].startswith('pinned') and
         all(v>0 for v in r['samples_seconds']) for r in reports); print(json.dumps({'vault_command_admission':reports},sort_keys=True))"
@@ -2259,7 +2259,7 @@ jobs:
     - name: Qualify prepared-only Index management on both PowerShell hosts
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.index == 'true'
       env:
-        UV_PYTHON: '3.11'
+        UV_PYTHON: '3.12'
       shell: pwsh
       run: |
         $packets = @('management_admits and (raw-current or packaged-lkg or incomplete)',
@@ -2690,7 +2690,7 @@ jobs:
       shell: pwsh
       run: |
         $env:UV_PYTHON_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'budget-managed-python'
-        uv python install --no-bin --no-registry cpython@3.13.12 cpython@3.11.18 cpython@3.10.20
+        uv python install --no-bin --no-registry cpython@3.13.12 cpython@3.12.16 cpython@3.10.20
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         "UV_PYTHON_INSTALL_DIR=$env:UV_PYTHON_INSTALL_DIR" >> $env:GITHUB_ENV
     - name: Qualify native installer retry and fixed-owner readiness
@@ -2886,7 +2886,7 @@ jobs:
         roots for p in root.iter('property') if p.attrib['name']=='index_windows_construction_performance']; assert len(reports)==18
         and {r['host'] for r in reports}=={'pwsh','powershell.exe'}; assert all(r['status']=='measured' and r['completed']==len(r['samples_seconds'])
         and r['completed']==(1 if r['scenario'] in {'unprepared','uv-failure','missing-bound-uv'} else 2) and all(v>0 for
-        v in r['samples_seconds']) and r['network']=='disabled' and r['helper_python']=='3.11.18' and r['runtime_python']=='3.11'
+        v in r['samples_seconds']) and r['network']=='disabled' and r['helper_python']=='3.12.16' and r['runtime_python']=='3.12'
         for r in reports); print(json.dumps({'index_windows_construction_performance':reports},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.budget == 'true' || needs.changes.outputs.index ==
         'true'
@@ -3022,7 +3022,7 @@ jobs:
       shell: pwsh
       run: |
         $env:UV_PYTHON_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'bootstrap-managed-python'
-        uv python install --no-bin --no-registry cpython@3.12.13 cpython@3.11.18
+        uv python install --no-bin --no-registry cpython@3.12.13 cpython@3.12.16
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         "UV_PYTHON_INSTALL_DIR=$env:UV_PYTHON_INSTALL_DIR" >> $env:GITHUB_ENV
     - name: Bind qualification to the actual source
@@ -3061,11 +3061,11 @@ jobs:
         assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure')); reports=[json.loads(p.attrib['value'])
         for root in roots for p in root.iter('property') if p.attrib['name']=='index_windows_bootstrap_performance']; assert
         len(reports)==2 and {r['layout'] for r in reports}=={'raw','packaged'}; assert all(r['host']==os.environ['INDEX_BOOTSTRAP_HOST']
-        and r['status']=='measured' and r['completed']==len(r['samples_seconds'])==2 and r['network']=='disabled' and r['helper_python']=='3.11.18'
+        and r['status']=='measured' and r['completed']==len(r['samples_seconds'])==2 and r['network']=='disabled' and r['helper_python']=='3.12.16'
         and r['uv_calls_per_reader']==2 for r in reports); registry=[json.loads(p.attrib['value']) for root in roots for p
         in root.iter('property') if p.attrib['name']=='index_windows_registry_performance']; assert len(registry)==2 and {r['layout']
         for r in registry}=={'raw','packaged'}; assert all(r['host']==os.environ['INDEX_BOOTSTRAP_HOST'] and r['status']=='measured'
-        and r['completed']==len(r['samples_seconds'])==2 and r['network']=='disabled' and r['helper_python']=='3.11.18' and
+        and r['completed']==len(r['samples_seconds'])==2 and r['network']=='disabled' and r['helper_python']=='3.12.16' and
         r['uv_calls_per_reader']==2 for r in registry); print(json.dumps({'index_windows_bootstrap_performance':reports, 'index_windows_registry_performance':registry},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.index == 'true'
     - name: Qualify Index Windows PowerShell readers and actual ingress
@@ -3099,11 +3099,11 @@ jobs:
         assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure')); reports=[json.loads(p.attrib['value'])
         for root in roots for p in root.iter('property') if p.attrib['name']=='index_windows_bootstrap_performance']; assert
         len(reports)==2 and {r['layout'] for r in reports}=={'raw','packaged'}; assert all(r['host']==os.environ['INDEX_BOOTSTRAP_HOST']
-        and r['status']=='measured' and r['completed']==len(r['samples_seconds'])==2 and r['network']=='disabled' and r['helper_python']=='3.11.18'
+        and r['status']=='measured' and r['completed']==len(r['samples_seconds'])==2 and r['network']=='disabled' and r['helper_python']=='3.12.16'
         and r['uv_calls_per_reader']==2 for r in reports); registry=[json.loads(p.attrib['value']) for root in roots for p
         in root.iter('property') if p.attrib['name']=='index_windows_registry_performance']; assert len(registry)==2 and {r['layout']
         for r in registry}=={'raw','packaged'}; assert all(r['host']==os.environ['INDEX_BOOTSTRAP_HOST'] and r['status']=='measured'
-        and r['completed']==len(r['samples_seconds'])==2 and r['network']=='disabled' and r['helper_python']=='3.11.18' and
+        and r['completed']==len(r['samples_seconds'])==2 and r['network']=='disabled' and r['helper_python']=='3.12.16' and
         r['uv_calls_per_reader']==2 for r in registry); print(json.dumps({'index_windows_bootstrap_performance':reports, 'index_windows_registry_performance':registry},sort_keys=True))"
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.index == 'true'
   windows-mixed-python:

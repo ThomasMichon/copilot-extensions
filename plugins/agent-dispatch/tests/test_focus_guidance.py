@@ -94,11 +94,11 @@ def _prepared_uv() -> str:
         environment["UV_PYTHON_INSTALL_DIR"] = os.environ["UV_PYTHON_INSTALL_DIR"]
     result = subprocess.run(
         [uv, "python", "find", "--no-project", "--no-config", "--managed-python",
-         "--no-python-downloads", "cpython@3.11.18"],
+         "--no-python-downloads", "cpython@3.12.16"],
         env=environment, capture_output=True, text=True, timeout=10,
     )
     if result.returncode:
-        pytest.skip("managed CPython 3.11.18 is not prepared; no acquisition attempted")
+        pytest.skip("managed CPython 3.12.16 is not prepared; no acquisition attempted")
     return uv
 
 
@@ -296,7 +296,7 @@ def test_focus_reader_uses_one_prepared_bootstrap_without_ambient_python(
     if available:
         expected_calls.append(
             "python find --no-project --system --managed-python "
-            "--no-python-downloads cpython@3.11.18"
+            "--no-python-downloads cpython@3.12.16"
         )
     assert observed == expected_calls * len(samples)
     record_property("dispatch_focus_admission", json.dumps({

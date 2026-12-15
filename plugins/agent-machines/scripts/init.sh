@@ -1925,7 +1925,7 @@ if [[ "$FORCE" -eq 1 || ! -x "$VENV_PYTHON" ]]; then
         unset UV_ISOLATED UV_ENV_FILE UV_PROJECT UV_FROZEN UV_LOCKED UV_NO_SYNC UV_CONFIG_FILE
         export UV_NO_CONFIG=1
         . "$(_machines_installer_support)/installer-engine.sh"
-        new_signed_venv "$MACHINES_UV" "$VENV_DIR" 3.11
+        new_signed_venv "$MACHINES_UV" "$VENV_DIR" 3.12
     ) || exit 1
     if [[ ! -x "$VENV_PYTHON" ]]; then
         _fail "Venv creation failed -- $VENV_PYTHON not found"

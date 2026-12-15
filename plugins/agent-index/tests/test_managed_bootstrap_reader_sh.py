@@ -31,11 +31,11 @@ def find_prepared_helper() -> tuple[Path, Path, Path]:
         probe_env["UV_PYTHON_INSTALL_DIR"] = str(base.parents[1 if os.name == "nt" else 2])
     result = subprocess.run(
         [uv, "python", "find", "--no-project", "--system", "--managed-python",
-         "--no-python-downloads", "cpython@3.11.18"],
+         "--no-python-downloads", "cpython@3.12.16"],
         capture_output=True, text=True, timeout=15, env=probe_env,
     )
     if result.returncode:
-        pytest.skip("This acquisition-free control requires prepared CPython 3.11.18")
+        pytest.skip("This acquisition-free control requires prepared CPython 3.12.16")
     root = subprocess.check_output(
         [uv, "python", "dir"], text=True, timeout=15, env=probe_env,
     ).strip()
@@ -142,7 +142,7 @@ def test_bootstrap_readers_inspect_prepared_python_without_ambient_fallback(
     if successful:
         assert Path(env["UV_PROBE_LOG"]).read_text().splitlines() == [
             "--version",
-            "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18",
+            "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16",
         ] * 4
         record_property("index_posix_bootstrap_performance", json.dumps({
             "scenario": scenario, "status": "measured", "completed": len(samples),
@@ -202,7 +202,7 @@ def test_actual_cold_gate_never_falls_back_when_generated_assets_are_missing(
     bootstrap = runpy.run_path(str(PLUGIN.parents[1] / "libs/payload-invocation/bootstrap_python.py"))
     for path, content in bootstrap["expected_files"](
         gate.parents[1] / "payload-invocation.json",
-        {"bootstrapPython": "3.11.18", "bootstrapLauncher": "uv"},
+        {"bootstrapPython": "3.12.16", "bootstrapLauncher": "uv"},
     ).items():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))

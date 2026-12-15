@@ -169,7 +169,7 @@ print(json.dumps(report))
         samples.append(time.monotonic() - started)
         assert result.returncode == 0, result.stdout + result.stderr
         report = json.loads(result.stdout)
-        assert report["bootstrap"] == [3, 11, 18]
+        assert report["bootstrap"] == [3, 12, 16]
         assert report["caller_unchanged"]
         assert report["status"] == ("created" if scenario == "prepared" else "refused"), (
             report, result.stderr[-4000:],

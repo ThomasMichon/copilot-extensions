@@ -68,7 +68,7 @@ def _fixture_bootstrap_selector(scripts: Path) -> None:
         "expected_files"
     ](
         scripts.parent / "payload-invocation.json",
-        {"bootstrapPython": "3.11.18", "bootstrapLauncher": "uv"},
+        {"bootstrapPython": "3.12.16", "bootstrapLauncher": "uv"},
     )
     for path, content in outputs.items():
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -99,11 +99,11 @@ def test_adopted_configuration_reader_ignores_path_python(
         pytest.skip("This control requires uv and the addressed shell")
     selected = subprocess.run(
         [uv, "python", "find", "--no-project", "--system", "--managed-python",
-         "--no-python-downloads", "cpython@3.11.18"],
+         "--no-python-downloads", "cpython@3.12.16"],
         capture_output=True, text=True, timeout=15,
     )
     if selected.returncode:
-        pytest.skip("This acquisition-free control requires prepared CPython 3.11.18")
+        pytest.skip("This acquisition-free control requires prepared CPython 3.12.16")
     managed_root = subprocess.check_output(
         [uv, "python", "dir"], text=True, timeout=15,
     ).strip()
@@ -120,7 +120,7 @@ def test_adopted_configuration_reader_ignores_path_python(
     bootstrap = runpy.run_path(str(PLUGIN.parents[1] / "libs/payload-invocation/bootstrap_python.py"))
     outputs = bootstrap["expected_files"](
         script.parents[1] / "payload-invocation.json",
-        {"bootstrapPython": "3.11.18", "bootstrapLauncher": "uv"},
+        {"bootstrapPython": "3.12.16", "bootstrapLauncher": "uv"},
     )
     for path, content in outputs.items():
         path.parent.mkdir(parents=True, exist_ok=True)

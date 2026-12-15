@@ -4014,7 +4014,7 @@ def test_flight_check_selected_root_does_not_substitute_legacy(tmp_path: Path, m
 
 
 def _prepared_hook_python_environment(env: dict[str, str]) -> dict[str, str] | None:
-    """Return `env` aimed at a prepared uv-managed 3.11, or None; never downloads."""
+    """Return `env` aimed at a prepared uv-managed 3.12, or None; never downloads."""
     uv = shutil.which("uv", path=env.get("PATH"))
     if uv is None:
         return None
@@ -4024,7 +4024,7 @@ def _prepared_hook_python_environment(env: dict[str, str]) -> dict[str, str] | N
         if directory is not None:
             probe["UV_PYTHON_INSTALL_DIR"] = directory
         found = subprocess.run(
-            [uv, "python", "find", "--no-config", "--managed-python", "--no-python-downloads", "3.11"],
+            [uv, "python", "find", "--no-config", "--managed-python", "--no-python-downloads", "3.12"],
             env=probe, capture_output=True, text=True, timeout=60, check=False,
         )
         if found.returncode == 0:
@@ -4108,10 +4108,10 @@ def test_in_process_catalog_registered_writer_native_entry(tmp_path: Path, plugi
     for key in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "COPILOT_EXTENSIONS_CONTEXT"):
         env.pop(key, None)
     if (source / "scripts" / "hook-uv-python.sh").is_file():
-        # Session hooks never download Python; point uv at an already prepared 3.11.
+        # Session hooks never download Python; point uv at an already prepared 3.12.
         prepared = _prepared_hook_python_environment(env)
         if prepared is None:
-            pytest.skip("uv-managed Python 3.11 is not prepared on this host")
+            pytest.skip("uv-managed Python 3.12 is not prepared on this host")
         env = prepared
     if entry is not None:
         command = (

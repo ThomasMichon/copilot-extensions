@@ -23,11 +23,11 @@ def prepared_construction_python(tmp_path_factory: pytest.TempPathFactory) -> tu
         pytest.skip("This acquisition-free control requires existing uv")
     selected = subprocess.run(
         [uv, "--no-config", "python", "find", "--no-project", "--system",
-         "--managed-python", "--no-python-downloads", "3.11"],
+         "--managed-python", "--no-python-downloads", "3.12"],
         capture_output=True, text=True, timeout=15, creationflags=fixture.HEADLESS,
     )
     if selected.returncode:
-        pytest.skip("This acquisition-free control requires prepared managed Python 3.11")
+        pytest.skip("This acquisition-free control requires prepared managed Python 3.12")
     base = Path(selected.stdout.strip()).resolve()
     installation = base.parent if os.name == "nt" else base.parent.parent
     root = tmp_path_factory.mktemp("dispatch-construction-python")
@@ -137,7 +137,7 @@ def test_powershell_construction_uses_managed_default_without_ambient_python(
         if success:
             assert result.returncode == 0, result.stdout + result.stderr
             identity = json.loads(result.stdout.strip())
-            assert identity["version"] == [3, 11]
+            assert identity["version"] == [3, 12]
             assert Path(identity["base"]).resolve().is_relative_to(managed_root)
             if scenario == "explicit":
                 installation = base.parent if os.name == "nt" else base.parent.parent
@@ -161,8 +161,8 @@ def test_powershell_construction_uses_managed_default_without_ambient_python(
     else:
         assert len(uv_calls) >= expected
     if success and scenario != "explicit" and os.name == "nt":
-        # The venv home must be the exact managed patch, never uv's 3.11 junction.
-        exact = re.compile(r"3\.11\.\d+")
+        # The venv home must be the exact managed patch, never uv's 3.12 junction.
+        exact = re.compile(r"3\.12\.\d+")
         homes = [call[call.index("--python") + 1] for call in uv_calls
                  if call[0] == "venv" and "--python" in call]
         assert all(exact.fullmatch(home) for home in homes), uv_calls
@@ -170,7 +170,7 @@ def test_powershell_construction_uses_managed_default_without_ambient_python(
     record_property("dispatch_powershell_construction_performance", json.dumps({
         "status": "measured", "scenario": scenario, "shell": shell, "expected": expected,
         "completed": len(samples), "samples_seconds": samples, "uv_calls": uv_calls,
-        "network": "disabled", "runtime_python": "3.11",
+        "network": "disabled", "runtime_python": "3.12",
         "cache": "fresh/retained private UV cache; prepared Python; OS caches uncontrolled",
         "unavailable": ["child CPU", "full stamp/install latency", "tail qualification"],
     }))
@@ -189,10 +189,10 @@ def test_powershell_construction_homes_venv_on_exact_patch_not_minor_link(
     listing = [
         {"version": version, "implementation": "cpython", "variant": "default", "path": None,
          "version_parts": dict(zip(("major", "minor", "patch"), map(int, version.split("."))))}
-        for version in ("3.11.19", "3.11.18", "3.11.7", "3.12.3")
+        for version in ("3.12.19", "3.12.16", "3.12.7", "3.13.3")
     ]
     installed_patches = tmp_path / "installed.txt"
-    installed_patches.write_text("3.11.7,3.11.18,3.12.3" if scenario == "prepared" else "3.12.3", encoding="utf-8")
+    installed_patches.write_text("3.12.7,3.12.16,3.13.3" if scenario == "prepared" else "3.13.3", encoding="utf-8")
     bootstrap = tmp_path / "policy"
     bootstrap.mkdir()
     (bootstrap / "bootstrap-uv.ps1").write_text(
@@ -224,9 +224,9 @@ def test_powershell_construction_homes_venv_on_exact_patch_not_minor_link(
         " if ($ArgList[0] -eq 'python' -and $ArgList[1] -eq 'find') {\n"
         "  $known=[IO.File]::ReadAllText($Installed) -split ','\n"
         "  $global:LASTEXITCODE=$(if ($known -contains $ArgList[-1]) { 0 } else { 2 }); return ''\n }\n"
-        " $bare = $ArgList[$ArgList.IndexOf('--python')+1] -eq '3.11'\n"
+        " $bare = $ArgList[$ArgList.IndexOf('--python')+1] -eq '3.12'\n"
         " if ($bare -and $Scenario -eq 'downloaded') {\n"
-        "  [IO.File]::WriteAllText($Installed, '3.11.18,3.12.3')\n } elseif ($bare) {\n"
+        "  [IO.File]::WriteAllText($Installed, '3.12.16,3.13.3')\n } elseif ($bare) {\n"
         "  $ErrorOutput.Value='error: untrusted mount point. (os error 448)'; $global:LASTEXITCODE=2; return ''\n }\n"
         " $null=New-Item -ItemType Directory -Force (Join-Path $ArgList[1] 'Scripts')\n"
         " Set-Content -LiteralPath (Join-Path $ArgList[1] 'Scripts/python.exe') -Value fixture\n"
@@ -250,10 +250,10 @@ def test_powershell_construction_homes_venv_on_exact_patch_not_minor_link(
     ]
     if scenario == "prepared":
         assert result.returncode == 0, result.stdout + result.stderr
-        assert pythons == ["3.11.18"]
+        assert pythons == ["3.12.16"]
     elif scenario == "downloaded":
         assert result.returncode == 0, result.stdout + result.stderr
-        assert pythons == ["3.11", "3.11.18"]
+        assert pythons == ["3.12", "3.12.16"]
     else:
         assert result.returncode == 1, result.stdout + result.stderr
-        assert pythons == ["3.11"]
+        assert pythons == ["3.12"]

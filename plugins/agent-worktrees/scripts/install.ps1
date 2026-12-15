@@ -3218,7 +3218,7 @@ function Invoke-UvVenvWithRetry {
     $transientPattern = 'Access is denied|failed to persist temporary file'
     $uvResult = $null
     for ($i = 0; $i -lt 3; $i++) {
-        $args_ = @('venv', $VenvDir, '--python', '3.11', '--allow-existing')
+        $args_ = @('venv', $VenvDir, '--python', '3.12', '--allow-existing')
         $uvResult = Invoke-NativeCapture { & uv @args_ }
         if ($uvResult.ExitCode -ne 0) {
             # Fallback: try without version constraint

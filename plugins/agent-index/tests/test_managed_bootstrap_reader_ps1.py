@@ -136,7 +136,7 @@ foreach ($external in @($false,$true)) {{
     assert details["selected"] == expected, details
     expected_calls = [
         "--version",
-        "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18",
+        "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16",
     ] * 2 if scenario in {"prepared", "unprepared"} else []
     assert details["calls"] == expected_calls, details
     assert not list((tmp_path / "unprepared-python").iterdir())
@@ -145,7 +145,7 @@ foreach ($external in @($false,$true)) {{
         record_testsuite_property("index_windows_bootstrap_performance", json.dumps({
             "host": host, "layout": layout, "status": "measured", "completed": 2,
             "samples_seconds": details["samples_seconds"], "network": "disabled",
-            "helper_python": "3.11.18", "uv_calls_per_reader": len(details["calls"]) // 2,
+            "helper_python": "3.12.16", "uv_calls_per_reader": len(details["calls"]) // 2,
             "cache": "fresh private UV cache then retained cache; preinstalled interpreter",
             "unavailable": ["full install latency", "child CPU", "desktop observation"],
         }))
@@ -317,7 +317,7 @@ foreach ($cycle in 1..2) {{
     selects = probed or scenario == "unprepared"
     assert details["calls"] == ([
         "--version",
-        "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18",
+        "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16",
     ] * 2 if selects else []), details
     assert registry.read_bytes() == registry_bytes
     assert not list((tmp_path / "unprepared-python").iterdir())
@@ -326,7 +326,7 @@ foreach ($cycle in 1..2) {{
         record_testsuite_property("index_windows_registry_performance", json.dumps({
             "host": host, "layout": layout, "status": "measured", "completed": 2,
             "samples_seconds": details["samples_seconds"], "network": "disabled",
-            "helper_python": "3.11.18", "uv_calls_per_reader": len(details["calls"]) // 2,
+            "helper_python": "3.12.16", "uv_calls_per_reader": len(details["calls"]) // 2,
             "cache": "fresh private UV cache then retained cache; preinstalled interpreter",
             "unavailable": ["full install latency", "child CPU", "desktop observation"],
         }))

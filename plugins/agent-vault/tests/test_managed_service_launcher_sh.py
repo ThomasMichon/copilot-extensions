@@ -142,7 +142,7 @@ def test_raw_checkout_bootstrap_keeps_its_companion_declaration(ingress: Ingress
         '[[ "${UV_NO_CONFIG:-}" == 1 && ! -v UV_PYTHON && ! -v VIRTUAL_ENV ]] || exit 91\n'
         'if [[ "$*" == --version ]]; then printf "uv 0.13.7\\n"; exit 0; fi\n'
         '[[ "$*" == "python find --no-project --system --managed-python '
-        '--no-python-downloads cpython@3.11.18" ]] || exit 92\n'
+        '--no-python-downloads cpython@3.12.16" ]] || exit 92\n'
         'printf "%s\\n" "$FIXTURE_BOOTSTRAP_PYTHON"\n', encoding="utf-8",
     )
     env["FIXTURE_BOOTSTRAP_PYTHON"] = sys.executable
@@ -157,7 +157,7 @@ def test_raw_checkout_bootstrap_keeps_its_companion_declaration(ingress: Ingress
     assert result.stdout.splitlines() == [sys.executable]
     assert Path(env["UV_CALLS"]).read_text().splitlines() == [
         "--version", "python", "find", "--no-project", "--system",
-        "--managed-python", "--no-python-downloads", "cpython@3.11.18",
+        "--managed-python", "--no-python-downloads", "cpython@3.12.16",
     ]
 
 
@@ -193,11 +193,11 @@ def test_service_real_uv_keeps_offline_managed_runtime(
     clean.update(UV_NO_CONFIG="1", UV_PYTHON_DOWNLOADS="never")
     prepared = subprocess.run(  # noqa: S603 - prepared UV, fixed offline query.
         [actual_uv, "python", "find", "--no-project", "--system", "--managed-python",
-         "--no-python-downloads", "cpython@3.11.18"],
+         "--no-python-downloads", "cpython@3.12.16"],
         env=clean, capture_output=True, text=True, timeout=15,
     )
     if prepared.returncode:
-        pytest.skip("Prepare managed CPython 3.11.18 before this offline witness")
+        pytest.skip("Prepare managed CPython 3.12.16 before this offline witness")
     slot = root / "versions/1.0.0"
     subprocess.run(  # noqa: S603 - prepared UV creates the private fixture environment.
         [actual_uv, "venv", "--no-project", "--python", prepared.stdout.strip(),

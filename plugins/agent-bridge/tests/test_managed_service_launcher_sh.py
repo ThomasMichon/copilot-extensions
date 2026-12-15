@@ -441,11 +441,11 @@ def test_posix_service_real_uv_keeps_offline_managed_runtime(
     clean_environment["UV_PYTHON_DOWNLOADS"] = "never"
     prepared = subprocess.run(
         [uv, "python", "find", "--no-project", "--system", "--managed-python",
-         "--no-python-downloads", "cpython@3.11.18"],
+         "--no-python-downloads", "cpython@3.12.16"],
         env=clean_environment, capture_output=True, text=True, timeout=15,
     )
     if prepared.returncode:
-        pytest.skip("Explicitly prepare managed CPython 3.11.18 before this offline native witness")
+        pytest.skip("Explicitly prepare managed CPython 3.12.16 before this offline native witness")
     slot = root / "versions/1.0.0"
     subprocess.run(
         [uv, "venv", "--no-project", "--python", prepared.stdout.strip(),

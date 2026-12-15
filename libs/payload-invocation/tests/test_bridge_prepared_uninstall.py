@@ -128,7 +128,7 @@ def test_bridge_removal_rejects_runtime_owned_python_metadata(
         )
         assert result.returncode == 0, result.stdout + result.stderr
         # Model independently reported prefix metadata without replacing the real probe.
-        site = external / ("Lib/site-packages" if os.name == "nt" else "lib/python3.11/site-packages")
+        site = external / ("Lib/site-packages" if os.name == "nt" else "lib/python3.12/site-packages")
         (site / "sitecustomize.py").write_text(
             f"import sys\nsys.{closure.replace('-', '_')}={str(internal)!r}\n",
             encoding="utf-8",

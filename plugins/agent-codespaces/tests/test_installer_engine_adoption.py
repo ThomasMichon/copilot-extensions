@@ -637,7 +637,7 @@ if ($ErrorActionPreference -ne 'Stop') {{ throw 'preference leaked' }}
     assert log.exists(), result.stdout + result.stderr
     calls = [json.loads(line) for line in log.read_text().splitlines()]
     assert bool(result.returncode) == (mode in ("fatal", "fallback")), result.stdout + result.stderr
-    expected = ["venv", str(slot), "--python", "3.11", "--managed-python", "--allow-existing"]
+    expected = ["venv", str(slot), "--python", "3.12", "--managed-python", "--allow-existing"]
     assert all(call == expected for call in calls)
     assert len(calls) == (1 if mode in ("fatal", "fallback") else 3)
     if mode not in ("fallback", "fatal") and ext == "ps1":

@@ -37,11 +37,11 @@ def prepared_native_bootstrap() -> tuple[Path, Path, Path]:
         pytest.skip("This control requires uv")
     selected = subprocess.run(
         [uv, "python", "find", "--no-project", "--system", "--managed-python",
-         "--no-python-downloads", "cpython@3.11.18"],
+         "--no-python-downloads", "cpython@3.12.16"],
         capture_output=True, text=True, timeout=15, **no_window_kwargs(),
     )
     if selected.returncode:
-        pytest.skip("This acquisition-free control requires prepared CPython 3.11.18")
+        pytest.skip("This acquisition-free control requires prepared CPython 3.12.16")
     managed_root = subprocess.check_output(
         [uv, "python", "dir"], text=True, timeout=15, **no_window_kwargs(),
     ).strip()
@@ -203,7 +203,7 @@ def test_setup_bootstrap_never_discovers_ambient_python(
     else:
         assert trace.read_text().splitlines() == [
             "--version", "python", "find", "--no-project", "--system",
-            "--managed-python", "--no-python-downloads", "cpython@3.11.18",
+            "--managed-python", "--no-python-downloads", "cpython@3.12.16",
         ]
     assert not (tmp_path / "runtime").exists()
 

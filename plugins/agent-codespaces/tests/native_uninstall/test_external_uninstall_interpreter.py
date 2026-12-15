@@ -574,11 +574,11 @@ def prepared_uninstall_python() -> tuple[Path, Path, Path]:
         pytest.skip("This acquisition-free control requires prepared uv")
     result = subprocess.run(
         [uv, "python", "find", "--no-project", "--system", "--managed-python",
-         "--no-python-downloads", "cpython@3.11.18"],
+         "--no-python-downloads", "cpython@3.12.16"],
         capture_output=True, text=True, timeout=15, creationflags=FLAGS, check=False,
     )
     if result.returncode:
-        pytest.skip("This acquisition-free control requires prepared CPython 3.11.18")
+        pytest.skip("This acquisition-free control requires prepared CPython 3.12.16")
     store = subprocess.check_output(
         [uv, "python", "dir"], text=True, timeout=15, creationflags=FLAGS,
     ).strip()
@@ -673,7 +673,7 @@ def _internal_store(root: Path, bootstrap: Path, store: Path) -> Path:
             _link(prefix / "DLLs", original_prefix / "DLLs")
     else:
         (prefix / "lib").mkdir()
-        _link(prefix / "lib/python3.11", original_prefix / "lib/python3.11")
+        _link(prefix / "lib/python3.12", original_prefix / "lib/python3.12")
     return private
 
 
@@ -817,7 +817,7 @@ def prepared_uninstall_case(
         }
         evidence = subprocess.run(
             [str(uv), "python", "find", "--no-project", "--system", "--managed-python",
-             "--no-python-downloads", "cpython@3.11.18"],
+             "--no-python-downloads", "cpython@3.12.16"],
             env={**evidence_env, "UV_NO_CONFIG": "1"},
             capture_output=True, text=True, timeout=15, creationflags=FLAGS, check=False,
         )
@@ -872,7 +872,7 @@ def prepared_uninstall_case(
     _retained(root, durable)
     record_property(plugin.removeprefix("agent-").replace("-", "_") + "_prepared_uninstall", json.dumps({
         "shell": shell, "materialized": materialized, "mode": mode,
-        "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "network": "disabled", "bootstrap_python": "3.12.16", "ambient_calls": 0,
         "native_stop": "unsupported" if stop_unsupported else "unchanged",
         "uv_calls": calls, "elapsed_seconds": time.monotonic() - started,
     }))

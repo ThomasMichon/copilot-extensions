@@ -59,7 +59,7 @@ def _harness(removal: Removal, host: str, code: str, *, legacy_reader: bool = Fa
 def test_windows_stalled_uv_retires_owned_root_and_child_before_return(
     removal: Removal, host: str, stage: str,
 ) -> None:
-    _, python, _ = cases.prepared_python_inputs("cpython@3.11.18")
+    _, python, _ = cases.prepared_python_inputs("cpython@3.12.16")
     receipt = removal.root.parent / "stalled-uv.json"
     stall = removal.root.parent / "stalled-uv.ps1"
     stall.write_text(
@@ -132,7 +132,7 @@ function Test-SameLiveProcess {
 def test_windows_selected_venv_is_rejected_before_external_base_can_hide_it(
     removal: Removal, host: str,
 ) -> None:
-    _, python, _ = cases.prepared_python_inputs("cpython@3.11.18")
+    _, python, _ = cases.prepared_python_inputs("cpython@3.12.16")
     selected = removal.root / "selected-bootstrap"
     built = subprocess.run(
         [str(python), "-I", "-B", "-m", "venv", "--without-pip", str(selected)],

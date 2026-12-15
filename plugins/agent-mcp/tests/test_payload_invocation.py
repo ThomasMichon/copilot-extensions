@@ -25,7 +25,7 @@ def test_payload_manifest_describes_agent_mcp_runtime() -> None:
         "module": "agent_mcp",
         "legacyRuntimeRoot": ".agent-mcp",
         "installationContext": "required",
-        "bootstrapPython": "3.11.18",
+        "bootstrapPython": "3.12.16",
         "bootstrapLauncher": "uv",
         "powershellGuidance": True,
         "posixGuidance": True,

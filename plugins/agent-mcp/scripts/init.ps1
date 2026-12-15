@@ -544,7 +544,7 @@ function New-McpApplicationVenv {
                 [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
             }
         }
-        return (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.11' `
+        return (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.12' `
             -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip)
     } finally {
         foreach ($name in $previous.Keys) {

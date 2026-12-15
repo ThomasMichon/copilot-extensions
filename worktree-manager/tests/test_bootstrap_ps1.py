@@ -584,9 +584,9 @@ def test_bootstrap_retains_physical_uv_across_find_install_and_link_change(
     calls = (tmp_path / "uv-trace.txt").read_text(encoding="utf-8-sig").splitlines()
     expected = str(tmp_path / "fake-bin" / "uv.cmd")
     assert calls == [
-        expected + "|python find --no-project --system --managed-python --no-python-downloads 3.11",
-        expected + "|python install --no-bin --no-registry 3.11",
-        expected + "|python find --no-project --system --managed-python --no-python-downloads 3.11",
+        expected + "|python find --no-project --system --managed-python --no-python-downloads 3.12",
+        expected + "|python install --no-bin --no-registry 3.12",
+        expected + "|python find --no-project --system --managed-python --no-python-downloads 3.12",
     ]
     assert result.stdout == ""
 
@@ -687,7 +687,7 @@ def test_managed_python_selection_excludes_ambient_python_and_active_venv(
     selected.parent.mkdir()
     selected.touch()
     uv.write_text(
-        "$expected = 'python find --no-project --system --managed-python --no-python-downloads 3.11'\n"
+        "$expected = 'python find --no-project --system --managed-python --no-python-downloads 3.12'\n"
         "if (($args -join ' ') -cne $expected) { throw 'Unqualified interpreter request' }\n"
         f"Write-Output {_quote(selected)}\nexit 0\n",
         encoding="utf-8",
@@ -744,14 +744,14 @@ def test_failed_managed_python_lookup_preserves_os_refusal_without_ambient_fallb
     )
     calls = trace.read_text(encoding="utf-8-sig").splitlines()
     assert result.returncode != 0
-    lookup = "python find --no-project --system --managed-python --no-python-downloads 3.11"
+    lookup = "python find --no-project --system --managed-python --no-python-downloads 3.12"
     if lookup_error == 448:
         assert "blocked by operating-system policy" in result.stdout + result.stderr
-        assert "uv python install --reinstall 3.11" in result.stdout + result.stderr
+        assert "uv python install --reinstall 3.12" in result.stdout + result.stderr
         assert calls == [lookup, "python dir"]
     else:
         assert "Python acquisition failed" in result.stdout + result.stderr
-        assert calls == [lookup, "python install --no-bin --no-registry 3.11"]
+        assert calls == [lookup, "python install --no-bin --no-registry 3.12"]
 
 
 @pytest.mark.parametrize("host_name", ["pwsh", "powershell"])
@@ -768,7 +768,7 @@ def test_managed_python_inspection_never_acquires_or_uses_ambient_python(
     trace = tmp_path / "uv-calls"
     uv = tmp_path / "uv.ps1"
     response = (
-        "Write-Error 'No interpreter found for Python 3.11' -ErrorAction Continue; exit 2"
+        "Write-Error 'No interpreter found for Python 3.12' -ErrorAction Continue; exit 2"
         if scenario == "missing" else
         "Write-Error 'interpreter query denied (os error 448)' -ErrorAction Continue; exit 2"
         if scenario == "blocked" else
@@ -811,7 +811,7 @@ def test_managed_python_inspection_never_acquires_or_uses_ambient_python(
     assert result.returncode == 0, result.stderr
     observed = json.loads(result.stdout)
     assert trace.read_text(encoding="utf-8-sig").splitlines() == [
-        "python find --no-project --system --managed-python --no-python-downloads 3.11",
+        "python find --no-project --system --managed-python --no-python-downloads 3.12",
     ] + (["python dir"] if scenario == "blocked" else [])
     if scenario == "prepared":
         assert Path(observed["python"]).samefile(selected)
@@ -835,23 +835,23 @@ def test_managed_python_lookup_selects_physical_home_without_minor_junction(
 
     store = tmp_path / "uv-python"
     store.mkdir()
-    physical = store / "cpython-3.11.9-windows-x86_64-none"
+    physical = store / "cpython-3.12.9-windows-x86_64-none"
     if scenario == "junction-only":
         physical = tmp_path / "elsewhere"
     physical.mkdir()
     (physical / "python.exe").touch()
-    older = store / "cpython-3.11.4-windows-x86_64-none"
+    older = store / "cpython-3.12.4-windows-x86_64-none"
     older.mkdir()
     (older / "python.exe").touch()
-    (store / "cpython-3.12.1-windows-x86_64-none").mkdir()
-    (store / "cpython-3.12.1-windows-x86_64-none" / "python.exe").touch()
+    (store / "cpython-3.13.1-windows-x86_64-none").mkdir()
+    (store / "cpython-3.13.1-windows-x86_64-none" / "python.exe").touch()
     if scenario == "junction-only":
         older.joinpath("python.exe").unlink()
     # The host cannot execute this newer ARM64 build, so it must never be selected.
-    foreign = store / "cpython-3.11.20-windows-aarch64-none"
+    foreign = store / "cpython-3.12.20-windows-aarch64-none"
     foreign.mkdir()
     (foreign / "python.exe").touch()
-    junction = store / "cpython-3.11-windows-x86_64-none"
+    junction = store / "cpython-3.12-windows-x86_64-none"
     getattr(_winapi, "CreateJunction")(str(physical), str(junction))
     trace = tmp_path / "uv-calls"
     uv = tmp_path / "uv.ps1"
@@ -884,7 +884,7 @@ def test_managed_python_lookup_selects_physical_home_without_minor_junction(
     )
     assert result.returncode == 0, result.stdout + result.stderr
     observed = json.loads(result.stdout)
-    find = "python find --no-project --system --managed-python --no-python-downloads 3.11"
+    find = "python find --no-project --system --managed-python --no-python-downloads 3.12"
     calls = trace.read_text(encoding="utf-8-sig").splitlines()
     if scenario == "selected-junction":
         assert calls == [find]
@@ -893,7 +893,7 @@ def test_managed_python_lookup_selects_physical_home_without_minor_junction(
     if scenario == "junction-only":
         assert observed["python"] is None
         assert "blocked by operating-system policy" in observed["error"]
-        assert "uv python install --reinstall 3.11" in observed["error"]
+        assert "uv python install --reinstall 3.12" in observed["error"]
     else:
         assert observed["error"] is None
         assert observed["python"] == str(physical / "python.exe")
@@ -975,7 +975,7 @@ def test_python_lookup_rejects_empty_success(tmp_path: Path, after_install: bool
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert result.returncode != 0
-    expected = "uv-managed Python 3.11" if after_install else "invalid executable"
+    expected = "uv-managed Python 3.12" if after_install else "invalid executable"
     assert expected in result.stdout + result.stderr
     assert not result.stdout.strip()
 

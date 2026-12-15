@@ -341,7 +341,7 @@ def test_ready_command_admits_exact_prepared_application(
     record_property("mcp_command_admission", json.dumps({
         "shell": host, "scenario": scenario, "materialized": materialized,
         "samples_seconds": samples, "network": "disabled", "runtime_python": "3.10.20",
-        "bootstrap_python": "3.11.18", "application_uv_lookups": len(calls),
+        "bootstrap_python": "3.12.16", "application_uv_lookups": len(calls),
     }))
 
 

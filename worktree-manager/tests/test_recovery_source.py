@@ -862,7 +862,7 @@ def test_recovery_requires_prepared_prerequisites_before_toolkit_acquisition(
     else:
         assert trace.read_text(encoding="utf-8-sig").splitlines() == [
             "--version",
-            "python find --no-project --system --managed-python --no-python-downloads 3.11",
+            "python find --no-project --system --managed-python --no-python-downloads 3.12",
         ]
 
 

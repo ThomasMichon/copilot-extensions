@@ -222,7 +222,7 @@ def test_ready_command_admits_exact_prepared_application(
     if not missing and host != "bash":
         expected_calls = [
             "--version",
-            "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18",
+            "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16",
             expected_lookup,
         ]
     for cycle in range(1 if missing else 2):
@@ -296,7 +296,7 @@ def test_ready_command_admits_exact_prepared_application(
     record_property("containers_command_admission", json.dumps({
         "shell": host, "scenario": scenario, "materialized": materialized,
         "samples_seconds": samples, "network": "disabled", "runtime_python": "3.10.20",
-        "bootstrap_python": "3.11.18", "uv_calls": len(lookups),
+        "bootstrap_python": "3.12.16", "uv_calls": len(lookups),
     }))
     if host == "bash" and scenario == "namespaced" and os.name != "nt":
         # A namespace poller may request the admitted launch once and replay it.

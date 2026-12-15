@@ -65,7 +65,7 @@ def _prepared_managed_reader() -> tuple[str, dict[str, str]]:
     environment = {"UV_PYTHON_INSTALL_DIR": storage.stdout.strip()}
     prepared = subprocess.run(
         [uv, "python", "find", "--no-project", "--system", "--managed-python",
-         "--no-python-downloads", "cpython@3.11.18"],
+         "--no-python-downloads", "cpython@3.12.16"],
         env={**os.environ, **environment},
         capture_output=True, text=True, timeout=10, **no_window_kwargs(),
     )
@@ -724,13 +724,13 @@ function Invoke-Hidden {{
         }}
         if ({literal(scenario)} -eq 'unprepared') {{
             $global:LASTEXITCODE=2
-            $ErrorOutput.Value='error: No interpreter found for cpython@3.11.18'
+            $ErrorOutput.Value='error: No interpreter found for cpython@3.12.16'
             return ''
         }}
         return {literal(physical)}
     }}
     if ($ArgList -contains '-c') {{
-        $version=if ({literal(scenario)} -eq 'unsupported') {{ '(3,9)' }} else {{ '(3,11,18)' }}
+        $version=if ({literal(scenario)} -eq 'unsupported') {{ '(3,9)' }} else {{ '(3,12,16)' }}
         $prefix='import sys;sys.version_info=' + $version + ';'
         return Invoke-ActivationRealHidden -FilePath {literal(physical)} -ArgList @(
             '-I','-S','-B','-c',($prefix+$ArgList[[array]::IndexOf($ArgList,'-c')+1]),
@@ -869,7 +869,7 @@ def test_posix_raw_checkout_installer_resolves_canonical_bootstrap(tmp_path: Pat
         assert "configuration-empty" in result.stdout
         assert trace.read_text().splitlines() == [
             "--version", "python", "find", "--no-project", "--system",
-            "--managed-python", "--no-python-downloads", "cpython@3.11.18",
+            "--managed-python", "--no-python-downloads", "cpython@3.12.16",
         ]
     else:
         assert result.returncode == 3, result.stdout + result.stderr
@@ -955,7 +955,7 @@ def test_posix_cold_activation_qualifies_reader_without_installing(tmp_path: Pat
     else:
         assert trace.read_text().splitlines() == [
             "--version", "python", "find", "--no-project", "--system",
-            "--managed-python", "--no-python-downloads", "cpython@3.11.18",
+            "--managed-python", "--no-python-downloads", "cpython@3.12.16",
         ]
     assert configuration.read_bytes() == retained
     assert not runtime.exists()

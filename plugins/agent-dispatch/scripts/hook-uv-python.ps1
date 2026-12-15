@@ -11,7 +11,7 @@
 # When uv is not available, it writes a clear message and sets $LASTEXITCODE to
 # 127. Compatible with Windows PowerShell 5.1. The version
 # matches the repository's .python-version.
-$HookUvPythonVersion = '3.11'
+$HookUvPythonVersion = '3.12'
 
 function Invoke-HookUvPython {
     param(

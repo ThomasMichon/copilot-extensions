@@ -27,7 +27,7 @@ ACTIONS = [
 
 @pytest.fixture(scope="module")
 def installer_python() -> tuple[Path, Path, Path]:
-    return prepared_python_inputs("cpython@3.11.18")
+    return prepared_python_inputs("cpython@3.12.16")
 
 
 @dataclass
@@ -186,7 +186,7 @@ def test_cell_lifecycle_uses_prepared_installer_python(
         assert result.stderr == "lifecycle stderr\n", result
         proof = json.loads(lifecycle.proof.read_text(encoding="utf-8"))
         assert Path(proof["python"]).resolve() == lifecycle.python
-        assert proof["version"] == [3, 11, 18]
+        assert proof["version"] == [3, 12, 16]
         assert proof["argv"] == [
             action, "--context", "context with spaces", "--durable-home", "durable home",
             "--expect-current-absent",
@@ -199,7 +199,7 @@ def test_cell_lifecycle_uses_prepared_installer_python(
     calls = lifecycle.calls.read_text(encoding="utf-8").splitlines()
     expected = [
         "--version",
-        "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18",
+        "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16",
     ]
     assert calls == expected * 2
     assert snapshot(lifecycle.payload.parents[1]) == before
@@ -207,7 +207,7 @@ def test_cell_lifecycle_uses_prepared_installer_python(
     record_property("machines_cell_bootstrap", json.dumps({
         "shell": lifecycle.host, "action": action,
         "materialized": lifecycle.support == lifecycle.payload / "scripts",
-        "bootstrap_python": "3.11.18", "uv_calls": 2, "samples_seconds": samples, "network": "disabled",
+        "bootstrap_python": "3.12.16", "uv_calls": 2, "samples_seconds": samples, "network": "disabled",
     }, sort_keys=True))
 
 

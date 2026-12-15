@@ -143,7 +143,7 @@ def test_mcp_prepared_removal(
         assert sum("python find" in call for call in calls) == len(samples), calls
     record_property("mcp_prepared_removal", json.dumps({
         "shell": shell, "materialized": materialized, "mode": mode,
-        "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "network": "disabled", "bootstrap_python": "3.12.16", "ambient_calls": 0,
         "process_inventory": "fixture-root-and-inspector",
         "uv_calls": calls, "samples_seconds": samples,
     }, sort_keys=True))
