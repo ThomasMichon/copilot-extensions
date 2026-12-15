@@ -303,7 +303,11 @@ def cmd_update_request(args: argparse.Namespace) -> int:
                     "manager", "engine", "source-recovery",
                 }:
                     raise driver.StateError("engine does not participate in this update request")
-                with _execution_context(request.spec.context):
+                participant_context = dict(request.spec.context)
+                live_promoted = os.environ.get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT", "").strip()
+                if live_promoted and "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT" not in participant_context:
+                    participant_context["COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT"] = live_promoted
+                with _execution_context(participant_context):
                     if (
                         request.spec.backend == "engine"
                         and request.spec.source != str(cfg.install_dir().resolve())

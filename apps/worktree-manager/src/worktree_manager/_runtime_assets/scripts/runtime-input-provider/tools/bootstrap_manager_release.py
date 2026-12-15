@@ -8,6 +8,7 @@ from functools import partial
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -170,6 +171,44 @@ def prepare_local_snapshot(
             prepare_profile=True, component=resolved_component, extras=extras,
         )
         return Path(result["snapshot"])
+
+
+def prepare_local_snapshots(
+    local_folder: Path, output: Path, uv: Path, deadline: float, *,
+    components: tuple[str, ...],
+    extras: dict[str, tuple[str, ...]] | None = None,
+    expected_commit: str | None = None,
+) -> dict[str, Path]:
+    """Prepare a portfolio of component snapshots in one leased local-promotion pass."""
+    if not components:
+        raise ValueError("Local promoted snapshot preparation requires at least one component")
+    selected_extras = extras or {}
+    with _leased_local_generation(
+        local_folder, deadline=deadline, expected_commit=expected_commit,
+    ) as (gen_root, manifest):
+        _verify_local_install_source(gen_root, manifest, deadline=deadline)
+        resolved_pairs: list[tuple[str, str, tuple[str, ...]]] = []
+        seen_components: set[str] = set()
+        for requested in components:
+            resolved_component = _resolve_local_component(requested, manifest)
+            if requested in seen_components:
+                continue
+            seen_components.add(requested)
+            component_extras = selected_extras.get(requested)
+            if component_extras is None:
+                component_extras = selected_extras.get(resolved_component, ())
+            resolved_pairs.append((requested, resolved_component, component_extras))
+        output.mkdir(parents=True, exist_ok=False)
+        snapshots: dict[str, Path] = {}
+        for requested, resolved_component, component_extras in resolved_pairs:
+            profile_dir = output / "profiles" / requested
+            profile_dir.parent.mkdir(parents=True, exist_ok=True)
+            result = profiles.prepare_registry_lock(
+                gen_root, profile_dir, uv=str(uv), deadline=deadline,
+                prepare_profile=True, component=resolved_component, extras=component_extras,
+            )
+            snapshots[requested] = Path(result["snapshot"])
+        return snapshots
 
 
 def prepare_local(
@@ -387,6 +426,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--marketplace", action="store_true")
     parser.add_argument("--component", action="append")
     parser.add_argument("--snapshot", action="store_true")
+    parser.add_argument("--snapshots", action="store_true")
+    parser.add_argument("--application-extras", type=json.loads)
     parser.add_argument("--uv", type=Path)
     parser.add_argument("--deadline", type=float)
     parser.add_argument("--github-command", type=json.loads)
@@ -422,9 +463,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--toolchain-source seasoned-public is only for GitHub-hosted runners; "
                      "managed machines keep the governed package feed")
     if args.snapshot and (
-        len(args.component or []) != 1 or args.marketplace or args.frozen_seeds
+        len(args.component or []) != 1 or args.snapshots or args.marketplace or args.frozen_seeds
     ):
         parser.error("--snapshot requires one component and no footprint or marketplace export")
+    if args.snapshots and (
+        not args.component or args.local_promoted_footprint is None
+        or args.marketplace or args.frozen_seeds or args.published_applications
+    ):
+        parser.error("--snapshots requires --local-promoted-footprint and at least one --component")
     if args.github_command is not None and (
         not args.snapshot or not isinstance(args.github_command, list)
         or not 1 <= len(args.github_command) <= 64
@@ -436,9 +482,32 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--index-host requires agent-index")
     if args.chat_host and "chat-service" not in (args.component or []):
         parser.error("--chat-host requires chat-service")
-    extras: dict[str, tuple[str, ...]] = {"agent-index": ("server", "store")} if args.index_host else {}
+    extras: dict[str, tuple[str, ...]] = {}
+    if args.application_extras is not None:
+        if (
+            not isinstance(args.application_extras, dict)
+            or len(args.application_extras) > 64
+            or set(args.application_extras) - set(args.component or [])
+        ):
+            parser.error("--application-extras must be an object mapping selected components to extra lists")
+        for comp_name, raw_values in args.application_extras.items():
+            if (
+                not isinstance(comp_name, str)
+                or not isinstance(raw_values, list)
+                or len(raw_values) > 64
+                or any(
+                    not isinstance(v, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", v)
+                    for v in raw_values
+                )
+                or len(set(raw_values)) != len(raw_values)
+            ):
+                parser.error(f"Invalid --application-extras entry for {comp_name!r}")
+            if raw_values:
+                extras[comp_name] = tuple(raw_values)
+    if args.index_host:
+        extras["agent-index"] = tuple(dict.fromkeys((*extras.get("agent-index", ()), "server", "store")))
     if args.chat_host:
-        extras["chat-service"] = ("service",)
+        extras["chat-service"] = tuple(dict.fromkeys((*extras.get("chat-service", ()), "service")))
     output = args.output.absolute()
     deadline = args.deadline if args.deadline is not None else time.monotonic() + 1500
     source.preparation._remaining(deadline)
@@ -461,6 +530,13 @@ def main(argv: list[str] | None = None) -> int:
                 expected_commit=args.commit,
             )
             print(json.dumps({"snapshot": str(snapshot)}, sort_keys=True))
+        elif args.snapshots:
+            snaps = prepare_local_snapshots(
+                local_folder, output, Path(uv), deadline,
+                components=tuple(args.component), extras=extras,
+                expected_commit=args.commit,
+            )
+            print(json.dumps({name: str(path) for name, path in snaps.items()}, sort_keys=True))
         elif args.component:
             print(prepare_local(
                 local_folder, output, Path(uv), deadline,

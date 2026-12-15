@@ -534,6 +534,33 @@ def test_local_promoted_footprint_consumes_local_wheels_without_github(
         assert exported_script.stat().st_mode & 0o111
     assert len(seen_profiles) == 3
 
+    # 5. --snapshots batched portfolio mode with --application-extras (e.g. Containers provider-exec)
+    (gen / "apps" / "agent-containers").mkdir(parents=True)
+    gen_manifest_path = gen / "promoted-footprint.json"
+    gen_manifest = json.loads(gen_manifest_path.read_text(encoding="utf-8"))
+    gen_manifest["apps"] = ["worktree-manager", "agent-containers"]
+    gen_manifest_path.write_text(json.dumps(gen_manifest), encoding="utf-8")
+    root_manifest_path = folder / "promoted-footprint.json"
+    root_manifest = json.loads(root_manifest_path.read_text(encoding="utf-8"))
+    root_manifest["apps"] = ["worktree-manager", "agent-containers"]
+    root_manifest_path.write_text(json.dumps(root_manifest), encoding="utf-8")
+    assert release.main([
+        "--local-promoted-footprint", str(folder), "--commit", commit,
+        "--component", "worktree-manager", "--component", "agent-containers",
+        "--snapshots",
+        "--application-extras", json.dumps({"agent-containers": ["provider-exec"]}),
+        "--output", str(tmp_path / "out-batch"), "--uv", str(tmp_path / "uv"),
+        "--deadline", str(time.monotonic() + 60),
+    ]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "worktree-manager": str(tmp_path / "out-batch" / "profiles" / "worktree-manager" / "snapshot"),
+        "agent-containers": str(tmp_path / "out-batch" / "profiles" / "agent-containers" / "snapshot"),
+    }
+    assert seen_profiles[-2:] == [
+        (gen, "worktree-manager", ()),
+        (gen, "agent-containers", ("provider-exec",)),
+    ]
+
 
 def test_local_promoted_footprint_rejects_mismatch_raw_source_and_conflicting_flags(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],

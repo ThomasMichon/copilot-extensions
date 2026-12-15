@@ -362,8 +362,9 @@ def add_parsers(sub: Any) -> None:
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--expected-plan-digest")
     parser.add_argument("--include-tool-profile", action="store_true")
-    from . import promoted_footprint_overlay
+    from . import deploy_lease, promoted_footprint_overlay
 
+    deploy_lease.add_parsers(sub)
     promoted_footprint_overlay.add_parsers(sub)
 
 

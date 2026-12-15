@@ -8,8 +8,8 @@ import re
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +17,12 @@ from . import application_footprints
 from . import engine_client as ec
 from .runtime_source import ResolvedSource, acquire
 from .runtime_source_config import RuntimeSource, configured_source
-from .runtime_source_prepare import prepare_applications, preparer as _preparer
+from .runtime_source_prepare import (
+    prepare_applications,
+    prepare_local_applications,
+    preparer as _preparer,
+    resolve_leased_promoted_override,
+)
 from .self_install import default_root
 
 SCHEMA = "copilot-extensions.prepared-runtime-sources"
@@ -39,6 +44,18 @@ def _preparation_budget_seconds(count: int) -> float:
 class PreparedSuite:
     arguments: list[str]
     engine_command: list[str] | None = None
+    promoted_footprint: Path | None = None
+    _custody: ExitStack | None = field(default=None, repr=False, compare=False)
+
+    def close(self) -> None:
+        if self._custody is not None:
+            self._custody.close()
+
+    def __enter__(self) -> PreparedSuite:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
 
 def _on_profile_new_footprint() -> bool:
@@ -78,6 +95,22 @@ def repair_selection(arguments: list[str]) -> Iterator[ResolvedSource | None]:
         yield None
         return
     _source_options(arguments[2:])
+    tool_path: Path | None
+    try:
+        tool_path = _preparer()
+    except ValueError:
+        tool_path = None
+    deadline = time.monotonic() + SUITE_PREPARATION_FLOOR_S
+    with resolve_leased_promoted_override(tool_path, deadline=deadline) as leased_override:
+        if leased_override is not None:
+            folder, metadata, _leased_target = leased_override
+            if metadata.get("kind") == "local-promotion" and _on_profile_new_footprint():
+                # Local-promotion footprints bypass Git acquisition on the new footprint;
+                # yield None so _repair_installation() and prepare_suite() both consume it.
+                yield None
+                return
+            if metadata.get("kind") == "promoted-checkout":
+                selection = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])
     with acquire(selection) as resolved:
         yield resolved
 
@@ -172,6 +205,27 @@ def _application_profiles(
     return result
 
 
+def _local_main_seed(
+    leased_target: Path,
+    snapshots: dict[str, Path],
+    manifest: dict[str, Any],
+    expected_commit: str,
+) -> str:
+    candidates = [*(snap / "install-source.json" for snap in snapshots.values()), leased_target / "install-source.json"]
+    for candidate in candidates:
+        try:
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        main_head = data.get("main_head") if isinstance(data, dict) else None
+        if isinstance(main_head, str) and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", main_head):
+            return main_head
+    seed = manifest.get("main_seed")
+    return seed if isinstance(seed, str) and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", seed) else expected_commit
+
+
 def prepare_suite(
     project: str | None, arguments: list[str], *, environment: dict[str, str] | None = None,
     runtime_source: ResolvedSource | None = None,
@@ -179,10 +233,43 @@ def prepare_suite(
     """Default to marketplace; otherwise qualify and pin before either update stage."""
     selection = configured_source()
     effective = _effective_selection(selection)
+    selected_footprint: Path | None = None
     if runtime_source is not None and runtime_source.selection != (effective or selection):
-        raise ValueError("Runtime source policy changed after engine repair selection")
+        from . import promoted_footprint as _pf
+
+        override = _pf.resolve_promoted_footprint_override(env=environment)
+        if (
+            override is None
+            or override[1].get("kind") != "promoted-checkout"
+            or runtime_source.selection != RuntimeSource("exact", repo=str(override[0]), ref=override[1]["commit"])
+        ):
+            raise ValueError("Runtime source policy changed after engine repair selection")
+        selected_footprint = override[0]
     if effective is None:
-        return PreparedSuite(arguments)
+        from . import promoted_footprint as _pf
+
+        tool_opt: Path | None
+        try:
+            tool_opt = _preparer()
+        except ValueError:
+            tool_opt = None
+        selected_override = _pf.resolve_promoted_footprint_override_path(env=environment)
+        if selected_override is None:
+            return PreparedSuite(arguments)
+        custody = ExitStack()
+        try:
+            leased = custody.enter_context(
+                resolve_leased_promoted_override(
+                    tool_opt, env=environment, deadline=time.monotonic() + SUITE_PREPARATION_FLOOR_S,
+                )
+            )
+            if leased is None:
+                custody.close()
+                return PreparedSuite(arguments)
+            return PreparedSuite(arguments, promoted_footprint=leased[0], _custody=custody.pop_all())
+        except Exception:
+            custody.close()
+            raise
     command = ec.engine_base_command() if environment is None else ec.installed_engine_command(environment)
     if command is None:
         raise ec.EngineError("the agent-worktrees engine is not installed", install_hint=True)
@@ -209,14 +296,60 @@ def prepare_suite(
     tool = _preparer()
     output = default_root().absolute() / "runtime-sources" / "applications" / uuid.uuid4().hex
     deadline = time.monotonic() + _preparation_budget_seconds(len(names))
+    extras_map = {
+        name: tuple(profile["extras"])
+        for name, profile in profiles.items()
+        if profile is not None
+    }
+    if runtime_source is None:
+        custody = ExitStack()
+        try:
+            leased_override = custody.enter_context(
+                resolve_leased_promoted_override(tool, env=environment, deadline=deadline)
+            )
+            if leased_override is not None:
+                folder, metadata, leased_target = leased_override
+                selected_footprint = folder
+                if metadata.get("kind") == "local-promotion":
+                    manifest = metadata["manifest"]
+                    expected_commit = manifest["source_commit"]
+                    expected_tree = manifest["source_tree"]
+                    snapshots = prepare_local_applications(
+                        tool,
+                        leased_target,
+                        tuple(names),
+                        output,
+                        commit=expected_commit,
+                        deadline=deadline,
+                        environment=environment,
+                        extras=extras_map,
+                    )
+                    main_seed = _local_main_seed(leased_target, snapshots, manifest, expected_commit)
+                    records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in names}
+                    packet = json.dumps({
+                        "schema": SCHEMA,
+                        "version": CONTRACT,
+                        "source": {"commit": expected_commit, "tree": expected_tree, "main_seed": main_seed},
+                        "sources": records,
+                    }, sort_keys=True)
+                    return PreparedSuite(
+                        [*arguments, "--runtime-sources", packet],
+                        command,
+                        promoted_footprint=selected_footprint,
+                        _custody=custody.pop_all(),
+                    )
+                effective = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])
+            custody.close()
+        except Exception:
+            custody.close()
+            raise
     with (nullcontext(runtime_source) if runtime_source is not None else acquire(
         effective, environment=environment, deadline=deadline,
     )) as resolved:
         snapshots = prepare_applications(
             tool, resolved, tuple(names), output, deadline=deadline,
             environment=environment,
-            extras={name: tuple(profile["extras"]) for name, profile in profiles.items()
-                    if profile is not None},
+            extras=extras_map,
         )
     records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in names}
     packet = json.dumps({
@@ -224,4 +357,8 @@ def prepare_suite(
         "source": {"commit": resolved.commit, "tree": resolved.tree, "main_seed": resolved.main_head},
         "sources": records,
     }, sort_keys=True)
-    return PreparedSuite([*arguments, "--runtime-sources", packet], command)
+    return PreparedSuite(
+        [*arguments, "--runtime-sources", packet],
+        command,
+        promoted_footprint=selected_footprint,
+    )

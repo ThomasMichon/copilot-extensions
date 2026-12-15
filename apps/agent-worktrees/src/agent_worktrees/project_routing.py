@@ -92,6 +92,9 @@ def _is_no_project_invocation(args_list: list[str]) -> bool:
         return True
     if args_list[:2] == ["worktree-allocation-receive", "capabilities"]:
         return True
+    if command == "deploy-lease":
+        sub = [arg for arg in args_list[1:] if not arg.startswith("-")]
+        return not sub or sub[0] == "status" or any(arg in {"-h", "--help"} for arg in args_list[1:])
     if command == "attribution-prepare" and "--comment-origin" in args_list[1:] and (
         "--capabilities" in args_list[1:] or all(
             any(arg == flag or arg.startswith(flag + "=") for arg in args_list[1:])
