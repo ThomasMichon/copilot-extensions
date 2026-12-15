@@ -1142,6 +1142,7 @@ def test_wezterm_cold_launch_spawns_visible_gui_and_recovers_past_dead_socket(
 
     cli_calls: list[tuple[list[str], str | None]] = []
     live_connect_attempts = 0
+    expect_cold_spawn = [True]
 
     def _runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         nonlocal live_connect_attempts
@@ -1154,13 +1155,14 @@ def test_wezterm_cold_launch_spawns_visible_gui_and_recovers_past_dead_socket(
             )
         if "spawn" in argv:
             live_connect_attempts += 1
-            if live_connect_attempts == 1:
+            if expect_cold_spawn[0] and live_connect_attempts == 1:
                 # Simulate brief race between gui-sock creation and listen().
                 return subprocess.CompletedProcess(
                     argv, 1, stdout="", stderr="failed to connect to Socket: connection refused",
                 )
-            assert "--new-window" not in argv
-            assert "--no-auto-start" in argv
+            if expect_cold_spawn[0]:
+                assert "--new-window" not in argv
+                assert "--no-auto-start" in argv
             assert "PSMUX_SESSION" not in env
             assert "TMUX" not in env
             return subprocess.CompletedProcess(argv, 0, stdout="12\n", stderr="")
@@ -1209,6 +1211,93 @@ def test_wezterm_cold_launch_spawns_visible_gui_and_recovers_past_dead_socket(
     assert res_headless["pane_id"] == 12
     assert len(gui_launches) == 1
     assert gui_launches[0][0] == [str(gui_bin)]
+
+    # Subsequent incarnation(), receipt replay, and opens retain the launched GUI socket
+    # even while wezterm-mux-headless remains on disk (zero redundant GUI launches).
+    expect_cold_spawn[0] = False
+    expected_gui_inc = backend._socket_key(live_sock)
+    assert expected_gui_inc is not None
+    assert backend.incarnation() == expected_gui_inc
+    runtime = terminal_control.TerminalControlRuntime(backend=backend)
+    runtime.activate()
+    try:
+        first_op = runtime.handle(
+            {
+                "contract_version": 1,
+                "op": "open",
+                "argv": ["psmux", "attach-session", "-t", "wt-calm-otter-5678"],
+                "new_window": True,
+                "tab_title": "[dev/win] calm-otter-5678",
+                "worktree_id": "calm-otter-5678",
+                "operation_key": "replay-after-headless-cold-launch",
+            },
+        )
+        assert first_op["ok"] is True, first_op
+        assert first_op["replayed"] is False
+        replay_op = runtime.handle(
+            {
+                "contract_version": 1,
+                "op": "open",
+                "argv": ["psmux", "attach-session", "-t", "wt-calm-otter-5678"],
+                "new_window": True,
+                "tab_title": "[dev/win] calm-otter-5678",
+                "worktree_id": "calm-otter-5678",
+                "operation_key": "replay-after-headless-cold-launch",
+            },
+        )
+        assert replay_op["ok"] is True, replay_op
+        assert replay_op["replayed"] is True
+    finally:
+        runtime.close()
+    assert len(gui_launches) == 1
+
+    # Live GUI + stale leftover gui-sock-* on a fresh backend: probe prunes the stale socket
+    # and reuses the live GUI without spawning a redundant GUI or timing out.
+    stale_sock = wez_dir / "gui-sock-47632"
+    _make_mock_sock(stale_sock)
+    delegated_launches: list[list[str]] = []
+
+    class _DelegatedGuiProc:
+        pid = 99999
+
+        def poll(self) -> int | None:
+            return 0
+
+    def _delegating_spawner(argv: list[str], **_kw: Any) -> _DelegatedGuiProc:
+        delegated_launches.append(list(argv))
+        return _DelegatedGuiProc()
+
+    fresh_backend = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_runner,
+        gui_spawner=_delegating_spawner,
+        timeout_s=5.0,
+    )
+    live_connect_attempts = 2  # live_sock responds immediately
+    res_reuse = fresh_backend.open_pane(
+        argv=["psmux", "attach-session", "-t", "wt-demo-9999"],
+        new_window=True,
+        tab_title="[dev/win] demo-9999",
+        timeout_s=5.0,
+    )
+    assert res_reuse["pane_id"] == 12
+    assert delegated_launches == []
+    assert fresh_backend.incarnation() == expected_gui_inc
+
+    # Direct GUI-delegation fallback: if _cold_launch_gui sees wezterm-gui exit 0 without
+    # creating a new socket, it resolves and returns the existing live GUI socket.
+    import time
+
+    delegation_backend = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_runner,
+        gui_spawner=_delegating_spawner,
+        timeout_s=5.0,
+    )
+    delegated = delegation_backend._cold_launch_gui(deadline=time.monotonic() + 5.0)
+    assert delegated is not None
+    assert delegated[0] == live_sock
+    assert len(delegated_launches) == 1
 
 
 

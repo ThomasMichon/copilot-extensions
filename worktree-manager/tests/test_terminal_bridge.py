@@ -2631,9 +2631,13 @@ def test_watch_title_cache_skips_idle_terminal_list_polling_and_lua_throttles_fi
             fake_clock[0] += 5.0
             return "interval"
 
+    def _wait_step(_feeds: Any, **_kw: Any) -> str:
+        fake_clock[0] += 5.0
+        return "interval"
+
     monkeypatch.setattr(terminal_bridge_cache, "_PersistentFeedClient", _SteppingFeed)
-    monkeypatch.setattr(terminal_bridge_cache, "_wait_any_feed", lambda _feeds, **_kw: (_advance_sleep(0.0, None) or "interval"))
-    monkeypatch.setattr(terminal_bridge_cache.time, "monotonic", _monotonic)
+    monkeypatch.setattr(terminal_bridge_cache, "_wait_any_feed", _wait_step)
+    monkeypatch.setattr("worktree_manager.terminal_bridge_cache.time.monotonic", _monotonic)
 
     res_retry = terminal_bridge_cache.watch_title_cache(
         "demo-proj",
@@ -2651,6 +2655,59 @@ def test_watch_title_cache_skips_idle_terminal_list_polling_and_lua_throttles_fi
     assert res_retry["auto_opened"] == 1
     # Tick 1 failed, tick 2 retried & succeeded, ticks 3 & 4 stayed idle (zero extra list polls).
     assert transient_list_calls == 2
+
+    # Remote live mux transitioning from empty attach_argv to a usable command must change
+    # the reconciliation signature and immediately open without waiting for title changes.
+    remote_not_ready = {
+        "origin_env_id": "node-b:linux",
+        "worktree_id": "remote-ready-33cc",
+        "machine": "node-b",
+        "env": "linux",
+        "is_local": False,
+        "status": "active",
+        "state": "clean",
+        "mux_live": True,
+        "tab_title": "[node-b/lin] remote-ready-33cc ✓",
+        "attach_argv": [],
+    }
+    remote_ready = {
+        **remote_not_ready,
+        "attach_argv": ["ssh", "-t", "node-b", "bash -lc 'tmux attach-session -t =wt-remote-ready-33cc'"],
+    }
+    ready_snaps = [
+        {"ok": True, "entries": [remote_not_ready]},
+        {"ok": True, "entries": [remote_ready]},
+    ]
+    ready_tick = 0
+    ready_opened: list[str] = []
+
+    def _ready_reader(_p: str, **_kw: Any) -> dict[str, Any]:
+        nonlocal ready_tick
+        snap = ready_snaps[min(ready_tick, len(ready_snaps) - 1)]
+        ready_tick += 1
+        return snap
+
+    def _ready_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["op"] == "list":
+            return {"ok": True, "panes": []}
+        if payload["op"] == "open":
+            ready_opened.append(str(payload.get("worktree_id") or ""))
+            return {"ok": True, "pane_id": 44}
+        return {"ok": True}
+
+    res_ready = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "titles_ready.json",
+        interval_s=0.1,
+        max_iterations=2,
+        snapshot_reader=_ready_reader,
+        sleep_fn=_advance_sleep,
+        auto_open=True,
+        include_remote=True,
+        terminal_caller=_ready_caller,
+    )
+    assert res_ready["ok"] is True
+    assert ready_opened == ["remote-ready-33cc"]
 
     # Lua skips JSON re-parse on unchanged raw cache and throttles FINAL-tab scans per window
     # (covering newly opened FINAL tabs and multiple windows without unthrottled tab-switch scans).

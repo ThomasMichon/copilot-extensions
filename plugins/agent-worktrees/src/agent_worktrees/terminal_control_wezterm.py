@@ -14,20 +14,15 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import unquote, urlparse
 
-from agent_procutil import detached_kwargs, no_window_kwargs
+from agent_procutil import no_window_kwargs
 
+from . import terminal_control_wezterm_launch as _wez_launch
 from . import worktree_naming
 
 DEFAULT_COMMAND_TIMEOUT_S = 5.0
 ENV_WEZTERM_BIN = "AGENT_WORKTREES_WEZTERM_BIN"
 _MIN_OPTIONAL_STAGE_BUDGET_S = 0.15
-_NESTED_MUX_ENV_VARS = (
-    "TMUX",
-    "TMUX_PANE",
-    "PSMUX_SESSION",
-    "PSMUX_TARGET_SESSION",
-    "PSMUX_CLAUDE_TEAMMATE_MODE",
-)
+_NESTED_MUX_ENV_VARS = _wez_launch.NESTED_MUX_ENV_VARS
 
 _TOKEN_TRIM = "[](){}<>,;:\"'`|"
 _WORKTREES_PATH_RE = re.compile(
@@ -267,6 +262,7 @@ class WezTermCliBackend:
         self._runner = runner
         self._strip_pane_hint = bool(strip_pane_hint)
         self._gui_spawner = gui_spawner
+        self._preferred_gui_socket: Path | None = None
         self._dead_sockets: set[str] = set()
 
     @property
@@ -343,10 +339,22 @@ class WezTermCliBackend:
                 return env_path, env_key, False
             env_stale = True
         candidates = self._discover_candidate_sockets()
+        if self._preferred_gui_socket is not None:
+            pref_key = self._socket_key(self._preferred_gui_socket)
+            if pref_key is not None and pref_key not in self._dead_sockets:
+                for cand in candidates:
+                    if self._socket_key(cand) == pref_key:
+                        return cand, pref_key, env_stale
+            self._preferred_gui_socket = None
         if len(candidates) == 1:
             key = self._socket_key(candidates[0])
             if key is not None:
                 return candidates[0], key, env_stale
+        gui_candidates = [c for c in candidates if self._is_gui_socket(c)]
+        if len(gui_candidates) == 1:
+            key = self._socket_key(gui_candidates[0])
+            if key is not None:
+                return gui_candidates[0], key, env_stale
         return None, None, env_stale
 
     def _build_subprocess_env(self) -> tuple[dict[str, str] | None, str | None]:
@@ -627,83 +635,16 @@ class WezTermCliBackend:
 
     @staticmethod
     def _is_gui_socket(sock_path: Path | None) -> bool:
-        return sock_path is not None and sock_path.name.startswith("gui-sock-")
+        return _wez_launch.is_gui_socket(sock_path)
 
     def _discover_gui_binary(self) -> str | None:
-        gui_name = "wezterm-gui.exe" if os.name == "nt" else "wezterm-gui"
-        binary = self.executable_path()
-        if binary:
-            bin_path = Path(binary)
-            sibling = bin_path.parent / gui_name
-            if sibling.is_file():
-                return str(sibling)
-            if self._executable is not None:
-                return None
-        return shutil.which("wezterm-gui")
+        return _wez_launch.discover_gui_binary(self)
+
+    def _probe_existing_gui_sockets(self, *, deadline: float) -> tuple[Path, str] | None:
+        return _wez_launch.probe_existing_gui_sockets(self, deadline=deadline)
 
     def _cold_launch_gui(self, *, deadline: float) -> tuple[Path, str] | None:
-        """Start visible ``wezterm-gui`` detached and wait for its ``gui-sock-*``."""
-        if self._gui_spawner is None and self._runner is not subprocess.run:
-            return None
-        gui_bin = self._discover_gui_binary()
-        if not gui_bin:
-            return None
-        existing_keys = {
-            key for p in self._discover_candidate_sockets()
-            if (key := self._socket_key(p)) is not None
-        }
-        clean_env = dict(os.environ)
-        for key in ("WEZTERM_UNIX_SOCKET", "WEZTERM_PANE", *_NESTED_MUX_ENV_VARS):
-            clean_env.pop(key, None)
-        spawner = self._gui_spawner if self._gui_spawner is not None else subprocess.Popen
-        try:
-            proc = spawner(
-                [gui_bin],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env=clean_env,
-                **detached_kwargs(breakaway=True),
-            )
-        except OSError as exc:
-            if os.name == "nt" and getattr(exc, "winerror", None) == 5:
-                raise TerminalControlError(
-                    f"wezterm-gui cannot launch with independent lifetime inside a restricted Windows Job "
-                    f"({exc}); route through resident status-monitor instead of --direct",
-                    code="backend-unavailable",
-                ) from exc
-            raise TerminalControlError(
-                f"wezterm-gui could not be launched: {exc}",
-                code="backend-unavailable",
-            ) from exc
-        pid = getattr(proc, "pid", None)
-        preferred_name = f"gui-sock-{pid}" if isinstance(pid, int) and pid > 0 else None
-        wait_until = min(deadline - 0.5, time.monotonic() + 8.0)
-        while True:
-            candidates = self._discover_candidate_sockets()
-            if preferred_name:
-                for cand in candidates:
-                    if cand.name == preferred_name:
-                        key = self._socket_key(cand)
-                        if key is not None:
-                            return cand, key
-            for cand in candidates:
-                if cand.name.startswith("gui-sock-"):
-                    key = self._socket_key(cand)
-                    if key is not None and key not in existing_keys:
-                        return cand, key
-            rc = proc.poll() if hasattr(proc, "poll") else None
-            if rc is not None and rc != 0:
-                raise TerminalControlError(
-                    f"wezterm-gui failed during cold launch: exit code {rc}",
-                    code="command-failed",
-                )
-            if time.monotonic() >= wait_until:
-                raise TerminalControlError(
-                    "wezterm-gui started but no gui-sock-* became ready before timeout",
-                    code="timeout",
-                )
-            time.sleep(min(0.15, max(0.02, wait_until - time.monotonic())))
+        return _wez_launch.cold_launch_gui(self, deadline=deadline)
 
     def _spawn_into_cold_gui(
         self,
@@ -711,39 +652,7 @@ class WezTermCliBackend:
         subargs: list[str],
         deadline: float,
     ) -> tuple[str, str, dict[str, str]] | None:
-        launched = self._cold_launch_gui(deadline=deadline)
-        if launched is None:
-            return None
-        gui_sock, gui_inc = launched
-        gui_env = dict(os.environ)
-        gui_env["WEZTERM_UNIX_SOCKET"] = str(gui_sock.resolve())
-        connect_until = min(deadline, time.monotonic() + 3.0)
-        while True:
-            rem = deadline - time.monotonic()
-            if rem < 0.05:
-                raise TerminalControlError(
-                    "operation budget exhausted waiting for newly launched wezterm-gui socket",
-                    code="timeout",
-                )
-            try:
-                raw_out = self._run_cli(
-                    subargs,
-                    no_auto_start=True,
-                    timeout_s=rem,
-                    allow_socket_rediscovery=False,
-                    pinned_env=gui_env,
-                    use_pinned_env=True,
-                ).strip()
-                return raw_out, gui_inc, gui_env
-            except TerminalControlError as exc:
-                if (
-                    exc.code == "command-failed"
-                    and self._is_pre_connect_refusal(str(exc))
-                    and time.monotonic() < connect_until
-                ):
-                    time.sleep(min(0.15, max(0.02, connect_until - time.monotonic())))
-                    continue
-                raise
+        return _wez_launch.spawn_into_cold_gui(self, subargs=subargs, deadline=deadline)
 
     def open_pane(
         self,
@@ -795,9 +704,17 @@ class WezTermCliBackend:
         )
         raw_out: str | None = None
         if not self._is_gui_socket(sock_path) and can_cold_launch_gui:
-            cold_result = self._spawn_into_cold_gui(subargs=cold_gui_subargs, deadline=deadline)
-            if cold_result is not None:
-                raw_out, creating_inc, pinned_env = cold_result
+            gui_cands = [c for c in self._discover_candidate_sockets() if self._is_gui_socket(c)]
+            if len(gui_cands) >= 2:
+                reused_gui = self._probe_existing_gui_sockets(deadline=deadline)
+                if reused_gui is not None:
+                    sock_path, creating_inc = reused_gui
+                    pinned_env = dict(os.environ)
+                    pinned_env["WEZTERM_UNIX_SOCKET"] = str(sock_path.resolve())
+            if not self._is_gui_socket(sock_path):
+                cold_result = self._spawn_into_cold_gui(subargs=cold_gui_subargs, deadline=deadline)
+                if cold_result is not None:
+                    raw_out, creating_inc, pinned_env = cold_result
 
         if raw_out is None:
             try:

@@ -552,9 +552,9 @@ def _wait_any_feed(
 
 
 def _auto_open_mux_signature(snapshot: Mapping[str, Any], *, include_remote: bool) -> str:
-    """Stable digest of mux-roster & source-availability fields that drive reactive tab auto-open."""
+    """Stable digest of mux-roster, attach-readiness & source-availability fields for reactive tab auto-open."""
     raw_entries = snapshot.get("entries")
-    rows: list[tuple[str, str, bool, bool, bool]] = []
+    rows: list[tuple[str, str, bool, bool, bool, bool]] = []
     if isinstance(raw_entries, list):
         for entry in raw_entries:
             if not isinstance(entry, Mapping):
@@ -569,7 +569,9 @@ def _auto_open_mux_signature(snapshot: Mapping[str, Any], *, include_remote: boo
             status = str(entry.get("status") or "").strip().lower()
             state = str(entry.get("state") or "").strip().lower()
             is_terminal = status in terminal_bridge._TERMINAL_STATES or state in terminal_bridge._TERMINAL_STATES
-            rows.append((origin, wt_id, is_local, bool(entry.get("mux_live", False)), is_terminal))
+            raw_attach = entry.get("attach_argv")
+            attach_ready = isinstance(raw_attach, list) and len(raw_attach) > 0
+            rows.append((origin, wt_id, is_local, bool(entry.get("mux_live", False)), is_terminal, attach_ready))
     rows.sort()
     payload = {
         "local_available": bool(snapshot.get("local_available", True)),
