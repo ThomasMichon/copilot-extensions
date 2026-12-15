@@ -95,6 +95,7 @@ class CoreV2SessionView:
         last_usage_at: float | None = None,
         last_output_at: float | None = None,
         subscriber_state: SessionSubscriberState | None = None,
+        stopping: bool = False,
         resume_queued: bool = False,
     ) -> None:
         self.session_id = session_id
@@ -127,6 +128,7 @@ class CoreV2SessionView:
         self.client = client
         self._prompt_task = prompt_task
         self.progress: dict[str, Any] = dict(progress or {})
+        self.stopping = bool(stopping)
         self.resume_queued = bool(resume_queued)
         self.engine_kind = "core_v2"
 
@@ -196,8 +198,12 @@ def build_session_view(
     state = snapshot.state if snapshot is not None else record.state
     is_stopping = stopping or (snapshot is not None and snapshot.stopping)
     is_starting = not is_stopping and (starting or (snapshot is not None and snapshot.starting))
+    # Expand-phase rollout: expose ``stopping=True`` additively while keeping
+    # ``status`` in the backward-compatible legacy vocabulary (``idle`` while
+    # stopping) so older independently deployed supervisors never treat a
+    # stopping session as lost and detach it.
     status = (
-        SessionStatus.STOPPING
+        SessionStatus.IDLE
         if is_stopping
         else (SessionStatus.STARTING if is_starting else STATE_TO_STATUS[state])
     )
@@ -246,6 +252,7 @@ def build_session_view(
         last_usage_at=_f("last_usage_at"),
         last_output_at=_f("last_output_at"),
         subscriber_state=subscriber_state,
+        stopping=is_stopping,
         resume_queued=resume_queued,
     )
 

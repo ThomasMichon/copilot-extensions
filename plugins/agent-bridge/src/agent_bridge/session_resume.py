@@ -16,6 +16,7 @@ from agent_remote_driver.session_preferences import client_preferences
 from .queued_resume import (
     maybe_queue_resume_after_stop as _maybe_queue_resume_after_stop,
     record_launch_refused as _record_launch_refused,
+    require_queued_resume_stop_seq as _require_queued_resume_stop_seq,
 )
 from .retained_metadata_import import MetadataImport
 from .cold_outages import admitted_recovery, guarded_resume, recovery_admission
@@ -271,6 +272,7 @@ class _SessionResumeMixin:
 
         async with lifecycle_lock(session._lifecycle_lock):
             require_resume_epoch(session)
+            _require_queued_resume_stop_seq(session)
             if recovery_operation is not None:
                 recovery_operation.require_current()
             await require_session_hosting(self, session, operation="resume", fence=hosting_fence)

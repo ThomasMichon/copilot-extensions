@@ -96,7 +96,7 @@ def test_http_bridge_client_resume_parses_queued_202() -> None:
         assert req.full_url.endswith("/api/v1/sessions/s-1/resume")
         return _FakeHTTPResponse(
             202,
-            {"session_id": "s-1", "status": "stopping", "resume_queued": True},
+            {"session_id": "s-1", "status": "idle", "stopping": True, "resume_queued": True},
         )
 
     client = HttpKeyedBridgeClient(base_url="http://bridge", token="tok", http_opener=opener)
@@ -104,6 +104,35 @@ def test_http_bridge_client_resume_parses_queued_202() -> None:
     assert ref.session_id == "s-1"
     assert ref.resume_queued is True
     assert ref.state == "stopping"
+
+
+def test_http_bridge_client_mixed_version_stopping_and_legacy_compat() -> None:
+    # Direction 1 (new Bridge + new Dispatch): additive stopping=True projects state="stopping",
+    # while raw status stays "idle" (in older supervisors' _LIVE_SESSION_STATES).
+    new_bridge_payload = {"session_id": "s-new", "status": "idle", "stopping": True}
+    old_supervisor_live_states = frozenset({"created", "starting", "idle", "running", "disconnected"})
+    assert new_bridge_payload["status"] in old_supervisor_live_states
+
+    new_client = HttpKeyedBridgeClient(
+        base_url="http://bridge",
+        token="tok",
+        http_opener=lambda _req, _t: _FakeHTTPResponse(200, new_bridge_payload),
+    )
+    st_new = new_client.get_session_status("s-new")
+    assert st_new is not None and st_new.state == "stopping"
+
+    # Direction 2 (old Bridge without stopping/resume_queued fields + new Dispatch):
+    # defaults cleanly to legacy status and resume_queued=False.
+    old_bridge_payload = {"session_id": "s-old", "status": "idle"}
+    old_client = HttpKeyedBridgeClient(
+        base_url="http://bridge",
+        token="tok",
+        http_opener=lambda _req, _t: _FakeHTTPResponse(200, old_bridge_payload),
+    )
+    st_old = old_client.get_session_status("s-old")
+    assert st_old is not None and st_old.state == "idle"
+    ref_old = old_client.resume_session("s-old")
+    assert ref_old.session_id == "s-old" and ref_old.resume_queued is False and ref_old.state == "idle"
 
 
 class _ReactiveBridgeFake:

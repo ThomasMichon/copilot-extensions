@@ -208,11 +208,15 @@ async def submit_prompt(
 ) -> SubmitPromptResponse:
     """Submit a prompt to a session.
 
-    Default (``queue=false``) preserves the legacy contract: run now, or
-    409 if the session is busy. With ``queue=true`` the prompt is durably
-    queued when busy (persisted to ``pending_prompts``, delivered FIFO on
-    settle, surviving remount/crash/restart); response is 202 with
-    ``queued=true`` and the queue position.
+    ``STOPPED`` and ``STOPPING`` sessions are rejected with HTTP 409
+    (``session_stopped:`` / ``session_stopping:``) and require an explicit
+    ``POST /resume`` first. ``STARTING`` sessions accept and durably queue
+    prompts (HTTP 202, ``queued=true``) for automatic drain on startup settle.
+    On ``STARTED`` sessions, ``queue=false`` (default) intentionally retains
+    direct-turn semantics (200 ``turn_index`` when idle, 409 when busy), while
+    ``queue=true`` durably queues when busy/draining (202, ``queued=true``).
+    For unconditional 202 queuing on both ``STARTING`` and ``STARTED`` sessions,
+    use ``POST /{session_id}/messages``.
     """
     mgr: SessionManager = request.app.state.session_manager
     try:

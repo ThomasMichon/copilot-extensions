@@ -704,9 +704,10 @@ class HttpKeyedBridgeClient:
             )
         raw_q = body.get("pending_queue_count", body.get("queued_prompts"))
         pending_q = int(raw_q) if isinstance(raw_q, int) and not isinstance(raw_q, bool) else None
+        raw_state = "stopping" if body.get("stopping") is True else str(body["status"]).lower()
         return BridgeSessionStatus(
             session_id=str(body.get("session_id") or bridge_session_id),
-            state=str(body["status"]).lower(),
+            state=raw_state,
             pending_queue_count=pending_q,
         )
 
@@ -795,7 +796,15 @@ class HttpKeyedBridgeClient:
         resolved_sid = str(body.get("session_id") or bridge_session_id)
         resolved_wt = _extract_created_worktree_id(body)
         raw_status = body.get("status")
-        resolved_state = str(raw_status).strip().lower() if isinstance(raw_status, str) and raw_status.strip() else None
+        resolved_state = (
+            "stopping"
+            if body.get("stopping") is True
+            else (
+                str(raw_status).strip().lower()
+                if isinstance(raw_status, str) and raw_status.strip()
+                else None
+            )
+        )
         return BridgeSessionRef(
             session_id=resolved_sid,
             worktree_id=resolved_wt,

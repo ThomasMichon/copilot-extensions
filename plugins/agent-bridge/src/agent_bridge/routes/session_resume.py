@@ -62,7 +62,7 @@ async def resume_session(
     if getattr(session, "resume_queued", False):
         return JSONResponse(
             status_code=202,
-            content={**info.model_dump(mode="json"), "resume_queued": True},
+            content={**info.model_dump(mode="json"), "stopping": True, "resume_queued": True},
         )
     return info
 

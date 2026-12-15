@@ -147,6 +147,7 @@ class SessionInfo(BaseModel):
     last_heartbeat_at: str | None = None
     liveness: str | None = None
     at_rest: bool = False
+    stopping: bool = False
     resume_queued: bool = False
     remote_relationship: dict[str, Any] | None = None
     dispatch_origin: dict[str, Any] | None = None

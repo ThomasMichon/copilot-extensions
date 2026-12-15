@@ -488,7 +488,7 @@ class _SessionLifecycleMixin:
             try:
                 if exact:
                     await before_deadline(locks.enter_async_context(session._turn_start_lock))
-                # Fenced before the lifecycle wait; an admitted prompt drops on commit.
+                locks.enter_context(stopping_scope(session))  # register before lifecycle lock wait
                 fence = locks.enter_context(teardown_fence(session, defer_send=True))
                 await checkpoint("stop.fenced", session_id=session_id)
                 await before_deadline(locks.enter_async_context(session._lifecycle_lock))
@@ -525,7 +525,6 @@ class _SessionLifecycleMixin:
             if _pending_retry and not pending_stop.still_due(session, rec):
                 return  # a resume or retirement discharged it meanwhile
             # No refusal remains: drop unsent prompts before the first cancel.
-            locks.enter_context(stopping_scope(session))
             fence.commit()
             if (
                 cancel_turn and not allow_background_recovery and not exact and not reap_host

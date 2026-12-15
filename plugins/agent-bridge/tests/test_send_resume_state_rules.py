@@ -218,9 +218,11 @@ async def test_core_v2_rule1_and_rule2_full_state_matrix(
             stop_task = asyncio.create_task(facade.stop_session(sid, reap_host=True))
             await asyncio.wait_for(transport.stop_entered.wait(), timeout=2.0)
 
-            # GET status reports STOPPING.
+            # GET status exposes stopping=True additively while keeping legacy-compatible live status.
             st = await client.get(f"/api/v1/sessions/{sid}")
-            assert st.status_code == 200 and st.json()["status"] == "stopping"
+            assert st.status_code == 200
+            assert st.json()["stopping"] is True
+            assert st.json()["status"] == "idle"
 
             # Rule 1 (STOPPING): both /messages and /turns reject with 409 session_stopping.
             r_stopping_msg = await client.post(
@@ -246,7 +248,7 @@ async def test_core_v2_rule1_and_rule2_full_state_matrix(
             r_res1 = await client.post(f"/api/v1/sessions/{sid}/resume")
             r_res2 = await client.post(f"/api/v1/sessions/{sid}/resume")
             assert r_res1.status_code == 202 and r_res1.json()["resume_queued"] is True
-            assert r_res1.json()["status"] == "stopping"
+            assert r_res1.json()["stopping"] is True
             assert r_res2.status_code == 202 and r_res2.json()["resume_queued"] is True
 
             # Release stop -> queued resume begins automatically and enters STARTING.
@@ -396,10 +398,10 @@ async def test_legacy_rule2_resume_while_stopping_queues_and_recovers(
             assert r_msg.status_code == 409
             assert r_msg.json()["detail"]["code"] == "session_stopping"
 
-            # Resume while stopping queues and returns 202.
+            # Resume while stopping queues and returns 202 with stopping=True.
             r_res = await http_client.post("/api/v1/sessions/leg-1/resume")
             assert r_res.status_code == 202
-            assert r_res.json()["status"] == "stopping"
+            assert r_res.json()["stopping"] is True
             assert r_res.json()["resume_queued"] is True
 
             # Release stop -> queued resume runs after stop completes!
@@ -597,3 +599,243 @@ def test_cooperative_stop_continues_provider_stop_on_session_stopping() -> None:
     assert res["outcome"] == "stopped"
     assert res["acknowledged"] is False
     assert c.stopped_calls == [("s-1", False, True)]
+
+
+@pytest.mark.asyncio
+async def test_core_v2_interrupted_queued_resume_preserves_newer_resume_b(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, facade, transport, _drivers = await _build_v2_app(tmp_path, monkeypatch)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://bridge",
+        ) as client:
+            view = await facade.start_session(
+                SpawnTarget(type="local", cwd=str(tmp_path)), session_id="v2-interrupt-b"
+            )
+            sid = view.session_id
+
+            # Stop A -> Resume A begins launching and pauses at transport.launch.
+            transport.stop_entered = asyncio.Event()
+            transport.stop_gate = asyncio.Event()
+            stop_a = asyncio.create_task(facade.stop_session(sid, reap_host=True))
+            await asyncio.wait_for(transport.stop_entered.wait(), timeout=2.0)
+
+            launch_a_entered = asyncio.Event()
+            launch_a_gate = asyncio.Event()
+            transport.launch_entered = launch_a_entered
+            transport.launch_gate = launch_a_gate
+            assert (await client.post(f"/api/v1/sessions/{sid}/resume")).status_code == 202
+
+            transport.stop_gate.set()
+            await stop_a
+            await asyncio.wait_for(launch_a_entered.wait(), timeout=2.0)
+
+            # While Resume A is mid-launch, Stop B arrives and blocks on stop_host (waiting on launch_a).
+            # Then Resume B arrives while Stop B is stopping and refreshes intent!
+            transport.stop_entered = asyncio.Event()
+            transport.stop_gate = asyncio.Event()
+            stop_b = asyncio.create_task(facade.stop_session(sid, reap_host=True))
+            await asyncio.sleep(0)
+            r_res_b = await client.post(f"/api/v1/sessions/{sid}/resume")
+            assert r_res_b.status_code == 202 and r_res_b.json()["resume_queued"] is True
+
+            # Unblock Launch A (invalidated by Stop B) and Stop B; Resume B MUST execute and land IDLE!
+            transport.launch_entered = None
+            transport.launch_gate = None
+            launch_a_gate.set()
+            transport.stop_gate.set()
+            await stop_b
+
+            for _ in range(150):
+                st = await client.get(f"/api/v1/sessions/{sid}")
+                if st.json()["status"] == "idle" and st.json()["stopping"] is False:
+                    break
+                await asyncio.sleep(0.02)
+            st_final = (await client.get(f"/api/v1/sessions/{sid}")).json()
+            assert st_final["status"] == "idle"
+            assert st_final["stopping"] is False
+    finally:
+        await facade.shutdown_core_v2()
+        facade._legacy.db.close()
+
+
+@pytest.mark.asyncio
+async def test_core_v2_queued_resume_revalidates_stop_seq_after_hosting_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, facade, transport, _drivers = await _build_v2_app(tmp_path, monkeypatch)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://bridge",
+        ) as client:
+            view = await facade.start_session(
+                SpawnTarget(type="local", cwd=str(tmp_path)), session_id="v2-policy-fence"
+            )
+            sid = view.session_id
+
+            # Stop A -> Resume A queued.
+            transport.stop_entered = asyncio.Event()
+            transport.stop_gate = asyncio.Event()
+            stop_a = asyncio.create_task(facade.stop_session(sid, reap_host=True))
+            await asyncio.wait_for(transport.stop_entered.wait(), timeout=2.0)
+            assert (await client.post(f"/api/v1/sessions/{sid}/resume")).status_code == 202
+
+            policy_entered = asyncio.Event()
+            policy_gate = asyncio.Event()
+            orig_policy = facade._check_hosting_policy
+
+            async def gated_policy(*args: Any, **kwargs: Any) -> None:
+                if kwargs.get("operation") == "resume":
+                    policy_entered.set()
+                    await policy_gate.wait()
+                await orig_policy(*args, **kwargs)
+
+            monkeypatch.setattr(facade, "_check_hosting_policy", gated_policy)
+
+            # Finish Stop A -> Resume A enters _check_hosting_policy and pauses.
+            launches_before = transport.launch_calls
+            transport.stop_gate.set()
+            await stop_a
+            await asyncio.wait_for(policy_entered.wait(), timeout=2.0)
+
+            # Stop B runs to completion while Resume A is paused in hosting policy!
+            transport.stop_entered = None
+            transport.stop_gate = None
+            await facade.stop_session(sid, reap_host=True)
+
+            # Release hosting policy -> Resume A MUST see stale stop_seq and NOT launch!
+            policy_gate.set()
+            await asyncio.sleep(0.05)
+            assert transport.launch_calls == launches_before
+            st = (await client.get(f"/api/v1/sessions/{sid}")).json()
+            assert st["status"] == "stopped"
+    finally:
+        await facade.shutdown_core_v2()
+        facade._legacy.db.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_waiting_stop_b_cancels_queued_resume_a(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock
+    from agent_bridge.session_manager import Session
+
+    db = Database(tmp_path / "legacy-stop-b.db")
+    mgr = SessionManager(db)
+    target = SpawnTarget(type="local", cwd=str(tmp_path))
+    session = Session("leg-b", "leg-b", target)
+    session.status = SessionStatus.IDLE
+    session.acp_session_id = "acp-leg-b"
+    stop_a_entered = asyncio.Event()
+    stop_a_gate = asyncio.Event()
+
+    async def slow_shutdown() -> None:
+        stop_a_entered.set()
+        await stop_a_gate.wait()
+
+    client = MagicMock()
+    client.is_running = True
+    client.has_active_background_tasks = False
+    client._prompt_in_flight = False
+    client.shutdown = AsyncMock(side_effect=slow_shutdown)
+    client.cancel_prompt = AsyncMock()
+    session.client = client
+    mgr._sessions["leg-b"] = session
+    db.create_session(
+        session_id="leg-b",
+        name="leg-b",
+        agent_name=None,
+        caller_id=None,
+        target_dir=str(tmp_path),
+        target_type="local",
+        status="idle",
+        now=1.0,
+        target_json=target.to_json(),
+        acp_session_id="acp-leg-b",
+    )
+
+    resumed_calls: list[str] = []
+
+    async def fake_resume_admitted(sid: str, *_a: Any, **_kw: Any) -> Session:
+        resumed_calls.append(sid)
+        session.status = SessionStatus.IDLE
+        return session
+
+    monkeypatch.setattr(hosting_policy, "require_session_hosting", AsyncMock(return_value=MagicMock()))
+    monkeypatch.setattr(mgr, "_resume_session_admitted", fake_resume_admitted)
+
+    try:
+        stop_a = asyncio.create_task(mgr.stop_session("leg-b"))
+        await asyncio.wait_for(stop_a_entered.wait(), timeout=2.0)
+
+        # Queue Resume A while Stop A holds _lifecycle_lock.
+        res_a = await mgr.resume_session("leg-b")
+        assert getattr(res_a, "resume_queued", False) is True
+
+        # Start Stop B waiting behind Stop A on _lifecycle_lock (NO Resume B!).
+        stop_b = asyncio.create_task(mgr.stop_session("leg-b"))
+        await asyncio.sleep(0)
+
+        stop_a_gate.set()
+        await asyncio.gather(stop_a, stop_b)
+        await asyncio.sleep(0.05)
+
+        assert resumed_calls == []
+        assert session.status is SessionStatus.STOPPED
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_idle_dead_client_with_backlog_recovers_on_queued_send(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock
+    from agent_bridge.session_manager import Session
+
+    db = Database(tmp_path / "legacy-idle-backlog.db")
+    mgr = SessionManager(db)
+    target = SpawnTarget(type="local", cwd=str(tmp_path))
+    session = Session("leg-idle", "leg-idle", target)
+    session.status = SessionStatus.IDLE
+    session.acp_session_id = "acp-leg-idle"
+    dead_client = MagicMock()
+    dead_client.is_running = False
+    session.client = dead_client
+    mgr._sessions["leg-idle"] = session
+    db.create_session(
+        session_id="leg-idle",
+        name="leg-idle",
+        agent_name=None,
+        caller_id=None,
+        target_dir=str(tmp_path),
+        target_type="local",
+        status="idle",
+        now=1.0,
+        target_json=target.to_json(),
+        acp_session_id="acp-leg-idle",
+    )
+    db.enqueue_prompt("leg-idle", "earlier-backlog", 1.0)
+
+    resumed_calls: list[str] = []
+
+    async def fake_resume(sid: str, *_a: Any, **_kw: Any) -> Session:
+        resumed_calls.append(sid)
+        return session
+
+    monkeypatch.setattr(mgr, "resume_session", fake_resume)
+    try:
+        res = await mgr.submit_or_queue_prompt("leg-idle", "new-queued")
+        assert res["queued"] is True
+        assert resumed_calls == ["leg-idle"]
+        assert db.count_pending_prompts("leg-idle") == 2
+    finally:
+        db.close()

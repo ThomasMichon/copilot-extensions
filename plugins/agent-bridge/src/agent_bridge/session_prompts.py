@@ -367,7 +367,7 @@ class _SessionPromptMixin:
             )
         if kick_session is not None:
             with resume_epoch(kick_session, epoch):
-                await self._kick_pending_drain(kick_session, allow_resume=False)
+                await self._kick_pending_drain(kick_session, allow_resume=not no_resume)
         return result
 
     async def _submit_or_queue_prompt_locked(
@@ -517,9 +517,14 @@ class _SessionPromptMixin:
         try:
             if session.status == SessionStatus.IDLE and self._client_running(session):
                 await self._drain_pending_prompts(session)
-            elif (allow_resume and session.status in (SessionStatus.STOPPED, SessionStatus.IDLE)
+            elif (allow_resume and not is_session_stopping(session)
+                    and (
+                        session.status == SessionStatus.IDLE
+                        or (session.status == SessionStatus.STOPPED and session.background_recovery_enabled)
+                    )
                     and session.acp_session_id):
-                # STOPPED, or IDLE with a disconnected client: its fenced
+                # IDLE with a disconnected client (or an already-recoverable session
+                # whose prior queue-recovery resume failed/restarted): its fenced
                 # recovery delivers what was queued behind the lost transport.
                 await self.resume_session(session.session_id)
         except TeardownRacedError:

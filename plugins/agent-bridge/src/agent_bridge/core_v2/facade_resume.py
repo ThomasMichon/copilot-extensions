@@ -9,8 +9,6 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
-from agent_bridge.session_status import SessionStatus
-
 from .actor import SessionActor, SessionState
 
 if TYPE_CHECKING:
@@ -24,6 +22,7 @@ class _QueuedResumeIntent:
     """Mutable latest queued-resume intent so a newer Resume refreshes target_seq."""
 
     target_seq: int
+    gen: int = 1
     permission_callback: Any | None = None
     drain: bool = True
 
@@ -165,27 +164,40 @@ class _FacadeResumeMixin:
             return "session_stopped"
         return None
 
+    def _check_resume_stop_fence(self, sid: str, expected_stop_seq: int | None) -> None:
+        if expected_stop_seq is None:
+            return
+        if self._is_stopping(sid) or self._stop_seqs().get(sid, 0) != expected_stop_seq:
+            from .actor_types import SessionStoppedError
+
+            raise SessionStoppedError(f"Session {sid!r} received a newer stop before resume launch")
+
     async def _execute_resume_v2(
         self,
         sid: str,
         *,
         permission_callback: Any | None = None,
         drain: bool = True,
+        expected_stop_seq: int | None = None,
     ) -> Any:
         facade = cast("CoreV2SessionFacade", self)
+        fence_seq = self._stop_seqs().get(sid, 0) if expected_stop_seq is None else expected_stop_seq
         facade._active_v2_starts += 1
         try:
             with self._starting_scope(sid):
                 record = facade._require_record(sid)
                 await facade._check_hosting_policy(record, operation="resume")
+                self._check_resume_stop_fence(sid, fence_seq)
                 if permission_callback is not None:
                     facade._permission_callbacks[sid] = permission_callback
                     facade._registry.merge_metadata(sid, {"requires_manual_permission": True})
                     record = facade._require_record(sid)
                 actor = await facade._ensure_actor_for_record(record)
+                self._check_resume_stop_fence(sid, fence_seq)
                 facade._sync_transport_permission_posture(sid)
                 was_connected = actor.driver is not None
                 await actor.ensure()
+                self._check_resume_stop_fence(sid, fence_seq)
                 newly_reattached = (not was_connected) and actor.reattached_host
                 driver = actor.driver
                 if permission_callback is not None and driver is not None:
@@ -202,6 +214,7 @@ class _FacadeResumeMixin:
                     actor,
                     adopt=bool(record.acp_session_id and newly_reattached),
                 )
+                self._check_resume_stop_fence(sid, fence_seq)
                 if newly_reattached and driver is not None:
                     client = getattr(driver, "acp_client", None)
                     if client is not None:
@@ -234,12 +247,14 @@ class _FacadeResumeMixin:
         if intent is None:
             intent = _QueuedResumeIntent(
                 target_seq=target_seq,
+                gen=1,
                 permission_callback=permission_callback,
                 drain=drain,
             )
             intents[sid] = intent
         else:
             intent.target_seq = target_seq
+            intent.gen += 1
             if permission_callback is not None:
                 intent.permission_callback = permission_callback
             intent.drain = intent.drain or drain
@@ -249,22 +264,32 @@ class _FacadeResumeMixin:
             async def _run(active_intent: _QueuedResumeIntent) -> None:
                 current = asyncio.current_task()
                 try:
-                    await self._wait_stop_settled(sid)
-                    if facade._closed or facade._is_draining():
+                    while True:
+                        await self._wait_stop_settled(sid)
+                        if facade._closed or facade._is_draining():
+                            return
+                        if facade._registry.get(sid) is None:
+                            return
+                        seen_gen = active_intent.gen
+                        seen_stop_seq = active_intent.target_seq
+                        if self._stop_seqs().get(sid, 0) != seen_stop_seq:
+                            if active_intent.gen != seen_gen:
+                                continue
+                            return
+                        try:
+                            await self._execute_resume_v2(
+                                sid,
+                                permission_callback=active_intent.permission_callback,
+                                drain=active_intent.drain,
+                                expected_stop_seq=seen_stop_seq,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            log.warning("Queued core_v2 resume after stop failed for %s: %s", sid, exc)
+                        if active_intent.gen != seen_gen:
+                            continue
                         return
-                    if facade._registry.get(sid) is None:
-                        return
-                    if self._stop_seqs().get(sid, 0) != active_intent.target_seq:
-                        return
-                    await self._execute_resume_v2(
-                        sid,
-                        permission_callback=active_intent.permission_callback,
-                        drain=active_intent.drain,
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    log.warning("Queued core_v2 resume after stop failed for %s: %s", sid, exc)
                 finally:
                     if tasks.get(sid) is current:
                         tasks.pop(sid, None)
@@ -276,6 +301,6 @@ class _FacadeResumeMixin:
             facade._drain_tasks.add(task)
             task.add_done_callback(facade._drain_tasks.discard)
         view = facade._view_from_record(facade._require_record(sid))
-        view.status = SessionStatus.STOPPING
+        view.stopping = True
         view.resume_queued = True
         return view

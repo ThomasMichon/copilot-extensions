@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -16,15 +17,34 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("agent-bridge.queued-resume")
 
+CAPABILITY = "state_gated_send_resume"
+
+_EXPECTED_STOP_SEQ: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "agent_bridge_queued_resume_expected_stop_seq",
+    default=None,
+)
+
 
 @dataclass
 class _LegacyResumeIntent:
     """Mutable latest queued-resume intent so a newer Resume refreshes target_seq."""
 
     target_seq: int
+    gen: int = 1
     permission_callback: Any | None = None
     drain: bool = True
     allow_recreate: bool = False
+
+
+def require_queued_resume_stop_seq(session: Any) -> None:
+    """Reject a queued resume inside the lifecycle lock if a newer stop arrived."""
+    expected = _EXPECTED_STOP_SEQ.get()
+    if expected is not None and int(getattr(session, "_stop_seq", 0)) != expected:
+        from .turn_admission import TeardownRacedError
+
+        raise TeardownRacedError(
+            f"Session {getattr(session, 'session_id', '')} received a newer stop before resume"
+        )
 
 
 def record_launch_refused(session: Any, exc: Any) -> None:
@@ -125,6 +145,7 @@ def queue_resume_after_stop(
     if intent is None:
         intent = _LegacyResumeIntent(
             target_seq=target_seq,
+            gen=1,
             permission_callback=permission_callback,
             drain=drain,
             allow_recreate=allow_recreate,
@@ -132,6 +153,7 @@ def queue_resume_after_stop(
         intents[sid] = intent
     else:
         intent.target_seq = target_seq
+        intent.gen += 1
         if permission_callback is not None:
             intent.permission_callback = permission_callback
         intent.drain = intent.drain or drain
@@ -142,25 +164,39 @@ def queue_resume_after_stop(
         async def _run(active_intent: _LegacyResumeIntent) -> None:
             current = asyncio.current_task()
             try:
-                await wait_stop_settled(session)
-                if manager.is_draining:
+                while True:
+                    await wait_stop_settled(session)
+                    if manager.is_draining:
+                        return
+                    if manager._sessions.get(sid) is not session:
+                        return
+                    seen_gen = active_intent.gen
+                    seen_stop_seq = active_intent.target_seq
+                    if int(getattr(session, "_stop_seq", 0)) != seen_stop_seq:
+                        if active_intent.gen != seen_gen:
+                            continue
+                        return
+                    if session.status != SessionStatus.STOPPED:
+                        if active_intent.gen != seen_gen:
+                            continue
+                        return
+                    tok = _EXPECTED_STOP_SEQ.set(seen_stop_seq)
+                    try:
+                        await manager.resume_session(
+                            sid,
+                            active_intent.permission_callback,
+                            drain=active_intent.drain,
+                            allow_recreate=active_intent.allow_recreate,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        log.warning("Queued resume after stop failed for %s: %s", sid, exc)
+                    finally:
+                        _EXPECTED_STOP_SEQ.reset(tok)
+                    if active_intent.gen != seen_gen:
+                        continue
                     return
-                if manager._sessions.get(sid) is not session:
-                    return
-                if int(getattr(session, "_stop_seq", 0)) != active_intent.target_seq:
-                    return
-                if session.status != SessionStatus.STOPPED:
-                    return
-                await manager.resume_session(
-                    sid,
-                    active_intent.permission_callback,
-                    drain=active_intent.drain,
-                    allow_recreate=active_intent.allow_recreate,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                log.warning("Queued resume after stop failed for %s: %s", sid, exc)
             finally:
                 if tasks.get(sid) is current:
                     tasks.pop(sid, None)
