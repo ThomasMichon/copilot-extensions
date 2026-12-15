@@ -517,7 +517,7 @@ def _construct(
         if runtime.fingerprint_source(tuple(copied)) != before:
             raise RuntimeError("Application inputs changed while copying the slot project")
         _verify_application_wheels(inputs, slot)
-        environment = _application_staging_environment(inputs.application, uv, base_python)
+        environment = _application_staging_environment(inputs.application, uv, base_python, slot=slot)
         command = (
             [
                 str(Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0"
