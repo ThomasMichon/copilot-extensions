@@ -464,25 +464,28 @@ class VectorTable:
     @source_read
     def pool_item_centroids(
         self,
-        chunk_to_item: dict[str, tuple[int, float]],
-        item_count: int,
+        chunk_to_item: dict[str, tuple[int, int, float]],
+        item_chunk_counts: list[int],
         *,
         strict: bool = False,
     ) -> dict[int, np.ndarray[Any, Any]]:
         """Stream all stored vectors once and pool per-item L2-normalized centroids.
 
         Replaces per-item ``get_vectors`` N+1 queries during offline clustering
-        without retaining every chunk vector simultaneously in RAM.
+        while preserving canonical chunk line-order float32 reduction parity
+        with ``_item_from_records``.
         """
-        if item_count <= 0 or not chunk_to_item:
+        from .item_repr import pool_vectors
+
+        if not item_chunk_counts or not chunk_to_item:
             return {}
         table = self._get_or_create_table()
+        out: dict[int, np.ndarray[Any, Any]] = {}
+        pending: dict[int, dict[int, tuple[float, np.ndarray[Any, Any]]]] = {}
         try:
             total = table.count_rows()
             if total == 0:
                 return {}
-            acc = np.zeros((item_count, self._dim), dtype=np.float32)
-            wsum = np.zeros(item_count, dtype=np.float64)
             scanned = 0
             query = table.search().select(["chunk_id", "vector"]).limit(total)
             to_batches = getattr(query, "to_batches", None)
@@ -509,25 +512,18 @@ class VectorTable:
                             raise RuntimeError(
                                 "Stored vector has invalid dimensions or values"
                             )
-                        row_idxs: list[int] = []
-                        item_idxs: list[int] = []
-                        weights: list[float] = []
                         for row_i, cid in enumerate(cids):
                             hit = chunk_to_item.get(cid)
                             if hit is not None:
-                                row_idxs.append(row_i)
-                                item_idxs.append(hit[0])
-                                weights.append(hit[1])
-                        if row_idxs:
-                            sub = mat[row_idxs]
-                            w_arr = np.asarray(weights, dtype=np.float32)
-                            idx_arr = np.asarray(item_idxs, dtype=np.intp)
-                            np.add.at(acc, idx_arr, sub * w_arr[:, None])
-                            np.add.at(wsum, idx_arr, w_arr.astype(np.float64))
+                                self._record_pooled_chunk(
+                                    hit, mat[row_i], item_chunk_counts,
+                                    pending, out, pool_vectors,
+                                )
                     else:
                         vecs = vec_col.to_pylist()
                         self._accumulate_py_vectors(
-                            cids, vecs, chunk_to_item, acc, wsum, strict=strict,
+                            cids, vecs, chunk_to_item, item_chunk_counts,
+                            pending, out, pool_vectors, strict=strict,
                         )
             else:
                 rows = query.to_list()
@@ -535,7 +531,8 @@ class VectorTable:
                 cids = [r.get("chunk_id") for r in rows]
                 vecs = [r.get("vector") for r in rows]
                 self._accumulate_py_vectors(
-                    cids, vecs, chunk_to_item, acc, wsum, strict=strict,
+                    cids, vecs, chunk_to_item, item_chunk_counts,
+                    pending, out, pool_vectors, strict=strict,
                 )
             if strict and scanned != total:
                 raise RuntimeError("Incomplete vector table scan")
@@ -545,23 +542,52 @@ class VectorTable:
             logger.warning("Bulk vector pooling scan failed", exc_info=True)
             return {}
 
-        out: dict[int, np.ndarray[Any, Any]] = {}
-        present = np.nonzero(wsum > 0)[0]
-        for idx in present.tolist():
-            centroid = (acc[idx] / np.float32(wsum[idx])).astype(np.float32)
-            norm = float(np.linalg.norm(centroid))
-            if norm > 0:
-                centroid = centroid / norm
-            out[idx] = centroid
+        for item_idx, slots in pending.items():
+            ordered = [slots[pos] for pos in sorted(slots)]
+            out[item_idx] = pool_vectors(
+                np.vstack([v for _w, v in ordered]),
+                np.asarray([w for w, _v in ordered], dtype=np.float32),
+            )
         return out
+
+    @staticmethod
+    def _record_pooled_chunk(
+        hit: tuple[int, int, float],
+        vec: np.ndarray[Any, Any],
+        item_chunk_counts: list[int],
+        pending: dict[int, dict[int, tuple[float, np.ndarray[Any, Any]]]],
+        out: dict[int, np.ndarray[Any, Any]],
+        pool_fn: Any,
+    ) -> None:
+        item_idx, pos, weight = hit
+        expected = item_chunk_counts[item_idx]
+        if expected == 1:
+            out[item_idx] = pool_fn(
+                vec.reshape(1, -1), np.asarray([weight], dtype=np.float32),
+            )
+            return
+        slots = pending.get(item_idx)
+        if slots is None:
+            slots = {}
+            pending[item_idx] = slots
+        slots[pos] = (weight, vec.copy())
+        if len(slots) == expected:
+            del pending[item_idx]
+            ordered = [slots[p] for p in sorted(slots)]
+            out[item_idx] = pool_fn(
+                np.vstack([v for _w, v in ordered]),
+                np.asarray([w for w, _v in ordered], dtype=np.float32),
+            )
 
     def _accumulate_py_vectors(
         self,
         cids: list[Any],
         vecs: list[Any],
-        chunk_to_item: dict[str, tuple[int, float]],
-        acc: np.ndarray[Any, Any],
-        wsum: np.ndarray[Any, Any],
+        chunk_to_item: dict[str, tuple[int, int, float]],
+        item_chunk_counts: list[int],
+        pending: dict[int, dict[int, tuple[float, np.ndarray[Any, Any]]]],
+        out: dict[int, np.ndarray[Any, Any]],
+        pool_fn: Any,
         *,
         strict: bool,
     ) -> None:
@@ -577,9 +603,9 @@ class VectorTable:
                 continue
             hit = chunk_to_item.get(cid)
             if hit is not None:
-                item_idx, weight = hit
-                acc[item_idx] += arr * np.float32(weight)
-                wsum[item_idx] += weight
+                self._record_pooled_chunk(
+                    hit, arr, item_chunk_counts, pending, out, pool_fn,
+                )
 
     # -- maintenance ---------------------------------------------------------
 

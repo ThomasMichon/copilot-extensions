@@ -146,3 +146,48 @@ def test_build_clusters_medoid_near_tie_matches_across_block_sizes() -> None:
     assert len(dense) == len(tiled) == 1
     assert tiled[0].members[0].file_path == dense[0].members[0].file_path
     assert tiled[0].members[0].file_path == "item_0000.md"
+
+
+def test_iter_item_representations_preserves_canonical_line_order_pooling(
+    tmp_path: Path,
+) -> None:
+    """Out-of-order inserts and unchanged-chunk re-upserts match _item_from_records."""
+    config = IndexConfig(
+        data_dir=tmp_path / "data",
+        model_profiles={
+            "small": ModelProfile("small", "fixture-model", dim=2, table_name="vectors_small"),
+        },
+        cluster_enabled=True,
+    )
+    config.ensure_dirs()
+    store = MultiModelStore(config.lance_dir)
+    for profile in config.model_profiles.values():
+        store.register_model(profile)
+
+    # Equal-weight vectors whose float32 sum is order-sensitive:
+    # ([1,0] + [-1,0]) + [1e-8,1] + [0,-1] -> [1e-8, 0] -> normalized [1, 0],
+    # whereas scanning [-1,0] last cancels [1e-8, 0] in float32 -> zero vector.
+    c1 = Chunk("l1", "order.md", "text", "markdown", 1, 1, "git:sample")
+    c2 = Chunk("l2", "order.md", "text", "markdown", 2, 2, "git:sample")
+    c3 = Chunk("l3", "order.md", "text", "markdown", 3, 3, "git:sample")
+    c4 = Chunk("l4", "order.md", "text", "markdown", 4, 4, "git:sample")
+    v1 = np.array([1.0, 0.0], dtype=np.float32)
+    v2 = np.array([-1.0, 0.0], dtype=np.float32)
+    v3 = np.array([1e-8, 1.0], dtype=np.float32)
+    v4 = np.array([0.0, -1.0], dtype=np.float32)
+
+    # Case 1: out-of-order insertion (c2 inserted last in table-scan order).
+    store.upsert("small", [c1, c3, c4, c2], np.vstack([v1, v3, v4, v2]))
+    ref = store.item_representation("git:sample", "order.md", strict=True)
+    bulk = list(store.iter_item_representations(strict=True))
+    assert ref is not None and len(bulk) == 1
+    assert np.array_equal(bulk[0].centroids["small"], ref.centroids["small"])
+    assert np.allclose(bulk[0].centroids["small"], np.array([1.0, 0.0], dtype=np.float32))
+
+    # Case 2: unchanged-chunk re-upsert moving c2 to the tail of the vector table.
+    store.upsert_vectors("small", [c2], np.vstack([v2]))
+    ref2 = store.item_representation("git:sample", "order.md", strict=True)
+    bulk2 = list(store.iter_item_representations(strict=True))
+    assert ref2 is not None and len(bulk2) == 1
+    assert np.array_equal(bulk2[0].centroids["small"], ref2.centroids["small"])
+    assert np.allclose(bulk2[0].centroids["small"], np.array([1.0, 0.0], dtype=np.float32))

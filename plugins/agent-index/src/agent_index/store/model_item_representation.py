@@ -119,14 +119,17 @@ class _ItemRepresentationMixin:
         if not grouped:
             return
         keys = sorted(grouped)
-        chunk_to_item: dict[str, tuple[int, float]] = {}
+        item_chunk_counts = [len(grouped[key]) for key in keys]
+        chunk_to_item: dict[str, tuple[int, int, float]] = {}
         for idx, key in enumerate(keys):
-            for cid, _chash, lstart, lend in grouped[key]:
-                chunk_to_item[cid] = (idx, float(max(lend - lstart + 1, 1)))
+            for pos, (cid, _chash, lstart, lend) in enumerate(grouped[key]):
+                chunk_to_item[cid] = (idx, pos, float(max(lend - lstart + 1, 1)))
 
         item_centroids: list[dict[str, np.ndarray[Any, Any]]] = [{} for _ in keys]
         for model_id, vt in self._vector_tables.items():
-            pooled = vt.pool_item_centroids(chunk_to_item, len(keys), strict=strict)
+            pooled = vt.pool_item_centroids(
+                chunk_to_item, item_chunk_counts, strict=strict,
+            )
             for idx, centroid in pooled.items():
                 item_centroids[idx][model_id] = centroid
 
