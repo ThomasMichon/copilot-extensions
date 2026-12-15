@@ -753,11 +753,13 @@ def prune_backups(
     retain_retired_seconds: float = DEFAULT_RETAIN_SECONDS,
     protect: tuple[Path, ...] = (),
     now: float | None = None,
-) -> None:
-    """Prune excess sibling rollback backups while keeping recent and protected snapshots."""
+) -> dict[str, list[str]]:
+    """Prune excess sibling rollback backups while keeping recent, leased, and protected snapshots."""
+    pruned_backups: list[str] = []
+    kept_backups: list[str] = []
     root = backups_root(output)
     if not root.is_dir() or root.is_symlink():
-        return
+        return {"pruned_backups": pruned_backups, "kept_backups": kept_backups}
     current_time = time.time() if now is None else now
     protected: set[str] = set()
     for item in protect:
@@ -789,21 +791,43 @@ def prune_backups(
         ):
             continue
         candidates.append((info.st_mtime, entry))
-    # Newest first so retain_count always preserves the most recent rollback targets.
+    # Newest first so retain_count always preserves the most recent unprotected rollback targets.
     candidates.sort(key=lambda item: (item[0], item[1].name), reverse=True)
-    for index, (mtime, entry) in enumerate(candidates):
-        if index < max(0, retain_count):
-            continue
-        if current_time - mtime < retain_retired_seconds:
-            continue
+    unprotected_kept = 0
+    for mtime, entry in candidates:
         try:
             norm = os.path.normcase(os.path.normpath(str(entry.resolve())))
         except OSError:
+            kept_backups.append(entry.name)
             continue
         if norm in protected:
+            kept_backups.append(entry.name)
             continue
-        _remove_entry(entry)
+        if unprotected_kept < max(0, retain_count):
+            unprotected_kept += 1
+            kept_backups.append(entry.name)
+            continue
+        if retain_retired_seconds > 0 and current_time - mtime < retain_retired_seconds:
+            kept_backups.append(entry.name)
+            continue
+        lease_path = footprint_rw_lock_path(entry)
+        removed = False
+        with _try_exclusive_lease(lease_path) as exclusive:
+            if not exclusive:
+                kept_backups.append(entry.name)
+                continue
+            _remove_entry(entry)
+            removed = not os.path.lexists(entry)
+        if removed:
+            pruned_backups.append(entry.name)
+            try:
+                lease_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        else:
+            kept_backups.append(entry.name)
     try:
         root.rmdir()
     except OSError:
         pass
+    return {"pruned_backups": pruned_backups, "kept_backups": kept_backups}
