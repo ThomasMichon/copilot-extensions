@@ -67,6 +67,23 @@ def test_format_tab_title_encodes_machine_codename_id_disposition_and_pulse() ->
     )
     assert ts_no_codename == f"caa1 [node-b/lin] {terminal_bridge.GLYPH_CLEAN} node-b-linux-20261019-222428-caa1"
 
+    # 32-hex sibling (-k) timestamped ID from a long hostname uses suffix-stripped 4-hex prefix
+    # and keeps ID-first layout even when exceeding _MAX_TAB_TITLE_LEN.
+    ts32_sib = "development-server-01-linux-20261214-120000-0123456789abcdef0123456789abcdef-k"
+    _, id4_32 = terminal_bridge.derive_codename_and_id4(ts32_sib)
+    assert id4_32 == "cdef"
+    ts32_stable = terminal_bridge.format_stable_tab_title(ts32_sib, machine="development-server-01", env="linux")
+    assert ts32_stable.startswith("cdef [") and ts32_stable.endswith(ts32_sib)
+    ts32_title = terminal_bridge.format_tab_title(
+        machine="development-server-01",
+        env="linux",
+        worktree_id=ts32_sib,
+        codename="steady-bracket",
+        dirty=True,
+    )
+    assert len(ts32_title) > terminal_bridge._MAX_TAB_TITLE_LEN
+    assert ts32_title.startswith("cdef [") and ts32_title.endswith(ts32_sib)
+
     long_wt = "extremely-long-codename-" + ("x" * 100) + "-abcd"
     long_title = terminal_bridge.format_tab_title(
         machine="very-long-workstation-name",

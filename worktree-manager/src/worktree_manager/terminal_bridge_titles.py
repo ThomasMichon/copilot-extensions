@@ -53,7 +53,7 @@ def derive_codename_and_id4(worktree_id: str, codename: str = "") -> tuple[str, 
     if len(parts) == 2 and len(parts[1]) == 4 and all(c in "0123456789abcdefABCDEF" for c in parts[1]):
         derived_codename = codename.strip() or parts[0]
         return derived_codename, parts[1].lower()
-    return (codename.strip() or wt), wt[-4:] if len(wt) >= 4 else wt
+    return (codename.strip() or base), base[-4:].lower() if len(base) >= 4 else base.lower()
 
 
 def disposition_glyph(
@@ -141,9 +141,7 @@ def format_tab_title(
                 with_codename = f"{id4} {extra_codename} {tag}{tail} {wt}".strip()
                 if len(with_codename) <= _MAX_TAB_TITLE_LEN:
                     return with_codename
-            compact_ts = f"{id4} {tag}{tail} {wt}".strip()
-            if len(compact_ts) <= _MAX_TAB_TITLE_LEN:
-                return compact_ts
+            return f"{id4} {tag}{tail} {wt}".strip()
     base_title = f"{wt} {tag}{tail}".strip()
     if extra_codename and extra_codename not in wt:
         candidate = f"{wt} {extra_codename} {tag}{tail}".strip()
