@@ -322,13 +322,15 @@ def test_retire_superseded_predecessor_enforces_pid_birth_and_token_identity(
         assert stopped == []
 
 
+@pytest.mark.parametrize("child_state", ["running", "bound"])
 @pytest.mark.parametrize("child_stop_ok", [True, False])
 def test_retire_superseded_predecessor_retires_attributable_registration_children(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, child_stop_ok: bool,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, child_state: str, child_stop_ok: bool,
 ) -> None:
     """Fallback retirement must stop the predecessor first and then retire its
-    natively-attributed agent-dispatch-registration children (without touching
-    children belonging to another launcher), failing closed if a child survives."""
+    natively-attributed agent-dispatch-registration children (including cold-starting
+    'bound' children, without touching children belonging to another launcher),
+    failing closed if a child survives."""
     from agent_dispatch import companion, source_start, supervisor_source
     from agent_procutil import _daemon_instance_identity, daemon_instances
 
@@ -346,7 +348,7 @@ def test_retire_superseded_predecessor_retires_attributable_registration_childre
         {
             "instance_id": owned_id,
             "service": "agent-dispatch-registration",
-            "state": "running",
+            "state": child_state,
             "launcher_pid": "700",
             "launcher_birth": "old-birth",
             "pid": "801",
@@ -385,3 +387,84 @@ def test_retire_superseded_predecessor_retires_attributable_registration_childre
     assert result is child_stop_ok
     assert stopped == [(700, "old-birth", True), (801, "child-birth-1", True)]
     assert cleaned == ([owned_id] if child_stop_ok else [])
+
+
+def test_acquire_candidate_gates_admission_while_dead_predecessor_child_survives(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Interleaving regression: even if the predecessor already exited and released
+    its singleton lock, acquire_candidate must release the lock and wait without
+    calling admitted() while an attributable registration child is still alive."""
+    from agent_dispatch import supervisor_source
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+    from agent_procutil import _daemon_instance_identity, daemon_instances
+
+    version = "1.2.3+source." + "a" * 40 + "." + "b" * 16 + ".profile." + "c" * 16
+    registry = tmp_path / "registry"
+    lock = _Lock(granted=True)
+    daemon = SupervisorDaemon(
+        _StubClient(), "host", launcher=_NoopLauncher(), lock=lock, poll_interval=30.0,
+    )
+    sleeps: list[float] = []
+    daemon.sleep = sleeps.append
+    monkeypatch.setattr(daemon, "_recheck_governance", lambda _stage: {"status": "ready"})
+
+    child_alive = [True]
+    releases = [0]
+    original_release = daemon.release_singleton
+
+    def track_release() -> None:
+        releases[0] += 1
+        original_release()
+        # Simulate fallback retirement finishing the child after first gated retry.
+        child_alive[0] = False
+
+    monkeypatch.setattr(daemon, "release_singleton", track_release)
+    monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _root: [{
+        "instance_id": "c" * 32,
+        "service": "agent-dispatch-registration",
+        "state": "bound",
+        "runtime_root": str(tmp_path),
+        "launcher_pid": "700",
+        "launcher_birth": "old-birth",
+        "pid": "801",
+        "birth": "child-birth-1",
+    }])
+
+    def fake_identity_state(pid: int, _birth: str) -> str:
+        if pid == 700:
+            return "dead"
+        return "matching" if child_alive[0] else "dead"
+
+    monkeypatch.setattr(_daemon_instance_identity, "identity_state", fake_identity_state)
+
+    admitted_calls: list[bool] = []
+
+    class _Admission:
+        def __init__(self) -> None:
+            self.root = tmp_path
+            self.version = version
+            self.record = {"registry_root": str(registry)}
+
+        def prepare(self, _daemon: Any) -> None:
+            pass
+
+        def check_selection(self) -> None:
+            pass
+
+        def check(self) -> None:
+            pass
+
+        def probe(self) -> None:
+            pass
+
+        def admitted(self) -> None:
+            assert child_alive[0] is False
+            admitted_calls.append(True)
+
+    assert supervisor_source.acquire_candidate(
+        daemon, _Admission(), once=False, single_instance=True,
+    ) is True
+    assert releases[0] == 1
+    assert sleeps == [0.5]
+    assert admitted_calls == [True]

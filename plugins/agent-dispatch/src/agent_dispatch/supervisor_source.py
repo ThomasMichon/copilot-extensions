@@ -226,6 +226,61 @@ class CandidateAdmission:
             delete_owned_file(path, identity)
 
 
+def _predecessor_registration_children_settled(admission: Any) -> bool:
+    """True when no orphaned registration child from a dead predecessor remains live."""
+    from agent_procutil._daemon_instance_identity import identity_state
+    from agent_procutil.daemon_instances import inspect_instances
+
+    record = getattr(admission, "record", None)
+    raw_registry = record.get("registry_root") if isinstance(record, dict) else None
+    if not isinstance(raw_registry, str) or not raw_registry:
+        return True
+    registry_root = Path(raw_registry)
+    if not registry_root.is_absolute():
+        return True
+    try:
+        rows = inspect_instances(registry_root)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    for row in rows:
+        if (
+            row.get("service") != "agent-dispatch-registration"
+            or row.get("state") not in {"running", "bound", "starting", "reserved"}
+        ):
+            continue
+        raw_root = row.get("runtime_root")
+        if not isinstance(raw_root, str) or not raw_root:
+            continue
+        try:
+            if not Path(raw_root).samefile(admission.root):
+                continue
+        except OSError:
+            continue
+        launcher_pid_raw = row.get("launcher_pid", "")
+        launcher_birth = row.get("launcher_birth")
+        try:
+            launcher_pid = int(launcher_pid_raw)
+        except (TypeError, ValueError):
+            continue
+        if launcher_pid <= 0 or launcher_pid == os.getpid() or not isinstance(launcher_birth, str) or not launcher_birth:
+            continue
+        if identity_state(launcher_pid, launcher_birth) not in {"dead", "reused"}:
+            continue
+        if row.get("state") in {"starting", "reserved"}:
+            return False
+        raw_child_pid = row.get("pid", "")
+        child_birth = row.get("birth")
+        try:
+            child_pid = int(raw_child_pid)
+        except (TypeError, ValueError):
+            return False
+        if child_pid <= 0 or not isinstance(child_birth, str) or not child_birth:
+            return False
+        if identity_state(child_pid, child_birth) not in {"dead", "reused"}:
+            return False
+    return True
+
+
 def acquire_candidate(
     daemon: Any, admission: Any, *, once: bool, single_instance: bool,
 ) -> bool:
@@ -252,6 +307,12 @@ def acquire_candidate(
         verdict = daemon._recheck_governance("source-passive-admission")
         if verdict is None or verdict.get("status") == "ready":
             if daemon.acquire_singleton():
+                if not _predecessor_registration_children_settled(admission):
+                    daemon.release_singleton()
+                    daemon.sleep(backoff)
+                    waited_since_full_check += backoff
+                    backoff = min(backoff * 2.0, max_backoff)
+                    continue
                 try:
                     admission.check()
                     admission.probe()
@@ -767,10 +828,13 @@ def _retire_predecessor_registration_children(
     for row in rows:
         if (
             row.get("service") != "agent-dispatch-registration"
-            or row.get("state") != "running"
+            or row.get("state") not in {"running", "bound", "starting", "reserved"}
             or row.get("launcher_pid") != str(holder_pid)
             or row.get("launcher_birth") != holder_birth
         ):
+            continue
+        if row.get("state") in {"starting", "reserved"}:
+            all_retired = False
             continue
         raw_pid = row.get("pid", "")
         child_birth = row.get("birth")
