@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .footprint_migration_cmd_unwrap import unwrap_cmd_launcher as _unwrap_cmd_launcher
 from .footprint_migration_process_env import (
     read_process_context as read_process_context,
     read_process_env as read_process_env,
@@ -42,7 +43,13 @@ from .footprint_migration_processes import (
     _unwrap_shell_script,
     _unwrap_uv_run,
 )
-from .footprint_migration_state import build_map, suite_root
+from .footprint_migration_state import (
+    _ROOT_RUNTIME,
+    _ROOT_SCAFFOLDING,
+    build_map,
+    excluded as _is_excluded_name,
+    suite_root,
+)
 
 ContextReader = Callable[[ProcessInfo], tuple[Mapping[str, str], int] | None]
 EnvReader = Callable[[ProcessInfo], Mapping[str, str] | None]
@@ -88,14 +95,6 @@ _MCP_GLOBAL_VALUED = frozenset({"--log-level"})
 _MCP_BRIDGE_VALUED = frozenset({"--config", "--session-owner-pid", "--session-owner-birth"})
 _MCP_FORWARD_VALUED = _MCP_BRIDGE_VALUED | frozenset({"--socket"})
 _CONFIG_EXTS = (".yaml", ".yml", ".json")
-
-_CMD_FLAGS = frozenset({
-    "/d", "/s", "/q", "/a", "/u",
-    "/e:on", "/e:off", "/f:on", "/f:off", "/v:on", "/v:off",
-})
-_CMD_UNSAFE = re.compile(r"[&|<>()%!^;\r\n]")
-_CMD_HEAD = re.compile(r'\s*(?:"[^"]*"|\S+)')
-_CMD_FLAG_TOKEN = re.compile(r"\s*(\S+)")
 
 
 def _shell_script(launch: _Launch) -> str | None:
@@ -168,106 +167,6 @@ def _leading_verb_and_rest(
             return None
         return token, tuple(args[index + 1 :])
     return None
-
-
-def _strip_cmd_outer_quotes(payload: str) -> str | None:
-    """Strip one ``cmd.exe /c`` outer quote pair while preserving inner quoted tokens."""
-    if len(payload) < 2 or payload[0] != '"' or payload[-1] != '"':
-        return payload
-    inner = payload[1:-1]
-    if '\\"' in inner:
-        if '"' in inner.replace('\\"', ""):
-            return None
-        return inner.replace('\\"', '"')
-    if '"' not in inner:
-        return inner
-    if inner.startswith('"') and inner.count('"') % 2 == 0:
-        return inner
-    return payload
-
-
-def _tokenize_quoted(text: str) -> list[str] | None:
-    """Split a single command string on whitespace, honoring ``"..."``; ``None`` if unbalanced."""
-    tokens: list[str] = []
-    current: list[str] = []
-    in_quotes = False
-    started = False
-    for char in text:
-        if char == '"':
-            in_quotes = not in_quotes
-            started = True
-        elif char.isspace() and not in_quotes:
-            if started:
-                tokens.append("".join(current))
-                current = []
-                started = False
-        else:
-            current.append(char)
-            started = True
-    if in_quotes:
-        return None
-    if started:
-        tokens.append("".join(current))
-    return tokens
-
-
-def _split_cmd_payload(payload: str) -> list[str] | None:
-    stripped = payload.strip()
-    if not stripped or _CMD_UNSAFE.search(stripped) is not None:
-        return None
-    unwrapped = _strip_cmd_outer_quotes(stripped)
-    if unwrapped is None:
-        return None
-    tokens = _tokenize_quoted(unwrapped)
-    return tokens if tokens else None
-
-
-def _unwrap_cmd_launcher(
-    process: ProcessInfo, launch: _Launch,
-) -> tuple[str | None, tuple[str, ...]]:
-    """Unwrap a single-command ``cmd.exe /c <launcher> ...`` invocation, rejecting compounds."""
-    if _stem(launch.argv0) != "cmd" or launch.module is not None or launch.script is not None:
-        return None, ()
-    if process.argv:
-        args = process.argv[1:]
-        index = 0
-        while index < len(args):
-            lowered = args[index].casefold()
-            if lowered == "/c":
-                rest = args[index + 1 :]
-                if not rest or any(_CMD_UNSAFE.search(token) is not None for token in rest):
-                    return None, ()
-                if len(rest) == 1:
-                    tokens = _split_cmd_payload(rest[0])
-                    if not tokens:
-                        return None, ()
-                    return tokens[0], tuple(tokens[1:])
-                return rest[0], tuple(rest[1:])
-            if lowered in _CMD_FLAGS:
-                index += 1
-                continue
-            return None, ()
-        return None, ()
-    cmdline = process.cmdline or ""
-    head = _CMD_HEAD.match(cmdline)
-    if head is None:
-        return None, ()
-    position = head.end()
-    while position < len(cmdline):
-        match = _CMD_FLAG_TOKEN.match(cmdline, position)
-        if match is None:
-            return None, ()
-        flag = match.group(1).casefold()
-        position = match.end()
-        if flag == "/c":
-            tokens = _split_cmd_payload(cmdline[position:])
-            if not tokens:
-                return None, ()
-            return tokens[0], tuple(tokens[1:])
-        if flag in _CMD_FLAGS:
-            continue
-        return None, ()
-    return None, ()
 
 
 def _command_errors_mcp_args(launch: _Launch) -> Sequence[str] | None:
@@ -501,7 +400,11 @@ def _catalog_cache_is_stateless(
     if cache is True:
         enabled, raw_path = True, None
     elif isinstance(cache, dict):
-        enabled = bool(cache.get("enabled", False))
+        # Match agent_mcp.resilience_config.parse_catalog_cache(): mapping defaults enabled=True.
+        raw_enabled = cache.get("enabled", True)
+        if not isinstance(raw_enabled, bool):
+            return False
+        enabled = raw_enabled
         raw_path = cache.get("path")
     else:
         return False
@@ -717,6 +620,7 @@ class HostedSessionCache:
         self._backoffs: dict[tuple[Any, ...], _BackoffEntry] = {}
         self._contexts: dict[tuple[int, int | None], _ContextEntry] = {}
         self._default_roots: dict[str, tuple[Path, ...]] = {}
+        self._observed_dirs: set[str] = set()
 
     def _evict_if_full(self, mapping: dict[Any, Any]) -> None:
         if len(mapping) >= self._max_entries:
@@ -803,7 +707,7 @@ class HostedSessionCache:
             if _stat_fingerprint(entry.watched_paths) == entry.fingerprint:
                 return entry.verdict and entry.max_mtime_ns < started_epoch_ns
         verdict, watched, resolved, max_mtime_ns = _evaluate_mcp_bridge(
-            target, profile_home, mcp_homes, roots,
+            target, profile_home, mcp_homes, roots, observed_dirs=self._observed_dirs,
         )
         if not resolved:
             self._record_backoff(backoff_key, now)
@@ -837,23 +741,82 @@ class HostedSessionCache:
         )
 
 
-def _declaration_mtime_and_ancestor(path: Path) -> tuple[int, Path]:
-    """Return ``(mtime_ns, existing_path)`` using nearest existing ancestor when absent.
+def _is_non_state_root_entry(name: str) -> bool:
+    folded = name.casefold()
+    return (
+        _is_excluded_name(name)
+        or folded in _ROOT_SCAFFOLDING
+        or folded in _ROOT_RUNTIME
+        or folded.startswith((".ensure", "venv.legacy-", "current.legacy-"))
+    )
 
-    Preserves removal/rename evidence when ``overrides/`` or a canonical bridge
-    directory is deleted after process startup.
+
+def _parent_mtime_explained_by_runtime_writes(ancestor: Path, ancestor_mtime: int) -> bool:
+    """Whether ``ancestor``'s mtime is explained by an excluded runtime/staging child entry."""
+    try:
+        entries = list(os.scandir(ancestor))
+    except OSError:
+        return False
+    for entry in entries:
+        if not _is_non_state_root_entry(entry.name):
+            continue
+        try:
+            if entry.stat(follow_symlinks=False).st_mtime_ns >= ancestor_mtime:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _declaration_mtime_and_watch(
+    path: Path, *, allow_runtime_parent_writes: bool = False, observed_dirs: set[str] | None = None,
+) -> tuple[int, list[Path]]:
+    """Return ``(mtime_ns, watched_paths)`` preserving deleted-directory evidence.
+
+    When ``path`` exists, its own ``st_mtime_ns`` is authoritative (and recorded
+    in ``observed_dirs`` so any subsequent removal fails closed). When ``path``
+    is absent, its nearest existing ancestor is inspected; for an application
+    root (``overrides/``), an ancestor mtime explained solely by excluded
+    runtime/cache/staging children (``serve.log``, ``catalog-cache``,
+    ``current-version``, ``versions``) is not mistaken for a deleted override.
     """
-    current = path
+    norm = _norm_path(path)
+    try:
+        mtime = path.stat().st_mtime_ns
+        if observed_dirs is not None:
+            observed_dirs.add(norm)
+        return mtime, [path]
+    except FileNotFoundError:
+        if observed_dirs is not None and norm in observed_dirs:
+            return sys.maxsize, [path]
+    except OSError:
+        return sys.maxsize, [path]
+
+    current = path.parent
+    if allow_runtime_parent_writes:
+        try:
+            ancestor_mtime = current.stat().st_mtime_ns
+        except FileNotFoundError:
+            # The application root itself does not exist (e.g. an un-staged incoming
+            # app root); watch it so later creation invalidates the cache.
+            return -1, [path, current]
+        except OSError:
+            return sys.maxsize, [path]
+        watched = [path, current]
+        if _parent_mtime_explained_by_runtime_writes(current, ancestor_mtime):
+            return -1, watched
+        return ancestor_mtime, watched
+
     while True:
         try:
-            return current.stat().st_mtime_ns, current
+            return current.stat().st_mtime_ns, [path, current]
         except FileNotFoundError:
             parent = current.parent
             if parent == current:
-                return sys.maxsize, current
+                return sys.maxsize, [path]
             current = parent
         except OSError:
-            return sys.maxsize, current
+            return sys.maxsize, [path]
 
 
 def _evaluate_mcp_bridge(
@@ -861,6 +824,8 @@ def _evaluate_mcp_bridge(
     profile_home: Path,
     mcp_homes: Sequence[Path],
     migrated_roots: Sequence[Path],
+    *,
+    observed_dirs: set[str] | None = None,
 ) -> tuple[bool, list[Path], bool, int]:
     """Return ``(is_stateless, watched_paths, target_resolved, max_declaration_mtime_ns)``."""
     candidates, watched_dirs, startup_dirs = _resolve_mcp_config_candidates(
@@ -871,14 +836,19 @@ def _evaluate_mcp_bridge(
     override_dirs = [mcp_home / "overrides" for mcp_home in mcp_homes]
     watched: list[Path] = [*watched_dirs, *override_dirs]
     max_mtime = -1
-    for dir_path in (*startup_dirs, *override_dirs):
-        mtime, existing = _declaration_mtime_and_ancestor(dir_path)
+    for dir_path in startup_dirs:
+        mtime, extra = _declaration_mtime_and_watch(dir_path, observed_dirs=observed_dirs)
         max_mtime = max(max_mtime, mtime)
-        if existing != dir_path:
-            watched.append(existing)
+        watched.extend(p for p in extra if p not in watched)
+    for dir_path in override_dirs:
+        mtime, extra = _declaration_mtime_and_watch(
+            dir_path, allow_runtime_parent_writes=True, observed_dirs=observed_dirs,
+        )
+        max_mtime = max(max_mtime, mtime)
+        watched.extend(p for p in extra if p not in watched)
     for path in candidates:
         watched.append(path)
-        mtime, _existing = _declaration_mtime_and_ancestor(path)
+        mtime, _extra = _declaration_mtime_and_watch(path)
         max_mtime = max(max_mtime, mtime)
         data = _read_mapping(path)
         if data is None or not _mapping_is_stateless(
@@ -894,7 +864,7 @@ def _evaluate_mcp_bridge(
                 watched.append(opath)
                 if not opath.exists():
                     continue
-                omtime, _oexisting = _declaration_mtime_and_ancestor(opath)
+                omtime, _oextra = _declaration_mtime_and_watch(opath)
                 max_mtime = max(max_mtime, omtime)
                 overlay = _read_mapping(opath)
                 # CatalogSnapshotStore resolves relative override paths against the original config.

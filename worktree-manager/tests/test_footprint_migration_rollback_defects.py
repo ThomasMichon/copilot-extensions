@@ -1755,7 +1755,8 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
         other_profile / ".agent-mcp" / "overrides" / "example.yaml",
         "decorators:\n  - type: storage\n",
     )
-    # Default catalog_cache: true redirected via symlink/junction into ~/.agent-mcp/bridges.
+    # Default catalog_cache: true and mapping omitting 'enabled' (defaults to True in resilience_config)
+    # redirected via symlink/junction into ~/.agent-mcp/bridges.
     redirected_cache_home = home / "redirected-cache-home"
     redirected_cache_home.mkdir(parents=True, exist_ok=True)
     link_directory(redirected_cache_home / "catalog-cache", mcp_root / "bridges")
@@ -1763,6 +1764,12 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
     write(
         default_cache_cfg,
         "name: default-cache\nserver:\n  type: stdio\n  command: [echo]\n  catalog_cache: true\n",
+    )
+    omitted_enabled_cache_cfg = home / "configs" / "omitted-enabled-cache.mcp.yaml"
+    write(
+        omitted_enabled_cache_cfg,
+        "name: omitted-enabled-cache\nserver:\n  type: stdio\n  command: [echo]\n"
+        "  catalog_cache:\n    ttl: 600\n",
     )
     bad_cache_cfg = home / "configs" / "custom-cache.mcp.yaml"
     write(
@@ -1791,6 +1798,7 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
         32041: ({"HOME": str(other_profile), "USERPROFILE": str(other_profile)}, steady_start_ns),
         32042: ({}, steady_start_ns),  # missing HOME/USERPROFILE -> fail closed
         32043: ({**base_env, "AGENT_MCP_HOME": str(redirected_cache_home)}, steady_start_ns),
+        32044: ({**base_env, "AGENT_MCP_HOME": str(redirected_cache_home)}, steady_start_ns),
     }
     monkeypatch.setattr(
         hosted_mod,
@@ -2142,10 +2150,14 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
             pid=32042, parent=1, exe=mcp_win_py,
             cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cfg_str}"',
         ),
-        # Enabled default catalog_cache: true redirected via symlink/junction into ~/.agent-mcp/bridges.
+        # Enabled default catalog_cache: true and omitted-enabled mapping redirected into ~/.agent-mcp/bridges.
         ProcessInfo(
             pid=32043, parent=1, exe=mcp_win_py,
             cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{default_cache_cfg}"',
+        ),
+        ProcessInfo(
+            pid=32044, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{omitted_enabled_cache_cfg}"',
         ),
     ]
     for proc in non_hosted_cases:
@@ -2292,6 +2304,38 @@ def test_e36_hosted_session_cache_reuses_invalidates_and_backs_off(
     ov_dir.rmdir()
     # Removing overrides/ updates ~/.agent-mcp mtime >= started_before_delete_ns -> fail closed.
     assert services.hosted_session(removal_proc, home=removal_home, cache=removal_cache) is False
+
+    # Session that started BEFORE staging and BEFORE excluded runtime writes (with no overrides/ dir)
+    # MUST stay hosted (not falsely rejected by staging apps/agent-mcp or writing serve.log).
+    pre_stage_home = home / "pre-stage-case"
+    pre_stage_root = pre_stage_home / ".agent-mcp"
+    pre_stage_cfg = pre_stage_root / "bridges" / "live.mcp.yaml"
+    write(pre_stage_cfg, "name: live\nserver:\n  type: http\n  url: https://example.invalid/mcp\n")
+    old_ts = pre_stage_cfg.stat().st_mtime_ns - 5_000_000_000
+    os.utime(pre_stage_cfg, ns=(old_ts, old_ts))
+    os.utime(pre_stage_root, ns=(old_ts, old_ts))
+    session_start_ns = old_ts + 1_000_000_000
+    # After session start: bridge writes excluded serve.log AND migration stages apps/agent-mcp.
+    write(pre_stage_root / "serve.log", "started\n")
+    write(
+        pre_stage_home / ".copilot-extensions" / "apps" / "agent-mcp" / "current-version",
+        "0.5.0-dev1\n",
+    )
+    pre_stage_env = {"HOME": str(pre_stage_home), "USERPROFILE": str(pre_stage_home)}
+    pre_stage_cache = hosted_mod.HostedSessionCache(
+        ttl_seconds=5.0, monotonic=lambda: clock[0],
+        context_reader=lambda _p: (pre_stage_env, session_start_ns),
+    )
+    pre_stage_cmd = ProcessInfo(
+        pid=35004, parent=1, exe=r"C:\Windows\System32\cmd.exe",
+        cmdline=f'cmd.exe /d /s /c "agent-mcp bridge --config {pre_stage_cfg}"',
+    )
+    pre_stage_py = ProcessInfo(
+        pid=35005, parent=35004, exe=py,
+        cmdline=f'"{py}" -m agent_mcp bridge --config "{pre_stage_cfg}"',
+    )
+    assert services.hosted_session(pre_stage_cmd, home=pre_stage_home, cache=pre_stage_cache) is True
+    assert services.hosted_session(pre_stage_py, home=pre_stage_home, cache=pre_stage_cache) is True
 
     # Unresolved target backs off instead of hitting context_reader on every 0.5s poll.
     env_calls = 0
