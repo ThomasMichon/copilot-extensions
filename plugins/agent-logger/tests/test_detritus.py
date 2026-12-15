@@ -152,6 +152,8 @@ def test_discover_collapses_to_files_root_when_root_limit_is_exceeded(
 
     assert summary.roots == (Path("files"),)
     assert summary.measurement_complete is False
+    assert Path("files") not in summary.confirmed_cleanup_roots
+    assert len(summary.confirmed_cleanup_roots) == 3
 
 
 def test_discover_collapses_to_files_root_when_directory_limit_is_exceeded(
@@ -166,6 +168,7 @@ def test_discover_collapses_to_files_root_when_directory_limit_is_exceeded(
 
     assert summary.roots == (Path("files"),)
     assert summary.measurement_complete is False
+    assert summary.confirmed_cleanup_roots == ()
 
 
 def test_discover_collapses_to_files_root_when_entry_limit_is_exceeded(
@@ -180,4 +183,65 @@ def test_discover_collapses_to_files_root_when_entry_limit_is_exceeded(
 
     assert summary.roots == (Path("files"),)
     assert summary.measurement_complete is False
+    assert summary.confirmed_cleanup_roots == ()
+
+
+def test_filesystem_push_preserves_archived_files_on_source_detritus_overflow(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """When source detritus discovery overflows, ``files/`` is excluded from
+    transfer, but previously archived ordinary artifacts under ``dest/.../files``
+    must NOT be recursively deleted."""
+    from agent_logger.sync.targets.filesystem import LocalTarget
+
+    monkeypatch.setattr(detritus, "MAX_DETRITUS_ENTRIES", 3)
+    source = tmp_path / "src"
+    dest_root = tmp_path / "dst"
+    src_session = _make_session_files(source)
+    (src_session / "events.jsonl").write_text('{"type":"session.start"}\n', encoding="utf-8")
+    for i in range(5):
+        (src_session / "files" / f"item-{i}.txt").write_text("x", encoding="utf-8")
+
+    # Pre-seed destination with an already-archived ordinary artifact under files/.
+    archived_note = (
+        dest_root / "host-a" / "session-state" / "abc-123" / "files" / "archived-note.md"
+    )
+    archived_note.parent.mkdir(parents=True)
+    archived_note.write_text("keep me\n", encoding="utf-8")
+
+    target = LocalTarget({"path": str(dest_root)})
+    result = target.push(source, "host-a")
+
+    assert result.ok is True
+    assert archived_note.read_text(encoding="utf-8") == "keep me\n"
+    assert not (archived_note.parent / "item-0.txt").exists()
+    assert (dest_root / "host-a" / "session-state" / "abc-123" / "events.jsonl").exists()
+
+
+def test_filesystem_push_preserves_archived_files_on_destination_detritus_overflow(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """When destination detritus discovery overflows, destination-only ordinary
+    artifacts under ``dest/.../files`` must survive untouched."""
+    from agent_logger.sync.targets.filesystem import LocalTarget
+
+    monkeypatch.setattr(detritus, "MAX_DETRITUS_ENTRIES", 3)
+    source = tmp_path / "src"
+    dest_root = tmp_path / "dst"
+    src_session = source / "session-state" / "abc-123"
+    src_session.mkdir(parents=True)
+    (src_session / "events.jsonl").write_text('{"type":"session.start"}\n', encoding="utf-8")
+
+    dest_files = dest_root / "host-a" / "session-state" / "abc-123" / "files"
+    dest_files.mkdir(parents=True)
+    for i in range(5):
+        (dest_files / f"dest-only-{i}.md").write_text(f"note-{i}\n", encoding="utf-8")
+
+    target = LocalTarget({"path": str(dest_root)})
+    result = target.push(source, "host-a")
+
+    assert result.ok is True
+    for i in range(5):
+        assert (dest_files / f"dest-only-{i}.md").read_text(encoding="utf-8") == f"note-{i}\n"
+
 

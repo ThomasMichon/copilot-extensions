@@ -34,6 +34,18 @@ class DetritusSummary:
     file_count: int = 0
     byte_count: int = 0
     measurement_complete: bool = True
+    cleanup_roots: tuple[Path, ...] | None = None
+
+    @property
+    def confirmed_cleanup_roots(self) -> tuple[Path, ...]:
+        """Roots confirmed as detritus and therefore safe to remove from destinations.
+
+        Equals ``roots`` when discovery completed within bounds. When discovery
+        exceeds a scan bound and ``roots`` falls back to conservatively
+        excluding ``files``, ``cleanup_roots`` retains only subtrees explicitly
+        confirmed as detritus so ordinary archived artifacts are never deleted.
+        """
+        return self.roots if self.cleanup_roots is None else self.cleanup_roots
 
     def roots_below(self, prefix: Path) -> tuple[Path, ...]:
         result = []
@@ -200,12 +212,18 @@ def discover_session_detritus(
             continue
         summary = discover_session_tree_detritus(session_path)
         prefix = Path("session-state") / sid
+        cleanup = (
+            None
+            if summary.cleanup_roots is None
+            else tuple(prefix / root for root in summary.cleanup_roots)
+        )
         summaries.append(
             DetritusSummary(
                 tuple(prefix / root for root in summary.roots),
                 summary.file_count,
                 summary.byte_count,
                 summary.measurement_complete,
+                cleanup_roots=cleanup,
             )
         )
     return merge_summaries(*summaries)
@@ -237,6 +255,7 @@ def discover_session_tree_detritus(session: Path) -> DetritusSummary:
                 file_count,
                 byte_count,
                 False,
+                cleanup_roots=tuple(sorted(roots)),
             )
         entries = _scan_entries(directory)
         entries_seen += len(entries)
@@ -246,6 +265,7 @@ def discover_session_tree_detritus(session: Path) -> DetritusSummary:
                 file_count,
                 byte_count,
                 False,
+                cleanup_roots=tuple(sorted(roots)),
             )
         if _is_detritus_root(directory.name, entries):
             roots.append(directory.relative_to(session))
@@ -255,6 +275,7 @@ def discover_session_tree_detritus(session: Path) -> DetritusSummary:
                     file_count,
                     byte_count,
                     False,
+                    cleanup_roots=tuple(sorted(roots)),
                 )
             files, nbytes, complete = _measure_tree(directory)
             file_count += files
@@ -276,11 +297,26 @@ def discover_session_tree_detritus(session: Path) -> DetritusSummary:
 
 def merge_summaries(*summaries: DetritusSummary) -> DetritusSummary:
     """Combine independent bounded detections."""
+    has_split_cleanup = any(summary.cleanup_roots is not None for summary in summaries)
+    cleanup_roots = (
+        tuple(
+            sorted(
+                {
+                    root
+                    for summary in summaries
+                    for root in summary.confirmed_cleanup_roots
+                }
+            )
+        )
+        if has_split_cleanup
+        else None
+    )
     return DetritusSummary(
         tuple(sorted({root for summary in summaries for root in summary.roots})),
         sum(summary.file_count for summary in summaries),
         sum(summary.byte_count for summary in summaries),
         all(summary.measurement_complete for summary in summaries),
+        cleanup_roots=cleanup_roots,
     )
 
 

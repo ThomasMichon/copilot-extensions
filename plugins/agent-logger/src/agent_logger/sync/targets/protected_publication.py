@@ -381,7 +381,10 @@ def _publish_protected(
             detail=f"destination detritus discovery failed: {exc}",
         )
     try:
-        cleanup_roots = sorted(set(detritus.roots) | set(destination_detritus.roots))
+        cleanup_roots = sorted(
+            set(detritus.confirmed_cleanup_roots)
+            | set(destination_detritus.confirmed_cleanup_roots)
+        )
         for relative in cleanup_roots:
             stale = _fs._existing_relative_directory(dest, relative)
             if stale is not None:
@@ -545,8 +548,14 @@ def _publish_protected(
             ok=False,
             detail=f"detritus revalidation failed: {exc}",
         )
-    if latest_detritus.roots != detritus.roots:
-        new_roots = set(latest_detritus.roots) - set(detritus.roots)
+    if (
+        latest_detritus.roots != detritus.roots
+        or latest_detritus.confirmed_cleanup_roots != detritus.confirmed_cleanup_roots
+    ):
+        new_roots = (
+            set(latest_detritus.confirmed_cleanup_roots)
+            - set(detritus.confirmed_cleanup_roots)
+        )
         try:
             for relative in sorted(new_roots):
                 stale = _fs._existing_relative_directory(dest, relative)
