@@ -267,38 +267,34 @@ def sync_cli_placement_assignment_in_tx(
             (retired_session_id,),
         )
     row = conn.execute(
-        "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue, updated_at "
+        "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue, updated_at, status "
         "FROM live_sessions WHERE session_id=?",
         (session_id,),
     ).fetchone()
-    if row is not None and row["worktree_id"]:
-        conn.execute(
-            "INSERT OR REPLACE INTO cli_placement_assignments "
-            "(session_id, worktree_id, cwd, canonical_cwd, machine, venue, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                row["session_id"],
-                row["worktree_id"],
-                row["cwd"],
-                row["canonical_cwd"],
-                row["machine"],
-                row["venue"],
-                float(row["updated_at"]),
-            ),
-        )
+    if row is not None and row["worktree_id"] and row["status"] != "taken-over":
+        preserve_cli_assignment_row_in_tx(conn, row)
     else:
-        conn.execute(
-            "DELETE FROM cli_placement_assignments WHERE session_id=?",
-            (session_id,),
-        )
+        conn.execute("DELETE FROM cli_placement_assignments WHERE session_id=?", (session_id,))
 
 
-def clear_cli_placement_assignment(conn: Any, session_id: str) -> None:
-    """Remove durable assignment evidence on explicit CLI deregistration."""
+def preserve_cli_assignment_row_in_tx(conn: Any, row: Any) -> None:
+    """Retain durable assignment evidence for a non-taken-over CLI row being deregistered."""
+    if row is None or not row["worktree_id"] or row["status"] == "taken-over":
+        return
     ensure_cli_placement_assignments_table(conn)
     conn.execute(
-        "DELETE FROM cli_placement_assignments WHERE session_id=?",
-        (session_id,),
+        "INSERT OR REPLACE INTO cli_placement_assignments "
+        "(session_id, worktree_id, cwd, canonical_cwd, machine, venue, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            row["session_id"],
+            row["worktree_id"],
+            row["cwd"],
+            row["canonical_cwd"],
+            row["machine"],
+            row["venue"],
+            float(row["updated_at"]),
+        ),
     )
 
 
@@ -986,8 +982,3 @@ async def enforce_anchor_policy_async(
     return enforce_anchor_policy(
         req, target, resolver, mgr, agent_name=agent_name, head_cache=head_cache,
     )
-
-
-
-
-

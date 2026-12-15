@@ -1373,7 +1373,8 @@ def test_purged_expired_cli_preserves_durable_assignment_until_concluded_or_expl
     )
     assert "cli-purged-1" not in known_worktree_session_ids(mgr, "wt-purge-1")
 
-    # Explicit deregistration and explicit take-over both clear durable assignment evidence immediately.
+    # Normal graceful CLI shutdown (deregister_live_session) preserves durable assignment evidence
+    # while the Worktrees head remains unconcluded; conclusion or authorized take-over retires it.
     wt_dir2 = tmp_path / "wt-purged-cli-2"
     wt_dir2.mkdir()
     assert tmp_db.register_live_session(
@@ -1381,13 +1382,63 @@ def test_purged_expired_cli_preserves_durable_assignment_until_concluded_or_expl
         worktree_id="wt-purge-2", repo="example", branch="main", pid=9982, role="worker", now=t0,
     ) == "live"
     assert tmp_db.deregister_live_session("cli-dereg-1") is True
+    assert tmp_db.get_live_session("cli-dereg-1") is None
+    assert "cli-dereg-1" in known_worktree_session_ids(mgr, "wt-purge-2")
+
+    monkeypatch.setattr(
+        "agent_bridge.worktree_head.resolve_head",
+        lambda _wid: HeadInfo(
+            active=True, occupied=True, head_session="cli-dereg-1", state="active", tracked=True,
+        ),
+    )
+    with pytest.raises(HTTPException) as dereg_head_blocked:
+        _enforce_worktree_head_guard("wt-purge-2", mgr)
+    assert dereg_head_blocked.value.status_code == 409
+
+    with pytest.raises(PlacementAdmissionError) as dereg_wt_blocked:
+        check_placement_before_start(
+            mgr,
+            SpawnTarget(
+                type="local", cwd=str(wt_dir2), project="example",
+                worktree_id="wt-purge-2", explicit_cwd=True,
+            ),
+        )
+    assert dereg_wt_blocked.value.code == "placement_assigned"
+    assert dereg_wt_blocked.value.detail()["existing_session_id"] == "cli-dereg-1"
+
+    with pytest.raises(PlacementAdmissionError) as dereg_dir_blocked:
+        check_placement_before_start(
+            mgr,
+            SpawnTarget(
+                type="local", cwd=str(wt_dir2), project=None,
+                worktree_id=None, explicit_cwd=True,
+            ),
+        )
+    assert dereg_dir_blocked.value.code == "placement_assigned"
+    assert dereg_dir_blocked.value.detail()["existing_session_id"] == "cli-dereg-1"
+
+    # Confirmed conclusion retires the deregistered CLI's durable assignment evidence.
+    monkeypatch.setattr(
+        "agent_bridge.worktree_head.resolve_head",
+        lambda _wid: HeadInfo(
+            active=False, occupied=False, head_session=None, state=None, tracked=True,
+        ),
+    )
+    check_placement_before_start(
+        mgr,
+        SpawnTarget(type="local", cwd=str(wt_dir2), project=None, worktree_id=None, explicit_cwd=True),
+    )
     assert "cli-dereg-1" not in known_worktree_session_ids(mgr, "wt-purge-2")
 
+    # Explicit authorized take-over retires durable assignment evidence immediately.
     assert tmp_db.register_live_session(
         session_id="cli-takeover-1", machine=host, cwd=str(wt_dir2),
         worktree_id="wt-purge-2", repo="example", branch="main", pid=9983, role="worker", now=t0,
     ) == "live"
     assert tmp_db.expire_live_sessions_for_worktree("wt-purge-2", now=t0 + 10.0, expected_session_id="cli-takeover-1") == 1
+    assert "cli-takeover-1" not in known_worktree_session_ids(mgr, "wt-purge-2")
+    # Late graceful-exit deregister from the taken-over CLI process must NOT resurrect assignment evidence.
+    assert tmp_db.deregister_live_session("cli-takeover-1") is True
     assert "cli-takeover-1" not in known_worktree_session_ids(mgr, "wt-purge-2")
 
 

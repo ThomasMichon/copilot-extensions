@@ -304,13 +304,32 @@ class _LiveSessionsMixin(LiveControlsMixin):
         with self._write_lock:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                match_params = (
+                    session_id, pid, pid, process_started_at, process_started_at,
+                    PROCESS_START_TOLERANCE_SECONDS,
+                )
+                row = conn.execute(
+                    "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue, updated_at, status "
+                    "FROM live_sessions WHERE session_id=? "
+                    "AND (? IS NULL OR pid IS NULL OR pid = ?) "
+                    "AND (? IS NULL OR process_started_at IS NULL "
+                    "     OR ABS(process_started_at - ?) < ?)",
+                    match_params,
+                ).fetchone()
+                if row is None:
+                    conn.rollback()
+                    return False
+                from .placement_locality import preserve_cli_assignment_row_in_tx
+
+                # Normal CLI shutdown deregisters the process without concluding the
+                # Worktrees conversation; retain assignment evidence until conclusion/takeover.
+                preserve_cli_assignment_row_in_tx(conn, row)
                 if conn.execute(
                     "DELETE FROM live_sessions WHERE session_id=? "
                     "AND (? IS NULL OR pid IS NULL OR pid = ?) "
                     "AND (? IS NULL OR process_started_at IS NULL "
                     "     OR ABS(process_started_at - ?) < ?)",
-                    (session_id, pid, pid, process_started_at, process_started_at,
-                     PROCESS_START_TOLERANCE_SECONDS),
+                    match_params,
                 ).rowcount != 1:
                     conn.rollback()
                     return False
@@ -322,9 +341,6 @@ class _LiveSessionsMixin(LiveControlsMixin):
                 )
                 conn.execute("DELETE FROM live_session_aliases WHERE alias_session_id=? "
                              "OR target_session_id=?", (session_id, session_id))
-                from .placement_locality import clear_cli_placement_assignment
-
-                clear_cli_placement_assignment(conn, session_id)
                 conn.commit()
                 return True
             except Exception:
