@@ -392,7 +392,7 @@ def _resolve_owner_ref_record_path(
 
 def _claims_add(args: argparse.Namespace, kind: str, ref: str) -> int:
     """Journal a new outbound resource claim on a worktree."""
-    valid_kinds = {"worktree", "codespace", "container", "ssh", "workdir", "pr", "task", "derived"}
+    valid_kinds = {"worktree", "codespace", "container", "ssh", "workdir", "pr", "task", "derived", "deploy-lease"}
     if kind not in valid_kinds:
         msg = (
             f"claims add: unknown kind {kind!r} (expected one of {', '.join(sorted(valid_kinds))})"

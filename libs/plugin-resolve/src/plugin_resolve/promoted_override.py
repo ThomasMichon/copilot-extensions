@@ -26,6 +26,12 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
+from .promoted_lease import (
+    PromotedLeaseError,
+    active_promoted_footprint_lease,
+    active_promoted_lease_root_best_effort,
+)
+
 MARKETPLACE_NAME = "copilot-extensions"
 OVERRIDE_ENV = "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT"
 OVERRIDE_FILE_NAME = "promoted-footprint-override.json"
@@ -434,6 +440,9 @@ def configured_promoted_footprint_root(
             raw = raw_env
         else:
             config_root = default_override_root() if root is None else Path(root)
+            leased_root = active_promoted_lease_root_best_effort(config_root)
+            if leased_root is not None:
+                return leased_root
             cfg_file = config_root / OVERRIDE_FILE_NAME
             try:
                 info = cfg_file.lstat()
@@ -480,6 +489,7 @@ def resolve_promoted_marketplace_override(
     """Resolve and validate the machine-local promoted-footprint marketplace override.
 
     Precedence: ``explicit`` > ``COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT`` env var >
+    active unexpired ``<root>/promoted-footprint-lease.json`` >
     ``<root>/promoted-footprint-override.json`` (default ``~/.copilot-extensions``).
     Returns ``None`` when no override is configured; raises :class:`PromotedOverrideError`
     fail-closed on any malformed, missing, linked, raw-source, or marketplace-less target.
@@ -494,7 +504,14 @@ def resolve_promoted_marketplace_override(
             candidate = _parse_path(raw_env, source=OVERRIDE_ENV)
         else:
             config_root = default_override_root() if root is None else Path(root)
-            candidate = _read_override_file(config_root / OVERRIDE_FILE_NAME)
+            try:
+                lease = active_promoted_footprint_lease(config_root)
+            except PromotedLeaseError as exc:
+                raise PromotedOverrideError(str(exc)) from exc
+            if lease is not None:
+                candidate = lease.path
+            else:
+                candidate = _read_override_file(config_root / OVERRIDE_FILE_NAME)
     if candidate is None:
         return None
     try:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import time
 
 import pytest
 
@@ -259,3 +260,113 @@ def test_absent_override_under_symlinked_profile_returns_none(tmp_path: Path) ->
     )
     with pytest.raises(PromotedOverrideError, match="linked paths"):
         resolve_promoted_marketplace_override(root=linked_root, env={})
+
+
+def test_worktree_lease_precedence_expiry_and_bounds(tmp_path: Path) -> None:
+    from plugin_resolve import (
+        PROMOTED_LEASE_FILE_NAME,
+        PROMOTED_LEASE_SCHEMA,
+        PROMOTED_LEASE_VERSION,
+        PROMOTED_MAX_LEASE_TTL_SECONDS,
+        PromotedLeaseError,
+        active_promoted_footprint_lease,
+        configured_promoted_footprint_root,
+        read_promoted_footprint_lease,
+        remove_promoted_footprint_lease,
+        write_promoted_footprint_lease,
+    )
+
+    cfg_root = tmp_path / "suite"
+    cfg_root.mkdir()
+    standing = _make_footprint(tmp_path / "standing")
+    leased = _make_footprint(tmp_path / "leased")
+    env_fp = _make_footprint(tmp_path / "env-fp")
+
+    (cfg_root / PROMOTED_OVERRIDE_FILE_NAME).write_text(
+        json.dumps({"schema": OVERRIDE_SCHEMA, "version": OVERRIDE_VERSION, "path": str(standing)}),
+        encoding="utf-8",
+    )
+
+    # Active lease outranks standing override, while env & explicit still outrank lease.
+    written = write_promoted_footprint_lease(
+        path=leased,
+        owner_ref="host/repo/wt-1",
+        worktree_id="wt-1",
+        ttl_seconds=3600.0,
+        root=cfg_root,
+        source_commit="c" * 40,
+        reason="urgent bridge fix",
+    )
+    assert active_promoted_footprint_lease(cfg_root) is not None
+    assert configured_promoted_footprint_root(root=cfg_root, env={}) == leased.resolve()
+
+    resolved_leased = resolve_promoted_marketplace_override(root=cfg_root, env={})
+    assert resolved_leased is not None
+    assert resolved_leased.footprint_root == leased.resolve()
+
+    resolved_env = resolve_promoted_marketplace_override(
+        root=cfg_root, env={PROMOTED_OVERRIDE_ENV: str(env_fp)},
+    )
+    assert resolved_env is not None
+    assert resolved_env.footprint_root == env_fp.resolve()
+
+    # Expired lease is ignored automatically -> falls back to standing override (and None when standing absent).
+    expired_epoch = time.time() - 7200.0
+    write_promoted_footprint_lease(
+        path=leased,
+        owner_ref="host/repo/wt-1",
+        worktree_id="wt-1",
+        ttl_seconds=60.0,
+        root=cfg_root,
+        now=expired_epoch,
+    )
+    expired_record = read_promoted_footprint_lease(cfg_root)
+    assert expired_record is not None and expired_record.is_expired()
+    assert active_promoted_footprint_lease(cfg_root) is None
+    assert configured_promoted_footprint_root(root=cfg_root, env={}) == standing.resolve()
+
+    resolved_fallback = resolve_promoted_marketplace_override(root=cfg_root, env={})
+    assert resolved_fallback is not None
+    assert resolved_fallback.footprint_root == standing.resolve()
+
+    (cfg_root / PROMOTED_OVERRIDE_FILE_NAME).unlink()
+    assert resolve_promoted_marketplace_override(root=cfg_root, env={}) is None
+
+    # TTL > 24h is rejected on write and on hand-edited read (fail-closed).
+    with pytest.raises(PromotedLeaseError, match="24h"):
+        write_promoted_footprint_lease(
+            path=leased,
+            owner_ref="host/repo/wt-1",
+            worktree_id="wt-1",
+            ttl_seconds=PROMOTED_MAX_LEASE_TTL_SECONDS + 1.0,
+            root=cfg_root,
+        )
+    (cfg_root / PROMOTED_LEASE_FILE_NAME).write_text(
+        json.dumps({
+            "schema": PROMOTED_LEASE_SCHEMA,
+            "version": PROMOTED_LEASE_VERSION,
+            "lease_id": "badttl01",
+            "path": str(leased),
+            "owner_ref": "host/repo/wt-1",
+            "worktree_id": "wt-1",
+            "acquired_at": "2026-12-14T00:00:00Z",
+            "expires_at": "2026-12-20T00:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(PromotedOverrideError, match="TTL exceeds"):
+        resolve_promoted_marketplace_override(root=cfg_root, env={})
+
+    # Safe remove respects expected_lease_id on valid leases, and unconditionally removes corrupt leases when None.
+    assert remove_promoted_footprint_lease(cfg_root) is True
+    assert not (cfg_root / PROMOTED_LEASE_FILE_NAME).exists()
+
+    fresh = write_promoted_footprint_lease(
+        path=leased, owner_ref="host/repo/wt-1", worktree_id="wt-1", ttl_seconds=600.0, root=cfg_root,
+    )
+    assert remove_promoted_footprint_lease(cfg_root, expected_lease_id="wrong") is False
+    assert (cfg_root / PROMOTED_LEASE_FILE_NAME).is_file()
+    assert remove_promoted_footprint_lease(cfg_root, expected_lease_id=fresh.lease_id) is True
+    assert not (cfg_root / PROMOTED_LEASE_FILE_NAME).exists()
+    assert written.lease_id != ""
+

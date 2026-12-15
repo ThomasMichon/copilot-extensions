@@ -13,6 +13,8 @@ import tempfile
 import time
 from typing import Any
 
+from . import _promoted_footprint_lease as _lease
+
 PIPELINE_STATE_PATH = ".github/release-pipeline-state.json"
 PIPELINE_STATE_SCHEMA = "copilot-extensions.release-pipeline-state"
 COVERAGE_BASELINES_DIR = ".github/coverage-baselines"
@@ -971,6 +973,7 @@ def resolve_promoted_footprint_override(
     """Resolve and validate a machine-local promoted-footprint folder override.
 
     Precedence: explicit CLI path > ``COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT`` env var
+    > active unexpired ``<root>/promoted-footprint-lease.json``
     > ``<root>/promoted-footprint-override.json`` (default ``~/.copilot-extensions``).
     Returns ``None`` when no override is configured; fails closed on any malformed,
     missing, linked, or unvalidated override target.
@@ -986,13 +989,9 @@ def resolve_promoted_footprint_override(
             candidate = parse_promoted_footprint_path(raw_env, source=OVERRIDE_ENV)
         else:
             config_root = default_override_root() if root is None else Path(root)
-            config_path = config_root / OVERRIDE_FILE_NAME
-            try:
-                config_path.lstat()
-            except FileNotFoundError:
-                candidate = None
-            else:
-                candidate = _read_override_config(config_path)
+            candidate = _lease.read_active_lease_path(config_root, error_type=PromotedFootprintError)
+            if candidate is None:
+                candidate = _read_override_config(config_root / OVERRIDE_FILE_NAME)
     if candidate is None:
         return None
     metadata = validate_promoted_directory(candidate, deadline=deadline)

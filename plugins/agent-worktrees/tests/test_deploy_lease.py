@@ -1,0 +1,271 @@
+"""Focused tests for ``agent-worktrees deploy-lease`` CLI, claims, and finalize gating."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_worktrees import (
+    claims_cli,
+    claims_owner,
+    claims_rank,
+    config as cfg,
+    deploy_lease,
+    finalize_obligations,
+    tracking,
+    worktree_identity,
+)
+from plugin_resolve import (
+    PROMOTED_LEASE_FILE_NAME,
+    PROMOTED_OVERRIDE_FILE_NAME,
+    read_promoted_footprint_lease,
+    resolve_promoted_marketplace_override,
+)
+
+
+def _make_footprint(root: Path, *, commit: str = "a" * 40) -> Path:
+    mp = root / "marketplace"
+    (mp / ".github" / "plugin").mkdir(parents=True)
+    (mp / "plugins" / "agent-worktrees").mkdir(parents=True)
+    (mp / "plugins" / "agent-worktrees" / "plugin.json").write_text(
+        json.dumps({"name": "agent-worktrees"}), encoding="utf-8",
+    )
+    (mp / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({
+            "name": "copilot-extensions",
+            "plugins": [{"name": "agent-worktrees", "source": "./plugins/agent-worktrees"}],
+        }),
+        encoding="utf-8",
+    )
+    (root / "promoted-footprint.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.promoted-footprint",
+            "version": 1,
+            "kind": "local-promotion",
+            "source_commit": commit,
+            "source_tree": "b" * 40,
+            "apps": ["agent-worktrees"],
+            "marketplace_dir": "marketplace",
+        }),
+        encoding="utf-8",
+    )
+    return root
+
+
+def _setup_worktrees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, Path, Path]:
+    tracking_dir = tmp_path / "tracking"
+    tracking_dir.mkdir()
+    wt_a_dir = tmp_path / "wt-a"
+    wt_b_dir = tmp_path / "wt-b"
+    wt_a_dir.mkdir()
+    wt_b_dir.mkdir()
+
+    rec_a = tracking.WorktreeRecord(
+        worktree_id="wt-a",
+        branch="worktree/wt-a",
+        worktree_path=str(wt_a_dir),
+        repo="aperture-labs",
+        machine="host-a",
+        platform="linux",
+        status="active",
+        started_at="2026-12-14T00:00:00Z",
+        last_resumed_at="2026-12-14T00:00:00Z",
+        resume_count=0,
+        title="wt-a",
+        completed_at=None,
+    )
+    rec_b = tracking.WorktreeRecord(
+        worktree_id="wt-b",
+        branch="worktree/wt-b",
+        worktree_path=str(wt_b_dir),
+        repo="aperture-labs",
+        machine="host-a",
+        platform="linux",
+        status="active",
+        started_at="2026-12-14T00:00:00Z",
+        last_resumed_at="2026-12-14T00:00:00Z",
+        resume_count=0,
+        title="wt-b",
+        completed_at=None,
+    )
+    path_a = tracking_dir / "wt-a.yaml"
+    path_b = tracking_dir / "wt-b.yaml"
+    tracking.save_record(rec_a, path_a)
+    tracking.save_record(rec_b, path_b)
+
+    monkeypatch.setattr(cfg, "load_config", lambda: object())
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tracking_dir)
+    monkeypatch.setattr(
+        worktree_identity,
+        "_infer_worktree_id",
+        lambda explicit, _cfg: explicit or "wt-a",
+    )
+
+    def fake_dispatch(verb: str, payload: dict[str, Any]) -> dict[str, Any]:
+        yaml_path = Path(payload["yaml_path"])
+        rec = tracking.load_record(yaml_path)
+        if verb == "claim_add":
+            claim = tracking.ResourceClaim(
+                kind=payload["kind"],
+                ref=payload["ref"],
+                created_at="2026-12-14T00:00:00Z",
+                state="active",
+                note=payload.get("note", ""),
+            )
+            tracking.add_resource_claim(rec, claim, save=False)
+            tracking.save_record(rec, yaml_path)
+            return {"ok": True, "state": "active"}
+        if verb == "claim_release":
+            for c in rec.resources:
+                if c.ref == payload["ref"]:
+                    c.state = "released"
+                    tracking.save_record(rec, yaml_path)
+                    return {"ok": True, "action": "released"}
+            return {"error": "not_found"}
+        raise AssertionError(f"unexpected verb {verb}")
+
+    monkeypatch.setattr(claims_cli, "_dispatch_claim", fake_dispatch)
+    monkeypatch.setattr(claims_owner, "find_claim_owners", lambda *_a, **_kw: [])
+    return tracking_dir, path_a, path_b
+
+
+def _run_cli(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, dict[str, Any]]:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd")
+    deploy_lease.add_parsers(sub)
+    ns = parser.parse_args(["deploy-lease", *argv])
+    rc = deploy_lease.cmd_deploy_lease(ns)
+    out = capsys.readouterr().out.strip()
+    return rc, json.loads(out)
+
+
+def test_deploy_lease_lifecycle_claims_exclusivity_and_finalize_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _tracking_dir, path_a, _path_b = _setup_worktrees(tmp_path, monkeypatch)
+    suite_root = tmp_path / "suite"
+    suite_root.mkdir()
+
+    standing = _make_footprint(tmp_path / "standing", commit="1" * 40)
+    staging = _make_footprint(suite_root / "worktree-footprints" / "wt-a", commit="2" * 40)
+    (suite_root / PROMOTED_OVERRIDE_FILE_NAME).write_text(
+        json.dumps({
+            "schema": "copilot-extensions.promoted-footprint-override",
+            "version": 1,
+            "path": str(standing),
+        }),
+        encoding="utf-8",
+    )
+
+    # 1. Status with no lease shows standing fallback.
+    rc, status0 = _run_cli(["status", "--suite-root", str(suite_root), "--json"], capsys)
+    assert rc == 0 and status0["state"] == "none"
+    assert status0["standing_fallback"]["path"] == str(standing)
+
+    # 2. TTL > 24h is rejected.
+    rc, bad_ttl = _run_cli(
+        ["acquire", "--worktree", "wt-a", "--staging-dir", str(staging), "--ttl-hours", "25", "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc == 1 and "24h" in bad_ttl["error"]
+
+    # 3. Acquire lease for wt-a -> writes lease, journals deploy-lease claim, blocks finalize.
+    rc, acq = _run_cli(
+        ["acquire", "--worktree", "wt-a", "--staging-dir", str(staging), "--ttl-hours", "4", "--reason", "test fix", "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc == 0 and acq["action"] == "acquired"
+    lease_id = acq["lease"]["lease_id"]
+    assert (suite_root / PROMOTED_LEASE_FILE_NAME).is_file()
+    resolved = resolve_promoted_marketplace_override(root=suite_root, env={})
+    assert resolved is not None and resolved.footprint_root == staging.resolve()
+
+    rec_a = tracking.load_record(path_a)
+    assert any(c.kind == "deploy-lease" and c.ref == f"deploy-lease:{lease_id}" and c.is_unsettled for c in rec_a.resources)
+    assert "deploy-lease" in claims_rank.DEFAULT_PECKING_ORDER
+
+    errors: list[str] = []
+    assert finalize_obligations.assert_obligations_settled(
+        rec_a, "wt-a", abandon=False, emit_error=errors.append, emit_warning=lambda _m: None,
+        format_ref=tracking.format_claim_ref,
+    ) is False
+    gate_stdout = capsys.readouterr().out
+    assert "deploy-lease" in gate_stdout and lease_id in gate_stdout
+    assert errors
+
+    # 4. Different worktree wt-b cannot hijack active lease without --force.
+    rc, conflict = _run_cli(
+        ["acquire", "--worktree", "wt-b", "--staging-dir", str(staging), "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc == 1 and "already held" in conflict["error"]
+
+    # 5. Renew by wt-a succeeds and preserves lease_id.
+    rc, ren = _run_cli(
+        ["renew", "--worktree", "wt-a", "--ttl-hours", "6", "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc == 0 and ren["lease"]["lease_id"] == lease_id
+    assert ren["lease"].get("renewed_at") is not None
+
+    # 6. Release by wt-a removes lease, settles claim, unblocks finalize, leaves standing intact, prunes staging.
+    rc, rel = _run_cli(
+        ["release", "--worktree", "wt-a", "--prune-staging", "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc == 0 and rel["lease_removed"] is True
+    assert rel["staging_prune"]["pruned"] is True
+    assert not staging.exists()
+    assert read_promoted_footprint_lease(suite_root) is None
+    assert (suite_root / PROMOTED_OVERRIDE_FILE_NAME).is_file()
+
+    resolved_after = resolve_promoted_marketplace_override(root=suite_root, env={})
+    assert resolved_after is not None and resolved_after.footprint_root == standing.resolve()
+
+    rec_a_after = tracking.load_record(path_a)
+    errors_after: list[str] = []
+    assert finalize_obligations.assert_obligations_settled(
+        rec_a_after, "wt-a", abandon=False, emit_error=errors_after.append, emit_warning=lambda _m: None,
+        format_ref=tracking.format_claim_ref,
+    ) is True
+
+
+def test_deploy_lease_rolls_back_lease_file_if_claim_journaling_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup_worktrees(tmp_path, monkeypatch)
+    suite_root = tmp_path / "suite"
+    suite_root.mkdir()
+    staging = _make_footprint(suite_root / "worktree-footprints" / "wt-a")
+
+    monkeypatch.setattr(
+        claims_cli,
+        "_dispatch_claim",
+        lambda *_a, **_kw: {"error": "frozen", "message": "worktree frozen"},
+    )
+    rc, res = _run_cli(
+        ["acquire", "--worktree", "wt-a", "--staging-dir", str(staging), "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc == 1 and "frozen" in res["error"]
+    assert not (suite_root / PROMOTED_LEASE_FILE_NAME).exists()
+
+
+def test_safe_prune_refuses_directory_outside_worktree_footprints(tmp_path: Path) -> None:
+    suite_root = tmp_path / "suite"
+    suite_root.mkdir()
+    outside = _make_footprint(tmp_path / "keep-me")
+    res = deploy_lease._safe_prune_staging_dir(outside, suite_root)
+    assert res["pruned"] is False
+    assert res["reason"] == "outside_worktree_footprints_root"
+    assert outside.is_dir()

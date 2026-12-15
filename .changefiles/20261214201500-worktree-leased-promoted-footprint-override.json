@@ -1,0 +1,21 @@
+{
+  "comment": "Add temporary worktree-leased local promoted-footprint deployment overrides (<=24h TTL, single-holder exclusivity, automatic reversion on expiry/release) across plugin-resolve, worktree-manager, and agent-worktrees deploy-lease CLI/claims",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "minor"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "minor"
+    },
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "customizing-copilot",
+      "type": "patch"
+    }
+  ]
+}
