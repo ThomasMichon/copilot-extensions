@@ -511,14 +511,18 @@ regular unattended maintenance schedule* section for the resolution order.
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `type` | yes | `self-update` |
-| `tier` | yes | `watchdog` or `sweep`. |
+| `tier` | yes | `watchdog`, `ssh`, or `sweep`. |
 | `state` | no | `present` (opted in; default) or `absent` (opted out). |
 | `platforms` | no | Restrict to a subset of `windows` / `linux` / `wsl`. |
 | `gate` | no | Restrict to specific machines (defaults to the package gate). |
 | `owner` | no | Override the collision owner label (defaults to the package name). |
 
-`watchdog` is the narrow hourly dtssh-launcher liveness tier; `sweep` is the
-broader daily pull + repo `update` + **maintenance-safe** restore tier.
+`watchdog` is the narrow hourly dtssh-launcher liveness tier; `ssh` is the
+hourly generic driver-based SSH convergence tier (`agent-ssh status --json`
+followed by one bounded non-interactive `agent-ssh setup --apply --json` when
+drift is reported); `sweep` is the broader daily pull + repo `update` +
+**maintenance-safe** restore tier (which also converges any declared SSH driver
+when a discovered repository provides `machines.yaml`).
 Declaring the resource controls both `agent-machines self-update run` and the
 machine-local scheduler presence reconciled by `agent-machines self-update
 install` and `agent-machines restore --apply` (Windows Scheduled Tasks; Linux /

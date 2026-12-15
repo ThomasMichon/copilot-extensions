@@ -139,6 +139,8 @@ def _task_command_parts(
 def task_description(tier: str) -> str:
     if tier == "watchdog":
         return "agent-machines unattended self-update watchdog (hourly dtssh liveness)"
+    if tier == "ssh":
+        return "agent-machines unattended self-update ssh (hourly SSH driver convergence)"
     if tier == "sweep":
         return "agent-machines unattended self-update sweep (daily reconcile)"
     raise ValueError(f"unknown self-update tier: {tier}")
