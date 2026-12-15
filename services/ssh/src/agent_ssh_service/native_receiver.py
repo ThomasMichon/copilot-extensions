@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import locale
 import logging
 import os
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import shlex
 import shutil
 import signal
@@ -83,14 +83,15 @@ def _transport(config: NativeReceiverConfig, ingress: Document) -> Any:
     selected = config.to_dict()["transport"]
     profile = absolute(selected["ssh_config"])
     gateway_authorization._private(profile, directory=False)
+    cwd = _launch_cwd(absolute(config.to_dict()["data_dir"]))
     source = SSHProfileSource(
         selected["host_alias"], config_file=str(profile), resolve_timeout=10,
-        resolve_cwd=str(_launch_cwd(absolute(config.to_dict()["data_dir"]))),
+        resolve_cwd=str(cwd),
     ).get_ssh_config()
     transport, public = _frozen_transport(config, ingress, source)
     gateway_sshd._host_key({
         "host_key_file": absolute(transport.identity_file), "ssh_keygen": ingress["ssh_keygen"],
-    }, public)
+    }, public, cwd=cwd)
     return transport
 
 
@@ -303,8 +304,13 @@ async def _activation_transport(
 class PublicObserver:
     """Read fixed native public commands; never issue enrollment or arbitrary exec."""
 
-    def __init__(self, transport: Any, command: list[str], descriptor: Document) -> None:
-        self.transport, self.command, self.descriptor = transport, command, descriptor
+    def __init__(
+        self, transport: Any, command: list[str], descriptor: Document,
+        *, cwd: Path | str | None = None,
+    ) -> None:
+        self.transport, self.command, self.descriptor, self.cwd = (
+            transport, command, descriptor, cwd,
+        )
 
     async def _call(self, command: tuple[str, ...]) -> bytes:
         from agent_ssh.gateway_native import MAX_BYTES
@@ -313,16 +319,26 @@ class PublicObserver:
         from ssh_manager.proxy import create_ssh_subprocess, ssh_process_env
         from agent_ssh.gateway_receiver import _settle
         from ssh_manager.profile_probe import _settle as _settle_probe
+        from .local_service import _launch_cwd
 
         arguments = build_remote_exec_args(
             self.transport, shlex.join([*self.command, *command]),
         )
+        cwd: Path | None = None
+        if self.cwd is not None:
+            cwd = _launch_cwd(absolute(str(self.cwd)))
+        elif os.name == "nt" and len(os.getcwd()) >= 260:
+            cwd = Path(Path(os.getcwd()).anchor)
+        options: dict[str, Any] = {
+            "config": self.transport, "env": ssh_process_env(self.transport),
+            "stdin": asyncio.subprocess.DEVNULL,
+            "stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE,
+        }
+        if cwd is not None:
+            options["cwd"] = str(cwd)
+
         async def spawn() -> tuple[asyncio.subprocess.Process, Any]:
-            process = await create_ssh_subprocess(
-                *arguments, config=self.transport, env=ssh_process_env(self.transport),
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            )
+            process = await create_ssh_subprocess(*arguments, **options)
             return process, take_process_job(process)
 
         spawning = asyncio.create_task(spawn())
@@ -385,19 +401,22 @@ def preflight(config: NativeReceiverConfig) -> None:
     """Prove local bindings and read access before retiring an addressed receiver."""
     from agent_ssh import gateway_sshd
     from agent_ssh.gateway_authorization import projection_from_native
+    from .local_service import _launch_cwd
 
     gateway_sshd.require_foreground_support()
+    cwd = _launch_cwd(absolute(config.to_dict()["data_dir"]))
     ingress = config.ingress()
     transport = _transport(config, ingress)
     observation = asyncio.run(PublicObserver(
-        transport, config.to_dict()["transport"]["gateway_command"], ingress["native_gateway"],
+        transport, config.to_dict()["transport"]["gateway_command"],
+        ingress["native_gateway"], cwd=cwd,
     )())
     projection = projection_from_native(
         observation, descriptor=ingress["native_gateway"], machine=ingress["machine"],
         environment=ingress["environment"],
         public_key_file=ingress["public_key_file"],
     )
-    gateway_sshd.validate_preparation(ingress, projection)
+    gateway_sshd.validate_preparation(ingress, projection, cwd=cwd)
 
 
 async def run(config: NativeReceiverConfig, *, lifecycle: Any = None,
@@ -438,10 +457,12 @@ async def run(config: NativeReceiverConfig, *, lifecycle: Any = None,
         transport = await _activation_transport(config, ingress, stop)
         if stop.is_set():
             return
+        from .local_service import _launch_cwd
+
         receiver = NativeReceiver(
             ingress, transport, observe=PublicObserver(
                 transport, config.to_dict()["transport"]["gateway_command"],
-                ingress["native_gateway"],
+                ingress["native_gateway"], cwd=_launch_cwd(root),
             ), observation_timeout=65,
         )
         if lifecycle is not None:

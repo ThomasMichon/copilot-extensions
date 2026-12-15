@@ -173,7 +173,7 @@ def test_receiver_freezes_strict_profile_and_matches_local_client_key(
     assert transport.extra_options["HostKeyAlias"] == "gateway-pin"
     matches.assert_called_once_with({
         "host_key_file": tmp_path / "identity", "ssh_keygen": tmp_path / "keygen",
-    }, key(1))
+    }, key(1), cwd=tmp_path / "state")
 
 
 @pytest.mark.parametrize("operation", ["observe", "forward"])
@@ -383,7 +383,7 @@ def test_changed_retained_listener_config_preserves_incumbent_and_files(
     monkeypatch.setattr(gateway_sshd, "_account", lambda: "receiver")
     monkeypatch.setattr(gateway_sshd, "_principal", lambda _: "receiver")
     monkeypatch.setattr(gateway_sshd, "_executable", lambda _: None)
-    monkeypatch.setattr(gateway_sshd, "_host_key", lambda *a: None)
+    monkeypatch.setattr(gateway_sshd, "_host_key", lambda *a, **k: None)
     monkeypatch.setattr(source_start, "ensure_selected", lambda _: None)
     monkeypatch.setattr(local_service, "_matching", lambda *a: [])
     incumbent = {"root": str(source.root), "peer": {"pid": os.getpid() + 1}}
@@ -891,3 +891,143 @@ def test_activation_transport_preserves_cancellation_at_final_join(
 
     asyncio.run(exercise())
     assert receiver_constructed == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows process working-directory limit")
+def test_preflight_succeeds_from_long_current_directory_with_real_key_probes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preflight key probes, PublicObserver, and validate_preparation use a short cwd when os.getcwd() >= 260."""
+    from agent_ssh import gateway_authorization, gateway_native, gateway_profile, gateway_sshd
+    from fleet_manager.private_state import create_private_file
+    from ssh_manager import proxy
+
+    ssh = shutil.which("ssh")
+    ssh_keygen = shutil.which("ssh-keygen")
+    if ssh is None or ssh_keygen is None:
+        pytest.skip("OpenSSH client tools are unavailable")
+
+    def write_private(path: Path, text: str) -> Path:
+        with open(create_private_file(path), "w", encoding="utf-8", closefd=True) as stream:
+            stream.write(text)
+        return path
+
+    def generate_key(path: Path) -> str:
+        generated = subprocess.run(
+            [ssh_keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(path)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=15,
+        )
+        assert generated.returncode == 0, generated.stderr
+        public_line = path.with_suffix(".pub").read_text(encoding="utf-8").strip()
+        return " ".join(public_line.split()[:2])
+
+    work = tmp_path / "work"
+    private_directory(work)
+    data = work / "state"
+    private_directory(data)
+    assert len(str(data)) < 260
+
+    client_key = work / "client_ed25519"
+    host_key = work / "host_ed25519"
+    gateway_host_key = work / "gateway_ed25519"
+    client_pub = generate_key(client_key)
+    host_pub = generate_key(host_key)
+    gateway_pub = generate_key(gateway_host_key)
+
+    known_hosts = write_private(work / "known_hosts", f"gateway-pin {gateway_pub}\n")
+    ssh_config = write_private(work / "ssh_config", "\n".join([
+        "Host gateway-a",
+        "  HostName 127.0.0.1",
+        "  Port 18444",
+        "  User owner",
+        "  StrictHostKeyChecking yes",
+        "  IdentitiesOnly yes",
+        "  IdentityAgent none",
+        "  BatchMode yes",
+        "  HostKeyAlias gateway-pin",
+        f"  IdentityFile {gateway_profile._quote(client_key)}",
+        f"  UserKnownHostsFile {gateway_profile._quote(known_hosts)}",
+    ]) + "\n")
+
+    descriptor: dict[str, Any] = {
+        "schema": 1, "backend": "openssh-reverse", "machine": "receiver",
+        "gateway_user": "owner", "host_key": gateway_pub, "server_port": 22, "relay_port": 24001,
+        "peers": [{"machine": "receiver", "relay_port": 24001}],
+    }
+    ingress_doc = {
+        "schema": "agent-ssh.gateway-native-ingress", "version": 2,
+        "machine": "receiver", "environment": "windows", "port": 24107,
+        "public_key_file": str(client_key.with_suffix(".pub")),
+        "host_key_file": str(host_key),
+        "state_dir": str(data / "native-ingress"),
+        "sshd": sys.executable, "ssh_keygen": ssh_keygen,
+        "native_gateway": descriptor,
+    }
+    ingress_file = write_private(work / "ingress.json", json.dumps(ingress_doc))
+    selected = ServiceConfig.from_dict({
+        "schema": "agent-ssh.native-receiver", "version": 1,
+        "data_dir": str(data), "ingress_file": str(ingress_file),
+        "transport": {
+            "ssh_config": str(ssh_config), "host_alias": "gateway-a",
+            "gateway_command": ["/opt/native-gateway/launcher"],
+        },
+    })
+    assert isinstance(selected, native_receiver.NativeReceiverConfig)
+
+    monkeypatch.setattr(gateway_authorization, "_private", lambda *a, **k: None)
+    monkeypatch.setattr(gateway_sshd, "_account", lambda: "receiver")
+    monkeypatch.setattr(gateway_sshd, "_principal", lambda _: "receiver")
+
+    observer_cwds: list[str] = []
+
+    async def spawn_public(*args: str, **kwargs: Any) -> asyncio.subprocess.Process:
+        cwd = kwargs.get("cwd")
+        assert isinstance(cwd, str) and len(cwd) < 260
+        observer_cwds.append(cwd)
+        command = args[-1]
+        if "export-client" in command:
+            payload: dict[str, Any] = descriptor
+        elif "export-directory" in command:
+            payload = {"peers": [{
+                "machine": "receiver", "user": "receiver",
+                "public_key": client_pub, "host_key": host_pub,
+            }]}
+        else:
+            payload = {"installed": True, "enabled": True, "enrollment_enabled": True}
+        encoded = json.dumps(payload)
+        return await asyncio.create_subprocess_exec(
+            sys.executable, "-c", f"import sys; sys.stdout.write({encoded!r})",
+            cwd=cwd, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+
+    monkeypatch.setattr(proxy, "create_ssh_subprocess", spawn_public)
+
+    slot = tmp_path.joinpath(*("slot-" + "x" * 75 for _ in range(3)))
+    slot.mkdir(parents=True)
+    assert len(str(slot)) >= 260
+    monkeypatch.chdir(slot)
+    assert len(os.getcwd()) >= 260
+
+    native_receiver.preflight(selected)
+    assert len(observer_cwds) == 3
+    assert all(Path(entry) == data for entry in observer_cwds)
+
+    # Also verify validate_preparation directly with no explicit cwd from a long os.getcwd().
+    ingress = selected.ingress()
+    projection = gateway_authorization.projection_from_native(
+        gateway_native.NativeGateway(
+            lambda command, _: json.dumps(
+                descriptor if command[0] == "export-client"
+                else ({"peers": [{
+                    "machine": "receiver", "user": "receiver",
+                    "public_key": client_pub, "host_key": host_pub,
+                }]} if command[0] == "export-directory" else {
+                    "installed": True, "enabled": True, "enrollment_enabled": True,
+                })
+            ).encode(), descriptor,
+        ).inspect(),
+        descriptor=ingress["native_gateway"], machine=ingress["machine"],
+        environment=ingress["environment"], public_key_file=ingress["public_key_file"],
+    )
+    gateway_sshd.validate_preparation(ingress, projection)

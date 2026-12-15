@@ -39,6 +39,17 @@ class PreparationCancelled(RuntimeError):
     """The embedding stopped preparation before authorization publication."""
 
 
+def _probe_cwd(cwd: Path | str | None = None) -> Path | None:
+    if cwd is not None:
+        path = Path(cwd)
+        return Path(path.anchor) if os.name == "nt" and len(str(path)) >= 260 else path
+    if os.name == "nt":
+        current = Path(os.getcwd())
+        if len(str(current)) >= 260:
+            return Path(current.anchor)
+    return None
+
+
 class Preparation:
     """Cancellation and retained native probe custody for one receiving run."""
 
@@ -59,14 +70,16 @@ class Preparation:
             self.process.communicate(timeout=2.0)
             self.process = None
 
-    def run(self, arguments: list[str]) -> subprocess.CompletedProcess[bytes]:
+    def run(
+        self, arguments: list[str], *, cwd: Path | str | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
         require_foreground_support()
         self.check()
         if self.process is not None or self.job is not None:
             self.close()
             self.check()
         self.process, self.job = spawn_sync_in_kill_on_close_job(
-            arguments, require_job=True, allow_breakaway=False,
+            arguments, require_job=True, allow_breakaway=False, cwd=_probe_cwd(cwd),
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=_process_environment(), **no_window_kwargs(),
         )
@@ -93,12 +106,13 @@ class Preparation:
 
 def _probe(
     arguments: list[str], preparation: Preparation | None = None,
+    *, cwd: Path | str | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     if preparation is not None:
-        return preparation.run(arguments)
+        return preparation.run(arguments, cwd=cwd)
     return subprocess.run(
         arguments, stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
-        check=False, env=_process_environment(), **no_window_kwargs(),
+        check=False, cwd=_probe_cwd(cwd), env=_process_environment(), **no_window_kwargs(),
     )
 
 
@@ -213,12 +227,13 @@ def _executable(path: Path) -> None:
 
 def _host_key(
     config: Document, expected: str, preparation: Preparation | None = None,
+    *, cwd: Path | str | None = None,
 ) -> None:
     authorization._private(config["host_key_file"], directory=False)
     _executable(config["ssh_keygen"])
     result = _probe(
         [str(config["ssh_keygen"]), "-y", "-P", "", "-f", str(config["host_key_file"])],
-        preparation,
+        preparation, cwd=cwd,
     )
     if result.returncode != 0 or len(result.stdout) > 4096:
         raise ValueError("Selected native SSH host key is unavailable or encrypted")
@@ -309,6 +324,7 @@ def prepare_update(
 
 def validate_bindings(
     config: Document, value: Document, preparation: Preparation | None = None,
+    *, cwd: Path | str | None = None,
 ) -> tuple[str, str]:
     """Check incoming local identity and executables without changing listener state."""
     account = _account()
@@ -319,7 +335,10 @@ def validate_bindings(
     if not isinstance(value["host_key"], str):
         raise ValueError("Native Gateway ingress requires an admitted host pin")
     _executable(config["sshd"])
-    _host_key(config, value["host_key"], preparation)
+    if cwd is not None:
+        _host_key(config, value["host_key"], preparation, cwd=cwd)
+    else:
+        _host_key(config, value["host_key"], preparation)
     return account, principal
 
 
@@ -362,9 +381,11 @@ def _retained_state(
     return root, owner, content
 
 
-def validate_preparation(config: Document, value: Document) -> None:
+def validate_preparation(
+    config: Document, value: Document, *, cwd: Path | str | None = None,
+) -> None:
     """Refuse incompatible retained state without creating files or probing the bind."""
-    account, principal = validate_bindings(config, value)
+    account, principal = validate_bindings(config, value, cwd=cwd)
     _retained_state(config, value, account, principal)
 
 
@@ -397,7 +418,7 @@ def _prepare(
             atomic_write_text(target, content)
         result = _probe(
             [str(config["sshd"]), "-t", "-f", str(target)],
-            preparation,
+            preparation, cwd=root,
         )
         if result.returncode:
             raise ValueError("Native sshd configuration validation failed: " + result.stderr[:2048].decode("utf-8", errors="replace").strip())
