@@ -59,7 +59,7 @@ await module.link(async name => {
     createResidentPostToolHook: () => {}, selectResidentPostToolHooks: () => null,
   });
   if (name.endsWith("runtime-python.mjs")) return synthetic({resolveResidentPython: () => undefined});
-  if (name.endsWith("worktree-changed.mjs")) {
+  if (name.startsWith("./")) {
     name = new URL(name, pathToFileURL(process.argv[1])).href;
   }
   return synthetic(await import(name));
