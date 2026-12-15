@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import time
 from typing import TYPE_CHECKING, Any, cast
 
@@ -9,6 +10,7 @@ from agent_killswitch import tripped
 
 from .pending_stop import is_pending, retry_pending_stops
 from .session_host.host_index import is_retiring, launch_identity
+from .session_host.host_record import is_unreapable
 from .session_host_launch_fence import LaunchFencePendingError
 from .session_manager import SessionBusyError, log
 from .session_status import SessionStatus
@@ -28,6 +30,24 @@ def session_host_reaping_tripped() -> bool:
 
 class _SessionMonitoringMixin:
     """Session monitoring, heartbeat, and reap sweeps."""
+
+    async def _persist_unreapable(self, session_id: str, rec: Any) -> Any:
+        """Mark ``rec``'s launch unreapable on the Host index; the marked record.
+
+        Raises (:class:`LaunchFencePendingError`) when the mark cannot be committed,
+        so a caller keeps the client that identifies the launch's surviving work.
+        """
+        self = cast("SessionManager", self)
+        if rec is None or is_unreapable(rec):
+            return rec
+        marked = dataclasses.replace(rec, extra={**rec.extra, "unreapable": True})
+        await self._fence_launch_off_loop(session_id, rec, replacement=marked)
+        return marked
+
+    def _host_marked_unreapable(self, session_id: str) -> bool:
+        """Whether the session's indexed launch is marked never to be reaped."""
+        self = cast("SessionManager", self)
+        return self._host_index is not None and is_unreapable(self._host_index.get(session_id))
 
     async def recover_disconnected_hosts(self) -> int:
         """In-session liveness-driven reattach for host-backed sessions (P1).
@@ -411,7 +431,7 @@ class _SessionMonitoringMixin:
                 and now - s.updated_at >= ttl
                 and not s._turn_start_lock.locked()
                 and s._native_turn_transport is None
-                and not is_retiring(rec) and not is_pending(rec)
+                and not is_retiring(rec) and not is_pending(rec) and not is_unreapable(rec)
                 and not self._db.retained_recovery_held(s.session_id)
                 and session_association(self, s) is None
             )
@@ -437,6 +457,7 @@ class _SessionMonitoringMixin:
                 and not s.has_active_background_tasks
                 and now - s.updated_at >= ttl
                 and local and sid not in remote_host_sids
+                and not is_unreapable(rec)
                 and self._host_reapable(s)
                 and not self._is_protected_zero_turn(s)
                 and not self._db.retained_recovery_held(sid)

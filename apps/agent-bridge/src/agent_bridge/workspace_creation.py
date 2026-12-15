@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import HTTPException
 from repository_policy import AgentHostingError
 
-from .acquisition_authority import read_worktree_record, worktree_command
+from .acquisition_authority import read_worktree_record, worktree_command as worktree_command
 from .acquisition_contract import AcquisitionRefused, WorktreeWriterRequirement
 from .creation_worktree_writer import bind_target, creation_writer
 from .acquisition_executor import executor
@@ -22,9 +22,12 @@ from .acquisition_store import AcquisitionStore
 from .creation_custody import legacy_creation
 from .models import StartSessionResponse
 from .preference_models import PreferenceSource
-from .routes.worktrees import _fresh_start_locks
+from .routes.worktrees import _fresh_start_locks as _fresh_start_locks
 from .session_start_models import StartSessionRequest
 from .session_status import SessionStatus
+from .spawn_target import (
+    creation_plugin_drift_killed, normalized_creation_facts_digest, raw_creation_facts_digest,
+)
 from .worktree_head import parse_head_payload
 from .db import Database
 from .transport import SpawnTarget
@@ -241,10 +244,23 @@ async def start(
     facts = creation_facts(target, prompt, {
         **options, **({"worktree_writer": worktree_writer.model_dump()} if worktree_writer else {}),
     })
-    facts_digest = hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()
+    raw_digest = raw_creation_facts_digest(facts)
+    normalized_digest = None if creation_plugin_drift_killed() else normalized_creation_facts_digest(facts)
     with executor(db, f"creation:{digest}"):
-        operation = legacy_creation(db, "workspace", digest, facts_digest)
-        if operation["facts_digest"] != facts_digest:
+        operation = legacy_creation(
+            db, "workspace", digest, raw_digest, normalized_facts_digest=normalized_digest,
+        )
+        # The raw digest always replays. Unless the drift KillSwitch is tripped, automatic plugin
+        # drift also replays against the normalized digest retained at creation or recomputed
+        # from a writer row's own retained facts.
+        stored = operation.get("creation_writer_json")
+        stored_facts = json.loads(stored)["facts"] if stored else None
+        if operation["facts_digest"] != raw_digest and not (
+            normalized_digest is not None and (
+                operation.get("normalized_facts_digest") == normalized_digest
+                or (stored_facts is not None and normalized_creation_facts_digest(stored_facts) == normalized_digest)
+            )
+        ):
             raise AcquisitionRefused("creation_conflict", "creation key is bound to different embodiment facts")
         saved = json.loads(operation["worktree_json"]) if operation["worktree_json"] else None
         if operation["state"] == "terminal" and saved is None:

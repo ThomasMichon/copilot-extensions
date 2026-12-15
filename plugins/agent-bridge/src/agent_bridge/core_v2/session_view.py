@@ -316,10 +316,13 @@ class SessionRegistryStore:
                 dedup_key TEXT PRIMARY KEY,
                 payload_hash TEXT NOT NULL,
                 session_id TEXT NOT NULL,
-                created_at REAL NOT NULL
+                created_at REAL NOT NULL,
+                normalized_payload_hash TEXT
             )
             """
         )
+        if "normalized_payload_hash" not in {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(v2_create_keys)")}:
+            self._conn.execute("ALTER TABLE v2_create_keys ADD COLUMN normalized_payload_hash TEXT")
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS v2_turn_keys (
@@ -430,6 +433,7 @@ class SessionRegistryStore:
         dedup_key: str,
         payload_hash: str,
         candidate_session_id: str,
+        *, normalized_payload_hash: str | None = None,
     ) -> str:
         """Atomically map ``dedup_key`` to one stable ``session_id`` or reject payload conflicts."""
         now = time.time()
@@ -437,11 +441,13 @@ class SessionRegistryStore:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 row = self._conn.execute(
-                    "SELECT payload_hash, session_id FROM v2_create_keys WHERE dedup_key = ?",
+                    "SELECT payload_hash, normalized_payload_hash, session_id FROM v2_create_keys WHERE dedup_key = ?",
                     (dedup_key,),
                 ).fetchone()
                 if row is not None:
-                    if str(row["payload_hash"]) != payload_hash:
+                    if str(row["payload_hash"]) != payload_hash and (
+                        normalized_payload_hash is None or row["normalized_payload_hash"] != normalized_payload_hash
+                    ):
                         raise OperationConflictError(
                             scope="facade:create",
                             dedup_key=dedup_key,
@@ -451,9 +457,9 @@ class SessionRegistryStore:
                     self._conn.execute("COMMIT")
                     return str(row["session_id"])
                 self._conn.execute(
-                    "INSERT INTO v2_create_keys (dedup_key, payload_hash, session_id, created_at) "
-                    "VALUES (?, ?, ?, ?)",
-                    (dedup_key, payload_hash, candidate_session_id, now),
+                    "INSERT INTO v2_create_keys (dedup_key, payload_hash, normalized_payload_hash, session_id, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (dedup_key, payload_hash, normalized_payload_hash, candidate_session_id, now),
                 )
                 self._conn.execute("COMMIT")
                 return candidate_session_id

@@ -420,14 +420,26 @@ class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, Rele
         reason: str,
         actor: str,
         expected_status: str | None = None,
+        expected_generation: int | None = None,
+        expected_reservation_key: str | None = None,
+        preserve_existing: bool = False,
     ) -> dict[str, Any]:
         """Set the Phase 1 durable, operator-owned hold -- the "Pause" primitive
         (:meth:`agent_dispatch.queue.TaskQueue.set_hold`)."""
+        if expected_generation is not None or expected_reservation_key is not None or preserve_existing:
+            # A legacy coordinator would silently drop the fences and overwrite the hold.
+            if self.health().get("fenced_hold") != 1:
+                raise DispatchUpgradeRequired("coordinator lacks fenced set_hold")
+        payload: dict[str, Any] = {"reason": reason, "actor": actor, "expected_status": expected_status}
+        # Optional fences are sent only when set, so ordinary callers keep the original payload.
+        if expected_generation is not None:
+            payload["expected_generation"] = expected_generation
+        if expected_reservation_key is not None:
+            payload["expected_reservation_key"] = expected_reservation_key
+        if preserve_existing:
+            payload["preserve_existing"] = True
         return cast(dict[str, Any], self._unwrap(
-            self._http.post(
-                f"/tasks/{task_id}/hold",
-                json={"reason": reason, "actor": actor, "expected_status": expected_status},
-            )
+            self._http.post(f"/tasks/{task_id}/hold", json=payload)
         ))
 
     def clear_hold(

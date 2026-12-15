@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess as subprocess
 import logging
 import time
 from dataclasses import asdict
+from functools import partial
 from typing import TYPE_CHECKING, Any
+
+import httpx
+from agent_killswitch import tripped
 
 from .bridge import BridgeCarriedSessionBusy as BridgeCarriedSessionBusy, BridgeUnavailable
 from .procutil import agent_bridge_launch_prefix, no_window_kwargs
@@ -22,6 +27,10 @@ from .ordinary_agent_storage import (
 if TYPE_CHECKING:
     from fastapi import FastAPI
     from .client import DispatchClient
+
+# Change KillSwitches (docs/INVARIANTS.md); tripping either restores the prior behavior.
+CREATE_TIMEOUT_KILLSWITCH_GUID = "f3ede658-4898-4235-b28f-026522121e6c"
+TERMINAL_HOLD_KILLSWITCH_GUID = "59a7377d-e3e2-49f7-8bd9-5fcf54c19471"
 
 
 def reserve_for_backend(
@@ -56,6 +65,15 @@ def reserve_for_backend(
 
 class CreatedAgentUnrecorded(BridgeCarriedSessionBusy):
     """Creation may have occurred but storage is unproven; retain the reservation."""
+
+
+_TERMINAL_CREATION_CODE = re.compile(r"""["']code["']\s*:\s*["'](creation_conflict|creation_terminal)["']""")
+
+
+def _terminal_creation_conflict_code(stderr: str | None, stdout: str | None) -> str | None:
+    """Return an explicit terminal creation refusal code; bare HTTP 409 replays stay retryable."""
+    match = _TERMINAL_CREATION_CODE.search(f"{stderr or ''}\n{stdout or ''}")
+    return match.group(1) if match else None
 
 
 def _json_result(result: subprocess.CompletedProcess[str]) -> dict[str, Any]:
@@ -229,7 +247,12 @@ def start(
     project: str | None = None, charter: str | None = None,
     timeout: float = 180, no_pair: bool = False, worktree_writer: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Create without a prompt, durably store, then send to the retained handle."""
+    """Create without a prompt, durably store, then send to the retained handle.
+
+    ``bridge create`` may cold-launch an agent, so it gets at least 360 seconds
+    (unless ``CREATE_TIMEOUT_KILLSWITCH_GUID`` is tripped) while other bridge calls keep ``timeout``.
+    """
+    create_timeout = timeout if tripped(CREATE_TIMEOUT_KILLSWITCH_GUID) else max(timeout, 360.0)
     prefix = agent_bridge_launch_prefix()
     from .client_errors import DispatchError
     if not prefix:
@@ -255,14 +278,15 @@ def start(
 
     def run(
         arguments: list[str], *, prompt_input: str | None = None, read_only: bool = False,
-        execution_prefix: list[str] | None = None,
+        execution_prefix: list[str] | None = None, timeout_override: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         from .ordinary_bridge_diagnostics import run as observed_run
 
         diagnostics.secrets["BRIDGE_INPUT_SECRET"] = prompt_input or ""
         return observed_run(
             execution_prefix or prefix, arguments, diagnostics=diagnostics, runner=subprocess.run,
-            prompt_input=prompt_input, read_only=read_only, timeout=timeout,
+            prompt_input=prompt_input, read_only=read_only,
+            timeout=timeout if timeout_override is None else timeout_override,
         )
 
     try:
@@ -667,9 +691,25 @@ def start(
                     argv += ["--worktree-writer-file", "-"]
                     writer_input = json.dumps(writer_admission.requirement)
                 from .session_origin import create as create_with_origin
-                created = create_with_origin(run, reservation, argv, prompt_input=writer_input)
+                created = create_with_origin(
+                    partial(run, timeout_override=create_timeout), reservation, argv, prompt_input=writer_input,
+                )
                 if created.returncode:
-                    raise CreatedAgentUnrecorded(created.stderr or created.stdout or "ordinary bridge create failed")
+                    detail = created.stderr or created.stdout or "ordinary bridge create failed"
+                    code = _terminal_creation_conflict_code(created.stderr, created.stdout)
+                    if code and not tripped(TERMINAL_HOLD_KILLSWITCH_GUID):
+                        # Retrying the same creation key can never succeed; hold the
+                        # task so reconciliation stops deferring it every reserving_timeout.
+                        try:
+                            client.set_hold(
+                                task["id"], reason=f"ordinary bridge keyed creation refused ({code}): {detail[:200]}",
+                                actor="ordinary-bridge", expected_status=task.get("status"),
+                                expected_generation=task.get("generation"),
+                                expected_reservation_key=reservation.get("key"), preserve_existing=True,
+                            )
+                        except (DispatchError, TaskError, AttributeError, ValueError, httpx.HTTPError, OSError):
+                            logging.getLogger(__name__).exception("could not hold task %s after %s", task["id"], code)
+                    raise CreatedAgentUnrecorded(detail)
                 info = _json_result(created)
                 validate_created(info, project=project)
                 if owned_creation:

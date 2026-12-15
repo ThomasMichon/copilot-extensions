@@ -23,7 +23,7 @@ from agent_bridge.transport import SpawnTarget
 from .acp_driver import AcpDriverConfig
 from .actor import SessionActor, SessionSnapshot, SessionState
 from .engine import SessionEngine
-from .facade_compat import _FacadeCompatMixin
+from .facade_compat import _FacadeCompatMixin, resolve_keyed_create_id
 from .facade_ops import _FacadeOpsMixin
 from .facade_prompts import _FacadePromptsMixin, _TurnHandle
 from .session_view import (
@@ -32,7 +32,6 @@ from .session_view import (
     CoreV2SessionView,
     SessionRegistryStore,
     build_session_view,
-    canonical_payload_hash,
     serialize_spawn_target,
 )
 from .transport_builder import supports_core_v2_target
@@ -577,10 +576,8 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
                         else {}
                     ),
                 }
-                sid = self._registry.resolve_create_key(
-                    effective_key,
-                    canonical_payload_hash(create_payload),
-                    f"v2-{uuid.uuid4().hex[:12]}",
+                sid = resolve_keyed_create_id(
+                    self._registry, effective_key, create_payload, f"v2-{uuid.uuid4().hex[:12]}",
                 )
             else:
                 sid = f"v2-{uuid.uuid4().hex[:12]}"

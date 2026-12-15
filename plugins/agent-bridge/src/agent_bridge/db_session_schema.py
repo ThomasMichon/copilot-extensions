@@ -52,3 +52,14 @@ def validate_cold_recovery_schema(conn: sqlite3.Connection) -> None:
     )
     if column is None or column[2].upper() != "TEXT" or column[3] != 0:
         raise ValueError("Cold recovery stop gate requires supported writable preparation")
+
+
+def validate_workspace_creation_identity_schema(conn: sqlite3.Connection) -> None:
+    """Require writable preparation of ``workspace_embodiments.normalized_facts_digest``."""
+    column = next(
+        (row for row in conn.execute("PRAGMA table_info(workspace_embodiments)")
+         if row[1] == "normalized_facts_digest"),
+        None,
+    )
+    if column is None or column[2].upper() != "TEXT" or column[3] != 0 or column[5] != 0:
+        raise ValueError("Workspace creation normalized identity requires supported writable preparation")

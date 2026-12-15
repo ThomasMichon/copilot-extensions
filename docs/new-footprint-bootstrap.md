@@ -1,10 +1,19 @@
-# New-footprint machine onboarding (in development)
+# New-footprint machine onboarding
 
-This entry is separate from the legacy Worktree Manager bootstrap and targets
-**fresh** machines. To migrate an **existing** legacy machine or fleet without
-stopping active Copilot sessions or SSH, follow
-[Migrating an existing machine to the new application footprint](footprint-migration.md).
-Use a bootstrap revision that supports the footprint opt-in described below.
+This is the primary onboarding entry for **fresh** machines onto the unified
+application footprint (`~/.copilot-extensions/apps/<app>/`).
+
+- To migrate an **existing** legacy (`~/.<app>/`) machine or fleet without
+  stopping active Copilot sessions or SSH, follow
+  [Migrating an existing machine to the new application footprint](footprint-migration.md).
+- To keep an unmigrated machine on the **legacy** footprint (`~/.<app>/`), the
+  legacy Worktree Manager bootstrap (`worktree-manager/bootstrap.{sh,ps1}`)
+  remains intact and functional whenever `~/.copilot-extensions/install-footprint`
+  is unset or `legacy`.
+
+**Prerequisites:** **Git** and **`uv`** must already be installed and available
+on `PATH` before invoking the streamed bootstrap (unlike the legacy bootstrap,
+`install/new-footprint/bootstrap.{sh,ps1}` does not install Git or `uv`).
 
 ```bash
 url=https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/install/new-footprint/bootstrap.sh
@@ -19,6 +28,30 @@ An assignment on the `curl` side is not visible to Bash.
 $url = 'https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/install/new-footprint/bootstrap.ps1'
 & ([scriptblock]::Create((Invoke-RestMethod $url))) -ForceNewFootprint -SrcRoot "$HOME\src" -Repo 'example/harness'
 ```
+
+## Installed layout under `~/.copilot-extensions/`
+
+```text
+~/.copilot-extensions/
+  install-footprint                       # "new" (or "legacy")
+  registry/                               # suite registry (config.yaml, repos.yaml, projects.yaml, footprint.json)
+  apps/<app>/
+    versions/<slot>/.venv/                # immutable uv-managed application slot
+    current-version                       # active slot pointer
+    state/                                # durable application state (outside slots)
+  promoted-footprint-override.json        # optional local promoted-footprint override
+  agent-worktrees/
+    promoted-footprint-overlays.json      # external ownership ledger for settings.local.json
+  maintenance.json                        # standby / maintenance notice
+  footprint-migration/                    # migration journals & rollback evidence
+  killswitches.yaml                       # <1s subsystem / GUID revert table
+```
+
+Shared Worktrees discovery files (`~/.agent-worktrees/control-plane-providers.d/`
+and `~/.agent-worktrees/accounts.yaml`) stay in place across both footprints.
+Public CLI commands (`worktree-manager`, `agent-*`, and per-project `<repo>`
+binstubs) live on `PATH` under `~/.local/bin/`. **Zero** non-Copilot files
+are written under `~/.copilot/`.
 
 **User footprint selection.** The shared selector is
 `~/.copilot-extensions/install-footprint`, relative to the user profile
@@ -93,3 +126,105 @@ reference to a commit and installs Manager from that commit. That Manager
 handles knowledge pairing, plugin hoisting and staging the union of required
 services. Staging is not service activation. Re-running without arguments
 must preserve existing registrations, not reset the machine to Manager alone.
+
+## Promoted install-sources and local promoted footprints
+
+Raw source checkouts (`dev`, PR branches, or trees containing unconsumed
+`.changefiles/`) are **never** valid install-sources. Bootstrap and
+`<repo> update` consume only **promoted footprints**:
+
+1. **Official promoted `main` releases** (default), verified via
+   `.github/release-pipeline-state.json` and pre-built GitHub Release wheels.
+2. **A machine-local promoted footprint** built from committed Git objects by
+   `tools/local_promoted_footprint.py` into a **constant target directory**:
+
+```text
+<root>/
+  apps/<app>/                  # whole-copy application footprints
+  wheels/                      # locally built wheels
+  source/                      # promoted source snapshot
+  marketplace/                 # constant persistent Copilot marketplace directory
+  install-source.json
+  promoted-footprint.json      # schema: copilot-extensions.promoted-footprint (v1)
+```
+
+Rollback backups live beside `<root>` in `<parent>/.<output>.backups/` and
+active readers/installers coordinate through `<parent>/.<output>.rw.lock`.
+Legacy `generations/<id>` layouts remain readable during transition.
+
+### Selecting a local promoted footprint
+
+Precedence (highest first):
+1. Bootstrap CLI flag (bootstrap scripts only — update commands do not accept
+   this flag): `--promoted-footprint <absolute-root>` on `bootstrap.sh`, or
+   `-PromotedFootprint <absolute-root>` on `bootstrap.ps1`
+2. Environment variable (applies to bootstrap and update commands):
+   `COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT=<absolute-root>`
+3. Persistent machine-local file (applies to bootstrap and update commands;
+   never under `~/.copilot/`):
+   `~/.copilot-extensions/promoted-footprint-override.json`:
+
+```json
+{
+  "schema": "copilot-extensions.promoted-footprint-override",
+  "version": 1,
+  "path": "/absolute/path/to/local-promoted-footprint"
+}
+```
+
+Any missing, malformed, linked, or unvalidated override target fails closed.
+
+### Pure-schema marketplace overlay for managed checkouts
+
+When a local promoted-footprint override is active, `agent-worktrees` stamps
+pure Copilot schema into `<checkout>/.github/copilot/settings.local.json`
+(untracked and git-excluded via `.git/info/exclude`), pointing
+`extraKnownMarketplaces.copilot-extensions` to `<root>/marketplace`
+(`source: "directory"`). **Zero** non-Copilot keys are written into
+`settings.local.json`, and ownership provenance is kept externally in
+`~/.copilot-extensions/agent-worktrees/promoted-footprint-overlays.json`.
+Run `agent-worktrees refresh-promoted-overlays` to refresh overlays across
+managed anchors and worktrees (or cleanly retire them after removing the
+override).
+
+### Promoting, rolling back, and pruning local footprints
+
+```bash
+# Promote a committed ref (e.g. origin/dev) into a constant target root
+python3 tools/local_promoted_footprint.py \
+  --source-checkout /path/to/copilot-extensions \
+  --commit origin/dev \
+  --output /path/to/local-promoted-footprint
+
+# Roll back transactionally to a prior backup under .<output>.backups/
+python3 tools/local_promoted_footprint.py \
+  --restore /path/to/.local-promoted-footprint.backups/<backup-id> \
+  --output /path/to/local-promoted-footprint
+
+# Prune excess rollback backups, retired legacy generations, and orphaned
+# staging directories (run on the same schedule as promotion; respects active
+# footprint leases and live-session leases)
+python3 tools/local_promoted_footprint.py \
+  --prune-only \
+  --output /path/to/local-promoted-footprint
+```
+
+Use `--protect-backup <path>` to pin a last-known-good rollback slot,
+`--retain-backups N` to bound unprotected backup retention, and
+`--protect-generation <gen>` to pin a legacy retired generation.
+
+## Verify the onboarded machine
+
+From a local `copilot-extensions` checkout root (the streamed bootstrap removes
+its temporary toolkit checkout, and `runtime_smoke_test.py` imports sibling
+modules under `tools/` so downloading only the single file is insufficient),
+run the standalone, zero-install smoke test (`<=5 min`, stdlib-only Python
+3.9+; requires no installed `worktree-manager`):
+
+```bash
+python3 tools/runtime_smoke_test.py --project <project-name> --json
+```
+
+Pass `--ssh <alias>` to stream the script and its sibling probes module over
+stdin to verify a remote host over SSH without needing a remote source
+checkout.

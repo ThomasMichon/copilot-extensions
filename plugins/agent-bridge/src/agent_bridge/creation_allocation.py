@@ -12,7 +12,7 @@ import uuid
 from .acquisition_contract import AcquisitionRefused
 from .acquisition_executor import executor
 from .local_launch_owner import require_local
-from .creation_custody import CreationJournal, CreationRequest
+from .creation_custody import CreationJournal, CreationRequest, original_creation
 from .frontend_process import frontend_producer, require_frontend_process
 from .runtime_custody import RuntimeAdmission, RuntimeCustodyError, RuntimeInstallation, RuntimeProducer
 
@@ -78,13 +78,22 @@ class CreationFrontend:
         handoff = CreationJournal(self.db).prepare_launch(
             request, self.installation, self.admission, consumer_incarnation=uuid.uuid4().hex,
         )
+        # prepare_launch is the single live identity admission. The owner then carries the row's
+        # retained original request, so a later KillSwitch flip cannot strand an admitted launch.
+        rows = self.db.execute_read(
+            "SELECT * FROM workspace_embodiments WHERE key_digest=?", (request.key_digest,),
+        )
+        original = original_creation(rows[0], "workspace") if rows else None
+        if original is None:
+            raise RuntimeCustodyError("Creation requires its retained original attempt")
         return CreationLaunchOwner(
-            self, request, handoff["consumer"]["session_id"], handoff["id"],
+            frontend=self, request=original, session_id=handoff["consumer"]["session_id"],
+            handoff_id=handoff["id"],
         )
 
     async def start(
         self, target: SpawnTarget, *, key: str, prompt: str | None = None, **options: Any,
-    ) -> tuple[Session, dict]:
+    ) -> tuple[Session, dict[str, Any]]:
         """Selected internal local creation; no public route or automatic enrollment."""
         from .creation_local_launch import start
 
@@ -92,7 +101,7 @@ class CreationFrontend:
 
     async def allocate(
         self, target: SpawnTarget, *, key: str, prompt: str | None = None, **options: Any,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Allocate once under the original executor; return an observation, not a session."""
         from .hosting_policy import require_target_hosting
         from .workspace_creation import allocate_workspace
@@ -105,6 +114,8 @@ class CreationFrontend:
         journal = CreationJournal(self.db)
         with executor(self.db, f"creation:{request.key_digest}"):
             row = journal.claim(request, self.installation, self.admission)
+            # The claim is the single live identity admission; continue with the retained original.
+            original = CreationRequest("workspace", row["key_digest"], row["creation_facts_json"])
             if row["state"] == "allocated" and row["worktree_json"] is not None:
                 return row
             if row["state"] != "allocating":
@@ -119,10 +130,10 @@ class CreationFrontend:
                 self.require_current()
                 if json.loads(original_target.to_json()) != retained["target"]:
                     raise RuntimeCustodyError("Original allocation target changed before owner spawn")
-                journal.begin_allocation(request, self.installation, self.admission)
+                journal.begin_allocation(original, self.installation, self.admission)
                 self.require_current()
 
             worktree = await allocate_workspace(
                 original_target, key, owner_ref, before_spawn=before_spawn,
             )
-            return journal.report_allocation(request, worktree)
+            return journal.report_allocation(original, worktree)

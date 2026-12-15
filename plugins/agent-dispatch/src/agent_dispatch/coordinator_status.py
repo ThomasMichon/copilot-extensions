@@ -130,6 +130,7 @@ def register_status_routes(
             "task_execution_intent": 1,
             "task_creation_intent": 1,
             "exact_dedup_lookup": 1,
+            "fenced_hold": 1,
             "handoff_claim_contract": (
                 "context-handoff-creator-claim/v1"
                 if as_control_authority(control_token).configured else None

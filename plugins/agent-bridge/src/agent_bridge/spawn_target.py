@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Collection
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from typing_extensions import TypedDict
+if TYPE_CHECKING:
+    from typing_extensions import TypedDict
+else:
+    try:
+        from typing_extensions import TypedDict
+    except ImportError:
+        from typing import TypedDict
 
 from .local_launch_arguments import NATIVE_VALUE_OPTIONS
 
 REQUEST_OVERRIDES_KEY = "_agent_bridge_request_overrides"
 BRIDGE_PREAPPROVAL_ARG = "--allow-all"
+# Change KillSwitch (docs/INVARIANTS.md): tripping it restores the full raw target
+# as keyed creation identity, so automatic plugin argument drift conflicts again.
+CREATION_PLUGIN_DRIFT_KILLSWITCH_GUID = "31194418-ad45-47bb-b100-89a200302915"
 
 
 def copilot_option_layout(args: list[str]) -> tuple[list[int], int]:
@@ -43,6 +53,53 @@ def without_bridge_preapproval(args: list[str]) -> list[str]:
             del result[index]
             break
     return result
+
+
+def creation_plugin_drift_killed() -> bool:
+    try:
+        from agent_killswitch import tripped
+    except ImportError:  # stdlib-only runners do not ship the KillSwitch library
+        return False
+    return tripped(CREATION_PLUGIN_DRIFT_KILLSWITCH_GUID)
+
+
+def normalized_creation_target_facts(target: dict[str, Any]) -> dict[str, Any]:
+    """Automatic plugin arguments are re-derived for every request and may drift
+    between replays of one creation key, so only that recorded span is removed;
+    the caller's base and trailing arguments take part in the identity.
+    """
+    data: dict[str, Any] = json.loads(json.dumps(target))
+    preparation: Any = ((data.get("venue") or {}).get(REQUEST_OVERRIDES_KEY) or {}).get("plugin_preparation")
+    plugin_args = (preparation or {}).get("static_plugin_args")
+    if plugin_args is not None:
+        base, automatic = list(plugin_args["base"]), list(plugin_args["automatic"])
+        original = [*base, *automatic]
+        copilot_args = list(data.get("copilot_args") or [])
+        # Match transport._prepared_plugin_args(): drop only the automatic span.
+        if copilot_args[:len(original)] == original:
+            data["copilot_args"] = [*base, *copilot_args[len(original):]]
+        preparation["static_plugin_args"] = {"base": base}
+    return data
+
+
+def raw_creation_facts_digest(facts: dict[str, Any]) -> str:
+    """Digest the full retained facts document; persisted ``facts_digest`` always uses it."""
+    return hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()
+
+
+def normalized_creation_facts_digest(facts: dict[str, Any]) -> str:
+    """Digest creation facts with only the recorded automatic plugin span excluded."""
+    return raw_creation_facts_digest({**facts, "target": normalized_creation_target_facts(facts["target"])})
+
+
+def creation_facts_match(original: dict[str, Any], incoming: dict[str, Any]) -> bool:
+    """Exact raw equality passes without reading the KillSwitch; read it once only for drift,
+    so a concurrent flip never compares a normalized digest with a raw one."""
+    if raw_creation_facts_digest(original) == raw_creation_facts_digest(incoming):
+        return True
+    if creation_plugin_drift_killed():
+        return False
+    return normalized_creation_facts_digest(original) == normalized_creation_facts_digest(incoming)
 
 
 class StaticPluginArgs(TypedDict):

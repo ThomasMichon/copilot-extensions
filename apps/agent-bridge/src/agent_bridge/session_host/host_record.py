@@ -60,7 +60,15 @@ def _launch_posture_kept(current: HostRecord, replacement: HostRecord) -> dict[s
                 extra.setdefault(key, current.extra[key])
         if current.extra.get("manual_permissions") is True:
             extra["manual_permissions"] = True
+        if current.extra.get("unreapable") is True:
+            extra["unreapable"] = True  # unknown work in this launch stays protected
     return extra
+
+
+def is_unreapable(rec: object) -> bool:
+    """Whether ``rec``'s launch must never be reaped automatically."""
+    extra = getattr(rec, "extra", None)
+    return isinstance(extra, dict) and extra.get("unreapable") is True
 
 
 def is_retiring(rec: object) -> bool:
@@ -202,6 +210,7 @@ _EXTRA_TYPES: dict[str, tuple[type, ...]] = {
     "host_group_leader": (bool,),
     "elevated": (bool,),
     "pending_stop": (bool,),
+    "unreapable": (bool,),
 }
 _PID_FIELDS = ("host_pid", "child_pid", "owner_pid")
 
