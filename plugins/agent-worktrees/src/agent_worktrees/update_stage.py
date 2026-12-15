@@ -170,13 +170,21 @@ def release_lock(lock: Path | None = None, *, pid: int | None = None) -> None:
 def discover_plugin_dir(home: Path | None = None) -> tuple[Path | None, str]:
     """Locate the active agent-worktrees plugin payload dir and its layout.
 
-    Mirrors the launcher's discovery: prefer the marketplace layout, fall back
-    to a ``_direct`` install. Only the marketplace layout is updatable via
+    Honors an active promoted-footprint marketplace override first, then mirrors
+    the launcher's discovery: prefer the marketplace layout, fall back to a
+    ``_direct`` install. Only the marketplace layout is updatable via
     ``copilot plugin update``.
     """
-    from . import config as cfg
+    from . import config as cfg, reconcile
+    from ._promoted_payload import promoted_payload_dir
 
+    effective_home = home if home is not None else reconcile._home()
     copilot_root = home / ".copilot" if home is not None else cfg.copilot_home()
+    active, promoted = promoted_payload_dir(
+        "agent-worktrees", home=effective_home, copilot_home=copilot_root
+    )
+    if active:
+        return (promoted, "marketplace") if promoted is not None else (None, "")
     marketplace = (
         copilot_root / "installed-plugins" / "copilot-extensions"
         / "agent-worktrees"

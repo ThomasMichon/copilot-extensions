@@ -218,6 +218,19 @@ def promoted_marketplace_scope(
             _ACTIVE_SCOPE.reset(token)
 
 
+def effective_repo_context() -> Path | None:
+    """Resolve the invocation/project repository directory for marketplace selection."""
+    from . import update_auth_context
+
+    try:
+        active_repo = update_auth_context._marketplace_context()
+        if active_repo is not None and active_repo.is_dir():
+            return active_repo
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def run_with_promoted_marketplace_scope(
     fn: Callable[[], int],
     *,

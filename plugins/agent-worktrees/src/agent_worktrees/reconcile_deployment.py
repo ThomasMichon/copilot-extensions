@@ -48,13 +48,18 @@ def _run_plan_step_leased(
     for key, value in update.get("environment", {}).items():
         env[str(key)] = str(value)
     service = str(update.get("service", "plugin"))
+    from ._promoted_payload import promoted_payload_dir
+
+    promoted_active, _ = promoted_payload_dir(
+        service, home=reconcile._home(), copilot_home=reconcile._copilot_home()
+    )
     leased_payload = reconcile.core_installed_payload_dir(service)
     expected_payload = update.get("payload_root")
     if (
         update.get("phase") == "runtime"
         and isinstance(expected_payload, str)
         and expected_payload
-        and not update.get("_staged")
+        and (promoted_active or not update.get("_staged"))
     ):
         if leased_payload is None or not reconcile._same_path(Path(expected_payload), leased_payload):
             log(

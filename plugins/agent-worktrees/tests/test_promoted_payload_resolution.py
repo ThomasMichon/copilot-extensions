@@ -826,3 +826,129 @@ def test_installation_updates_inventory_validates_promoted_marketplace_once(
     )
     installation_updates.inventory()
     assert calls == 1
+
+
+def test_inventory_bootstrap_and_staged_discovery_honor_repo_b_and_reject_staged_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify inventory A/B, launch-update bootstrap A/B, update_stage discovery, and staged mismatch refusal."""
+    import argparse
+
+    from agent_worktrees import (
+        installation_updates,
+        reconcile_deployment,
+        update_auth_context,
+        update_cli,
+        update_launch_cli,
+        update_stage,
+    )
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+
+    _make_stale_installed_plugins(copilot_home, {"agent-worktrees": "1.40.0-dev1"})
+    footprint_a = _make_promoted_footprint(
+        tmp_path / "footprint-a",
+        plugins={
+            "agent-worktrees": {"version": "1.47.1-dev1", "runtimeScope": "universal"},
+            "agent-bridge": {"version": "0.22.1-dev1", "runtimeScope": "universal"},
+        },
+    )
+    footprint_b = _make_promoted_footprint(
+        tmp_path / "footprint-b",
+        plugins={
+            "agent-worktrees": {"version": "1.47.9-dev1", "runtimeScope": "universal"},
+            "agent-bridge": {"version": "0.22.9-dev1", "runtimeScope": "universal"},
+        },
+    )
+    _write_override_file(home, footprint_a)
+
+    repo_b = tmp_path / "repo-b"
+    _write_json(
+        repo_b / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {
+                        "source": "directory",
+                        "path": (footprint_b / "marketplace").as_posix(),
+                    }
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: repo_b)
+    monkeypatch.setattr(
+        update_runtime,
+        "_registered_plugin_targets",
+        lambda: {
+            "agent-worktrees": update_runtime._RegisteredPluginTarget(
+                repo_b, update_runtime._PluginActivation.ACTIVE
+            ),
+            "agent-bridge": update_runtime._RegisteredPluginTarget(
+                repo_b, update_runtime._PluginActivation.ACTIVE
+            ),
+        },
+    )
+
+    # 1. inventory() sees repo-selected footprint B, not machine footprint A.
+    inv = installation_updates.inventory()
+    by_id = {row["id"]: row for row in inv["entries"]}
+    assert by_id["agent-bridge"]["payload"] == "0.22.9-dev1"
+    assert by_id["agent-worktrees"]["payload"] == "1.47.9-dev1"
+
+    # 2. launch-update bootstrap plans and executes under repo-selected footprint B.
+    observed_versions: list[str | None] = []
+
+    def _fake_plan_pre_launch() -> dict[str, object]:
+        pdir = reconcile.core_installed_payload_dir("agent-bridge")
+        observed_versions.append(reconcile.payload_version(pdir) if pdir else None)
+        if len(observed_versions) == 1:
+            return {
+                "action": "self-update",
+                "updates": [
+                    {
+                        "service": "agent-bridge",
+                        "phase": "runtime",
+                        "payload_root": str(pdir),
+                        "argv": ["true"],
+                    }
+                ],
+            }
+        return {"action": "continue", "updates": []}
+
+    monkeypatch.setattr(update_cli, "_core_helper", lambda _n, fn: fn)
+    monkeypatch.setattr(update_cli, "plan_pre_launch", _fake_plan_pre_launch)
+    monkeypatch.setattr(update_launch_cli, "execution_diagnostic", lambda _u, *, staged=False: None)
+    monkeypatch.setattr(reconcile, "_run_plan_step", lambda _a, _u, _l, *, output_fd=None: 0)
+    rc_boot = update_launch_cli._execute_phase(
+        argparse.Namespace(phase="bootstrap", defer_worktrees=False)
+    )
+    assert rc_boot == 0
+    assert observed_versions == ["0.22.9-dev1", "0.22.9-dev1"]
+
+    # 3. update_stage.discover_plugin_dir() honors the active promoted override, and
+    #    _staged does NOT bypass payload_root mismatch checks when an override is active.
+    discovered, layout = update_stage.discover_plugin_dir(home=home)
+    assert discovered == (footprint_a / "marketplace" / "plugins" / "agent-worktrees").resolve()
+    assert layout == "marketplace"
+
+    stale_aw = copilot_home / "installed-plugins" / "copilot-extensions" / "agent-worktrees"
+    logs: list[str] = []
+    rc_staged_mismatch = reconcile_deployment.run_plan_step(
+        ["bash", str(stale_aw / "scripts" / "install.sh"), "update"],
+        {
+            "service": "agent-worktrees",
+            "phase": "runtime",
+            "payload_root": str(stale_aw),
+            "_staged": True,
+            "environment": {},
+        },
+        logs.append,
+    )
+    assert rc_staged_mismatch == 3
+    assert any("no longer matches the leased payload" in line for line in logs)
