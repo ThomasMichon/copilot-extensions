@@ -1364,5 +1364,57 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
     await f_att.stop_session(sid_att, force=False, reap_host=False, cancel_turn=True)
     assert att_connects == [True]
     assert att_cancels == [True]
+
+    # 9. v2 idle reaper refuses to reap an idle session holding a parked permission/ask_user waiter.
+    c_pend._pending_permission_future = loop.create_future()
+    f_pend._legacy._idle_reap_ttl_seconds = 1.0
+    reg_p.update_runtime(sid_pend, state=SessionState.IDLE, launch_id=_LAUNCH_A, last_acked=0)
+    reaped_busy = await f_pend.sweep_idle_sessions(now=9999999999.0)
+    assert reaped_busy == 0
+    assert len(t_pend.live_regs) == 1
+    c_pend._pending_permission_future.set_result(None)  # type: ignore[arg-type]
+
+    # 10. Sync shell timeout-to-background (multiline stdout + unbracketed trailer) & duplicated content/raw_output.
+    c_sync = AcpClient()
+    _emit_settled_tool(
+        c_sync, tool_call_id="sync-to-1", title="bash",
+        raw_input={"command": "make all", "mode": "sync"},
+        output_text="compiling step 1\ncompiling step 2\nCommand started in background with shellId: sh-sync-to",
+    )
+    assert c_sync.active_background_shells == ["sh-sync-to"]
+    c_sync._handle_session_update(ToolCallStart(
+        session_update="tool_call", tool_call_id="dup-1", title="bash",
+        kind="execute", status="pending", raw_input={"command": "sleep 60"},
+    ))
+    from acp.schema import ContentToolCallContent as _CTCC, TextContentBlock as _TCB
+
+    c_sync._handle_session_update(ToolCallProgress(
+        session_update="tool_call_update", tool_call_id="dup-1", status="completed",
+        content=[_CTCC(type="content", content=_TCB(type="text", text="Command started in background with shellId: sh-dup"))],
+        raw_output="Command started in background with shellId: sh-dup",
+    ))
+    assert c_sync.active_background_shells == ["sh-dup", "sh-sync-to"]
+
+    # 11. Quiet interval inside an unfinished auto-woken native turn stays non-quiescent after _out_of_turn_open expires.
+    c_pend._acp_session_id = f"acp-{sid_pend}"
+    c_pend._out_of_turn_open = False
+    c_pend._prompt_in_flight = False
+    c_pend._subagent_attr.handle_raw_event({
+        "sessionId": f"acp-{sid_pend}", "type": "assistant.turn_start", "data": {},
+    })
+    q_quiet = evaluate_session_quiescence(f_pend.get_session(sid_pend), f_pend)
+    assert q_quiet.quiescent is False and "out_of_turn_continuation" in q_quiet.busy_reasons
+    with pytest.raises(SessionBusyError):
+        await f_pend.stop_session(sid_pend, force=False, reap_host=True, if_quiescent=True)
+    # Subagent session.idle does NOT clear main-agent native_turn_active.
+    c_pend._subagent_attr.handle_raw_event({
+        "sessionId": f"acp-{sid_pend}", "type": "session.idle", "agentId": "child-1", "data": {},
+    })
+    assert evaluate_session_quiescence(f_pend.get_session(sid_pend), f_pend).quiescent is False
+    # Main-agent session.idle clears native_turn_active -> quiescent again.
+    c_pend._subagent_attr.handle_raw_event({
+        "sessionId": f"acp-{sid_pend}", "type": "session.idle", "data": {},
+    })
+    assert evaluate_session_quiescence(f_pend.get_session(sid_pend), f_pend).quiescent is True
     db_p.close()
     db.close()

@@ -505,39 +505,36 @@ class SessionActivityTracker:
         if failed or not text:
             return
         detached = isinstance(raw_input, Mapping) and raw_input.get("detach") is True
-        is_async_mode = isinstance(raw_input, Mapping) and str(raw_input.get("mode") or "").lower() == "async"
         last_line = _last_nonempty_line(text)
         launched = False
         if _is_shell_launch_tool(tool_title, raw_input) and last_line:
-            # Only inspect the exact final harness trailer line (or sole output line on async launch)
-            # so arbitrary command stdout (e.g. `cat test_file.py`) can never forge a shell launch.
-            nonempty_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-            candidate_line = last_line if (is_async_mode or len(nonempty_lines) == 1 or last_line.startswith("<")) else ""
-            if candidate_line:
-                for pat in _BG_SHELL_LAUNCH_LINE_RES:
-                    m = pat.match(candidate_line)
-                    if not m:
-                        continue
-                    shell_id = m.group(1)
-                    if detached:
-                        if shell_id not in self.detached_shells:
-                            self.detached_shells.add(shell_id)
-                            self.background_shells.pop(shell_id, None)
-                            self._emit("background_shell_detached", {
-                                "shell_id": shell_id,
-                                "tool_call_id": tool_call_id,
-                            })
-                        launched = True
-                    elif shell_id not in self.detached_shells and shell_id not in self.background_shells:
-                        self.background_shells[shell_id] = tool_call_id
-                        launched = True
-                        log.info("background shell started: %s", shell_id)
-                        self._emit("background_shell_started", {
+            # Inspect ONLY the exact final harness trailer line (strictly anchored ^...$),
+            # handling async launches, sync timeout-to-background launches with prior stdout,
+            # and duplicated content/raw_output trailers while ignoring interior stdout.
+            for pat in _BG_SHELL_LAUNCH_LINE_RES:
+                m = pat.match(last_line)
+                if not m:
+                    continue
+                shell_id = m.group(1)
+                if detached:
+                    if shell_id not in self.detached_shells:
+                        self.detached_shells.add(shell_id)
+                        self.background_shells.pop(shell_id, None)
+                        self._emit("background_shell_detached", {
                             "shell_id": shell_id,
                             "tool_call_id": tool_call_id,
-                            "active_background_shells": self.active_background_shells,
                         })
-                    break
+                    launched = True
+                elif shell_id not in self.detached_shells and shell_id not in self.background_shells:
+                    self.background_shells[shell_id] = tool_call_id
+                    launched = True
+                    log.info("background shell started: %s", shell_id)
+                    self._emit("background_shell_started", {
+                        "shell_id": shell_id,
+                        "tool_call_id": tool_call_id,
+                        "active_background_shells": self.active_background_shells,
+                    })
+                break
         if launched:
             return
         # Completion markers are authoritative ONLY on the final harness trailer line
@@ -708,8 +705,10 @@ def _pending_tool_ids(client: Any) -> list[str]:
 def _has_live_continuation(client: Any) -> bool:
     if client is None:
         return False
+    sub_attr = getattr(client, "_subagent_attr", None)
     return bool(
-        getattr(client, "_out_of_turn_open", False)
+        getattr(sub_attr, "native_turn_active", False)
+        or getattr(client, "_out_of_turn_open", False)
         or getattr(client, "_prompt_in_flight", False)
     )
 

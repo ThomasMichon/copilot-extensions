@@ -474,6 +474,7 @@ def active_async_busy_items(
     """Return active async obligations (subagents, shells, schedules, subscriptions) for a v2 session."""
     from agent_bridge.session_activity import (
         _has_live_continuation,
+        _pending_interaction_count,
         _pending_tool_ids,
         active_status_subscriptions,
     )
@@ -496,6 +497,8 @@ def active_async_busy_items(
             items.extend(f"tool:{tid}" for tid in _pending_tool_ids(client))
             if _has_live_continuation(client):
                 items.append("out_of_turn_continuation")
+            if _pending_interaction_count(client) > 0:
+                items.append("pending_interaction")
     rec = facade._registry.get(session_id)
     acp_sid = rec.acp_session_id if rec is not None else None
     for sub_id in active_status_subscriptions(facade._legacy_db(), session_id, acp_sid):
