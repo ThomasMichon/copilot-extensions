@@ -89,8 +89,8 @@ class Context:
     heartbeat: follow.FenceHeartbeat | None = None
     # Held maintenance: its token admits this migration's own lifecycle verbs.
     maintenance: Maintenance | None = field(default=None, repr=False)
-    # Whether to install legacy-footprint forwarding shims on forward switch (None = default/env).
-    legacy_shims: bool | None = None
+    legacy_shims: bool | None = None  # Forward-switch legacy shims (None = default/env).
+    hosted_cache: services.HostedSessionCache = field(default_factory=services.HostedSessionCache, repr=False)
 
     @property
     def suite(self) -> Path:
@@ -130,7 +130,7 @@ class Context:
             ],
             "enumerator": self.enumerator,
             "writers": services.state_writers(roots),
-            "hosted": services.hosted_session,
+            "hosted": self.hosted_cache.matcher(self.home, (*self.state.legacy_roots(), *self.state.new_roots(), self.suite)),
             "waiting": self.fence_waiters,
             "leased": self.writer_leases if include_leases else None,
         }
@@ -339,14 +339,14 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
         context.census_roots(incoming=True),
         **context.census_options(incoming=True, include_leases=False),
     )
-    incoming_blockers, incoming_refusal = services.incoming_writer_blockers(incoming_found.holders)
+    incoming_blockers, incoming_refusal = services.incoming_writer_blockers(incoming_found.holders, home=home, migrated_roots=(*context.state.legacy_roots(), *context.state.new_roots(), context.suite), cache=context.hosted_cache)
     if incoming_refusal is not None:
         refusals.append(incoming_refusal)
     report = {
         "direction": context.direction, "home": str(home), "selector": selector,
         "staged": states.staged_apps(home), "stateMap": state_summary,
         "processes": found.report(),
-        "receivers": [services.classify(process) for process in found.holders],
+        "receivers": [services.classify(process, home=home, migrated_roots=(*context.state.legacy_roots(), *context.state.new_roots(), context.suite), cache=context.hosted_cache) for process in found.holders],
         **({"incomingReceivers": incoming_blockers} if incoming_blockers else {}),
         "journals": [
             {key: journal.get(key) for key in ("migrationId", "direction", "state", "createdAt")}
