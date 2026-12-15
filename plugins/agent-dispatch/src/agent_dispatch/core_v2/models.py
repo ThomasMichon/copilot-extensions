@@ -42,6 +42,14 @@ class BridgeSessionResumeRequiredError(BridgeAdapterError):
         self.state = state
 
 
+class BridgeSessionResumePendingError(BridgeAdapterError):
+    """Raised when a Resume was queued behind an active stop and delivery should resume next cycle."""
+
+    def __init__(self, message: str, *, session_id: str) -> None:
+        super().__init__(message)
+        self.session_id = session_id
+
+
 class BridgeDeliveryTerminalError(BridgeAdapterError):
     """Raised when a Bridge managed-message receipt reports a terminal-undelivered state."""
 

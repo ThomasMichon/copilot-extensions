@@ -128,6 +128,25 @@ def cancel_queued_resume(manager: SessionManager, session_id: str) -> None:
         task.cancel()
 
 
+async def cancel_all_queued_resumes(manager: Any) -> None:
+    """Cancel and await every queued-resume task owned by ``manager`` (and wrapped legacy)."""
+    targets = [manager]
+    legacy = getattr(manager, "_legacy", None)
+    if legacy is not None and legacy is not manager:
+        targets.append(legacy)
+    pending: list[asyncio.Task[Any]] = []
+    for target in targets:
+        _intent_map(target).clear()
+        tasks = _queued_map(target)
+        for task in list(tasks.values()):
+            if not task.done():
+                task.cancel()
+            pending.append(task)
+        tasks.clear()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
 def queue_resume_after_stop(
     manager: SessionManager,
     session: Session,

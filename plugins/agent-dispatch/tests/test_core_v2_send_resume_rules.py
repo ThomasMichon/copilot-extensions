@@ -208,7 +208,7 @@ class _ReactiveBridgeFake:
 @pytest.mark.parametrize(
     ("error_state", "status_sequence"),
     [
-        ("stopping", ["stopping", "stopped", "starting"]),
+        ("stopping", ["stopping", "starting"]),
         ("stopped", ["idle"]),
     ],
 )
@@ -232,25 +232,40 @@ def test_supervisor_reacts_to_failed_send_by_resuming_waiting_and_retrying_same_
             max_concurrent=2,
             auto_suspend_on_idle=False,
         )
-        sup._sleep_fn = lambda _s: None  # type: ignore[attr-defined]
-        sup._resume_ready_poll_seconds = 0.0  # type: ignore[attr-defined]
 
         created = store.create_task(repo="owner/repo", prompt="initial")
         sup.run_cycle(now=100.0)
         bridge.events.clear()
         store.post_inbox(created.task.id, kind="steer", sender="op", body="please continue", now=101.0)
 
-        report = sup.run_cycle(now=102.0)
+        if error_state == "stopping":
+            # Cycle 1: send rejected with 409 session_stopping -> queues Resume and yields
+            # IMMEDIATELY without sleeping or recording an error, preserving pending_delivery_key.
+            r1 = sup.run_cycle(now=102.0)
+            assert r1.delivered_steers == []
+            assert r1.errors == []
+            mid = store.get_task(created.task.id)
+            assert mid is not None and mid.pending_delivery_key is not None
+            saved_key = mid.pending_delivery_key
+            # Cycle 2: status still "stopping" -> defers again cleanly without blocking or failing.
+            r2 = sup.run_cycle(now=103.0)
+            assert r2.delivered_steers == []
+            assert r2.errors == []
+            # Cycle 3: status is now "starting" -> sends cleanly with exact same idempotency_key!
+            report = sup.run_cycle(now=104.0)
+            assert bridge.delivered_keys == [saved_key]
+        else:
+            # Immediate STOPPED resume returns state="starting" (resume_queued=False), so
+            # send retries right away in the same cycle with exact same idempotency_key!
+            report = sup.run_cycle(now=102.0)
 
         assert report.delivered_steers == [created.task.id]
         assert report.errors == []
         assert len(bridge.delivered_keys) == 1
         key = bridge.delivered_keys[0]
-        # Exact same idempotency_key attempted twice: failed on 409, succeeded after resume + wait!
         assert bridge.events.count(f"send:{key}") == 2
         assert "resume:allow_active=False" in bridge.events
         if error_state == "stopping":
-            # Waited through stopping -> stopped -> starting before retrying send!
             idx_resume = bridge.events.index("resume:allow_active=False")
             idx_starting = bridge.events.index("status:starting", idx_resume)
             idx_second_send = len(bridge.events) - 1 - bridge.events[::-1].index(f"send:{key}")
@@ -273,10 +288,8 @@ def test_supervisor_proactive_stopping_state_queues_resume_and_waits_before_send
         # Session is ALREADY in "stopping" when probed for wake/resume delivery!
         bridge = _ReactiveBridgeFake(
             initial_send_error_state="",
-            states_after_resume=["stopping", "stopping", "stopped", "starting"],
+            states_after_resume=["stopping", "stopping", "starting"],
         )
-        # Override resume_session to return resume_queued=True on stopping.
-        orig_resume = bridge.resume_session
 
         def _queued_resume(
             bridge_session_id: str,
@@ -291,7 +304,6 @@ def test_supervisor_proactive_stopping_state_queues_resume_and_waits_before_send
             )
 
         bridge.resume_session = _queued_resume  # type: ignore[method-assign]
-        _ = orig_resume
 
         sup = SupervisorV2(
             store=store,
@@ -301,8 +313,6 @@ def test_supervisor_proactive_stopping_state_queues_resume_and_waits_before_send
             max_concurrent=2,
             auto_suspend_on_idle=False,
         )
-        sup._sleep_fn = lambda _s: None  # type: ignore[attr-defined]
-        sup._resume_ready_poll_seconds = 0.0  # type: ignore[attr-defined]
 
         created = store.create_task(repo="owner/repo", prompt="initial", dedup_key="dk-wake-1")
         sup.run_cycle(now=100.0)
@@ -318,7 +328,15 @@ def test_supervisor_proactive_stopping_state_queues_resume_and_waits_before_send
             now=102.0,
         )
 
-        report = sup.run_cycle(now=103.0)
+        # Cycle 1 & 2: stopping -> queues resume and defers without blocking or counting failure.
+        r1 = sup.run_cycle(now=103.0)
+        assert r1.resumed_tasks == [] and r1.errors == []
+        mid = store.get_task(created.task.id)
+        assert mid is not None and mid.failure_count == 0 and mid.pending_delivery_key is not None
+        r2 = sup.run_cycle(now=104.0)
+        assert r2.resumed_tasks == [] and r2.errors == []
+        # Cycle 3: status transitions to "starting" -> delivers cleanly!
+        report = sup.run_cycle(now=105.0)
 
         assert report.resumed_tasks == [created.task.id]
         assert report.errors == []
@@ -336,11 +354,11 @@ def test_supervisor_started_task_in_stopping_state_retains_attachment_and_delive
     store = TaskStoreV2(tmp_path / "tasks.db")
     try:
         # Probe returns "stopping" on a STARTED task with a pending steer.
-        # Supervisor MUST retain the attachment (not detach as lost), queue resume,
-        # wait until accepting ("starting"), and deliver the steer cleanly.
+        # Supervisor MUST retain the attachment (not detach as lost), queue resume
+        # non-blockingly, and deliver on the next cycle once status becomes "starting".
         bridge = _ReactiveBridgeFake(
             initial_send_error_state="",
-            states_after_resume=["stopping", "stopping", "stopped", "starting"],
+            states_after_resume=["stopping", "starting"],
         )
 
         def _queued_resume(
@@ -365,8 +383,6 @@ def test_supervisor_started_task_in_stopping_state_retains_attachment_and_delive
             max_concurrent=2,
             auto_suspend_on_idle=False,
         )
-        sup._sleep_fn = lambda _s: None  # type: ignore[attr-defined]
-        sup._resume_ready_poll_seconds = 0.0  # type: ignore[attr-defined]
 
         created = store.create_task(repo="owner/repo", prompt="initial")
         sup.run_cycle(now=100.0)
@@ -375,7 +391,13 @@ def test_supervisor_started_task_in_stopping_state_retains_attachment_and_delive
             created.task.id, kind="steer", sender="op", body="steer while stopping", now=101.0
         )
 
-        report = sup.run_cycle(now=102.0)
+        # Cycle 1: stopping -> retains attachment, queues resume, yields without blocking or error.
+        r1 = sup.run_cycle(now=102.0)
+        assert r1.requeued_lost_sessions == []
+        assert r1.delivered_steers == []
+        assert r1.errors == []
+        # Cycle 2: starting -> delivers persisted steer cleanly!
+        report = sup.run_cycle(now=103.0)
 
         assert report.requeued_lost_sessions == []
         assert report.delivered_steers == [created.task.id]

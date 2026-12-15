@@ -12,6 +12,7 @@ from .models import (
     BridgeDeliveryTerminalError,
     BridgePreAdmissionError,
     BridgeSessionNotFoundError,
+    BridgeSessionResumePendingError,
 )
 from .store import LeaseOwnershipError, TaskRecordV2, TaskStatusV2
 from .supervisor_types import (
@@ -342,6 +343,26 @@ class _SupervisorSubmittedMixin:
                 sup._steer_failures.pop(eff_key, None)
                 sup._steer_next_retry.pop(eff_key, None)
                 report.delivered_steers.append(adopted.id)
+            except BridgeSessionResumePendingError as exc:
+                log.info("Parked steer resume queued for %s (%s); deferring to next cycle", adopted.id, exc)
+                if slot_reserved_now:
+                    deadline_reason = (
+                        sup._resume_deadline_reason(adopted, ts=ts)
+                        if adopted.resume_started_at is not None
+                        else None
+                    )
+                    if deadline_reason is not None and sup._store.reclaim_timed_out_round(
+                        adopted.id,
+                        supervisor_id=sup._supervisor_id,
+                        expected_attachment_id=att.id,
+                        expected_bridge_session_id=att.bridge_session_id,
+                        expected_attempt=adopted.attempt,
+                        expected_owner=adopted.owner,
+                        reason=deadline_reason,
+                        max_attempts=sup._max_attempts,
+                        now=ts,
+                    ):
+                        report.timed_out_rounds.append(adopted.id)
             except BridgeSessionNotFoundError:
                 sup._steer_failures.pop(eff_key, None)
                 sup._steer_next_retry.pop(eff_key, None)

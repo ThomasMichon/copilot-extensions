@@ -1021,6 +1021,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # agent's turn; the Session Host keeps running it and the successor frontend
     # reattaches and continues the SAME turn. Only the opt-in
     # `cancel_turns_on_redeploy` restores the legacy cancel-then-Resume.
+    from .queued_resume import cancel_all_queued_resumes
+
+    await cancel_all_queued_resumes(mgr)
     try:
         await mgr.graceful_cancel_for_redeploy()
     except Exception:

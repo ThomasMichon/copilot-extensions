@@ -187,6 +187,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 finally:
                     try:
                         manager = getattr(app.state, "session_manager", None)
+                        if manager is not None:
+                            from .queued_resume import cancel_all_queued_resumes
+
+                            await cancel_all_queued_resumes(manager)
                         shutdown_v2 = getattr(manager, "shutdown_core_v2", None)
                         if callable(shutdown_v2):
                             try:

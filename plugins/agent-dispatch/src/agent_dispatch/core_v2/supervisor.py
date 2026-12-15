@@ -23,6 +23,7 @@ from typing import Any
 from .models import (
     BridgeDeliveryTerminalError,
     BridgeSessionNotFoundError,
+    BridgeSessionResumePendingError,
     TaskStoreError,
     normalize_labels,
 )
@@ -613,6 +614,8 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                                     self._steer_failures.pop(eff_key, None)
                                     self._steer_next_retry.pop(eff_key, None)
                                     report.delivered_steers.append(task.id)
+                                except BridgeSessionResumePendingError as exc:
+                                    log.info("Steer resume queued for %s (%s); deferring to next cycle", task.id, exc)
                                 except BridgeSessionNotFoundError:
                                     self._steer_failures.pop(eff_key, None)
                                     self._steer_next_retry.pop(eff_key, None)

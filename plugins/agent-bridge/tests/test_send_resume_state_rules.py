@@ -839,3 +839,65 @@ async def test_legacy_idle_dead_client_with_backlog_recovers_on_queued_send(
         assert db.count_pending_prompts("leg-idle") == 2
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_and_awaits_legacy_queued_resume_tasks(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import MagicMock
+    from agent_bridge.queued_resume import cancel_all_queued_resumes, has_queued_resume
+    from agent_bridge.session_manager import Session
+
+    db = Database(tmp_path / "legacy-shutdown.db")
+    mgr = SessionManager(db)
+    target = SpawnTarget(type="local", cwd=str(tmp_path))
+    session = Session("leg-shut", "leg-shut", target)
+    session.status = SessionStatus.IDLE
+    session.acp_session_id = "acp-leg-shut"
+    stop_entered = asyncio.Event()
+    stop_gate = asyncio.Event()
+
+    async def slow_shutdown() -> None:
+        stop_entered.set()
+        await stop_gate.wait()
+
+    client = MagicMock()
+    client.is_running = True
+    client.has_active_background_tasks = False
+    client._prompt_in_flight = False
+    client.shutdown = AsyncMock(side_effect=slow_shutdown)
+    client.cancel_prompt = AsyncMock()
+    session.client = client
+    mgr._sessions["leg-shut"] = session
+    db.create_session(
+        session_id="leg-shut",
+        name="leg-shut",
+        agent_name=None,
+        caller_id=None,
+        target_dir=str(tmp_path),
+        target_type="local",
+        status="idle",
+        now=1.0,
+        target_json=target.to_json(),
+        acp_session_id="acp-leg-shut",
+    )
+
+    try:
+        stop_task = asyncio.create_task(mgr.stop_session("leg-shut"))
+        await asyncio.wait_for(stop_entered.wait(), timeout=2.0)
+
+        res = await mgr.resume_session("leg-shut")
+        assert getattr(res, "resume_queued", False) is True
+        assert has_queued_resume(mgr, "leg-shut") is True
+        queued_task = getattr(mgr, "_queued_resumes")["leg-shut"]
+
+        # Shutdown cancels and awaits legacy queued-resume tasks before closing DB.
+        await cancel_all_queued_resumes(mgr)
+        assert queued_task.done() is True
+        assert has_queued_resume(mgr, "leg-shut") is False
+
+        stop_gate.set()
+        await stop_task
+    finally:
+        db.close()
