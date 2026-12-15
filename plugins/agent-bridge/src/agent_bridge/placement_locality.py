@@ -479,3 +479,134 @@ def reconcile_interrupted_v2_reservations(facade: Any) -> int:
     return released
 
 
+async def start_v2_handoff_successor_guarded(
+    facade: Any,
+    target: Any,
+    *,
+    predecessor_id: str,
+    agent_name: str | None,
+    caller_id: str | None,
+    caller_session_id: str | None,
+    permission_callback: Any | None,
+    mcp_servers: Any | None,
+    copilot_args: Any | None,
+    env_overrides: Any | None,
+    caller_owner_ref: str | None,
+    model: str | None,
+    effort: str | None,
+    cwd: str | None,
+    metadata: dict[str, Any],
+) -> Any:
+    """Reserve successor placement with ``placement_replaces`` before awaiting V2 handoff startup."""
+    import contextlib
+    import json
+    import time
+    import uuid
+    from dataclasses import replace as _replace
+
+    from .placement_admission import start_placement_kwargs
+
+    inflight: dict[str, int] = facade.__dict__.setdefault("_v2_guarded_start_inflight", {})
+    reserved_sid: str | None = None
+    legacy = getattr(facade, "_legacy", None)
+    db = facade._legacy_db() if hasattr(facade, "_legacy_db") else None
+    if getattr(target, "type", None) == "local" and legacy is not None and db is not None:
+        pred_row = db.get_session(predecessor_id)
+        allow_additional_anchor = False
+        placement_anchor_dir: str | None = None
+        if pred_row is not None and isinstance(pred_row.get("config_json"), str):
+            with contextlib.suppress(Exception):
+                pred_cfg = json.loads(pred_row["config_json"])
+                if isinstance(pred_cfg, dict):
+                    allow_additional_anchor = bool(pred_cfg.get("allow_additional_anchor"))
+                    if pred_cfg.get("anchor_direct") and isinstance(pred_cfg.get("placement_dir"), str):
+                        placement_anchor_dir = pred_cfg["placement_dir"]
+        head_cache: dict[str, Any] = {}
+        await check_placement_before_start_async(
+            legacy,
+            target,
+            exclude_session_ids=(predecessor_id,),
+            placement_anchor_dir=placement_anchor_dir,
+            allow_additional_anchor=allow_additional_anchor,
+            agent_name=agent_name,
+            head_cache=head_cache,
+        )
+        reserved_sid = f"v2-{uuid.uuid4().hex[:12]}"
+        venue = dict(target.venue) if isinstance(target.venue, dict) else {}
+        venue["_core_v2_owned"] = True
+        shadow = _replace(target, venue=venue)
+        p_kwargs = start_placement_kwargs(
+            legacy,
+            target,
+            prepared_local_cwd=cwd or target.cwd,
+            placement_anchor_dir=placement_anchor_dir,
+            allow_additional_anchor=allow_additional_anchor,
+            replace_session_id=predecessor_id,
+        )
+        db.create_session(
+            reserved_sid,
+            reserved_sid,
+            agent_name,
+            cwd or target.cwd or ".",
+            "local",
+            "starting",
+            time.time(),
+            target_json=shadow.to_json(),
+            caller_id=caller_id,
+            caller_session_id=caller_session_id,
+            background_recovery_enabled=True,
+            **p_kwargs,
+        )
+        inflight[reserved_sid] = inflight.get(reserved_sid, 0) + 1
+
+    succeeded = False
+    resolved_sid: str | None = None
+    try:
+        successor = await facade.start_session(
+            target=target,
+            agent_name=agent_name,
+            caller_id=caller_id,
+            caller_session_id=caller_session_id,
+            permission_callback=permission_callback,
+            mcp_servers=mcp_servers,
+            copilot_args=copilot_args,
+            env_overrides=env_overrides,
+            caller_owner_ref=caller_owner_ref,
+            model=model,
+            effort=effort,
+            cwd=cwd,
+            session_id=reserved_sid,
+            use_core_v2=True,
+            metadata=metadata,
+        )
+        succeeded = True
+        resolved_sid = str(successor.session_id)
+    finally:
+        if reserved_sid is not None:
+            remaining = inflight.get(reserved_sid, 1) - 1
+            if remaining <= 0:
+                inflight.pop(reserved_sid, None)
+            else:
+                inflight[reserved_sid] = remaining
+            unused = (not succeeded) or (resolved_sid != reserved_sid)
+            actors = getattr(facade, "_actors", None)
+            has_actor = isinstance(actors, Mapping) and reserved_sid in actors
+            is_starting_fn = getattr(facade, "_is_starting", None)
+            starting = bool(callable(is_starting_fn) and is_starting_fn(reserved_sid))
+            if (
+                unused
+                and remaining <= 0
+                and facade._registry.get(reserved_sid) is None
+                and not has_actor
+                and not starting
+                and db is not None
+            ):
+                with contextlib.suppress(Exception):
+                    db.delete_session(reserved_sid, release_ownership=True)
+    if resolved_sid is not None and resolved_sid == reserved_sid and db is not None:
+        with contextlib.suppress(Exception):
+            db.update_session_status(resolved_sid, "idle", time.time())
+    return successor
+
+
+

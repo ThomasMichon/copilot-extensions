@@ -476,8 +476,12 @@ class _FacadeOpsMixin:
             succ_meta: dict[str, Any] = {"predecessor_session_id": sid}
             if meta.get("requires_manual_permission"):
                 succ_meta["requires_manual_permission"] = True
-            successor = await facade.start_session(
-                target=target,
+            from agent_bridge.placement_locality import start_v2_handoff_successor_guarded
+
+            successor = await start_v2_handoff_successor_guarded(
+                facade,
+                target,
+                predecessor_id=sid,
                 agent_name=meta.get("agent_name"),
                 caller_id=meta.get("caller_id"),
                 caller_session_id=meta.get("caller_session_id"),
@@ -489,7 +493,6 @@ class _FacadeOpsMixin:
                 model=meta.get("model"),
                 effort=meta.get("effort"),
                 cwd=fresh.cwd,
-                use_core_v2=True,
                 metadata=succ_meta,
             )
             succ_id = str(successor.session_id)
@@ -568,31 +571,39 @@ class _FacadeOpsMixin:
                 remaining = deadline - _monotonic()
                 if remaining <= 0.0:
                     return False
+                from agent_bridge.placement_resume import v2_resume_placement_guard
+
                 actor = await facade._ensure_actor_for_record(record)
-                snap = await asyncio.wait_for(
-                    actor.try_reattach(passive=True),
-                    timeout=remaining,
+                guard = (
+                    v2_resume_placement_guard(facade, record, actor=actor)
+                    if claim_hosts
+                    else contextlib.nullcontext()
                 )
-                if snap is None:
-                    return False
-                facade._adopted_hosts.add(sid)
-                acp_sid: str | None = None
-                rem_connect = deadline - _monotonic()
-                if rem_connect > 0.0:
-                    with contextlib.suppress(Exception):
-                        acp_sid = await asyncio.wait_for(
-                            facade._connect_driver_if_supported(
-                                actor,
-                                adopt=bool(record.acp_session_id),
-                            ),
-                            timeout=rem_connect,
-                        )
-                driver = actor.driver
-                client = getattr(driver, "acp_client", None) if driver is not None else None
-                if client is not None:
-                    with contextlib.suppress(Exception):
-                        client.adopted_hosted_turn = True
-                facade._sync_record(actor.snapshot(), acp_session_id=acp_sid)
+                with guard:
+                    snap = await asyncio.wait_for(
+                        actor.try_reattach(passive=True),
+                        timeout=remaining,
+                    )
+                    if snap is None:
+                        raise RuntimeError("v2 reattach not attached")
+                    facade._adopted_hosts.add(sid)
+                    acp_sid: str | None = None
+                    rem_connect = deadline - _monotonic()
+                    if rem_connect > 0.0:
+                        with contextlib.suppress(Exception):
+                            acp_sid = await asyncio.wait_for(
+                                facade._connect_driver_if_supported(
+                                    actor,
+                                    adopt=bool(record.acp_session_id),
+                                ),
+                                timeout=rem_connect,
+                            )
+                    driver = actor.driver
+                    client = getattr(driver, "acp_client", None) if driver is not None else None
+                    if client is not None:
+                        with contextlib.suppress(Exception):
+                            client.adopted_hosted_turn = True
+                    facade._sync_record(actor.snapshot(), acp_session_id=acp_sid)
                 facade._reconcile_pending_receipt_turns(sid)
                 facade._schedule_pending_drain(sid)
                 facade._schedule_managed_message_drain(sid)

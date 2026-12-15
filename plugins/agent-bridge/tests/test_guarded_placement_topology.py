@@ -1256,6 +1256,145 @@ def test_v2_handoff_end_successor_allows_new_key_and_avoids_repeated_dir_key_pro
         client.__exit__(None, None, None)
 
 
+def test_v2_handoff_reserves_placement_before_launch_awaits_surviving_predecessor_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pausing V2 handoff successor startup while predecessor stops keeps placement reserved against CLI."""
+    import asyncio
+    from test_core_v2_routes import _make_v2_client
+
+    dir_ho = tmp_path / "v2-handoff-pause"
+    dir_ho.mkdir()
+    host = local_machine_key()
+    client, facade, _transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        db = facade._legacy_db()
+        assert db is not None
+        r1 = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-ho-pause", "caller_id": "k-ho-pause", "target_dir": str(dir_ho)},
+        )
+        assert r1.status_code == 200, r1.text
+        sid_a = r1.json()["session_id"]
+
+        async def _drive() -> None:
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            real_start = facade.start_session
+
+            async def _paused_start(*args: Any, **kwargs: Any) -> Any:
+                entered.set()
+                await release.wait()
+                return await real_start(*args, **kwargs)
+
+            monkeypatch.setattr(facade, "start_session", _paused_start)
+            ho_task = asyncio.create_task(facade.handoff_session(sid_a, reason="rotate", seed=False))
+            await entered.wait()
+            # Predecessor stops while successor launch is still paused!
+            await facade.stop_session(sid_a)
+            # Successor's pre-launch reservation (with placement_replaces) MUST still refuse CLI!
+            assert db.register_live_session(
+                session_id="cli-race-handoff", machine=host, cwd=str(dir_ho),
+                worktree_id=None, repo="example", branch="main", pid=9998, role="worker", now=time.time(),
+            ) == "reserved"
+            release.set()
+            succ = await ho_task
+            assert succ.session_id != sid_a
+            # After handoff completes, CLI is still refused by the active successor.
+            assert db.register_live_session(
+                session_id="cli-race-handoff", machine=host, cwd=str(dir_ho),
+                worktree_id=None, repo="example", branch="main", pid=9998, role="worker", now=time.time() + 1,
+            ) == "reserved"
+
+        asyncio.run(_drive())
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_background_reattach_enforces_placement_admission_both_orders_and_passive_scan_readonly(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Active background reattach checks/restores placement in both orders; passive claim_hosts=False stays read-only."""
+    import asyncio
+    from agent_bridge.session_host.host_index import HostIndex, HostRecord
+    from agent_bridge.session_state import publish
+    from agent_bridge.session_status import SessionStatus
+
+    host = local_machine_key()
+    now = time.time()
+
+    def _make_rehydrated_mgr(sub: str, sid: str) -> tuple[SessionManager, Path, HostRecord]:
+        import os
+
+        work_dir = tmp_path / sub
+        work_dir.mkdir()
+        target = SpawnTarget(type="local", cwd=str(work_dir), project="example", explicit_cwd=True)
+        tmp_db.create_session(
+            sid, sid, "example", str(work_dir), "local", "stopped", now,
+            target_json=target.to_json(),
+            placement_explicit_dir=norm_path(str(work_dir)),
+            background_recovery_enabled=True,
+        )
+        tmp_db.execute_write("UPDATE sessions SET acp_session_id=? WHERE id=?", (f"acp-{sid}", sid))
+        idx = HostIndex(tmp_path / f"hosts-{sub}" / "index.json")
+        rec = HostRecord(
+            session_id=sid, port=49_990, host_pid=os.getpid(), child_pid=os.getpid(), boundary="local",
+        )
+        idx.register(rec)
+        mgr = SessionManager(tmp_db)
+        mgr._host_index = idx
+        monkeypatch.setattr(mgr, "_rec_child_alive", lambda _r: True)
+        return mgr, work_dir, rec
+
+    # Order A: CLI registers while session is STOPPED -> active background reattach refuses and keeps STOPPED!
+    mgr_a, dir_a, _rec_a = _make_rehydrated_mgr("bg-order-a", "sess-bg-a")
+    assert tmp_db.register_live_session(
+        session_id="cli-bg-a", machine=host, cwd=str(dir_a),
+        worktree_id=None, repo="example", branch="main", pid=9981, role="worker", now=now + 1,
+    ) == "live"
+    reattach_calls_a: list[str] = []
+
+    async def _fake_reattach_a(_rec: Any, sess: Any, **kwargs: Any) -> bool:
+        reattach_calls_a.append(sess.session_id)
+        publish(sess, status=kwargs.get("new_status", SessionStatus.IDLE))
+        return True
+
+    monkeypatch.setattr(mgr_a, "_reattach_one", _fake_reattach_a)
+    assert asyncio.run(mgr_a.reattach_session_hosts(claim_hosts=True)) == 0
+    assert reattach_calls_a == []
+    assert mgr_a._sessions["sess-bg-a"].status == SessionStatus.STOPPED
+
+    # Order B: Active background reattach runs first -> publishes IDLE & restores ownership -> CLI refused reserved!
+    mgr_b, dir_b, _rec_b = _make_rehydrated_mgr("bg-order-b", "sess-bg-b")
+
+    async def _fake_reattach_b(_rec: Any, sess: Any, **kwargs: Any) -> bool:
+        publish(sess, status=kwargs.get("new_status", SessionStatus.IDLE))
+        tmp_db.update_session_status(sess.session_id, SessionStatus.IDLE.value, time.time())
+        return True
+
+    monkeypatch.setattr(mgr_b, "_reattach_one", _fake_reattach_b)
+    assert asyncio.run(mgr_b.reattach_session_hosts(claim_hosts=True)) == 1
+    assert mgr_b._sessions["sess-bg-b"].status == SessionStatus.IDLE
+    assert tmp_db.register_live_session(
+        session_id="cli-bg-b", machine=host, cwd=str(dir_b),
+        worktree_id=None, repo="example", branch="main", pid=9982, role="worker", now=now + 2,
+    ) == "reserved"
+
+    # Order C: Passive cutover scan (claim_hosts=False) stays read-only and never writes placement ownership.
+    mgr_c, dir_c, _rec_c = _make_rehydrated_mgr("bg-passive", "sess-bg-c")
+
+    async def _fake_reattach_c(_rec: Any, _sess: Any, **_kwargs: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(mgr_c, "_reattach_one", _fake_reattach_c)
+    assert asyncio.run(mgr_c.reattach_session_hosts(claim_hosts=False)) == 0
+    assert tmp_db.register_live_session(
+        session_id="cli-bg-c", machine=host, cwd=str(dir_c),
+        worktree_id=None, repo="example", branch="main", pid=9983, role="worker", now=now + 3,
+    ) == "live"
+
+
+
 
 
 

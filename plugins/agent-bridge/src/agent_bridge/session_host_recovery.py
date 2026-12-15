@@ -309,27 +309,49 @@ class _SessionHostRecoveryMixin:
                 )
                 continue
             try:
+                from .placement_admission import PlacementAdmissionError, resume_placement_guard
+
+                class _ReattachNotAttached(Exception):
+                    pass
+
                 async with session._lifecycle_lock:
-                    attached = await asyncio.wait_for(
-                        self._reattach_one(
-                            rec, session, new_status=SessionStatus.IDLE,
-                            send_resume=(
-                                getattr(rec, "resume_on_reattach", False)
-                                or session.restart_status
-                                == SessionStatus.STARTING.value
-                            ),
-                            # A failed remote attach may be a transient SSH/control-plane
-                            # outage while the far-side host, child, and auth relay are
-                            # still serving tools. Retain its record and relay ownership;
-                            # only an authoritative far-side liveness probe may declare it
-                            # dead. Local PIDs remain directly authoritative.
-                            prune_on_fail=(
-                                getattr(rec, "boundary", "local") == "local"
-                                or not _authority_v2(rec)
-                            ),
-                        ),
-                        timeout=remaining,
+                    guard = (
+                        resume_placement_guard(self, session)
+                        if claim_hosts
+                        else contextlib.nullcontext()
                     )
+                    try:
+                        with guard:
+                            attached = await asyncio.wait_for(
+                                self._reattach_one(
+                                    rec, session, new_status=SessionStatus.IDLE,
+                                    send_resume=(
+                                        getattr(rec, "resume_on_reattach", False)
+                                        or session.restart_status
+                                        == SessionStatus.STARTING.value
+                                    ),
+                                    # A failed remote attach may be a transient SSH/control-plane
+                                    # outage while the far-side host, child, and auth relay are
+                                    # still serving tools. Retain its record and relay ownership;
+                                    # only an authoritative far-side liveness probe may declare it
+                                    # dead. Local PIDs remain directly authoritative.
+                                    prune_on_fail=(
+                                        getattr(rec, "boundary", "local") == "local"
+                                        or not _authority_v2(rec)
+                                    ),
+                                ),
+                                timeout=remaining,
+                            )
+                            if not attached:
+                                raise _ReattachNotAttached()
+                    except _ReattachNotAttached:
+                        attached = False
+            except PlacementAdmissionError as exc:
+                log.warning(
+                    "Startup Session Host reattachment refused for %s (placement occupied: %s)",
+                    rec.session_id, exc,
+                )
+                continue
             except PrivilegedLaunchRefused:
                 log.warning(
                     "Privileged Session Host reattachment refused for %s; retaining its host",
