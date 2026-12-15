@@ -10,6 +10,55 @@ from .update_events import UpdateRun
 
 if TYPE_CHECKING:
     from .runtime_source import ResolvedSource
+    from .runtime_source_update import PreparedSuite
+    from .self_install import SelfUpdateResult
+
+
+def _run_pinned_self_update(
+    prepared: PreparedSuite,
+    *,
+    version: str,
+    fresh_manager: bool,
+    self_update_fn: Callable[..., SelfUpdateResult],
+    result_cls: type[SelfUpdateResult],
+) -> SelfUpdateResult:
+    """Run Manager self-update under the exact source selection prepared for the suite."""
+    if fresh_manager:
+        return result_cls(action="already-current", version=version)
+    import os
+    from . import promoted_footprint as _pf
+
+    pin_key: str | None = None
+    pin_value: str | None = None
+    clear_key: str | None = None
+    if prepared.promoted_footprint is not None and not os.environ.get(_pf.OVERRIDE_ENV):
+        pin_key, pin_value = _pf.OVERRIDE_ENV, str(prepared.promoted_footprint)
+        clear_key = _pf.OVERRIDE_DISABLE_ENV
+    elif (
+        prepared.promoted_footprint is None
+        and "--runtime-sources" in prepared.arguments
+        and not os.environ.get(_pf.OVERRIDE_ENV)
+    ):
+        pin_key, pin_value = _pf.OVERRIDE_DISABLE_ENV, "1"
+    if pin_key is None or pin_value is None:
+        return self_update_fn(dry_run=False)
+    prev_pin = os.environ.get(pin_key)
+    prev_clear = os.environ.get(clear_key) if clear_key is not None else None
+    try:
+        os.environ[pin_key] = pin_value
+        if clear_key is not None:
+            os.environ.pop(clear_key, None)
+        return self_update_fn(dry_run=False)
+    finally:
+        if prev_pin is None:
+            os.environ.pop(pin_key, None)
+        else:
+            os.environ[pin_key] = prev_pin
+        if clear_key is not None:
+            if prev_clear is None:
+                os.environ.pop(clear_key, None)
+            else:
+                os.environ[clear_key] = prev_clear
 
 
 class PassthroughOptions(TypedDict, total=False):
@@ -122,65 +171,69 @@ def run_update_steps(
         run.record_engine_error(str(error), missing=bool(getattr(error, "install_hint", False)))
         return 1
 
-    with run.self_update_phase():
-        su = (
-            SelfUpdateResult(action="already-current", version=version)
-            if fresh_manager else self_update(dry_run=False)
-        )
-        cutover = su.cutover if isinstance(su.cutover, dict) else None
-        result = cutover.get("result") if cutover else None
-        cutover_failed = bool(
-            cutover and (
-                cutover.get("action") == "error"
-                or (isinstance(result, dict) and result.get("ok") is False)
+    with prepared:
+        with run.self_update_phase():
+            su = _run_pinned_self_update(
+                prepared,
+                version=version,
+                fresh_manager=fresh_manager,
+                self_update_fn=self_update,
+                result_cls=SelfUpdateResult,
             )
-        )
-        if su.action == "updated":
-            run.say(f"updated {su.previous or '(none)'} → {su.version} "
-                    "(active on next run)")
-        elif su.action == "already-current":
-            run.say(f"already current ({su.version})")
-        else:
-            run.say(f"self-update {su.action}: {su.reason} — continuing")
-        if cutover_failed:
-            run.say(f"mux-daemon cutover failed: {cutover}", state="failed")
-        run.record_self_update(
-            su.action, cutover_failed, str(cutover) if cutover_failed else su.reason,
-            engine_pending=True,
-        )
-    from . import manager_update_check
+            cutover = su.cutover if isinstance(su.cutover, dict) else None
+            result = cutover.get("result") if cutover else None
+            cutover_failed = bool(
+                cutover and (
+                    cutover.get("action") == "error"
+                    or (isinstance(result, dict) and result.get("ok") is False)
+                )
+            )
+            if su.action == "updated":
+                run.say(f"updated {su.previous or '(none)'} → {su.version} "
+                        "(active on next run)")
+            elif su.action == "already-current":
+                run.say(f"already current ({su.version})")
+            else:
+                run.say(f"self-update {su.action}: {su.reason} — continuing")
+            if cutover_failed:
+                run.say(f"mux-daemon cutover failed: {cutover}", state="failed")
+            run.record_self_update(
+                su.action, cutover_failed, str(cutover) if cutover_failed else su.reason,
+                engine_pending=True,
+            )
+        from . import manager_update_check
 
-    manager_update_check.invalidate()
-    run.say("Updating harness plugins + runtimes via agent-worktrees")
-    options: PassthroughOptions = {}
-    passthrough_env = dict(environment) if environment is not None else None
-    if prepared.promoted_footprint is not None:
-        import os
-        from . import promoted_footprint as _pf
+        manager_update_check.invalidate()
+        run.say("Updating harness plugins + runtimes via agent-worktrees")
+        options: PassthroughOptions = {}
+        passthrough_env = dict(environment) if environment is not None else None
+        if prepared.promoted_footprint is not None:
+            import os
+            from . import promoted_footprint as _pf
 
-        if passthrough_env is None:
-            passthrough_env = dict(os.environ)
-        if not passthrough_env.get(_pf.OVERRIDE_ENV):
-            passthrough_env[_pf.OVERRIDE_ENV] = str(prepared.promoted_footprint)
-        passthrough_env.pop(_pf.OVERRIDE_DISABLE_ENV, None)
-    if passthrough_env is not None:
-        options["environment"] = passthrough_env
-    if prepared.engine_command is not None:
-        options["engine_command"] = prepared.engine_command
-    try:
-        rc = ec.run_engine_passthrough(
-            project, ["update", "--no-manager", *prepared.arguments],
-            **options,
-        )
-    except ec.EngineError as error:
-        run.say(str(error), state="failed")
-        run.record_engine_error(
-            str(error), missing=bool(getattr(error, "install_hint", False)),
-            cause=error.__cause__,
-        )
-        if getattr(error, "install_hint", False):
-            run.say("Run `worktree-manager setup --apply` to install the engine first.")
-        return 1
+            if passthrough_env is None:
+                passthrough_env = dict(os.environ)
+            if not passthrough_env.get(_pf.OVERRIDE_ENV):
+                passthrough_env[_pf.OVERRIDE_ENV] = str(prepared.promoted_footprint)
+            passthrough_env.pop(_pf.OVERRIDE_DISABLE_ENV, None)
+        if passthrough_env is not None:
+            options["environment"] = passthrough_env
+        if prepared.engine_command is not None:
+            options["engine_command"] = prepared.engine_command
+        try:
+            rc = ec.run_engine_passthrough(
+                project, ["update", "--no-manager", *prepared.arguments],
+                **options,
+            )
+        except ec.EngineError as error:
+            run.say(str(error), state="failed")
+            run.record_engine_error(
+                str(error), missing=bool(getattr(error, "install_hint", False)),
+                cause=error.__cause__,
+            )
+            if getattr(error, "install_hint", False):
+                run.say("Run `worktree-manager setup --apply` to install the engine first.")
+            return 1
     if rc == 0:
         import os
         from pathlib import Path

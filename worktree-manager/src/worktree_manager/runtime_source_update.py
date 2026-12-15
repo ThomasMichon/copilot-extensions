@@ -8,8 +8,8 @@ import re
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +45,17 @@ class PreparedSuite:
     arguments: list[str]
     engine_command: list[str] | None = None
     promoted_footprint: Path | None = None
+    _custody: ExitStack | None = field(default=None, repr=False, compare=False)
+
+    def close(self) -> None:
+        if self._custody is not None:
+            self._custody.close()
+
+    def __enter__(self) -> PreparedSuite:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
 
 def _on_profile_new_footprint() -> bool:
@@ -98,7 +109,7 @@ def repair_selection(arguments: list[str]) -> Iterator[ResolvedSource | None]:
                 # yield None so _repair_installation() and prepare_suite() both consume it.
                 yield None
                 return
-            if metadata.get("kind") == "release-pipeline":
+            if metadata.get("kind") == "promoted-checkout":
                 selection = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])
     with acquire(selection) as resolved:
         yield resolved
@@ -229,7 +240,7 @@ def prepare_suite(
         override = _pf.resolve_promoted_footprint_override(env=environment)
         if (
             override is None
-            or override[1].get("kind") != "release-pipeline"
+            or override[1].get("kind") != "promoted-checkout"
             or runtime_source.selection != RuntimeSource("exact", repo=str(override[0]), ref=override[1]["commit"])
         ):
             raise ValueError("Runtime source policy changed after engine repair selection")
@@ -237,8 +248,28 @@ def prepare_suite(
     if effective is None:
         from . import promoted_footprint as _pf
 
+        tool_opt: Path | None
+        try:
+            tool_opt = _preparer()
+        except ValueError:
+            tool_opt = None
         selected_override = _pf.resolve_promoted_footprint_override_path(env=environment)
-        return PreparedSuite(arguments, promoted_footprint=selected_override)
+        if selected_override is None:
+            return PreparedSuite(arguments)
+        custody = ExitStack()
+        try:
+            leased = custody.enter_context(
+                resolve_leased_promoted_override(
+                    tool_opt, env=environment, deadline=time.monotonic() + SUITE_PREPARATION_FLOOR_S,
+                )
+            )
+            if leased is None:
+                custody.close()
+                return PreparedSuite(arguments)
+            return PreparedSuite(arguments, promoted_footprint=leased[0], _custody=custody.pop_all())
+        except Exception:
+            custody.close()
+            raise
     command = ec.engine_base_command() if environment is None else ec.installed_engine_command(environment)
     if command is None:
         raise ec.EngineError("the agent-worktrees engine is not installed", install_hint=True)
@@ -271,7 +302,11 @@ def prepare_suite(
         if profile is not None
     }
     if runtime_source is None:
-        with resolve_leased_promoted_override(tool, env=environment, deadline=deadline) as leased_override:
+        custody = ExitStack()
+        try:
+            leased_override = custody.enter_context(
+                resolve_leased_promoted_override(tool, env=environment, deadline=deadline)
+            )
             if leased_override is not None:
                 folder, metadata, leased_target = leased_override
                 selected_footprint = folder
@@ -301,8 +336,13 @@ def prepare_suite(
                         [*arguments, "--runtime-sources", packet],
                         command,
                         promoted_footprint=selected_footprint,
+                        _custody=custody.pop_all(),
                     )
                 effective = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])
+            custody.close()
+        except Exception:
+            custody.close()
+            raise
     with (nullcontext(runtime_source) if runtime_source is not None else acquire(
         effective, environment=environment, deadline=deadline,
     )) as resolved:

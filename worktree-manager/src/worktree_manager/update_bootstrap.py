@@ -574,7 +574,7 @@ def _repair_installation(
             override = promoted_footprint.resolve_promoted_footprint_override(env=environment)
             if (
                 override is None
-                or override[1].get("kind") != "release-pipeline"
+                or override[1].get("kind") != "promoted-checkout"
                 or runtime_source.selection != RuntimeSource("exact", repo=str(override[0]), ref=override[1]["commit"])
             ):
                 raise ValueError("Runtime source policy changed before engine repair")

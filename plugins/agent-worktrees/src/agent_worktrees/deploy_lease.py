@@ -501,7 +501,7 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
             source_checkout=src_checkout,
             staging_dir=staging_dir,
             commit=source_commit,
-            source_policy=getattr(args, "source_policy", "seasoned-public"),
+            source_policy=getattr(args, "source_policy", "governed"),
             uv=getattr(args, "uv", None),
         )
 
@@ -555,7 +555,7 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
                 source_checkout=src_checkout,
                 staging_dir=build_dir,
                 commit=source_commit,
-                source_policy=getattr(args, "source_policy", "seasoned-public"),
+                source_policy=getattr(args, "source_policy", "governed"),
                 uv=getattr(args, "uv", None),
             )
             _ops.validate_complete_promoted_footprint(build_dir, error_type=DeployLeaseError)
@@ -901,7 +901,7 @@ def add_parsers(sub: Any) -> None:
     p_acq.add_argument(
         "--source-policy",
         choices=("governed", "seasoned-public"),
-        default="seasoned-public",
+        default="governed",
         help="Toolchain source policy passed to local_promoted_footprint.py",
     )
     p_acq.add_argument("--uv", default=None, help="Optional uv executable path for local promotion")

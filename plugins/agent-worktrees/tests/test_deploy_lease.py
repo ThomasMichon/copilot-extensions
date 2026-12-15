@@ -910,3 +910,35 @@ def test_claim_release_and_settle_exclude_pre_v6_tracking_daemon(
     assert tracking_write.endpoint_from_rendezvous(v6_lock, verb="claim_release", min_version=6) is not None
     assert tracking_write.endpoint_from_rendezvous(v6_lock, verb="claim_settle", min_version=6) is not None
 
+
+def test_deploy_lease_acquire_promote_defaults_to_governed_source_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup_worktrees(tmp_path, monkeypatch)
+    suite_root = tmp_path / "suite"
+    suite_root.mkdir()
+    src_checkout = tmp_path / "source-repo"
+    (src_checkout / "tools").mkdir(parents=True)
+    (src_checkout / "tools" / "local_promoted_footprint.py").write_text("# stub\n", encoding="utf-8")
+    monkeypatch.setattr(deploy_lease, "_resolve_git_head", lambda _p: "a" * 40)
+
+    rc, plan = _run_cli(
+        [
+            "acquire",
+            "--worktree", "wt-a",
+            "--promote",
+            "--source-checkout", str(src_checkout),
+            "--dry-run",
+            "--suite-root", str(suite_root),
+            "--json",
+        ],
+        capsys,
+    )
+    assert rc == 0 and plan["dry_run"] is True
+    cmd = plan["planned_promote_cmd"]
+    assert isinstance(cmd, list)
+    idx = cmd.index("--source-policy")
+    assert cmd[idx + 1] == "governed"
+

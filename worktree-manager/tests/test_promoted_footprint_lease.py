@@ -587,7 +587,12 @@ def test_run_update_steps_pins_prepared_lease_through_expiry_and_takeover(
         ),
     )
 
+    seen_self_update_envs: list[str | None] = []
+
     def _mutate_lease_during_self_update(*_a: object, **_kw: object) -> self_install.SelfUpdateResult:
+        import os
+
+        seen_self_update_envs.append(os.environ.get(pf.OVERRIDE_ENV))
         if mid_update_event == "expire":
             (cfg_root / LEASE_FILE_NAME).unlink()
         else:
@@ -628,6 +633,7 @@ def test_run_update_steps_pins_prepared_lease_through_expiry_and_takeover(
     )
     rc = update_orchestration.run_update_steps([], fake_run, version="1.0.0")  # type: ignore[arg-type]
     assert rc == 0
+    assert seen_self_update_envs == [str(lease_a)]
     assert seen_envs == [str(lease_a)]
 
 
@@ -828,5 +834,216 @@ def test_repair_selection_and_prepare_update_honor_active_worktree_lease(
     assert prepared.environment is not None
     assert prepared.environment.get(pf.OVERRIDE_ENV) == str(leased)
     assert repair_calls == [((leased / "generations" / "gen-1").resolve(), "5" * 40, str(leased))]
+
+
+def test_prepare_suite_retains_shared_read_lease_through_engine_execution_blocking_repromotion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager, nullcontext
+    from collections.abc import Iterator
+    from types import SimpleNamespace
+    from worktree_manager import (
+        engine_client as ec,
+        manager_update_check,
+        runtime_source_config as rsc,
+        runtime_source_prepare as rsp,
+        runtime_source_update as rsu,
+        self_install,
+        update_orchestration,
+    )
+
+    cfg_root = tmp_path / ".copilot-extensions"
+    cfg_root.mkdir()
+    monkeypatch.setattr(pf, "default_override_root", lambda: cfg_root)
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path / "manager"))
+    monkeypatch.delenv(pf.OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(pf.OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+
+    standing_mutable = _make_local_footprint(tmp_path / "standing-mutable", commit="1" * 40)
+    (cfg_root / pf.OVERRIDE_FILE_NAME).write_text(
+        json.dumps({"schema": pf.OVERRIDE_SCHEMA, "version": pf.OVERRIDE_VERSION, "path": str(standing_mutable)}),
+        encoding="utf-8",
+    )
+
+    active_shared_readers = 0
+    events: list[str] = []
+
+    class _TrackingFS:
+        @staticmethod
+        @contextmanager
+        def hold_footprint_lease(
+            path: Path, *, exclusive: bool = False, deadline: float | None = None,
+        ) -> Iterator[Path]:
+            nonlocal active_shared_readers
+            del deadline
+            assert not exclusive and path.resolve() == standing_mutable.resolve()
+            active_shared_readers += 1
+            events.append("lock_enter")
+            try:
+                yield path
+            finally:
+                active_shared_readers -= 1
+                events.append("lock_exit")
+
+        @staticmethod
+        @contextmanager
+        def hold_generation_lease(
+            folder: Path, generation_dir: str, *, deadline: float | None = None,
+        ) -> Iterator[Path]:
+            del deadline
+            yield folder / generation_dir
+
+    fake_tool = tmp_path / "tools" / "prepare_runtime_source.py"
+    fake_tool.parent.mkdir(parents=True)
+    fake_tool.write_text("# stub\n", encoding="utf-8")
+    monkeypatch.setattr(rsu, "configured_source", lambda: rsc.RuntimeSource("marketplace"))
+    monkeypatch.setattr(rsu, "_on_profile_new_footprint", lambda: True)
+    monkeypatch.setattr(rsu, "_preparer", lambda: fake_tool)
+    monkeypatch.setattr(rsp, "_load_local_promoted_fs", lambda _t: _TrackingFS)
+    monkeypatch.setattr(ec, "engine_base_command", lambda: ["agent-worktrees"])
+    monkeypatch.setattr(
+        ec,
+        "run_json",
+        lambda *_a, **_kw: {
+            "contract": 1,
+            "runtime_sources": {
+                "schema": rsu.SCHEMA,
+                "version": rsu.CONTRACT,
+                "application_footprint_targeting": 1,
+                "application_profiles": {},
+            },
+            "entries": [{
+                "id": "agent-worktrees", "title": "agent-worktrees", "kind": "universal",
+                "enabled": "active", "installed": True, "payload": "1", "selected": "1",
+                "running": "1", "source": "marketplace", "updatable": True, "limitation": "",
+            }],
+        },
+    )
+    monkeypatch.setattr(
+        rsu,
+        "prepare_local_applications",
+        lambda _t, _f, names, out, **_kw: {n: out / "profiles" / n / "snapshot" for n in names},
+    )
+    monkeypatch.setattr(update_orchestration, "preflight_runtime_source", lambda *_a, **_kw: True)
+    monkeypatch.setattr(manager_update_check, "invalidate", lambda: None)
+
+    def _check_locked_during_self_update(**_kw: object) -> self_install.SelfUpdateResult:
+        # An in-place re-promotion at the same standing_mutable path needs exclusive write lock,
+        # which is blocked while active_shared_readers > 0.
+        assert active_shared_readers == 1
+        events.append("self_update")
+        return self_install.SelfUpdateResult(action="already-current", version="1.0.0")
+
+    def _check_locked_during_passthrough(_project: str | None, _args: list[str], **_kw: object) -> int:
+        assert active_shared_readers == 1
+        events.append("passthrough")
+        return 0
+
+    monkeypatch.setattr(self_install, "self_update", _check_locked_during_self_update)
+    monkeypatch.setattr(ec, "run_engine_passthrough", _check_locked_during_passthrough)
+    fake_run = SimpleNamespace(
+        child_environment=lambda env: env,
+        self_update_phase=lambda: nullcontext(),
+        say=lambda *_a, **_kw: None,
+        record_self_update=lambda *_a, **_kw: None,
+        record_engine_error=lambda *_a, **_kw: None,
+    )
+    rc = update_orchestration.run_update_steps([], fake_run, version="1.0.0", environment=None)  # type: ignore[arg-type]
+    assert rc == 0
+    assert active_shared_readers == 0
+    assert events == ["lock_enter", "self_update", "passthrough", "lock_exit"]
+
+
+def test_promoted_checkout_override_accepted_across_repair_selection_bootstrap_and_prepare_suite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from collections.abc import Iterator
+    from worktree_manager import (
+        application_footprints,
+        engine_client as ec,
+        runtime_source,
+        runtime_source_config as rsc,
+        runtime_source_prepare as rsp,
+        runtime_source_update as rsu,
+        update_bootstrap,
+    )
+
+    checkout = tmp_path / "promoted-checkout"
+    checkout.mkdir()
+    promoted_commit = "7" * 40
+    promoted_meta: dict[str, object] = {"kind": "promoted-checkout", "commit": promoted_commit}
+
+    monkeypatch.delenv(pf.OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(pf.OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path / "manager"))
+    monkeypatch.setattr(rsu, "configured_source", lambda: rsc.RuntimeSource("marketplace"))
+    monkeypatch.setattr(rsu, "_on_profile_new_footprint", lambda: True)
+    monkeypatch.setattr(application_footprints, "install_footprint", lambda: "new")
+    monkeypatch.setattr(pf, "resolve_promoted_footprint_override", lambda **_kw: (checkout, promoted_meta))
+
+    @contextmanager
+    def _fake_resolve_leased(*_a: object, **_kw: object) -> Iterator[tuple[Path, dict[str, object], Path]]:
+        yield (checkout, promoted_meta, checkout)
+
+    monkeypatch.setattr(rsu, "resolve_leased_promoted_override", _fake_resolve_leased)
+    monkeypatch.setattr(rsp, "resolve_leased_promoted_override", _fake_resolve_leased)
+
+    acquired_selections: list[rsc.RuntimeSource] = []
+
+    @contextmanager
+    def _fake_acquire(sel: rsc.RuntimeSource, **_kw: object) -> Iterator[runtime_source.ResolvedSource]:
+        acquired_selections.append(sel)
+        yield runtime_source.ResolvedSource(sel, checkout, promoted_commit, "8" * 40, promoted_commit, promoted_commit)
+
+    monkeypatch.setattr(rsu, "acquire", _fake_acquire)
+    monkeypatch.setattr(
+        update_bootstrap,
+        "_repair_application_engine",
+        lambda _rs, env: update_bootstrap.RepairResult(0, env),
+    )
+    monkeypatch.setattr(ec, "engine_base_command", lambda: ["agent-worktrees"])
+    monkeypatch.setattr(ec, "installed_engine_command", lambda _env: ["agent-worktrees"])
+    monkeypatch.setattr(
+        ec,
+        "run_json",
+        lambda *_a, **_kw: {
+            "contract": 1,
+            "runtime_sources": {
+                "schema": rsu.SCHEMA,
+                "version": rsu.CONTRACT,
+                "application_footprint_targeting": 1,
+                "application_profiles": {},
+            },
+            "entries": [{
+                "id": "agent-worktrees", "title": "agent-worktrees", "kind": "universal",
+                "enabled": "active", "installed": True, "payload": "1", "selected": "1",
+                "running": "1", "source": "marketplace", "updatable": True, "limitation": "",
+            }],
+        },
+    )
+    fake_tool = tmp_path / "tools" / "prepare_runtime_source.py"
+    fake_tool.parent.mkdir(parents=True)
+    fake_tool.write_text("# stub\n", encoding="utf-8")
+    monkeypatch.setattr(rsu, "_preparer", lambda: fake_tool)
+    monkeypatch.setattr(
+        rsu,
+        "prepare_applications",
+        lambda _t, _r, names, out, **_kw: {n: out / "profiles" / n / "snapshot" for n in names},
+    )
+
+    rest = ["--repair-engine", str(tmp_path / "fresh-src"), "--force"]
+    with rsu.repair_selection(rest) as rs:
+        assert rs is not None
+        assert acquired_selections == [rsc.RuntimeSource("exact", repo=str(checkout), ref=promoted_commit)]
+        repaired = update_bootstrap.prepare_update(rest, runtime_source=rs)
+        assert repaired.exit_code == 0
+        assert repaired.environment is not None
+        assert repaired.environment.get(pf.OVERRIDE_ENV) == str(checkout)
+        with rsu.prepare_suite(None, repaired.arguments, environment=repaired.environment, runtime_source=rs) as suite:
+            assert suite.promoted_footprint == checkout
+            assert "--runtime-sources" in suite.arguments
 
 
