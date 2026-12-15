@@ -3,9 +3,26 @@ $slot = $PSScriptRoot
 foreach ($key in @('UV_PROJECT','UV_PROJECT_ENVIRONMENT','UV_NO_SYNC','UV_NO_PROJECT','UV_WORKING_DIR','UV_FROZEN','PYTHONPATH','PYTHONHOME','VIRTUAL_ENV','UV_PYTHON','UV_PYTHON_PREFERENCE','UV_MANAGED_PYTHON','UV_NO_MANAGED_PYTHON')) {
     Remove-Item "Env:$key" -ErrorAction SilentlyContinue
 }
-if (-not $env:UV_CACHE_DIR) {
-    $root = Split-Path -Parent (Split-Path -Parent $slot)
-    $env:UV_CACHE_DIR = Join-Path $root 'cache\uv'
+$slotNorm = $slot -replace '^\\\\\?\\UNC\\', '\\' -replace '^\\\\\?\\', ''
+$slotRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($slotNorm))
+$cacheRoot = ''
+if ($env:UV_CACHE_DIR) {
+    $cacheNorm = $env:UV_CACHE_DIR -replace '^\\\\\?\\UNC\\', '\\' -replace '^\\\\\?\\', ''
+    try {
+        $baseDir = $PWD.ProviderPath
+        $resolvedCache = if ($cacheNorm -match '^[A-Za-z]:' -or $cacheNorm -match '^[\\/]{2}') {
+            [IO.Path]::GetFullPath($cacheNorm)
+        } elseif ($cacheNorm -match '^[\\/]') {
+            [IO.Path]::GetFullPath([IO.Path]::Combine([IO.Path]::GetPathRoot($baseDir), $cacheNorm.TrimStart('\', '/')))
+        } else {
+            [IO.Path]::GetFullPath([IO.Path]::Combine($baseDir, $cacheNorm))
+        }
+        $cacheRoot = [IO.Path]::GetPathRoot($resolvedCache)
+    } catch { $cacheRoot = '' }
+}
+if (-not $env:UV_CACHE_DIR -or ($slotRoot -match '^(?:[A-Za-z]:|\\\\)' -and (-not $cacheRoot -or ($cacheRoot -ine $slotRoot)))) {
+    $root = [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($slot))
+    $env:UV_CACHE_DIR = [IO.Path]::Combine($root, 'cache', 'uv')
 }
 $forwarded = @($args)
 if (Get-Variable PSNativeCommandArgumentPassing -ErrorAction SilentlyContinue) {

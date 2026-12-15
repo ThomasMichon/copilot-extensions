@@ -28,15 +28,20 @@ package installed alongside the service (see
 
 from __future__ import annotations
 
+import gc
 import logging
-from typing import TYPE_CHECKING
+import math
+import threading
+import time
+from typing import TYPE_CHECKING, Any
 
 from agent_index_engine.pipeline import EmbeddingPipeline
 
 if TYPE_CHECKING:
-    import numpy as np
+    from collections.abc import Callable
 
-    from agent_index.index_config import ModelProfile, IndexConfig
+    import numpy as np
+    from agent_index.index_config import IndexConfig, ModelProfile
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +52,10 @@ class InProcessQueryEmbedder:
     Drop-in for ``EngineClient`` on the search path. Applies the profile's
     ``query_prefix`` (e.g. BGE's retrieval prompt) before embedding, exactly as
     ``EngineClient.embed_query`` does, so query vectors match the indexed space.
+
+    Supports on-demand lazy loading and bounded idle auto-unload via
+    ``idle_timeout_s`` and ``unload_if_idle()`` so infrequently queried servers
+    do not hold multi-gigabyte CPU model weights resident 24/7.
     """
 
     def __init__(
@@ -55,11 +64,36 @@ class InProcessQueryEmbedder:
         *,
         device: str = "cpu",
         config: IndexConfig | None = None,
+        idle_timeout_s: float | None = None,
+        cpu_threads: int | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        if idle_timeout_s is not None:
+            if (
+                isinstance(idle_timeout_s, bool)
+                or not isinstance(idle_timeout_s, (int, float))
+                or not math.isfinite(idle_timeout_s)
+                or idle_timeout_s < 0.0
+            ):
+                raise ValueError("idle_timeout_s must be a finite nonnegative number or None")
+        if cpu_threads is not None:
+            if (
+                isinstance(cpu_threads, bool)
+                or not isinstance(cpu_threads, int)
+                or cpu_threads < 1
+            ):
+                raise ValueError("cpu_threads must be a positive integer or None")
         self.model_id = profile.model_id
         self._query_prefix = profile.query_prefix
         self._dim = profile.dim
         self._device = device
+        self._idle_timeout_s = float(idle_timeout_s) if idle_timeout_s is not None else None
+        self._cpu_threads = cpu_threads
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._in_flight = 0
+        self._last_used: float | None = None
+        self._threads_configured = False
         # Descriptive pseudo-URL so status/diagnostics can tell at a glance that
         # this model embeds in-process rather than via an engine subprocess.
         self._base_url = f"in-process://{device}/{profile.model_id}"
@@ -71,16 +105,53 @@ class InProcessQueryEmbedder:
             max_seq_length=profile.max_seq_length,
         )
 
+    def _configure_cpu_threads_locked(self) -> None:
+        if self._threads_configured or self._cpu_threads is None or self._device != "cpu":
+            return
+        self._threads_configured = True
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            torch.set_num_threads(self._cpu_threads)
+        except Exception:
+            logger.debug(
+                "Could not apply cpu_threads=%d to torch", self._cpu_threads, exc_info=True
+            )
+
+    def _ensure_loaded_locked(self) -> None:
+        self._configure_cpu_threads_locked()
+        if not self._pipeline.is_loaded:
+            self._pipeline.warm_up()
+        self._last_used = self._clock()
+
     # -- embedding interface -------------------------------------------------
 
-    def embed_query(self, text: str) -> np.ndarray:
+    def embed_query(self, text: str) -> np.ndarray[Any, Any]:
         """Embed a single query string (with the model's query prefix)."""
         prefixed = f"{self._query_prefix}{text}" if self._query_prefix else text
-        return self._pipeline.embed_query(prefixed)
+        with self._lock:
+            self._ensure_loaded_locked()
+            self._in_flight += 1
+        try:
+            return self._pipeline.embed_query(prefixed)
+        finally:
+            with self._lock:
+                self._in_flight -= 1
+                self._last_used = self._clock()
 
-    def embed_texts(self, texts: list[str]) -> np.ndarray:
+    def embed_texts(self, texts: list[str]) -> np.ndarray[Any, Any]:
         """Embed a batch of texts (no query prefix; matches indexing semantics)."""
-        return self._pipeline.embed_texts(texts)
+        if not texts:
+            raise ValueError("Cannot embed an empty list of texts")
+        with self._lock:
+            self._ensure_loaded_locked()
+            self._in_flight += 1
+        try:
+            return self._pipeline.embed_texts(texts)
+        finally:
+            with self._lock:
+                self._in_flight -= 1
+                self._last_used = self._clock()
 
     @property
     def dimension(self) -> int:
@@ -91,19 +162,28 @@ class InProcessQueryEmbedder:
     def dimension(self, value: int) -> None:
         self._dim = value
 
+    @property
+    def idle_timeout_s(self) -> float | None:
+        """Configured idle-unload timeout in seconds, or None/0 when disabled."""
+        return self._idle_timeout_s
+
+    @property
+    def last_used_at(self) -> float | None:
+        """Monotonic timestamp of the most recent load or embed completion."""
+        with self._lock:
+            return self._last_used
+
     # -- lifecycle -----------------------------------------------------------
 
     def warm_up(self) -> None:
         """Pre-load the CPU model so the first query is fast."""
-        self._pipeline.warm_up()
+        with self._lock:
+            self._ensure_loaded_locked()
 
     def is_ready(self) -> bool:
-        """True once the CPU model is resident.
-
-        The server warms in-process embedders at startup, so this is true before
-        any query arrives and the cold-engine ``spinning_up`` path never fires.
-        """
-        return self._pipeline.is_loaded
+        """True when the CPU model is currently resident in memory."""
+        with self._lock:
+            return self._pipeline.is_loaded
 
     def spinup(self) -> dict[str, object]:
         """Load the model into (CPU) memory."""
@@ -111,16 +191,48 @@ class InProcessQueryEmbedder:
         return {"status": "ready", "model_loaded": True}
 
     def spindown(self) -> dict[str, object]:
-        """Release the model. (Rarely useful on CPU; provided for parity.)"""
-        self._pipeline.unload()
+        """Release the model weights and reclaim CPU memory."""
+        with self._lock:
+            if self._in_flight > 0:
+                return {"status": "busy", "model_loaded": self._pipeline.is_loaded}
+            self._pipeline.unload()
+            self._last_used = None
+        gc.collect()
         return {"status": "unloaded", "model_loaded": False}
+
+    def unload_if_idle(self, now: float | None = None) -> bool:
+        """Unload model weights if loaded, idle past ``idle_timeout_s``, and not in use."""
+        if self._idle_timeout_s is None or self._idle_timeout_s <= 0.0:
+            return False
+        unloaded = False
+        idle_elapsed = 0.0
+        with self._lock:
+            if not self._pipeline.is_loaded or self._in_flight > 0 or self._last_used is None:
+                return False
+            current = self._clock() if now is None else now
+            idle_elapsed = current - self._last_used
+            if idle_elapsed < self._idle_timeout_s:
+                return False
+            self._pipeline.unload()
+            self._last_used = None
+            unloaded = True
+        if unloaded:
+            gc.collect()
+            logger.info(
+                "In-process query embedder '%s' unloaded after %.1fs idle",
+                self.model_id,
+                idle_elapsed,
+            )
+        return unloaded
 
     def health(self) -> dict[str, object]:
         """Health snapshot shaped like ``EngineClient.health()``."""
+        with self._lock:
+            loaded = self._pipeline.is_loaded
         return {
             "status": "ok",
             "gpu_deps_installed": True,
-            "model_loaded": self._pipeline.is_loaded,
+            "model_loaded": loaded,
             "model_name": self._pipeline._model_name,
             "device": self._device,
             "cuda_available": False,
@@ -129,4 +241,7 @@ class InProcessQueryEmbedder:
 
     def close(self) -> None:
         """Release the model on shutdown."""
-        self._pipeline.unload()
+        with self._lock:
+            self._pipeline.unload()
+            self._last_used = None
+        gc.collect()

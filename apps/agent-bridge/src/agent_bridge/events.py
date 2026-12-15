@@ -55,6 +55,9 @@ class SseEvent:
     timestamp: float = field(default_factory=time.time)
 
 
+_MAX_OPEN_TOOL_CALLS = 1024
+
+
 class EventLog:
     """Thread-safe append-only event log for a single session.
 
@@ -71,7 +74,11 @@ class EventLog:
         acp_session_id: str | None = None,
         worktree_id: str | None = None,
         telemetry_source: str = "owned",
+        max_events: int | None = None,
     ) -> None:
+        if max_events is not None and max_events <= 0:
+            raise ValueError("max_events must be positive")
+        self._max_events = max_events
         self._events: list[SseEvent] = []
         self._open_tool_calls: dict[str, SseEvent] = {}
         self._lock = Lock()
@@ -246,6 +253,11 @@ class EventLog:
             evt = SseEvent(id=event_id, event=event_type, data=data, timestamp=ts)
             self._events.append(evt)
             self._observe_tool_start(evt)
+            if self._max_events is not None and len(self._events) > self._max_events:
+                overflow = len(self._events) - self._max_events
+                evicted = self._events[:overflow]
+                del self._events[:overflow]
+                self._evict_tool_starts(evicted)
             self._track_tool_event(evt)
             waiters = list(self._waiters)
             if event_id == 1:
@@ -435,6 +447,40 @@ class EventLog:
                 return None
             return self._telemetry.log_epoch or None
 
+    def snapshot_window_with_floor(
+        self, *, after: int | None, limit: int, durable: bool = False
+    ) -> tuple[str | None, int, int, list[SseEvent]]:
+        """Atomically snapshot continuity, retained floor, head, and a bounded window."""
+        durable_head: int | None = None
+        if durable and self._db is not None and self._session_id is not None:
+            durable_head = self._db.get_max_event_id(self._session_id)
+        with self._lock:
+            if not self._events:
+                return (None, 0, 0, [])
+            head_limit = (
+                durable_head if durable_head is not None else self._events[-1].id
+            )
+            visible_count = bisect_right(
+                self._events, head_limit, key=lambda event: event.id
+            )
+            if visible_count <= 0:
+                return (None, 0, 0, [])
+            continuity = self._telemetry.log_epoch or None
+            floor = self._events[0].id
+            head = self._events[visible_count - 1].id
+            if limit <= 0:
+                return (continuity, floor, head, [])
+            if after is None:
+                start = max(0, visible_count - limit)
+                rows = list(self._events[start:visible_count])
+            else:
+                start = bisect_right(
+                    self._events, after, 0, visible_count, key=lambda event: event.id
+                )
+                end = min(visible_count, start + limit)
+                rows = list(self._events[start:end])
+            return (continuity, floor, head, rows)
+
     def snapshot_window(
         self, *, after: int | None, limit: int, durable: bool = False
     ) -> tuple[str | None, int, list[SseEvent]]:
@@ -445,30 +491,10 @@ class EventLog:
         an append or rebuild from mixing a position from one history with events
         from another.
         """
-        durable_head: int | None = None
-        if durable and self._db is not None and self._session_id is not None:
-            durable_head = self._db.get_max_event_id(self._session_id)
-        with self._lock:
-            if not self._events:
-                return (None, 0, [])
-            head_limit = (
-                durable_head if durable_head is not None else self._events[-1].id
-            )
-            visible_count = min(len(self._events), max(0, head_limit))
-            if visible_count <= 0:
-                return (None, 0, [])
-            continuity = self._telemetry.log_epoch or None
-            head = self._events[visible_count - 1].id
-            if limit <= 0:
-                return (continuity, head, [])
-            if after is None:
-                start = max(0, visible_count - limit)
-                rows = list(self._events[start:visible_count])
-            else:
-                start = max(0, after)
-                end = min(visible_count, start + limit)
-                rows = list(self._events[start:end])
-            return (continuity, head, rows)
+        continuity, _floor, head, rows = self.snapshot_window_with_floor(
+            after=after, limit=limit, durable=durable
+        )
+        return (continuity, head, rows)
 
     def snapshot_before(
         self, before: int, limit: int
@@ -484,9 +510,7 @@ class EventLog:
             continuity = (
                 (self._telemetry.log_epoch or None) if self._events else None
             )
-            end = min(len(self._events), max(0, before - 1))
-            while end > 0 and self._events[end - 1].id >= before:
-                end -= 1
+            end = bisect_left(self._events, before, key=lambda event: event.id)
             start = max(0, end - max(0, limit))
             return (continuity, list(self._events[start:end]), start > 0)
 
@@ -559,6 +583,19 @@ class EventLog:
         except Exception:
             self._tool_statistics = None
 
+    def _evict_tool_starts(self, evicted: list[SseEvent]) -> None:
+        try:
+            if self._tool_statistics is None:
+                return
+            remaining_floor = self._events[0].id if self._events else 0
+            for idx, ev in enumerate(evicted):
+                next_floor = (
+                    evicted[idx + 1].id if idx + 1 < len(evicted) else remaining_floor
+                )
+                self._tool_statistics.evict(ev.id, ev.event, next_floor=next_floor)
+        except Exception:
+            self._tool_statistics = None
+
     def snapshot_event(
         self, event_id: int, *, durable: bool = False
     ) -> tuple[str | None, SseEvent | None]:
@@ -572,17 +609,21 @@ class EventLog:
                 if durable_head is not None
                 else (self._events[-1].id if self._events else 0)
             )
-            visible_count = min(len(self._events), max(0, head_limit))
+            visible_count = bisect_right(
+                self._events, head_limit, key=lambda event: event.id
+            )
             continuity = (
                 (self._telemetry.log_epoch or None)
                 if visible_count > 0
                 else None
             )
             event = None
-            if 1 <= event_id <= visible_count:
-                candidate = self._events[event_id - 1]
-                if candidate.id == event_id:
-                    event = candidate
+            if event_id >= 1 and visible_count > 0:
+                idx = bisect_left(
+                    self._events, event_id, 0, visible_count, key=lambda ev: ev.id
+                )
+                if idx < visible_count and self._events[idx].id == event_id:
+                    event = self._events[idx]
             return (continuity, event)
 
     def active_tool_call(
@@ -631,7 +672,10 @@ class EventLog:
             return
         tool_call_id = event.data.get("tool_call_id") or ""
         if event.event == "tool_call_start":
+            self._open_tool_calls.pop(tool_call_id, None)
             self._open_tool_calls[tool_call_id] = event
+            while len(self._open_tool_calls) > _MAX_OPEN_TOOL_CALLS:
+                self._open_tool_calls.pop(next(iter(self._open_tool_calls)))
         elif event.event == "tool_call_update":
             status = event.data.get("status")
             if status and str(status).lower() in _TERMINAL_TOOL_STATUSES:

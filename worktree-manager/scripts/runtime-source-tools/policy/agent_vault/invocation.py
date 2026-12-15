@@ -116,6 +116,7 @@ def invocation_contract() -> InvocationContract:
             "native-password-lifetime-policy-v1",
             "native-password-lifetime-ensure-default-v1",
             "native-unlock-broker-v1",
+            "dynamic-loopback-only-v1",
         ],
     }
     contract["capabilities"].append("native-default-owner-v1")

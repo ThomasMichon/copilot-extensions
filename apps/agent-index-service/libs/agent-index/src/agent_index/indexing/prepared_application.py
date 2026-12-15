@@ -13,7 +13,12 @@ import numpy as np
 from agent_index.indexing.component_manifest import require_unordered_application, validate_components
 from agent_index.indexing.embedding_batch import routed_model_chunks
 from agent_index.indexing.embedding_coverage import EmbeddingCoverage, input_hash
-from agent_index.indexing.file_batches import FileBatch, file_batches
+from agent_index.indexing.file_batches import (
+    FileBatch,
+    file_batches,
+    pause_between_batches,
+    validate_stream_yield_ms,
+)
 from agent_index.indexing.pending_crawl import PendingCrawlConflict, PendingCrawls
 from agent_index.indexing.point_claim import PendingPointClaim
 from agent_index.indexing.prepared_journal import PreparedJournal
@@ -128,6 +133,7 @@ class PreparedApplication:
             ) if domain is not None else None,
         )
         coverage = EmbeddingCoverage(paths)
+        stream_yield_ms = validate_stream_yield_ms(getattr(config, "stream_yield_ms", 0.0))
         for batch in file_batches(
             files, path_index=paths, model_profiles=profiles,
             stream_batch_size=config.stream_batch_size,
@@ -136,6 +142,8 @@ class PreparedApplication:
             chunker_revision=getattr(config, "chunker_revision", "1"),
             progress_cb=progress_cb, resume_index=self.checkpoints,
         ):
+            if self.batch_count > 0:
+                pause_between_batches(stream_yield_ms, progress_cb)
             for offset in range(0, len(batch.chunks), config.stream_batch_size):
                 sub = batch.chunks[offset:offset + config.stream_batch_size]
                 for model, client in clients.items():

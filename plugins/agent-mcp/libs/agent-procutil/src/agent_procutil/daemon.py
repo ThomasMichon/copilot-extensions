@@ -287,9 +287,22 @@ def _spawn_daemon(
     )
     @contextlib.contextmanager
     def diagnostic_stream(path: str) -> Iterator[BinaryIO]:
-        manager = pu._open_daemon_log(path)
+        from .log_rotation import (
+            open_append_daemon_log,
+            rotate_daemon_log_before_open,
+            rotate_open_daemon_log,
+        )
+
+        rotate_daemon_log_before_open(path)
+        use_win_append = (
+            sys.platform == "win32"
+            and getattr(pu._open_daemon_log, "__module__", None) == pu.__name__
+            and getattr(pu._open_daemon_log, "__name__", None) == "_open_daemon_log"
+        )
+        manager = open_append_daemon_log(path) if use_win_append else pu._open_daemon_log(path)
         stream = manager.__enter__()
         try:
+            rotate_open_daemon_log(path, stream)
             yield stream
         finally:
             try:

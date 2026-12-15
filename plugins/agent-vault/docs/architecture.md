@@ -116,12 +116,14 @@ On startup the daemon writes a rendezvous file at `~/.agent-vault/run/endpoint.j
 4. Legacy fixed Unix socket / TCP fallback.
 5. Registered extension transports. `before_builtin=True` transports run before built-ins; default transports run after built-ins fail.
 
-Native listeners bind port zero by default and advertise the actual bound port.
-The historical `19999` value, including a retained repository/global setting,
-remains a client compatibility value, not a fixed default listener. Explicit
-non-default configured ports retain their behavior. A service `--tcp-port`
-argument overrides the listener; `AGENT_VAULT_BIND_PORT` selects its default when
-the client port has not been explicitly configured.
+Native listeners always bind an OS-assigned dynamic loopback TCP port
+(`127.0.0.1:0`) and advertise the actual bound port through rendezvous
+discovery, alongside the platform's OS-native local endpoint (Unix socket or
+Windows named pipe), with no firewall exposure. Static/fixed listener ports are
+not supported: retained `port` values in configuration files remain client
+compatibility fields only, and non-zero `--tcp-port`, `AGENT_VAULT_BIND_PORT`,
+or programmatic `start_service`/`ensure_service` port arguments are refused
+fail-closed.
 
 Ordinary commands retain legacy dialing for older services, but startup
 qualification requires a discovered endpoint or a selected extension transport.

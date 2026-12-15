@@ -370,7 +370,7 @@ def _incremental_events(
     scan_limit = min(_MAX_SCAN_EVENTS, max(64, max_items * 8))
     truncated_before = False
     raw_more = False
-    continuity, head_id, rows = event_log.snapshot_window(
+    continuity, floor_id, head_id, rows = event_log.snapshot_window_with_floor(
         after=after_id, limit=scan_limit + 1, durable=durable
     )
     if not continuity or head_id <= 0:
@@ -383,18 +383,19 @@ def _incremental_events(
             availability="not_yet_observed",
             reason="the event log has no observable origin yet",
         )
-    if decoded is not None and decoded.get("continuity") != continuity:
+    evicted = after_id is not None and floor_id > 1 and after_id < floor_id - 1
+    if decoded is not None and (decoded.get("continuity") != continuity or evicted):
         return ResultIncrement(
             availability="discontinuous",
             position=_position_token(source, session_id, continuity, head_id),
-            reason="the event log was rebuilt or replaced",
+            reason=("unread events were evicted from the retained event log" if evicted and decoded.get("continuity") == continuity else "the event log was rebuilt or replaced"),
         )
     if after_id is not None and (after_id < 0 or after_id > head_id):
         raise ResultTokenError("result position is outside the current event log")
     if after_id is None:
+        truncated_before = floor_id > 1 or len(rows) > scan_limit
         if len(rows) > scan_limit:
             rows = rows[1:]
-            truncated_before = True
     else:
         if len(rows) > scan_limit:
             rows = rows[:scan_limit]

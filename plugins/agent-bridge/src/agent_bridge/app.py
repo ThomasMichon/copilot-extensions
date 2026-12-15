@@ -763,14 +763,23 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                     db.reap_stale_live_sessions, now=time.time()
                 )
                 if n:
-                    log.info(
-                        "Live-session reaper demoted %d lapsed registration(s) "
-                        "(expired/wedged)", n
-                    )
+                    log.info("Live-session reaper demoted %d lapsed registration(s)", n)
+                from .live_memory_bounds import prune_orphaned_live_state
+                await prune_orphaned_live_state(db, app.state)
             except Exception:
                 log.warning("Live-session lease reap failed", exc_info=True)
 
     live_reap_task = asyncio.create_task(_live_reap_loop())
+
+    from .log_rotation import capture_rotation_safe, run_periodic_log_rotation_loop
+
+    log_rotation_task = asyncio.create_task(
+        run_periodic_log_rotation_loop(
+            can_rotate_capture=lambda: capture_rotation_safe(
+                bound_port=getattr(app.state, "bound_port", None),
+            ),
+        ),
+    )
 
     # The route was published before slow startup work. Record the durable START
     # event only after uvicorn confirms that it is accepting connections.
@@ -998,10 +1007,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         with contextlib.suppress(asyncio.CancelledError):
             await idle_reap_task
 
-    # Shutdown: stop the live-session lease reaper (#2880/#2906)
+    # Shutdown: stop the live-session lease reaper (#2880/#2906) and native log rotator
     live_reap_task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await live_reap_task
+    log_rotation_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await log_rotation_task
 
     # Shutdown: stop credential relay
     if relay_server and relay_server.running:

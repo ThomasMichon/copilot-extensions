@@ -215,6 +215,17 @@ def _default_stream_batch_size() -> int:
     return 500 if device.startswith("cuda") else 64
 
 
+def _default_stream_yield_ms() -> float:
+    """Optional cooperative pause (ms) between flushed streaming batches."""
+    raw = os.environ.get("AGENT_INDEX_STREAM_YIELD_MS")
+    if not raw:
+        return 0.0
+    value = float(raw)
+    if value < 0.0 or value != value or value == float("inf"):
+        raise ValueError("AGENT_INDEX_STREAM_YIELD_MS must be a finite nonnegative number")
+    return value
+
+
 def _default_backup_dir() -> Path:
     override = os.environ.get("AGENT_INDEX_BACKUP_DIR")
     if override:
@@ -284,6 +295,7 @@ class IndexConfig:
     # and bounds per-batch embed time. Capability-aware default (#115): 500 on
     # GPU, 64 on CPU; override with AGENT_INDEX_STREAM_BATCH_SIZE.
     stream_batch_size: int = field(default_factory=_default_stream_batch_size)
+    stream_yield_ms: float = field(default_factory=_default_stream_yield_ms, kw_only=True)
     chunker_revision: str = field(default="1", kw_only=True)
 
     # Query-time embedding. All embedding routes through the durable engine

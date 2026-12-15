@@ -608,6 +608,41 @@ def spawn_brokered_daemon(
     return child
 
 
+def _open_windows_append_log(path: str) -> Any:
+    """Open a daemon capture log with kernel-atomic FILE_APPEND_DATA on Windows."""
+    if sys.platform != "win32":
+        return open(path, "ab")
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = _kernel32()
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+
+    def opener(target: str, _flags: int) -> int:
+        invalid = ctypes.c_void_p(-1).value
+        deadline = time.monotonic() + 2.0
+        while True:
+            handle = kernel.CreateFileW(target, 0x0004 | 0x00100000, 7, None, 4, 0x00000080, None)
+            if handle is not None and handle != invalid:
+                break
+            err = _windows_ctypes.get_last_error()
+            if err != 32 or time.monotonic() >= deadline:
+                raise _windows_ctypes.WinError(err)
+            time.sleep(0.01)
+        try:
+            open_handle: Callable[[int, int], int] = getattr(msvcrt, "open_osfhandle")
+            return open_handle(int(handle), os.O_WRONLY | getattr(os, "O_BINARY", 0) | os.O_APPEND)
+        except BaseException:
+            kernel.CloseHandle(handle)
+            raise
+
+    return open(path, "ab", opener=opener)
+
+
 def _bootstrap() -> int:
     deadline = time.monotonic() + _TIMEOUT
     cookie = os.environ.pop(_BOOT_COOKIE)
@@ -620,9 +655,12 @@ def _bootstrap() -> int:
             spec = _receive(conn, deadline)
             deadline = min(deadline, float(spec["deadline"]))
             stdio = spec.get("stdio_handles")
-            with open(spec["log_path"], "ab") as output:
+            open_log: Callable[[str], Any] = (
+                _open_windows_append_log if stdio is None else lambda p: open(p, "ab")
+            )
+            with open_log(spec["log_path"]) as output:
                 error_path = spec["stderr_log_path"]
-                error = open(error_path, "ab") if error_path else None
+                error = open_log(error_path) if error_path else None
                 streams: dict[str, Any] = {
                     "stdin": subprocess.DEVNULL, "stdout": output,
                     "stderr": error if error else subprocess.STDOUT,
