@@ -35,7 +35,7 @@ from .footprint_migration_processes import (
 )
 from .footprint_migration_state import (
     build_map,
-    read_journals,
+    read_journals as read_journals,
     suite_root,
 )
 
@@ -53,22 +53,14 @@ _HOSTED_PROGRAM = re.compile(
     r"|copilot(?:\.exe)?(?:\.old-\d+-\d+)?",
     re.IGNORECASE,
 )
-_PWSH_INLINE = frozenset({
-    "-command", "-c", "-encodedcommand", "-ec", "-e", "-commandwithargs", "-cwa",
-})
+_PWSH_INLINE = frozenset({"-command", "-c", "-encodedcommand", "-ec", "-e", "-commandwithargs", "-cwa"})
 _PWSH_VALUED = frozenset({
     "-executionpolicy", "-ep", "-ex", "-workingdirectory", "-wd", "-windowstyle", "-w",
     "-configurationname", "-inputformat", "-outputformat", "-settingsfile", "-custompipename",
     "-psconsolefile", "-version",
 })
-_SCRIPT_INLINE = {
-    "sh": {"-c"}, "bash": {"-c"}, "dash": {"-c"}, "zsh": {"-c"},
-    "node": {"-e", "--eval", "-p", "--print"},
-}
-_SCRIPT_VALUED = {
-    "bash": {"-o", "-O", "--rcfile", "--init-file"}, "sh": {"-o"},
-    "zsh": {"-o"}, "node": {"-r", "--require", "--import", "--loader"},
-}
+_SCRIPT_INLINE = {"sh": {"-c"}, "bash": {"-c"}, "dash": {"-c"}, "zsh": {"-c"}, "node": {"-e", "--eval", "-p", "--print"}}
+_SCRIPT_VALUED = {"bash": {"-o", "-O", "--rcfile", "--init-file"}, "sh": {"-o"}, "zsh": {"-o"}, "node": {"-r", "--require", "--import", "--loader"}}
 HOSTED_ADVICE = (
     "a hosted Copilot session and its launch chain follow the move: the selected "
     "footprint's entry points serve its next hook or command, so it keeps running"
@@ -385,17 +377,9 @@ def _decorators_are_stateless(
 
 
 def _default_cache_dirs_are_stateless(
-    mcp_homes: Sequence[Path],
-    migrated_roots: Sequence[Path],
-    link_deps: list[tuple[Path, str]],
+    mcp_homes: Sequence[Path], migrated_roots: Sequence[Path], link_deps: list[tuple[Path, str]],
 ) -> bool:
-    """Validate default ``token-cache`` and ``catalog-cache`` dirs against link redirection.
-
-    Checking both directories unconditionally covers top-level ``auth`` (both
-    mapping and string ``cache: shared``/``memory``/``none`` policies),
-    ``server.url_secrets``, ``server.catalog_cache`` (bool or mapping),
-    overrides, and routed targets without depending on every schema alias.
-    """
+    """Validate default ``token-cache`` and ``catalog-cache`` dirs against link redirection."""
     for mcp_home in mcp_homes:
         for cache_name in ("token-cache", "catalog-cache"):
             cache_dir = mcp_home / cache_name
@@ -411,11 +395,8 @@ def _default_cache_dirs_are_stateless(
 
 
 def _catalog_cache_path_is_stateless(
-    server: Any,
-    source_path: Path,
-    profile_home: Path,
-    migrated_roots: Sequence[Path],
-    link_deps: list[tuple[Path, str]],
+    server: Any, source_path: Path, profile_home: Path,
+    migrated_roots: Sequence[Path], link_deps: list[tuple[Path, str]],
 ) -> bool:
     if not isinstance(server, dict):
         return True
@@ -688,6 +669,7 @@ class HostedSessionCache:
         self._verdicts: dict[tuple[Any, ...], _VerdictEntry] = {}
         self._backoffs: dict[tuple[Any, ...], _BackoffEntry] = {}
         self._contexts: dict[tuple[int, int | None], _ContextEntry] = {}
+        self._wrapper_homes: dict[tuple[Any, ...], tuple[tuple[Path, ...], float, tuple[_StatKey, ...]]] = {}
         self._default_roots: dict[str, tuple[Path, ...]] = {}
         self._observed_dirs: set[str] = set()
 
@@ -760,9 +742,10 @@ class HostedSessionCache:
         if profile_home is None:
             self._record_backoff(backoff_key, now)
             return False
-        mcp_homes = _effective_mcp_homes(
-            env, profile_home,
+        mcp_homes = self._resolve_mcp_homes(
+            process, env, profile_home,
             started_epoch_ns=started_epoch_ns, is_wrapper=is_wrapper, wrapper_path=wrapper_path,
+            now=now,
         )
         if mcp_homes is None:
             self._record_backoff(backoff_key, now)
@@ -797,6 +780,25 @@ class HostedSessionCache:
         )
         # Retain holders when relevant config/override declarations changed at or after startup.
         return verdict and max_mtime_ns < started_epoch_ns
+
+    def _resolve_mcp_homes(
+        self, process: ProcessInfo, env: Mapping[str, str], profile_home: Path, *,
+        started_epoch_ns: int, is_wrapper: bool, wrapper_path: str | None, now: float,
+    ) -> tuple[Path, ...] | None:
+        if not is_wrapper or _env_get(env, "AGENT_MCP_HOME"):
+            return _effective_mcp_homes(
+                env, profile_home,
+                started_epoch_ns=started_epoch_ns, is_wrapper=is_wrapper, wrapper_path=wrapper_path,
+            )
+        watched = (suite_root(profile_home) / "install-footprint", suite_root(profile_home) / "footprint-migration")
+        key = (process.pid, process.started, _norm_path(profile_home), wrapper_path)
+        cached = self._wrapper_homes.get(key)
+        if cached is not None and now < cached[1] and _stat_fingerprint(watched) == cached[2]:
+            return cached[0]
+        resolved = _wrapper_home_at_start(profile_home, started_epoch_ns, wrapper_path)
+        self._evict_if_full(self._wrapper_homes)
+        self._wrapper_homes[key] = (resolved, now + self._ttl, _stat_fingerprint(watched))
+        return resolved
 
     def _record_backoff(self, key: tuple[Any, ...], now: float) -> None:
         existing = self._backoffs.get(key)

@@ -2503,6 +2503,49 @@ def test_e36_hosted_session_cache_reuses_invalidates_and_backs_off(
         assert hosted_mod._process_profile_home({"HOME": str(home)}) is None
         assert hosted_mod._process_profile_home({"USERPROFILE": str(home)}) == Path(os.path.abspath(str(home)))
 
+    # Bare wrapper predating a selector switch caches startup-home journal inference across drain polls.
+    import json
+
+    wrap_home = home / "wrap-cache-case"
+    wrap_cfg = wrap_home / ".agent-mcp" / "bridges" / "w.mcp.yaml"
+    write(wrap_cfg, "name: w\nserver:\n  type: http\n  url: https://example.invalid/mcp\n")
+    wrap_old = wrap_cfg.stat().st_mtime_ns - 10_000_000_000
+    os.utime(wrap_cfg, ns=(wrap_old, wrap_old))
+    os.utime(wrap_home / ".agent-mcp", ns=(wrap_old, wrap_old))
+    wrap_start_ns = wrap_old + 2_000_000_000
+    write(wrap_home / ".copilot-extensions" / "install-footprint", "new\n")
+    write(
+        wrap_home / ".copilot-extensions" / "footprint-migration" / "m1" / "journal.json",
+        json.dumps({
+            "schema": "copilot-extensions.footprint-migration-journal",
+            "version": 1, "migrationId": "m1", "sequence": 1,
+            "direction": "legacy-to-new", "state": "applied",
+            "createdAt": "2099-01-01T00:00:00Z", "home": str(wrap_home), "entries": [],
+        }),
+    )
+    wrap_env = {"HOME": str(wrap_home), "USERPROFILE": str(wrap_home)}
+    wrap_proc = ProcessInfo(
+        pid=35009, parent=1, exe=r"C:\Windows\System32\cmd.exe",
+        cmdline=f'cmd.exe /d /s /c "agent-mcp bridge --config {wrap_cfg}"',
+    )
+    wrap_cache = hosted_mod.HostedSessionCache(
+        ttl_seconds=5.0, monotonic=lambda: clock[0],
+        context_reader=lambda _p: (wrap_env, wrap_start_ns),
+    )
+    journal_calls = 0
+    original_read_journals = hosted_mod.read_journals
+
+    def counting_journals(target_home: Path) -> list[dict[str, Any]]:
+        nonlocal journal_calls
+        journal_calls += 1
+        return original_read_journals(target_home)
+
+    monkeypatch.setattr(hosted_mod, "read_journals", counting_journals)
+    for step in range(5):
+        clock[0] = 400.0 + step * 0.5
+        assert services.hosted_session(wrap_proc, home=wrap_home, cache=wrap_cache) is True
+    assert journal_calls == 1
+
     # Unresolved target backs off instead of hitting context_reader on every 0.5s poll.
     env_calls = 0
 
