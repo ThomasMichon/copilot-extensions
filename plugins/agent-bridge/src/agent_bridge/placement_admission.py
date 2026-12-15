@@ -804,35 +804,56 @@ def check_placement_before_start(
                 )
     local_host = _manager_local_machine(manager)
     foreign_hosts = _manager_foreign_machines(manager)
-    if worktree_id and not allow_additional_anchor:
-        stale_candidates = [
-            row["session_id"]
-            for row in manager.db.execute_read(
-                "SELECT session_id, machine, venue FROM live_sessions "
-                "WHERE worktree_id = ? AND status != 'taken-over'",
-                (worktree_id,),
-            )
-            if row["session_id"] not in exclude
-            and _is_local_live_row(dict(row), local_host, foreign_machines=foreign_hosts)
-        ]
-        if stale_candidates:
-            from .worktree_head import resolve_head
-
-            head = resolve_head(worktree_id)
-            if head.active and head.head_session in stale_candidates:
-                raise PlacementAdmissionError(
-                    "placement_assigned",
-                    f"Workspace {worktree_id} has an unconcluded CLI session ({head.head_session}); "
-                    "attach/resume or explicitly end it before creating another",
-                    worktree_id=worktree_id,
-                    existing_session_id=head.head_session,
-                )
     live_overrides = prepare_live_session_canonical_cwds(
         manager.db,
         local_machine=local_host,
         foreign_machines=foreign_hosts,
         target_keys=target_keys,
     )
+    if not allow_additional_anchor:
+        stale_by_wt: dict[str, set[str]] = {}
+        if worktree_id:
+            for row in manager.db.execute_read(
+                "SELECT session_id, machine, venue FROM live_sessions "
+                "WHERE worktree_id = ? AND status != 'taken-over'",
+                (worktree_id,),
+            ):
+                if row["session_id"] not in exclude and _is_local_live_row(
+                    dict(row), local_host, foreign_machines=foreign_hosts,
+                ):
+                    stale_by_wt.setdefault(worktree_id, set()).add(row["session_id"])
+        if target_keys:
+            for row in manager.db.execute_read(
+                "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue "
+                "FROM live_sessions WHERE worktree_id IS NOT NULL AND status != 'taken-over'",
+            ):
+                r_wt = row["worktree_id"]
+                if not r_wt or row["session_id"] in exclude or not _is_local_live_row(
+                    dict(row), local_host, foreign_machines=foreign_hosts,
+                ):
+                    continue
+                r_dirs = {
+                    d for d in (
+                        lexical_path_key(row["cwd"]),
+                        lexical_path_key(row["canonical_cwd"]),
+                        lexical_path_key(live_overrides.get(row["session_id"])),
+                    ) if d is not None
+                }
+                if r_dirs & target_keys:
+                    stale_by_wt.setdefault(r_wt, set()).add(row["session_id"])
+        if stale_by_wt:
+            from .worktree_head import resolve_head
+
+            for check_wt, candidates in stale_by_wt.items():
+                head = resolve_head(check_wt)
+                if head.active and head.head_session in candidates:
+                    raise PlacementAdmissionError(
+                        "placement_assigned",
+                        f"Workspace {check_wt} has an unconcluded CLI session ({head.head_session}); "
+                        "attach/resume or explicitly end it before creating another",
+                        worktree_id=check_wt,
+                        existing_session_id=head.head_session,
+                    )
     with manager.db._write_lock:
         conn = manager.db._get_conn()
         assert_placement_free_in_tx(

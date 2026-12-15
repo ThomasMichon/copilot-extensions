@@ -887,6 +887,7 @@ async def start_v2_session_guarded(
     from .acquisition_contract import AcquisitionRefused
     from .core_v2.operations import OperationConflictError
 
+    inflight: dict[str, int] = facade.__dict__.setdefault("_v2_guarded_start_inflight", {})
     reserved_sid: str | None = None
     if target.type == "local":
         reserved_sid = reserve_v2_local_placement(
@@ -899,6 +900,9 @@ async def start_v2_session_guarded(
             allow_additional_anchor=allow_additional_anchor,
             existing_session_id=existing_session_id,
         )
+        inflight[reserved_sid] = inflight.get(reserved_sid, 0) + 1
+    succeeded = False
+    resolved_sid: str | None = None
     try:
         session = await facade.start_session(
             target,
@@ -916,27 +920,35 @@ async def start_v2_session_guarded(
             use_core_v2=True,
             metadata=prompt_meta,
         )
+        succeeded = True
+        resolved_sid = session.session_id
     except (ValueError, OperationConflictError) as exc:
-        if (
-            reserved_sid is not None
-            and facade._registry.get(reserved_sid) is None
-            and (db := facade._legacy_db()) is not None
-        ):
-            with contextlib.suppress(Exception):
-                db.delete_session(reserved_sid, release_ownership=True)
         raise AcquisitionRefused("creation_conflict", str(exc)) from exc
-    except Exception:
-        if (
-            reserved_sid is not None
-            and facade._registry.get(reserved_sid) is None
-            and (db := facade._legacy_db()) is not None
-        ):
-            with contextlib.suppress(Exception):
-                db.delete_session(reserved_sid, release_ownership=True)
-        raise
-    if reserved_sid is not None and (db := facade._legacy_db()) is not None:
+    finally:
+        if reserved_sid is not None:
+            remaining = inflight.get(reserved_sid, 1) - 1
+            if remaining <= 0:
+                inflight.pop(reserved_sid, None)
+            else:
+                inflight[reserved_sid] = remaining
+            unused_reservation = (not succeeded) or (resolved_sid != reserved_sid)
+            actors = getattr(facade, "_actors", None)
+            has_actor = isinstance(actors, Mapping) and reserved_sid in actors
+            is_starting_fn = getattr(facade, "_is_starting", None)
+            starting = bool(callable(is_starting_fn) and is_starting_fn(reserved_sid))
+            if (
+                unused_reservation
+                and remaining <= 0
+                and facade._registry.get(reserved_sid) is None
+                and not has_actor
+                and not starting
+                and (db := facade._legacy_db()) is not None
+            ):
+                with contextlib.suppress(Exception):
+                    db.delete_session(reserved_sid, release_ownership=True)
+    if resolved_sid is not None and resolved_sid == reserved_sid and (db := facade._legacy_db()) is not None:
         with contextlib.suppress(Exception):
-            db.update_session_status(reserved_sid, "idle", time.time())
+            db.update_session_status(resolved_sid, "idle", time.time())
     return session
 
 

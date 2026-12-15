@@ -13,7 +13,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
 
-from . import workspace_creation_cli
+from . import session_start_cli, workspace_creation_cli
 from .cli_mode_provider import _cmd_create_cli, _portable_provider_run as _portable_provider_run
 from .client_protocol_floor import connection_refused, hold_protocol_floor
 
@@ -740,21 +740,7 @@ def _match_agents(target: str, agents: list[dict[str, Any]]) -> list[str]:
 
 
 def _cmd_create(args: argparse.Namespace) -> None:
-    anchor_direct = bool(getattr(args, "anchor_direct", False))
-    anchor_break_glass = getattr(args, "anchor_break_glass", None)
-    if anchor_direct and anchor_break_glass is None:
-        print("[FAIL] --anchor requires --break-glass (direct-anchor or additional-anchor)", file=sys.stderr)
-        sys.exit(2)
-    if anchor_break_glass is not None and not anchor_direct:
-        print("[FAIL] --break-glass requires explicit --anchor selection", file=sys.stderr)
-        sys.exit(2)
-    if anchor_direct and (
-        getattr(args, "cli", False)
-        or getattr(args, "creation_key", None) is not None
-        or getattr(args, "provider_instance", False)
-    ):
-        print("[FAIL] --anchor cannot combine with --cli, --creation-key, or --provider-instance", file=sys.stderr)
-        sys.exit(2)
+    anchor_direct, anchor_break_glass = session_start_cli.validate_anchor_create_args(args)
     dispatch_origin = workspace_creation_cli.validate_origin_arguments(args)
     worktree_writer = workspace_creation_cli.validate_arguments(args)
     if getattr(args, "detach", False) and not getattr(args, "cli", False):

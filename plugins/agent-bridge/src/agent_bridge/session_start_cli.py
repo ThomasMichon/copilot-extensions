@@ -511,3 +511,24 @@ def _session_failure_detail(client: Any, session_id: str) -> str | None:
             if message:
                 return message
     return None
+
+
+def validate_anchor_create_args(args: Any) -> tuple[bool, str | None]:
+    """Validate ``--anchor`` and ``--break-glass`` CLI combinations for ``create``."""
+    anchor_direct = bool(getattr(args, "anchor_direct", False))
+    anchor_break_glass = getattr(args, "anchor_break_glass", None)
+    if anchor_direct and anchor_break_glass is None:
+        print("[FAIL] --anchor requires --break-glass (direct-anchor or additional-anchor)", file=sys.stderr)
+        sys.exit(2)
+    if anchor_break_glass is not None and not anchor_direct:
+        print("[FAIL] --break-glass requires explicit --anchor selection", file=sys.stderr)
+        sys.exit(2)
+    if anchor_direct and (
+        getattr(args, "cli", False)
+        or getattr(args, "creation_key", None) is not None
+        or getattr(args, "provider_instance", False)
+    ):
+        print("[FAIL] --anchor cannot combine with --cli, --creation-key, or --provider-instance", file=sys.stderr)
+        sys.exit(2)
+    return anchor_direct, anchor_break_glass
+

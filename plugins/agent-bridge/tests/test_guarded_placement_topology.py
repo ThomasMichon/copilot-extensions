@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import time
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -246,7 +247,6 @@ def test_core_v2_keyed_failed_attachment_and_cancellation_retain_reservation_unt
 ) -> None:
     """Failed attachment or cancellation after Host launch retains placement reservation until explicit end."""
     import asyncio
-    from typing import Any
     from test_core_v2_routes import _make_v2_client
 
     dir_fail = tmp_path / "v2-attach-fail"
@@ -370,8 +370,9 @@ def test_pre_upgrade_singleton_session_retained_by_gc_admitted_and_resumed_both_
 def test_core_v2_implicit_send_resume_enforces_placement_both_orders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Implicit Core V2 prompt-send resume enforces CLI exclusion and restores ownership in both orders."""
+    """State-gated Core V2 sends reject stopped sessions and explicit resume enforces CLI exclusion in both orders."""
     import asyncio
+    from agent_bridge.session_prompts import SessionStoppedError
     from test_core_v2_routes import _make_v2_client
 
     dir_a = tmp_path / "v2-send-a"
@@ -384,7 +385,7 @@ def test_core_v2_implicit_send_resume_enforces_placement_both_orders(
         db = facade._legacy_db()
         assert db is not None
 
-        # Order A: stop -> CLI registers -> submit_prompt refuses placement_assigned!
+        # Order A: stop -> CLI registers -> submit_prompt refuses SessionStoppedError and resume_session refuses placement_assigned!
         ra = client.post(
             "/api/v1/sessions/workspace-creations",
             json={"creation_key": "k-send-a", "caller_id": "k-send-a", "target_dir": str(dir_a)},
@@ -396,11 +397,13 @@ def test_core_v2_implicit_send_resume_enforces_placement_both_orders(
             session_id="cli-send-a", machine=host, cwd=str(dir_a),
             worktree_id=None, repo="example", branch="main", pid=9941, role="worker", now=time.time(),
         ) == "live"
-        with pytest.raises(PlacementAdmissionError) as blocked:
+        with pytest.raises(SessionStoppedError):
             asyncio.run(facade.submit_prompt(sid_a, "hello"))
+        with pytest.raises(PlacementAdmissionError) as blocked:
+            asyncio.run(facade.resume_session(sid_a))
         assert blocked.value.code == "placement_assigned"
 
-        # Order B: stop -> submit_or_queue_prompt resumes & restores ownership -> CLI is refused reserved!
+        # Order B: stop -> submit_or_queue_prompt refuses SessionStoppedError; explicit resume restores ownership -> CLI is refused reserved!
         rb = client.post(
             "/api/v1/sessions/workspace-creations",
             json={"creation_key": "k-send-b", "caller_id": "k-send-b", "target_dir": str(dir_b)},
@@ -408,6 +411,9 @@ def test_core_v2_implicit_send_resume_enforces_placement_both_orders(
         assert rb.status_code == 200, rb.text
         sid_b = rb.json()["session_id"]
         asyncio.run(facade.stop_session(sid_b))
+        with pytest.raises(SessionStoppedError):
+            asyncio.run(facade.submit_or_queue_prompt(sid_b, "hello-b"))
+        asyncio.run(facade.resume_session(sid_b))
         asyncio.run(facade.submit_or_queue_prompt(sid_b, "hello-b"))
         assert db.register_live_session(
             session_id="cli-send-b", machine=host, cwd=str(dir_b),
@@ -422,7 +428,6 @@ def test_core_v2_failed_resume_attachment_retains_reservation_when_host_launched
 ) -> None:
     """If actor.ensure() launches a Host during resume and driver attach fails, reservation stays held."""
     import asyncio
-    from typing import Any
     from test_core_v2_routes import _make_v2_client
 
     dir_r = tmp_path / "v2-res-attach-fail"
@@ -461,7 +466,6 @@ def test_core_v2_repeated_prelaunch_hosting_refusal_cleans_up_shadow_session(
 ) -> None:
     """Repeated prelaunch hosting-policy refusals on an existing key leave no stranded STARTING shadow row."""
     import asyncio
-    from typing import Any
     from repository_policy import AgentHostingError
     from test_core_v2_routes import _make_v2_client
 
@@ -805,6 +809,25 @@ def test_incumbent_cli_heartbeats_succeed_beside_additional_anchor_while_new_cli
         worktree_id=None, repo=None, branch=None, pid=9993, role=None, now=now + 60,
     ) == "live"
 
+    # 3b. Incumbent CLI demoted to 'wedged' by the reaper MUST also recover on returning heartbeats!
+    tmp_db.execute_write("UPDATE live_sessions SET status='wedged' WHERE session_id='cli-incumbent'")
+    assert tmp_db.register_live_session(
+        session_id="cli-incumbent", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9993, role="worker", now=now + 90,
+    ) == "live"
+    tmp_db.execute_write("UPDATE live_sessions SET status='wedged' WHERE session_id='cli-incumbent'")
+    assert tmp_db.register_live_session(
+        session_id="cli-incumbent", machine=None, cwd=None,
+        worktree_id=None, repo=None, branch=None, pid=9993, role=None, now=now + 120,
+    ) == "live"
+
+    # 3c. A taken-over incumbent stays refused even when registered before the additional anchor.
+    tmp_db.execute_write("UPDATE live_sessions SET status='taken-over' WHERE session_id='cli-incumbent'")
+    assert tmp_db.register_live_session(
+        session_id="cli-incumbent", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9993, role="worker", now=now + 150,
+    ) == "taken-over"
+
     # 4. A brand-new unrelated CLI registration at the same anchor is still refused as reserved!
     assert tmp_db.register_live_session(
         session_id="cli-newcomer", machine=host, cwd=str(anchor_dir),
@@ -854,6 +877,19 @@ def test_expired_cli_heartbeat_with_unconcluded_head_blocks_replacement_while_or
     assert preflight_blocked.value.code == "placement_assigned"
     assert preflight_blocked.value.detail()["existing_session_id"] == "cli-disconnected-1"
 
+    # 1b. Directory-only creation (worktree_id=None) targeting the same checkout MUST also refuse!
+    with pytest.raises(PlacementAdmissionError) as dir_only_blocked:
+        check_placement_before_start(
+            mgr,
+            SpawnTarget(
+                type="local", cwd=str(wt_dir), project=None,
+                worktree_id=None, explicit_cwd=True,
+            ),
+        )
+    assert dir_only_blocked.value.code == "placement_assigned"
+    assert dir_only_blocked.value.detail()["existing_session_id"] == "cli-disconnected-1"
+    assert dir_only_blocked.value.detail()["worktree_id"] == "wt-exp-1"
+
     # 2. Genuinely orphaned head (unknown to Bridge) is still permitted by the head guard.
     monkeypatch.setattr(
         "agent_bridge.worktree_head.resolve_head",
@@ -862,6 +898,141 @@ def test_expired_cli_heartbeat_with_unconcluded_head_blocks_replacement_while_or
         ),
     )
     _enforce_worktree_head_guard("wt-exp-1", mgr)
+
+
+@pytest.mark.asyncio
+async def test_start_v2_session_guarded_tracks_same_key_siblings_and_cleans_up_cancelled_solo(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Shared pre-registration failure keeps sibling reservation; solo CancelledError cleans up unregistered STARTING row; registered launch retains reservation."""
+    import asyncio
+    import types
+
+    from agent_bridge.placement_resume import start_v2_session_guarded
+
+    wt_dir = tmp_path / "wt-v2-guarded"
+    wt_dir.mkdir()
+    mgr = SessionManager(tmp_db)
+    target = SpawnTarget(type="local", cwd=str(wt_dir), project="example", worktree_id="wt-v2-1", explicit_cwd=True)
+
+    class _FakeRegistry:
+        def __init__(self) -> None:
+            self.records: dict[str, object] = {}
+
+        def list_all(self) -> list[Any]:
+            return []
+
+        def get(self, sid: str) -> object | None:
+            return self.records.get(sid)
+
+    class _FakeFacade:
+        def __init__(self, start_fn: Any) -> None:
+            self._legacy = mgr
+            self._registry = _FakeRegistry()
+            self._actors: dict[str, object] = {}
+            self._start_fn = start_fn
+
+        def _legacy_db(self) -> Database:
+            return tmp_db
+
+        def _is_starting(self, _sid: str) -> bool:
+            return False
+
+        async def start_session(self, *args: Any, **kwargs: Any) -> Any:
+            return await self._start_fn(*args, **kwargs)
+
+    # Case A: Two same-key attempts share one reservation before registration.
+    # Attempt 1 fails while Attempt 2 is still in-flight -> reservation MUST stay intact!
+    sibling_entered = asyncio.Event()
+    release_sibling = asyncio.Event()
+    calls = {"n": 0}
+    shared_sid = "v2-shared-key-1"
+
+    async def _sibling_start(*_args: Any, **kwargs: Any) -> Any:
+        calls["n"] += 1
+        sid = kwargs["session_id"]
+        if calls["n"] == 1:
+            await sibling_entered.wait()
+            raise RuntimeError("attempt-1 prep failure")
+        sibling_entered.set()
+        await release_sibling.wait()
+        facade_a._registry.records[sid] = object()
+        return types.SimpleNamespace(session_id=sid)
+
+    facade_a = _FakeFacade(_sibling_start)
+    t1 = asyncio.create_task(start_v2_session_guarded(
+        facade_a, target, creation_key="key-a", effective_caller="caller",
+        agent_name="example", caller_session_id=None, mcp_servers=None,
+        copilot_args=None, env_overrides=None, caller_owner_ref=None,
+        model=None, effort=None, prompt_meta={}, placement_anchor_dir=None,
+        allow_additional_anchor=False, existing_session_id=shared_sid,
+    ))
+    await asyncio.sleep(0)
+    t2 = asyncio.create_task(start_v2_session_guarded(
+        facade_a, target, creation_key="key-a", effective_caller="caller",
+        agent_name="example", caller_session_id=None, mcp_servers=None,
+        copilot_args=None, env_overrides=None, caller_owner_ref=None,
+        model=None, effort=None, prompt_meta={}, placement_anchor_dir=None,
+        allow_additional_anchor=False, existing_session_id=shared_sid,
+    ))
+    with pytest.raises(RuntimeError, match="attempt-1 prep failure"):
+        await t1
+    # Reservation MUST still be present in DB while sibling t2 is in-flight!
+    assert tmp_db.get_session(shared_sid) is not None
+    release_sibling.set()
+    res = await t2
+    assert res.session_id == shared_sid
+    row = tmp_db.get_session(shared_sid)
+    assert row is not None and row["status"] == "idle"
+    tmp_db.delete_session(shared_sid, release_ownership=True)
+
+    # Case B: Solo attempt cancelled before V2 registration -> STARTING reservation MUST be cleaned up!
+    cancel_entered = asyncio.Event()
+    solo_sid = "v2-solo-cancel-1"
+
+    async def _cancel_pre_reg(*_args: Any, **_kwargs: Any) -> Any:
+        cancel_entered.set()
+        await asyncio.sleep(30)
+
+    facade_b = _FakeFacade(_cancel_pre_reg)
+    tb = asyncio.create_task(start_v2_session_guarded(
+        facade_b, target, creation_key="key-b", effective_caller="caller",
+        agent_name="example", caller_session_id=None, mcp_servers=None,
+        copilot_args=None, env_overrides=None, caller_owner_ref=None,
+        model=None, effort=None, prompt_meta={}, placement_anchor_dir=None,
+        allow_additional_anchor=False, existing_session_id=solo_sid,
+    ))
+    await cancel_entered.wait()
+    assert tmp_db.get_session(solo_sid) is not None
+    tb.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tb
+    assert tmp_db.get_session(solo_sid) is None
+
+    # Case C: Solo attempt cancelled AFTER V2 registration (uncertain launch) -> reservation MUST be retained!
+    reg_entered = asyncio.Event()
+    reg_sid = "v2-post-reg-cancel-1"
+
+    async def _cancel_post_reg(*_args: Any, **kwargs: Any) -> Any:
+        facade_c._registry.records[kwargs["session_id"]] = object()
+        reg_entered.set()
+        await asyncio.sleep(30)
+
+    facade_c = _FakeFacade(_cancel_post_reg)
+    tc = asyncio.create_task(start_v2_session_guarded(
+        facade_c, target, creation_key="key-c", effective_caller="caller",
+        agent_name="example", caller_session_id=None, mcp_servers=None,
+        copilot_args=None, env_overrides=None, caller_owner_ref=None,
+        model=None, effort=None, prompt_meta={}, placement_anchor_dir=None,
+        allow_additional_anchor=False, existing_session_id=reg_sid,
+    ))
+    await reg_entered.wait()
+    tc.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tc
+    assert tmp_db.get_session(reg_sid) is not None
+    tmp_db.delete_session(reg_sid, release_ownership=True)
+
 
 
 

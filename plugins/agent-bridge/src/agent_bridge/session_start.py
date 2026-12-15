@@ -218,9 +218,8 @@ class _SessionStartMixin:
 
             exclude_ids = (replace_session_id,) if replace_session_id else ()
             check_placement_before_start(
-                self, target, exclude_session_ids=exclude_ids,
-                placement_anchor_dir=placement_anchor_dir, allow_additional_anchor=allow_additional_anchor,
-                agent_name=agent_name,
+                self, target, exclude_session_ids=exclude_ids, placement_anchor_dir=placement_anchor_dir,
+                allow_additional_anchor=allow_additional_anchor, agent_name=agent_name,
             )
             if creation_before_launch is not None and (not creation_session_id or not target.explicit_cwd):
                 raise ValueError("creation preflight requires a keyed exact local target")
@@ -336,10 +335,8 @@ class _SessionStartMixin:
         )
         placement_args = (
             start_placement_kwargs(
-                self, target, prepared_local_cwd=prepared_local_cwd,
-                placement_anchor_dir=placement_anchor_dir,
-                allow_additional_anchor=allow_additional_anchor,
-                replace_session_id=replace_session_id,
+                self, target, prepared_local_cwd=prepared_local_cwd, placement_anchor_dir=placement_anchor_dir,
+                allow_additional_anchor=allow_additional_anchor, replace_session_id=replace_session_id,
             ) if target.type == "local" else {}
         )
         self._db.create_session(
