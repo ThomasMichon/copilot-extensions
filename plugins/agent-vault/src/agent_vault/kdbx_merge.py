@@ -4,37 +4,53 @@ Protects synchronized KeePassXC databases (for example on OneDrive or another
 optional user-state carrier) against concurrent-write duplicate conflicts by:
 
 1. Taking an owner-private local backup snapshot (outside the synced folder)
-   before mutating or merging the target database.
-2. Detecting cloud-sync conflict copies sitting beside ``<stem>.kdbx``
-   (such as ``<stem>-<HOST>.kdbx``, ``<stem> (1).kdbx``, or
-   ``<stem>-conflict-*.kdbx``) without following symlinks or reparse points.
-3. Merging conflict copies into the canonical database via
-   ``keepassxc-cli merge -q -s``, verifying the target database still opens
-   cleanly, rolling back from the backup on failure, and archiving merged
-   conflict copies locally instead of deleting them blindly.
+   under the per-database writer lease before mutating or merging the target.
+2. Detecting unambiguous cloud-sync conflict copies beside ``<stem>.kdbx``
+   (such as ``<stem> (1).kdbx``, ``<stem> - Copy.kdbx``, or
+   ``<stem>-conflict-*.kdbx``) while keeping ambiguous hyphenated siblings
+   (such as ``<stem>-<HOST>.kdbx`` vs ``<stem>-work.kdbx``) opt-in via explicit
+   selection so independent databases are never merged by mistake.
+3. Merging an immutable local snapshot of each conflict copy into the canonical
+   database via ``keepassxc-cli merge -q -s``, verifying the target opens
+   cleanly, rolling back while preserving target security on failure, and
+   archiving only the exact conflict revision that was merged.
 """
 
 from __future__ import annotations
 
 import os
 import re
-import shutil
-import stat
 import subprocess
-import uuid
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from agent_procutil import no_window_kwargs
 
-from . import config
+from .identity_key import IdentityKeyError
+from .identity_key_lock import database_creation_lock
+from .kdbx_merge_io import (
+    DEFAULT_BACKUP_KEEP,
+    archive_verified_conflict,
+    capture_target_security,
+    default_archive_dir,
+    default_backup_dir,
+    is_ordinary_dir,
+    is_ordinary_file,
+    restore_file_preserving_security,
+    snapshot_backup,
+    stage_immutable_copy,
+)
 
 SCHEMA = "agent-vault.kdbx-merge"
-DEFAULT_BACKUP_KEEP = 10
-_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_CONFLICT_RES = (
+    r"\s*\(\d+\)",
+    r"\s*-\s*Copy(?:\s*\(\d+\))?",
+    r"[-_]conflict[-_][A-Za-z0-9._-]+",
+    r"\s*\([^)]*conflicted\s+copy[^)]*\)",
+)
 
 
 @dataclass(frozen=True)
@@ -59,126 +75,60 @@ class MergeResult:
         }
 
 
-def _is_ordinary_file(path: Path) -> bool:
-    try:
-        info = path.lstat()
-    except OSError:
-        return False
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        return False
-    if getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
-        return False
-    return True
-
-
-def _is_ordinary_dir(path: Path) -> bool:
-    try:
-        info = path.lstat()
-    except OSError:
-        return False
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        return False
-    if getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
-        return False
-    return True
-
-
-def default_backup_dir(home: Path | None = None) -> Path:
-    """Local (non-synced) owner-private directory for pre-merge KDBX snapshots."""
-    base = home if home is not None else config.home_dir()
-    return base / "backups"
-
-
-def default_archive_dir(home: Path | None = None) -> Path:
-    """Local (non-synced) directory where successfully merged conflict copies move."""
-    base = home if home is not None else config.home_dir()
-    return base / "merged-conflicts"
-
-
-def detect_conflict_copies(kpdb: Path) -> list[Path]:
-    """Return sorted ordinary ``.kdbx`` conflict-copy siblings of *kpdb*.
-
-    Matches common cloud-sync duplicate names sharing the exact database stem:
-    - ``<stem>-<HOST>.kdbx`` (OneDrive machine-name suffix)
-    - ``<stem> (<N>).kdbx`` / ``<stem> - Copy*.kdbx``
-    - ``<stem>-conflict-*.kdbx`` / ``<stem>_conflict_*.kdbx``
-    """
+def _iter_kdbx_siblings(kpdb: Path) -> tuple[str, list[Path]]:
     target = kpdb.expanduser()
     parent = target.parent
-    if not _is_ordinary_dir(parent):
-        return []
+    if not is_ordinary_dir(parent):
+        return "", []
     stem = target.stem
-    suffix = target.suffix
-    if not stem or suffix.casefold() != ".kdbx":
-        return []
-    escaped = re.escape(stem)
-    pattern = re.compile(
-        rf"^{escaped}(?:-[A-Za-z0-9._-]+|\s*\(\d+\)|\s*-\s*Copy(?:\s*\(\d+\))?|_conflict_[A-Za-z0-9._-]+)$",
-        re.IGNORECASE,
-    )
+    if not stem or target.suffix.casefold() != ".kdbx":
+        return "", []
     target_folded = target.name.casefold()
-    found: list[Path] = []
+    siblings: list[Path] = []
     for entry in sorted(parent.iterdir(), key=lambda p: p.name.casefold()):
         if entry.name.casefold() == target_folded:
             continue
         if entry.suffix.casefold() != ".kdbx":
             continue
-        if not pattern.fullmatch(entry.stem):
-            continue
-        if _is_ordinary_file(entry):
-            found.append(entry)
-    return found
+        if is_ordinary_file(entry):
+            siblings.append(entry)
+    return stem, siblings
 
 
-def _chmod_private(path: Path, mode: int) -> None:
-    if os.name == "nt":
-        return
-    try:
-        os.chmod(path, mode)
-    except OSError:
-        pass
+def detect_conflict_copies(kpdb: Path) -> list[Path]:
+    """Return sorted ordinary ``.kdbx`` unambiguous sync conflict copies of *kpdb*.
+
+    Matches explicit conflict/copy suffixes:
+    - ``<stem> (<N>).kdbx``
+    - ``<stem> - Copy.kdbx`` / ``<stem> - Copy (<N>).kdbx``
+    - ``<stem>-conflict-*.kdbx`` / ``<stem>_conflict_*.kdbx``
+    - ``<stem> (<...conflicted copy...>).kdbx``
+    """
+    stem, siblings = _iter_kdbx_siblings(kpdb)
+    if not stem:
+        return []
+    pattern = re.compile(rf"^{re.escape(stem)}(?:{'|'.join(_CONFLICT_RES)})$", re.IGNORECASE)
+    return [entry for entry in siblings if pattern.fullmatch(entry.stem)]
 
 
-def snapshot_backup(
-    kpdb: Path,
-    *,
-    backup_dir: Path | None = None,
-    keep: int = DEFAULT_BACKUP_KEEP,
-) -> Path:
-    """Atomically copy *kpdb* into *backup_dir* and retain the newest *keep* snapshots."""
-    source = kpdb.expanduser()
-    if not _is_ordinary_file(source):
-        raise ValueError(f"KeePass database must be an ordinary file: {source}")
-    dest_dir = (backup_dir or default_backup_dir()).expanduser()
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    _chmod_private(dest_dir, 0o700)
-    if not _is_ordinary_dir(dest_dir):
-        raise ValueError(f"Backup directory must be an ordinary directory: {dest_dir}")
+def detect_ambiguous_siblings(kpdb: Path) -> list[Path]:
+    """Return hyphen-suffixed ``<stem>-<token>.kdbx`` siblings requiring explicit selection.
 
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    nonce = uuid.uuid4().hex[:8]
-    dest = dest_dir / f"{source.stem}.{stamp}-{nonce}.kdbx.bak"
-    tmp = dest_dir / f".{dest.name}.tmp-{os.getpid()}"
-    try:
-        shutil.copyfile(source, tmp)
-        _chmod_private(tmp, 0o600)
-        os.replace(tmp, dest)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-    if keep > 0:
-        prefix = f"{source.stem}."
-        existing = sorted(
-            (
-                p
-                for p in dest_dir.iterdir()
-                if p.name.startswith(prefix) and p.name.endswith(".kdbx.bak") and _is_ordinary_file(p)
-            ),
-            key=lambda p: p.name,
-        )
-        for stale in existing[:-keep]:
-            stale.unlink(missing_ok=True)
-    return dest
+    OneDrive can append ``-<HOSTNAME>`` on sync conflicts, which cannot be
+    distinguished syntactically from independent databases like ``vault-work.kdbx``.
+    Callers surface these candidates for explicit ``--source`` selection instead of
+    auto-merging them.
+    """
+    stem, siblings = _iter_kdbx_siblings(kpdb)
+    if not stem:
+        return []
+    unambiguous = {p.name.casefold() for p in detect_conflict_copies(kpdb)}
+    ambiguous_re = re.compile(rf"^{re.escape(stem)}-[A-Za-z0-9._-]+$", re.IGNORECASE)
+    return [
+        entry
+        for entry in siblings
+        if entry.name.casefold() not in unambiguous and ambiguous_re.fullmatch(entry.stem)
+    ]
 
 
 def _default_runner(
@@ -187,7 +137,7 @@ def _default_runner(
     stdin: str,
     timeout: float,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    return subprocess.run(  # noqa: S603
         argv,
         input=stdin,
         capture_output=True,
@@ -208,52 +158,102 @@ def merge_databases(
     backup_dir: Path | None = None,
     timeout: float = 30.0,
     runner: Callable[..., subprocess.CompletedProcess[str]] = _default_runner,
+    _display_source: Path | None = None,
 ) -> MergeResult:
     """Safely merge *source_kpdb* into *target_kpdb* using ``keepassxc-cli merge``.
 
-    Takes a verified pre-merge backup of *target_kpdb*. If ``merge`` or the
-    post-merge ``ls`` verification fails, restores *target_kpdb* from the backup
-    and leaves *source_kpdb* untouched.
+    Serializes snapshot, merge, verification, and rollback under the per-target
+    writer lease shared with other local ``agent-vault`` database mutations.
     """
     target = target_kpdb.expanduser()
     source = source_kpdb.expanduser()
+    reported_source = str((_display_source or source).expanduser())
     if not cli_path:
-        return MergeResult(False, str(target), str(source), detail="keepassxc-cli is unavailable")
-    if not _is_ordinary_file(target):
-        return MergeResult(False, str(target), str(source), detail="target database is missing or not an ordinary file")
-    if not _is_ordinary_file(source):
-        return MergeResult(False, str(target), str(source), detail="source database is missing or not an ordinary file")
+        return MergeResult(
+            False, str(target), reported_source, detail="keepassxc-cli is unavailable",
+        )
+    if not is_ordinary_file(target):
+        return MergeResult(
+            False,
+            str(target),
+            reported_source,
+            detail="target database is missing or not an ordinary file",
+        )
+    if not is_ordinary_file(source):
+        return MergeResult(
+            False,
+            str(target),
+            reported_source,
+            detail="source database is missing or not an ordinary file",
+        )
     if os.path.normcase(str(target.resolve())) == os.path.normcase(str(source.resolve())):
-        return MergeResult(False, str(target), str(source), detail="target and source databases are the same file")
+        return MergeResult(
+            False,
+            str(target),
+            reported_source,
+            detail="target and source databases are the same file",
+        )
 
-    backup = snapshot_backup(target, backup_dir=backup_dir)
+    deadline = time.monotonic() + max(timeout, 5.0)
+    try:
+        with database_creation_lock(str(target), deadline):
+            return _merge_locked(
+                cli_path,
+                target,
+                source,
+                reported_source,
+                password,
+                source_password=source_password,
+                backup_dir=backup_dir,
+                timeout=timeout,
+                runner=runner,
+            )
+    except (IdentityKeyError, OSError) as exc:
+        return MergeResult(
+            False, str(target), reported_source, detail=f"database lock failed: {exc}",
+        )
+
+
+def _merge_locked(
+    cli_path: str,
+    target: Path,
+    source: Path,
+    reported_source: str,
+    password: str,
+    *,
+    source_password: str | None,
+    backup_dir: Path | None,
+    timeout: float,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> MergeResult:
+    try:
+        saved_security = capture_target_security(target)
+        backup = snapshot_backup(target, backup_dir=backup_dir)
+    except (OSError, ValueError, PermissionError) as exc:
+        return MergeResult(
+            False, str(target), reported_source, detail=f"pre-merge backup failed: {exc}",
+        )
 
     same_creds = source_password is None or source_password == password
     args = [cli_path, "merge", "-q"]
     stdin = password + "\n"
-    if same_creds:
+    if same_creds or source_password is None:
         args.append("-s")
     else:
-        assert source_password is not None
         stdin += source_password + "\n"
     args.extend([str(target), str(source)])
 
     def _restore(reason: str) -> MergeResult:
         restored = False
         try:
-            tmp = target.with_name(f".{target.name}.restore-{os.getpid()}")
-            try:
-                shutil.copyfile(backup, tmp)
-                os.replace(tmp, target)
-                restored = True
-            finally:
-                tmp.unlink(missing_ok=True)
+            restore_file_preserving_security(backup, target, saved_security)
+            restored = True
         except OSError as exc:
             reason = f"{reason}; backup restore failed: {exc}"
         return MergeResult(
             ok=False,
             target=str(target),
-            source=str(source),
+            source=reported_source,
             backup_path=str(backup),
             restored_from_backup=restored,
             detail=reason,
@@ -261,10 +261,11 @@ def merge_databases(
 
     try:
         merged = runner(args, stdin=stdin, timeout=timeout)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return _restore(f"keepassxc-cli merge raised {type(exc).__name__}")
     if merged.returncode != 0:
-        detail = (merged.stderr or merged.stdout).strip() or f"keepassxc-cli merge exited {merged.returncode}"
+        out_text = (merged.stderr or merged.stdout).strip()
+        detail = out_text or f"keepassxc-cli merge exited {merged.returncode}"
         return _restore(detail)
 
     try:
@@ -273,33 +274,42 @@ def merge_databases(
             stdin=password + "\n",
             timeout=timeout,
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return _restore(f"post-merge verification raised {type(exc).__name__}")
     if verified.returncode != 0:
-        detail = (verified.stderr or verified.stdout).strip() or "post-merge ls verification failed"
+        out_text = (verified.stderr or verified.stdout).strip()
+        detail = out_text or "post-merge ls verification failed"
         return _restore(f"post-merge verification failed: {detail}")
 
     return MergeResult(
         ok=True,
         target=str(target),
-        source=str(source),
+        source=reported_source,
         backup_path=str(backup),
         restored_from_backup=False,
         detail="merged and verified",
     )
 
 
-def _archive_conflict(source: Path, archive_dir: Path) -> Path:
-    archive_dir.mkdir(parents=True, exist_ok=True)
-    _chmod_private(archive_dir, 0o700)
-    if not _is_ordinary_dir(archive_dir):
-        raise ValueError(f"Archive directory must be an ordinary directory: {archive_dir}")
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    nonce = uuid.uuid4().hex[:6]
-    dest = archive_dir / f"{source.stem}.merged-{stamp}-{nonce}{source.suffix}"
-    shutil.move(str(source), str(dest))
-    _chmod_private(dest, 0o600)
-    return dest
+def _select_sources(
+    target: Path, explicit_sources: Sequence[Path] | None,
+) -> tuple[list[Path], str | None]:
+    if not explicit_sources:
+        return [], None
+    target_norm = os.path.normcase(str(target.resolve()))
+    selected: list[Path] = []
+    seen: set[str] = set()
+    for raw in explicit_sources:
+        path = raw.expanduser()
+        if not is_ordinary_file(path):
+            return [], f"Explicit source database is missing or not an ordinary file: {path}"
+        norm = os.path.normcase(str(path.resolve()))
+        if norm == target_norm:
+            return [], f"Explicit source database cannot be the target itself: {path}"
+        if norm not in seen:
+            seen.add(norm)
+            selected.append(path)
+    return selected, None
 
 
 def reconcile_conflicts(
@@ -308,6 +318,7 @@ def reconcile_conflicts(
     password: str | None,
     *,
     apply: bool = False,
+    sources: Sequence[Path] | None = None,
     backup_dir: Path | None = None,
     archive_dir: Path | None = None,
     timeout: float = 30.0,
@@ -315,8 +326,62 @@ def reconcile_conflicts(
 ) -> dict[str, Any]:
     """Inspect or merge cloud-sync conflict copies beside *target_kpdb*."""
     target = target_kpdb.expanduser()
-    conflicts = detect_conflict_copies(target)
-    if not conflicts:
+    if not is_ordinary_file(target):
+        return {
+            "schema": SCHEMA,
+            "version": 1,
+            "state": "failed",
+            "apply": apply,
+            "target": str(target),
+            "conflicts": [],
+            "ambiguous_candidates": [],
+            "detail": f"Target KeePass database is missing or not an ordinary file: {target}",
+            "results": [],
+        }
+
+    explicit, err = _select_sources(target, sources)
+    if err is not None:
+        return {
+            "schema": SCHEMA,
+            "version": 1,
+            "state": "failed",
+            "apply": apply,
+            "target": str(target),
+            "conflicts": [],
+            "ambiguous_candidates": [],
+            "detail": err,
+            "results": [],
+        }
+
+    detected = detect_conflict_copies(target)
+    ambiguous = detect_ambiguous_siblings(target)
+    merged_queue: list[Path] = []
+    seen: set[str] = set()
+    for path in [*detected, *explicit]:
+        norm = os.path.normcase(str(path.resolve()))
+        if norm not in seen:
+            seen.add(norm)
+            merged_queue.append(path)
+    remaining_ambiguous = [
+        p for p in ambiguous if os.path.normcase(str(p.resolve())) not in seen
+    ]
+
+    if not merged_queue:
+        if remaining_ambiguous:
+            return {
+                "schema": SCHEMA,
+                "version": 1,
+                "state": "ambiguous-candidates",
+                "apply": apply,
+                "target": str(target),
+                "conflicts": [],
+                "ambiguous_candidates": [str(p) for p in remaining_ambiguous],
+                "detail": (
+                    "Found hyphen-suffixed sibling database(s) that may be host conflicts or "
+                    "independent vaults; pass --source <path> explicitly to merge one"
+                ),
+                "results": [],
+            }
         return {
             "schema": SCHEMA,
             "version": 1,
@@ -324,6 +389,7 @@ def reconcile_conflicts(
             "apply": apply,
             "target": str(target),
             "conflicts": [],
+            "ambiguous_candidates": [],
             "results": [],
         }
 
@@ -334,7 +400,8 @@ def reconcile_conflicts(
             "state": "conflicts-detected",
             "apply": False,
             "target": str(target),
-            "conflicts": [str(p) for p in conflicts],
+            "conflicts": [str(p) for p in merged_queue],
+            "ambiguous_candidates": [str(p) for p in remaining_ambiguous],
             "results": [],
         }
 
@@ -345,7 +412,8 @@ def reconcile_conflicts(
             "state": "failed",
             "apply": True,
             "target": str(target),
-            "conflicts": [str(p) for p in conflicts],
+            "conflicts": [str(p) for p in merged_queue],
+            "ambiguous_candidates": [str(p) for p in remaining_ambiguous],
             "detail": "keepassxc-cli is unavailable",
             "results": [],
         }
@@ -356,38 +424,85 @@ def reconcile_conflicts(
             "state": "locked",
             "apply": True,
             "target": str(target),
-            "conflicts": [str(p) for p in conflicts],
-            "detail": "Vault is locked; unlock before merging conflict copies",
+            "conflicts": [str(p) for p in merged_queue],
+            "ambiguous_candidates": [str(p) for p in remaining_ambiguous],
+            "detail": (
+                "Vault is locked; unlock or pass --password-stdin before merging conflict copies"
+            ),
             "results": [],
         }
 
     dest_archive = (archive_dir or default_archive_dir()).expanduser()
+    staging_root = (backup_dir or default_backup_dir()).expanduser()
     results: list[dict[str, Any]] = []
-    any_failed = False
-    for conflict in conflicts:
-        res = merge_databases(
-            cli_path,
-            target,
-            conflict,
-            password,
-            backup_dir=backup_dir,
-            timeout=timeout,
-            runner=runner,
-        )
-        row = res.to_dict()
-        if res.ok:
-            archived = _archive_conflict(conflict, dest_archive)
-            row["archived_to"] = str(archived)
-        else:
-            any_failed = True
-        results.append(row)
+    any_degraded = False
+    for conflict in merged_queue:
+        try:
+            staged = stage_immutable_copy(conflict, staging_root)
+        except (OSError, ValueError, PermissionError) as exc:
+            any_degraded = True
+            fail_res = MergeResult(
+                False, str(target), str(conflict), detail=f"conflict staging failed: {exc}",
+            )
+            results.append(fail_res.to_dict())
+            continue
+        try:
+            res = merge_databases(
+                cli_path,
+                target,
+                staged.staged_path,
+                password,
+                backup_dir=backup_dir,
+                timeout=timeout,
+                runner=runner,
+                _display_source=conflict,
+            )
+            row = res.to_dict()
+            if res.ok:
+                try:
+                    archived, changed, archive_detail = archive_verified_conflict(
+                        conflict, staged, dest_archive,
+                    )
+                except (OSError, ValueError, PermissionError) as exc:
+                    any_degraded = True
+                    row["archived"] = False
+                    row["archive_error"] = str(exc)
+                else:
+                    if changed:
+                        any_degraded = True
+                        row["archived"] = False
+                        row["conflict_changed"] = True
+                        row["archive_error"] = archive_detail
+                    else:
+                        row["archived"] = True
+                        row["archived_to"] = str(archived)
+            else:
+                any_degraded = True
+            results.append(row)
+        finally:
+            staged.staged_path.unlink(missing_ok=True)
 
     return {
         "schema": SCHEMA,
         "version": 1,
-        "state": "degraded" if any_failed else "merged",
+        "state": "degraded" if any_degraded else "merged",
         "apply": True,
         "target": str(target),
-        "conflicts": [str(p) for p in conflicts],
+        "conflicts": [str(p) for p in merged_queue],
+        "ambiguous_candidates": [str(p) for p in remaining_ambiguous],
         "results": results,
     }
+
+
+__all__ = [
+    "DEFAULT_BACKUP_KEEP",
+    "SCHEMA",
+    "MergeResult",
+    "default_archive_dir",
+    "default_backup_dir",
+    "detect_ambiguous_siblings",
+    "detect_conflict_copies",
+    "merge_databases",
+    "reconcile_conflicts",
+    "snapshot_backup",
+]
