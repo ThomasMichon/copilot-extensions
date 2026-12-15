@@ -296,12 +296,11 @@ async function staleHeads({ github, context, now = Date.now() }) {
 
 // Resolves the heads to (re-)evaluate. A push to the base branch can only be
 // a reviewed CODEOWNERS (roster) change and a scoped rollout dispatch can
-// affect every open base PR, and scheduled / completed-CI / webhook-dispatch
-// runs catch up reviews whose own signal was held. Other events use the shared
-// PR-signal selection. GitHub delays scheduled runs by up to hours under load,
-// or drops them, so every signal run and every completed CI run also catches
-// up stale heads (on signal runs, concurrently with the signal's own
-// selection, best-effort so the signal's heads are still evaluated if it fails).
+// affect every open base PR. Completed-CI runs, scheduled ticks (both coalesced
+// into one catch-up lane) and optional webhook dispatches catch up collaborator
+// heads with unread reviews or due incomplete retries via staleHeads().
+// Pull request signal runs evaluate only their own selected PR heads so bursts
+// of M concurrent signals do not fan out O(M x K) duplicate evaluate VMs.
 async function resolveHeads({ github, context, core }) {
   const inputs = context.payload.inputs;
   const allOpen = context.eventName === "workflow_dispatch" &&
@@ -334,10 +333,6 @@ async function resolveHeads({ github, context, core }) {
     for (const head of await stale) heads.add(head);
     return [...heads].sort();
   }
-  const stale = context.eventName !== "workflow_run" ? [] : staleHeads({ github, context }).catch((error) => {
-    core?.warning?.(`Could not catch up heads with unread reviews: ${error.message}`);
-    return [];
-  });
   let pulls;
   if (context.eventName === "push" || allOpen) {
     if (!allOpen && context.ref !== `refs/heads/${BASE}`) throw new Error(`Unexpected push ref: ${context.ref}`);
@@ -348,7 +343,6 @@ async function resolveHeads({ github, context, core }) {
     ({ pulls } = await require("./pr-signal.cjs").resolvePulls({ github, context, base: BASE }));
   }
   const heads = new Set(pulls.map((pr) => pr.head_sha).filter((sha) => SHA.test(String(sha))));
-  for (const head of await stale) heads.add(head);
   return [...heads].sort();
 }
 
