@@ -437,6 +437,11 @@ class PRServiceClient:
         *,
         deadline: float | None = None,
     ) -> dict[str, Any]:
+        eff_deadline = (
+            deadline
+            if deadline is not None
+            else self._monotonic() + self.config.timeout_seconds
+        )
         raw_body = (
             json.dumps(body, allow_nan=False, separators=(",", ":")).encode("utf-8")
             if body is not None
@@ -444,8 +449,8 @@ class PRServiceClient:
         )
         # Acquire headers (including credential command) first, then compute the
         # remaining HTTP budget so credential lookup time counts against deadline.
-        headers = self._headers(has_body=raw_body is not None, deadline=deadline)
-        timeout = self._effective_timeout(deadline)
+        headers = self._headers(has_body=raw_body is not None, deadline=eff_deadline)
+        timeout = self._effective_timeout(eff_deadline)
         req = urllib.request.Request(
             self.config.url + path,
             data=raw_body,
@@ -454,7 +459,7 @@ class PRServiceClient:
         )
         try:
             with self._opener.open(req, timeout=timeout) as resp:
-                raw = self._read_bounded(resp, MAX_RESPONSE_BYTES + 1, deadline)
+                raw = self._read_bounded(resp, MAX_RESPONSE_BYTES + 1, eff_deadline)
                 if len(raw) > MAX_RESPONSE_BYTES:
                     raise PRServiceUnavailableError("pr_service_response_too_large")
                 parsed = json.loads(raw.decode("utf-8"))
@@ -463,7 +468,7 @@ class PRServiceClient:
             if 300 <= exc.code < 400:
                 raise PRServiceUnavailableError("pr_service_redirect_refused", f"HTTP {exc.code}") from None
             try:
-                err_raw = self._read_bounded(exc, 8192, deadline)
+                err_raw = self._read_bounded(exc, 8192, eff_deadline)
                 err_doc = json.loads(err_raw.decode("utf-8"))
                 if isinstance(err_doc, dict) and isinstance(err_doc.get("error"), str):
                     err_code = err_doc["error"]
@@ -475,7 +480,7 @@ class PRServiceClient:
                 raise PRServiceHttpError(exc.code, err_code) from None
             raise PRServiceUnavailableError(err_code, f"HTTP {exc.code}") from None
         except (urllib.error.URLError, TimeoutError, OSError, UnicodeError, ValueError) as exc:
-            if deadline is not None and deadline - self._monotonic() <= 0:
+            if eff_deadline - self._monotonic() <= 0:
                 raise PRServiceUnavailableError("pr_service_deadline_exceeded") from None
             raise PRServiceUnavailableError("pr_service_unreachable", str(exc)) from None
         if not isinstance(parsed, dict):

@@ -232,11 +232,12 @@ def _collect_actions(
     scope: PRServiceScope,
     now: int,
     filter_pr: int | None = None,
+    deadline: float | None = None,
 ) -> tuple[dict[str, str], list[dict[str, Any]]]:
     target = _req_str(cfg, "target")
     reviewer = _req_str(cfg, "reviewer")
     max_age = _opt_int(cfg, "max_age_seconds", default=1800, minimum=1, maximum=86400)
-    caps = pr_client.capabilities(target)
+    caps = pr_client.capabilities(target, deadline=deadline)
     expected_identity = validate_identity(caps.identity, scope)
 
     actions: list[dict[str, Any]] = []
@@ -245,7 +246,12 @@ def _collect_actions(
     after: int | None = None
     for _ in range(MAX_PAGES):
         page = pr_client.next_actions(
-            target, reviewer=reviewer, max_age_seconds=max_age, after=after, cursor=cursor,
+            target,
+            reviewer=reviewer,
+            max_age_seconds=max_age,
+            after=after,
+            cursor=cursor,
+            deadline=deadline,
         )
         if page.get("protocol") != REVIEWER_ACTIONS_PROTOCOL:
             raise PRServiceUnavailableError("unexpected_reviewer_actions_protocol")
@@ -642,8 +648,10 @@ def run_tick(
     scope = _scope_from_config(cfg)
     svc = pr_client if pr_client is not None else _client_from_config(cfg, clock=clock)
     now = int(clock())
+    tick_budget = float(cfg.get("timeout_seconds") or svc.config.timeout_seconds)
+    deadline = svc._monotonic() + tick_budget
 
-    caps = svc.capabilities(target)
+    caps = svc.capabilities(target, deadline=deadline)
     validate_identity(caps.identity, scope)
 
     with emitter.locked_receipts_path(emitter_id, name="pr-service-state.json") as state_path:
@@ -679,6 +687,7 @@ def run_tick(
                     now=now,
                     state=state,
                     state_path=state_path,
+                    deadline=deadline,
                 )
                 ack_event_id = None
                 if sub_cursor is not None and next_cursor is None:
@@ -686,9 +695,6 @@ def run_tick(
                 needs_reconcile = True
 
             try:
-                # Omit ``after`` on the first events page so the server starts from its
-                # authoritative acknowledged position (avoiding HTTP 400 if a prior
-                # acknowledge committed remotely before its reply was lost).
                 page_cursor: int | None = None
                 for _ in range(MAX_PAGES):
                     ev_page = svc.events(
@@ -696,6 +702,7 @@ def run_tick(
                         registration_id=reg_id,
                         after=page_cursor,
                         limit=16,
+                        deadline=deadline,
                     )
                     if ev_page.get("status") in {"cancelled", "expired"}:
                         raise PRServiceHttpError(404, "repository_registration_not_found")
@@ -730,6 +737,7 @@ def run_tick(
                         now=now,
                         state=state,
                         state_path=state_path,
+                        deadline=deadline,
                     )
                     ack_event_id = None
                     next_cursor = sub_cursor
@@ -742,8 +750,6 @@ def run_tick(
                 last_ev = events_received[-1]
                 if isinstance(last_ev.get("event_id"), str) and last_ev["event_id"]:
                     ack_event_id = last_ev["event_id"]
-                    # Checkpoint delivered event_id BEFORE reconciliation so renewal can never
-                    # abandon an unsettled registration if downstream task work fails.
                     state["unacked_event_id"] = ack_event_id
                     _save_state(state_path, state)
                 if type(last_ev.get("sequence")) is int:
@@ -762,7 +768,9 @@ def run_tick(
         created: list[dict[str, Any]] = []
         steered: list[dict[str, Any]] = []
         if should_reconcile:
-            identity, actions = _collect_actions(svc, cfg, scope=scope, now=now)
+            identity, actions = _collect_actions(
+                svc, cfg, scope=scope, now=now, deadline=deadline,
+            )
             created, steered = _apply_actions(
                 client,
                 identity,
@@ -778,10 +786,13 @@ def run_tick(
             state["last_baseline_at"] = now
 
         if caps.subscriptions_supported:
-            _settle_unsettled_predecessors(svc, target, state, state_path)
+            _settle_unsettled_predecessors(svc, target, state, state_path, deadline=deadline)
             if ack_event_id is not None and state.get("registration_id"):
                 svc.acknowledge(
-                    target, registration_id=str(state["registration_id"]), event_id=ack_event_id,
+                    target,
+                    registration_id=str(state["registration_id"]),
+                    event_id=ack_event_id,
+                    deadline=deadline,
                 )
                 state.pop("unacked_event_id", None)
         if type(next_cursor) is int:
@@ -815,10 +826,13 @@ def run_side_load(
     scope = _scope_from_config(cfg)
     svc = pr_client if pr_client is not None else _client_from_config(cfg, clock=clock)
     now = int(clock())
-    caps = svc.capabilities(_req_str(cfg, "target"))
+    deadline = svc._monotonic() + float(cfg.get("timeout_seconds") or svc.config.timeout_seconds)
+    caps = svc.capabilities(_req_str(cfg, "target"), deadline=deadline)
     identity = validate_identity(caps.identity, scope)
     pr_num = _parse_change_ref(change_ref, identity["repo"])
-    identity, actions = _collect_actions(svc, cfg, scope=scope, now=now, filter_pr=pr_num)
+    identity, actions = _collect_actions(
+        svc, cfg, scope=scope, now=now, filter_pr=pr_num, deadline=deadline,
+    )
     with emitter.locked_receipts_path(emitter_id, name="pr-service-state.json") as state_path:
         state = _load_state(state_path)
         created, steered = _apply_actions(

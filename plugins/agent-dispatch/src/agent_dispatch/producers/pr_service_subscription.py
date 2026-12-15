@@ -65,6 +65,8 @@ def retire_or_park_predecessor(
     target: str,
     state: dict[str, Any],
     state_path: Any,
+    *,
+    deadline: float | None = None,
 ) -> None:
     """Keep unsettled or unverified predecessor registrations; cancel only confirmed-settled ones."""
     prev_reg = state.get("registration_id")
@@ -86,7 +88,7 @@ def retire_or_park_predecessor(
         _park(unacked)
         return
     try:
-        inspected = svc.inspect(target, registration_id=prev_reg)
+        inspected = svc.inspect(target, registration_id=prev_reg, deadline=deadline)
         sub_row = inspected.get("subscription") if isinstance(inspected, Mapping) else None
         if not isinstance(sub_row, Mapping):
             _park(None)
@@ -105,7 +107,7 @@ def retire_or_park_predecessor(
         _park(None)
         return
     try:
-        svc.cancel(target, registration_id=prev_reg)
+        svc.cancel(target, registration_id=prev_reg, deadline=deadline)
     except PRServiceUnavailableError:
         pass
 
@@ -115,8 +117,10 @@ def settle_unsettled_predecessors(
     target: str,
     state: dict[str, Any],
     state_path: Any,
+    *,
+    deadline: float | None = None,
 ) -> None:
-    """Drain, acknowledge, and cancel predecessor registrations once reconciliation succeeds."""
+    """Always drain all outstanding deliveries, acknowledge, verify settled, then cancel."""
     unsettled = state.get("unsettled_predecessors")
     if not isinstance(unsettled, list) or not unsettled:
         return
@@ -125,37 +129,49 @@ def settle_unsettled_predecessors(
         if not isinstance(item, Mapping):
             continue
         pred_id = item.get("registration_id")
-        ev_id = item.get("event_id")
+        ev_id = item.get("event_id") if isinstance(item.get("event_id"), str) else None
         if not isinstance(pred_id, str) or not pred_id:
             continue
-        if not isinstance(ev_id, str) or not ev_id:
-            try:
-                page_cursor: int | None = None
-                for _ in range(MAX_PAGES):
-                    ev_page = svc.events(
-                        target, registration_id=pred_id, after=page_cursor, limit=16,
-                    )
-                    raw_evs = ev_page.get("events")
-                    if isinstance(raw_evs, list) and raw_evs:
-                        last_ev = raw_evs[-1]
-                        if isinstance(last_ev, Mapping):
-                            if isinstance(last_ev.get("event_id"), str) and last_ev["event_id"]:
-                                ev_id = last_ev["event_id"]
-                            if type(last_ev.get("sequence")) is int:
-                                page_cursor = int(last_ev["sequence"])
-                    if not ev_page.get("more"):
-                        break
-            except PRServiceHttpError as exc:
-                if exc.code in {"repository_registration_not_found", "repository_history_gap"}:
-                    continue
-                remaining.append({"registration_id": pred_id, "event_id": None})
+        # Always drain delivered events even when an earlier page's event_id was saved,
+        # because a subsequent page may have delivered further events before its reply was lost.
+        try:
+            page_cursor: int | None = None
+            drained_complete = False
+            for _ in range(MAX_PAGES):
+                ev_page = svc.events(
+                    target,
+                    registration_id=pred_id,
+                    after=page_cursor,
+                    limit=16,
+                    deadline=deadline,
+                )
+                raw_evs = ev_page.get("events")
+                if isinstance(raw_evs, list) and raw_evs:
+                    last_ev = raw_evs[-1]
+                    if isinstance(last_ev, Mapping):
+                        if isinstance(last_ev.get("event_id"), str) and last_ev["event_id"]:
+                            ev_id = last_ev["event_id"]
+                        if type(last_ev.get("sequence")) is int:
+                            page_cursor = int(last_ev["sequence"])
+                if not ev_page.get("more"):
+                    drained_complete = True
+                    break
+            if not drained_complete:
+                remaining.append({"registration_id": pred_id, "event_id": ev_id})
                 continue
-            except PRServiceUnavailableError:
-                remaining.append({"registration_id": pred_id, "event_id": None})
+        except PRServiceHttpError as exc:
+            if exc.code in {"repository_registration_not_found", "repository_history_gap"}:
                 continue
+            remaining.append({"registration_id": pred_id, "event_id": ev_id})
+            continue
+        except PRServiceUnavailableError:
+            remaining.append({"registration_id": pred_id, "event_id": ev_id})
+            continue
         if isinstance(ev_id, str) and ev_id:
             try:
-                svc.acknowledge(target, registration_id=pred_id, event_id=ev_id)
+                svc.acknowledge(
+                    target, registration_id=pred_id, event_id=ev_id, deadline=deadline,
+                )
             except PRServiceHttpError as exc:
                 if exc.code not in {"repository_registration_not_found", "repository_history_gap"}:
                     remaining.append({"registration_id": pred_id, "event_id": ev_id})
@@ -163,8 +179,28 @@ def settle_unsettled_predecessors(
             except PRServiceUnavailableError:
                 remaining.append({"registration_id": pred_id, "event_id": ev_id})
                 continue
+        # Confirm remotely that delivered <= acknowledged before cancelling and forgetting.
         try:
-            svc.cancel(target, registration_id=pred_id)
+            inspected = svc.inspect(target, registration_id=pred_id, deadline=deadline)
+            sub_row = inspected.get("subscription") if isinstance(inspected, Mapping) else None
+            if (
+                not isinstance(sub_row, Mapping)
+                or type(sub_row.get("delivered")) is not int
+                or type(sub_row.get("acknowledged")) is not int
+                or sub_row["delivered"] > sub_row["acknowledged"]
+            ):
+                remaining.append({"registration_id": pred_id, "event_id": ev_id})
+                continue
+        except PRServiceHttpError as exc:
+            if exc.code == "repository_registration_not_found":
+                continue
+            remaining.append({"registration_id": pred_id, "event_id": ev_id})
+            continue
+        except PRServiceUnavailableError:
+            remaining.append({"registration_id": pred_id, "event_id": ev_id})
+            continue
+        try:
+            svc.cancel(target, registration_id=pred_id, deadline=deadline)
         except PRServiceUnavailableError:
             pass
     state["unsettled_predecessors"] = remaining
@@ -181,9 +217,10 @@ def subscribe_durable(
     now: int,
     state: dict[str, Any],
     state_path: Any,
+    deadline: float | None = None,
 ) -> tuple[str, int, int | None, bool]:
     """Persist subscription request intent before sending and checkpoint immediately on return."""
-    retire_or_park_predecessor(svc, target, state, state_path)
+    retire_or_park_predecessor(svc, target, state, state_path, deadline=deadline)
     pending = state.get("pending_subscribe")
     if (
         isinstance(pending, Mapping)
@@ -208,13 +245,17 @@ def subscribe_durable(
 
     gap_reset = False
     try:
-        sub = svc.subscribe(target, request_id=req_id, ttl=eff_ttl, after=eff_after)
+        sub = svc.subscribe(
+            target, request_id=req_id, ttl=eff_ttl, after=eff_after, deadline=deadline,
+        )
     except PRServiceHttpError as exc:
         if exc.code == "repository_history_gap" and eff_after is not None:
             req_id = f"dispatch:{emitter_id}:{uuid.uuid4().hex[:12]}"
             state["pending_subscribe"] = {"request_id": req_id, "ttl": ttl, "after": None}
             save_state(state_path, state)
-            sub = svc.subscribe(target, request_id=req_id, ttl=ttl, after=None)
+            sub = svc.subscribe(
+                target, request_id=req_id, ttl=ttl, after=None, deadline=deadline,
+            )
             gap_reset = True
         else:
             raise

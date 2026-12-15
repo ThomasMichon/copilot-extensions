@@ -552,7 +552,8 @@ def test_second_events_page_failure_checkpoints_first_page_across_renewal(
         server.inventory["observed_at"] = future
         run_tick(dispatch, cfg, emitter_id="page-source", clock=lambda: float(future), pr_client=pr_client)
         ack_regs = [(req["registration_id"], req["event_id"]) for op, req in server.calls if op == "acknowledge"]
-        assert ("reg-1", "evt-101") in ack_regs
+        assert ("reg-1", "evt-102") in ack_regs
+        assert server.acknowledged_seq == 102
     finally:
         server.close()
 
@@ -751,6 +752,84 @@ def test_lost_first_events_reply_is_detected_via_inspect_and_settled_across_rene
         ack_regs = [(req["registration_id"], req["event_id"]) for op, req in server.calls if op == "acknowledge"]
         assert ("reg-1", "evt-101") in ack_regs
         assert ops.index(("acknowledge", "reg-1")) < ops.index(("cancel", "reg-1"))
+    finally:
+        server.close()
+
+
+def test_lost_second_page_reply_drains_and_acknowledges_page2_before_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent_dispatch.install_paths.install_dir", lambda: tmp_path)
+    now = int(time.time())
+    server = _MiniPRMaster(now=now)
+    server.events_page_size = 1
+    server.events_queue = [
+        {"sequence": 101, "event_id": "evt-101", "number": 42, "kind": "pr_opened"},
+        {"sequence": 102, "event_id": "evt-102", "number": 42, "kind": "pr_updated"},
+    ]
+    try:
+        pr_client = PRServiceClient(PRServiceConnectionConfig(url=server.url), clock=lambda: float(now))
+        orig_events = pr_client.events
+
+        def events_lose_page2(target: str, **kwargs: Any) -> dict[str, Any]:
+            if kwargs.get("after") == 101:
+                server.fail_first_events_reply_after_delivery = True
+            return orig_events(target, **kwargs)
+
+        monkeypatch.setattr(pr_client, "events", events_lose_page2)
+        dispatch = _MiniDispatchClient()
+        cfg: dict[str, Any] = {
+            "target": "project",
+            "reviewer": "reviewer-bot",
+            "task_label": "pr-review:project",
+            "dispatch_repo": "gitea.example.test/owner/project",
+            "subscription_ttl_seconds": 14400,
+        }
+        # Tick 1: page 1 saves evt-101; page 2 delivers evt-102 remotely then reply is lost!
+        with pytest.raises(PRServiceUnavailableError, match="events_reply_lost_after_delivery"):
+            run_tick(dispatch, cfg, emitter_id="lose-p2-src", clock=lambda: float(now), pr_client=pr_client)
+        assert server.delivered_seq == 102
+
+        # Restore normal events and renew: MUST drain reg-1 past evt-101 to evt-102,
+        # acknowledge evt-102 (NOT just evt-101!), verify delivered<=acked, and cancel reg-1!
+        monkeypatch.setattr(pr_client, "events", orig_events)
+        future = now + 14400
+        server.now = future
+        server.inventory["observed_at"] = future
+        run_tick(dispatch, cfg, emitter_id="lose-p2-src", clock=lambda: float(future), pr_client=pr_client)
+        ack_regs = [(req["registration_id"], req["event_id"]) for op, req in server.calls if op == "acknowledge"]
+        assert ("reg-1", "evt-102") in ack_regs
+        assert server.acknowledged_seq == 102
+    finally:
+        server.close()
+
+
+def test_emitter_tick_enforces_default_overall_deadline_on_trickling_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent_dispatch.install_paths.install_dir", lambda: tmp_path)
+    now = int(time.time())
+    server = _MiniPRMaster(now=now)
+    server.slow_stream_capabilities = True
+    try:
+        pr_client = PRServiceClient(
+            PRServiceConnectionConfig(url=server.url, timeout_seconds=0.5),
+            clock=lambda: float(now),
+        )
+        dispatch = _MiniDispatchClient()
+        cfg: dict[str, Any] = {
+            "target": "project",
+            "reviewer": "reviewer-bot",
+            "task_label": "pr-review:project",
+            "dispatch_repo": "gitea.example.test/owner/project",
+            "timeout_seconds": 0.5,
+        }
+        started = time.monotonic()
+        with pytest.raises(PRServiceUnavailableError) as exc_info:
+            run_tick(dispatch, cfg, emitter_id="trickle-src", clock=lambda: float(now), pr_client=pr_client)
+        elapsed = time.monotonic() - started
+        assert exc_info.value.code in {"pr_service_deadline_exceeded", "pr_service_unreachable"}
+        assert elapsed < 1.5
     finally:
         server.close()
 
